@@ -1,6 +1,8 @@
+use std::rc::Rc;
+
 use eframe::egui;
 
-use crate::app::VeldmapApp;
+use crate::{app::VeldmapApp, platform::http::PlatformHttpClient};
 
 pub fn run() -> Result<(), eframe::Error> {
     let mut options = eframe::NativeOptions {
@@ -22,6 +24,11 @@ pub fn run() -> Result<(), eframe::Error> {
     eframe::run_native(
         "VeldMap",
         options,
-        Box::new(|creation| Ok(Box::new(VeldmapApp::new(creation)?))),
+        Box::new(|creation| {
+            Ok(Box::new(VeldmapApp::new(
+                creation,
+                Rc::new(PlatformHttpClient::new()?),
+            )?))
+        }),
     )
 }

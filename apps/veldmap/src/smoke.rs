@@ -64,6 +64,7 @@ impl SmokeReporter {
         context: &egui::Context,
         metrics: &MetricsSnapshot,
         ui: &UiSnapshot,
+        network: &str,
     ) -> bool {
         if !self.enabled {
             return false;
@@ -84,7 +85,7 @@ impl SmokeReporter {
             .unwrap_or_else(|| "null".to_owned());
         let pointer_down = context.input(|input| input.pointer.primary_down());
         let json = format!(
-            "VELDMAP_SMOKE {{\"sequence\":{},\"ready\":{},\"adapter\":{},\"backend\":{},\"software_gpu\":{},\"tile_id\":{},\"tile_uploads\":{},\"tile_upload_bytes\":{},\"retained_cpu_tile_bytes\":{},\"cache_entries\":{},\"uniform_uploads\":{},\"uniform_upload_bytes\":{},\"viewport_resize_observations\":{},\"interactions\":{},\"viewer_drags\":{},\"globe_drags\":{},\"clip_enabled\":{},\"scale_changes\":{},\"pixels_per_point\":{},\"native_pixels_per_point\":{},\"zoom_factor\":{},\"pointer\":{},\"pointer_down\":{},\"controls\":{{\"interact\":{},\"clip\":{},\"scale\":{},\"capture\":{}}},\"capture\":{{\"completed\":{},\"error\":{},\"viewer\":{},\"globe\":{}}},\"viewer\":{},\"globe\":{}}}",
+            "VELDMAP_SMOKE {{\"sequence\":{},\"ready\":{},\"adapter\":{},\"backend\":{},\"software_gpu\":{},\"tile_id\":{},\"tile_uploads\":{},\"tile_upload_bytes\":{},\"retained_cpu_tile_bytes\":{},\"cache_entries\":{},\"uniform_uploads\":{},\"uniform_upload_bytes\":{},\"viewport_resize_observations\":{},\"interactions\":{},\"viewer_drags\":{},\"globe_drags\":{},\"clip_enabled\":{},\"scale_changes\":{},\"pixels_per_point\":{},\"native_pixels_per_point\":{},\"zoom_factor\":{},\"pointer\":{},\"pointer_down\":{},\"controls\":{{\"interact\":{},\"clip\":{},\"scale\":{},\"capture\":{}}},\"capture\":{{\"completed\":{},\"error\":{},\"viewer\":{},\"globe\":{}}},\"viewer\":{},\"globe\":{},\"network\":{}}}",
             self.sequence,
             ready,
             json_string(&self.adapter),
@@ -118,6 +119,7 @@ impl SmokeReporter {
             capture_view_json(&capture.globe),
             viewport_json(viewer, ui.viewports[0]),
             viewport_json(globe, ui.viewports[1]),
+            network,
         );
         emit(json);
         ready
@@ -169,7 +171,7 @@ fn numbers(values: &[f32]) -> String {
     format!("[{values}]")
 }
 
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
     escaped.push('"');
     for character in value.chars() {

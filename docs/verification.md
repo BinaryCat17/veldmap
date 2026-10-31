@@ -67,3 +67,14 @@ interval must then leave sequence and draw counters unchanged.
 One eframe-owned device/queue serves both geometries and ordinary widgets. There is no
 second GPU device, retained duplicate CPU tile, or per-frame CPU pixel transport.
 Readback occurs only for the native Capture button or the external browser screenshot.
+
+## Task 3 candidate gate
+
+No Emscripten target is declared supported. The candidate uses `wasm-bindgen` `0.2.129`
+and Emscripten `6.0.10`. It must run the same bounded two-worker pool through 20 jobs
+on native and browser with backpressure, cancellation, and asynchronous shutdown, then
+repeat this document's complete rendering scenario before production migration.
+Rejected scheduler spikes are not retained. `web-workers` passed 12 native and 21 focused
+Chrome checks, but has disabled atomics CI, broken optional builds, and startup joins that
+can remain pending. The Rayon adapter hit a main-thread `Atomics.wait` failure.
+C OpenJPEG is selected; its exact revision and matrix will follow the application gate.

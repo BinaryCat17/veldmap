@@ -10,7 +10,7 @@ Each chat session executes one task from Section 5 and treats this file as the m
    - Write English only in source, comments, UI text, logs, documentation, and commit messages. Do not introduce Cyrillic characters (`[\u0400-\u04FF]`).
    - Use self-documenting names, small functions, strong domain types, and `thiserror` errors.
    - Do not restore `veldcore/platform/host`, `veldsdk`, `buildgen/`, `schema.yaml`, legacy host configs, `generated/` directories, or the `ui-service` process/ABI.
-   - Use stable Rust 1.99.1, Rust 2024, workspace dependency inheritance, workspace lints, and modern module paths (`src/foo.rs` plus `src/foo/bar.rs`, not `src/foo/mod.rs`). Do not use a beta toolchain or the compiler's `future` edition.
+   - Use stable Rust `1.99.1`, Rust 2024, workspace dependency inheritance, workspace lints, and modern module paths (`src/foo.rs` plus `src/foo/bar.rs`, not `src/foo/mod.rs`). Do not use a beta toolchain or the compiler's `future` edition. A different toolchain may replace this baseline only after the complete Emscripten/std::thread and rendering gate in Task 3 passes.
    - Native delivery uses `apps/veldmap`; browser delivery uses the same application compiled to `wasm32-unknown-unknown`. Do not introduce WASI, Wasmtime, internal ConnectRPC, or internal protobuf transport.
    - Make logic easy to inspect: prefer pure functions, small modules, narrow public APIs, checked constructors, explicit state transitions, and diagnostic messages that identify the failed operation. Follow the test, comment, and documentation limits below.
 4. A replacement may coexist with its predecessor only while being verified. After the replacement passes its complete behavioral and real runtime scenario, remove superseded source, dependencies, feature flags, compatibility shims, configuration, documentation, and unused lockfile entries in the same task. Do not retain a second implementation "just in case".
@@ -124,7 +124,7 @@ Use ports only at real platform boundaries:
 
 Define each port beside its consumer. Do not wrap every domain object in a trait and do not create a universal platform abstraction.
 
-Native scheduling may use Tokio. Browser scheduling uses `wasm-bindgen-futures` and workers. Domain code is runtime-independent, and CPU-heavy decoding never blocks the UI executor.
+Network scheduling may use Tokio on native and `wasm-bindgen-futures` in the browser. CPU-heavy work uses one shared typed scheduler with bounded queues, visible-tile priority, operation-owned cancellation, and backpressure. Task 3 first evaluates the same `std::thread` implementation on native and `wasm32-unknown-emscripten`; if that target fails, it retains `wasm32-unknown-unknown` with a small project-owned Web Worker adapter. Do not add Rayon, `wasm-bindgen-rayon`, or a third-party threading wrapper as a second scheduling architecture. CPU-heavy decoding never blocks the UI executor.
 
 ### 1.4 Source Identity and Tile Contracts
 
@@ -176,10 +176,11 @@ The starting candidates are:
 | serde | `=1.0.229`, derive where required |
 | thiserror | `=2.0.21` |
 | anyhow | `=1.0.104`, entry points and composition only |
+| Emscripten | `6.0.10`, isolated Task 3 candidate only; not a production dependency yet |
 
 eframe 0.37 uses wgpu 30 and crates.io winit. Do not mix an independently pinned winit package into eframe window/event types.
 
-The former Iced candidate was rejected after its unmodified counter example panicked in `iced_wgpu::quad::Layer::update` during browser WebGPU staging-buffer mapping. An isolated eframe 0.37/wgpu 30 spike rendered custom paint content natively and in Windows Chrome/WebGPU; complete Task 2 verification is still required.
+The former Iced candidate was rejected after its unmodified counter example panicked in `iced_wgpu::quad::Layer::update` during browser WebGPU staging-buffer mapping. Task 2 passed on `wasm32-unknown-unknown`; selecting Emscripten requires the complete rendering gate again, not an inference from compilation.
 
 Target-specific dependencies belong in the relevant app, render, storage, or justified codec crate. Do not put native and browser driver dependencies indiscriminately in the root manifest.
 
@@ -187,11 +188,11 @@ Task 2 establishes CI for formatting, workspace integration tests, native/WASM b
 
 ### 2.2 HTTP and Decoder Selection
 
-Task 3 selects and exactly pins the native HTTP implementation after proving streaming Range bodies, timeouts, cancellation, redirect control, and TLS. Prefer a high-level client such as reqwest if it passes; do not assume its browser implementation satisfies VeldMap's streaming requirements.
+Task 3 selects and exactly pins the native HTTP implementation after proving streaming Range bodies, timeouts, cancellation, redirect control, and TLS. The current candidate is reqwest `=0.13.5`; do not assume its browser implementation satisfies VeldMap's streaming requirements.
 
 The browser HTTP adapter uses the Fetch API through project-owned code. Native and browser adapters implement the same consumer-owned HTTP port, but need not share a client crate.
 
-OpenJPEG retains its native implementation initially. Its browser Emscripten build, worker protocol, cancellation, and representative Sentinel decoding are a separate gate. Do not assume native and browser codec builds produce equivalent displayed output; open the same representative fixture through both application flows and record any product-relevant differences.
+Use C OpenJPEG at the codec edge, with one exactly pinned upstream revision shared by native and browser builds. Do not substitute the older `openjp2` port, `openjpeg2-pure-rs`, or another unverified codec. The `wasm32-unknown-emscripten`/`std::thread` path is an isolated candidate, not a selected replacement yet. Its worker protocol, cancellation, ABI flags, representative Sentinel decoding, and eframe/wgpu behavior are a separate gate. Native and browser codec builds must display equivalent output through the same application flows, with any product-relevant differences recorded.
 
 ### 2.3 Exclusions
 
@@ -297,11 +298,12 @@ The following are architecture gates, not optional cleanup:
 ### Task 3: Prove External HTTP and Browser OpenJPEG
 
 - [ ] **Action:**
-  1. Implement the minimal consumer-owned streaming HTTP port and select/pin native and browser adapters. Prove bounded Range reads, cooperative cancellation, timeouts, redirect rejection for signed requests, and no credential forwarding across origins.
-  2. Exercise deterministic local CDSE/S3 fixtures through the application composition, including expired-signature refresh and continuation. Run separate live CDSE/S3 checks for native and browser CORS/signing without recording secrets.
-  3. Build the browser OpenJPEG worker spike and decode representative Sentinel JP2 inputs. Define bounded worker messages, ownership transfer, cancellation/termination, error reporting, and feature/version diagnostics.
-  4. Record exact selected dependencies, browser headers, codec revisions, representative input sizes, memory/cancellation thresholds, and reproducible commands. Remove superseded spike implementations.
-- **Verification:** native and browser application HTTP scenarios plus live smoke checks complete with expected outcomes and clean logs; representative browser decoding displays the fixture, stays within its measured memory/cancellation budgets, and leaves the UI responsive; no UI-thread decode or unbounded response buffering occurs. Failure requires revising the affected adapter before full provider/tiler migration.
+  1. Before changing production code, evaluate the unified `wasm32-unknown-emscripten`/`std::thread` path in an isolated spike with `wasm-bindgen =0.2.129` and Emscripten `6.0.10`. Use stable Rust if the verified ABI permits it; otherwise record the exact required toolchain revision and revise the baseline before continuing. Do not migrate the application target during this spike.
+  2. Implement the minimal consumer-owned streaming HTTP port and select/pin native and browser adapters. Prove bounded Range reads, cooperative cancellation, timeouts, redirect rejection for signed requests, and no credential forwarding across origins.
+  3. Exercise deterministic local CDSE/S3 fixtures through the application composition, including expired-signature refresh and continuation. Run separate live CDSE/S3 checks for native and browser CORS/signing without recording secrets.
+  4. Build the browser OpenJPEG worker spike and decode representative Sentinel JP2 inputs. Define bounded worker messages, ownership transfer, cancellation/termination, error reporting, and feature/version diagnostics.
+  5. Record exact selected dependencies, browser headers, codec revisions, representative input sizes, memory/cancellation thresholds, and reproducible commands. Remove superseded spike implementations.
+- **Verification:** the Emscripten candidate first runs 20 jobs through the same bounded two-worker native/browser pool with reuse, backpressure, cancellation, clean asynchronous shutdown, and no UI-thread blocking, then passes the complete Task 2 rendering scenario. If it fails, remove the candidate and retain the existing target with a project-owned worker adapter. Native and browser application HTTP scenarios plus live smoke checks then complete with expected outcomes and clean logs; multiple representative browser decodes run concurrently at different LODs alongside downloads, display equivalent fixtures, stay within measured memory/cancellation budgets, and leave the UI responsive; no UI-thread decode or unbounded response buffering occurs. Failure requires revising the affected adapter before full provider/tiler migration.
 
 ### Task 4: Establish SQLite Ownership and Browser Persistence Policy
 
@@ -410,5 +412,6 @@ The following are architecture gates, not optional cleanup:
 - Android/iOS lifecycle, surface recreation, IME, safe areas, accessibility, and storage paths require explicit product requirements and separate tasks.
 - A custom rendering shell requires evidence that `egui_wgpu` paint callbacks cannot meet a measured rendering requirement.
 - Additional crates require demonstrated packaging, dependency-isolation, or reuse benefits.
+- A third-party CPU scheduler requires measured fine-grained scheduling demand and a mature, verified browser implementation; API uniformity alone is not sufficient justification.
 - Durable event history, replay, synchronization, and audit storage are excluded until a concrete requirement exists.
 - Mobile, multi-tab coordination, and live-service support must never be inferred from successful compilation alone.

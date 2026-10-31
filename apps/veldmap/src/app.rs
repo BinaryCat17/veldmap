@@ -1,17 +1,23 @@
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use eframe::egui;
 use thiserror::Error;
+use veldmap_core::http::{HttpClient, HttpError};
 use veldmap_render::{
     GpuTile, RenderMetrics, SharedRenderResources, TileCallback, ViewportKind, ViewportTransform,
 };
 
-use crate::smoke::{ControlPoints, SmokeReporter, UiSnapshot, ViewportUi};
+use crate::{
+    network::NetworkScenario,
+    smoke::{ControlPoints, SmokeReporter, UiSnapshot, ViewportUi},
+};
 
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("eframe did not provide its wgpu render state")]
     MissingWgpu,
+    #[error("failed to initialize HTTP: {0}")]
+    Http(#[from] HttpError),
     #[cfg(not(target_arch = "wasm32"))]
     #[error("software GPU adapter {0:?} selected; set VELDMAP_NATIVE_ALLOW_SOFTWARE=1 to allow it")]
     SoftwareGpuNotAllowed(String),
@@ -29,11 +35,15 @@ pub struct VeldmapApp {
     interactions: u64,
     scale_changes: u64,
     gpu_warning: Option<String>,
+    network: NetworkScenario,
     smoke: SmokeReporter,
 }
 
 impl VeldmapApp {
-    pub fn new(creation: &eframe::CreationContext<'_>) -> Result<Self, AppError> {
+    pub fn new(
+        creation: &eframe::CreationContext<'_>,
+        http: Rc<dyn HttpClient>,
+    ) -> Result<Self, AppError> {
         let render_state = creation
             .wgpu_render_state
             .as_ref()
@@ -97,6 +107,7 @@ impl VeldmapApp {
             interactions: 0,
             scale_changes: 0,
             gpu_warning,
+            network: NetworkScenario::new(http),
             smoke: SmokeReporter::new(adapter.name, format!("{:?}", adapter.backend), software_gpu),
         })
     }
@@ -105,6 +116,10 @@ impl VeldmapApp {
 impl eframe::App for VeldmapApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = root.ctx().clone();
+        self.network.poll();
+        if self.network.running() {
+            context.request_repaint();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let mut capture_requested = false;
         let mut ui_snapshot = UiSnapshot {
@@ -175,6 +190,7 @@ impl eframe::App for VeldmapApp {
                 "Interactions: {} | Tile uploads: {} | Retained CPU pixels: {} bytes",
                 self.interactions, metrics.tile_uploads, metrics.retained_cpu_tile_bytes
             ));
+            ui.label(self.network.label());
         });
 
         ui_snapshot.interactions = self.interactions;
@@ -185,9 +201,12 @@ impl eframe::App for VeldmapApp {
         if capture_requested {
             crate::capture::request(&context, &self.smoke.capture(), ui_snapshot);
         }
-        let ready = self
-            .smoke
-            .report(&context, &self.metrics.snapshot(), &ui_snapshot);
+        let ready = self.smoke.report(
+            &context,
+            &self.metrics.snapshot(),
+            &ui_snapshot,
+            &self.network.json(),
+        );
         if self.smoke.enabled() && !ready {
             context.request_repaint();
         }

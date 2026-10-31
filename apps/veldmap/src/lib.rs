@@ -1,5 +1,6 @@
 mod app;
 mod capture;
+mod network;
 mod platform;
 mod smoke;
 

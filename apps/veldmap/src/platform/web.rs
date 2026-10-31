@@ -1,8 +1,8 @@
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 use wasm_bindgen::{JsCast as _, JsValue, prelude::wasm_bindgen};
 
-use crate::app::VeldmapApp;
+use crate::{app::VeldmapApp, platform::http::PlatformHttpClient};
 
 thread_local! {
     static RUNNER: RefCell<Option<eframe::WebRunner>> = const { RefCell::new(None) };
@@ -29,7 +29,12 @@ pub fn run() {
             .start(
                 canvas,
                 options,
-                Box::new(|creation| Ok(Box::new(VeldmapApp::new(creation)?))),
+                Box::new(|creation| {
+                    Ok(Box::new(VeldmapApp::new(
+                        creation,
+                        Rc::new(PlatformHttpClient::new()),
+                    )?))
+                }),
             )
             .await;
         match result {
