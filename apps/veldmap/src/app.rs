@@ -12,6 +12,9 @@ use crate::smoke::{ControlPoints, SmokeReporter, UiSnapshot, ViewportUi};
 pub enum AppError {
     #[error("eframe did not provide its wgpu render state")]
     MissingWgpu,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("software GPU adapter {0:?} selected; set VELDMAP_NATIVE_ALLOW_SOFTWARE=1 to allow it")]
+    SoftwareGpuNotAllowed(String),
     #[cfg(target_arch = "wasm32")]
     #[error("WebGPU is required, but eframe selected {0}")]
     UnsupportedBackend(String),
@@ -45,13 +48,24 @@ impl VeldmapApp {
         }
 
         let software_gpu = adapter.device_type == eframe::egui_wgpu::wgpu::DeviceType::Cpu;
-        let gpu_warning = software_gpu.then(|| {
-            if adapter.name.is_empty() {
+        let mut gpu_warnings = Vec::new();
+        if software_gpu {
+            gpu_warnings.push(if adapter.name.is_empty() {
                 "Software GPU adapter selected".to_owned()
             } else {
                 format!("Software GPU adapter: {}", adapter.name)
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if software_gpu && std::env::var_os("VELDMAP_NATIVE_ALLOW_SOFTWARE").is_none() {
+                return Err(AppError::SoftwareGpuNotAllowed(adapter.name));
             }
-        });
+            if std::env::var_os("VELDMAP_NATIVE_ALLOW_NONCOMPLIANT").is_some() {
+                gpu_warnings.push("Noncompliant Vulkan adapters allowed".to_owned());
+            }
+        }
+        let gpu_warning = (!gpu_warnings.is_empty()).then(|| gpu_warnings.join(" | "));
         if let Some(warning) = &gpu_warning {
             #[cfg(not(target_arch = "wasm32"))]
             eprintln!("VELDMAP_GPU_WARNING {warning}");
@@ -156,10 +170,10 @@ impl eframe::App for VeldmapApp {
                 }
             });
             ui.separator();
+            let metrics = self.metrics.snapshot();
             ui.label(format!(
-                "Interactions: {} | Tile uploads: {} | Retained CPU pixels: 0 bytes",
-                self.interactions,
-                self.metrics.snapshot().tile_uploads
+                "Interactions: {} | Tile uploads: {} | Retained CPU pixels: {} bytes",
+                self.interactions, metrics.tile_uploads, metrics.retained_cpu_tile_bytes
             ));
         });
 

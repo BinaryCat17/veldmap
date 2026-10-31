@@ -75,9 +75,11 @@ pub struct ViewportSnapshot {
 pub struct MetricsSnapshot {
     pub tile_uploads: u64,
     pub tile_upload_bytes: u64,
+    pub retained_cpu_tile_bytes: u64,
+    pub cache_entries: u64,
     pub uniform_uploads: u64,
     pub uniform_upload_bytes: u64,
-    pub surface_reconfigurations: u32,
+    pub viewport_resize_observations: u32,
     pub viewports: [ViewportSnapshot; 2],
 }
 
@@ -91,10 +93,34 @@ impl RenderMetrics {
         self.snapshot.lock().expect("render metrics lock").clone()
     }
 
-    pub fn record_upload(&self, bytes: u64) {
+    pub(crate) fn record_upload(&self, bytes: u64) {
         let mut snapshot = self.snapshot.lock().expect("render metrics lock");
         snapshot.tile_uploads += 1;
         snapshot.tile_upload_bytes += bytes;
+        snapshot.cache_entries += 1;
+    }
+
+    pub(crate) fn record_tile_drop(&self) {
+        let mut snapshot = self.snapshot.lock().expect("render metrics lock");
+        snapshot.cache_entries = snapshot
+            .cache_entries
+            .checked_sub(1)
+            .expect("GPU tile cache accounting");
+    }
+
+    pub(crate) fn record_cpu_tile_allocation(&self, bytes: u64) {
+        self.snapshot
+            .lock()
+            .expect("render metrics lock")
+            .retained_cpu_tile_bytes += bytes;
+    }
+
+    pub(crate) fn record_cpu_tile_release(&self, bytes: u64) {
+        let mut snapshot = self.snapshot.lock().expect("render metrics lock");
+        snapshot.retained_cpu_tile_bytes = snapshot
+            .retained_cpu_tile_bytes
+            .checked_sub(bytes)
+            .expect("CPU tile byte accounting");
     }
 
     fn record_prepare(&self) {
@@ -111,7 +137,7 @@ impl RenderMetrics {
         let mut snapshot = self.snapshot.lock().expect("render metrics lock");
         let previous_screen = snapshot.viewports[kind.index()].screen_px;
         if previous_screen != [0, 0] && previous_screen != info.screen_size_px {
-            snapshot.surface_reconfigurations += 1;
+            snapshot.viewport_resize_observations += 1;
         }
         let viewport_snapshot = &mut snapshot.viewports[kind.index()];
         viewport_snapshot.draws += 1;

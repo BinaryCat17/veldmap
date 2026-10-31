@@ -84,7 +84,7 @@ impl SmokeReporter {
             .unwrap_or_else(|| "null".to_owned());
         let pointer_down = context.input(|input| input.pointer.primary_down());
         let json = format!(
-            "VELDMAP_SMOKE {{\"sequence\":{},\"ready\":{},\"adapter\":{},\"backend\":{},\"software_gpu\":{},\"tile_id\":{},\"tile_uploads\":{},\"tile_upload_bytes\":{},\"retained_cpu_tile_bytes\":0,\"cache_entries\":1,\"uniform_uploads\":{},\"uniform_upload_bytes\":{},\"surface_reconfigurations\":{},\"interactions\":{},\"viewer_drags\":{},\"globe_drags\":{},\"clip_enabled\":{},\"scale_changes\":{},\"pixels_per_point\":{},\"native_pixels_per_point\":{},\"zoom_factor\":{},\"pointer\":{},\"pointer_down\":{},\"controls\":{{\"interact\":{},\"clip\":{},\"scale\":{},\"capture\":{}}},\"capture\":{{\"completed\":{},\"error\":{},\"viewer\":{},\"globe\":{}}},\"viewer\":{},\"globe\":{}}}",
+            "VELDMAP_SMOKE {{\"sequence\":{},\"ready\":{},\"adapter\":{},\"backend\":{},\"software_gpu\":{},\"tile_id\":{},\"tile_uploads\":{},\"tile_upload_bytes\":{},\"retained_cpu_tile_bytes\":{},\"cache_entries\":{},\"uniform_uploads\":{},\"uniform_upload_bytes\":{},\"viewport_resize_observations\":{},\"interactions\":{},\"viewer_drags\":{},\"globe_drags\":{},\"clip_enabled\":{},\"scale_changes\":{},\"pixels_per_point\":{},\"native_pixels_per_point\":{},\"zoom_factor\":{},\"pointer\":{},\"pointer_down\":{},\"controls\":{{\"interact\":{},\"clip\":{},\"scale\":{},\"capture\":{}}},\"capture\":{{\"completed\":{},\"error\":{},\"viewer\":{},\"globe\":{}}},\"viewer\":{},\"globe\":{}}}",
             self.sequence,
             ready,
             json_string(&self.adapter),
@@ -93,9 +93,11 @@ impl SmokeReporter {
             json_string(TILE_ID),
             metrics.tile_uploads,
             metrics.tile_upload_bytes,
+            metrics.retained_cpu_tile_bytes,
+            metrics.cache_entries,
             metrics.uniform_uploads,
             metrics.uniform_upload_bytes,
-            metrics.surface_reconfigurations,
+            metrics.viewport_resize_observations,
             ui.interactions,
             ui.drag_counts[0],
             ui.drag_counts[1],

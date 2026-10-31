@@ -9,6 +9,7 @@ pub const TILE_BYTES: u64 = TILE_DIMENSION as u64 * TILE_DIMENSION as u64 * 4;
 pub struct GpuTile {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    metrics: Arc<RenderMetrics>,
 }
 
 impl GpuTile {
@@ -33,7 +34,7 @@ impl GpuTile {
             view_formats: &[],
         });
 
-        let pixels = deterministic_pixels();
+        let pixels = TilePixels::deterministic(metrics);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -41,7 +42,7 @@ impl GpuTile {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &pixels,
+            &pixels.bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(TILE_DIMENSION * 4),
@@ -64,11 +65,43 @@ impl GpuTile {
         Arc::new(Self {
             _texture: texture,
             bind_group,
+            metrics: Arc::clone(metrics),
         })
     }
 
     pub fn bind_group(&self) -> &wgpu::BindGroup {
         &self.bind_group
+    }
+}
+
+impl Drop for GpuTile {
+    fn drop(&mut self) {
+        self.metrics.record_tile_drop();
+    }
+}
+
+struct TilePixels {
+    bytes: Vec<u8>,
+    metrics: Arc<RenderMetrics>,
+}
+
+impl TilePixels {
+    fn deterministic(metrics: &Arc<RenderMetrics>) -> Self {
+        let pixels = Self {
+            bytes: deterministic_pixels(),
+            metrics: Arc::clone(metrics),
+        };
+        pixels
+            .metrics
+            .record_cpu_tile_allocation(pixels.bytes.capacity() as u64);
+        pixels
+    }
+}
+
+impl Drop for TilePixels {
+    fn drop(&mut self) {
+        self.metrics
+            .record_cpu_tile_release(self.bytes.capacity() as u64);
     }
 }
 

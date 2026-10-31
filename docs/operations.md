@@ -36,12 +36,15 @@ and both real smoke scenarios. Native Linux CI needs the development libraries,
 ```bash
 cargo run -p veldmap --locked
 python3 scripts/render_smoke.py native
-xvfb-run -a -s "-screen 0 1600x1200x24" python3 scripts/render_smoke.py native
+VELDMAP_NATIVE_ALLOW_NONCOMPLIANT=1 python3 scripts/render_smoke.py native
+VELDMAP_NATIVE_ALLOW_SOFTWARE=1 xvfb-run -a -s "-screen 0 1600x1200x24" python3 scripts/render_smoke.py native
 ```
 
-Native rendering requests a high-performance Vulkan adapter and permits noncompliant
-drivers so Dozen can be verified. CPU adapters remain available but produce a visible
-warning. The smoke runner uses X11/XWayland and requires Python 3 and an X display.
+Native rendering requests a high-performance Vulkan adapter. CPU adapters require
+`VELDMAP_NATIVE_ALLOW_SOFTWARE=1`; noncompliant drivers such as WSL/Dozen require
+`VELDMAP_NATIVE_ALLOW_NONCOMPLIANT=1`. Both relaxations produce visible warnings.
+The smoke runner uses X11/XWayland and requires Python 3, libX11, libXtst, and an
+X display.
 
 ## Browser package and smoke
 

@@ -42,6 +42,9 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
       - run: npx --yes playwright@1.58.2 install --with-deps chromium
       - name: Native window smoke
+        env:
+          VELDMAP_NATIVE_ALLOW_NONCOMPLIANT: "1"
+          VELDMAP_NATIVE_ALLOW_SOFTWARE: "1"
         run: xvfb-run -a -s "-screen 0 1600x1200x24" python3 scripts/render_smoke.py native
       - name: Browser WebGPU smoke
         env:

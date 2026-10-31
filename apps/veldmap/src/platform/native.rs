@@ -13,10 +13,11 @@ pub fn run() -> Result<(), eframe::Error> {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = eframe::egui_wgpu::wgpu::Backends::VULKAN;
         setup.power_preference = eframe::egui_wgpu::wgpu::PowerPreference::HighPerformance;
-        setup
-            .instance_descriptor
-            .flags
-            .insert(eframe::egui_wgpu::wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
+        if std::env::var_os("VELDMAP_NATIVE_ALLOW_NONCOMPLIANT").is_some() {
+            setup.instance_descriptor.flags.insert(
+                eframe::egui_wgpu::wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
+            );
+        }
     }
     eframe::run_native(
         "VeldMap",

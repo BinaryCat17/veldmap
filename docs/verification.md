@@ -14,18 +14,22 @@ egui, and egui-wgpu `0.37.0`, unified wgpu `30.0.1`, and eframe-managed winit
 | Native on Ubuntu 24.04/WSL2 | X11/XWayland | Vulkan Dozen 26.0.1, AMD RX 5700 XT | Pass; hardware |
 | Browser on Ubuntu 24.04/WSL2 | Chrome for Testing 145.0.7632.6 | WebGPU, bundled SwiftShader | Pass; explicit software warning |
 
-Native and browser adapter requests are high-performance and hardware-first. Software
-mode is opt-in and visible in the UI, logs, and result JSON. Linux/Dozen browser
-hardware is not declared: Dozen 26.0.1 and 26.2.6 both report
-`fullDrawIndexUint32 = false`. Wayland and hardware-backed browser runs were not
-verified. Resize is not presented as device-loss recovery; no WebGL fallback is used.
+Native and browser adapter requests are high-performance and hardware-first. Native
+CPU adapters require `VELDMAP_NATIVE_ALLOW_SOFTWARE=1`; browser software smoke uses
+`VELDMAP_BROWSER_GPU=swiftshader`. WSL/Dozen requires the separate
+`VELDMAP_NATIVE_ALLOW_NONCOMPLIANT=1` opt-in. These relaxations produce visible
+warnings. Linux/Dozen browser hardware is not declared: Dozen 26.0.1 and 26.2.6 both
+report `fullDrawIndexUint32 = false`. Wayland and hardware-backed browser runs were
+not verified. Resize is not presented as device-loss recovery; no WebGL fallback is
+used.
 
-CI runs the same native and software-browser scenarios on Ubuntu 24.04/Xvfb.
+CI runs the same scenarios on Ubuntu 24.04/Xvfb with explicit native software and
+noncompliant-driver opt-ins.
 
 ## Real application scenarios
 
 ```bash
-python3 scripts/render_smoke.py native
+VELDMAP_NATIVE_ALLOW_NONCOMPLIANT=1 python3 scripts/render_smoke.py native
 VELDMAP_BROWSER_GPU=swiftshader python3 scripts/render_smoke.py browser
 ```
 
@@ -46,17 +50,19 @@ unhandled rejections, and GPU validation failures fail both runs.
 | Tile uploads / uploaded RGBA bytes | 1 / 256 | 1 / 256 |
 | Application-owned tile cache entries | 1 | 1 |
 | Retained CPU tile pixels | 0 bytes | 0 bytes |
-| Custom non-pixel uploads for full scenario | 2912 bytes | 1216 bytes |
+| Custom non-pixel uploads for full scenario | 2912 bytes | 1152 bytes |
 | Viewport resize observations | 2 | 2 |
-| Maximum action response, excluding idle | 633.1 ms | 2174.3 ms |
+| Maximum action response, excluding idle | 632.8 ms | 2027.0 ms |
 | Quiet initial and final idle intervals | 1000 ms each | 1000 ms each |
-| Total scenario time | 7289.8 ms | 8545.8 ms |
+| Total scenario time | 10036.9 ms | 10807.8 ms |
 
-Each custom callback uploads only a 16-byte transform per painted frame: 32 bytes for
-the two views. Scenario upload totals include startup and input frames; egui mesh and
-font traffic are measured separately by eframe and are not included in that figure.
-Maximum action includes the diagnostic screenshot. Idle checks require unchanged
-application draw counters; there is no application-requested periodic redraw.
+Cache entries and retained CPU bytes are live allocation gauges checked at startup and
+scenario end. Each custom callback uploads only a 16-byte transform per painted frame:
+32 bytes for the two views. Scenario upload totals include startup and input frames;
+egui mesh and font traffic are measured separately by eframe and are not included in
+that figure. Maximum action includes the diagnostic screenshot. Before each idle
+check, the runner requires two seconds without an application frame; the measured
+interval must then leave sequence and draw counters unchanged.
 
 One eframe-owned device/queue serves both geometries and ordinary widgets. There is no
 second GPU device, retained duplicate CPU tile, or per-frame CPU pixel transport.

@@ -75,14 +75,22 @@ class Scenario:
             raise SmokeFailure(f"draw counters changed during {name}")
         self.measurements[f"{name}_ms"] = round(seconds * 1000, 1)
 
-    def settle_after_startup(self):
-        deadline = time.monotonic() + 5
+    def wait_for_stable_idle(self):
+        deadline = time.monotonic() + 20
+        quiet_since = time.monotonic()
+        sequence = self.controller.latest()["sequence"]
         while time.monotonic() < deadline:
-            sequence = self.controller.latest()["sequence"]
-            self.controller.idle(0.5)
-            if self.controller.latest()["sequence"] == sequence:
+            self.controller.idle(0.1)
+            self.controller.check_alive()
+            latest_sequence = self.controller.latest()["sequence"]
+            if latest_sequence != sequence:
+                sequence = latest_sequence
+                quiet_since = time.monotonic()
+            elif time.monotonic() - quiet_since >= 2.0:
                 return
-        raise SmokeFailure("application did not become idle after startup")
+        raise SmokeFailure(
+            f"application did not remain idle for two seconds; logs: {self.controller.lines[-20:]}"
+        )
 
     def run(self):
         initial = self.wait(lambda status: status["ready"], "readiness")
@@ -96,7 +104,7 @@ class Scenario:
         if any(initial[name]["clip_modes"] & 1 == 0 for name in ("viewer", "globe")):
             raise SmokeFailure("initial clipped rendering was not observed")
         self.controller.require_backend(initial)
-        self.settle_after_startup()
+        self.wait_for_stable_idle()
         self.idle("initial_idle")
 
         self.perform(
@@ -136,7 +144,7 @@ class Scenario:
                 and status[name]["size_changes"] > previous[name]["size_changes"]
                 for name in ("viewer", "globe")
             ),
-            "surface reconfiguration",
+            "viewport resize observations",
         )
         previous_scale = self.controller.latest()["pixels_per_point"]
         self.perform(
@@ -174,9 +182,13 @@ class Scenario:
                 raise SmokeFailure(f"capture did not contain visible {name} output: {view}")
             if any(view[color] < 20 for color in ("red", "green", "blue", "yellow")):
                 raise SmokeFailure(f"capture missed fixture colors in {name}: {view}")
-        self.settle_after_startup()
+        self.wait_for_stable_idle()
         self.idle("final_idle")
         final = self.controller.latest()
+        if final["tile_uploads"] != 1 or final["tile_upload_bytes"] != 256:
+            raise SmokeFailure("scenario triggered another tile upload")
+        if final["retained_cpu_tile_bytes"] != 0 or final["cache_entries"] != 1:
+            raise SmokeFailure("tile resource residency changed during the scenario")
         return {
             "passed": True,
             "target": self.controller.name,
@@ -193,7 +205,7 @@ class Scenario:
             "cache_entries": final["cache_entries"],
             "uniform_uploads": final["uniform_uploads"],
             "uniform_upload_bytes": final["uniform_upload_bytes"],
-            "surface_reconfigurations": final["surface_reconfigurations"],
+            "viewport_resize_observations": final["viewport_resize_observations"],
             "capture": captured["capture"],
             "environment_notes": getattr(self.controller, "environment_notes", []),
             "final": final,
@@ -299,10 +311,18 @@ class NativeController:
 
     def __init__(self):
         self.log_path = LOGS / "native-smoke.log"
-        self.log_file = self.log_path.open("w", encoding="utf-8")
+        self.log_file = None
         self.lines = []
         self.latest_status = None
         self.lock = threading.Lock()
+        self.process = None
+        self.reader = None
+        self.x11 = None
+        self.window = None
+        self.closed = False
+
+    def start(self):
+        self.log_file = self.log_path.open("w", encoding="utf-8")
         env = os.environ.copy()
         env.update({"VELDMAP_SMOKE": "1", "WINIT_X11_SCALE_FACTOR": "1.25"})
         env.pop("WAYLAND_DISPLAY", None)
@@ -318,9 +338,6 @@ class NativeController:
         self.reader = threading.Thread(target=self.read_logs, daemon=True)
         self.reader.start()
         self.x11 = X11()
-        self.x11.configure()
-        self.window = None
-        self.closed = False
 
     def read_logs(self):
         for line in self.process.stdout:
@@ -411,14 +428,20 @@ class NativeController:
     def cleanup(self):
         if self.closed:
             return
-        self.process.terminate()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        self.reader.join(timeout=2)
-        self.x11.close()
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        if self.reader is not None:
+            self.reader.join(timeout=2)
+        if self.x11 is not None:
+            self.x11.close()
+        if self.log_file is not None and not self.log_file.closed:
+            self.log_file.close()
         self.closed = True
 
 
@@ -526,13 +549,24 @@ class BrowserController:
         self.latest_status = None
         self.lines = []
         self.console_issues = []
+        self.environment_notes = []
         self.shutdown_seen = False
         self.closed = False
+        self.debug_host = "127.0.0.1"
+        self.debug_port_number = None
+        self.server = None
+        self.port = None
+        self.cdp = None
+        self.process = None
+        self.log_file = None
+        self.process_log = None
+
+    def start(self):
+        self.log_file = (LOGS / "browser-smoke.log").open("w", encoding="utf-8")
         chrome = find_chrome()
         windows_chrome = os.name == "nt" or chrome.lower().endswith(".exe")
         if windows_chrome and os.name != "nt":
             raise SmokeFailure("Windows Chrome verification requires a Windows-native checkout")
-        self.debug_host = "127.0.0.1"
         self.server = self.start_server()
         self.port = self.server.server_address[1]
         self.process_log = (LOGS / "browser-process.log").open("w", encoding="utf-8")
@@ -569,7 +603,7 @@ class BrowserController:
         else:
             warning = "VELDMAP_GPU_WARNING software WebGPU was explicitly selected; no hardware GPU is in use"
             print(warning, flush=True)
-            self.lines.append(warning)
+            self.record_log(warning)
             command += [
                 "--enable-features=Vulkan",
                 "--use-angle=vulkan",
@@ -591,9 +625,8 @@ class BrowserController:
         if local_libs.exists():
             env["LD_LIBRARY_PATH"] = str(local_libs) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
         self.process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=self.process_log, stderr=subprocess.STDOUT)
-        debug_port = self.debug_port(profile)
-        self.debug_port = debug_port
-        targets = self.json(debug_port, "list")
+        self.debug_port_number = self.wait_for_debug_port(profile)
+        targets = self.json(self.debug_port_number, "list")
         page = next(target for target in targets if target["type"] == "page")
         self.cdp = Cdp(page["webSocketDebuggerUrl"], self.event)
         for domain in ("Page.enable", "Runtime.enable", "Log.enable"):
@@ -617,7 +650,7 @@ class BrowserController:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
 
-    def debug_port(self, profile):
+    def wait_for_debug_port(self, profile):
         path = profile / "DevToolsActivePort"
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -631,13 +664,19 @@ class BrowserController:
         with urlopen(f"http://{self.debug_host}:{port}/json/{path}", timeout=5) as response:
             return json.load(response)
 
+    def record_log(self, line):
+        self.lines.append(line)
+        if self.log_file is not None and not self.log_file.closed:
+            self.log_file.write(line + "\n")
+            self.log_file.flush()
+
     def event(self, message):
         method = message["method"]
         params = message.get("params", {})
         if method == "Runtime.consoleAPICalled":
             values = [arg.get("value", arg.get("description", "")) for arg in params.get("args", [])]
             line = " ".join(str(value) for value in values)
-            self.lines.append(line)
+            self.record_log(line)
             if params.get("type") == "error":
                 self.console_issues.append(line)
             if line.startswith(MARKER):
@@ -645,13 +684,15 @@ class BrowserController:
             if line == "VELDMAP_SHUTDOWN":
                 self.shutdown_seen = True
         elif method == "Runtime.exceptionThrown":
-            self.console_issues.append(json.dumps(params))
-            self.lines.append(json.dumps(params))
+            line = json.dumps(params)
+            self.console_issues.append(line)
+            self.record_log(line)
         elif method == "Log.entryAdded":
             entry = params.get("entry", {})
-            self.lines.append(entry.get("text", ""))
+            line = entry.get("text", "")
+            self.record_log(line)
             if entry.get("level") == "error":
-                self.console_issues.append(entry.get("text", ""))
+                self.console_issues.append(line)
 
     def latest(self):
         return self.latest_status.copy() if self.latest_status else None
@@ -721,7 +762,7 @@ class BrowserController:
         deadline = time.monotonic() + 5
         while not self.shutdown_seen and time.monotonic() < deadline:
             self.cdp.pump(0.05)
-        version = self.json(self.debug_port, "version")
+        version = self.json(self.debug_port_number, "version")
         browser = Cdp(version["webSocketDebuggerUrl"], self.event)
         try:
             browser.call("Browser.close")
@@ -729,28 +770,35 @@ class BrowserController:
             pass
         self.process.wait(timeout=15)
         browser.socket.close()
-        self.cdp.socket.close()
-        self.server.shutdown()
-        self.server.server_close()
-        self.process_log.close()
+        self.close_resources()
         self.closed = True
         if not self.shutdown_seen:
             raise SmokeFailure("browser application shutdown was not observed")
         process_lines = (LOGS / "browser-process.log").read_text(encoding="utf-8", errors="replace").splitlines()
-        self.environment_notes = check_browser_logs(self.lines + self.console_issues, process_lines)
+        self.environment_notes = check_browser_logs(self.lines, process_lines)
+
+    def close_resources(self):
+        if self.cdp is not None:
+            self.cdp.socket.close()
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.process_log is not None and not self.process_log.closed:
+            self.process_log.close()
+        if self.log_file is not None and not self.log_file.closed:
+            self.log_file.close()
 
     def cleanup(self):
         if self.closed:
             return
-        self.process.terminate()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        self.server.shutdown()
-        self.server.server_close()
-        self.process_log.close()
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.close_resources()
         self.closed = True
 
 
@@ -891,24 +939,56 @@ def build(target):
     ], cwd=ROOT, check=True)
 
 
+def remove_stale_artifacts(target):
+    names = {
+        "native": ("native-smoke.log", "native-smoke-result.json", "native-smoke.ppm"),
+        "browser": (
+            "browser-smoke.log",
+            "browser-smoke-result.json",
+            "browser-smoke.png",
+            "browser-process.log",
+        ),
+    }[target]
+    for name in names:
+        (LOGS / name).unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("target", choices=("native", "browser"))
     parser.add_argument("--no-build", action="store_true")
     args = parser.parse_args()
     LOGS.mkdir(parents=True, exist_ok=True)
+    remove_stale_artifacts(args.target)
     if not args.no_build:
         build(args.target)
     controller = NativeController() if args.target == "native" else BrowserController()
+    scenario = None
     result = None
+    path = LOGS / f"{args.target}-smoke-result.json"
     try:
-        result = Scenario(controller).run()
+        controller.start()
+        scenario = Scenario(controller)
+        result = scenario.run()
         controller.close()
         result["log_issues"] = []
+    except Exception as error:
+        result = {
+            "passed": False,
+            "target": args.target,
+            "error": f"{type(error).__name__}: {error}",
+            "final": controller.latest(),
+            "environment_notes": getattr(controller, "environment_notes", []),
+        }
+        if scenario is not None:
+            result["scenario_ms"] = round((time.monotonic() - scenario.started) * 1000, 1)
+            result["measurements"] = scenario.measurements
+        raise
     finally:
-        controller.cleanup()
-    path = LOGS / f"{args.target}-smoke-result.json"
-    path.write_text(json.dumps(result, indent=2) + "\n")
+        try:
+            controller.cleanup()
+        finally:
+            path.write_text(json.dumps(result, indent=2) + "\n")
     print(f"VELDMAP_SMOKE_PASS {path.relative_to(ROOT)}")
 
 
