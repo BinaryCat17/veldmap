@@ -3,9 +3,9 @@
 
 use serde_json::{Value, json};
 
-use super::super::geodesic::ring_signed_area_m2;
-use super::super::shapes::{GeoPoint, Polygon, dedup_geo_ring};
 use super::model::{GeoJsonFeatureCollection, GeoJsonGeometry, extract_feature_name};
+use crate::geo::geodesic::ring_signed_area_m2;
+use crate::geo::shapes::{GeoPoint, Polygon, dedup_geo_ring};
 
 /// Export a [`GeoJsonFeatureCollection`] as pretty-printed RFC 7946 GeoJSON
 /// (`[lon, lat]` WGS84 coordinates, closed linear rings, exterior rings

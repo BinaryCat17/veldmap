@@ -6,7 +6,6 @@
 //! a strictly acyclic dependency graph.
 
 use glam::DVec3;
-use serde::{Deserialize, Serialize};
 
 use super::super::geodesy::{Ellipsoid, Geodetic, WGS84};
 
@@ -211,8 +210,7 @@ impl DatumWarning {
 }
 
 /// Supported linear coordinate units for projected coordinate systems.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LinearUnit {
     #[default]
     Metre,

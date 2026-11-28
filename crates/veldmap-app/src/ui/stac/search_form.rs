@@ -4,10 +4,13 @@
 
 use eframe::egui;
 
-use crate::stac::{StacCatalogPreset, StacSearchRequest, StacSortOption, StacViewSnapshot};
+use crate::stac::{
+    StacCatalogPreset, StacSearchRequest, StacSortOption, StacViewSnapshot,
+    rolling_days_utc_interval,
+};
 use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
-use super::{StacUiAction, StacUiState, rolling_days_utc_interval};
+use super::{StacUiAction, StacUiState};
 
 fn selected_preset_label(preset: StacCatalogPreset, stac: &StacViewSnapshot<'_>) -> String {
     match preset {

@@ -9,7 +9,8 @@ use veldmap_core::tile::SourceId;
 use wgpu::util::DeviceExt;
 
 use crate::colormap::{
-    CategoricalPaletteId, ColormapId, categorical_lut_linear, scientific_lut_linear,
+    CategoricalPaletteId, ColormapId, PALETTE_LUT_LEN, categorical_lut_linear,
+    scientific_lut_linear,
 };
 
 use super::snapshot::DrawOverlayTrack;
@@ -63,16 +64,58 @@ impl CachedPalette {
     }
 }
 
+fn create_lut_resources(
+    device: &wgpu::Device,
+    palette_layout: &wgpu::BindGroupLayout,
+    entries: [[f32; 4]; PALETTE_LUT_LEN],
+    label: &str,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let uniform = PaletteUniform { entries };
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::bytes_of(&uniform),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: palette_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    (buffer, bind_group)
+}
+
 /// Lazily populated cache of GPU palette LUT uniform bind groups with
-/// `Weak`-guarded automatic sweeping for source-specific TIFF `ColorMap` tables.
-#[derive(Default)]
+/// `Weak`-guarded automatic sweeping for source-specific TIFF `ColorMap` tables,
+/// plus an immutable dummy `@group(2)` bind group for RGB-only composite passes.
 pub(super) struct PaletteCache {
     entries: HashMap<PaletteKey, CachedPalette>,
+    _dummy_buffer: wgpu::Buffer,
+    dummy_bind_group: wgpu::BindGroup,
 }
 
 impl PaletteCache {
-    pub(super) fn new() -> Self {
-        Self::default()
+    pub(super) fn new(device: &wgpu::Device, palette_layout: &wgpu::BindGroupLayout) -> Self {
+        let (_dummy_buffer, dummy_bind_group) = create_lut_resources(
+            device,
+            palette_layout,
+            [[0.0; 4]; PALETTE_LUT_LEN],
+            "overlay dummy palette LUT",
+        );
+        Self {
+            entries: HashMap::new(),
+            _dummy_buffer,
+            dummy_bind_group,
+        }
+    }
+
+    /// Return the immutable dummy palette LUT bind group for passes that bind
+    /// `@group(2)` by pipeline layout contract without sampling the LUT
+    /// (e.g. dual-epoch RGB cross-fade).
+    pub(super) fn dummy_bind_group(&self) -> &wgpu::BindGroup {
+        &self.dummy_bind_group
     }
 
     /// Drop custom TIFF `ColorMap` palette entries whose owning source dropped.
@@ -151,24 +194,11 @@ impl PaletteCache {
         device: &wgpu::Device,
         palette_layout: &wgpu::BindGroupLayout,
         key: PaletteKey,
-        entries: [[f32; 4]; 256],
+        entries: [[f32; 4]; PALETTE_LUT_LEN],
         custom_weak: Option<Weak<[[u8; 4]]>>,
         label: &str,
     ) {
-        let uniform = PaletteUniform { entries };
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::bytes_of(&uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: palette_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
+        let (buffer, bind_group) = create_lut_resources(device, palette_layout, entries, label);
         self.entries.insert(
             key,
             CachedPalette {

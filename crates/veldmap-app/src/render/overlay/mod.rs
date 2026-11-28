@@ -6,6 +6,8 @@
 
 mod band_math;
 mod mesh;
+mod scratch_epoch;
+mod temporal;
 
 use std::sync::Arc;
 
@@ -28,15 +30,19 @@ use super::uniforms::{
     UniformSlot,
 };
 
-pub(super) use band_math::BandMathPassCtx;
 use band_math::{
-    CompositeDrawSpec, PreparedBandMath, PreparedTemporalCrossFade, PreparedTemporalDiff,
-    mrt_tiles_for_bands, push_band_math_uniforms, push_temporal_cross_fade_uniforms,
-    push_temporal_diff_uniforms, record_composite_draw, record_scratch_passes,
-    record_temporal_cross_fade_scratch_passes, record_temporal_diff_scratch_passes,
+    CompositeDrawSpec, PreparedBandMath, push_band_math_uniforms, record_composite_draw,
+    record_scratch_passes,
 };
 use mesh::OverlayMeshPool;
 pub(super) use mesh::OverlayVertex;
+pub(super) use scratch_epoch::BandMathPassCtx;
+use scratch_epoch::{BandMathUniformCtx, mrt_tiles_for_bands};
+use temporal::{
+    PreparedTemporalCrossFade, PreparedTemporalDiff, push_temporal_cross_fade_uniforms,
+    push_temporal_diff_uniforms, record_temporal_cross_fade_scratch_passes,
+    record_temporal_diff_scratch_passes,
+};
 
 type TileTextureLookup =
     for<'a, 'b> fn(&'a TileBindGroupCache, &'b Arc<GpuTile>) -> Option<&'a wgpu::BindGroup>;
@@ -197,10 +203,10 @@ pub(super) struct OverlayRenderer {
 }
 
 impl OverlayRenderer {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(device: &wgpu::Device, palette_layout: &wgpu::BindGroupLayout) -> Self {
         Self {
             meshes: OverlayMeshPool::new(),
-            palettes: PaletteCache::new(),
+            palettes: PaletteCache::new(device, palette_layout),
             layer_mrt_flags: Vec::new(),
             prepared_layers: Vec::new(),
         }
@@ -407,55 +413,48 @@ impl OverlayRenderer {
                         );
                     }
                 }
-                DrawOverlayContent::TemporalCrossFade(cf) => {
-                    self.palettes.ensure_colormap(
-                        device,
-                        palette_layout,
-                        crate::colormap::ColormapId::Viridis,
-                    );
-                    match &cf.source {
-                        DrawTemporalCrossFadeSource::BandMathRgb {
-                            scl_mask_enabled,
-                            epoch_a,
-                            epoch_b,
-                            ..
-                        } => {
-                            let (mrt_a, mrt_b) = self.layer_mrt_flags[layer_idx];
-                            if epoch_a.bands.len() >= 3 {
-                                self.ensure_band_epoch_resources(
-                                    device,
-                                    bind_groups,
-                                    &epoch_a.bands[..3],
-                                    epoch_a.scl.as_ref(),
-                                    *scl_mask_enabled,
-                                    mrt_a,
-                                );
-                            }
-                            if epoch_b.bands.len() >= 3 {
-                                self.ensure_band_epoch_resources(
-                                    device,
-                                    bind_groups,
-                                    &epoch_b.bands[..3],
-                                    epoch_b.scl.as_ref(),
-                                    *scl_mask_enabled,
-                                    mrt_b,
-                                );
-                            }
-                        }
-                        DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
-                            self.ensure_patch_set_resources(
+                DrawOverlayContent::TemporalCrossFade(cf) => match &cf.source {
+                    DrawTemporalCrossFadeSource::BandMathRgb {
+                        scl_mask_enabled,
+                        epoch_a,
+                        epoch_b,
+                        ..
+                    } => {
+                        let (mrt_a, mrt_b) = self.layer_mrt_flags[layer_idx];
+                        if epoch_a.bands.len() >= 3 {
+                            self.ensure_band_epoch_resources(
                                 device,
                                 bind_groups,
-                                epoch_a.warp_patch_set(),
+                                &epoch_a.bands[..3],
+                                epoch_a.scl.as_ref(),
+                                *scl_mask_enabled,
+                                mrt_a,
                             );
-                            self.ensure_patch_set_resources(
+                        }
+                        if epoch_b.bands.len() >= 3 {
+                            self.ensure_band_epoch_resources(
                                 device,
                                 bind_groups,
-                                epoch_b.warp_patch_set(),
+                                &epoch_b.bands[..3],
+                                epoch_b.scl.as_ref(),
+                                *scl_mask_enabled,
+                                mrt_b,
                             );
                         }
                     }
-                }
+                    DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
+                        self.ensure_patch_set_resources(
+                            device,
+                            bind_groups,
+                            epoch_a.warp_patch_set(),
+                        );
+                        self.ensure_patch_set_resources(
+                            device,
+                            bind_groups,
+                            epoch_b.warp_patch_set(),
+                        );
+                    }
+                },
             }
         }
 
@@ -476,7 +475,7 @@ impl OverlayRenderer {
         swipe: Option<ResolvedSwipe>,
     ) {
         self.prepared_layers.clear();
-        let uniform_ctx = band_math::BandMathUniformCtx {
+        let uniform_ctx = BandMathUniformCtx {
             meshes: &self.meshes,
             snapshot,
             eye,
@@ -589,7 +588,12 @@ impl OverlayRenderer {
                         .layer_mrt_flags
                         .get(layer_idx)
                         .copied()
-                        .unwrap_or((false, false));
+                        .unwrap_or_else(|| match &cf.source {
+                            DrawTemporalCrossFadeSource::BandMathRgb {
+                                epoch_a, epoch_b, ..
+                            } => (epoch_a.can_use_mrt_for(3), epoch_b.can_use_mrt_for(3)),
+                            DrawTemporalCrossFadeSource::DirectDisplay { .. } => (false, false),
+                        });
                     let prepared = push_temporal_cross_fade_uniforms(
                         &uniform_ctx,
                         arena,
@@ -718,7 +722,7 @@ impl OverlayRenderer {
                 CompositeDrawSpec {
                     scissor: prepared.scissor,
                     composite_offset: prepared.composite_offset,
-                    colormap: prepared.colormap,
+                    colormap: Some(prepared.colormap),
                     use_rgba_scratch: false,
                     viewport: [full_width, full_height],
                 },
@@ -730,7 +734,7 @@ impl OverlayRenderer {
                 CompositeDrawSpec {
                     scissor: prepared.scissor,
                     composite_offset: prepared.composite_offset,
-                    colormap: prepared.colormap,
+                    colormap: Some(prepared.colormap),
                     use_rgba_scratch: false,
                     viewport: [full_width, full_height],
                 },
@@ -742,7 +746,7 @@ impl OverlayRenderer {
                 CompositeDrawSpec {
                     scissor: prepared.scissor,
                     composite_offset: prepared.composite_offset,
-                    colormap: crate::colormap::ColormapId::Viridis,
+                    colormap: None,
                     use_rgba_scratch: true,
                     viewport: [full_width, full_height],
                 },

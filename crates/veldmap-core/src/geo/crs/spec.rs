@@ -4,14 +4,12 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use super::datum::{
     Datum, DatumWarning, LinearUnit, PULKOVO_1942, WGS84_DATUM, known_geographic_epsg,
 };
 use super::error::CrsError;
 use super::proj4::{Proj4Projection, trim_crs_text};
-use super::projection::{Projection, System};
+use super::projection::{MSK61_ZONE_1, Projection, System};
 
 /// Parse an `EPSG:<code>`, `epsg:<code>`, or bare numeric EPSG shorthand.
 pub(super) fn parse_epsg_shorthand(trimmed: &str) -> Option<u32> {
@@ -106,15 +104,6 @@ impl CrsSpec {
         )?))
     }
 
-    /// Parse a PROJ.4 string (or `EPSG:<code>` shorthand).
-    pub fn from_user_string(input: &str) -> Result<Self, CrsError> {
-        let trimmed = trim_crs_text(input);
-        if let Some(code) = parse_epsg_shorthand(trimmed) {
-            return Self::from_epsg(code);
-        }
-        Self::from_proj_string_labeled(trimmed, None)
-    }
-
     /// Parse a CRS string that may be WKT1/WKT2, a PROJ.4 string, or an
     /// `EPSG:<code>` shorthand, returning both the resolved [`CrsSpec`] and
     /// which syntax matched ([`CrsTextKind`]).
@@ -173,8 +162,7 @@ impl CrsSpec {
 }
 
 /// Datum preset choice for custom Transverse Mercator definitions (e.g., MSK-xx).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DatumPreset {
     #[default]
     Wgs84,
@@ -199,10 +187,9 @@ impl DatumPreset {
 
 /// User-configurable Transverse Mercator projection parameters (unlocking all
 /// regional MSK-xx zones, custom survey grids, and GeoTIFF user-defined TM).
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct CustomTmParams {
     pub name: String,
-    #[serde(default)]
     pub datum: DatumPreset,
     pub central_meridian_deg: f64,
     pub origin_lat_deg: f64,
@@ -217,11 +204,11 @@ impl Default for CustomTmParams {
         Self {
             name: "Custom Transverse Mercator".to_string(),
             datum: DatumPreset::Pulkovo1942,
-            central_meridian_deg: 37.983_333_333_33,
-            origin_lat_deg: 0.0,
-            scale: 1.0,
-            false_easting_m: 1_300_000.0,
-            false_northing_m: -4_811_057.628,
+            central_meridian_deg: MSK61_ZONE_1.central_meridian_deg,
+            origin_lat_deg: MSK61_ZONE_1.origin_lat_deg,
+            scale: MSK61_ZONE_1.scale,
+            false_easting_m: MSK61_ZONE_1.false_easting_m,
+            false_northing_m: MSK61_ZONE_1.false_northing_m,
             unit: LinearUnit::Metre,
         }
     }

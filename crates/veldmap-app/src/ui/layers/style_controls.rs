@@ -106,6 +106,16 @@ pub(super) fn show_scientific_controls(
     sci: &ScientificSummary,
     actions: &mut Vec<LayerUiAction>,
 ) {
+    show_scientific_controls_with(ui, layer_id, sci, actions, OverlayEdit::SingleRaster);
+}
+
+pub(super) fn show_scientific_controls_with(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    sci: &ScientificSummary,
+    actions: &mut Vec<LayerUiAction>,
+    mut wrap_edit: impl FnMut(SingleRasterEdit) -> OverlayEdit,
+) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Stretch").small());
         let mut preset = sci.preset;
@@ -117,7 +127,7 @@ pub(super) fn show_scientific_controls(
                     if ui.selectable_value(&mut preset, opt, opt.label()).clicked() {
                         actions.push(LayerUiAction::edit_raster(
                             layer_id,
-                            OverlayEdit::SingleRaster(SingleRasterEdit::StretchPreset(opt)),
+                            wrap_edit(SingleRasterEdit::StretchPreset(opt)),
                         ));
                     }
                 }
@@ -132,7 +142,7 @@ pub(super) fn show_scientific_controls(
         |colormap, invert| {
             actions.push(LayerUiAction::edit_raster(
                 layer_id,
-                OverlayEdit::SingleRaster(SingleRasterEdit::Colormap { colormap, invert }),
+                wrap_edit(SingleRasterEdit::Colormap { colormap, invert }),
             ));
         },
     );
@@ -142,12 +152,12 @@ pub(super) fn show_scientific_controls(
     {
         actions.push(LayerUiAction::edit_raster_drag(
             layer_id,
-            OverlayEdit::SingleRaster(SingleRasterEdit::StretchRange { min, max }),
+            wrap_edit(SingleRasterEdit::StretchRange { min, max }),
             commit,
         ));
     }
 
-    paint_interactive_histogram(ui, layer_id, sci, actions);
+    paint_interactive_histogram(ui, layer_id, sci, actions, wrap_edit);
 }
 
 pub(super) fn show_categorical_controls(
@@ -155,6 +165,16 @@ pub(super) fn show_categorical_controls(
     layer_id: LayerId,
     cat: CategoricalSummary,
     actions: &mut Vec<LayerUiAction>,
+) {
+    show_categorical_controls_with(ui, layer_id, cat, actions, OverlayEdit::SingleRaster);
+}
+
+pub(super) fn show_categorical_controls_with(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    cat: CategoricalSummary,
+    actions: &mut Vec<LayerUiAction>,
+    mut wrap_edit: impl FnMut(SingleRasterEdit) -> OverlayEdit,
 ) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Palette").small());
@@ -170,7 +190,7 @@ pub(super) fn show_categorical_controls(
                     if ui.selectable_value(&mut pal, opt, opt.label()).clicked() {
                         actions.push(LayerUiAction::edit_raster(
                             layer_id,
-                            OverlayEdit::SingleRaster(SingleRasterEdit::CategoricalPalette(opt)),
+                            wrap_edit(SingleRasterEdit::CategoricalPalette(opt)),
                         ));
                     }
                 }

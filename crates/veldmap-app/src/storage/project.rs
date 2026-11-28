@@ -7,10 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use veldmap_storage::{StorageError, read_json_limited, write_json_durable};
 
-use super::layers::SavedTimelineEpochSource;
 use super::session::{
-    CameraBookmark, SESSION_SCHEMA_VERSION, SavedBandAssetSource, SavedCameraPose, SavedLayerEntry,
-    SavedSwipeState, SavedVectorEntry, WorkspaceFieldsMut, normalize_workspace_fields,
+    CameraBookmark, SESSION_SCHEMA_VERSION, SavedCameraPose, SavedLayerEntry, SavedSwipeState,
+    SavedVectorEntry, WorkspaceFieldsMut, normalize_workspace_fields,
 };
 
 /// File suffix identifying portable VeldMap project files.
@@ -155,42 +154,9 @@ pub(crate) fn resolve_project_path(base_dir: &Path, stored: &Path) -> PathBuf {
 
 fn map_layer_paths(layers: &mut [SavedLayerEntry], mut f: impl FnMut(&Path) -> PathBuf) {
     for layer in layers {
-        match layer {
-            SavedLayerEntry::LocalRaster(e) => {
-                e.path = f(&e.path);
-            }
-            SavedLayerEntry::RemoteCog(_) => {}
-            SavedLayerEntry::BandMath(e) => {
-                for band in &mut e.bands {
-                    if let SavedBandAssetSource::Local { path, .. } = band {
-                        *path = f(path);
-                    }
-                }
-                if let Some(SavedBandAssetSource::Local { path, .. }) = &mut e.scl {
-                    *path = f(path);
-                }
-            }
-            SavedLayerEntry::Timeline(e) => {
-                for epoch in &mut e.epochs {
-                    match &mut epoch.source {
-                        SavedTimelineEpochSource::LocalSingle { path, .. } => {
-                            *path = f(path);
-                        }
-                        SavedTimelineEpochSource::RemoteSingle { .. } => {}
-                        SavedTimelineEpochSource::BandMath { bands, scl } => {
-                            for band in bands {
-                                if let SavedBandAssetSource::Local { path, .. } = band {
-                                    *path = f(path);
-                                }
-                            }
-                            if let Some(SavedBandAssetSource::Local { path, .. }) = scl {
-                                *path = f(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        layer.visit_local_paths_mut(|path| {
+            *path = f(path);
+        });
     }
 }
 

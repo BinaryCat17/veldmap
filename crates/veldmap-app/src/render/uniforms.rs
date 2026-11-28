@@ -4,7 +4,57 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::band_math::BandMathFormula;
 use crate::colormap::PALETTE_LUT_LEN;
+
+/// Typed numeric shader mode ID shared across [`BandMathReduceUniform`],
+/// [`BandMathCompositeUniform`], `band_math_reduce.wgsl`, and
+/// `band_math_composite.wgsl`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompositeShaderMode {
+    /// Normalized difference `(A - B) / (A + B)`.
+    NormalizedDiff = 0,
+    /// Physical difference `A - B`.
+    Difference = 1,
+    /// Physical ratio `A / B`.
+    Ratio = 2,
+    /// 3-band physical RGB composite (also used with `blend: None` to bake Epoch A).
+    RgbComposite = 3,
+    /// Single-band scientific/SAR passthrough (`A`).
+    SingleBandPassthrough = 4,
+    /// Dual-epoch Band Math RGB cross-fade (`rgba0` vs live Epoch B `band0..2 + mask`).
+    BandMathRgbCrossFade = 5,
+    /// Dual-epoch Direct Display RGB cross-fade (`rgba0` vs `rgba1`).
+    DirectDisplayCrossFade = 6,
+}
+
+impl CompositeShaderMode {
+    pub(super) const fn from_formula(formula: BandMathFormula) -> Self {
+        match formula {
+            BandMathFormula::NormalizedDiff => Self::NormalizedDiff,
+            BandMathFormula::Difference => Self::Difference,
+            BandMathFormula::Ratio => Self::Ratio,
+            BandMathFormula::RgbComposite => Self::RgbComposite,
+        }
+    }
+
+    pub(super) const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+const _: () = {
+    assert!(
+        CompositeShaderMode::NormalizedDiff.as_u32()
+            == BandMathFormula::NormalizedDiff.shader_mode()
+    );
+    assert!(CompositeShaderMode::Difference.as_u32() == BandMathFormula::Difference.shader_mode());
+    assert!(CompositeShaderMode::Ratio.as_u32() == BandMathFormula::Ratio.shader_mode());
+    assert!(
+        CompositeShaderMode::RgbComposite.as_u32() == BandMathFormula::RgbComposite.shader_mode()
+    );
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

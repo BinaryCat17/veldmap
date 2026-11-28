@@ -44,6 +44,13 @@ fn count_rows(cache: &TileDiskCache, table: &str) -> i64 {
         .expect("count rows")
 }
 
+fn sqlite_file_bytes(db_path: &Path) -> u64 {
+    let main = std::fs::metadata(db_path).map_or(0, |m| m.len());
+    let wal =
+        std::fs::metadata(crate::paths::append_path_suffix(db_path, "-wal")).map_or(0, |m| m.len());
+    main.saturating_add(wal)
+}
+
 #[test]
 fn validates_source_keys_and_enforces_lru_eviction_with_headroom() {
     assert!(valid_source_key("nasa-gibs_blue_marble.v1"));
@@ -129,16 +136,16 @@ fn recovers_from_corrupt_sqlite_file_and_persists_across_reopen() {
     for i in 0..8u32 {
         put_image(&reopened, &key("gibs", 4, i, 0), &vec![0xAB; 16 * 1024]).expect("put chunk");
     }
-    let before_clear = reopened.stats().expect("stats before clear").file_bytes;
+    let before_clear = sqlite_file_bytes(&db_path);
     reopened.clear().expect("clear");
     let after_clear = reopened.stats().expect("stats after clear");
+    let after_clear_bytes = sqlite_file_bytes(&db_path);
     assert_eq!(after_clear.tile_count, 0);
     assert_eq!(after_clear.payload_bytes, 0);
     assert_eq!(count_rows(&reopened, "tile_blobs"), 0);
     assert!(
-        after_clear.file_bytes < before_clear,
-        "clear() should reclaim space (before={before_clear}, after={})",
-        after_clear.file_bytes
+        after_clear_bytes < before_clear,
+        "clear() should reclaim space (before={before_clear}, after={after_clear_bytes})"
     );
 
     // 4. Reopening an over-budget cache enforces `max_bytes` while keeping `write_generation == 0`.

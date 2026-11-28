@@ -127,7 +127,7 @@ impl GlobeRenderer {
     ) -> Self {
         let pipelines = GlobePipelines::new(device, target_format, shared_bind_groups);
         let meshes = TileMeshCache::new(device);
-        let overlay = OverlayRenderer::new();
+        let overlay = OverlayRenderer::new(device, &pipelines.layouts.palette_uniform_layout);
         let vector = VectorRenderer::new();
         let viewport = ViewportState::new(device, target_format, &pipelines);
 

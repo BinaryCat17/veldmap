@@ -8,6 +8,7 @@ mod geokeys;
 use veldmap_core::geo::CrsSpec;
 
 use crate::pipeline::{GeoPlacement, GeoTie, PlacementCrs, is_valid_lat_lon};
+use crate::sidecar::{SidecarGeoref, missing_prj_trouble};
 
 use crs::{build_user_defined_projected_crs, resolve_geographic_crs};
 use geokeys::{
@@ -82,6 +83,45 @@ pub(super) fn parse_georef(tags: &RawGeoTiffTags, width: u32, height: u32) -> Pa
         geographic_crs,
         trouble,
     }
+}
+
+/// Merge parsed embedded GeoTIFF georeferencing with optional external
+/// world-file/`.prj` sidecar data when no embedded placement or tie-point grid
+/// was resolved.
+pub(super) fn merge_georef_with_sidecar(
+    placement: Option<GeoPlacement>,
+    ties_empty: bool,
+    embedded_affine: Option<[f64; 6]>,
+    trouble: Option<String>,
+    sidecar: Option<SidecarGeoref>,
+) -> (Option<GeoPlacement>, Option<String>) {
+    if placement.is_some() || !ties_empty {
+        return (placement, trouble);
+    }
+    let Some(sc) = sidecar else {
+        let fallback_placement = embedded_affine.map(|affine| GeoPlacement { crs: None, affine });
+        return (fallback_placement, trouble);
+    };
+    let Some(affine) = sc.affine.or(embedded_affine) else {
+        return (None, trouble);
+    };
+    let has_crs = sc.crs.is_some();
+    let merged_placement = Some(GeoPlacement {
+        crs: sc
+            .crs
+            .map(|crs| PlacementCrs::Resolved { crs, warning: None }),
+        affine,
+    });
+    let merged_trouble = if has_crs {
+        None
+    } else {
+        trouble.or_else(|| {
+            Some(missing_prj_trouble(
+                "TIFF has pixel affine / world file (.tfw/.wld)",
+            ))
+        })
+    };
+    (merged_placement, merged_trouble)
 }
 
 fn usable_step(scale: &[f64]) -> bool {

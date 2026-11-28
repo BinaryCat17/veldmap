@@ -48,22 +48,8 @@ fn srgb_to_linear_channel(c: f32) -> f32 {
     return select(s / 12.92, pow((s + 0.055) / 1.055, 2.4), s > 0.04045);
 }
 
-fn is_scl_masked(px: vec2<i32>) -> bool {
-    if params.scl_mask_enabled == 0u {
-        return false;
-    }
-    let mdims = vec2<i32>(textureDimensions(mask_tex, 0));
-    if px.x >= 0 && px.y >= 0 && px.x < mdims.x && px.y < mdims.y {
-        let scl_class = textureLoad(mask_tex, px, 0).r;
-        if scl_class < 32u && ((params.scl_mask_bits & (1u << scl_class)) != 0u) {
-            return true;
-        }
-    }
-    return false;
-}
-
 fn stretch_band_rgb_linear(px: vec2<i32>) -> vec4<f32> {
-    if is_scl_masked(px) {
+    if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     let r = textureLoad(band0_tex, px, 0).r;
@@ -163,7 +149,7 @@ fn fs_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32
         return vec4<f32>(c.rgb, alpha);
     }
 
-    if is_scl_masked(px) {
+    if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {
         discard;
     }
 

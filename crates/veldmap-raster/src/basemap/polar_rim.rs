@@ -18,13 +18,11 @@ use crate::RasterError;
 use crate::color::{linear_to_srgb_lut, linear_to_srgb_u8, srgb_to_linear_lut};
 use crate::mipmap::generate_tile_mipmaps;
 
+use super::{render_basemap_rgba8_tile, tile_out_of_range, validate_basemap_tile_dim};
+
 /// Longitudinal resolution of the `±85.05112878°` polar rim ring (`2048` bins
 /// ≈ `0.176°` / `~1.6 km` along the polar cap perimeter).
 pub const POLAR_RIM_BINS: usize = 2048;
-
-/// Maximum single polar cap tile dimension accepted by
-/// [`render_harmonic_polar_cap_with_mipmaps`].
-const MAX_POLAR_TILE_DIM: u32 = 2048;
 
 /// Precomputed 1D wrap-around linear-light mip pyramid around the `±85.05112878°`
 /// polar cap boundary ring.
@@ -223,72 +221,35 @@ pub fn render_harmonic_polar_cap_with_mipmaps(
     max_polar_level: u8,
     rim: &PolarRimPyramid,
 ) -> Result<DecodedTile, RasterError> {
-    if tile_px == 0 || tile_px > MAX_POLAR_TILE_DIM {
-        return Err(RasterError::InvalidDimensions {
-            width: tile_px,
-            height: tile_px,
-        });
-    }
+    validate_basemap_tile_dim(tile_px)?;
     let PlanetaryScheme::PolarCap { north } = id.scheme else {
-        return Err(RasterError::TileOutOfRange {
-            scheme: id.scheme.into_tile_scheme(),
-            level: id.level,
-            x: id.x,
-            y: id.y,
-        });
+        return Err(tile_out_of_range(id));
     };
-    if id.level > max_polar_level {
-        return Err(RasterError::TileOutOfRange {
-            scheme: id.scheme.into_tile_scheme(),
-            level: id.level,
-            x: id.x,
-            y: id.y,
-        });
-    }
-    let (cols, _) = id.checked_grid_dims().ok_or(RasterError::TileOutOfRange {
-        scheme: id.scheme.into_tile_scheme(),
-        level: id.level,
-        x: id.x,
-        y: id.y,
-    })?;
 
-    let tile_usize = tile_px as usize;
-    let total_bytes = tile_usize
-        .checked_mul(tile_usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or(RasterError::InvalidDimensions {
-            width: tile_px,
-            height: tile_px,
-        })?;
-    let mut data = vec![0u8; total_bytes];
+    let mut tile = render_basemap_rgba8_tile(id, tile_px, max_polar_level, |cols, _, data| {
+        let tile_usize = tile_px as usize;
+        let (u0, u1, v0, v1) = polar_cap_uv_bounds(id.x, id.y, cols);
+        let tile_f = f64::from(tile_px);
+        let to_srgb = linear_to_srgb_lut();
 
-    let (u0, u1, v0, v1) = polar_cap_uv_bounds(id.x, id.y, cols);
-    let tile_f = f64::from(tile_px);
-    let to_srgb = linear_to_srgb_lut();
-
-    for py in 0..tile_usize {
-        let t = (py as f64 + 0.5) / tile_f;
-        let v = v0 + (v1 - v0) * t;
-        let row_off = py * tile_usize * 4;
-        for px in 0..tile_usize {
-            let s = (px as f64 + 0.5) / tile_f;
-            let u = u0 + (u1 - u0) * s;
-            let (_, lon_deg, dx, dy) = polar_cap_point(north, u, v);
-            let rho = dx.hypot(dy).min(1.0);
-            let lin = rim.sample_harmonic(lon_deg, rho);
-            let off = row_off + px * 4;
-            data[off] = linear_to_srgb_u8(lin[0], to_srgb);
-            data[off + 1] = linear_to_srgb_u8(lin[1], to_srgb);
-            data[off + 2] = linear_to_srgb_u8(lin[2], to_srgb);
-            data[off + 3] = 255;
+        for py in 0..tile_usize {
+            let t = (py as f64 + 0.5) / tile_f;
+            let v = v0 + (v1 - v0) * t;
+            let row_off = py * tile_usize * 4;
+            for px in 0..tile_usize {
+                let s = (px as f64 + 0.5) / tile_f;
+                let u = u0 + (u1 - u0) * s;
+                let (_, lon_deg, dx, dy) = polar_cap_point(north, u, v);
+                let rho = dx.hypot(dy).min(1.0);
+                let lin = rim.sample_harmonic(lon_deg, rho);
+                let off = row_off + px * 4;
+                data[off] = linear_to_srgb_u8(lin[0], to_srgb);
+                data[off + 1] = linear_to_srgb_u8(lin[1], to_srgb);
+                data[off + 2] = linear_to_srgb_u8(lin[2], to_srgb);
+                data[off + 3] = 255;
+            }
         }
-    }
-
-    let mut tile = DecodedTile::try_new(tile_px, tile_px, PixelFormat::Rgba8UnormSrgb, data)
-        .map_err(|_| RasterError::InvalidDimensions {
-            width: tile_px,
-            height: tile_px,
-        })?;
+    })?;
     generate_tile_mipmaps(&mut tile);
     Ok(tile)
 }

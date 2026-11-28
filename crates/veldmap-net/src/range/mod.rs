@@ -4,7 +4,6 @@
 //! upfront-budgeted pinned coalesced prefetch batches.
 
 mod config;
-mod pool;
 mod prefetch;
 mod protocol;
 mod singleflight;
@@ -12,8 +11,5 @@ mod source;
 mod transport;
 
 pub use self::config::{HttpRangeConfig, RangeOpenError};
-#[cfg(any(test, feature = "test-support"))]
-pub use self::pool::RANGE_BLOCK_SIZE;
-pub(crate) use self::pool::{PrefetchBudget, RangeBlockPool};
 pub use self::prefetch::PrefetchPin;
 pub use self::source::HttpRangeSource;

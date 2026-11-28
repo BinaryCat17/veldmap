@@ -212,6 +212,36 @@ pub(crate) struct StacViewSnapshot<'a> {
     pub(crate) custom_profiles: Vec<StacProfileView>,
 }
 
+/// Convert days since Unix epoch (`1970-01-01`) into proleptic Gregorian
+/// `(year, month, day)` using Howard Hinnant's exact civil-from-days algorithm.
+fn civil_from_unix_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+/// Build a rolling last-`window_days` UTC ISO-8601 STAC datetime interval from
+/// `now` (clamping `window_days` to at least `1` day).
+pub(crate) fn rolling_days_utc_interval(now: std::time::SystemTime, window_days: i64) -> String {
+    const SECS_PER_DAY: u64 = 86_400;
+    let end_days = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / SECS_PER_DAY) as i64)
+        .unwrap_or(20_000);
+    let start_days = end_days.saturating_sub(window_days.max(1));
+    let (sy, sm, sd) = civil_from_unix_days(start_days);
+    let (ey, em, ed) = civil_from_unix_days(end_days);
+    format!("{sy:04}-{sm:02}-{sd:02}T00:00:00Z/{ey:04}-{em:02}-{ed:02}T23:59:59Z")
+}
+
 #[cfg(test)]
 #[path = "stac_tests.rs"]
 mod tests;

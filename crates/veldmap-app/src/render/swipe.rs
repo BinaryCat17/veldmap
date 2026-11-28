@@ -15,9 +15,16 @@ pub struct SwipeRenderState {
     pub right_layer: Option<u64>,
 }
 
+/// Side of the split-screen swipe curtain (`Left` or `Right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwipeSide {
+    Left,
+    Right,
+}
+
 /// Which half-plane an overlay layer occupies under an active swipe curtain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SwipeClip {
+pub(super) enum SwipeClip {
     /// Unclipped across the full viewport.
     Full,
     /// Clipped to `[0, 0, split_x, height]`.
@@ -46,16 +53,16 @@ pub fn snap_split_x(split_t: f32, width_px: u32) -> u32 {
 /// Physical-pixel resolved swipe state used both for `LastRenderKey` dirty
 /// checking and Pass-2 scissor enforcement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResolvedSwipe {
-    pub split_x: u32,
-    pub left_layer: Option<u64>,
-    pub right_layer: Option<u64>,
+pub(super) struct ResolvedSwipe {
+    pub(super) split_x: u32,
+    pub(super) left_layer: Option<u64>,
+    pub(super) right_layer: Option<u64>,
 }
 
 impl ResolvedSwipe {
     /// Resolve normalized [`SwipeRenderState`] against exact physical viewport
     /// width `width_px`.
-    pub fn from_state(state: SwipeRenderState, width_px: u32) -> Self {
+    pub(super) fn from_state(state: SwipeRenderState, width_px: u32) -> Self {
         Self {
             split_x: snap_split_x(state.split_t, width_px),
             left_layer: state.left_layer,
@@ -67,7 +74,7 @@ impl ResolvedSwipe {
     ///
     /// If `left_layer == right_layer`, returns [`SwipeClip::Full`] so comparing
     /// a layer against itself never splits or drops it.
-    pub fn clip_for_layer(&self, layer_id: u64) -> SwipeClip {
+    pub(super) fn clip_for_layer(&self, layer_id: u64) -> SwipeClip {
         if self.left_layer == self.right_layer {
             return SwipeClip::Full;
         }
@@ -83,7 +90,12 @@ impl ResolvedSwipe {
     /// Compute the physical scissor rectangle `[x, y, w, h]` for `layer_id`,
     /// returning `None` when the half-plane has zero width or height (so `wgpu`
     /// never receives a zero-sized scissor rect).
-    pub fn scissor_for_layer(&self, layer_id: u64, width: u32, height: u32) -> Option<[u32; 4]> {
+    pub(super) fn scissor_for_layer(
+        &self,
+        layer_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<[u32; 4]> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -102,9 +114,31 @@ impl ResolvedSwipe {
     }
 }
 
+/// Return which swipe side is clipped away at viewport-local physical X
+/// coordinate `cursor_x`, matching `ResolvedSwipe::scissor_for_layer`
+/// identically (including `split_x == 0`, `split_x >= width_px`, and
+/// same-layer full-viewport collapse).
+pub(crate) fn swipe_excluded_side_at_divider(
+    state: &SwipeRenderState,
+    cursor_x: f32,
+    width_px: u32,
+) -> Option<SwipeSide> {
+    if width_px == 0 || state.left_layer == state.right_layer {
+        return None;
+    }
+    let resolved = ResolvedSwipe::from_state(*state, width_px);
+    if resolved.split_x == 0 {
+        Some(SwipeSide::Left)
+    } else if resolved.split_x >= width_px || cursor_x < resolved.split_x as f32 {
+        Some(SwipeSide::Right)
+    } else {
+        Some(SwipeSide::Left)
+    }
+}
+
 /// Intersect two `[x, y, width, height]` scissor rectangles, returning `None`
 /// whenever the intersection is empty (zero width or zero height).
-pub fn intersect_scissor_rects(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+pub(super) fn intersect_scissor_rects(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
     let x0 = a[0].max(b[0]);
     let y0 = a[1].max(b[1]);
     let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
@@ -184,5 +218,50 @@ mod tests {
             intersect_scissor_rects([10, 20, 100, 50], [50, 30, 80, 100]),
             Some([50, 30, 60, 40])
         );
+    }
+
+    #[test]
+    fn swipe_excluded_side_matches_resolved_scissor_boundaries() {
+        let mid = SwipeRenderState {
+            split_t: 0.4,
+            left_layer: Some(1),
+            right_layer: Some(2),
+        };
+        assert_eq!(
+            swipe_excluded_side_at_divider(&mid, 79.9, 200),
+            Some(SwipeSide::Right)
+        );
+        assert_eq!(
+            swipe_excluded_side_at_divider(&mid, 80.0, 200),
+            Some(SwipeSide::Left)
+        );
+        assert_eq!(swipe_excluded_side_at_divider(&mid, 50.0, 0), None);
+
+        let far_left = SwipeRenderState {
+            split_t: 0.0,
+            left_layer: Some(1),
+            right_layer: Some(2),
+        };
+        assert_eq!(
+            swipe_excluded_side_at_divider(&far_left, 0.0, 200),
+            Some(SwipeSide::Left)
+        );
+
+        let far_right = SwipeRenderState {
+            split_t: 1.0,
+            left_layer: Some(1),
+            right_layer: Some(2),
+        };
+        assert_eq!(
+            swipe_excluded_side_at_divider(&far_right, 200.0, 200),
+            Some(SwipeSide::Right)
+        );
+
+        let same = SwipeRenderState {
+            split_t: 0.5,
+            left_layer: Some(7),
+            right_layer: Some(7),
+        };
+        assert_eq!(swipe_excluded_side_at_divider(&same, 50.0, 200), None);
     }
 }

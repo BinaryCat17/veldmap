@@ -297,6 +297,17 @@ pub struct System {
 const UTM_FALSE_EASTING: f64 = 500_000.0;
 const UTM_FALSE_NORTHING_SOUTH: f64 = 10_000_000.0;
 
+/// Default MSK-61 (Rostov oblast) zone 1 parameters on Pulkovo 1942.
+pub(super) const MSK61_ZONE_1: System = System {
+    datum: PULKOVO_1942,
+    central_meridian_deg: 37.983_333_333_33,
+    origin_lat_deg: 0.0,
+    scale: 1.0,
+    false_easting_m: 1_300_000.0,
+    false_northing_m: -4_811_057.628,
+    unit_to_metres: 1.0,
+};
+
 impl System {
     /// WGS84 UTM zone (`number` in `1..=60`).
     pub(in crate::geo) fn utm(number: u32, south: bool) -> Self {
@@ -326,21 +337,20 @@ impl System {
 
     /// Local MSK-61 (Rostov oblast) 3-degree zone (`1..=3`) on Pulkovo 1942.
     pub(super) fn msk61(zone: u32) -> Option<Self> {
-        let central_meridian_deg = match zone {
-            1 => 37.983_333_333_33,
-            2 => 40.983_333_333_33,
-            3 => 43.983_333_333_33,
-            _ => return None,
-        };
-        Some(Self {
-            datum: PULKOVO_1942,
-            central_meridian_deg,
-            origin_lat_deg: 0.0,
-            scale: 1.0,
-            false_easting_m: f64::from(zone) * 1_000_000.0 + 300_000.0,
-            false_northing_m: -4_811_057.628,
-            unit_to_metres: 1.0,
-        })
+        match zone {
+            1 => Some(MSK61_ZONE_1),
+            2 => Some(Self {
+                central_meridian_deg: 40.983_333_333_33,
+                false_easting_m: 2_300_000.0,
+                ..MSK61_ZONE_1
+            }),
+            3 => Some(Self {
+                central_meridian_deg: 43.983_333_333_33,
+                false_easting_m: 3_300_000.0,
+                ..MSK61_ZONE_1
+            }),
+            _ => None,
+        }
     }
 
     /// Look up a transverse projection system by EPSG (or MSK-61 `633610x`) code.

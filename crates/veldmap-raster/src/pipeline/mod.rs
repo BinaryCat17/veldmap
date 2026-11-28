@@ -26,9 +26,9 @@ pub use metadata::{
     BandInfo, BandSample, BandStats, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS,
     PlacementCrs, RasterDescription, SampleType,
 };
-pub use plan::{
-    DISPLAY_STREAM_SPEC, LevelPlan, MAX_SOURCE_SIDE, PyramidMeta, ServeMode, stream_spec_for_band,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use plan::MAX_SOURCE_SIDE;
+pub use plan::{DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, ServeMode, stream_spec_for_band};
 pub use scheduler::{AdmittedPass, AdmittedTile, TileFailureOutcome, TileScheduler};
 pub use source::{
     ByteRange, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, RasterSource,

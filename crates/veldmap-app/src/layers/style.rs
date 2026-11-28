@@ -3,7 +3,8 @@
 //! colorbar HUD projection.
 //!
 //! Kept strictly free of `serde` and `session.json` wire-format concerns;
-//! persistence proxies live in `crate::storage::session`.
+//! persistence proxies live in `crate::storage::wire` and
+//! `crate::storage::layers`.
 
 use std::sync::Arc;
 

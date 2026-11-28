@@ -31,7 +31,7 @@ use super::cursor::CursorProber;
 use super::disk_cache::TileWriteWorker;
 use super::frame::{LayerFrameCtx, PrepareFrameCtx, finish_scheduled_layer, prepare_layer_wanted};
 use super::io_worker::{OverlayIoCmd, OverlayIoResult, spawn_overlay_io_worker};
-use super::jobs::band_stats::BandStatsTracker;
+use super::jobs::BandStatsTracker;
 use super::opener::bind_frame_with_override;
 use super::remote_opener::RemoteOpenTracker;
 use super::runtime::{OverlayRuntime, OverlayRuntimeDeps};
@@ -148,6 +148,7 @@ pub(crate) struct OverlayManager {
     stack: LayerStack,
     next_layer_id: u64,
     next_relaid: u64,
+    next_timeline_open_seq: u64,
     workspace_epoch: u64,
     workspace_cancel: CancelToken,
     runtime: Arc<OverlayRuntime>,
@@ -205,6 +206,7 @@ impl OverlayManager {
             stack: LayerStack::default(),
             next_layer_id: 1,
             next_relaid: 1,
+            next_timeline_open_seq: 1,
             workspace_epoch: 1,
             workspace_cancel,
             runtime,

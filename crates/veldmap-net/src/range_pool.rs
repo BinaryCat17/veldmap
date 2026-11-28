@@ -18,7 +18,7 @@ pub const RANGE_BLOCK_SIZE: usize = 64 * 1024;
 /// re-opens via [`Self::Strong`]; sources with missing or weak (`W/"..."`) ETags
 /// are strictly isolated per open instance via [`Self::Isolated`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum BlockPoolKey {
+pub(crate) enum BlockPoolKey {
     Strong {
         canonical_url: Arc<str>,
         strong_etag: Arc<str>,
@@ -48,17 +48,17 @@ impl RangeBlockPool {
         }
     }
 
-    pub(super) fn get(&self, key: &BlockPoolKey) -> Option<Arc<[u8]>> {
+    pub(crate) fn get(&self, key: &BlockPoolKey) -> Option<Arc<[u8]>> {
         lock_unpoisoned(&self.inner).get(key).cloned()
     }
 
-    pub(super) fn insert(&self, key: BlockPoolKey, data: Arc<[u8]>) {
+    pub(crate) fn insert(&self, key: BlockPoolKey, data: Arc<[u8]>) {
         let len = data.len();
         let _evicted = lock_unpoisoned(&self.inner).insert(key, data, len);
     }
 
     #[cfg(test)]
-    pub(super) fn stats(&self) -> (usize, usize) {
+    fn stats(&self) -> (usize, usize) {
         let inner = lock_unpoisoned(&self.inner);
         (inner.len(), inner.total_bytes())
     }
@@ -126,11 +126,11 @@ impl PrefetchBudget {
         }
     }
 
-    pub(super) const fn cap_bytes(&self) -> usize {
+    pub(crate) const fn cap_bytes(&self) -> usize {
         self.cap_bytes
     }
 
-    pub(super) async fn reserve(
+    pub(crate) async fn reserve(
         self: &Arc<Self>,
         bytes: usize,
         cancel: &CancelToken,
@@ -212,7 +212,7 @@ impl PrefetchBudget {
 }
 
 /// RAII lease releasing reserved pinned prefetch bytes on drop.
-pub(super) struct PrefetchBudgetLease {
+pub(crate) struct PrefetchBudgetLease {
     budget: Arc<PrefetchBudget>,
     bytes: usize,
 }
@@ -231,5 +231,5 @@ impl Drop for PrefetchBudgetLease {
 }
 
 #[cfg(test)]
-#[path = "pool_tests.rs"]
+#[path = "range_pool_tests.rs"]
 mod tests;

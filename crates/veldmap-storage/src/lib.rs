@@ -33,7 +33,9 @@ pub use atomic::{
     write_json_durable_private,
 };
 pub use file_source::{LocalFileSource, read_regular_file_utf8_limited};
-pub use fingerprint::{LocalFingerprintCache, fingerprint_byte_source};
+pub use fingerprint::LocalFingerprintCache;
+#[cfg(any(test, feature = "test-support"))]
+pub use fingerprint::fingerprint_byte_source;
 pub use host::detect_memory_budget;
 pub use paths::StoragePaths;
 pub use tile_cache::{DiskCacheStats, DiskTileEntry, DiskTileKey, TileBlobEncoding, TileDiskCache};

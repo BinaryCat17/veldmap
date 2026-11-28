@@ -19,13 +19,14 @@ use crate::render::{
 };
 
 use super::asset::RasterAsset;
-use super::band_math::{BandMathLayerData, scl_gpu_nodata_value};
+use super::band_math::{BandMathLayerData, BandMathStyle, scl_gpu_nodata_value};
 use super::jobs::schedule_asset_rungs;
 use super::layer::{LayerKind, OverlayLayer};
 use super::runtime::OverlayRuntime;
 use super::style::LayerStyle;
 use super::timeline::{
-    TIMELINE_PREFETCH_CAP_TILES, TimelineCompareMode, TimelineEpochContent, TimelineLayerData,
+    TIMELINE_PREFETCH_CAP_TILES, TimelineCompareMode, TimelineDiffStyle, TimelineEpochContent,
+    TimelineLayerData,
 };
 
 fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack {
@@ -183,6 +184,29 @@ fn prepare_single_asset(asset: &mut RasterAsset, ctx: &PrepareFrameCtx<'_>) -> P
     prepare_single_asset_with_cap(asset, ctx, None)
 }
 
+fn prepare_band_math_plan(
+    bm: &mut BandMathLayerData,
+    ctx: &PrepareFrameCtx<'_>,
+    cap_override: Option<usize>,
+) -> (Vec<PreparedAssetPlan>, Option<PreparedAssetPlan>) {
+    let bands = bm
+        .bands
+        .iter_mut()
+        .map(|b| prepare_single_asset_with_cap(b, ctx, cap_override))
+        .collect();
+    let scl = if let Some(scl_asset) = &mut bm.scl {
+        if bm.style.scl_mask_enabled {
+            Some(prepare_single_asset_with_cap(scl_asset, ctx, cap_override))
+        } else {
+            scl_asset.clear_wanted();
+            None
+        }
+    } else {
+        None
+    };
+    (bands, scl)
+}
+
 fn prepare_epoch_content(
     content: &mut TimelineEpochContent,
     ctx: &PrepareFrameCtx<'_>,
@@ -193,21 +217,7 @@ fn prepare_epoch_content(
             PreparedEpochPlan::Single(prepare_single_asset_with_cap(asset, ctx, cap_override))
         }
         TimelineEpochContent::BandMath(bm) => {
-            let bands = bm
-                .bands
-                .iter_mut()
-                .map(|b| prepare_single_asset_with_cap(b, ctx, cap_override))
-                .collect();
-            let scl = if let Some(scl_asset) = &mut bm.scl {
-                if bm.style.scl_mask_enabled {
-                    Some(prepare_single_asset_with_cap(scl_asset, ctx, cap_override))
-                } else {
-                    scl_asset.clear_wanted();
-                    None
-                }
-            } else {
-                None
-            };
+            let (bands, scl) = prepare_band_math_plan(bm, ctx, cap_override);
             PreparedEpochPlan::BandMath { bands, scl }
         }
     }
@@ -305,6 +315,53 @@ fn finish_band_math_epoch(
     )
 }
 
+fn build_direct_draw_layer(
+    layer_id: u64,
+    opacity: f32,
+    asset: &RasterAsset,
+    style: &LayerStyle,
+    scheduled: ScheduledAsset,
+) -> Option<DrawOverlayLayer> {
+    (!scheduled.patches.is_empty()).then(|| DrawOverlayLayer {
+        layer_id,
+        opacity,
+        content: DrawOverlayContent::Direct {
+            track: build_draw_track(asset, style),
+            frame: Arc::clone(asset.geo().frame()),
+            image_width: scheduled.image_width,
+            image_height: scheduled.image_height,
+            segments: scheduled.segments,
+            patches: scheduled.patches,
+        },
+    })
+}
+
+fn build_band_math_draw_layer(
+    layer_id: u64,
+    opacity: f32,
+    style: &BandMathStyle,
+    epoch: DrawBandEpoch,
+) -> DrawOverlayLayer {
+    DrawOverlayLayer {
+        layer_id,
+        opacity,
+        content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            formula: style.formula,
+            colormap: style.colormap,
+            invert_colormap: style.invert_colormap,
+            stretch_min: style.stretch_min as f32,
+            stretch_max: style.stretch_max as f32,
+            rgb_min: style.rgb_min.map(|v| v as f32),
+            rgb_max: style.rgb_max.map(|v| v as f32),
+            rgb_gamma: style.rgb_gamma,
+            scl_mask_enabled: style.scl_mask_enabled,
+            scl_mask_bits: style.scl_mask_bits,
+            bands: epoch.bands,
+            scl: epoch.scl,
+        })),
+    }
+}
+
 fn finish_single_epoch_draw(
     layer_id: u64,
     opacity: f32,
@@ -315,42 +372,233 @@ fn finish_single_epoch_draw(
     match (content, plan) {
         (TimelineEpochContent::Single { asset, style }, PreparedEpochPlan::Single(asset_plan)) => {
             let scheduled = finish_single_asset(asset, asset_plan, ctx);
-            let track = build_draw_track(asset, style);
-            (!scheduled.patches.is_empty()).then(|| DrawOverlayLayer {
-                layer_id,
-                opacity,
-                content: DrawOverlayContent::Direct {
-                    track,
-                    frame: Arc::clone(asset.geo().frame()),
-                    image_width: scheduled.image_width,
-                    image_height: scheduled.image_height,
-                    segments: scheduled.segments,
-                    patches: scheduled.patches,
-                },
-            })
+            build_direct_draw_layer(layer_id, opacity, asset, style, scheduled)
         }
         (TimelineEpochContent::BandMath(bm), PreparedEpochPlan::BandMath { bands, scl }) => {
             let (epoch, all_ready) = finish_band_math_epoch(bm, bands, scl, ctx);
-            all_ready.then(|| DrawOverlayLayer {
+            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, &bm.style, epoch))
+        }
+        _ => None,
+    }
+}
+
+struct TimelineDrawPair<'a> {
+    layer_id: u64,
+    opacity: f32,
+    ref_content: &'a TimelineEpochContent,
+    ref_plan: PreparedEpochPlan,
+    active_content: &'a TimelineEpochContent,
+    active_plan: PreparedEpochPlan,
+}
+
+fn finish_timeline_scalar_diff(
+    pair: TimelineDrawPair<'_>,
+    diff: TimelineDiffStyle,
+    ctx: &mut LayerFrameCtx<'_>,
+) -> Option<DrawOverlayLayer> {
+    let TimelineDrawPair {
+        layer_id,
+        opacity,
+        ref_content,
+        ref_plan,
+        active_content,
+        active_plan,
+    } = pair;
+    match (ref_content, ref_plan, active_content, active_plan) {
+        (
+            TimelineEpochContent::BandMath(bm_a),
+            PreparedEpochPlan::BandMath {
+                bands: bands_a,
+                scl: scl_a,
+            },
+            TimelineEpochContent::BandMath(bm_b),
+            PreparedEpochPlan::BandMath {
+                bands: bands_b,
+                scl: scl_b,
+            },
+        ) if bm_a.style.formula.is_scalar() && bm_b.style.formula.is_scalar() => {
+            let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
+            let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
+            if !ready_b {
+                return None;
+            }
+            if !ready_a {
+                // Fall back to already-scheduled Epoch B while Epoch A's
+                // first tiles upload, preventing a blank-frame flash.
+                return Some(build_band_math_draw_layer(
+                    layer_id,
+                    opacity,
+                    &bm_b.style,
+                    epoch_b,
+                ));
+            }
+            Some(DrawOverlayLayer {
                 layer_id,
                 opacity,
-                content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-                    formula: bm.style.formula,
-                    colormap: bm.style.colormap,
-                    invert_colormap: bm.style.invert_colormap,
-                    stretch_min: bm.style.stretch_min as f32,
-                    stretch_max: bm.style.stretch_max as f32,
-                    rgb_min: bm.style.rgb_min.map(|v| v as f32),
-                    rgb_max: bm.style.rgb_max.map(|v| v as f32),
-                    rgb_gamma: bm.style.rgb_gamma,
-                    scl_mask_enabled: bm.style.scl_mask_enabled,
-                    scl_mask_bits: bm.style.scl_mask_bits,
-                    bands: epoch.bands,
-                    scl: epoch.scl,
+                content: DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
+                    formula: Some(bm_b.style.formula),
+                    colormap: diff.colormap,
+                    invert_colormap: diff.invert_colormap,
+                    stretch_min: diff.stretch_min as f32,
+                    stretch_max: diff.stretch_max as f32,
+                    scl_mask_enabled: bm_b.style.scl_mask_enabled,
+                    scl_mask_bits: bm_b.style.scl_mask_bits,
+                    epoch_a,
+                    epoch_b,
                 })),
             })
         }
-        _ => None,
+        (
+            TimelineEpochContent::Single { asset: asset_a, .. },
+            PreparedEpochPlan::Single(plan_a),
+            TimelineEpochContent::Single {
+                asset: asset_b,
+                style: style_b,
+            },
+            PreparedEpochPlan::Single(plan_b),
+        ) if asset_a.meta().spec.format == PixelFormat::R32Float
+            && asset_b.meta().spec.format == PixelFormat::R32Float =>
+        {
+            let sched_a = finish_single_asset(asset_a, plan_a, ctx);
+            let sched_b = finish_single_asset(asset_b, plan_b, ctx);
+            if sched_b.patches.is_empty() {
+                return None;
+            }
+            if sched_a.patches.is_empty() {
+                return build_direct_draw_layer(layer_id, opacity, asset_b, style_b, sched_b);
+            }
+            let (scale_a, offset_a) = asset_a.band_scale_offset();
+            let (scale_b, offset_b) = asset_b.band_scale_offset();
+            Some(DrawOverlayLayer {
+                layer_id,
+                opacity,
+                content: DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
+                    formula: None,
+                    colormap: diff.colormap,
+                    invert_colormap: diff.invert_colormap,
+                    stretch_min: diff.stretch_min as f32,
+                    stretch_max: diff.stretch_max as f32,
+                    scl_mask_enabled: false,
+                    scl_mask_bits: 0,
+                    epoch_a: DrawBandEpoch {
+                        bands: vec![DrawScratchBand {
+                            frame: Arc::clone(asset_a.geo().frame()),
+                            image_width: sched_a.image_width,
+                            image_height: sched_a.image_height,
+                            segments: sched_a.segments,
+                            scale: scale_a as f32,
+                            offset: offset_a as f32,
+                            patches: sched_a.patches,
+                        }],
+                        scl: None,
+                    },
+                    epoch_b: DrawBandEpoch {
+                        bands: vec![DrawScratchBand {
+                            frame: Arc::clone(asset_b.geo().frame()),
+                            image_width: sched_b.image_width,
+                            image_height: sched_b.image_height,
+                            segments: sched_b.segments,
+                            scale: scale_b as f32,
+                            offset: offset_b as f32,
+                            patches: sched_b.patches,
+                        }],
+                        scl: None,
+                    },
+                })),
+            })
+        }
+        (_, _, active_c, active_p) => {
+            finish_single_epoch_draw(layer_id, opacity, active_c, active_p, ctx)
+        }
+    }
+}
+
+fn finish_timeline_cross_fade(
+    pair: TimelineDrawPair<'_>,
+    blend_t: f32,
+    ctx: &mut LayerFrameCtx<'_>,
+) -> Option<DrawOverlayLayer> {
+    let TimelineDrawPair {
+        layer_id,
+        opacity,
+        ref_content,
+        ref_plan,
+        active_content,
+        active_plan,
+    } = pair;
+    match (ref_content, ref_plan, active_content, active_plan) {
+        (
+            TimelineEpochContent::BandMath(bm_a),
+            PreparedEpochPlan::BandMath {
+                bands: bands_a,
+                scl: scl_a,
+            },
+            TimelineEpochContent::BandMath(bm_b),
+            PreparedEpochPlan::BandMath {
+                bands: bands_b,
+                scl: scl_b,
+            },
+        ) if !bm_a.style.formula.is_scalar() && !bm_b.style.formula.is_scalar() => {
+            let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
+            let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
+            (ready_a || ready_b).then(|| DrawOverlayLayer {
+                layer_id,
+                opacity,
+                content: DrawOverlayContent::TemporalCrossFade(Box::new(
+                    DrawTemporalCrossFadeLayer {
+                        blend_t,
+                        source: DrawTemporalCrossFadeSource::BandMathRgb {
+                            rgb_min: bm_b.style.rgb_min.map(|v| v as f32),
+                            rgb_max: bm_b.style.rgb_max.map(|v| v as f32),
+                            rgb_gamma: bm_b.style.rgb_gamma,
+                            scl_mask_enabled: bm_b.style.scl_mask_enabled,
+                            scl_mask_bits: bm_b.style.scl_mask_bits,
+                            epoch_a,
+                            epoch_b,
+                        },
+                    },
+                )),
+            })
+        }
+        (
+            TimelineEpochContent::Single { asset: asset_a, .. },
+            PreparedEpochPlan::Single(plan_a),
+            TimelineEpochContent::Single { asset: asset_b, .. },
+            PreparedEpochPlan::Single(plan_b),
+        ) if asset_a.meta().spec.format == PixelFormat::Rgba8UnormSrgb
+            && asset_b.meta().spec.format == PixelFormat::Rgba8UnormSrgb =>
+        {
+            let sched_a = finish_single_asset(asset_a, plan_a, ctx);
+            let sched_b = finish_single_asset(asset_b, plan_b, ctx);
+            (!sched_a.patches.is_empty() || !sched_b.patches.is_empty()).then(|| DrawOverlayLayer {
+                layer_id,
+                opacity,
+                content: DrawOverlayContent::TemporalCrossFade(Box::new(
+                    DrawTemporalCrossFadeLayer {
+                        blend_t,
+                        source: DrawTemporalCrossFadeSource::DirectDisplay {
+                            epoch_a: DrawDisplayEpoch {
+                                frame: Arc::clone(asset_a.geo().frame()),
+                                image_width: sched_a.image_width,
+                                image_height: sched_a.image_height,
+                                segments: sched_a.segments,
+                                patches: sched_a.patches,
+                            },
+                            epoch_b: DrawDisplayEpoch {
+                                frame: Arc::clone(asset_b.geo().frame()),
+                                image_width: sched_b.image_width,
+                                image_height: sched_b.image_height,
+                                segments: sched_b.segments,
+                                patches: sched_b.patches,
+                            },
+                        },
+                    },
+                )),
+            })
+        }
+        (_, _, active_c, active_p) => {
+            finish_single_epoch_draw(layer_id, opacity, active_c, active_p, ctx)
+        }
     }
 }
 
@@ -365,7 +613,7 @@ fn finish_timeline_layer(
     // Always schedule adjacent prefetched epochs (`active_idx ± 1`) onto the
     // decode/remote pools while keeping them out of the rendered DrawSnapshot.
     for (idx, p_plan) in prefetch_plans {
-        if let Some(content) = tl.epochs.get(idx).and_then(|e| e.ready_content()) {
+        if let Some(content) = tl.epoch_content(idx) {
             schedule_prefetch_epoch(content, p_plan, ctx);
         }
     }
@@ -373,263 +621,43 @@ fn finish_timeline_layer(
     let layer_id = layer.id().raw();
     let opacity = layer.opacity();
     let (active_idx, active_plan) = active_plan?;
-    let active_content = tl.epochs.get(active_idx)?.ready_content()?;
+    let active_content = tl.epoch_content(active_idx)?;
 
-    match tl.compare {
-        TimelineCompareMode::Single => {
-            finish_single_epoch_draw(layer_id, opacity, active_content, active_plan, ctx)
+    let resolved_ref = ref_plan.and_then(|(ref_idx, plan)| {
+        let content = tl.epoch_content(ref_idx)?;
+        Some((content, plan))
+    });
+
+    match (tl.compare(), resolved_ref) {
+        (TimelineCompareMode::ScalarDiff { .. }, Some((ref_content, ref_plan))) => {
+            finish_timeline_scalar_diff(
+                TimelineDrawPair {
+                    layer_id,
+                    opacity,
+                    ref_content,
+                    ref_plan,
+                    active_content,
+                    active_plan,
+                },
+                tl.diff_style(),
+                ctx,
+            )
         }
-        TimelineCompareMode::ScalarDiff { .. } => {
-            let Some((ref_idx, ref_plan)) = ref_plan else {
-                return finish_single_epoch_draw(
+        (TimelineCompareMode::CrossFade { blend_t, .. }, Some((ref_content, ref_plan))) => {
+            finish_timeline_cross_fade(
+                TimelineDrawPair {
                     layer_id,
                     opacity,
+                    ref_content,
+                    ref_plan,
                     active_content,
                     active_plan,
-                    ctx,
-                );
-            };
-            let Some(ref_content) = tl.epochs.get(ref_idx).and_then(|e| e.ready_content()) else {
-                return finish_single_epoch_draw(
-                    layer_id,
-                    opacity,
-                    active_content,
-                    active_plan,
-                    ctx,
-                );
-            };
-            match (ref_content, ref_plan, active_content, active_plan) {
-                (
-                    TimelineEpochContent::BandMath(bm_a),
-                    PreparedEpochPlan::BandMath {
-                        bands: bands_a,
-                        scl: scl_a,
-                    },
-                    TimelineEpochContent::BandMath(bm_b),
-                    PreparedEpochPlan::BandMath {
-                        bands: bands_b,
-                        scl: scl_b,
-                    },
-                ) if bm_a.style.formula.is_scalar() && bm_b.style.formula.is_scalar() => {
-                    let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
-                    let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
-                    if !ready_b {
-                        return None;
-                    }
-                    if !ready_a {
-                        // Fall back to already-scheduled Epoch B while Epoch A's
-                        // first tiles upload, preventing a blank-frame flash.
-                        return Some(DrawOverlayLayer {
-                            layer_id,
-                            opacity,
-                            content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-                                formula: bm_b.style.formula,
-                                colormap: bm_b.style.colormap,
-                                invert_colormap: bm_b.style.invert_colormap,
-                                stretch_min: bm_b.style.stretch_min as f32,
-                                stretch_max: bm_b.style.stretch_max as f32,
-                                rgb_min: bm_b.style.rgb_min.map(|v| v as f32),
-                                rgb_max: bm_b.style.rgb_max.map(|v| v as f32),
-                                rgb_gamma: bm_b.style.rgb_gamma,
-                                scl_mask_enabled: bm_b.style.scl_mask_enabled,
-                                scl_mask_bits: bm_b.style.scl_mask_bits,
-                                bands: epoch_b.bands,
-                                scl: epoch_b.scl,
-                            })),
-                        });
-                    }
-                    Some(DrawOverlayLayer {
-                        layer_id,
-                        opacity,
-                        content: DrawOverlayContent::TemporalDiff(Box::new(
-                            DrawTemporalDiffLayer {
-                                formula: Some(bm_b.style.formula),
-                                colormap: tl.diff_colormap,
-                                invert_colormap: tl.diff_invert_colormap,
-                                stretch_min: tl.diff_stretch_min as f32,
-                                stretch_max: tl.diff_stretch_max as f32,
-                                scl_mask_enabled: bm_b.style.scl_mask_enabled,
-                                scl_mask_bits: bm_b.style.scl_mask_bits,
-                                epoch_a,
-                                epoch_b,
-                            },
-                        )),
-                    })
-                }
-                (
-                    TimelineEpochContent::Single { asset: asset_a, .. },
-                    PreparedEpochPlan::Single(plan_a),
-                    TimelineEpochContent::Single {
-                        asset: asset_b,
-                        style: style_b,
-                    },
-                    PreparedEpochPlan::Single(plan_b),
-                ) if asset_a.meta().spec.format == PixelFormat::R32Float
-                    && asset_b.meta().spec.format == PixelFormat::R32Float =>
-                {
-                    let sched_a = finish_single_asset(asset_a, plan_a, ctx);
-                    let sched_b = finish_single_asset(asset_b, plan_b, ctx);
-                    if sched_b.patches.is_empty() {
-                        return None;
-                    }
-                    if sched_a.patches.is_empty() {
-                        let track = build_draw_track(asset_b, style_b);
-                        return Some(DrawOverlayLayer {
-                            layer_id,
-                            opacity,
-                            content: DrawOverlayContent::Direct {
-                                track,
-                                frame: Arc::clone(asset_b.geo().frame()),
-                                image_width: sched_b.image_width,
-                                image_height: sched_b.image_height,
-                                segments: sched_b.segments,
-                                patches: sched_b.patches,
-                            },
-                        });
-                    }
-                    let (scale_a, offset_a) = asset_a.band_scale_offset();
-                    let (scale_b, offset_b) = asset_b.band_scale_offset();
-                    Some(DrawOverlayLayer {
-                        layer_id,
-                        opacity,
-                        content: DrawOverlayContent::TemporalDiff(Box::new(
-                            DrawTemporalDiffLayer {
-                                formula: None,
-                                colormap: tl.diff_colormap,
-                                invert_colormap: tl.diff_invert_colormap,
-                                stretch_min: tl.diff_stretch_min as f32,
-                                stretch_max: tl.diff_stretch_max as f32,
-                                scl_mask_enabled: false,
-                                scl_mask_bits: 0,
-                                epoch_a: DrawBandEpoch {
-                                    bands: vec![DrawScratchBand {
-                                        frame: Arc::clone(asset_a.geo().frame()),
-                                        image_width: sched_a.image_width,
-                                        image_height: sched_a.image_height,
-                                        segments: sched_a.segments,
-                                        scale: scale_a as f32,
-                                        offset: offset_a as f32,
-                                        patches: sched_a.patches,
-                                    }],
-                                    scl: None,
-                                },
-                                epoch_b: DrawBandEpoch {
-                                    bands: vec![DrawScratchBand {
-                                        frame: Arc::clone(asset_b.geo().frame()),
-                                        image_width: sched_b.image_width,
-                                        image_height: sched_b.image_height,
-                                        segments: sched_b.segments,
-                                        scale: scale_b as f32,
-                                        offset: offset_b as f32,
-                                        patches: sched_b.patches,
-                                    }],
-                                    scl: None,
-                                },
-                            },
-                        )),
-                    })
-                }
-                (_, _, active_c, active_p) => {
-                    finish_single_epoch_draw(layer_id, opacity, active_c, active_p, ctx)
-                }
-            }
+                },
+                blend_t,
+                ctx,
+            )
         }
-        TimelineCompareMode::CrossFade { blend_t, .. } => {
-            let Some((ref_idx, ref_plan)) = ref_plan else {
-                return finish_single_epoch_draw(
-                    layer_id,
-                    opacity,
-                    active_content,
-                    active_plan,
-                    ctx,
-                );
-            };
-            let Some(ref_content) = tl.epochs.get(ref_idx).and_then(|e| e.ready_content()) else {
-                return finish_single_epoch_draw(
-                    layer_id,
-                    opacity,
-                    active_content,
-                    active_plan,
-                    ctx,
-                );
-            };
-            match (ref_content, ref_plan, active_content, active_plan) {
-                (
-                    TimelineEpochContent::BandMath(bm_a),
-                    PreparedEpochPlan::BandMath {
-                        bands: bands_a,
-                        scl: scl_a,
-                    },
-                    TimelineEpochContent::BandMath(bm_b),
-                    PreparedEpochPlan::BandMath {
-                        bands: bands_b,
-                        scl: scl_b,
-                    },
-                ) if !bm_a.style.formula.is_scalar() && !bm_b.style.formula.is_scalar() => {
-                    let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
-                    let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
-                    (ready_a || ready_b).then(|| DrawOverlayLayer {
-                        layer_id,
-                        opacity,
-                        content: DrawOverlayContent::TemporalCrossFade(Box::new(
-                            DrawTemporalCrossFadeLayer {
-                                blend_t,
-                                source: DrawTemporalCrossFadeSource::BandMathRgb {
-                                    rgb_min: bm_b.style.rgb_min.map(|v| v as f32),
-                                    rgb_max: bm_b.style.rgb_max.map(|v| v as f32),
-                                    rgb_gamma: bm_b.style.rgb_gamma,
-                                    scl_mask_enabled: bm_b.style.scl_mask_enabled,
-                                    scl_mask_bits: bm_b.style.scl_mask_bits,
-                                    epoch_a,
-                                    epoch_b,
-                                },
-                            },
-                        )),
-                    })
-                }
-                (
-                    TimelineEpochContent::Single { asset: asset_a, .. },
-                    PreparedEpochPlan::Single(plan_a),
-                    TimelineEpochContent::Single { asset: asset_b, .. },
-                    PreparedEpochPlan::Single(plan_b),
-                ) if asset_a.meta().spec.format == PixelFormat::Rgba8UnormSrgb
-                    && asset_b.meta().spec.format == PixelFormat::Rgba8UnormSrgb =>
-                {
-                    let sched_a = finish_single_asset(asset_a, plan_a, ctx);
-                    let sched_b = finish_single_asset(asset_b, plan_b, ctx);
-                    (!sched_a.patches.is_empty() || !sched_b.patches.is_empty()).then(|| {
-                        DrawOverlayLayer {
-                            layer_id,
-                            opacity,
-                            content: DrawOverlayContent::TemporalCrossFade(Box::new(
-                                DrawTemporalCrossFadeLayer {
-                                    blend_t,
-                                    source: DrawTemporalCrossFadeSource::DirectDisplay {
-                                        epoch_a: DrawDisplayEpoch {
-                                            frame: Arc::clone(asset_a.geo().frame()),
-                                            image_width: sched_a.image_width,
-                                            image_height: sched_a.image_height,
-                                            segments: sched_a.segments,
-                                            patches: sched_a.patches,
-                                        },
-                                        epoch_b: DrawDisplayEpoch {
-                                            frame: Arc::clone(asset_b.geo().frame()),
-                                            image_width: sched_b.image_width,
-                                            image_height: sched_b.image_height,
-                                            segments: sched_b.segments,
-                                            patches: sched_b.patches,
-                                        },
-                                    },
-                                },
-                            )),
-                        }
-                    })
-                }
-                (_, _, active_c, active_p) => {
-                    finish_single_epoch_draw(layer_id, opacity, active_c, active_p, ctx)
-                }
-            }
-        }
+        _ => finish_single_epoch_draw(layer_id, opacity, active_content, active_plan, ctx),
     }
 }
 
@@ -689,21 +717,7 @@ pub(super) fn prepare_layer_wanted(
             Some(PreparedLayerPlan::Single(prepare_single_asset(asset, ctx)))
         }
         LayerKind::BandMath(bm) => {
-            let bands = bm
-                .bands
-                .iter_mut()
-                .map(|band_asset| prepare_single_asset(band_asset, ctx))
-                .collect();
-            let scl = if let Some(scl_asset) = &mut bm.scl {
-                if bm.style.scl_mask_enabled {
-                    Some(prepare_single_asset(scl_asset, ctx))
-                } else {
-                    scl_asset.clear_wanted();
-                    None
-                }
-            } else {
-                None
-            };
+            let (bands, scl) = prepare_band_math_plan(bm, ctx, None);
             Some(PreparedLayerPlan::BandMath { bands, scl })
         }
         LayerKind::Timeline(tl) => {
@@ -712,25 +726,19 @@ pub(super) fn prepare_layer_wanted(
             let needed = tl.needed_epoch_indices();
 
             // Clear `wanted` on all open epochs outside {active, ref, prev, next}.
-            for (idx, epoch) in tl.epochs.iter_mut().enumerate() {
-                if !needed.contains(&idx)
-                    && let Some(content) = epoch.ready_content_mut()
-                {
-                    content.clear_wanted();
-                }
-            }
+            tl.clear_unneeded_wanted(&needed);
 
             let active = active_idx.and_then(|idx| {
-                let content = tl.epochs.get_mut(idx)?.ready_content_mut()?;
+                let content = tl.epoch_content_mut(idx)?;
                 Some((idx, prepare_epoch_content(content, ctx, None)))
             });
             let ref_epoch = ref_idx.and_then(|idx| {
-                let content = tl.epochs.get_mut(idx)?.ready_content_mut()?;
+                let content = tl.epoch_content_mut(idx)?;
                 Some((idx, prepare_epoch_content(content, ctx, None)))
             });
             let mut prefetch = Vec::with_capacity(2);
             for idx in prefetch_indices.into_iter().flatten() {
-                if let Some(content) = tl.epochs.get_mut(idx).and_then(|e| e.ready_content_mut()) {
+                if let Some(content) = tl.epoch_content_mut(idx) {
                     prefetch.push((
                         idx,
                         prepare_epoch_content(content, ctx, Some(TIMELINE_PREFETCH_CAP_TILES)),
@@ -757,19 +765,7 @@ pub(super) fn finish_scheduled_layer(
     match (layer.kind(), plan) {
         (LayerKind::SingleRaster { asset, style }, PreparedLayerPlan::Single(asset_plan)) => {
             let scheduled = finish_single_asset(asset, asset_plan, ctx);
-            let track = build_draw_track(asset, style);
-            (!scheduled.patches.is_empty()).then(|| DrawOverlayLayer {
-                layer_id: layer.id().raw(),
-                opacity,
-                content: DrawOverlayContent::Direct {
-                    track,
-                    frame: Arc::clone(asset.geo().frame()),
-                    image_width: scheduled.image_width,
-                    image_height: scheduled.image_height,
-                    segments: scheduled.segments,
-                    patches: scheduled.patches,
-                },
-            })
+            build_direct_draw_layer(layer.id().raw(), opacity, asset, style, scheduled)
         }
         (
             LayerKind::BandMath(bm),
@@ -778,61 +774,12 @@ pub(super) fn finish_scheduled_layer(
                 scl: scl_plan,
             },
         ) => {
-            let mut draw_bands = Vec::with_capacity(bm.bands.len());
-            let mut all_bands_have_patches = true;
-            for (band_asset, band_plan) in bm.bands.iter().zip(band_plans) {
-                let (scale, offset) = band_asset.band_scale_offset();
-                let scheduled = finish_single_asset(band_asset, band_plan, ctx);
-                if scheduled.patches.is_empty() {
-                    all_bands_have_patches = false;
-                }
-                draw_bands.push(DrawScratchBand {
-                    frame: Arc::clone(band_asset.geo().frame()),
-                    image_width: scheduled.image_width,
-                    image_height: scheduled.image_height,
-                    segments: scheduled.segments,
-                    scale: scale as f32,
-                    offset: offset as f32,
-                    patches: scheduled.patches,
-                });
-            }
-
-            let draw_scl = if let (Some(scl_asset), Some(scl_plan)) = (&bm.scl, scl_plan) {
-                let nodata_value = scl_gpu_nodata_value(scl_asset);
-                let scheduled = finish_single_asset(scl_asset, scl_plan, ctx);
-                (!scheduled.patches.is_empty()).then(|| DrawScratchMask {
-                    frame: Arc::clone(scl_asset.geo().frame()),
-                    image_width: scheduled.image_width,
-                    image_height: scheduled.image_height,
-                    segments: scheduled.segments,
-                    nodata_value,
-                    patches: scheduled.patches,
-                })
-            } else {
-                None
-            };
-
+            let (epoch, all_ready) = finish_band_math_epoch(bm, band_plans, scl_plan, ctx);
             // Only emit a BandMath draw once every required input band has at
             // least one cached carrier tile so we avoid allocating scratch
             // targets for all-NaN frames while bands are still opening/streaming.
-            (all_bands_have_patches && !draw_bands.is_empty()).then(|| DrawOverlayLayer {
-                layer_id: layer.id().raw(),
-                opacity,
-                content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-                    formula: bm.style.formula,
-                    colormap: bm.style.colormap,
-                    invert_colormap: bm.style.invert_colormap,
-                    stretch_min: bm.style.stretch_min as f32,
-                    stretch_max: bm.style.stretch_max as f32,
-                    rgb_min: bm.style.rgb_min.map(|v| v as f32),
-                    rgb_max: bm.style.rgb_max.map(|v| v as f32),
-                    rgb_gamma: bm.style.rgb_gamma,
-                    scl_mask_enabled: bm.style.scl_mask_enabled,
-                    scl_mask_bits: bm.style.scl_mask_bits,
-                    bands: draw_bands,
-                    scl: draw_scl,
-                })),
-            })
+            all_ready
+                .then(|| build_band_math_draw_layer(layer.id().raw(), opacity, &bm.style, epoch))
         }
         (
             LayerKind::Timeline(tl),

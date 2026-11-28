@@ -22,17 +22,36 @@ pub(crate) fn has_invalid_url_bytes(s: &str) -> bool {
         .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
-/// Strip an ASCII case-insensitive `https://` or `http://` prefix without
-/// ever slicing across a multi-byte UTF-8 character boundary.
-pub(crate) fn strip_http_scheme(url: &str) -> Option<&str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpScheme {
+    Http,
+    Https,
+}
+
+/// Match an ASCII case-insensitive `https://` or `http://` prefix without ever
+/// slicing across a multi-byte UTF-8 character boundary, returning the matched
+/// scheme and remaining slice.
+fn split_http_scheme(url: &str) -> Option<(HttpScheme, &str)> {
     let bytes = url.as_bytes();
-    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
-        Some(&url[8..])
-    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
-        Some(&url[7..])
+    if bytes
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        Some((HttpScheme::Https, &url[8..]))
+    } else if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        Some((HttpScheme::Http, &url[7..]))
     } else {
         None
     }
+}
+
+/// Strip an ASCII case-insensitive `https://` or `http://` prefix without
+/// ever slicing across a multi-byte UTF-8 character boundary.
+pub(crate) fn strip_http_scheme(url: &str) -> Option<&str> {
+    split_http_scheme(url).map(|(_, rest)| rest)
 }
 
 /// Split `after_scheme` (the slice immediately following `"://"`) at the first
@@ -181,17 +200,13 @@ pub(crate) fn same_url_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
 /// Return whether navigating from `from_url` to `to_url` downgrades `https://`
 /// to `http://`.
 pub fn is_https_downgrade(from_url: &str, to_url: &str) -> bool {
-    let from_is_https = from_url
-        .trim()
-        .as_bytes()
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
-    let to_is_http = to_url
-        .trim()
-        .as_bytes()
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"));
-    from_is_https && to_is_http
+    matches!(
+        (
+            split_http_scheme(from_url.trim()),
+            split_http_scheme(to_url.trim()),
+        ),
+        (Some((HttpScheme::Https, _)), Some((HttpScheme::Http, _)))
+    )
 }
 
 /// Return whether two HTTP(S) URLs share the exact same `(scheme, host, port)`

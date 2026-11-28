@@ -55,22 +55,42 @@ struct SquareOrigin {
     max_lon: f64,
 }
 
+/// Special UTM zone-band longitude spans `(band, zone, west_deg, east_deg)`
+/// for Norway (`31V`/`32V`) and Svalbard (`31X`/`33X`/`35X`/`37X`).
+const ZONE_BAND_EXCEPTIONS: &[(u8, u32, f64, f64)] = &[
+    (b'V', 31, 0.0, 3.0),
+    (b'V', 32, 3.0, 12.0),
+    (b'X', 31, 0.0, 9.0),
+    (b'X', 33, 9.0, 21.0),
+    (b'X', 35, 21.0, 33.0),
+    (b'X', 37, 33.0, 42.0),
+];
+
 /// Longitude bounds `(west_deg, east_deg)` of an MGRS zone-band cell,
 /// accounting for the Norway (`31V`/`32V`) and Svalbard (`31X`/`33X`/`35X`/`37X`)
 /// exceptions.
 fn zone_lon_bounds_deg(zone: u32, band_char: u8) -> (f64, f64) {
-    match (zone, band_char) {
-        (31, b'V') => (0.0, 3.0),
-        (32, b'V') => (3.0, 12.0),
-        (31, b'X') => (0.0, 9.0),
-        (33, b'X') => (9.0, 21.0),
-        (35, b'X') => (21.0, 33.0),
-        (37, b'X') => (33.0, 42.0),
-        _ => {
-            let west = f64::from(zone) * 6.0 - 186.0;
-            (west, west + 6.0)
-        }
+    if let Some(&(_, _, west, east)) = ZONE_BAND_EXCEPTIONS
+        .iter()
+        .find(|&&(b, z, _, _)| b == band_char && z == zone)
+    {
+        return (west, east);
     }
+    let west = f64::from(zone) * 6.0 - 186.0;
+    (west, west + 6.0)
+}
+
+/// UTM zone number (`1..=60`) for a latitude `band_char` and unwound longitude
+/// `lon` in `[-180, 180)`, applying the Norway and Svalbard exceptions from
+/// [`ZONE_BAND_EXCEPTIONS`].
+fn zone_for_band_lon(band_char: u8, lon: f64) -> u32 {
+    if let Some(&(_, zone, _, _)) = ZONE_BAND_EXCEPTIONS
+        .iter()
+        .find(|&&(b, _, west, east)| b == band_char && (west..east).contains(&lon))
+    {
+        return zone;
+    }
+    (((lon + 180.0) / 6.0).floor() as i32 + 1).clamp(1, 60) as u32
 }
 
 /// Column-letter alphabet for a UTM zone (`1..=60`, cycling every 3 zones).
@@ -350,20 +370,7 @@ pub fn format_wgs84_to_mgrs(lat_deg: f64, lon_deg: f64, precision: u8) -> Option
     }
     let band_char = BANDS[band_idx];
 
-    let mut zone = (((lon + 180.0) / 6.0).floor() as i32 + 1).clamp(1, 60) as u32;
-    if band_char == b'V' && (0.0..12.0).contains(&lon) {
-        zone = if lon < 3.0 { 31 } else { 32 };
-    } else if band_char == b'X' && (0.0..42.0).contains(&lon) {
-        zone = if lon < 9.0 {
-            31
-        } else if lon < 21.0 {
-            33
-        } else if lon < 33.0 {
-            35
-        } else {
-            37
-        };
-    }
+    let zone = zone_for_band_lon(band_char, lon);
 
     let south = band_idx < 10;
     let system = System::utm(zone, south);

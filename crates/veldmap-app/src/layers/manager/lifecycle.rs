@@ -21,7 +21,9 @@ use super::super::remote_opener::{
     TimelineEpochOpenedData,
 };
 use super::super::stack::{LayerStack, OverlayLayer};
-use super::super::timeline::{TimelineEpochContent, TimelineEpochState, TimelineOpenRequest};
+use super::super::timeline::{
+    LoadingEpochBuildContext, TimelineEpochContent, TimelineLayerData, TimelineOpenRequest,
+};
 use super::super::{
     LayerId, LayerInitOptions, LocalBandMathInput, LocalBandMathSpec, OpenOverlayRequest,
     OverlayIoEvent, RemoteBandMathRequest, RemoteCogRequest,
@@ -436,6 +438,36 @@ impl OverlayManager {
         }
     }
 
+    fn build_band_math_assets(
+        &mut self,
+        opened_bands: Vec<OpenedBandAsset>,
+        opened_scl: Option<OpenedBandAsset>,
+        context_label: &str,
+    ) -> Result<(Vec<RasterAsset>, Option<RasterAsset>), String> {
+        let band_assets: Vec<RasterAsset> = opened_bands
+            .into_iter()
+            .map(|b| {
+                let relaid = alloc_seq(&mut self.next_relaid);
+                build_band_asset(b, PixelFormat::R32Float, relaid)
+            })
+            .collect::<Result<_, _>>()?;
+        let scl_asset = opened_scl.and_then(|s| {
+            let relaid = alloc_seq(&mut self.next_relaid);
+            match build_band_asset(s, PixelFormat::R8Uint, relaid) {
+                Ok(asset) => Some(asset),
+                Err(err) => {
+                    tracing::warn!(
+                        context = %context_label,
+                        error = %err,
+                        "Optional SCL asset stream incompatible; continuing without cloud mask"
+                    );
+                    None
+                }
+            }
+        });
+        Ok((band_assets, scl_asset))
+    }
+
     fn handle_remote_band_math_result(
         &mut self,
         payload: RemoteBandMathOpenPayload,
@@ -455,28 +487,7 @@ impl OverlayManager {
             ..
         } = payload;
         let built = outcome.and_then(|(opened_bands, opened_scl)| {
-            let band_assets: Vec<RasterAsset> = opened_bands
-                .into_iter()
-                .map(|b| {
-                    let relaid = alloc_seq(&mut self.next_relaid);
-                    build_band_asset(b, PixelFormat::R32Float, relaid)
-                })
-                .collect::<Result<_, _>>()?;
-            let scl_asset = opened_scl.and_then(|s| {
-                let relaid = alloc_seq(&mut self.next_relaid);
-                match build_band_asset(s, PixelFormat::R8Uint, relaid) {
-                    Ok(asset) => Some(asset),
-                    Err(err) => {
-                        tracing::warn!(
-                            title = %title,
-                            error = %err,
-                            "Optional SCL asset stream incompatible; continuing without cloud mask"
-                        );
-                        None
-                    }
-                }
-            });
-            Ok((band_assets, scl_asset))
+            self.build_band_math_assets(opened_bands, opened_scl, &title)
         });
 
         match built {
@@ -672,7 +683,7 @@ impl OverlayManager {
     fn mutate_timeline_style(
         &mut self,
         id: LayerId,
-        mut f: impl FnMut(&mut super::super::timeline::TimelineLayerData) -> bool,
+        mut f: impl FnMut(&mut TimelineLayerData) -> bool,
     ) -> OverlayMutation {
         self.mutate_layer(id, |layer| {
             if let LayerKind::Timeline(tl) = layer.kind_mut() {
@@ -686,7 +697,7 @@ impl OverlayManager {
     fn mutate_timeline_and_sync(
         &mut self,
         id: LayerId,
-        mut f: impl FnMut(&mut super::super::timeline::TimelineLayerData) -> bool,
+        mut f: impl FnMut(&mut TimelineLayerData) -> bool,
     ) -> OverlayMutation {
         let changed = self.stack.get_mut(id).is_some_and(|layer| {
             if let LayerKind::Timeline(tl) = layer.kind_mut() {
@@ -718,29 +729,18 @@ impl OverlayManager {
                 return;
             }
             if let LayerKind::Timeline(tl) = layer.kind_mut() {
-                cancelled_streams = tl.trim_and_cancel_unneeded();
-                let needed = tl.needed_epoch_indices();
-                for epoch_idx in needed {
-                    let Some(epoch) = tl.epochs.get_mut(epoch_idx) else {
-                        continue;
-                    };
-                    if matches!(epoch.state, TimelineEpochState::Unloaded) {
-                        let open_seq = alloc_seq(&mut self.next_relaid);
-                        let cancel = workspace_cancel.child_token();
-                        epoch.state = TimelineEpochState::Loading {
-                            open_seq,
-                            cancel: cancel.clone(),
-                        };
-                        to_spawn.push(TimelineEpochOpenSpec {
-                            workspace_epoch,
-                            layer_id: id,
-                            epoch_idx,
-                            open_seq,
-                            source: epoch.source.clone(),
-                            cancel,
-                        });
-                    }
-                }
+                let (pending, cancelled) = tl.take_epochs_to_load(&workspace_cancel, || {
+                    alloc_seq(&mut self.next_timeline_open_seq)
+                });
+                cancelled_streams = cancelled;
+                to_spawn.extend(pending.into_iter().map(|p| TimelineEpochOpenSpec {
+                    workspace_epoch,
+                    layer_id: id,
+                    epoch_idx: p.epoch_idx,
+                    open_seq: p.open_seq,
+                    source: p.source,
+                    cancel: p.cancel,
+                }));
             }
         }
 
@@ -750,14 +750,14 @@ impl OverlayManager {
 
         for spec in to_spawn {
             let epoch_idx = spec.epoch_idx;
+            let open_seq = spec.open_seq;
             if let Err(err) = self
                 .remote_opener
                 .begin_open_timeline_epoch(&self.runtime, spec)
                 && let Some(layer) = self.stack.get_mut(id)
                 && let LayerKind::Timeline(tl) = layer.kind_mut()
-                && let Some(epoch) = tl.epochs.get_mut(epoch_idx)
             {
-                epoch.state = TimelineEpochState::Failed(err);
+                let _ = tl.mark_epoch_failed(epoch_idx, open_seq, err);
             }
         }
     }
@@ -789,26 +789,22 @@ impl OverlayManager {
         } = payload;
 
         // Verify layer & open_seq still match before allocating assets.
-        let (epoch_label, saved_single_style, shared_bm_style, recipe_preset) = {
+        let LoadingEpochBuildContext {
+            label: epoch_label,
+            single_style: saved_single_style,
+            band_math_style: shared_bm_style,
+            recipe_preset,
+        } = {
             let Some(layer) = self.stack.get(layer_id) else {
                 return;
             };
             let LayerKind::Timeline(tl) = layer.kind() else {
                 return;
             };
-            let Some(epoch) = tl.epochs.get(epoch_idx) else {
+            let Some(ctx) = tl.loading_epoch_build_context(epoch_idx, open_seq) else {
                 return;
             };
-            if !matches!(epoch.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq)
-            {
-                return;
-            }
-            (
-                epoch.label.clone(),
-                tl.single_style.clone(),
-                tl.band_math_style.clone(),
-                tl.recipe_preset,
-            )
+            ctx
         };
 
         let built: Result<TimelineEpochContent, String> = outcome.and_then(|data| match data {
@@ -853,28 +849,9 @@ impl OverlayManager {
                 ))
             }
             TimelineEpochOpenedData::BandMath { bands, scl } => {
-                let band_assets: Vec<RasterAsset> = bands
-                    .into_iter()
-                    .map(|b| {
-                        let relaid = alloc_seq(&mut self.next_relaid);
-                        build_band_asset(b, PixelFormat::R32Float, relaid)
-                    })
-                    .collect::<Result<_, _>>()?;
-                let scl_asset = scl.and_then(|s| {
-                    let relaid = alloc_seq(&mut self.next_relaid);
-                    match build_band_asset(s, PixelFormat::R8Uint, relaid) {
-                        Ok(a) => Some(a),
-                        Err(err) => {
-                            tracing::warn!(
-                                ?layer_id,
-                                epoch_idx,
-                                error = %err,
-                                "Timeline optional SCL mask failed to initialize; continuing without mask"
-                            );
-                            None
-                        }
-                    }
-                });
+                let ctx_label = format!("timeline {layer_id:?} epoch {epoch_idx}");
+                let (band_assets, scl_asset) =
+                    self.build_band_math_assets(bands, scl, &ctx_label)?;
                 let style = shared_bm_style.unwrap_or_else(|| {
                     BandMathStyle::from_preset(
                         recipe_preset.unwrap_or(super::super::BandMathPreset::Ndvi),
@@ -891,54 +868,29 @@ impl OverlayManager {
             }
         });
 
-        let mut emit_opened: Option<(Option<FootprintBounds>, bool)> = None;
-        let mut evicted_streams = Vec::new();
-        let mut opened_single = false;
-        if let Some(layer) = self.stack.get_mut(layer_id)
-            && let LayerKind::Timeline(tl) = layer.kind_mut()
-            && let Some(epoch) = tl.epochs.get_mut(epoch_idx)
-            && matches!(epoch.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq)
-        {
-            match built {
-                Ok(content) => {
-                    opened_single = matches!(content, TimelineEpochContent::Single { .. });
-                    let fp = content.footprint();
-                    if tl.last_known_footprint.is_none() {
-                        tl.last_known_footprint = fp;
-                    }
-                    tl.record_opened_content(&content);
-                    let seq = tl.next_use_seq();
-                    if let Some(epoch) = tl.epochs.get_mut(epoch_idx) {
-                        epoch.state = TimelineEpochState::Ready {
-                            content,
-                            last_used_seq: seq,
-                        };
-                    }
-                    evicted_streams = tl.trim_and_cancel_unneeded();
-                    if tl.fly_to_on_first_ready {
-                        tl.fly_to_on_first_ready = false;
-                        emit_opened = Some((tl.footprint(), true));
-                    }
-                }
-                Err(err) => {
-                    epoch.state = TimelineEpochState::Failed(err);
-                }
-            }
-            mutation.changed = true;
-            mutation.topology_changed = true;
-        }
-        for sk in evicted_streams {
+        let completed = self.stack.get_mut(layer_id).and_then(|layer| {
+            let LayerKind::Timeline(tl) = layer.kind_mut() else {
+                return None;
+            };
+            tl.complete_epoch_open(epoch_idx, open_seq, built)
+        });
+        let Some(completed) = completed else {
+            return;
+        };
+
+        mutation.changed = true;
+        mutation.topology_changed = true;
+        for sk in completed.evicted_streams {
             self.cancel_stream_if_unused(sk);
         }
-        if opened_single {
+        if completed.opened_single {
             self.request_band_stats_if_needed(layer_id);
         }
-
-        if let Some((bounds, fly_to)) = emit_opened {
+        if let Some(bounds) = completed.first_ready_fly_to {
             events.push(OverlayIoEvent::TimelineOpened {
                 id: layer_id,
                 bounds,
-                fly_to,
+                fly_to: true,
             });
         }
     }

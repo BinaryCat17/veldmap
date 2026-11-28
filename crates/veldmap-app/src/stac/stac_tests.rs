@@ -309,3 +309,35 @@ fn earth_scale_bbox_aoi_tessellates_compactly_and_splits_global_spans() {
     let anti_json = session.export_aoi_geojson().expect("antimeridian geojson");
     assert!(anti_json.contains("\"MultiPolygon\""));
 }
+
+#[test]
+fn rolling_days_utc_interval_handles_epoch_leap_years_and_clamping() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // Unix epoch (1970-01-01) with 1-day window steps cleanly back into 1969-12-31.
+    assert_eq!(
+        rolling_days_utc_interval(UNIX_EPOCH, 1),
+        "1969-12-31T00:00:00Z/1970-01-01T23:59:59Z"
+    );
+
+    // 2024-03-01T12:00:00Z = day 19783 since 1970-01-01 (leap year 2024).
+    // 90 days earlier = 2023-12-02; 30 days earlier = 2024-01-31; 1 day earlier = 2024-02-29.
+    let t = UNIX_EPOCH + Duration::from_secs(19_783 * 86_400 + 43_200);
+    assert_eq!(
+        rolling_days_utc_interval(t, 90),
+        "2023-12-02T00:00:00Z/2024-03-01T23:59:59Z"
+    );
+    assert_eq!(
+        rolling_days_utc_interval(t, 30),
+        "2024-01-31T00:00:00Z/2024-03-01T23:59:59Z"
+    );
+    // Non-positive window_days clamp to 1 day (2024-02-29 in leap year 2024).
+    assert_eq!(
+        rolling_days_utc_interval(t, 0),
+        "2024-02-29T00:00:00Z/2024-03-01T23:59:59Z"
+    );
+    assert_eq!(
+        rolling_days_utc_interval(t, -15),
+        "2024-02-29T00:00:00Z/2024-03-01T23:59:59Z"
+    );
+}

@@ -39,15 +39,33 @@ pub(crate) struct WorkbenchFrameOutput {
     pub(crate) stac_actions: Vec<StacUiAction>,
 }
 
+/// Active tab payload for [`show_workbench_panel`], avoiding per-frame
+/// snapshot allocations for whichever tab is currently inactive.
+pub(crate) enum WorkbenchTabInputs<'a> {
+    Layers {
+        layer_summaries: &'a [LayerSummary],
+        unavailable_notices: &'a [UnavailableLayerNotice],
+    },
+    CloudStac {
+        stac: StacViewSnapshot<'a>,
+        draw_aoi_active: bool,
+    },
+}
+
+impl WorkbenchTabInputs<'_> {
+    const fn active_tab(&self) -> WorkbenchTab {
+        match self {
+            Self::Layers { .. } => WorkbenchTab::Layers,
+            Self::CloudStac { .. } => WorkbenchTab::CloudStac,
+        }
+    }
+}
+
 /// Borrowed inputs for rendering [`show_workbench_panel`].
 pub(crate) struct WorkbenchInputs<'a> {
-    pub(crate) active_tab: WorkbenchTab,
     pub(crate) total_layers: usize,
-    pub(crate) layer_summaries: &'a [LayerSummary],
     pub(crate) vector_summaries: &'a [VectorLayerSummary],
-    pub(crate) unavailable_notices: &'a [UnavailableLayerNotice],
-    pub(crate) stac: StacViewSnapshot<'a>,
-    pub(crate) draw_aoi_active: bool,
+    pub(crate) tab: WorkbenchTabInputs<'a>,
 }
 
 /// Render the collapsible left workbench panel when open, returning action-only
@@ -59,7 +77,8 @@ pub(crate) fn show_workbench_panel(
     stac_state: &mut StacUiState,
 ) -> WorkbenchFrameOutput {
     let mut out = WorkbenchFrameOutput::default();
-    let mut tab = inputs.active_tab;
+    let active_tab = inputs.tab.active_tab();
+    let mut tab = active_tab;
 
     egui::Panel::left("workbench_left_panel")
         .resizable(true)
@@ -86,29 +105,35 @@ pub(crate) fn show_workbench_panel(
             });
             ui.separator();
 
-            match inputs.active_tab {
-                WorkbenchTab::Layers => {
+            match inputs.tab {
+                WorkbenchTabInputs::Layers {
+                    layer_summaries,
+                    unavailable_notices,
+                } => {
                     out.layer_actions = show_layers_tab_contents(
                         ui,
-                        inputs.layer_summaries,
+                        layer_summaries,
                         inputs.vector_summaries,
-                        inputs.unavailable_notices,
+                        unavailable_notices,
                         layers_state,
                     );
                 }
-                WorkbenchTab::CloudStac => {
+                WorkbenchTabInputs::CloudStac {
+                    stac,
+                    draw_aoi_active,
+                } => {
                     out.stac_actions = show_stac_tab_contents(
                         ui,
-                        &inputs.stac,
+                        &stac,
                         inputs.vector_summaries,
-                        inputs.draw_aoi_active,
+                        draw_aoi_active,
                         stac_state,
                     );
                 }
             }
         });
 
-    if tab != inputs.active_tab {
+    if tab != active_tab {
         out.selected_tab = Some(tab);
     }
     out

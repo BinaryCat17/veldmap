@@ -6,11 +6,11 @@ use std::ops::ControlFlow;
 
 use serde_json::{Map, Value};
 
-use super::super::shapes::{GeoPoint, Polygon, Ring, dedup_geo_ring};
 use super::model::{
     GeoJsonError, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, MAX_GEOJSON_BYTES,
     extract_feature_name,
 };
+use crate::geo::shapes::{GeoPoint, Polygon, Ring, dedup_geo_ring};
 
 /// Hard safety cap on features per GeoJSON document to prevent OOM on
 /// malformed or pathological inputs.

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{BandKey, PixelFormat, SourceId};
-use veldmap_raster::{BandSample, DecodeJob, DecodeJobKey, RasterSource};
+use veldmap_raster::{BandSample, DecodeContext, DecodeJob, DecodeJobKey, RasterSource};
 
 use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, sentinel2_scl_class_name};
@@ -226,17 +226,15 @@ fn content_is_remote(content: &TimelineEpochContent) -> bool {
 
 fn timeline_probe_epoch(tl: &TimelineLayerData) -> Option<(&TimelineEpoch, &TimelineEpochContent)> {
     let pick = |idx: usize| {
-        tl.epochs
-            .get(idx)
+        tl.epoch(idx)
             .and_then(|e| e.ready_content().map(|c| (e, c)))
     };
-    match tl.compare {
+    let active_idx = tl.active_idx();
+    match tl.compare() {
         TimelineCompareMode::CrossFade {
             ref_idx, blend_t, ..
-        } if blend_t < 0.5 && ref_idx != tl.active_idx => {
-            pick(ref_idx).or_else(|| pick(tl.active_idx))
-        }
-        _ => pick(tl.active_idx),
+        } if blend_t < 0.5 && ref_idx != active_idx => pick(ref_idx).or_else(|| pick(active_idx)),
+        _ => pick(active_idx),
     }
 }
 
@@ -321,18 +319,14 @@ fn build_readout(
             if tl.is_scalar_diff_ready() {
                 let date_tag = tl
                     .active_epoch()
-                    .map(|e| format!(" [{}]", e.date_label))
+                    .map(|e| format!(" [{}]", e.date_label()))
                     .unwrap_or_default();
                 let display_name = format!("{}{date_tag}", layer.name());
                 let diff_is_remote = tl.ref_ready_content().is_some_and(content_is_remote)
                     || tl.active_ready_content().is_some_and(content_is_remote);
                 let units = tl.active_ready_content().and_then(|c| match c {
                     TimelineEpochContent::BandMath(bm) => bm.output_units(),
-                    TimelineEpochContent::Single { asset, .. } => asset
-                        .source()
-                        .description()
-                        .band_info(asset.meta().spec.band)
-                        .and_then(|b| b.units.clone()),
+                    TimelineEpochContent::Single { asset, .. } => asset.band_units(),
                 });
                 return CursorReadout {
                     layer_name: display_name,
@@ -347,7 +341,7 @@ fn build_readout(
             }
             match timeline_probe_epoch(tl) {
                 Some((epoch, content)) => {
-                    let display_name = format!("{} [{}]", layer.name(), epoch.date_label);
+                    let display_name = format!("{} [{}]", layer.name(), epoch.date_label());
                     let epoch_is_remote = content_is_remote(content);
                     match content {
                         TimelineEpochContent::Single { asset, style } => build_single_readout(
@@ -465,6 +459,70 @@ struct BandMathProbeJobSpec {
     scl: Option<BandMathBandProbeSpec>,
 }
 
+enum SampleStep<T> {
+    Ok(T),
+    Cancelled,
+}
+
+fn sample_scalar_band(
+    b: &BandMathBandProbeSpec,
+    ctx: &DecodeContext<'_>,
+) -> SampleStep<BandChannelSample> {
+    let Some((px, py)) = b.pixel else {
+        return SampleStep::Ok(BandChannelSample::Nodata);
+    };
+    match b.source.sample_band(b.band, b.format, px, py, ctx) {
+        Ok(BandSample::Scalar { physical, .. }) => {
+            SampleStep::Ok(BandChannelSample::Value(physical))
+        }
+        Ok(BandSample::Nodata) => SampleStep::Ok(BandChannelSample::Nodata),
+        Err(err) if err.is_cancelled() => SampleStep::Cancelled,
+        _ => SampleStep::Ok(BandChannelSample::Unavailable),
+    }
+}
+
+struct SclSampleResult {
+    class: Option<u16>,
+    unavailable: bool,
+}
+
+fn sample_scl_mask(
+    scl: Option<&BandMathBandProbeSpec>,
+    ctx: &DecodeContext<'_>,
+) -> SampleStep<SclSampleResult> {
+    let Some(scl) = scl else {
+        return SampleStep::Ok(SclSampleResult {
+            class: None,
+            unavailable: false,
+        });
+    };
+    let Some((px, py)) = scl.pixel else {
+        return SampleStep::Ok(SclSampleResult {
+            class: None,
+            unavailable: false,
+        });
+    };
+    match scl.source.sample_band(scl.band, scl.format, px, py, ctx) {
+        Ok(BandSample::Categorical(c)) => SampleStep::Ok(SclSampleResult {
+            class: Some(c),
+            unavailable: false,
+        }),
+        Ok(BandSample::Nodata) => SampleStep::Ok(SclSampleResult {
+            class: scl.nodata_class_lt_32,
+            unavailable: false,
+        }),
+        Err(err) if err.is_cancelled() => SampleStep::Cancelled,
+        Ok(BandSample::Unavailable) | Err(_) => SampleStep::Ok(SclSampleResult {
+            class: None,
+            unavailable: true,
+        }),
+        _ => SampleStep::Ok(SclSampleResult {
+            class: None,
+            unavailable: false,
+        }),
+    }
+}
+
 fn sample_band_math_pixel(
     rt: &OverlayRuntime,
     spec: BandMathProbeJobSpec,
@@ -476,48 +534,23 @@ fn sample_band_math_pixel(
     let mut has_unavailable = false;
 
     for b in &spec.bands {
-        let Some((px, py)) = b.pixel else {
-            channels.push((b.label.clone(), BandChannelSample::Nodata));
-            continue;
+        let SampleStep::Ok(sample) = sample_scalar_band(b, &ctx) else {
+            probe_guard.clear_transient();
+            return;
         };
-        match b.source.sample_band(b.band, b.format, px, py, &ctx) {
-            Ok(BandSample::Scalar { physical, .. }) => {
-                channels.push((b.label.clone(), BandChannelSample::Value(physical)));
-            }
-            Ok(BandSample::Nodata) => {
-                channels.push((b.label.clone(), BandChannelSample::Nodata));
-            }
-            Ok(BandSample::Unavailable) | Ok(_) => {
-                has_unavailable = true;
-                channels.push((b.label.clone(), BandChannelSample::Unavailable));
-            }
-            Err(err) if err.is_cancelled() => {
-                probe_guard.clear_transient();
-                return;
-            }
-            Err(_) => {
-                has_unavailable = true;
-                channels.push((b.label.clone(), BandChannelSample::Unavailable));
-            }
+        if matches!(sample, BandChannelSample::Unavailable) {
+            has_unavailable = true;
         }
+        channels.push((b.label.clone(), sample));
     }
 
-    let mut scl_class: Option<u16> = None;
-    if let Some(scl) = &spec.scl
-        && let Some((px, py)) = scl.pixel
-    {
-        match scl.source.sample_band(scl.band, scl.format, px, py, &ctx) {
-            Ok(BandSample::Categorical(c)) => scl_class = Some(c),
-            Ok(BandSample::Nodata) => scl_class = scl.nodata_class_lt_32,
-            Err(err) if err.is_cancelled() => {
-                probe_guard.clear_transient();
-                return;
-            }
-            Ok(BandSample::Unavailable) | Err(_) if spec.scl_mask_enabled => {
-                has_unavailable = true;
-            }
-            _ => {}
-        }
+    let SampleStep::Ok(scl_res) = sample_scl_mask(spec.scl.as_ref(), &ctx) else {
+        probe_guard.clear_transient();
+        return;
+    };
+    let scl_class = scl_res.class;
+    if scl_res.unavailable && spec.scl_mask_enabled {
+        has_unavailable = true;
     }
 
     if channels
@@ -590,40 +623,25 @@ fn eval_diff_epoch_scalar(
     let mut vals: Vec<Option<f64>> = Vec::with_capacity(spec.bands.len());
     let mut has_unavailable = false;
     for b in &spec.bands {
-        let Some((px, py)) = b.pixel else {
-            vals.push(None);
-            continue;
+        let SampleStep::Ok(sample) = sample_scalar_band(b, &ctx) else {
+            return EpochScalarEval::Cancelled;
         };
-        match b.source.sample_band(b.band, b.format, px, py, &ctx) {
-            Ok(BandSample::Scalar { physical, .. }) => vals.push(Some(physical)),
-            Ok(BandSample::Nodata) => vals.push(None),
-            Err(err) if err.is_cancelled() => return EpochScalarEval::Cancelled,
-            _ => {
-                has_unavailable = true;
-                vals.push(None);
-            }
+        if matches!(sample, BandChannelSample::Unavailable) {
+            has_unavailable = true;
         }
+        vals.push(sample.value());
     }
-    let mut masked = false;
-    let mut mask_unavailable = false;
-    if spec.scl_mask_enabled
-        && let Some(scl) = &spec.scl
-        && let Some((px, py)) = scl.pixel
-    {
-        match scl.source.sample_band(scl.band, scl.format, px, py, &ctx) {
-            Ok(BandSample::Categorical(c)) => {
-                masked = is_scl_class_masked(true, spec.scl_mask_bits, c);
-            }
-            Ok(BandSample::Nodata) => {
-                masked = scl
-                    .nodata_class_lt_32
-                    .is_some_and(|c| is_scl_class_masked(true, spec.scl_mask_bits, c));
-            }
-            Err(err) if err.is_cancelled() => return EpochScalarEval::Cancelled,
-            Ok(BandSample::Unavailable) | Err(_) => mask_unavailable = true,
-            _ => {}
-        }
-    }
+    let (masked, mask_unavailable) = if spec.scl_mask_enabled {
+        let SampleStep::Ok(scl_res) = sample_scl_mask(spec.scl.as_ref(), &ctx) else {
+            return EpochScalarEval::Cancelled;
+        };
+        let masked = scl_res
+            .class
+            .is_some_and(|c| is_scl_class_masked(true, spec.scl_mask_bits, c));
+        (masked, scl_res.unavailable)
+    } else {
+        (false, false)
+    };
     if masked {
         return EpochScalarEval::Sample(DiffEpochSample::Masked);
     }
@@ -738,41 +756,36 @@ fn fill_epoch_key_slots(content: &TimelineEpochContent, target: ProbeTarget) -> 
     (sources, pixels)
 }
 
-fn probe_key_for_layer(layer: &OverlayLayer, target: ProbeTarget) -> ProbeKey {
+fn probe_key_for_layer(layer: &OverlayLayer, target: ProbeTarget) -> Option<ProbeKey> {
     match layer.kind() {
         LayerKind::SingleRaster { asset, style, .. } => {
-            probe_key_for_single(asset, style, target.pixel)
+            Some(probe_key_for_single(asset, style, target.pixel))
         }
-        LayerKind::BandMath(bm) => probe_key_for_band_math(layer.id(), bm, target),
+        LayerKind::BandMath(bm) => Some(probe_key_for_band_math(layer.id(), bm, target)),
         LayerKind::Timeline(tl) => {
             if tl.is_scalar_diff_ready()
-                && let (Some(a), Some(b)) = (tl.ref_ready_content(), tl.active_ready_content())
+                && let Some((b, a)) = tl.active_and_ref_content()
             {
                 let (sources_a, pixels_a) = fill_epoch_key_slots(a, target);
                 let (sources_b, pixels_b) = fill_epoch_key_slots(b, target);
-                let style_rev = tl.band_math_style.as_ref().map_or(0, |s| s.style_rev);
-                return ProbeKey::TemporalDiff {
+                let style_rev = tl.band_math_style().map_or(0, |s| s.style_rev);
+                return Some(ProbeKey::TemporalDiff {
                     layer_id: layer.id(),
                     style_rev,
                     sources_a,
                     sources_b,
                     pixels_a,
                     pixels_b,
-                };
+                });
             }
             match timeline_probe_content(tl) {
                 Some(TimelineEpochContent::Single { asset, style }) => {
-                    probe_key_for_single(asset, style, target.pixel)
+                    Some(probe_key_for_single(asset, style, target.pixel))
                 }
                 Some(TimelineEpochContent::BandMath(bm)) => {
-                    probe_key_for_band_math(layer.id(), bm, target)
+                    Some(probe_key_for_band_math(layer.id(), bm, target))
                 }
-                None => ProbeKey::BandMath {
-                    layer_id: layer.id(),
-                    style_rev: 0,
-                    sources: [None; 5],
-                    pixels: [None; 5],
-                },
+                None => None,
             }
         }
     }
@@ -856,6 +869,103 @@ fn build_band_math_probe_job(
         }),
     };
     (job, any_remote)
+}
+
+struct TemporalDiffContext<'a> {
+    label_a: &'a str,
+    label_b: &'a str,
+    content_a: &'a TimelineEpochContent,
+    content_b: &'a TimelineEpochContent,
+}
+
+fn temporal_diff_context(tl: &TimelineLayerData) -> Option<TemporalDiffContext<'_>> {
+    if !tl.is_scalar_diff_ready() {
+        return None;
+    }
+    let TimelineCompareMode::ScalarDiff { ref_idx } = tl.compare() else {
+        return None;
+    };
+    let (content_b, content_a) = tl.active_and_ref_content()?;
+    let label_a = tl.epoch(ref_idx).map_or("A", TimelineEpoch::date_label);
+    let label_b = tl.active_epoch().map_or("B", TimelineEpoch::date_label);
+    Some(TemporalDiffContext {
+        label_a,
+        label_b,
+        content_a,
+        content_b,
+    })
+}
+
+fn make_diff_epoch_probe_spec(
+    content: &TimelineEpochContent,
+    target: ProbeTarget,
+) -> DiffEpochProbeSpec {
+    match content {
+        TimelineEpochContent::Single { asset, .. } => DiffEpochProbeSpec {
+            formula: None,
+            scl_mask_enabled: false,
+            scl_mask_bits: 0,
+            bands: vec![make_band_probe_spec(
+                asset,
+                target.lat_deg,
+                target.lon_deg,
+                false,
+            )],
+            scl: None,
+        },
+        TimelineEpochContent::BandMath(bm) => DiffEpochProbeSpec {
+            formula: Some(bm.style.formula),
+            scl_mask_enabled: bm.style.scl_mask_enabled,
+            scl_mask_bits: bm.style.scl_mask_bits,
+            bands: bm
+                .bands
+                .iter()
+                .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, false))
+                .collect(),
+            scl: bm
+                .scl
+                .as_ref()
+                .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, true)),
+        },
+    }
+}
+
+fn build_temporal_diff_probe_job(
+    diff: TemporalDiffContext<'_>,
+    target: ProbeTarget,
+    cancel: CancelToken,
+    rt: Arc<OverlayRuntime>,
+    probe_guard: CursorProbeGuard,
+) -> (DecodeJob, bool) {
+    let formula_label = match diff.content_b {
+        TimelineEpochContent::BandMath(bm) => format!("Δ{}", bm.style.recipe_label),
+        TimelineEpochContent::Single { .. } => "Δ".to_owned(),
+    };
+    let ref_asset = diff.content_b.reference_asset();
+    let ref_spec = ref_asset.meta().spec;
+    let is_remote = content_is_remote(diff.content_a) || content_is_remote(diff.content_b);
+    let job_spec = TemporalDiffProbeJobSpec {
+        formula_label,
+        label_a: diff.label_a.to_owned(),
+        label_b: diff.label_b.to_owned(),
+        epoch_a: make_diff_epoch_probe_spec(diff.content_a, target),
+        epoch_b: make_diff_epoch_probe_spec(diff.content_b, target),
+    };
+    let job = DecodeJob {
+        key: DecodeJobKey::Probe {
+            source: ref_asset.source_id(),
+            band: ref_spec.band,
+            format: ref_spec.format,
+            x: target.pixel.0,
+            y: target.pixel.1,
+        },
+        queued_bytes: 12_288,
+        cancel: cancel.clone(),
+        work: Box::new(move || {
+            sample_temporal_diff_pixel(&rt, job_spec, &cancel, probe_guard);
+        }),
+    };
+    (job, is_remote)
 }
 
 /// Manages single-flight cancelled-on-move base-resolution CPU pixel probes on
@@ -947,76 +1057,8 @@ impl CursorProber {
                 build_band_math_probe_job(bm, target, cancel, rt, probe_guard)
             }
             LayerKind::Timeline(tl) => {
-                if tl.is_scalar_diff_ready()
-                    && let TimelineCompareMode::ScalarDiff { ref_idx } = tl.compare
-                    && let (Some(content_a), Some(content_b)) =
-                        (tl.ref_ready_content(), tl.active_ready_content())
-                {
-                    let label_a = tl
-                        .epochs
-                        .get(ref_idx)
-                        .map_or_else(|| "A".to_owned(), |e| e.date_label.clone());
-                    let label_b = tl
-                        .active_epoch()
-                        .map_or_else(|| "B".to_owned(), |e| e.date_label.clone());
-                    let make_epoch_spec = |content: &TimelineEpochContent| match content {
-                        TimelineEpochContent::Single { asset, .. } => DiffEpochProbeSpec {
-                            formula: None,
-                            scl_mask_enabled: false,
-                            scl_mask_bits: 0,
-                            bands: vec![make_band_probe_spec(
-                                asset,
-                                target.lat_deg,
-                                target.lon_deg,
-                                false,
-                            )],
-                            scl: None,
-                        },
-                        TimelineEpochContent::BandMath(bm) => DiffEpochProbeSpec {
-                            formula: Some(bm.style.formula),
-                            scl_mask_enabled: bm.style.scl_mask_enabled,
-                            scl_mask_bits: bm.style.scl_mask_bits,
-                            bands: bm
-                                .bands
-                                .iter()
-                                .map(|a| {
-                                    make_band_probe_spec(a, target.lat_deg, target.lon_deg, false)
-                                })
-                                .collect(),
-                            scl: bm.scl.as_ref().map(|a| {
-                                make_band_probe_spec(a, target.lat_deg, target.lon_deg, true)
-                            }),
-                        },
-                    };
-                    let formula_label = match content_b {
-                        TimelineEpochContent::BandMath(bm) => format!("Δ{}", bm.style.recipe_label),
-                        TimelineEpochContent::Single { .. } => "Δ".to_owned(),
-                    };
-                    let ref_asset = content_b.reference_asset();
-                    let ref_spec = ref_asset.meta().spec;
-                    let is_remote = content_is_remote(content_a) || content_is_remote(content_b);
-                    let job_spec = TemporalDiffProbeJobSpec {
-                        formula_label,
-                        label_a,
-                        label_b,
-                        epoch_a: make_epoch_spec(content_a),
-                        epoch_b: make_epoch_spec(content_b),
-                    };
-                    let job = DecodeJob {
-                        key: DecodeJobKey::Probe {
-                            source: ref_asset.source_id(),
-                            band: ref_spec.band,
-                            format: ref_spec.format,
-                            x: target.pixel.0,
-                            y: target.pixel.1,
-                        },
-                        queued_bytes: 12_288,
-                        cancel: cancel.clone(),
-                        work: Box::new(move || {
-                            sample_temporal_diff_pixel(&rt, job_spec, &cancel, probe_guard);
-                        }),
-                    };
-                    (job, is_remote)
+                if let Some(diff) = temporal_diff_context(tl) {
+                    build_temporal_diff_probe_job(diff, target, cancel, rt, probe_guard)
                 } else {
                     match timeline_probe_content(tl) {
                         Some(TimelineEpochContent::Single { asset, style }) => {
@@ -1067,7 +1109,10 @@ impl CursorProber {
             lat_deg,
             lon_deg,
         };
-        let probe_key = probe_key_for_layer(layer, target);
+        let Some(probe_key) = probe_key_for_layer(layer, target) else {
+            self.cancel();
+            return None;
+        };
         let (submit_cancel, prev_cancel) = {
             let mut state = lock_unpoisoned(&self.cache);
             if state.resolved_key == Some(probe_key) {

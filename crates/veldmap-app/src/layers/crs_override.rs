@@ -31,7 +31,9 @@ impl CrsOverride {
         match self {
             Self::Epsg(code) => CrsSpec::from_epsg(*code).map_err(|e| e.to_string()),
             Self::Wkt(wkt) => CrsSpec::from_wkt(wkt).map_err(|e| e.to_string()),
-            Self::Proj(proj) => CrsSpec::from_user_string(proj).map_err(|e| e.to_string()),
+            Self::Proj(proj) => CrsSpec::parse_text(proj)
+                .map(|(crs, _)| crs)
+                .map_err(|e| e.to_string()),
             Self::CustomTm(params) => {
                 let proj = params.to_projection().map_err(|e| e.to_string())?;
                 Ok(CrsSpec::Projected(proj))

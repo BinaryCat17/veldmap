@@ -32,7 +32,9 @@ fn decoupled_lod_subdivides_past_max_tex_level_with_zero_requests_above_cap() {
             "texture request {:?} exceeded max_tex_level={max_tex}",
             tile.tex_id
         );
-        let dist_m = (tile.ball.centre.distance(eye) - tile.ball.radius)
+        let described =
+            describe_tile_with_samples(tile.id, &cfg).expect("visible tile must describe");
+        let dist_m = (described.ball.centre.distance(eye) - described.ball.radius)
             .max(cam.height_m())
             .max(1.0);
         let sse_px = (tile.sag_cell_diag_m * focal_px) / dist_m;
@@ -41,7 +43,7 @@ fn decoupled_lod_subdivides_past_max_tex_level_with_zero_requests_above_cap() {
             "tile {:?} exceeded SSE cap: {sse_px} px",
             tile.id
         );
-        if tile.ball.centre.distance(nadir_ecef) <= tile.ball.radius {
+        if described.ball.centre.distance(nadir_ecef) <= described.ball.radius {
             nadir_tile_sag = nadir_tile_sag.min(tile.sag_cell_diag_m);
         }
         assert!(

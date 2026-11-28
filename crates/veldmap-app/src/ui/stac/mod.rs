@@ -17,7 +17,7 @@ use crate::layers::BandMathPreset;
 use crate::stac::{
     RedactedUrl, SampleRecipeView, SampleSceneView, StacCatalogPreset, StacCogAuthMode,
     StacCogStreamSpec, StacRecipeAssetView, StacSearchRequest, StacSortOption,
-    StacTimelineGroupView, StacTimelineMode, StacViewSnapshot,
+    StacTimelineGroupView, StacTimelineMode, StacViewSnapshot, rolling_days_utc_interval,
 };
 use crate::vectors::{VectorLayerId, VectorLayerSummary};
 
@@ -76,35 +76,6 @@ pub(crate) struct StacUiState {
     copy_notice: Option<String>,
     timeline_group_idx: usize,
     timeline_mode_idx: usize,
-}
-
-/// Convert days since Unix epoch (`1970-01-01`) into proleptic Gregorian
-/// `(year, month, day)` using Howard Hinnant's exact civil-from-days algorithm.
-fn civil_from_unix_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
-/// Build a rolling last-`window_days` UTC ISO-8601 STAC datetime interval from `now`.
-pub(super) fn rolling_days_utc_interval(now: std::time::SystemTime, window_days: i64) -> String {
-    const SECS_PER_DAY: u64 = 86_400;
-    let end_days = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / SECS_PER_DAY) as i64)
-        .unwrap_or(20_000);
-    let start_days = end_days.saturating_sub(window_days.max(1));
-    let (sy, sm, sd) = civil_from_unix_days(start_days);
-    let (ey, em, ed) = civil_from_unix_days(end_days);
-    format!("{sy:04}-{sm:02}-{sd:02}T00:00:00Z/{ey:04}-{em:02}-{ed:02}T23:59:59Z")
 }
 
 impl Default for StacUiState {
@@ -289,9 +260,6 @@ fn show_timeline_builder_bar(
                     });
             }
             let group = &groups[state.timeline_group_idx];
-            if state.timeline_mode_idx >= group.available_modes.len() {
-                state.timeline_mode_idx = 0;
-            }
             let selected_mode = group.available_modes[state.timeline_mode_idx];
             egui::ComboBox::from_id_salt("stac_tl_mode")
                 .selected_text(egui::RichText::new(selected_mode.label()).small())
@@ -421,20 +389,5 @@ mod tests {
             "leaked query: {action_dbg}"
         );
         assert!(!action_dbg.contains("pw"), "leaked userinfo: {action_dbg}");
-    }
-
-    #[test]
-    fn rolling_days_utc_interval_handles_leap_years_and_exact_span() {
-        // 2024-03-01T12:00:00Z = day 19783 since 1970-01-01 (leap year 2024).
-        // 90 days earlier = 2023-12-02; 30 days earlier = 2024-01-31.
-        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(19_783 * 86_400 + 43_200);
-        assert_eq!(
-            rolling_days_utc_interval(t, 90),
-            "2023-12-02T00:00:00Z/2024-03-01T23:59:59Z"
-        );
-        assert_eq!(
-            rolling_days_utc_interval(t, 30),
-            "2024-01-31T00:00:00Z/2024-03-01T23:59:59Z"
-        );
     }
 }

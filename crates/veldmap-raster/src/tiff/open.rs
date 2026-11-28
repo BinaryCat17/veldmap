@@ -8,16 +8,17 @@ use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::CrsSpec;
 use veldmap_core::io::ByteSource;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceFingerprint, SourceId};
+use veldmap_core::tile::{PixelFormat, SourceFingerprint, SourceId};
 
 use crate::RasterError;
 use crate::pipeline::{
-    BandInfo, DisplayMapping, ExternalBandMeta, GeoPlacement, GeoTie, Grid, LevelPlan, Overview,
-    PlacementCrs, RasterDescription, ServeMode, build_chunked_level_table, check_max_source_side,
+    ExternalBandMeta, GeoPlacement, GeoTie, Grid, LevelPlan, Overview, RasterDescription,
+    ServeMode, build_chunked_level_table, check_max_source_side,
 };
 
+use super::bands::{BandsAndStretch, build_bands_and_stretch};
 use super::gdal_meta::{GdalMetadata, parse_gdal_metadata, parse_gdal_nodata};
-use super::georef::{ParsedGeoref, RawGeoTiffTags, parse_georef};
+use super::georef::{ParsedGeoref, RawGeoTiffTags, merge_georef_with_sidecar, parse_georef};
 use super::ifd::{
     CachedIfd, IfdDirectory, IfdParseBudget, MAX_SINGLE_CHUNK_BYTES, Photometric,
     SinglePassIfdReader, is_overview, parse_cached_ifd,
@@ -28,9 +29,7 @@ use super::tag_ids::{
     TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT, TAG_MODEL_TRANSFORMATION,
     TAG_NEW_SUBFILE_TYPE,
 };
-use super::view::{
-    RawTiffAccess, identity_display_mapping, needs_display_stretch, uniform_display_nodata,
-};
+use super::view::RawTiffAccess;
 use super::{MAX_IFDS, TiffSource};
 
 const BASE_METADATA_TAGS: &[u16] = &[
@@ -220,171 +219,6 @@ fn scan_overviews(
     Ok((overviews, cached_overviews))
 }
 
-fn merge_georef_with_sidecar(
-    placement: Option<GeoPlacement>,
-    ties_empty: bool,
-    embedded_affine: Option<[f64; 6]>,
-    trouble: Option<String>,
-    sidecar: Option<crate::sidecar::SidecarGeoref>,
-) -> (Option<GeoPlacement>, Option<String>) {
-    if placement.is_some() || !ties_empty {
-        return (placement, trouble);
-    }
-    let Some(sc) = sidecar else {
-        let fallback_placement = embedded_affine.map(|affine| GeoPlacement { crs: None, affine });
-        return (fallback_placement, trouble);
-    };
-    let Some(affine) = sc.affine.or(embedded_affine) else {
-        return (None, trouble);
-    };
-    let has_crs = sc.crs.is_some();
-    let merged_placement = Some(GeoPlacement {
-        crs: sc
-            .crs
-            .map(|crs| PlacementCrs::Resolved { crs, warning: None }),
-        affine,
-    });
-    let merged_trouble = if has_crs {
-        None
-    } else {
-        trouble.or_else(|| {
-            Some(crate::sidecar::missing_prj_trouble(
-                "TIFF has pixel affine / world file (.tfw/.wld)",
-            ))
-        })
-    };
-    (merged_placement, merged_trouble)
-}
-
-fn build_band_infos(
-    base_ifd: &CachedIfd,
-    nodata_f64: Option<f64>,
-    gdal_meta: &GdalMetadata,
-) -> Vec<BandInfo> {
-    let mut bands = Vec::with_capacity(1 + usize::from(base_ifd.data_bands));
-    bands.push(BandInfo::display(
-        base_ifd.sample_type,
-        usize::from(base_ifd.samples_per_pixel),
-        base_ifd.alpha_channel().is_some(),
-        nodata_f64,
-    ));
-
-    let is_palette = base_ifd.photometric == Photometric::Palette;
-    for b in 0..base_ifd.samples_per_pixel {
-        if base_ifd.alpha_channel() == Some(usize::from(b)) {
-            continue;
-        }
-        let gmeta = gdal_meta.for_band(b);
-        let pixel_format = if is_palette {
-            base_ifd
-                .sample_type
-                .categorical_pixel_format()
-                .unwrap_or(PixelFormat::R8Uint)
-        } else {
-            PixelFormat::R32Float
-        };
-        let default_name = if base_ifd.photometric == Photometric::Rgb && b < 4 {
-            match b {
-                0 => Some("Red".to_owned()),
-                1 => Some("Green".to_owned()),
-                2 => Some("Blue".to_owned()),
-                3 => Some("NIR / Band 4".to_owned()),
-                _ => None,
-            }
-        } else if is_palette {
-            Some("Class Index".to_owned())
-        } else {
-            None
-        };
-        bands.push(BandInfo {
-            band_key: BandKey::Index(b),
-            index: b,
-            name: gmeta.description.or(default_name),
-            units: gmeta.units,
-            pixel_format,
-            sample_type: base_ifd.sample_type,
-            scale: gmeta.scale.unwrap_or(1.0),
-            offset: gmeta.offset.unwrap_or(0.0),
-            has_embedded_scale_offset: gmeta.scale.is_some() || gmeta.offset.is_some(),
-            nodata: gmeta.nodata.or(nodata_f64),
-            channels: 1,
-            has_alpha: false,
-        });
-    }
-    bands
-}
-
-struct BandsAndStretch {
-    bands: Vec<BandInfo>,
-    per_band_nodata: Vec<Option<f64>>,
-    display_nodata: Option<f64>,
-    initial_mapping: Option<DisplayMapping>,
-}
-
-fn build_bands_and_stretch(
-    base_ifd: &CachedIfd,
-    file_nodata: Option<f64>,
-    gdal_meta: &GdalMetadata,
-    external_bands: &[ExternalBandMeta],
-) -> BandsAndStretch {
-    let mut bands = build_band_infos(base_ifd, file_nodata, gdal_meta);
-    if !external_bands.is_empty() {
-        for band in &mut bands {
-            let BandKey::Index(b) = band.band_key else {
-                continue;
-            };
-            let Some(ext) = external_bands.get(usize::from(b)) else {
-                continue;
-            };
-            if !band.has_embedded_scale_offset && (ext.scale.is_some() || ext.offset.is_some()) {
-                let scale = ext.scale.unwrap_or(1.0);
-                let offset = ext.offset.unwrap_or(0.0);
-                if scale.is_finite() && scale != 0.0 && offset.is_finite() {
-                    band.scale = scale;
-                    band.offset = offset;
-                }
-            }
-            if band.nodata.is_none()
-                && let Some(nd) = ext.nodata
-                && (nd.is_finite() || nd.is_nan())
-            {
-                band.nodata = Some(nd);
-            }
-            if band.units.is_none()
-                && let Some(unit) = ext.unit.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
-                band.units = Some(unit.to_owned());
-            }
-        }
-    }
-
-    let mut per_band_nodata = vec![file_nodata; usize::from(base_ifd.samples_per_pixel)];
-    for info in &bands {
-        if let BandKey::Index(b) = info.band_key
-            && let Some(slot) = per_band_nodata.get_mut(usize::from(b))
-        {
-            *slot = info.nodata;
-        }
-    }
-    let display_nodata = file_nodata.or_else(|| {
-        uniform_display_nodata(&per_band_nodata, base_ifd.pixel_layout.colors().max(1))
-    });
-    if let Some(nd) = display_nodata
-        && let Some(display) = bands.iter_mut().find(|b| b.band_key == BandKey::Display)
-        && display.nodata.is_none()
-    {
-        display.nodata = Some(nd);
-    }
-    let initial_mapping = (!needs_display_stretch(base_ifd))
-        .then(|| identity_display_mapping(base_ifd, display_nodata));
-    BandsAndStretch {
-        bands,
-        per_band_nodata,
-        display_nodata,
-        initial_mapping,
-    }
-}
-
 impl TiffSource {
     /// Open and describe a GeoTIFF/BigTIFF/COG from `byte_source` using
     /// `fingerprint`, `budget`, and `cancel` without reading base-level pixels.
@@ -532,54 +366,6 @@ pub fn read_tiff_datetime(
         .prefetch_tags(&mut reader, &[TAG_DATETIME], tag_cap, cancel)
         .ok()?;
     let raw = base_dir.read_ascii_opt(&reader, TAG_DATETIME);
-    let trimmed = raw.trim().trim_end_matches('\0').trim();
+    let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_georef_with_sidecar_preserves_trouble_when_sidecar_lacks_crs() {
-        let affine = [1.0, 0.0, 100.0, 0.0, -1.0, 200.0];
-        let sidecar_no_crs = crate::sidecar::SidecarGeoref {
-            affine: Some(affine),
-            crs: None,
-        };
-        let (placement, trouble) = merge_georef_with_sidecar(
-            None,
-            true,
-            None,
-            Some("embedded CRS error".to_owned()),
-            Some(sidecar_no_crs.clone()),
-        );
-        assert_eq!(placement.as_ref().map(|p| p.affine), Some(affine));
-        assert_eq!(trouble.as_deref(), Some("embedded CRS error"));
-
-        let (_, fallback_trouble) =
-            merge_georef_with_sidecar(None, true, None, None, Some(sidecar_no_crs));
-        assert!(
-            fallback_trouble
-                .as_deref()
-                .is_some_and(|msg| msg.contains(".prj"))
-        );
-
-        let sidecar_with_crs = crate::sidecar::SidecarGeoref {
-            affine: Some(affine),
-            crs: Some(CrsSpec::from_epsg(4326).expect("EPSG:4326")),
-        };
-        let (placement_ok, trouble_ok) = merge_georef_with_sidecar(
-            None,
-            true,
-            None,
-            Some("embedded CRS error".to_owned()),
-            Some(sidecar_with_crs),
-        );
-        assert!(matches!(
-            placement_ok.as_ref().and_then(|p| p.crs.as_ref()),
-            Some(PlacementCrs::Resolved { .. })
-        ));
-        assert!(trouble_ok.is_none());
-    }
 }

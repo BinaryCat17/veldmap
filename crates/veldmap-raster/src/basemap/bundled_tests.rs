@@ -1,3 +1,4 @@
+use super::super::MAX_BASEMAP_TILE_DIM;
 use super::*;
 
 fn basemap_from_rgba(

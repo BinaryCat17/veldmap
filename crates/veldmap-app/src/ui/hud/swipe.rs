@@ -22,8 +22,8 @@ pub(crate) fn paint_swipe_curtain(
     painter: &egui::Painter,
     viewport_rect: egui::Rect,
     divider_x: f32,
-    left_label: &str,
-    right_label: &str,
+    layers: &[LayerSummary],
+    sides: (Option<LayerId>, Option<LayerId>),
     hovered_or_dragging: bool,
 ) {
     let x = divider_x.clamp(viewport_rect.left(), viewport_rect.right());
@@ -88,8 +88,10 @@ pub(crate) fn paint_swipe_curtain(
             painter.galley(pill.min + pad, galley, egui::Color32::WHITE);
         }
     };
-    paint_side(left_label, x, true);
-    paint_side(right_label, x, false);
+    let left_label = format_swipe_side_label(sides.0, layers);
+    let right_label = format_swipe_side_label(sides.1, layers);
+    paint_side(&left_label, x, true);
+    paint_side(&right_label, x, false);
 }
 
 fn truncate_badge_label(text: &str, max_chars: usize) -> String {
@@ -111,6 +113,12 @@ fn format_swipe_layer_label(layer: &LayerSummary) -> String {
     }
 }
 
+fn format_swipe_side_label(selected: Option<LayerId>, layers: &[LayerSummary]) -> String {
+    selected
+        .and_then(|target| layers.iter().find(|l| l.id == target))
+        .map_or_else(|| "Basemap".to_owned(), format_swipe_layer_label)
+}
+
 fn show_swipe_side_combo(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -120,12 +128,7 @@ fn show_swipe_side_combo(
     on_select: impl FnOnce(Option<LayerId>) -> SwipeHudAction,
 ) -> Option<SwipeHudAction> {
     let mut action = None;
-    let selected_text = selected
-        .and_then(|target| layers.iter().find(|l| l.id == target))
-        .map_or_else(
-            || "Basemap".to_owned(),
-            |l| truncate_badge_label(&format_swipe_layer_label(l), 24),
-        );
+    let selected_text = truncate_badge_label(&format_swipe_side_label(selected, layers), 24);
     let mut picked: Option<Option<LayerId>> = None;
     egui::ComboBox::from_id_salt(id_salt)
         .width(width)

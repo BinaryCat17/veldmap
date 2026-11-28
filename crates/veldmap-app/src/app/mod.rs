@@ -5,6 +5,7 @@
 //! overrides, and [`SceneState`] frame updates.
 
 mod actions;
+mod dialog_events;
 mod dialogs;
 mod fonts;
 mod png_export;
@@ -47,7 +48,9 @@ use crate::ui::settings::{SettingsTab, SettingsWindowState, show_settings_window
 use crate::ui::stac::StacUiState;
 use crate::ui::status_bar::{self, StatusBarInputs};
 use crate::ui::toolbar::{self, ToolbarInputs, ToolbarState};
-use crate::ui::workbench::{WorkbenchInputs, WorkbenchTab, show_workbench_panel};
+use crate::ui::workbench::{
+    WorkbenchInputs, WorkbenchTab, WorkbenchTabInputs, show_workbench_panel,
+};
 
 use dialogs::DialogHost;
 use fonts::build_font_definitions;
@@ -236,7 +239,7 @@ impl VeldmapApp {
         Ok(app)
     }
 
-    pub(super) fn set_status_notice(&mut self, msg: String) {
+    fn set_status_notice(&mut self, msg: String) {
         self.status_notice = Some((msg, Instant::now()));
     }
 
@@ -249,7 +252,7 @@ impl VeldmapApp {
         self.status_notice.as_ref().map(|(s, _)| s.as_str())
     }
 
-    pub(super) fn default_export_caption(&self) -> String {
+    fn default_export_caption(&self) -> String {
         let summaries = self.scene.overlays().layer_summaries();
         if let Some(top) = summaries.iter().rev().find(|l| l.visible) {
             return top.name.clone();
@@ -307,10 +310,34 @@ impl VeldmapApp {
         self.scene.mutate_stac(StacSession::clear_aoi_preview);
     }
 
+    /// Deactivate split-screen swipe UI and drag state without writing
+    /// `session.json`.
+    fn deactivate_swipe_ui(&mut self) {
+        self.swipe.deactivate();
+        self.restore_tracker.clear_pending_swipe();
+        self.viewport.cancel_swipe_drag();
+        self.viewport.set_swipe_bar_rect(None);
+    }
+
+    /// Reset transient viewport tools and floating panel/picker errors without
+    /// persisting an intermediate `session.json` snapshot.
+    fn reset_transient_tools(&mut self) {
+        self.deactivate_draw_aoi();
+        self.scene.mutate_measure(|m| {
+            m.clear();
+            m.set_mode(MeasureMode::Off);
+        });
+        self.panels.measure.clear_notice();
+        self.panels.layers.clear_error();
+        self.panels.crs_picker.close();
+        self.deactivate_swipe_ui();
+        self.swipe.reset();
+    }
+
     /// Single transition point enforcing mutual exclusion between `Navigate`,
     /// `DrawAoiBox`, `Measure`, and `Swipe` (preserving remembered
     /// `last_active_mode` when `explicit_measure_mode` is `None`).
-    pub(in crate::app) fn set_viewport_tool(
+    fn set_viewport_tool(
         &mut self,
         tool: ViewportToolMode,
         explicit_measure_mode: Option<MeasureMode>,
@@ -322,10 +349,7 @@ impl VeldmapApp {
             self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
         }
         if tool != ViewportToolMode::Swipe && self.swipe.is_active() {
-            self.swipe.deactivate();
-            self.restore_tracker.clear_pending_swipe();
-            self.viewport.cancel_swipe_drag();
-            self.viewport.set_swipe_bar_rect(None);
+            self.deactivate_swipe_ui();
             self.persist_session_snapshot(false, &[]);
         }
         match tool {
@@ -355,7 +379,7 @@ impl VeldmapApp {
     }
 
     /// Toggle split-screen swipe mode cleanly via unified tool transitions.
-    pub(super) fn toggle_swipe_tool(&mut self) {
+    fn toggle_swipe_tool(&mut self) {
         if self.swipe.is_active() {
             self.set_viewport_tool(ViewportToolMode::Navigate, None);
         } else {
@@ -515,38 +539,48 @@ impl VeldmapApp {
             return (false, None);
         }
         let total_layers = self.scene.total_layer_count();
-        let fetched_layer_summaries = self.panels.workbench_tab == WorkbenchTab::Layers;
-        let layer_summaries = if fetched_layer_summaries {
-            self.scene.overlays().layer_summaries()
-        } else {
-            Vec::new()
-        };
         let vector_summaries = self.scene.vectors().summaries();
-        let visible_notices = if fetched_layer_summaries {
-            self.restore_tracker.visible_notices()
-        } else {
-            Vec::new()
+        let (wb_out, reusable_summaries) = match self.panels.workbench_tab {
+            WorkbenchTab::Layers => {
+                let layer_summaries = self.scene.overlays().layer_summaries();
+                let visible_notices = self.restore_tracker.visible_notices();
+                let wb_out = show_workbench_panel(
+                    ui,
+                    WorkbenchInputs {
+                        total_layers,
+                        vector_summaries: &vector_summaries,
+                        tab: WorkbenchTabInputs::Layers {
+                            layer_summaries: &layer_summaries,
+                            unavailable_notices: &visible_notices,
+                        },
+                    },
+                    &mut self.panels.layers,
+                    &mut self.panels.stac,
+                );
+                let reusable = wb_out.layer_actions.is_empty().then_some(layer_summaries);
+                (wb_out, reusable)
+            }
+            WorkbenchTab::CloudStac => {
+                let stac_view = self
+                    .scene
+                    .stac()
+                    .view_snapshot(&self.storage.settings().stac);
+                let wb_out = show_workbench_panel(
+                    ui,
+                    WorkbenchInputs {
+                        total_layers,
+                        vector_summaries: &vector_summaries,
+                        tab: WorkbenchTabInputs::CloudStac {
+                            stac: stac_view,
+                            draw_aoi_active: self.panels.draw_aoi_active,
+                        },
+                    },
+                    &mut self.panels.layers,
+                    &mut self.panels.stac,
+                );
+                (wb_out, None)
+            }
         };
-        let stac_view = self
-            .scene
-            .stac()
-            .view_snapshot(&self.storage.settings().stac);
-        let wb_out = show_workbench_panel(
-            ui,
-            WorkbenchInputs {
-                active_tab: self.panels.workbench_tab,
-                total_layers,
-                layer_summaries: &layer_summaries,
-                vector_summaries: &vector_summaries,
-                unavailable_notices: &visible_notices,
-                stac: stac_view,
-                draw_aoi_active: self.panels.draw_aoi_active,
-            },
-            &mut self.panels.layers,
-            &mut self.panels.stac,
-        );
-        let reusable_summaries =
-            (fetched_layer_summaries && wb_out.layer_actions.is_empty()).then_some(layer_summaries);
         let mut needs_repaint = self.apply_layer_actions(wb_out.layer_actions, frame);
         needs_repaint |= self.apply_stac_actions(wb_out.stac_actions, ctx);
         if wb_out.close_requested {
@@ -644,7 +678,7 @@ impl VeldmapApp {
                     let swipe_divider_x = self
                         .swipe
                         .is_active()
-                        .then(|| vp.swipe_divider_x(self.swipe.split_t(), ppp).0);
+                        .then(|| vp.swipe_divider_x(self.swipe.split_t(), ppp));
 
                     let tool_mode = self.active_viewport_tool();
                     if let Some(ev) = self.viewport.handle_viewport_input(
@@ -690,17 +724,15 @@ impl VeldmapApp {
 
                     // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
                     if self.swipe.is_active() {
-                        let (div_x, _) = vp.swipe_divider_x(self.swipe.split_t(), ppp);
-                        let (left_lbl, right_lbl) =
-                            self.swipe.side_labels(&swipe_reconcile_summaries);
+                        let div_x = vp.swipe_divider_x(self.swipe.split_t(), ppp);
                         let hovered_or_drag = self.viewport.is_swipe_dragging()
                             || self.viewport.is_hovering_swipe_divider(&response, div_x);
                         hud::paint_swipe_curtain(
                             &painter,
                             rect,
                             div_x,
-                            &left_lbl,
-                            &right_lbl,
+                            &swipe_reconcile_summaries,
+                            (self.swipe.left_layer(), self.swipe.right_layer()),
                             hovered_or_drag,
                         );
                     }
@@ -885,9 +917,10 @@ impl eframe::App for VeldmapApp {
             && let Some(rect) = self.viewport.viewport_rect()
         {
             let vp = viewport_pixels(&ctx, rect);
-            let (div_x, split_x) = vp.swipe_divider_x(self.swipe.split_t(), ctx.pixels_per_point());
+            let ppp = ctx.pixels_per_point().max(0.5);
+            let cursor_x_px = cursor_pos.x * ppp - vp.left_px as f32;
             self.swipe
-                .excluded_layer_for_cursor(cursor_pos.x, div_x, split_x, vp.width_px)
+                .excluded_layer_for_cursor(cursor_x_px, vp.width_px)
         } else {
             None
         };

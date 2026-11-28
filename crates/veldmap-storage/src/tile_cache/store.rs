@@ -9,7 +9,6 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 
 use crate::StorageError;
-use crate::paths::append_path_suffix;
 
 use super::evict::{EvictOptions, evict_in_tx, reclaim_space};
 use super::key::{DiskTileKey, EncodedKey, TileBlobEncoding, valid_source_key};
@@ -29,7 +28,6 @@ const MAX_CACHED_TILE_BYTES: usize = 16 * 1024 * 1024;
 pub struct DiskCacheStats {
     pub tile_count: u64,
     pub payload_bytes: u64,
-    pub file_bytes: u64,
     pub max_bytes: u64,
 }
 
@@ -462,16 +460,12 @@ impl TileDiskCache {
     }
 
     /// Return current tile count, payload byte total (both O(1) from
-    /// `cache_meta`), file size (including `-wal` sidecar), and cap.
+    /// `cache_meta`), and configured byte cap.
     pub fn stats(&self) -> Result<DiskCacheStats, StorageError> {
         let (payload_bytes, tile_count) = self.reader_pool.with_reader(read_cache_meta_totals)?;
-        let db_path = self.reader_pool.db_path();
-        let main = std::fs::metadata(db_path).map_or(0, |m| m.len());
-        let wal = std::fs::metadata(append_path_suffix(db_path, "-wal")).map_or(0, |m| m.len());
         Ok(DiskCacheStats {
             tile_count,
             payload_bytes,
-            file_bytes: main.saturating_add(wal),
             max_bytes: self.max_bytes.load(Ordering::Acquire),
         })
     }

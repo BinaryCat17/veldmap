@@ -316,7 +316,7 @@ impl Frame {
                 let (lat, lon) = grid.geodetic(fx, fy);
                 match shift {
                     GeographicShift::Datum(datum) => datum.to_wgs84(lat, lon),
-                    GeographicShift::Proj4(proj) => proj.to_wgs84_geodetic(lon, lat),
+                    GeographicShift::Proj4(proj) => proj.geographic_to_wgs84(lat, lon),
                 }
             }
         }
@@ -357,10 +357,7 @@ impl Frame {
             FrameKind::Grid { grid, shift, .. } => {
                 let (src_lat, src_lon) = match shift {
                     GeographicShift::Datum(datum) => datum.shift_from_wgs84(lat_deg, lon_deg),
-                    GeographicShift::Proj4(proj) => {
-                        let (lon, lat) = proj.transform_from_wgs84_geodetic(lat_deg, lon_deg);
-                        (lat, lon)
-                    }
+                    GeographicShift::Proj4(proj) => proj.geographic_from_wgs84(lat_deg, lon_deg),
                 };
                 if !(src_lat.is_finite() && src_lon.is_finite()) {
                     return None;
@@ -414,9 +411,21 @@ impl Frame {
         spans_deg_from_probes(&self.probe_rect_3x3(fx0, fx1, fy0, fy1))
     }
 
+    fn probe_ground_spans_m_and_validity(&self) -> ((f64, f64), bool) {
+        const PROBE_CORNER_CENTER_INDICES: [usize; 5] = [0, 2, 6, 8, 4];
+
+        let probes = self.probe_rect_3x3(0.0, 1.0, 0.0, 1.0);
+        let (deg_x, deg_y) = spans_deg_from_probes(&probes);
+        let probed_x = deg_x.to_radians() * geodesy::SEMI_MAJOR_M;
+        let probed_y = deg_y.to_radians() * geodesy::SEMI_MAJOR_M;
+        let samples_finite = PROBE_CORNER_CENTER_INDICES
+            .into_iter()
+            .all(|i| valid_geodetic_sample(probes[i]));
+        ((probed_x, probed_y), samples_finite)
+    }
+
     fn compute_ground_spans_and_validity(&self) -> ((f64, f64), bool) {
         const CORNERS: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
-        const PROBE_CORNER_CENTER_INDICES: [usize; 5] = [0, 2, 6, 8, 4];
 
         match &self.kind {
             FrameKind::Projected {
@@ -457,30 +466,22 @@ impl Frame {
                 let unit = proj.unit_to_metres();
                 let nominal_x = affine[0].hypot(affine[3]) * unit;
                 let nominal_y = affine[1].hypot(affine[4]) * unit;
-                let probes = self.probe_rect_3x3(0.0, 1.0, 0.0, 1.0);
-                let (deg_x, deg_y) = spans_deg_from_probes(&probes);
-                let probed_x = deg_x.to_radians() * geodesy::SEMI_MAJOR_M;
-                let probed_y = deg_y.to_radians() * geodesy::SEMI_MAJOR_M;
+                let ((probed_x, probed_y), samples_finite) =
+                    self.probe_ground_spans_m_and_validity();
                 let spans = (
                     if probed_x > 0.0 { probed_x } else { nominal_x },
                     if probed_y > 0.0 { probed_y } else { nominal_y },
                 );
-                let samples_finite = PROBE_CORNER_CENTER_INDICES
-                    .into_iter()
-                    .all(|i| valid_geodetic_sample(probes[i]));
                 (spans, samples_finite)
             }
             FrameKind::Grid { grid, .. } => {
                 let (widest_x, widest_y) = grid.widest_spans_m();
-                let probes = self.probe_rect_3x3(0.0, 1.0, 0.0, 1.0);
-                let (deg_x, deg_y) = spans_deg_from_probes(&probes);
-                let probed_x = deg_x.to_radians() * geodesy::SEMI_MAJOR_M;
-                let probed_y = deg_y.to_radians() * geodesy::SEMI_MAJOR_M;
-                let spans = (probed_x.max(widest_x), probed_y.max(widest_y));
-                let samples_finite = PROBE_CORNER_CENTER_INDICES
-                    .into_iter()
-                    .all(|i| valid_geodetic_sample(probes[i]));
-                (spans, samples_finite)
+                let ((probed_x, probed_y), samples_finite) =
+                    self.probe_ground_spans_m_and_validity();
+                (
+                    (probed_x.max(widest_x), probed_y.max(widest_y)),
+                    samples_finite,
+                )
             }
         }
     }

@@ -188,12 +188,11 @@ pub(super) struct ViewportPixels {
 }
 
 impl ViewportPixels {
-    /// Compute the exact HiDPI-aligned logical X coordinate and physical pixel
-    /// offset `(div_x_pt, split_x_px)` of the split-screen swipe curtain.
-    pub(super) fn swipe_divider_x(self, split_t: f32, ppp: f32) -> (f32, u32) {
+    /// Compute the exact HiDPI-aligned logical X coordinate (`div_x_pt`) of
+    /// the split-screen swipe curtain.
+    pub(super) fn swipe_divider_x(self, split_t: f32, ppp: f32) -> f32 {
         let split_x = crate::render::snap_split_x(split_t, self.width_px);
-        let div_x = (self.left_px as f32 + split_x as f32) / ppp.max(0.5);
-        (div_x, split_x)
+        (self.left_px as f32 + split_x as f32) / ppp.max(0.5)
     }
 }
 

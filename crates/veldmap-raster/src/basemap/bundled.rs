@@ -14,7 +14,7 @@ use std::fmt;
 
 use veldmap_core::geo::web_mercator_lat_deg;
 use veldmap_core::tile::{
-    DecodedTile, PixelFormat, PlanetaryScheme, QuadTileId, geodetic_lat_bounds, polar_cap_point,
+    DecodedTile, PlanetaryScheme, QuadTileId, geodetic_lat_bounds, polar_cap_point,
     polar_cap_uv_bounds, tile_lon_bounds, web_mercator_y_bounds,
 };
 
@@ -26,6 +26,7 @@ use crate::color::{
 use crate::mipmap::generate_tile_mipmaps;
 
 use super::map_tile::decode_rgb8_limited;
+use super::render_basemap_rgba8_tile;
 
 /// Downsample an opaque packed `Rgb8` sRGB image 2x in linear light, wrapping
 /// horizontally for equirectangular continuity.
@@ -64,9 +65,6 @@ fn downsample_rgb8_srgb_wrap_x_2x(src: &[u8], src_w: u32, src_h: u32) -> (u32, u
 
     (dw as u32, dh as u32, dst)
 }
-
-/// Maximum single virtual tile dimension accepted by [`BundledBasemap::render_tile_sized`].
-const MAX_BASEMAP_TILE_DIM: u32 = 2048;
 
 /// Maximum dimension accepted for a bundled global equirectangular basemap.
 const MAX_EQUIR_DIM: u32 = 8192;
@@ -268,62 +266,25 @@ impl BundledBasemap {
         id: QuadTileId,
         tile_px: u32,
     ) -> Result<DecodedTile, RasterError> {
-        if tile_px == 0 || tile_px > MAX_BASEMAP_TILE_DIM {
-            return Err(RasterError::InvalidDimensions {
-                width: tile_px,
-                height: tile_px,
-            });
-        }
-
-        let out_of_range = || RasterError::TileOutOfRange {
-            scheme: id.scheme.into_tile_scheme(),
-            level: id.level,
-            x: id.x,
-            y: id.y,
-        };
-
         let max_level = match id.scheme {
             PlanetaryScheme::PolarCap { .. } => self.config.polar_max_level,
             PlanetaryScheme::Geodetic | PlanetaryScheme::WebMercator => self.config.max_level,
         };
-        if id.level > max_level {
-            return Err(out_of_range());
-        }
-        let (cols, rows) = id.checked_grid_dims().ok_or_else(out_of_range)?;
-
-        let tile_usize = tile_px as usize;
-        let total_bytes = tile_usize
-            .checked_mul(tile_usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or(RasterError::InvalidDimensions {
-                width: tile_px,
-                height: tile_px,
-            })?;
-        let mut data = vec![0u8; total_bytes];
-
-        let to_lin = srgb_to_linear_lut();
-        let to_srgb = linear_to_srgb_lut();
-        let ctx = TileRenderContext {
-            id,
-            tile_px,
-            cols,
-            rows,
-            to_lin,
-            to_srgb,
-        };
-
-        match id.scheme {
-            PlanetaryScheme::Geodetic => self.render_geodetic_tile(&ctx, &mut data),
-            PlanetaryScheme::WebMercator => self.render_web_mercator_tile(&ctx, &mut data),
-            PlanetaryScheme::PolarCap { north } => {
-                self.render_polar_cap_tile(&ctx, north, &mut data);
-            }
-        }
-
-        DecodedTile::try_new(tile_px, tile_px, PixelFormat::Rgba8UnormSrgb, data).map_err(|_| {
-            RasterError::InvalidDimensions {
-                width: tile_px,
-                height: tile_px,
+        render_basemap_rgba8_tile(id, tile_px, max_level, |cols, rows, data| {
+            let ctx = TileRenderContext {
+                id,
+                tile_px,
+                cols,
+                rows,
+                to_lin: srgb_to_linear_lut(),
+                to_srgb: linear_to_srgb_lut(),
+            };
+            match id.scheme {
+                PlanetaryScheme::Geodetic => self.render_geodetic_tile(&ctx, data),
+                PlanetaryScheme::WebMercator => self.render_web_mercator_tile(&ctx, data),
+                PlanetaryScheme::PolarCap { north } => {
+                    self.render_polar_cap_tile(&ctx, north, data);
+                }
             }
         })
     }

@@ -1,14 +1,12 @@
 //! Asynchronous STAC `/search` HTTP client sharing [`NetContext`].
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::Method;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::Value;
-use tokio::sync::Notify;
-use veldmap_core::sync::{CancelToken, lock_unpoisoned};
+use veldmap_core::sync::CancelToken;
 
 use crate::context::NetContext;
 use crate::http::{BodyReadError, link_cancel_token, parse_custom_headers, read_body_capped};
@@ -94,7 +92,7 @@ fn prepare_request_auth(
     {
         secrets.push(secret);
     }
-    let uses_auth = !custom_headers.is_empty() || auth.has_credentials();
+    let uses_auth = auth.has_credentials();
 
     Ok(PreparedStacRequest {
         url,
@@ -146,8 +144,7 @@ fn prepare_next_request(
             "refusing HTTPS-to-HTTP downgrade on STAC next link".to_owned(),
         ));
     }
-    let has_auth = !matches!(catalog.auth, StacAuth::None);
-    if has_auth && !same_http_origin(endpoint, target) {
+    if catalog.auth.has_credentials() && !same_http_origin(endpoint, target) {
         return Err(StacError::LinkRejected(
             "refusing to send STAC credentials to off-origin next link".to_owned(),
         ));
@@ -352,288 +349,6 @@ impl StacClient {
     }
 }
 
-/// Bounded maximum entries retained in [`StacItemFlightCache`] per epoch.
-const MAX_ITEM_FLIGHT_CACHE_ENTRIES: usize = 64;
-
-/// Default TTL for cached successful `StacItem` refreshes (`60 s`) so
-/// concurrent bands of a restored recipe or timeline epoch coalesce without
-/// replaying stale presigned asset URLs on long-lived sessions.
-const DEFAULT_ITEM_FLIGHT_TTL: Duration = Duration::from_secs(60);
-
-type ItemFlightKey = (u64, String, [u8; 32]);
-
-#[derive(Clone)]
-enum SlotState {
-    Pending,
-    Settled(Result<Arc<StacItem>, Arc<StacError>>),
-    Aborted,
-}
-
-struct InFlightSlot {
-    notify: Notify,
-    state: Mutex<SlotState>,
-}
-
-impl InFlightSlot {
-    fn new() -> Self {
-        Self {
-            notify: Notify::new(),
-            state: Mutex::new(SlotState::Pending),
-        }
-    }
-
-    fn finish(&self, next: SlotState) {
-        {
-            let mut st = lock_unpoisoned(&self.state);
-            *st = next;
-        }
-        self.notify.notify_waiters();
-    }
-}
-
-#[derive(Clone)]
-enum ItemFlightState {
-    InFlight(Arc<InFlightSlot>),
-    Done {
-        item: Arc<StacItem>,
-        cached_at: Instant,
-    },
-}
-
-/// Panic- and cancel-safe RAII cleanup guard for a leader in
-/// [`StacItemFlightCache`]: removes the `InFlight` slot, marks the slot
-/// `Aborted`, and wakes all waiting followers if the leader is cancelled or
-/// panics before resolving.
-struct ItemFlightLeaderGuard {
-    state: Arc<Mutex<ItemFlightCacheInner>>,
-    key: ItemFlightKey,
-    slot: Arc<InFlightSlot>,
-    settled: bool,
-}
-
-impl ItemFlightLeaderGuard {
-    fn settle_ok(mut self, item: Arc<StacItem>, ttl: Duration) {
-        self.settled = true;
-        let now = Instant::now();
-        {
-            let mut inner = lock_unpoisoned(&self.state);
-            if inner.entries.len() >= MAX_ITEM_FLIGHT_CACHE_ENTRIES {
-                // First drop expired completed entries; if still full, evict
-                // completed entries while preserving active `InFlight` slots.
-                inner.entries.retain(|_, state| match state {
-                    ItemFlightState::InFlight(_) => true,
-                    ItemFlightState::Done { cached_at, .. } => {
-                        now.saturating_duration_since(*cached_at) < ttl
-                    }
-                });
-                if inner.entries.len() >= MAX_ITEM_FLIGHT_CACHE_ENTRIES {
-                    inner
-                        .entries
-                        .retain(|_, state| matches!(state, ItemFlightState::InFlight(_)));
-                }
-            }
-            if matches!(
-                inner.entries.get(&self.key),
-                Some(ItemFlightState::InFlight(s)) if Arc::ptr_eq(s, &self.slot)
-            ) {
-                inner.entries.insert(
-                    self.key.clone(),
-                    ItemFlightState::Done {
-                        item: Arc::clone(&item),
-                        cached_at: now,
-                    },
-                );
-            }
-        }
-        self.slot.finish(SlotState::Settled(Ok(item)));
-    }
-
-    fn settle_err(mut self, err: Arc<StacError>) {
-        self.settled = true;
-        {
-            let mut inner = lock_unpoisoned(&self.state);
-            // Never persist `Err` across calls so subsequent manual retries
-            // issue a fresh request; currently parked followers still receive
-            // `err` via `self.slot`.
-            if matches!(
-                inner.entries.get(&self.key),
-                Some(ItemFlightState::InFlight(s)) if Arc::ptr_eq(s, &self.slot)
-            ) {
-                inner.entries.remove(&self.key);
-            }
-        }
-        self.slot.finish(SlotState::Settled(Err(err)));
-    }
-}
-
-impl Drop for ItemFlightLeaderGuard {
-    fn drop(&mut self) {
-        if !self.settled {
-            {
-                let mut inner = lock_unpoisoned(&self.state);
-                if matches!(
-                    inner.entries.get(&self.key),
-                    Some(ItemFlightState::InFlight(s)) if Arc::ptr_eq(s, &self.slot)
-                ) {
-                    inner.entries.remove(&self.key);
-                }
-            }
-            self.slot.finish(SlotState::Aborted);
-        }
-    }
-}
-
-enum FlightSlotRole {
-    Done(Arc<StacItem>),
-    Follower(Arc<InFlightSlot>),
-    Leader(Arc<InFlightSlot>),
-}
-
-#[derive(Default)]
-struct ItemFlightCacheInner {
-    last_epoch: u64,
-    entries: HashMap<ItemFlightKey, ItemFlightState>,
-}
-
-/// Async singleflight & short-TTL coalescing cache for [`StacClient::fetch_item_async`].
-///
-/// Deduplicates concurrent `401`/`403` `stac_item_href` refreshes across bands
-/// of a restored `BandMath` recipe or timeline epoch keyed by
-/// `(scope_epoch, item_href, auth_fingerprint)`, expires cached `Ok` items
-/// after a short TTL (`60 s` by default), never persists errors across retries,
-/// respects each follower's independent [`CancelToken`], and avoids lost
-/// wakeups or leader-cancellation deadlocks.
-#[derive(Clone)]
-pub struct StacItemFlightCache {
-    inner: Arc<Mutex<ItemFlightCacheInner>>,
-    ttl: Duration,
-}
-
-impl Default for StacItemFlightCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StacItemFlightCache {
-    pub fn new() -> Self {
-        Self::with_ttl(DEFAULT_ITEM_FLIGHT_TTL)
-    }
-
-    /// Construct a cache with a custom success-entry TTL.
-    pub fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(ItemFlightCacheInner::default())),
-            ttl,
-        }
-    }
-
-    /// Fetch `item_href` coalesced across concurrent callers sharing the same
-    /// `(scope_epoch, item_href, auth)` triple, serving recent `Ok` results
-    /// within the cache TTL while never poisoning subsequent retries on error.
-    pub async fn fetch_item_coalesced_async(
-        &self,
-        client: &StacClient,
-        scope_epoch: u64,
-        item_href: &str,
-        auth: &StacAuth,
-        cancel: &CancelToken,
-    ) -> Result<Arc<StacItem>, Arc<StacError>> {
-        let key: ItemFlightKey = (scope_epoch, item_href.to_owned(), auth.auth_fingerprint());
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Arc::new(StacError::Cancelled));
-            }
-            let now = Instant::now();
-            let role = {
-                let mut inner = lock_unpoisoned(&self.inner);
-                if scope_epoch > inner.last_epoch {
-                    inner.last_epoch = scope_epoch;
-                    // Prune stale completed epochs while preserving active
-                    // `InFlight` slots so parked followers always wake cleanly.
-                    inner.entries.retain(|(ep, _, _), state| {
-                        *ep >= scope_epoch || matches!(state, ItemFlightState::InFlight(_))
-                    });
-                }
-                match inner.entries.get(&key) {
-                    Some(ItemFlightState::Done { item, cached_at })
-                        if now.saturating_duration_since(*cached_at) < self.ttl =>
-                    {
-                        FlightSlotRole::Done(Arc::clone(item))
-                    }
-                    Some(ItemFlightState::InFlight(slot)) => {
-                        FlightSlotRole::Follower(Arc::clone(slot))
-                    }
-                    None | Some(ItemFlightState::Done { .. }) => {
-                        let slot = Arc::new(InFlightSlot::new());
-                        inner
-                            .entries
-                            .insert(key.clone(), ItemFlightState::InFlight(Arc::clone(&slot)));
-                        FlightSlotRole::Leader(slot)
-                    }
-                }
-            };
-
-            let leader_slot = match role {
-                FlightSlotRole::Done(item) => return Ok(item),
-                FlightSlotRole::Follower(slot) => {
-                    let notified = slot.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    // Re-check slot state strictly after enabling notification
-                    // so no leader wakeup can be lost.
-                    {
-                        let st = lock_unpoisoned(&slot.state);
-                        match &*st {
-                            SlotState::Settled(res) => return res.clone(),
-                            SlotState::Aborted => continue,
-                            SlotState::Pending => {}
-                        }
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(Arc::new(StacError::Cancelled)),
-                        _ = notified => {}
-                    }
-                    let st = lock_unpoisoned(&slot.state);
-                    match &*st {
-                        SlotState::Settled(res) => return res.clone(),
-                        SlotState::Aborted | SlotState::Pending => continue,
-                    }
-                }
-                FlightSlotRole::Leader(slot) => slot,
-            };
-
-            // We own the singleflight slot as leader with the exact slot
-            // published to any followers.
-            let guard = ItemFlightLeaderGuard {
-                state: Arc::clone(&self.inner),
-                key: key.clone(),
-                slot: leader_slot,
-                settled: false,
-            };
-            match client.fetch_item_async(item_href, auth, cancel).await {
-                Ok(item) => {
-                    let arc = Arc::new(item);
-                    guard.settle_ok(Arc::clone(&arc), self.ttl);
-                    return Ok(arc);
-                }
-                Err(err) if err.is_cancelled() => {
-                    // Drop guard without settling so uncancelled followers can
-                    // take over leadership cleanly.
-                    drop(guard);
-                    return Err(Arc::new(err));
-                }
-                Err(err) => {
-                    let arc_err = Arc::new(err);
-                    guard.settle_err(Arc::clone(&arc_err));
-                    return Err(arc_err);
-                }
-            }
-        }
-    }
-}
-
 async fn read_error_detail(
     resp: &mut reqwest::Response,
     status: reqwest::StatusCode,
@@ -756,5 +471,73 @@ mod tests {
         };
         let (prepared_bearer, _) = prepare_search_request(&bearer_cfg, &query).expect("bearer");
         assert!(prepared_bearer.secrets.iter().any(|s| s.raw() == "abc"));
+    }
+
+    #[test]
+    fn whitespace_only_auth_does_not_block_off_origin_next_links() {
+        let query = StacSearchQuery::default();
+        let off_origin_next = StacNextLink {
+            href: "https://cdn.other.example/v1/search?page=2".to_owned(),
+            method: StacNextMethod::Get,
+            body: None,
+            merge: false,
+        };
+
+        let empty_auths = [
+            StacAuth::None,
+            StacAuth::Bearer("   \t\n  ".to_owned()),
+            StacAuth::ApiKey {
+                header_name: "   ".to_owned(),
+                value: "secret".to_owned(),
+            },
+            StacAuth::ApiKey {
+                header_name: "x-api-key".to_owned(),
+                value: " \t ".to_owned(),
+            },
+            StacAuth::SasQuery("  ??&&  ".to_owned()),
+        ];
+
+        for auth in empty_auths {
+            assert!(
+                !auth.has_credentials(),
+                "expected empty/whitespace auth to report no credentials: {auth:?}"
+            );
+            let catalog = StacCatalogConfig {
+                endpoint: "https://stac.example.org/v1".to_owned(),
+                collection: "sentinel-2-l2a".to_owned(),
+                auth,
+            };
+            let (prepared, method, body) = prepare_next_request(&catalog, &query, &off_origin_next)
+                .expect("whitespace-only auth must not trigger off-origin next-link rejection");
+            assert_eq!(method, Method::GET);
+            assert!(body.is_none());
+            assert!(!prepared.uses_auth);
+            assert!(prepared.custom_headers.is_empty());
+        }
+
+        let active_auths = [
+            StacAuth::Bearer("tok".to_owned()),
+            StacAuth::ApiKey {
+                header_name: "x-api-key".to_owned(),
+                value: "tok".to_owned(),
+            },
+            StacAuth::SasQuery("?sig=abc".to_owned()),
+        ];
+
+        for auth in active_auths {
+            assert!(
+                auth.has_credentials(),
+                "expected active auth to report credentials: {auth:?}"
+            );
+            let catalog = StacCatalogConfig {
+                endpoint: "https://stac.example.org/v1".to_owned(),
+                collection: "sentinel-2-l2a".to_owned(),
+                auth,
+            };
+            let err = prepare_next_request(&catalog, &query, &off_origin_next)
+                .err()
+                .expect("active auth must still reject off-origin next link");
+            assert!(matches!(err, StacError::LinkRejected(_)));
+        }
     }
 }

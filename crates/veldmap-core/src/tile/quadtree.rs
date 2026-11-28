@@ -130,8 +130,6 @@ pub struct VisibleTile {
     pub uv_rect: [f32; 4],
     /// Tile-local CPU `f64` RTC origin in ECEF metres.
     pub origin_ecef_m: DVec3,
-    /// Conservative ECEF bounding sphere in metres.
-    pub ball: Ball,
     /// Maximum diagonal chord sagitta of one `grid_cells x grid_cells` mesh
     /// cell in metres.
     pub sag_cell_diag_m: f64,
@@ -144,14 +142,16 @@ pub struct VisibleTile {
 
 struct DescribedTile {
     tile: VisibleTile,
+    /// Conservative ECEF bounding sphere in metres.
+    ball: Ball,
     samples: [DVec3; 25],
     sample_sag_m: f64,
     max_subcell_arc_deg: f64,
 }
 
-/// Compute tile metadata (`origin_ecef_m`, conservative `Ball`, cell-diagonal
-/// chord sagitta, and skirt depth) for `id`, returning `None` if `id` is out of
-/// domain (e.g. a `Geodetic` tile fully inside a polar cap).
+/// Compute tile metadata (`origin_ecef_m`, cell-diagonal chord sagitta, and
+/// skirt depth) for `id`, returning `None` if `id` is out of domain (e.g. a
+/// `Geodetic` tile fully inside a polar cap).
 #[cfg(any(test, feature = "test-support"))]
 pub fn describe_tile(id: QuadTileId, config: &QuadtreeConfig) -> Option<VisibleTile> {
     describe_tile_with_samples(id, config).map(|described| described.tile)
@@ -288,12 +288,12 @@ fn describe_tile_with_samples(id: QuadTileId, config: &QuadtreeConfig) -> Option
         tex_id,
         uv_rect,
         origin_ecef_m,
-        ball,
         sag_cell_diag_m,
         skirt_depth_m,
     };
     Some(DescribedTile {
         tile,
+        ball,
         samples,
         sample_sag_m,
         max_subcell_arc_deg,
@@ -314,23 +314,24 @@ fn tile_visible(frustum: &CullFrustum, described: &DescribedTile) -> bool {
             return false;
         }
     }
-    frustum.admits(&described.tile.ball)
+    frustum.admits(&described.ball)
 }
 
 /// Approximate ground width of one tile in metres (used for texture SSE while
 /// `level < max_tex_level`).
-fn approx_tile_width_m(tile: &VisibleTile) -> f64 {
-    if tile.id.level <= 1
-        && let Some((cols, _)) = tile.id.scheme.grid_dims(tile.id.level)
+fn approx_tile_width_m(described: &DescribedTile) -> f64 {
+    let id = described.tile.id;
+    if id.level <= 1
+        && let Some((cols, _)) = id.scheme.grid_dims(id.level)
         && matches!(
-            tile.id.scheme,
+            id.scheme,
             PlanetaryScheme::Geodetic | PlanetaryScheme::WebMercator
         )
     {
         return EQUATORIAL_CIRCUMFERENCE_M / f64::from(cols);
     }
     // Bounding-sphere radius is ~half the tile diagonal (`sqrt(2)/2 * width`).
-    (tile.ball.radius * std::f64::consts::SQRT_2).max(1.0)
+    (described.ball.radius * std::f64::consts::SQRT_2).max(1.0)
 }
 
 fn is_polar_perimeter(id: QuadTileId) -> bool {
@@ -344,18 +345,19 @@ fn is_polar_perimeter(id: QuadTileId) -> bool {
 }
 
 fn should_subdivide(
-    tile: &VisibleTile,
+    described: &DescribedTile,
     eye: DVec3,
     camera_height_m: f64,
     focal_px: f64,
     config: &QuadtreeConfig,
 ) -> bool {
+    let tile = &described.tile;
     let max_geom = config.max_geom_for(tile.id.scheme);
     if tile.id.level >= max_geom {
         return false;
     }
 
-    let dist_m = (tile.ball.centre.distance(eye) - tile.ball.radius)
+    let dist_m = (described.ball.centre.distance(eye) - described.ball.radius)
         .max(camera_height_m)
         .max(1.0);
 
@@ -379,7 +381,7 @@ fn should_subdivide(
         tex_subdiv_cap = tex_subdiv_cap.max(config.max_tex_level.saturating_sub(level_shift));
     }
     if tile.id.level < tex_subdiv_cap {
-        let texel_m = approx_tile_width_m(tile) / f64::from(config.tile_px.max(1));
+        let texel_m = approx_tile_width_m(described) / f64::from(config.tile_px.max(1));
         let sse_tex_px = (texel_m * focal_px) / dist_m;
         if sse_tex_px > config.max_tex_sse_px {
             return true;
@@ -450,7 +452,7 @@ pub fn traverse(
         if !tile_visible(&frustum, &described) {
             continue;
         }
-        if should_subdivide(&described.tile, eye, height_m, focal_px, config) {
+        if should_subdivide(&described, eye, height_m, focal_px, config) {
             for child in id.children() {
                 stack.push(child);
             }

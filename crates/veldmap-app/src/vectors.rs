@@ -1,6 +1,6 @@
 //! Read-only GeoJSON vector overlay subsystem ([`VectorManager`]), off-UI-thread
 //! file loader, and dedicated background I/O worker decoupled from raster
-//! `OverlayManager` and `crate::storage::session`.
+//! `OverlayManager` and `crate::storage::wire` / `crate::storage::layers`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,7 +50,7 @@ pub(crate) struct VectorLayerSummary {
 
 /// Borrowed persistence view of a loaded vector overlay layer for
 /// `session.json` serialization without coupling `vectors` to
-/// `crate::storage::session`.
+/// `crate::storage::wire` / `crate::storage::layers`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VectorPersistEntry<'a> {
     pub(crate) path: &'a Path,

@@ -26,14 +26,8 @@ fn fs_reduce(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
     let qnan = bitcast<f32>(params.nan_bits);
     let px = vec2<i32>(i32(frag_pos.x), i32(frag_pos.y));
 
-    if params.scl_mask_enabled != 0u {
-        let mdims = vec2<i32>(textureDimensions(mask_tex, 0));
-        if px.x >= 0 && px.y >= 0 && px.x < mdims.x && px.y < mdims.y {
-            let scl_class = textureLoad(mask_tex, px, 0).r;
-            if scl_class < 32u && ((params.scl_mask_bits & (1u << scl_class)) != 0u) {
-                return qnan;
-            }
-        }
+    if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {
+        return qnan;
     }
 
     let a = textureLoad(band0_tex, px, 0).r;

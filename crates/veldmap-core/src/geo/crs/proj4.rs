@@ -139,17 +139,7 @@ impl Proj4Projection {
         self.warning.as_ref()
     }
 
-    /// Convert projected `(x, y)` (or source-datum `(lon_deg, lat_deg)` when
-    /// geographic) into WGS84 `(lat_deg, lon_deg)`.
-    pub(in crate::geo) fn to_wgs84_geodetic(&self, x: f64, y: f64) -> (f64, f64) {
-        if !(x.is_finite() && y.is_finite()) {
-            return (f64::NAN, f64::NAN);
-        }
-        let mut pt = if self.proj.is_latlong() {
-            (x.to_radians(), y.to_radians())
-        } else {
-            (x, y)
-        };
+    fn transform_pair_to_wgs84(&self, mut pt: (f64, f64)) -> (f64, f64) {
         if proj4rs::transform::transform(&self.proj, wgs84_proj(), &mut pt).is_err() {
             return (f64::NAN, f64::NAN);
         }
@@ -162,24 +152,59 @@ impl Proj4Projection {
         }
     }
 
-    /// Convert WGS84 `(lat_deg, lon_deg)` into projected `(x, y)` (or
-    /// source-datum `(lon_deg, lat_deg)` when geographic).
+    fn transform_pair_from_wgs84(&self, lat_deg: f64, lon_deg: f64) -> Option<(f64, f64)> {
+        if !(lat_deg.is_finite() && lon_deg.is_finite()) {
+            return None;
+        }
+        let mut pt = (lon_deg.to_radians(), lat_deg.to_radians());
+        proj4rs::transform::transform(wgs84_proj(), &self.proj, &mut pt)
+            .ok()
+            .map(|()| pt)
+    }
+
+    /// Convert projected `(x, y)` into WGS84 `(lat_deg, lon_deg)`.
+    pub(in crate::geo) fn to_wgs84_geodetic(&self, x: f64, y: f64) -> (f64, f64) {
+        debug_assert!(!self.proj.is_latlong());
+        if !(x.is_finite() && y.is_finite()) {
+            return (f64::NAN, f64::NAN);
+        }
+        self.transform_pair_to_wgs84((x, y))
+    }
+
+    /// Convert WGS84 `(lat_deg, lon_deg)` into projected `(x, y)`.
     pub(in crate::geo) fn transform_from_wgs84_geodetic(
         &self,
         lat_deg: f64,
         lon_deg: f64,
     ) -> (f64, f64) {
+        debug_assert!(!self.proj.is_latlong());
+        self.transform_pair_from_wgs84(lat_deg, lon_deg)
+            .unwrap_or((f64::NAN, f64::NAN))
+    }
+
+    /// Convert source-datum geographic `(lat_deg, lon_deg)` into WGS84
+    /// `(lat_deg, lon_deg)`.
+    pub(in crate::geo) fn geographic_to_wgs84(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
+        debug_assert!(self.proj.is_latlong());
         if !(lat_deg.is_finite() && lon_deg.is_finite()) {
             return (f64::NAN, f64::NAN);
         }
-        let mut pt = (lon_deg.to_radians(), lat_deg.to_radians());
-        if proj4rs::transform::transform(wgs84_proj(), &self.proj, &mut pt).is_err() {
+        self.transform_pair_to_wgs84((lon_deg.to_radians(), lat_deg.to_radians()))
+    }
+
+    /// Convert WGS84 `(lat_deg, lon_deg)` into source-datum geographic
+    /// `(lat_deg, lon_deg)`.
+    pub(in crate::geo) fn geographic_from_wgs84(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
+        debug_assert!(self.proj.is_latlong());
+        let Some((lon_rad, lat_rad)) = self.transform_pair_from_wgs84(lat_deg, lon_deg) else {
             return (f64::NAN, f64::NAN);
-        }
-        if self.proj.is_latlong() {
-            (pt.0.to_degrees(), pt.1.to_degrees())
+        };
+        let lat = lat_rad.to_degrees();
+        let lon = lon_rad.to_degrees();
+        if lat.is_finite() && lon.is_finite() {
+            (lat, lon)
         } else {
-            pt
+            (f64::NAN, f64::NAN)
         }
     }
 }
@@ -407,5 +432,26 @@ mod tests {
                 .expect("rebuild proj without WKT warning");
         without_warning.warning = None;
         assert_ne!(foreign, without_warning);
+    }
+
+    #[test]
+    fn geographic_methods_preserve_lat_lon_axis_order_and_reject_non_finite() {
+        let pulkovo = Proj4Projection::from_proj_string(
+            "+proj=longlat +ellps=krass +towgs84=23.57,-140.95,-79.8,0,0.35,0.79,-0.22 +no_defs",
+            Some("Pulkovo 1942".to_string()),
+        )
+        .expect("Pulkovo 1942 geographic");
+        assert!(pulkovo.is_geographic());
+
+        let src = (55.7558, 37.6173);
+        let wgs = pulkovo.geographic_to_wgs84(src.0, src.1);
+        assert!(ground_m(wgs, src) > 50.0 && ground_m(wgs, src) < 500.0);
+        let back = pulkovo.geographic_from_wgs84(wgs.0, wgs.1);
+        assert!(ground_m(back, src) < 0.01);
+
+        let (bad_lat, bad_lon) = pulkovo.geographic_to_wgs84(f64::NAN, 37.0);
+        assert!(bad_lat.is_nan() && bad_lon.is_nan());
+        let (bad_lat2, bad_lon2) = pulkovo.geographic_from_wgs84(55.0, f64::INFINITY);
+        assert!(bad_lat2.is_nan() && bad_lon2.is_nan());
     }
 }

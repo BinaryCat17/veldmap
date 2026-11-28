@@ -2,9 +2,11 @@
 //! remote-COG range coalescing/prefetching, and worker execution over
 //! [`super::disk_cache`].
 
-pub(super) mod band_stats;
+mod band_stats;
 mod pass;
 mod pointwise;
+
+pub(super) use band_stats::BandStatsTracker;
 
 use std::sync::Arc;
 

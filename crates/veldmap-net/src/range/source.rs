@@ -16,11 +16,11 @@ use veldmap_core::tile::SourceFingerprint;
 use crate::context::NetContext;
 use crate::http::{link_cancel_token, parse_custom_headers};
 use crate::limiter::HostLimiters;
+use crate::range_pool::{BlockPoolKey, PrefetchBudget, RANGE_BLOCK_SIZE, RangeBlockPool};
 use crate::redact::{EncodedSecret, sanitize_url_for_display};
 use crate::url::extract_host;
 
 use super::config::{HttpRangeConfig, RangeOpenError};
-use super::pool::{BlockPoolKey, PrefetchBudget, RANGE_BLOCK_SIZE, RangeBlockPool};
 use super::protocol::fingerprint_remote_source;
 use super::singleflight::{
     BlockFlight, LeaderCleanupGuard, SharedRangeError, SingleflightTable, WaiterGuard,
@@ -416,7 +416,7 @@ impl HttpRangeSource {
         Ok(Self { inner })
     }
 
-    /// Blocking wrapper around [`Self::open_async`], enforcing that it is never
+    /// Blocking wrapper around [`Self::open_async`], asserting that it is never
     /// invoked from inside a Tokio worker thread.
     #[cfg(any(test, feature = "test-support"))]
     pub fn open(
@@ -425,9 +425,10 @@ impl HttpRangeSource {
         config: HttpRangeConfig,
         cancel: &CancelToken,
     ) -> Result<Self, RangeOpenError> {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return Err(RangeOpenError::CalledInsideTokioRuntime);
-        }
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "blocking HttpRangeSource::open called inside a Tokio runtime"
+        );
         let handle = net.handle().clone();
         handle.block_on(Self::open_async(net, url, config, cancel))
     }

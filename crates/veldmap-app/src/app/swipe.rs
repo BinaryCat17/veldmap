@@ -3,7 +3,7 @@
 //! quadtree or overlay cull lists).
 
 use crate::layers::{LayerId, LayerSummary};
-use crate::render::SwipeRenderState;
+use crate::render::{SwipeRenderState, SwipeSide, swipe_excluded_side_at_divider};
 
 /// Interactive split-screen swipe curtain state comparing any two loaded raster
 /// layers (or one raster layer against the underlying stack / basemap).
@@ -151,26 +151,20 @@ impl SwipeState {
         removed_any
     }
 
-    /// Return the layer ID clipped away by the active swipe curtain at cursor
-    /// logical X coordinate `cursor_x` (matching `ResolvedSwipe::scissor_for_layer`
-    /// identically, including `split_x == 0`, `split_x >= width_px`, and
-    /// same-layer full-viewport collapse).
+    /// Return the layer ID clipped away by the active swipe curtain at
+    /// viewport-local physical pixel X coordinate `cursor_x_px`, delegating to
+    /// [`swipe_excluded_side_at_divider`] so cursor probing matches
+    /// `ResolvedSwipe::scissor_for_layer` identically (including `split_x == 0`,
+    /// `split_x >= width_px`, and same-layer full-viewport collapse).
     pub(super) fn excluded_layer_for_cursor(
         &self,
-        cursor_x: f32,
-        div_x: f32,
-        split_x: u32,
+        cursor_x_px: f32,
         width_px: u32,
     ) -> Option<LayerId> {
-        if !self.active || self.left_layer == self.right_layer {
-            return None;
-        }
-        if split_x == 0 {
-            self.left_layer
-        } else if split_x >= width_px || cursor_x < div_x {
-            self.right_layer
-        } else {
-            self.left_layer
+        let state = self.to_render_state()?;
+        match swipe_excluded_side_at_divider(&state, cursor_x_px, width_px)? {
+            SwipeSide::Left => self.left_layer,
+            SwipeSide::Right => self.right_layer,
         }
     }
 
@@ -182,23 +176,170 @@ impl SwipeState {
             right_layer: self.right_layer.map(LayerId::raw),
         })
     }
+}
 
-    /// Resolve human-readable labels for the left and right sides of the
-    /// divider.
-    pub(super) fn side_labels(&self, layers: &[LayerSummary]) -> (String, String) {
-        let lookup = |id: Option<LayerId>| -> String {
-            id.and_then(|target| layers.iter().find(|l| l.id == target))
-                .map_or_else(
-                    || "Basemap".to_owned(),
-                    |l| {
-                        if l.visible {
-                            l.name.clone()
-                        } else {
-                            format!("{} (hidden)", l.name)
-                        }
-                    },
-                )
-        };
-        (lookup(self.left_layer), lookup(self.right_layer))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::{ColormapId, LayerSummaryKind, TimelineCompareMode, TimelineSummary};
+
+    fn test_layer(raw_id: u64, visible: bool) -> LayerSummary {
+        LayerSummary {
+            id: LayerId::from_raw_for_test(raw_id),
+            name: format!("Layer {raw_id}"),
+            is_remote: false,
+            remote_url: None,
+            visible,
+            opacity: 1.0,
+            source_pixel_size_m: None,
+            footprint: None,
+            in_flight: 0,
+            pass_active: false,
+            crs_label: "EPSG:4326".to_owned(),
+            datum_warning: None,
+            sample_info: "RGBA8".to_owned(),
+            detail_limit_level: 0,
+            last_error: None,
+            can_move_up: false,
+            can_move_down: false,
+            kind: LayerSummaryKind::Timeline(Box::new(TimelineSummary {
+                width: None,
+                height: None,
+                epochs: Vec::new(),
+                filtered_indices: Vec::new(),
+                active_idx: 0,
+                compare: TimelineCompareMode::Single,
+                max_cloud_cover: None,
+                has_cloud_cover_data: false,
+                supports_scalar_diff: false,
+                supports_cross_fade: false,
+                diff_colormap: ColormapId::RdBu,
+                diff_invert_colormap: false,
+                diff_stretch_min: -1.0,
+                diff_stretch_max: 1.0,
+                band_math: None,
+                scientific: None,
+                categorical: None,
+            })),
+        }
+    }
+
+    #[test]
+    fn activate_picks_top_two_visible_or_falls_back_to_hidden_and_basemap() {
+        let layers = vec![
+            test_layer(1, true),
+            test_layer(2, false),
+            test_layer(3, true),
+        ];
+        let mut swipe = SwipeState::default();
+        swipe.activate(&layers);
+        assert!(swipe.is_active());
+        assert_eq!(swipe.left_layer(), Some(LayerId::from_raw_for_test(3)));
+        assert_eq!(swipe.right_layer(), Some(LayerId::from_raw_for_test(1)));
+
+        // Re-activating preserves existing valid selection.
+        swipe.swap_sides();
+        swipe.deactivate();
+        swipe.activate(&layers);
+        assert_eq!(swipe.left_layer(), Some(LayerId::from_raw_for_test(1)));
+        assert_eq!(swipe.right_layer(), Some(LayerId::from_raw_for_test(3)));
+
+        // When all layers are hidden, falls back to top two in reverse order.
+        let hidden = vec![test_layer(10, false), test_layer(20, false)];
+        let mut swipe_hidden = SwipeState::default();
+        swipe_hidden.activate(&hidden);
+        assert_eq!(
+            swipe_hidden.left_layer(),
+            Some(LayerId::from_raw_for_test(20))
+        );
+        assert_eq!(
+            swipe_hidden.right_layer(),
+            Some(LayerId::from_raw_for_test(10))
+        );
+
+        // Single layer compares against Basemap (`None`).
+        let single = vec![test_layer(7, true)];
+        let mut swipe_single = SwipeState::default();
+        swipe_single.activate(&single);
+        assert_eq!(
+            swipe_single.left_layer(),
+            Some(LayerId::from_raw_for_test(7))
+        );
+        assert_eq!(swipe_single.right_layer(), None);
+    }
+
+    #[test]
+    fn reconcile_layers_clears_removed_sides_and_exits_when_empty_or_both_removed() {
+        let l1 = test_layer(1, true);
+        let l2 = test_layer(2, true);
+        let l3 = test_layer(3, true);
+
+        let mut swipe = SwipeState::default();
+        swipe.restore(
+            0.5,
+            Some(LayerId::from_raw_for_test(1)),
+            Some(LayerId::from_raw_for_test(2)),
+        );
+
+        // Unchanged stack reports no mutation.
+        assert!(!swipe.reconcile_layers(&[l1.clone(), l2.clone(), l3.clone()]));
+        assert!(swipe.is_active());
+
+        // Removing only the left layer clears it while keeping swipe active.
+        assert!(swipe.reconcile_layers(&[l2, l3.clone()]));
+        assert!(swipe.is_active());
+        assert_eq!(swipe.left_layer(), None);
+        assert_eq!(swipe.right_layer(), Some(LayerId::from_raw_for_test(2)));
+
+        // Removing the remaining selected right layer deactivates swipe even if other layers remain.
+        assert!(swipe.reconcile_layers(&[l3]));
+        assert!(!swipe.is_active());
+        assert_eq!(swipe.left_layer(), None);
+        assert_eq!(swipe.right_layer(), None);
+
+        // Removing all layers deactivates an active Basemap-vs-Basemap swipe.
+        swipe.restore(0.5, None, None);
+        assert!(swipe.reconcile_layers(&[]));
+        assert!(!swipe.is_active());
+    }
+
+    #[test]
+    fn excluded_layer_for_cursor_matches_edges_midpoint_and_same_layer() {
+        let id_l = LayerId::from_raw_for_test(1);
+        let id_r = LayerId::from_raw_for_test(2);
+        let mut swipe = SwipeState::default();
+
+        // Inactive swipe never excludes any layer.
+        assert_eq!(swipe.excluded_layer_for_cursor(50.0, 200), None);
+
+        // Midpoint `split_t = 0.4` on `width_px = 200` -> `split_x = 80`.
+        swipe.restore(0.4, Some(id_l), Some(id_r));
+        assert_eq!(swipe.excluded_layer_for_cursor(79.9, 200), Some(id_r));
+        assert_eq!(swipe.excluded_layer_for_cursor(80.0, 200), Some(id_l));
+        assert_eq!(swipe.excluded_layer_for_cursor(80.0, 0), None);
+
+        // Far-left edge (`split_t = 0.0`): left layer has 0-width scissor everywhere.
+        assert!(swipe.set_split_t(0.0));
+        assert_eq!(swipe.excluded_layer_for_cursor(0.0, 200), Some(id_l));
+        assert_eq!(swipe.excluded_layer_for_cursor(199.0, 200), Some(id_l));
+
+        // Far-right edge (`split_t = 1.0`): right layer has 0-width scissor everywhere.
+        assert!(swipe.set_split_t(1.0));
+        assert_eq!(swipe.excluded_layer_for_cursor(0.0, 200), Some(id_r));
+        assert_eq!(swipe.excluded_layer_for_cursor(200.0, 200), Some(id_r));
+
+        // NaN split_t resets cleanly to 0.5.
+        assert!(swipe.set_split_t(f32::NAN));
+        assert_eq!(swipe.split_t(), 0.5);
+
+        // Same layer on both sides collapses to full viewport (neither excluded).
+        assert!(swipe.set_right_layer(Some(id_l)));
+        assert_eq!(swipe.excluded_layer_for_cursor(50.0, 200), None);
+        assert_eq!(swipe.excluded_layer_for_cursor(150.0, 200), None);
+
+        // Layer vs Basemap (`None` on right): left half excludes `None`, right half excludes `Some(id_l)`.
+        assert!(swipe.set_right_layer(None));
+        assert_eq!(swipe.excluded_layer_for_cursor(50.0, 200), None);
+        assert_eq!(swipe.excluded_layer_for_cursor(150.0, 200), Some(id_l));
     }
 }

@@ -8,8 +8,8 @@ use veldmap_core::io::IoError;
 use veldmap_core::sync::CancelToken;
 
 use crate::http::link_cancel_token;
+use crate::range_pool::{PrefetchBudgetLease, RANGE_BLOCK_SIZE};
 
-use super::pool::{PrefetchBudgetLease, RANGE_BLOCK_SIZE};
 use super::source::{HttpRangeSource, RangeInner};
 
 /// Maximum gap (in blocks) bridged when coalescing remote COG chunk prefetch

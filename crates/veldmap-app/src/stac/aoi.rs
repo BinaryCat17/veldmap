@@ -11,8 +11,21 @@ use veldmap_core::geo::{
 
 use crate::render::{DrawVectorId, DrawVectorLayer};
 
-const STAC_AOI_FILL: [f32; 4] = [0.16, 0.88, 0.56, 0.14];
-const STAC_AOI_LINE: [f32; 4] = [0.22, 0.96, 0.66, 0.96];
+const STAC_AOI_STYLE: VectorOverlayStyle = VectorOverlayStyle {
+    fill_color: [0.16, 0.88, 0.56, 0.14],
+    line_color: [0.22, 0.96, 0.66, 0.96],
+    stroke_width_px: 3.0,
+    hatch_spacing_px: 10.0,
+};
+
+/// Visual styling parameters for Pass-2 STAC globe vector overlays.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VectorOverlayStyle {
+    pub(super) fill_color: [f32; 4],
+    pub(super) line_color: [f32; 4],
+    pub(super) stroke_width_px: f32,
+    pub(super) hatch_spacing_px: f32,
+}
 
 /// Maximum chord length (degrees) used for continental/global AOI and footprint
 /// meshes so Earth-scale bboxes triangulate in ~1–2 ms on the UI thread instead
@@ -264,35 +277,16 @@ pub(super) fn build_vector_layer(
     id: DrawVectorId,
     rev: u64,
     geometries: Vec<GeoJsonGeometry>,
-    fill_color: [f32; 4],
-    line_color: [f32; 4],
-    stroke_width_px: f32,
-    hatch_spacing_px: f32,
+    style: VectorOverlayStyle,
 ) -> Option<DrawVectorLayer> {
-    build_vector_layer_inner(
-        id,
-        rev,
-        geometries,
-        fill_color,
-        line_color,
-        stroke_width_px,
-        hatch_spacing_px,
-        false,
-    )
+    build_vector_layer_inner(id, rev, geometries, style, false)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal helper forwarding DrawVectorLayer style fields"
-)]
 fn build_vector_layer_inner(
     id: DrawVectorId,
     rev: u64,
     geometries: Vec<GeoJsonGeometry>,
-    fill_color: [f32; 4],
-    line_color: [f32; 4],
-    stroke_width_px: f32,
-    hatch_spacing_px: f32,
+    style: VectorOverlayStyle,
     strict_ccw: bool,
 ) -> Option<DrawVectorLayer> {
     if geometries.is_empty() {
@@ -317,10 +311,10 @@ fn build_vector_layer_inner(
         id,
         rev,
         opacity: 1.0,
-        fill_color,
-        line_color,
-        stroke_width_px,
-        hatch_spacing_px,
+        fill_color: style.fill_color,
+        line_color: style.line_color,
+        stroke_width_px: style.stroke_width_px,
+        hatch_spacing_px: style.hatch_spacing_px,
         mesh: Arc::new(mesh),
     })
 }
@@ -389,10 +383,7 @@ impl AoiState {
             DrawVectorId::StacAoi,
             rev,
             vec![render_geom],
-            STAC_AOI_FILL,
-            STAC_AOI_LINE,
-            3.0,
-            10.0,
+            STAC_AOI_STYLE,
             true,
         );
         true
@@ -408,15 +399,7 @@ impl AoiState {
     fn set_geometry_inner(&mut self, geometry: GeoJsonGeometry, label: String, rev: u64) {
         self.geometry = Some(geometry.clone());
         self.label = Some(label);
-        self.draw = build_vector_layer(
-            DrawVectorId::StacAoi,
-            rev,
-            vec![geometry],
-            STAC_AOI_FILL,
-            STAC_AOI_LINE,
-            3.0,
-            10.0,
-        );
+        self.draw = build_vector_layer(DrawVectorId::StacAoi, rev, vec![geometry], STAC_AOI_STYLE);
     }
 
     /// Update the live drag preview rectangle without overwriting any existing
@@ -429,10 +412,7 @@ impl AoiState {
             DrawVectorId::StacAoi,
             rev,
             vec![render_geom],
-            STAC_AOI_FILL,
-            STAC_AOI_LINE,
-            3.0,
-            10.0,
+            STAC_AOI_STYLE,
             true,
         );
         true

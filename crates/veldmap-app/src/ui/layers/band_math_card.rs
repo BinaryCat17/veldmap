@@ -58,18 +58,20 @@ pub(super) fn show_band_math_controls(
     bm: &BandMathSummary,
     actions: &mut Vec<LayerUiAction>,
 ) {
-    show_band_math_controls_with_options(ui, layer_id, bm, true, actions);
+    show_band_math_controls_with_options(ui, layer_id, bm, true, actions, OverlayEdit::BandMath);
 }
 
 /// Render Band Math input summaries, optional single-epoch colormap/stretch
 /// controls (`show_style_controls = false` suppresses redundant single-epoch
-/// ramps when a Timeline layer is in `ScalarDiff` mode), and `SCL` mask toggles.
+/// ramps when a Timeline layer is in `ScalarDiff` mode), and `SCL` mask toggles,
+/// wrapping every emitted [`BandMathEdit`] via `wrap_edit`.
 pub(super) fn show_band_math_controls_with_options(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     bm: &BandMathSummary,
     show_style_controls: bool,
     actions: &mut Vec<LayerUiAction>,
+    mut wrap_edit: impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
     for input in &bm.inputs {
         let gsd = input
@@ -91,7 +93,7 @@ pub(super) fn show_band_math_controls_with_options(
             |colormap, invert| {
                 actions.push(LayerUiAction::edit_raster(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::SetColormap { colormap, invert }),
+                    wrap_edit(BandMathEdit::SetColormap { colormap, invert }),
                 ));
             },
         );
@@ -106,14 +108,14 @@ pub(super) fn show_band_math_controls_with_options(
             MinMaxEvent::Drag { min, max, commit } => {
                 actions.push(LayerUiAction::edit_raster_drag(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::SetStretchRange { min, max }),
+                    wrap_edit(BandMathEdit::SetStretchRange { min, max }),
                     commit,
                 ));
             }
             MinMaxEvent::Reset => {
                 actions.push(LayerUiAction::edit_raster(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::ResetStretch),
+                    wrap_edit(BandMathEdit::ResetStretch),
                 ));
             }
         }
@@ -135,7 +137,7 @@ pub(super) fn show_band_math_controls_with_options(
             } => {
                 actions.push(LayerUiAction::edit_raster_drag(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::SetRgbStretch {
+                    wrap_edit(BandMathEdit::SetRgbStretch {
                         min: [lo; 3],
                         max: [hi; 3],
                         gamma,
@@ -146,7 +148,7 @@ pub(super) fn show_band_math_controls_with_options(
             MinMaxEvent::Reset => {
                 actions.push(LayerUiAction::edit_raster(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::ResetStretch),
+                    wrap_edit(BandMathEdit::ResetStretch),
                 ));
             }
         }
@@ -170,7 +172,7 @@ pub(super) fn show_band_math_controls_with_options(
                     let commit = matches!(state, DragCommit::Commit);
                     actions.push(LayerUiAction::edit_raster_drag(
                         layer_id,
-                        OverlayEdit::BandMath(BandMathEdit::SetRgbStretch {
+                        wrap_edit(BandMathEdit::SetRgbStretch {
                             min: bm.rgb_min,
                             max: bm.rgb_max,
                             gamma,
@@ -197,7 +199,7 @@ pub(super) fn show_band_math_controls_with_options(
             {
                 actions.push(LayerUiAction::edit_raster(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::SetSclEnabled(enabled)),
+                    wrap_edit(BandMathEdit::SetSclEnabled(enabled)),
                 ));
             }
             if enabled
@@ -206,7 +208,7 @@ pub(super) fn show_band_math_controls_with_options(
             {
                 actions.push(LayerUiAction::edit_raster(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::SetSclMaskBits(DEFAULT_SCL_MASK_BITS)),
+                    wrap_edit(BandMathEdit::SetSclMaskBits(DEFAULT_SCL_MASK_BITS)),
                 ));
             }
         });
@@ -242,7 +244,7 @@ pub(super) fn show_band_math_controls_with_options(
             if changed {
                 actions.push(LayerUiAction::edit_raster(
                     layer_id,
-                    OverlayEdit::BandMath(BandMathEdit::SetSclMaskBits(bits)),
+                    wrap_edit(BandMathEdit::SetSclMaskBits(bits)),
                 ));
             }
         }

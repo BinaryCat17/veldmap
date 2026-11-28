@@ -11,7 +11,7 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use veldmap_net::{
     CUSTOM_MAX_LEVEL_MAX, CUSTOM_MAX_LEVEL_MIN, CustomBasemapConfig, StacAuth, StacCatalogConfig,
     is_valid_custom_header_name, is_valid_gibs_date, is_valid_http_endpoint,
@@ -20,6 +20,8 @@ use veldmap_net::{
 use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
+
+use super::wire::deserialize_lossy_default;
 
 /// Default disk cache cap in mebibytes (`512 MiB`).
 const DEFAULT_DISK_CACHE_MAX_MB: u64 = 512;
@@ -70,26 +72,6 @@ const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// Default explicit UTC date (`YYYY-MM-DD`) for NASA GIBS daily reflectance
 /// layers.
 const DEFAULT_GIBS_DATE: &str = "2024-07-01";
-
-/// Forward-compatible deserializer for string-encoded settings enums: unknown
-/// string variants written by newer versions warn and fall back to
-/// `T::default()`, while non-string JSON still errors so corrupt
-/// `settings.json` files trigger `.corrupt` backup recovery.
-fn deserialize_lossy_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + for<'a> Deserialize<'a>,
-{
-    let raw = String::deserialize(deserializer)?;
-    let de = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&raw);
-    Ok(T::deserialize(de).unwrap_or_else(|_| {
-        tracing::warn!(
-            variant = %raw,
-            "Unknown settings enum variant in settings.json; falling back to default"
-        );
-        T::default()
-    }))
-}
 
 /// Active planetary basemap selection persisted across sessions.
 ///
@@ -341,32 +323,26 @@ impl fmt::Debug for StacProfile {
     }
 }
 
-/// Persisted Custom STAC API profiles and optional authentication settings.
-/// Transparently migrates legacy v0.5 single-endpoint fields on load.
-/// Secrets and URL credentials/query parameters are redacted in `Debug`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Deserialization wire proxy for [`StacSettings`] that transparently migrates
+/// legacy v0.5 single-endpoint flat fields into `profiles[0]` once on load.
+#[derive(Deserialize)]
 #[serde(default)]
-pub(crate) struct StacSettings {
-    pub(crate) profiles: Vec<StacProfile>,
-    pub(crate) active_profile: usize,
-    #[serde(default, skip_serializing, rename = "custom_endpoint")]
+struct StacSettingsWire {
+    profiles: Vec<StacProfile>,
+    active_profile: usize,
+    #[serde(rename = "custom_endpoint")]
     legacy_custom_endpoint: String,
-    #[serde(default, skip_serializing, rename = "custom_collection")]
+    #[serde(rename = "custom_collection")]
     legacy_custom_collection: String,
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "auth_kind",
-        deserialize_with = "deserialize_lossy_default"
-    )]
+    #[serde(rename = "auth_kind", deserialize_with = "deserialize_lossy_default")]
     legacy_auth_kind: StacAuthKind,
-    #[serde(default, skip_serializing, rename = "auth_header_name")]
+    #[serde(rename = "auth_header_name")]
     legacy_auth_header_name: String,
-    #[serde(default, skip_serializing, rename = "auth_secret")]
+    #[serde(rename = "auth_secret")]
     legacy_auth_secret: String,
 }
 
-impl Default for StacSettings {
+impl Default for StacSettingsWire {
     fn default() -> Self {
         Self {
             profiles: Vec::new(),
@@ -380,6 +356,46 @@ impl Default for StacSettings {
     }
 }
 
+/// Persisted Custom STAC API profiles and optional authentication settings.
+/// Transparently migrates legacy v0.5 single-endpoint fields on load.
+/// Secrets and URL credentials/query parameters are redacted in `Debug`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StacSettingsWire")]
+pub(crate) struct StacSettings {
+    pub(crate) profiles: Vec<StacProfile>,
+    pub(crate) active_profile: usize,
+}
+
+impl From<StacSettingsWire> for StacSettings {
+    fn from(wire: StacSettingsWire) -> Self {
+        let mut profiles = wire.profiles;
+        let has_legacy = !wire.legacy_custom_endpoint.trim().is_empty()
+            || !wire.legacy_custom_collection.trim().is_empty()
+            || wire.legacy_auth_kind != StacAuthKind::None
+            || !wire.legacy_auth_secret.trim().is_empty();
+        if profiles.is_empty() && has_legacy {
+            profiles.push(StacProfile {
+                name: "Custom STAC".to_owned(),
+                endpoint: wire.legacy_custom_endpoint,
+                collection: wire.legacy_custom_collection,
+                auth_kind: wire.legacy_auth_kind,
+                auth_header_name: if wire.legacy_auth_header_name.trim().is_empty() {
+                    "x-api-key".to_owned()
+                } else {
+                    wire.legacy_auth_header_name
+                },
+                auth_secret: wire.legacy_auth_secret,
+            });
+        }
+        let mut settings = Self {
+            profiles,
+            active_profile: wire.active_profile,
+        };
+        settings.normalize();
+        settings
+    }
+}
+
 impl StacSettings {
     #[cfg(test)]
     pub(crate) fn from_single_profile(mut profile: StacProfile) -> Self {
@@ -387,37 +403,12 @@ impl StacSettings {
         Self {
             profiles: vec![profile],
             active_profile: 0,
-            ..Self::default()
         }
     }
 
-    /// Migrate any legacy single-endpoint fields into `profiles`, trim
-    /// whitespace, scrub unused secret material, and clamp `active_profile`.
+    /// Cap `profiles`, trim whitespace, scrub unused secret material, and clamp
+    /// `active_profile`.
     pub(crate) fn normalize(&mut self) {
-        let has_legacy = !self.legacy_custom_endpoint.trim().is_empty()
-            || !self.legacy_custom_collection.trim().is_empty()
-            || self.legacy_auth_kind != StacAuthKind::None
-            || !self.legacy_auth_secret.trim().is_empty();
-        if self.profiles.is_empty() && has_legacy {
-            self.profiles.push(StacProfile {
-                name: "Custom STAC".to_owned(),
-                endpoint: std::mem::take(&mut self.legacy_custom_endpoint),
-                collection: std::mem::take(&mut self.legacy_custom_collection),
-                auth_kind: self.legacy_auth_kind,
-                auth_header_name: if self.legacy_auth_header_name.trim().is_empty() {
-                    "x-api-key".to_owned()
-                } else {
-                    std::mem::take(&mut self.legacy_auth_header_name)
-                },
-                auth_secret: std::mem::take(&mut self.legacy_auth_secret),
-            });
-        }
-        self.legacy_custom_endpoint.clear();
-        self.legacy_custom_collection.clear();
-        self.legacy_auth_kind = StacAuthKind::None;
-        self.legacy_auth_header_name = "x-api-key".to_owned();
-        self.legacy_auth_secret.clear();
-
         self.profiles.truncate(MAX_STAC_PROFILES);
         for (idx, profile) in self.profiles.iter_mut().enumerate() {
             profile.normalize(idx);

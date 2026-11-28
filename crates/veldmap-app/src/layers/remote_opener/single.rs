@@ -1,0 +1,387 @@
+//! Single-asset remote COG / local band open helpers, STAC `401`/`403`
+//! asset-URL refresh with origin-fenced header validation, and RAII callback
+//! completion guards.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use veldmap_core::geo::Frame;
+use veldmap_core::sync::{CancelToken, lock_unpoisoned};
+use veldmap_net::{
+    HttpRangeConfig, HttpRangeSource, NetContext, RangeOpenError, StacClient, StacItemFlightCache,
+    is_valid_http_endpoint, same_http_origin, sanitize_url_for_display,
+    sanitize_url_for_persistence, url_has_presigned_query,
+};
+use veldmap_raster::{DecodeJob, DecodeJobKey, ExternalBandMeta, RasterSource};
+
+use super::super::asset::{RemoteAssetMeta, StacCogAuthMode};
+use super::super::opener::{open_local_raster, open_remote_cog_source};
+use super::super::runtime::OverlayRuntime;
+use super::super::{CrsOverride, StacItemRefreshPolicy};
+
+type OpenCallback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
+
+/// RAII drop guard guaranteeing every spawned remote COG or local band-math
+/// asset open settles its callback even if the async task panics or the
+/// `remote_pool` queue evicts the `DecodeJob`, preventing multi-asset
+/// `BandSetCollector` hangs.
+struct OpenCallbackGuard<T> {
+    done: Arc<Mutex<Option<OpenCallback<T>>>>,
+    cancel: CancelToken,
+    interrupted_msg: &'static str,
+}
+
+impl<T: 'static> OpenCallbackGuard<T> {
+    fn new_pair<F>(
+        on_done: F,
+        cancel: &CancelToken,
+        interrupted_msg: &'static str,
+    ) -> (Self, Arc<Mutex<Option<OpenCallback<T>>>>)
+    where
+        F: FnOnce(Result<T, String>) + Send + 'static,
+    {
+        let done: Arc<Mutex<Option<OpenCallback<T>>>> =
+            Arc::new(Mutex::new(Some(Box::new(on_done))));
+        let guard = Self {
+            done: Arc::clone(&done),
+            cancel: cancel.clone(),
+            interrupted_msg,
+        };
+        (guard, done)
+    }
+
+    fn resolve(self, res: Result<T, String>) {
+        let cb = lock_unpoisoned(&self.done).take();
+        if !self.cancel.is_cancelled()
+            && let Some(cb) = cb
+        {
+            cb(res);
+        }
+    }
+}
+
+impl<T> Drop for OpenCallbackGuard<T> {
+    fn drop(&mut self) {
+        let cb = lock_unpoisoned(&self.done).take();
+        if !self.cancel.is_cancelled()
+            && let Some(cb) = cb
+        {
+            cb(Err(self.interrupted_msg.to_owned()));
+        }
+    }
+}
+
+fn submit_guarded_open_job<T, W>(
+    rt: &OverlayRuntime,
+    open_id: u64,
+    cancel: CancelToken,
+    guard: OpenCallbackGuard<T>,
+    done: Arc<Mutex<Option<OpenCallback<T>>>>,
+    busy_msg: &'static str,
+    work: W,
+) where
+    T: Send + 'static,
+    W: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let reject_cancel = cancel.clone();
+    let job = DecodeJob {
+        key: DecodeJobKey::Open(open_id),
+        queued_bytes: 64 * 1024,
+        cancel,
+        work: Box::new(move || {
+            guard.resolve(work());
+        }),
+    };
+    let _ = rt.try_submit_guarded(&rt.remote_pool, job, false, move || {
+        let cb = lock_unpoisoned(&done).take();
+        if !reject_cancel.is_cancelled()
+            && let Some(cb) = cb
+        {
+            cb(Err(busy_msg.to_owned()));
+        }
+    });
+}
+
+pub(super) struct RemoteAssetMetaInput {
+    pub(super) url: String,
+    pub(super) auth_mode: StacCogAuthMode,
+    pub(super) external_bands: Vec<ExternalBandMeta>,
+    pub(super) is_scl: bool,
+    pub(super) stac_item_href: Option<String>,
+    pub(super) asset_key: Option<String>,
+}
+
+/// Trim, validate, and sanitize a remote COG URL once, returning
+/// `(trimmed_url, RemoteAssetMeta)`.
+pub(super) fn build_remote_asset_meta(
+    input: RemoteAssetMetaInput,
+    error_prefix: Option<&str>,
+) -> Result<(String, RemoteAssetMeta), String> {
+    let trimmed = input.url.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(match error_prefix {
+            Some(prefix) => format!("{prefix} remote COG URL cannot be empty"),
+            None => "remote COG URL cannot be empty".to_owned(),
+        });
+    }
+    let display_url = sanitize_url_for_display(&trimmed);
+    let canonical_url =
+        sanitize_url_for_persistence(&trimmed).ok_or_else(|| match error_prefix {
+            Some(prefix) => format!("{prefix} has an invalid remote COG URL '{display_url}'"),
+            None => format!("invalid remote COG URL '{display_url}'"),
+        })?;
+    let meta = RemoteAssetMeta {
+        canonical_url,
+        display_url,
+        auth_mode: input.auth_mode,
+        external_bands: input.external_bands,
+        is_scl: input.is_scl,
+        stac_item_href: input
+            .stac_item_href
+            .as_deref()
+            .and_then(sanitize_url_for_persistence),
+        asset_key: input.asset_key,
+    };
+    Ok((trimmed, meta))
+}
+
+/// Validate a refreshed STAC asset `href` against the persisted canonical URL
+/// and `policy` before retrying `HttpRangeSource::open_async`.
+///
+/// Enforces:
+/// - valid `http(s)://` URL,
+/// - zero HTTPS-to-HTTP downgrade,
+/// - exact sanitized canonical URL match against `expected_canonical_url`
+///   (anti-hijack guard),
+/// - zero `Bearer`/`ApiKey` headers on presigned-query or off-origin storage URLs.
+pub(super) fn validate_refreshed_asset_href(
+    expected_canonical_url: &str,
+    refreshed_href: &str,
+    policy: &StacItemRefreshPolicy,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let trimmed = refreshed_href.trim();
+    if !is_valid_http_endpoint(trimmed) {
+        return Err("refreshed STAC asset href is not a valid http(s) URL".to_owned());
+    }
+    if veldmap_net::is_https_downgrade(expected_canonical_url, trimmed) {
+        return Err("refusing HTTPS-to-HTTP downgrade on refreshed STAC asset href".to_owned());
+    }
+    let Some(refreshed_canonical) = sanitize_url_for_persistence(trimmed) else {
+        return Err("refreshed STAC asset href failed canonical URL sanitization".to_owned());
+    };
+    if refreshed_canonical != expected_canonical_url {
+        return Err(
+            "refreshed STAC asset href does not match persisted canonical asset URL".to_owned(),
+        );
+    }
+    let headers = if url_has_presigned_query(trimmed) {
+        Vec::new()
+    } else if let Some(origin) = &policy.asset_auth_origin
+        && same_http_origin(origin, trimmed)
+    {
+        policy.asset_headers.clone()
+    } else {
+        Vec::new()
+    };
+    Ok((trimmed.to_owned(), headers))
+}
+
+pub(super) struct RemoteRefreshContext {
+    pub(super) epoch: u64,
+    pub(super) stac_item_href: String,
+    pub(super) asset_key: String,
+    pub(super) expected_canonical_url: String,
+    pub(super) policy: StacItemRefreshPolicy,
+    pub(super) flight_cache: StacItemFlightCache,
+}
+
+pub(super) struct RemoteAssetOpenSpec {
+    pub(super) net: Arc<NetContext>,
+    pub(super) rt: Arc<OverlayRuntime>,
+    pub(super) open_id: u64,
+    pub(super) url: String,
+    pub(super) extra_headers: Vec<(String, String)>,
+    pub(super) external_bands: Vec<ExternalBandMeta>,
+    pub(super) refresh: Option<RemoteRefreshContext>,
+    pub(super) cancel: CancelToken,
+}
+
+async fn open_range_with_optional_refresh(
+    net: &Arc<NetContext>,
+    url: &str,
+    extra_headers: Vec<(String, String)>,
+    refresh: Option<RemoteRefreshContext>,
+    cancel: &CancelToken,
+) -> Result<HttpRangeSource, Result<RangeOpenError, String>> {
+    let cfg = HttpRangeConfig {
+        extra_headers,
+        ..HttpRangeConfig::default()
+    };
+    let first_err = match HttpRangeSource::open_async(Arc::clone(net), url, cfg, cancel).await {
+        Ok(src) => return Ok(src),
+        Err(err) if err.is_cancelled() => return Err(Ok(err)),
+        Err(err) => err,
+    };
+
+    let is_auth_expired = matches!(
+        first_err,
+        RangeOpenError::HttpStatus {
+            code: 401 | 403,
+            ..
+        }
+    );
+    let Some(ref_ctx) = refresh.filter(|_| is_auth_expired) else {
+        return Err(Ok(first_err));
+    };
+
+    let client = StacClient::new(Arc::clone(net));
+    let item = match ref_ctx
+        .flight_cache
+        .fetch_item_coalesced_async(
+            &client,
+            ref_ctx.epoch,
+            &ref_ctx.stac_item_href,
+            &ref_ctx.policy.item_auth,
+            cancel,
+        )
+        .await
+    {
+        Ok(item) => item,
+        Err(refresh_err) => {
+            if refresh_err.is_cancelled() || cancel.is_cancelled() {
+                return Err(Ok(RangeOpenError::Cancelled));
+            }
+            return Err(Err(format!(
+                "{first_err} (STAC item refresh failed: {refresh_err})"
+            )));
+        }
+    };
+
+    let Some(asset) = item.assets.iter().find(|a| a.key == ref_ctx.asset_key) else {
+        return Err(Err(format!(
+            "{first_err} (STAC item refresh missing asset '{}')",
+            ref_ctx.asset_key
+        )));
+    };
+
+    let (refreshed_url, refreshed_headers) = match validate_refreshed_asset_href(
+        &ref_ctx.expected_canonical_url,
+        &asset.href,
+        &ref_ctx.policy,
+    ) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            return Err(Err(format!(
+                "{first_err} (STAC item refresh rejected: {reason})"
+            )));
+        }
+    };
+
+    let retry_cfg = HttpRangeConfig {
+        extra_headers: refreshed_headers,
+        ..HttpRangeConfig::default()
+    };
+    HttpRangeSource::open_async(Arc::clone(net), &refreshed_url, retry_cfg, cancel)
+        .await
+        .map_err(Ok)
+}
+
+/// Spawn one remote COG HTTP Range probe + non-Tokio `remote_pool` IFD parse,
+/// invoking `on_done` exactly once (unless `cancel` is already triggered).
+pub(super) fn spawn_remote_asset_open<F>(spec: RemoteAssetOpenSpec, on_done: F)
+where
+    F: FnOnce(Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String>) + Send + 'static,
+{
+    let RemoteAssetOpenSpec {
+        net,
+        rt,
+        open_id,
+        url,
+        extra_headers,
+        external_bands,
+        refresh,
+        cancel,
+    } = spec;
+    let (guard, done) =
+        OpenCallbackGuard::new_pair(on_done, &cancel, "remote COG open interrupted or evicted");
+    let handle = net.handle().clone();
+    handle.spawn(async move {
+        let range_source =
+            match open_range_with_optional_refresh(&net, &url, extra_headers, refresh, &cancel)
+                .await
+            {
+                Ok(src) => src,
+                Err(Ok(err)) if err.is_cancelled() => return,
+                Err(Ok(err)) => {
+                    guard.resolve(Err(err.to_string()));
+                    return;
+                }
+                Err(Err(msg)) => {
+                    guard.resolve(Err(msg));
+                    return;
+                }
+            };
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        let job_rt = Arc::clone(&rt);
+        let job_cancel = cancel.clone();
+        submit_guarded_open_job(
+            &rt,
+            open_id,
+            cancel,
+            guard,
+            done,
+            "remote I/O pool is busy or shutting down",
+            move || {
+                open_remote_cog_source(
+                    range_source.clone(),
+                    &external_bands,
+                    &job_rt.budget,
+                    &job_cancel,
+                )
+                .map(|(source, frame)| (range_source, source, frame))
+                .map_err(|e| e.message)
+            },
+        );
+    });
+}
+
+pub(super) fn spawn_local_band_open<F>(
+    rt: Arc<OverlayRuntime>,
+    open_id: u64,
+    path: PathBuf,
+    crs_override: Option<CrsOverride>,
+    cancel: CancelToken,
+    on_done: F,
+) where
+    F: FnOnce(Result<(Arc<dyn RasterSource>, Frame), String>) + Send + 'static,
+{
+    let (guard, done) = OpenCallbackGuard::new_pair(
+        on_done,
+        &cancel,
+        "local band asset open interrupted or evicted",
+    );
+    let job_rt = Arc::clone(&rt);
+    let job_cancel = cancel.clone();
+    submit_guarded_open_job(
+        &rt,
+        open_id,
+        cancel,
+        guard,
+        done,
+        "remote/band I/O pool is busy or shutting down",
+        move || {
+            open_local_raster(
+                &path,
+                &job_rt.fingerprint_cache,
+                &job_rt.budget,
+                false,
+                crs_override.as_ref(),
+                &job_cancel,
+            )
+            .map_err(|e| e.message)
+        },
+    );
+}

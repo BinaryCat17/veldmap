@@ -103,10 +103,9 @@ fn handle_histogram_interaction(
     ui: &mut egui::Ui,
     response: egui::Response,
     hist_rect: egui::Rect,
-    layer_id: LayerId,
     domain: &HistogramDomain<'_>,
     sci: &ScientificSummary,
-    actions: &mut Vec<LayerUiAction>,
+    mut on_stretch: impl FnMut(f64, f64, bool),
 ) {
     let state_id = response.id.with("hist_drag_state");
     let x_to_val = |x: f32| -> f64 {
@@ -152,28 +151,14 @@ fn handle_histogram_interaction(
                 )
             });
         }
-        actions.push(LayerUiAction::edit_raster_drag(
-            layer_id,
-            OverlayEdit::SingleRaster(SingleRasterEdit::StretchRange {
-                min: next_lo,
-                max: next_hi,
-            }),
-            commit,
-        ));
+        on_stretch(next_lo, next_hi, commit);
     } else if response.drag_stopped() {
         let was_changed = ui.data(|d| {
             d.get_temp::<HistDragState>(state_id)
                 .is_some_and(|s| s.changed)
         });
         if was_changed {
-            actions.push(LayerUiAction::edit_raster_drag(
-                layer_id,
-                OverlayEdit::SingleRaster(SingleRasterEdit::StretchRange {
-                    min: sci.min,
-                    max: sci.max,
-                }),
-                true,
-            ));
+            on_stretch(sci.min, sci.max, true);
         }
     }
 
@@ -188,6 +173,7 @@ pub(super) fn paint_interactive_histogram(
     layer_id: LayerId,
     sci: &ScientificSummary,
     actions: &mut Vec<LayerUiAction>,
+    mut wrap_edit: impl FnMut(SingleRasterEdit) -> OverlayEdit,
 ) {
     let Some(ref stats) = sci.stats else {
         if sci.stats_loading {
@@ -230,5 +216,11 @@ pub(super) fn paint_interactive_histogram(
     };
 
     paint_histogram_canvas(ui.painter(), hist_rect, ramp_rect, &domain, sci);
-    handle_histogram_interaction(ui, response, hist_rect, layer_id, &domain, sci, actions);
+    handle_histogram_interaction(ui, response, hist_rect, &domain, sci, |min, max, commit| {
+        actions.push(LayerUiAction::edit_raster_drag(
+            layer_id,
+            wrap_edit(SingleRasterEdit::StretchRange { min, max }),
+            commit,
+        ));
+    });
 }

@@ -3639,7 +3639,6 @@ dependencies = [
  "glam",
  "proj4rs",
  "proj4wkt",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]

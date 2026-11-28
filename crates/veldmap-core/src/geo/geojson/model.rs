@@ -3,8 +3,8 @@
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use super::super::footprint::{FootprintBounds, frame_visit};
-use super::super::shapes::{GeoPoint, Polygon};
+use crate::geo::footprint::{FootprintBounds, frame_visit};
+use crate::geo::shapes::{GeoPoint, Polygon};
 
 /// Hard safety cap on input GeoJSON byte length (`64 MiB`) enforced before
 /// JSON DOM allocation.

@@ -5,7 +5,7 @@
 //! persistence boundaries.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use veldmap_core::geo::CustomTmParams;
+use veldmap_core::geo::{CustomTmParams, DatumPreset, LinearUnit};
 use veldmap_raster::ExternalBandMeta;
 
 use crate::band_math::{BandMathFormula, clamp_rgb_gamma};
@@ -14,6 +14,14 @@ use crate::layers::{
     BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, StacCogAuthMode, StretchPreset,
     TrackKind,
 };
+
+fn deserialize_str_variant<T>(raw: &str) -> Option<T>
+where
+    T: for<'a> Deserialize<'a>,
+{
+    let de = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(raw);
+    T::deserialize(de).ok()
+}
 
 /// Forward-compatible `Option<T>` deserializer for string-encoded style enums:
 /// unknown variants written by newer versions fall back to `None` instead of
@@ -24,9 +32,25 @@ where
     T: for<'a> Deserialize<'a>,
 {
     let raw = Option::<String>::deserialize(deserializer)?;
-    Ok(raw.and_then(|s| {
-        let de = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&s);
-        T::deserialize(de).ok()
+    Ok(raw.as_deref().and_then(deserialize_str_variant))
+}
+
+/// Forward-compatible deserializer for string-encoded settings enums: unknown
+/// string variants written by newer versions warn and fall back to
+/// `T::default()`, while non-string JSON still errors so corrupt
+/// `settings.json` files trigger `.corrupt` backup recovery.
+pub(super) fn deserialize_lossy_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + for<'a> Deserialize<'a>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(deserialize_str_variant(&raw).unwrap_or_else(|| {
+        tracing::warn!(
+            variant = %raw,
+            "Unknown settings enum variant in settings.json; falling back to default"
+        );
+        T::default()
     }))
 }
 
@@ -202,6 +226,85 @@ impl From<&SavedExternalBandMeta> for ExternalBandMeta {
     }
 }
 
+wire_enum!(WireLinearUnit <-> LinearUnit {
+    Metre,
+    InternationalFoot,
+    UsSurveyFoot,
+});
+
+/// Wire proxy for [`DatumPreset`] (omitted `datum` in legacy `session.json`
+/// files defaults to [`Self::Wgs84`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WireDatumPreset {
+    #[default]
+    Wgs84,
+    Pulkovo1942,
+}
+
+impl From<DatumPreset> for WireDatumPreset {
+    fn from(value: DatumPreset) -> Self {
+        match value {
+            DatumPreset::Wgs84 => Self::Wgs84,
+            DatumPreset::Pulkovo1942 => Self::Pulkovo1942,
+        }
+    }
+}
+
+impl From<WireDatumPreset> for DatumPreset {
+    fn from(value: WireDatumPreset) -> Self {
+        match value {
+            WireDatumPreset::Wgs84 => Self::Wgs84,
+            WireDatumPreset::Pulkovo1942 => Self::Pulkovo1942,
+        }
+    }
+}
+
+/// Wire proxy for [`CustomTmParams`] preserving the exact `session.json` schema
+/// (with omitted `datum` defaulting to `wgs84`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedCustomTmParams {
+    name: String,
+    #[serde(default)]
+    datum: WireDatumPreset,
+    central_meridian_deg: f64,
+    origin_lat_deg: f64,
+    scale: f64,
+    false_easting_m: f64,
+    false_northing_m: f64,
+    unit: WireLinearUnit,
+}
+
+impl From<&CustomTmParams> for SavedCustomTmParams {
+    fn from(params: &CustomTmParams) -> Self {
+        Self {
+            name: params.name.clone(),
+            datum: WireDatumPreset::from(params.datum),
+            central_meridian_deg: params.central_meridian_deg,
+            origin_lat_deg: params.origin_lat_deg,
+            scale: params.scale,
+            false_easting_m: params.false_easting_m,
+            false_northing_m: params.false_northing_m,
+            unit: WireLinearUnit::from(params.unit),
+        }
+    }
+}
+
+impl From<&SavedCustomTmParams> for CustomTmParams {
+    fn from(saved: &SavedCustomTmParams) -> Self {
+        Self {
+            name: saved.name.clone(),
+            datum: DatumPreset::from(saved.datum),
+            central_meridian_deg: saved.central_meridian_deg,
+            origin_lat_deg: saved.origin_lat_deg,
+            scale: saved.scale,
+            false_easting_m: saved.false_easting_m,
+            false_northing_m: saved.false_northing_m,
+            unit: LinearUnit::from(saved.unit),
+        }
+    }
+}
+
 /// Minimal serde proxy preserving the exact flat `session.json` wire format
 /// (`{"kind": "...", ...}`) for [`CrsOverride`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -210,7 +313,7 @@ pub(crate) enum SavedCrsOverride {
     Epsg { code: u32 },
     Wkt { wkt: String },
     Proj { proj: String },
-    CustomTm(CustomTmParams),
+    CustomTm(SavedCustomTmParams),
 }
 
 impl From<&CrsOverride> for SavedCrsOverride {
@@ -219,7 +322,7 @@ impl From<&CrsOverride> for SavedCrsOverride {
             CrsOverride::Epsg(code) => Self::Epsg { code: *code },
             CrsOverride::Wkt(wkt) => Self::Wkt { wkt: wkt.clone() },
             CrsOverride::Proj(proj) => Self::Proj { proj: proj.clone() },
-            CrsOverride::CustomTm(params) => Self::CustomTm(params.clone()),
+            CrsOverride::CustomTm(params) => Self::CustomTm(SavedCustomTmParams::from(params)),
         }
     }
 }
@@ -230,7 +333,7 @@ impl From<&SavedCrsOverride> for CrsOverride {
             SavedCrsOverride::Epsg { code } => Self::Epsg(*code),
             SavedCrsOverride::Wkt { wkt } => Self::Wkt(wkt.clone()),
             SavedCrsOverride::Proj { proj } => Self::Proj(proj.clone()),
-            SavedCrsOverride::CustomTm(params) => Self::CustomTm(params.clone()),
+            SavedCrsOverride::CustomTm(params) => Self::CustomTm(CustomTmParams::from(params)),
         }
     }
 }
@@ -260,14 +363,17 @@ pub(crate) struct SavedBandMathStyle {
 
 impl Default for SavedBandMathStyle {
     fn default() -> Self {
+        let (stretch_min, stretch_max) = BandMathPreset::Ndvi.default_scalar_range();
         Self {
             preset: Some(WireBandMathPreset::Ndvi),
             formula: Some(WireBandMathFormula::NormalizedDiff),
-            recipe_label: "NDVI".to_owned(),
-            colormap: Some(WireColormapId::RdYlGn),
+            recipe_label: BandMathPreset::Ndvi.short_label().to_owned(),
+            colormap: Some(WireColormapId::from(
+                BandMathPreset::Ndvi.default_colormap(),
+            )),
             invert_colormap: false,
-            stretch_min: -0.2,
-            stretch_max: 0.85,
+            stretch_min,
+            stretch_max,
             rgb_min: [0.0; 3],
             rgb_max: [0.35; 3],
             default_rgb_min: [0.0; 3],

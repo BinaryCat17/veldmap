@@ -2,19 +2,20 @@
 //! [`super::GlobeRenderer`], [`super::overlay::OverlayRenderer`], and
 //! [`super::vector::VectorRenderer`].
 
+mod band_math;
+
 use super::bind_groups::TileBindGroupCache;
 use super::mesh::TileVertex;
 use super::overlay::OverlayVertex;
-use super::uniforms::{
-    CameraUniform, PaletteUniform, ScratchClearUniform, UNIFORM_SLOT_COUNT, UniformSlot,
-};
+use super::uniforms::{CameraUniform, PaletteUniform, UNIFORM_SLOT_COUNT, UniformSlot};
 use super::vector_pack::{GpuRibbonSegment, GpuVectorVertex};
 use super::{
-    BAND_MATH_COMPOSITE_WGSL, BAND_MATH_MASK_WGSL, BAND_MATH_REDUCE_WGSL,
-    BAND_MATH_SCRATCH_MRT_WGSL, BAND_MATH_SCRATCH_WGSL, COMPOSITE_WGSL, GLOBE_WGSL,
-    OVERLAY_CATEGORICAL_WGSL, OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, SCRATCH_NAN_FILL_WGSL,
+    COMPOSITE_WGSL, GLOBE_WGSL, OVERLAY_CATEGORICAL_WGSL, OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL,
     VECTOR_WGSL,
 };
+
+pub(super) use band_math::BandMathPipelines;
+use band_math::create_band_math_pipelines;
 
 fn wgsl_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -35,12 +36,19 @@ fn pipeline_layout(
     })
 }
 
-fn srgb_target(blend: wgpu::BlendState) -> Option<wgpu::ColorTargetState> {
+fn color_target(
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> Option<wgpu::ColorTargetState> {
     Some(wgpu::ColorTargetState {
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        blend: Some(blend),
+        format,
+        blend,
         write_mask: wgpu::ColorWrites::ALL,
     })
+}
+
+fn srgb_target(blend: wgpu::BlendState) -> Option<wgpu::ColorTargetState> {
+    color_target(wgpu::TextureFormat::Rgba8UnormSrgb, Some(blend))
 }
 
 struct MeshPipelineSpec<'a> {
@@ -142,35 +150,6 @@ pub(super) struct VectorPipelines {
     pub(super) fill: wgpu::RenderPipeline,
     pub(super) line: wgpu::RenderPipeline,
     pub(super) point: wgpu::RenderPipeline,
-}
-
-/// Owned Band Math & dual-epoch temporal scratch-clear, single-band/MRT float
-/// scratch, `R8Uint` mask scratch, non-overlapping Epoch A scalar reduce,
-/// `Rgba8UnormSrgb` scratch bake, and fullscreen composite pipelines.
-pub(super) struct BandMathPipelines {
-    pub(super) clear_layout: wgpu::BindGroupLayout,
-    pub(super) clear: [wgpu::RenderPipeline; 4],
-    pub(super) band_single: wgpu::RenderPipeline,
-    pub(super) band_mrt: [wgpu::RenderPipeline; 3], // 2, 3, 4 attachments
-    pub(super) mask_u8: wgpu::RenderPipeline,
-    pub(super) reduce_scratch_layout: wgpu::BindGroupLayout,
-    pub(super) reduce: wgpu::RenderPipeline,
-    pub(super) composite_scratch_layout: wgpu::BindGroupLayout,
-    pub(super) rgba_scratch_layout: wgpu::BindGroupLayout,
-    pub(super) composite: wgpu::RenderPipeline,
-    /// `blend: None` variant of [`Self::composite`] for baking Epoch A's
-    /// 3-band RGB composite into `rgba_scratch[0]`.
-    pub(super) composite_rgba_bake: wgpu::RenderPipeline,
-}
-
-impl BandMathPipelines {
-    pub(super) fn clear_for_count(&self, count: usize) -> &wgpu::RenderPipeline {
-        &self.clear[count.clamp(1, 4) - 1]
-    }
-
-    pub(super) fn mrt_for_count(&self, count: usize) -> &wgpu::RenderPipeline {
-        &self.band_mrt[count.clamp(2, 4) - 2]
-    }
 }
 
 /// Owned 1:1 offscreen-to-swapchain composite bind-group layout, sampler, and
@@ -431,11 +410,7 @@ fn create_overlay_pipelines(
             depth_stencil: None,
         },
     );
-    let no_blend = [Some(wgpu::ColorTargetState {
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        blend: None,
-        write_mask: wgpu::ColorWrites::ALL,
-    })];
+    let no_blend = [color_target(wgpu::TextureFormat::Rgba8UnormSrgb, None)];
     let display_scratch = create_mesh_pipeline(
         device,
         &display_shader,
@@ -564,329 +539,13 @@ fn create_composite_pipelines(
         &composite_pipeline_layout,
         &composite_shader,
         "fs_main",
-        &[Some(wgpu::ColorTargetState {
-            format: target_format,
-            blend: Some(wgpu::BlendState::REPLACE),
-            write_mask: wgpu::ColorWrites::ALL,
-        })],
+        &[color_target(target_format, Some(wgpu::BlendState::REPLACE))],
     );
 
     CompositePipelines {
         layout,
         sampler,
         pipeline,
-    }
-}
-
-fn create_scratch_warp_pipeline(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-    fragment_entry: &str,
-    targets: &[Option<wgpu::ColorTargetState>],
-) -> wgpu::RenderPipeline {
-    create_mesh_pipeline(
-        device,
-        module,
-        layout,
-        MeshPipelineSpec {
-            label,
-            vertex_entry: "vs_main",
-            vertex_layout: OverlayVertex::LAYOUT,
-            fragment_entry,
-            targets,
-            cull_mode: Some(wgpu::Face::Back),
-            depth_stencil: None,
-        },
-    )
-}
-
-fn create_nan_clear_pipelines(
-    device: &wgpu::Device,
-    r32f_target: &Option<wgpu::ColorTargetState>,
-) -> (wgpu::BindGroupLayout, [wgpu::RenderPipeline; 4]) {
-    let clear_shader = wgsl_module(device, "scratch quiet-NaN fill wgsl", SCRATCH_NAN_FILL_WGSL);
-    let clear_layout = uniform_buffer_layout(
-        device,
-        "scratch quiet-NaN clear uniform layout",
-        std::mem::size_of::<ScratchClearUniform>(),
-        wgpu::ShaderStages::FRAGMENT,
-        false,
-    );
-    let clear_pipeline_layout = pipeline_layout(
-        device,
-        "scratch quiet-NaN clear pipeline layout",
-        &[Some(&clear_layout)],
-    );
-    let clear_specs = [
-        ("scratch quiet-NaN clear pipeline (1x)", "fs_clear_1"),
-        ("scratch quiet-NaN clear pipeline (2x)", "fs_clear_2"),
-        ("scratch quiet-NaN clear pipeline (3x)", "fs_clear_3"),
-        ("scratch quiet-NaN clear pipeline (4x)", "fs_clear_4"),
-    ];
-    let clear = std::array::from_fn(|idx| {
-        let (label, entry) = clear_specs[idx];
-        let targets: Vec<Option<wgpu::ColorTargetState>> =
-            (0..=idx).map(|_| r32f_target.clone()).collect();
-        create_fullscreen_pipeline(
-            device,
-            label,
-            &clear_pipeline_layout,
-            &clear_shader,
-            entry,
-            &targets,
-        )
-    });
-    (clear_layout, clear)
-}
-
-fn create_scratch_band_pipelines(
-    device: &wgpu::Device,
-    layouts: &SharedLayouts,
-    tile_bind_groups: &TileBindGroupCache,
-    r32f_target: &Option<wgpu::ColorTargetState>,
-) -> (wgpu::RenderPipeline, [wgpu::RenderPipeline; 3]) {
-    let scratch_single_shader = wgsl_module(
-        device,
-        "band-math single scratch wgsl",
-        BAND_MATH_SCRATCH_WGSL,
-    );
-    let scratch_single_layout = pipeline_layout(
-        device,
-        "band-math single scratch pipeline layout",
-        &[
-            Some(&layouts.camera_layout),
-            Some(layouts.dynamic_uniform_layout(UniformSlot::ScratchSingle)),
-            Some(tile_bind_groups.r32f_layout()),
-        ],
-    );
-    let band_single = create_scratch_warp_pipeline(
-        device,
-        "band-math single R32Float scratch pipeline",
-        &scratch_single_layout,
-        &scratch_single_shader,
-        "fs_band_single",
-        std::slice::from_ref(r32f_target),
-    );
-
-    let scratch_mrt_shader = wgsl_module(
-        device,
-        "band-math MRT scratch wgsl",
-        BAND_MATH_SCRATCH_MRT_WGSL,
-    );
-    let scratch_mrt_layout = pipeline_layout(
-        device,
-        "band-math MRT scratch pipeline layout",
-        &[
-            Some(&layouts.camera_layout),
-            Some(layouts.dynamic_uniform_layout(UniformSlot::ScratchMrt)),
-            Some(tile_bind_groups.r32f_mrt_layout()),
-        ],
-    );
-    let mrt_specs = [
-        (
-            "band-math MRT R32Float scratch pipeline (2x)",
-            "fs_band_mrt2",
-        ),
-        (
-            "band-math MRT R32Float scratch pipeline (3x)",
-            "fs_band_mrt3",
-        ),
-        (
-            "band-math MRT R32Float scratch pipeline (4x)",
-            "fs_band_mrt4",
-        ),
-    ];
-    let band_mrt = std::array::from_fn(|idx| {
-        let (label, entry) = mrt_specs[idx];
-        let targets: Vec<Option<wgpu::ColorTargetState>> =
-            (0..(idx + 2)).map(|_| r32f_target.clone()).collect();
-        create_scratch_warp_pipeline(
-            device,
-            label,
-            &scratch_mrt_layout,
-            &scratch_mrt_shader,
-            entry,
-            &targets,
-        )
-    });
-    (band_single, band_mrt)
-}
-
-fn create_mask_pipeline(
-    device: &wgpu::Device,
-    layouts: &SharedLayouts,
-    tile_bind_groups: &TileBindGroupCache,
-) -> wgpu::RenderPipeline {
-    let mask_shader = wgsl_module(
-        device,
-        "band-math R8Uint SCL mask scratch wgsl",
-        BAND_MATH_MASK_WGSL,
-    );
-    let mask_layout = pipeline_layout(
-        device,
-        "band-math R8Uint mask pipeline layout",
-        &[
-            Some(&layouts.camera_layout),
-            Some(layouts.dynamic_uniform_layout(UniformSlot::ScratchSingle)),
-            Some(tile_bind_groups.uint_layout()),
-        ],
-    );
-    create_scratch_warp_pipeline(
-        device,
-        "band-math R8Uint SCL mask scratch pipeline",
-        &mask_layout,
-        &mask_shader,
-        "fs_mask_u8",
-        &[Some(wgpu::ColorTargetState {
-            format: wgpu::TextureFormat::R8Uint,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })],
-    )
-}
-
-fn create_reduce_pipeline(
-    device: &wgpu::Device,
-    layouts: &SharedLayouts,
-    r32f_target: &Option<wgpu::ColorTargetState>,
-) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
-    let reduce_entries: [wgpu::BindGroupLayoutEntry; 4] = [
-        texture_2d_layout_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_2d_layout_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_2d_layout_entry(2, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_2d_layout_entry(3, wgpu::TextureSampleType::Uint),
-    ];
-    let reduce_scratch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("band-math reduce non-overlapping scratch textures layout"),
-        entries: &reduce_entries,
-    });
-    let reduce_shader = wgsl_module(device, "band-math reduce wgsl", BAND_MATH_REDUCE_WGSL);
-    let reduce_pipeline_layout = pipeline_layout(
-        device,
-        "band-math reduce pipeline layout",
-        &[
-            Some(&reduce_scratch_layout),
-            Some(layouts.dynamic_uniform_layout(UniformSlot::BandMathReduce)),
-        ],
-    );
-    let reduce = create_fullscreen_pipeline(
-        device,
-        "band-math Epoch A scalar reduce pipeline",
-        &reduce_pipeline_layout,
-        &reduce_shader,
-        "fs_reduce",
-        std::slice::from_ref(r32f_target),
-    );
-    (reduce_scratch_layout, reduce)
-}
-
-fn create_band_math_composite_pipelines(
-    device: &wgpu::Device,
-    layouts: &SharedLayouts,
-) -> (
-    wgpu::BindGroupLayout,
-    wgpu::BindGroupLayout,
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-) {
-    let composite_entries: [wgpu::BindGroupLayoutEntry; 5] = std::array::from_fn(|binding| {
-        let sample_type = if binding < 4 {
-            wgpu::TextureSampleType::Float { filterable: false }
-        } else {
-            wgpu::TextureSampleType::Uint
-        };
-        texture_2d_layout_entry(binding as u32, sample_type)
-    });
-    let composite_scratch_layout =
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("band-math composite scratch textures layout"),
-            entries: &composite_entries,
-        });
-
-    let rgba_entries: [wgpu::BindGroupLayoutEntry; 2] = [
-        texture_2d_layout_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
-        texture_2d_layout_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
-    ];
-    let rgba_scratch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("band-math rgba scratch textures layout (@group(3))"),
-        entries: &rgba_entries,
-    });
-
-    let composite_shader = wgsl_module(
-        device,
-        "band-math fullscreen composite wgsl",
-        BAND_MATH_COMPOSITE_WGSL,
-    );
-    let composite_pipeline_layout = pipeline_layout(
-        device,
-        "band-math fullscreen composite pipeline layout",
-        &[
-            Some(&composite_scratch_layout),
-            Some(layouts.dynamic_uniform_layout(UniformSlot::BandMathComposite)),
-            Some(&layouts.palette_uniform_layout),
-            Some(&rgba_scratch_layout),
-        ],
-    );
-    let composite = create_fullscreen_pipeline(
-        device,
-        "band-math fullscreen composite pipeline (depth-less)",
-        &composite_pipeline_layout,
-        &composite_shader,
-        "fs_composite",
-        &[srgb_target(wgpu::BlendState::ALPHA_BLENDING)],
-    );
-    let composite_rgba_bake = create_fullscreen_pipeline(
-        device,
-        "band-math fullscreen RGB scratch bake pipeline (blend: None)",
-        &composite_pipeline_layout,
-        &composite_shader,
-        "fs_composite",
-        &[Some(wgpu::ColorTargetState {
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })],
-    );
-    (
-        composite_scratch_layout,
-        rgba_scratch_layout,
-        composite,
-        composite_rgba_bake,
-    )
-}
-
-fn create_band_math_pipelines(
-    device: &wgpu::Device,
-    layouts: &SharedLayouts,
-    tile_bind_groups: &TileBindGroupCache,
-) -> BandMathPipelines {
-    let r32f_target = Some(wgpu::ColorTargetState {
-        format: wgpu::TextureFormat::R32Float,
-        blend: None,
-        write_mask: wgpu::ColorWrites::ALL,
-    });
-    let (clear_layout, clear) = create_nan_clear_pipelines(device, &r32f_target);
-    let (band_single, band_mrt) =
-        create_scratch_band_pipelines(device, layouts, tile_bind_groups, &r32f_target);
-    let mask_u8 = create_mask_pipeline(device, layouts, tile_bind_groups);
-    let (reduce_scratch_layout, reduce) = create_reduce_pipeline(device, layouts, &r32f_target);
-    let (composite_scratch_layout, rgba_scratch_layout, composite, composite_rgba_bake) =
-        create_band_math_composite_pipelines(device, layouts);
-
-    BandMathPipelines {
-        clear_layout,
-        clear,
-        band_single,
-        band_mrt,
-        mask_u8,
-        reduce_scratch_layout,
-        reduce,
-        composite_scratch_layout,
-        rgba_scratch_layout,
-        composite,
-        composite_rgba_bake,
     }
 }
 

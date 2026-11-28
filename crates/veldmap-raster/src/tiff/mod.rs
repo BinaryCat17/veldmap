@@ -10,6 +10,7 @@
 //! planning for remote COG prefetch, and typed `Display`, `Scientific`
 //! (`R32Float`), and `Categorical` (`R8Uint`/`R16Uint`) streams.
 
+mod bands;
 mod chunk_convert;
 mod chunk_reader;
 mod gdal_meta;

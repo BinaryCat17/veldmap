@@ -3,10 +3,12 @@
 //! `scale`/`offset`).
 
 mod client;
+mod item_cache;
 mod parse;
 mod types;
 
-pub use self::client::{StacClient, StacItemFlightCache};
+pub use self::client::StacClient;
+pub use self::item_cache::StacItemFlightCache;
 pub use self::types::{
     MAX_STAC_PAGINATED_ITEMS, StacAsset, StacAuth, StacCatalogConfig, StacError, StacItem,
     StacNextLink, StacNextMethod, StacRasterBandMeta, StacSearchQuery, StacSearchResult,

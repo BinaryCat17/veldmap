@@ -1,18 +1,12 @@
 //! Georeferenced raster overlay (`OverlayLayer`) with tagged [`LayerKind`]
-//! (`SingleRaster` | `BandMath`, extensible to Slice 5B `DemMosaic` and
-//! `Timeline`) backed by cohesive [`RasterAsset`] units.
+//! (`SingleRaster` | `BandMath` | `Timeline`, extensible to Slice 5B
+//! `DemMosaic`) backed by cohesive [`RasterAsset`] units.
 
-#[cfg(test)]
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Mutex;
 
 use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
 use veldmap_core::sync::CancelToken;
-#[cfg(test)]
-use veldmap_core::tile::TileKey;
 use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileStreamSpec};
 use veldmap_net::HttpRangeSource;
 use veldmap_raster::{BandStats, PyramidMeta, RasterSource, stream_spec_for_band};
@@ -24,7 +18,7 @@ use crate::{clamp_opacity, display_name_from_path};
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathLayerData, BandMathStyle};
 use super::style::{LayerStyle, LayerStyleSpec, ScientificStyle, TrackKind};
-use super::timeline::{TimelineEpochPersistEntry, TimelineLayerData, TimelineOpenRequest};
+use super::timeline::{TimelineEpochContent, TimelineLayerData, TimelineOpenRequest};
 use super::{CrsOverride, LayerId, LayerInitOptions, OverlayPersistEntry};
 
 /// Iterator over every actively rendered or prefetched [`LayerStream`] owned
@@ -281,30 +275,6 @@ impl OverlayLayer {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn from_scl_source_for_test(
-        id: LayerId,
-        path: PathBuf,
-        source: Arc<dyn RasterSource>,
-        frame: Frame,
-    ) -> Self {
-        Self::from_single_parts(SingleLayerInit {
-            id,
-            name: "SCL".to_owned(),
-            origin: LayerOrigin::Local { path },
-            source,
-            frame,
-            options: LayerInitOptions {
-                visible: true,
-                opacity: 1.0,
-                crs_override: None,
-                style: None,
-            },
-            is_scl: true,
-            relaid: 1,
-        })
-    }
-
     /// Construct a remote Cloud-Optimized GeoTIFF overlay layer. Remote layers
     /// do not pin root tiles in `PendingUploads` (`pin_root = false`) and carry
     /// their [`HttpRangeSource`] for asynchronous pinned prefetching.
@@ -409,26 +379,6 @@ impl OverlayLayer {
         let asset = self.single_asset()?;
         let path = asset.local_path()?;
         Some((path, asset))
-    }
-
-    #[cfg(test)]
-    pub(super) fn style(&self) -> &LayerStyle {
-        match &self.kind {
-            LayerKind::SingleRaster { style, .. } => style,
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => {
-                panic!("style() called on non-SingleRaster layer")
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn style_mut(&mut self) -> &mut LayerStyle {
-        match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => style,
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => {
-                panic!("style_mut() called on non-SingleRaster layer")
-            }
-        }
     }
 
     pub(super) fn is_remote(&self) -> bool {
@@ -550,11 +500,6 @@ impl OverlayLayer {
         self.pin_root
     }
 
-    #[cfg(test)]
-    pub(super) fn set_pin_root(&mut self, pin_root: bool) {
-        self.pin_root = pin_root;
-    }
-
     /// Return the shared viewport [`ScratchDemand`] required when this layer is
     /// active.
     pub(super) fn scratch_requirements(&self) -> ScratchDemand {
@@ -579,7 +524,7 @@ impl OverlayLayer {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => Some(asset),
             LayerKind::Timeline(tl) => match tl.active_ready_content() {
-                Some(super::timeline::TimelineEpochContent::Single { asset, .. }) => Some(asset),
+                Some(TimelineEpochContent::Single { asset, .. }) => Some(asset),
                 _ => None,
             },
             LayerKind::BandMath(_) => None,
@@ -589,13 +534,7 @@ impl OverlayLayer {
     pub(super) fn has_single_source(&self, source_id: SourceId) -> bool {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => asset.source_id() == source_id,
-            LayerKind::Timeline(tl) => tl.epochs.iter().any(|e| {
-                matches!(
-                    e.ready_content(),
-                    Some(super::timeline::TimelineEpochContent::Single { asset, .. })
-                        if asset.source_id() == source_id
-                )
-            }),
+            LayerKind::Timeline(tl) => tl.has_single_source(source_id),
             LayerKind::BandMath(_) => false,
         }
     }
@@ -612,9 +551,7 @@ impl OverlayLayer {
         match &self.kind {
             LayerKind::SingleRaster { asset, style, .. } => check(asset, style),
             LayerKind::Timeline(tl) => match tl.active_ready_content() {
-                Some(super::timeline::TimelineEpochContent::Single { asset, style }) => {
-                    check(asset, style)
-                }
+                Some(TimelineEpochContent::Single { asset, style }) => check(asset, style),
                 _ => None,
             },
             LayerKind::BandMath(_) => None,
@@ -626,14 +563,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { style, .. } => {
                 style.scientific_mut().begin_loading(job_id, cancel);
             }
-            LayerKind::Timeline(tl) => {
-                if let Some(epoch) = tl.epochs.get_mut(tl.active_idx)
-                    && let Some(super::timeline::TimelineEpochContent::Single { style, .. }) =
-                        epoch.ready_content_mut()
-                {
-                    style.scientific_mut().begin_loading(job_id, cancel);
-                }
-            }
+            LayerKind::Timeline(tl) => tl.begin_active_stats_job(job_id, cancel),
             LayerKind::BandMath(_) => {}
         }
     }
@@ -643,15 +573,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { style, .. } => {
                 style.scientific_mut().cancel_loading();
             }
-            LayerKind::Timeline(tl) => {
-                for epoch in &mut tl.epochs {
-                    if let Some(super::timeline::TimelineEpochContent::Single { style, .. }) =
-                        epoch.ready_content_mut()
-                    {
-                        style.scientific_mut().cancel_loading();
-                    }
-                }
-            }
+            LayerKind::Timeline(tl) => tl.cancel_stats_jobs(),
             LayerKind::BandMath(_) => {}
         }
     }
@@ -673,20 +595,7 @@ impl OverlayLayer {
                     false
                 }
             }
-            LayerKind::Timeline(tl) => {
-                let mut changed = false;
-                for epoch in &mut tl.epochs {
-                    if let Some(super::timeline::TimelineEpochContent::Single { asset, style }) =
-                        epoch.ready_content_mut()
-                        && asset.source_id() == source_id
-                        && asset.meta().spec.band == band
-                        && asset.meta().spec.format == PixelFormat::R32Float
-                    {
-                        changed |= apply(style.scientific_mut());
-                    }
-                }
-                changed
-            }
+            LayerKind::Timeline(tl) => tl.apply_scientific_stats_for_source(source_id, band, apply),
             LayerKind::BandMath(_) => false,
         }
     }
@@ -780,32 +689,9 @@ impl OverlayLayer {
                 scl: bm.scl.as_ref().map(RasterAsset::persist_band_asset),
                 style: bm.style.to_spec(),
             },
-            LayerKind::Timeline(tl) => OverlayPersistEntry::Timeline {
-                title: self.name.clone(),
-                visible: self.visible,
-                opacity: self.opacity,
-                epochs: tl
-                    .epochs
-                    .iter()
-                    .map(|e| TimelineEpochPersistEntry {
-                        label: e.label.clone(),
-                        date_label: e.date_label.clone(),
-                        sort_key: e.sort_key.clone(),
-                        cloud_cover: e.cloud_cover,
-                        source: e.source.to_persist(),
-                    })
-                    .collect(),
-                recipe_preset: tl.recipe_preset,
-                band_math_style: tl.band_math_style.as_ref().map(BandMathStyle::to_spec),
-                single_style: tl.single_style.clone(),
-                active_idx: tl.active_idx,
-                compare: tl.compare,
-                max_cloud_cover: tl.max_cloud_cover,
-                diff_colormap: tl.diff_colormap,
-                diff_invert_colormap: tl.diff_invert_colormap,
-                diff_stretch_min: tl.diff_stretch_min,
-                diff_stretch_max: tl.diff_stretch_max,
-            },
+            LayerKind::Timeline(tl) => {
+                tl.to_persist_entry(self.name.clone(), self.visible, self.opacity)
+            }
         }
     }
 
@@ -842,12 +728,9 @@ impl OverlayLayer {
             LayerKind::SingleRaster { style, .. } => style.set_stretch_range(min, max),
             LayerKind::BandMath(bm) => bm.style.set_stretch_range(min, max),
             LayerKind::Timeline(tl) => {
-                if let Some(s) = tl.band_math_style.as_mut() {
-                    let changed = s.set_stretch_range(min, max);
-                    if changed {
-                        let _ = tl.sync_band_math_style_to_epochs();
-                    }
-                    changed
+                if tl.has_band_math_style() {
+                    tl.apply_band_math_style_edit(|s| s.set_stretch_range(min, max))
+                        .0
                 } else {
                     tl.apply_single_style_edit(|s| s.set_stretch_range(min, max))
                 }
@@ -864,12 +747,9 @@ impl OverlayLayer {
             LayerKind::SingleRaster { style, .. } => style.set_colormap(colormap, invert),
             LayerKind::BandMath(bm) => bm.style.set_colormap(colormap, invert),
             LayerKind::Timeline(tl) => {
-                if let Some(s) = tl.band_math_style.as_mut() {
-                    let changed = s.set_colormap(colormap, invert);
-                    if changed {
-                        let _ = tl.sync_band_math_style_to_epochs();
-                    }
-                    changed
+                if tl.has_band_math_style() {
+                    tl.apply_band_math_style_edit(|s| s.set_colormap(colormap, invert))
+                        .0
                 } else {
                     tl.apply_single_style_edit(|s| s.set_colormap(colormap, invert))
                 }
@@ -896,14 +776,8 @@ impl OverlayLayer {
         match &mut self.kind {
             LayerKind::BandMath(bm) => bm.style.set_rgb_stretch(min, max, gamma),
             LayerKind::Timeline(tl) => {
-                let changed = tl
-                    .band_math_style
-                    .as_mut()
-                    .is_some_and(|s| s.set_rgb_stretch(min, max, gamma));
-                if changed {
-                    let _ = tl.sync_band_math_style_to_epochs();
-                }
-                changed
+                tl.apply_band_math_style_edit(|s| s.set_rgb_stretch(min, max, gamma))
+                    .0
             }
             LayerKind::SingleRaster { .. } => false,
         }
@@ -913,14 +787,8 @@ impl OverlayLayer {
         match &mut self.kind {
             LayerKind::BandMath(bm) => bm.style.reset_stretch(),
             LayerKind::Timeline(tl) => {
-                let changed = tl
-                    .band_math_style
-                    .as_mut()
-                    .is_some_and(BandMathStyle::reset_stretch);
-                if changed {
-                    let _ = tl.sync_band_math_style_to_epochs();
-                }
-                changed
+                tl.apply_band_math_style_edit(BandMathStyle::reset_stretch)
+                    .0
             }
             LayerKind::SingleRaster { .. } => false,
         }
@@ -940,15 +808,7 @@ impl OverlayLayer {
                 (true, disabled)
             }
             LayerKind::Timeline(tl) => {
-                let changed = tl
-                    .band_math_style
-                    .as_mut()
-                    .is_some_and(|s| s.set_scl_mask_enabled(enabled));
-                if !changed {
-                    return (false, Vec::new());
-                }
-                let disabled = tl.sync_band_math_style_to_epochs();
-                (true, disabled)
+                tl.apply_band_math_style_edit(|s| s.set_scl_mask_enabled(enabled))
             }
             LayerKind::SingleRaster { .. } => (false, Vec::new()),
         }
@@ -958,14 +818,8 @@ impl OverlayLayer {
         match &mut self.kind {
             LayerKind::BandMath(bm) => bm.style.set_scl_mask_bits(bits),
             LayerKind::Timeline(tl) => {
-                let changed = tl
-                    .band_math_style
-                    .as_mut()
-                    .is_some_and(|s| s.set_scl_mask_bits(bits));
-                if changed {
-                    let _ = tl.sync_band_math_style_to_epochs();
-                }
-                changed
+                tl.apply_band_math_style_edit(|s| s.set_scl_mask_bits(bits))
+                    .0
             }
             LayerKind::SingleRaster { .. } => false,
         }
@@ -1034,16 +888,12 @@ impl OverlayLayer {
             LayerKind::BandMath(bm) => band_math_intersects(bm, frustum),
             LayerKind::Timeline(tl) => {
                 for idx in tl.render_epoch_indices().into_iter().flatten() {
-                    if let Some(content) =
-                        tl.epochs.get_mut(idx).and_then(|e| e.ready_content_mut())
-                    {
+                    if let Some(content) = tl.epoch_content_mut(idx) {
                         let hit = match content {
-                            super::timeline::TimelineEpochContent::Single { asset, .. } => {
+                            TimelineEpochContent::Single { asset, .. } => {
                                 asset.geo_mut().intersects_frustum(frustum)
                             }
-                            super::timeline::TimelineEpochContent::BandMath(bm) => {
-                                band_math_intersects(bm, frustum)
-                            }
+                            TimelineEpochContent::BandMath(bm) => band_math_intersects(bm, frustum),
                         };
                         if hit {
                             return true;
@@ -1066,50 +916,30 @@ impl OverlayLayer {
         if !self.is_active() {
             return;
         }
+        fn record_stream_appetite(seen_streams: &mut Vec<(StreamKey, u64)>, s: &LayerStream) {
+            let key = s.stream_key();
+            let weight = (s.observed_tile_bytes() as u64).max(1024);
+            if let Some((_, existing)) = seen_streams.iter_mut().find(|(k, _)| *k == key) {
+                *existing = (*existing).max(weight);
+            } else {
+                seen_streams.push((key, weight));
+            }
+        }
         // For Timeline layers, only count actively rendered epochs (`active` +
         // comparison `ref`) in full appetite so adjacent prefetch streams stay
         // lightly capped and never reduce the active epoch's LOD budget.
         match &self.kind {
             LayerKind::Timeline(tl) => {
-                let mut render_streams = Vec::new();
-                for idx in tl.render_epoch_indices().into_iter().flatten() {
-                    if let Some(content) = tl.epochs.get(idx).and_then(|e| e.ready_content()) {
-                        content.push_active_streams(&mut render_streams);
-                    }
-                }
-                for s in render_streams {
-                    let key = s.stream_key();
-                    let weight = (s.observed_tile_bytes() as u64).max(1024);
-                    if let Some((_, existing)) = seen_streams.iter_mut().find(|(k, _)| *k == key) {
-                        *existing = (*existing).max(weight);
-                    } else {
-                        seen_streams.push((key, weight));
-                    }
+                for s in tl.render_streams() {
+                    record_stream_appetite(seen_streams, s);
                 }
             }
             _ => {
                 for s in self.streams() {
-                    let key = s.stream_key();
-                    let weight = (s.observed_tile_bytes() as u64).max(1024);
-                    if let Some((_, existing)) = seen_streams.iter_mut().find(|(k, _)| *k == key) {
-                        *existing = (*existing).max(weight);
-                    } else {
-                        seen_streams.push((key, weight));
-                    }
+                    record_stream_appetite(seen_streams, s);
                 }
             }
         }
-    }
-
-    /// Return this layer's standalone VRAM appetite weight in bytes (`0` when
-    /// inactive).
-    #[cfg(test)]
-    pub(super) fn appetite_weight_bytes(&self) -> u64 {
-        let mut seen = Vec::new();
-        let mut extra = 0u64;
-        self.contribute_appetite(&mut seen, &mut extra);
-        seen.into_iter()
-            .fold(extra, |acc, (_, w)| acc.saturating_add(w))
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -1182,44 +1012,6 @@ impl OverlayLayer {
         self.reload.take_cancel()
     }
 
-    #[cfg(test)]
-    pub(super) fn wanted(&self) -> &HashSet<TileKey> {
-        self.streams()
-            .next()
-            .expect("layer has at least one active stream")
-            .wanted()
-    }
-
-    #[cfg(test)]
-    pub(super) fn wanted_shared(&self) -> Arc<Mutex<HashSet<TileKey>>> {
-        self.streams()
-            .next()
-            .expect("layer has at least one active stream")
-            .wanted_shared()
-    }
-
-    #[cfg(test)]
-    pub(super) fn replace_wanted(&mut self, tiles: impl IntoIterator<Item = TileKey>) {
-        match &mut self.kind {
-            LayerKind::SingleRaster { asset, .. } => asset.stream_mut().replace_wanted(tiles),
-            LayerKind::BandMath(bm) => bm.bands[0].stream_mut().replace_wanted(tiles),
-            LayerKind::Timeline(tl) => {
-                if let Some(epoch) = tl.epochs.get_mut(tl.active_idx)
-                    && let Some(content) = epoch.ready_content_mut()
-                {
-                    match content {
-                        super::timeline::TimelineEpochContent::Single { asset, .. } => {
-                            asset.stream_mut().replace_wanted(tiles);
-                        }
-                        super::timeline::TimelineEpochContent::BandMath(bm) => {
-                            bm.bands[0].stream_mut().replace_wanted(tiles);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     pub(super) fn clear_wanted(&mut self) {
         match &mut self.kind {
             LayerKind::SingleRaster { asset, .. } => {
@@ -1237,6 +1029,103 @@ impl OverlayLayer {
     pub(super) fn cancel_timeline_loading(&mut self) {
         if let LayerKind::Timeline(tl) = &mut self.kind {
             tl.cancel_all_loading();
+        }
+    }
+}
+
+#[cfg(test)]
+impl OverlayLayer {
+    pub(super) fn from_scl_source_for_test(
+        id: LayerId,
+        path: PathBuf,
+        source: Arc<dyn RasterSource>,
+        frame: Frame,
+    ) -> Self {
+        Self::from_single_parts(SingleLayerInit {
+            id,
+            name: "SCL".to_owned(),
+            origin: LayerOrigin::Local { path },
+            source,
+            frame,
+            options: LayerInitOptions {
+                visible: true,
+                opacity: 1.0,
+                crs_override: None,
+                style: None,
+            },
+            is_scl: true,
+            relaid: 1,
+        })
+    }
+
+    pub(super) fn style(&self) -> &LayerStyle {
+        match &self.kind {
+            LayerKind::SingleRaster { style, .. } => style,
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) => {
+                panic!("style() called on non-SingleRaster layer")
+            }
+        }
+    }
+
+    pub(super) fn style_mut(&mut self) -> &mut LayerStyle {
+        match &mut self.kind {
+            LayerKind::SingleRaster { style, .. } => style,
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) => {
+                panic!("style_mut() called on non-SingleRaster layer")
+            }
+        }
+    }
+
+    pub(super) fn set_pin_root(&mut self, pin_root: bool) {
+        self.pin_root = pin_root;
+    }
+
+    /// Return this layer's standalone VRAM appetite weight in bytes (`0` when
+    /// inactive).
+    pub(super) fn appetite_weight_bytes(&self) -> u64 {
+        let mut seen = Vec::new();
+        let mut extra = 0u64;
+        self.contribute_appetite(&mut seen, &mut extra);
+        seen.into_iter()
+            .fold(extra, |acc, (_, w)| acc.saturating_add(w))
+    }
+
+    pub(super) fn wanted(&self) -> &std::collections::HashSet<veldmap_core::tile::TileKey> {
+        self.streams()
+            .next()
+            .expect("layer has at least one active stream")
+            .wanted()
+    }
+
+    pub(super) fn wanted_shared(
+        &self,
+    ) -> Arc<std::sync::Mutex<std::collections::HashSet<veldmap_core::tile::TileKey>>> {
+        self.streams()
+            .next()
+            .expect("layer has at least one active stream")
+            .wanted_shared()
+    }
+
+    pub(super) fn replace_wanted(
+        &mut self,
+        tiles: impl IntoIterator<Item = veldmap_core::tile::TileKey>,
+    ) {
+        match &mut self.kind {
+            LayerKind::SingleRaster { asset, .. } => asset.stream_mut().replace_wanted(tiles),
+            LayerKind::BandMath(bm) => bm.bands[0].stream_mut().replace_wanted(tiles),
+            LayerKind::Timeline(tl) => {
+                let active_idx = tl.active_idx();
+                if let Some(content) = tl.epoch_content_mut(active_idx) {
+                    match content {
+                        TimelineEpochContent::Single { asset, .. } => {
+                            asset.stream_mut().replace_wanted(tiles);
+                        }
+                        TimelineEpochContent::BandMath(bm) => {
+                            bm.bands[0].stream_mut().replace_wanted(tiles);
+                        }
+                    }
+                }
+            }
         }
     }
 }

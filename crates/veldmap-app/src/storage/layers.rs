@@ -223,6 +223,32 @@ impl SavedBandAssetSource {
         }
     }
 
+    pub(crate) fn external_band_metas(&self) -> Vec<ExternalBandMeta> {
+        match self {
+            Self::Remote { external_bands, .. } => {
+                external_bands.iter().map(ExternalBandMeta::from).collect()
+            }
+            Self::Local { .. } => Vec::new(),
+        }
+    }
+
+    fn visit_local_path_mut(&mut self, mut f: impl FnMut(&mut PathBuf)) {
+        if let Self::Local { path, .. } = self {
+            f(path);
+        }
+    }
+
+    fn map_remote_auth_mode(
+        &mut self,
+        map_mode: &mut impl FnMut(&str, StacCogAuthMode) -> StacCogAuthMode,
+    ) {
+        if let Self::Remote { url, auth_mode, .. } = self {
+            let current = auth_mode.map_or(StacCogAuthMode::None, StacCogAuthMode::from);
+            let next = map_mode(url, current);
+            *auth_mode = Some(WireStacCogAuthMode::from(next));
+        }
+    }
+
     pub(super) fn sanitize(&mut self) -> bool {
         match self {
             Self::Local { path, .. } => !path.as_os_str().is_empty(),
@@ -274,6 +300,12 @@ impl Default for SavedBandMathEntry {
 }
 
 impl SavedBandMathEntry {
+    fn for_each_band_asset_mut(&mut self, mut f: impl FnMut(&mut SavedBandAssetSource)) {
+        for src in self.bands.iter_mut().chain(self.scl.iter_mut()) {
+            f(src);
+        }
+    }
+
     pub(super) fn sanitize(&mut self) -> bool {
         self.opacity = clamp_opacity(self.opacity);
         self.style.sanitize();
@@ -373,6 +405,23 @@ impl SavedTimelineEpochSource {
         match self {
             Self::LocalSingle { crs_override, .. } => crs_override.as_ref().map(CrsOverride::from),
             _ => None,
+        }
+    }
+
+    pub(crate) fn external_band_metas(&self) -> Vec<ExternalBandMeta> {
+        match self {
+            Self::RemoteSingle { external_bands, .. } => {
+                external_bands.iter().map(ExternalBandMeta::from).collect()
+            }
+            Self::LocalSingle { .. } | Self::BandMath { .. } => Vec::new(),
+        }
+    }
+
+    fn for_each_band_asset_mut(&mut self, mut f: impl FnMut(&mut SavedBandAssetSource)) {
+        if let Self::BandMath { bands, scl } = self {
+            for src in bands.iter_mut().chain(scl.iter_mut()) {
+                f(src);
+            }
         }
     }
 
@@ -881,6 +930,31 @@ impl SavedLayerEntry {
         }
     }
 
+    /// Visit every local filesystem [`PathBuf`] referenced by this layer entry
+    /// (including constituent local assets inside `BandMath` and `Timeline`).
+    pub(super) fn visit_local_paths_mut(&mut self, mut f: impl FnMut(&mut PathBuf)) {
+        match self {
+            Self::LocalRaster(e) => f(&mut e.path),
+            Self::RemoteCog(_) => {}
+            Self::BandMath(e) => {
+                e.for_each_band_asset_mut(|src| src.visit_local_path_mut(&mut f));
+            }
+            Self::Timeline(e) => {
+                for epoch in &mut e.epochs {
+                    match &mut epoch.source {
+                        SavedTimelineEpochSource::LocalSingle { path, .. } => f(path),
+                        SavedTimelineEpochSource::RemoteSingle { .. } => {}
+                        src @ SavedTimelineEpochSource::BandMath { .. } => {
+                            src.for_each_band_asset_mut(|asset| {
+                                asset.visit_local_path_mut(&mut f);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Transform persisted `auth_mode` on every remote asset inside this entry
     /// using caller-supplied policy `map_mode` (keeping STAC origin-fencing
     /// rules outside `crate::storage`).
@@ -895,14 +969,7 @@ impl SavedLayerEntry {
                 e.auth_mode = Some(WireStacCogAuthMode::from(next));
             }
             Self::BandMath(e) => {
-                for src in e.bands.iter_mut().chain(e.scl.iter_mut()) {
-                    if let SavedBandAssetSource::Remote { url, auth_mode, .. } = src {
-                        let current =
-                            auth_mode.map_or(StacCogAuthMode::None, StacCogAuthMode::from);
-                        let next = map_mode(url, current);
-                        *auth_mode = Some(WireStacCogAuthMode::from(next));
-                    }
-                }
+                e.for_each_band_asset_mut(|src| src.map_remote_auth_mode(&mut map_mode));
             }
             Self::Timeline(e) => {
                 for epoch in &mut e.epochs {
@@ -914,15 +981,10 @@ impl SavedLayerEntry {
                             let next = map_mode(url, current);
                             *auth_mode = Some(WireStacCogAuthMode::from(next));
                         }
-                        SavedTimelineEpochSource::BandMath { bands, scl } => {
-                            for src in bands.iter_mut().chain(scl.iter_mut()) {
-                                if let SavedBandAssetSource::Remote { url, auth_mode, .. } = src {
-                                    let current = auth_mode
-                                        .map_or(StacCogAuthMode::None, StacCogAuthMode::from);
-                                    let next = map_mode(url, current);
-                                    *auth_mode = Some(WireStacCogAuthMode::from(next));
-                                }
-                            }
+                        src @ SavedTimelineEpochSource::BandMath { .. } => {
+                            src.for_each_band_asset_mut(|asset| {
+                                asset.map_remote_auth_mode(&mut map_mode);
+                            });
                         }
                     }
                 }

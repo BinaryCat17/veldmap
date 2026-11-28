@@ -214,7 +214,7 @@ pub(crate) enum BandAssetPersistEntry {
 /// Owned persistence snapshot of a loaded raster overlay layer (local raster,
 /// remote COG, or heterogeneous local/remote Band Math recipe) for
 /// `session.json` and `.veldmap.json` serialization without coupling `layers`
-/// to `crate::storage::session`.
+/// to `crate::storage::wire` or `crate::storage::layers`.
 #[derive(Clone, Debug)]
 pub(crate) enum OverlayPersistEntry {
     LocalRaster {

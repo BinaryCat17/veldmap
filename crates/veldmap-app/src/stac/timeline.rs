@@ -13,7 +13,7 @@ use crate::layers::{
 use crate::storage::settings::StacSettings;
 
 use super::auth::{AuthTrust, build_stac_item_refresh_policy};
-use super::{StacItemView, StacRecipeView};
+use super::{StacItemView, StacRecipeAssetView, StacRecipeView};
 
 /// Asset/recipe mode available when constructing a STAC multi-temporal timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -169,6 +169,32 @@ fn find_recipe(view: &StacItemView, preset: BandMathPreset) -> Option<&StacRecip
     view.recipes.iter().find(|r| r.preset == preset)
 }
 
+fn to_remote_band_spec(
+    asset: &StacRecipeAssetView,
+    auth_mode: StacCogAuthMode,
+    stac_settings: &StacSettings,
+    resolve_auth: &impl Fn(&str, StacCogAuthMode) -> (String, Vec<(String, String)>),
+) -> BandMathAssetOpenSpec {
+    let (url, extra_headers) = resolve_auth(asset.href.as_str(), auth_mode);
+    let refresh_policy = build_stac_item_refresh_policy(
+        asset.stac_item_href.as_deref(),
+        asset.asset_key.as_deref(),
+        AuthTrust::LocalSession,
+        stac_settings,
+    );
+    BandMathAssetOpenSpec::Remote {
+        label: asset.label.clone(),
+        url,
+        auth_mode,
+        extra_headers,
+        external_bands: asset.external_bands.clone(),
+        stac_item_href: asset.stac_item_href.clone(),
+        asset_key: asset.asset_key.clone(),
+        refresh_policy,
+        band_index: 0,
+    }
+}
+
 /// Construct a [`TimelineOpenRequest`] from currently loaded STAC search
 /// results for `group_key` and `mode`, resolving each COG URL and header set
 /// through `resolve_auth` (honoring the active search session's profile auth).
@@ -216,47 +242,12 @@ pub(super) fn build_stac_timeline_request(
                 let bands = recipe
                     .bands
                     .iter()
-                    .map(|b| {
-                        let (url, extra_headers) = resolve_auth(b.href.as_str(), auth_mode);
-                        let refresh_policy = build_stac_item_refresh_policy(
-                            b.stac_item_href.as_deref(),
-                            b.asset_key.as_deref(),
-                            AuthTrust::LocalSession,
-                            stac_settings,
-                        );
-                        BandMathAssetOpenSpec::Remote {
-                            label: b.label.clone(),
-                            url,
-                            auth_mode,
-                            extra_headers,
-                            external_bands: b.external_bands.clone(),
-                            stac_item_href: b.stac_item_href.clone(),
-                            asset_key: b.asset_key.clone(),
-                            refresh_policy,
-                            band_index: 0,
-                        }
-                    })
+                    .map(|b| to_remote_band_spec(b, auth_mode, stac_settings, &resolve_auth))
                     .collect();
-                let scl = recipe.scl.as_ref().map(|s| {
-                    let (url, extra_headers) = resolve_auth(s.href.as_str(), auth_mode);
-                    let refresh_policy = build_stac_item_refresh_policy(
-                        s.stac_item_href.as_deref(),
-                        s.asset_key.as_deref(),
-                        AuthTrust::LocalSession,
-                        stac_settings,
-                    );
-                    BandMathAssetOpenSpec::Remote {
-                        label: s.label.clone(),
-                        url,
-                        auth_mode,
-                        extra_headers,
-                        external_bands: s.external_bands.clone(),
-                        stac_item_href: s.stac_item_href.clone(),
-                        asset_key: s.asset_key.clone(),
-                        refresh_policy,
-                        band_index: 0,
-                    }
-                });
+                let scl = recipe
+                    .scl
+                    .as_ref()
+                    .map(|s| to_remote_band_spec(s, auth_mode, stac_settings, &resolve_auth));
                 TimelineEpochSourceSpec::BandMath { bands, scl }
             }
         };
@@ -281,23 +272,9 @@ pub(super) fn build_stac_timeline_request(
         StacTimelineMode::Recipe(p) => Some(p),
     };
     let title = format!("{} · {} Timeline", group_key, mode.label());
-    Ok(TimelineOpenRequest {
-        title,
-        epochs,
-        recipe_preset,
-        band_math_style: None,
-        single_style: None,
-        visible: true,
-        opacity: 1.0,
-        active_idx: None,
-        compare: None,
-        max_cloud_cover: None,
-        diff_colormap: None,
-        diff_invert_colormap: false,
-        diff_stretch_min: None,
-        diff_stretch_max: None,
-        fly_to: true,
-    })
+    let mut req = TimelineOpenRequest::new_default(title, epochs);
+    req.recipe_preset = recipe_preset;
+    Ok(req)
 }
 
 #[cfg(test)]

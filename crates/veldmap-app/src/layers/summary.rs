@@ -14,11 +14,11 @@ use crate::colormap::{CategoricalPaletteId, ColormapId};
 
 use super::LayerId;
 use super::asset::{RasterAsset, is_non_identity_affine};
-use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathSummary};
+use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary};
 use super::layer::{LayerKind, OverlayLayer};
 use super::style::{ColorbarInfo, LayerBandOption, LayerStyle, StretchPreset, format_band_label};
 use super::timeline::{
-    TimelineCompareMode, TimelineEpochContent, TimelineLayerData, TimelineSummary,
+    TimelineCompareMode, TimelineEpoch, TimelineEpochContent, TimelineLayerData, TimelineSummary,
 };
 
 /// Read-only scientific track summary projected into [`LayerSummary`].
@@ -136,24 +136,14 @@ fn band_slot_name(formula: BandMathFormula, idx: usize) -> &'static str {
     })
 }
 
-fn single_raster_summary_fields(
-    layer: &OverlayLayer,
+/// Project the active stream's optional scientific and categorical summaries
+/// shared by `SingleRaster` layers and single-asset `Timeline` epochs.
+pub(super) fn build_scientific_categorical_summaries(
     asset: &RasterAsset,
     style: &LayerStyle,
-    desc: &RasterDescription,
-) -> LayerKindSummaryFields {
-    let geo = asset.geo();
+) -> (Option<ScientificSummary>, Option<CategoricalSummary>) {
     let active_spec = asset.meta().spec;
-    let sample_info = desc.bands.first().map_or_else(
-        || "Display RGBA".to_owned(),
-        |b| {
-            let nodata_str = b
-                .nodata
-                .map(|v| format!(", nodata={v}"))
-                .unwrap_or_default();
-            format!("{} ch, {:?}{nodata_str}", b.channels, b.sample_type)
-        },
-    );
+    let desc = asset.source().description();
     let active_band_info = desc.band_info(active_spec.band);
     let sci = style.scientific();
     let scientific = (active_spec.format == PixelFormat::R32Float).then(|| {
@@ -180,6 +170,74 @@ fn single_raster_summary_fields(
         has_source_color_map: style.has_source_color_map(),
         nodata_value: asset.categorical_nodata_value(),
     });
+    (scientific, categorical)
+}
+
+/// Project a [`BandMathSummary`] shared by `BandMath` layers and BandMath
+/// `Timeline` layers (gracefully handling pre-open timelines via `ready_bm = None`).
+pub(super) fn build_band_math_summary(
+    style: &BandMathStyle,
+    width: u32,
+    height: u32,
+    ready_bm: Option<&BandMathLayerData>,
+    fallback_has_scl: bool,
+) -> BandMathSummary {
+    let has_scl = ready_bm.map_or(fallback_has_scl, |bm| bm.scl.is_some());
+    let inputs = ready_bm
+        .map(|bm| {
+            bm.bands
+                .iter()
+                .enumerate()
+                .map(|(idx, a)| BandMathInputSummary {
+                    slot_name: band_slot_name(style.formula, idx).to_owned(),
+                    label: a.label().to_owned(),
+                    source_pixel_size_m: a.geo().source_pixel_size_m(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let scl_label = ready_bm
+        .and_then(|bm| bm.scl.as_ref().map(|a| a.label().to_owned()))
+        .or_else(|| has_scl.then(|| "SCL".to_owned()));
+    BandMathSummary {
+        width,
+        height,
+        formula: style.formula,
+        recipe_label: style.recipe_label.clone(),
+        colormap: style.colormap,
+        invert_colormap: style.invert_colormap,
+        stretch_min: style.stretch_min,
+        stretch_max: style.stretch_max,
+        rgb_min: style.rgb_min,
+        rgb_max: style.rgb_max,
+        rgb_gamma: style.rgb_gamma,
+        has_scl,
+        scl_mask_enabled: style.scl_mask_enabled,
+        scl_mask_bits: style.scl_mask_bits,
+        inputs,
+        scl_label,
+    }
+}
+
+fn single_raster_summary_fields(
+    layer: &OverlayLayer,
+    asset: &RasterAsset,
+    style: &LayerStyle,
+    desc: &RasterDescription,
+) -> LayerKindSummaryFields {
+    let geo = asset.geo();
+    let active_spec = asset.meta().spec;
+    let sample_info = desc.bands.first().map_or_else(
+        || "Display RGBA".to_owned(),
+        |b| {
+            let nodata_str = b
+                .nodata
+                .map(|v| format!(", nodata={v}"))
+                .unwrap_or_default();
+            format!("{} ch, {:?}{nodata_str}", b.channels, b.sample_type)
+        },
+    );
+    let (scientific, categorical) = build_scientific_categorical_summaries(asset, style);
     LayerKindSummaryFields {
         is_remote: asset.is_remote(),
         remote_url: asset.remote_url().map(str::to_owned),
@@ -226,22 +284,18 @@ fn band_math_summary_fields(
         })
         .max()
         .unwrap_or(0);
-    let inputs = bm
-        .bands
-        .iter()
-        .enumerate()
-        .map(|(idx, a)| BandMathInputSummary {
-            slot_name: band_slot_name(bm.style.formula, idx).to_owned(),
-            label: a.label().to_owned(),
-            source_pixel_size_m: a.geo().source_pixel_size_m(),
-        })
-        .collect();
-    let scl_label = bm.scl.as_ref().map(|a| a.label().to_owned());
     let sample_info = format!(
         "{} ({} bands{})",
         bm.style.recipe_label,
         bm.bands.len(),
         if bm.scl.is_some() { " + SCL" } else { "" }
+    );
+    let summary = build_band_math_summary(
+        &bm.style,
+        ref_desc.width,
+        ref_desc.height,
+        Some(bm),
+        bm.scl.is_some(),
     );
     LayerKindSummaryFields {
         is_remote: layer.is_remote(),
@@ -252,24 +306,7 @@ fn band_math_summary_fields(
         datum_warning: ref_geo.frame().datum_warning().map(|w| w.message()),
         sample_info,
         detail_limit_level,
-        kind: LayerSummaryKind::BandMath(BandMathSummary {
-            width: ref_desc.width,
-            height: ref_desc.height,
-            formula: bm.style.formula,
-            recipe_label: bm.style.recipe_label.clone(),
-            colormap: bm.style.colormap,
-            invert_colormap: bm.style.invert_colormap,
-            stretch_min: bm.style.stretch_min,
-            stretch_max: bm.style.stretch_max,
-            rgb_min: bm.style.rgb_min,
-            rgb_max: bm.style.rgb_max,
-            rgb_gamma: bm.style.rgb_gamma,
-            has_scl: bm.scl.is_some(),
-            scl_mask_enabled: bm.style.scl_mask_enabled,
-            scl_mask_bits: bm.style.scl_mask_bits,
-            inputs,
-            scl_label,
-        }),
+        kind: LayerSummaryKind::BandMath(summary),
     }
 }
 
@@ -319,6 +356,41 @@ fn timeline_summary_fields(layer: &OverlayLayer, tl: &TimelineLayerData) -> Laye
     }
 }
 
+fn single_colorbar_info(
+    title: String,
+    asset: &RasterAsset,
+    style: &LayerStyle,
+) -> Option<ColorbarInfo> {
+    if asset.meta().spec.format != PixelFormat::R32Float {
+        return None;
+    }
+    let sci = style.scientific();
+    Some(ColorbarInfo {
+        title,
+        units: asset.band_units(),
+        min: sci.min,
+        max: sci.max,
+        log10_db: sci.preset.is_log10_db(),
+        colormap: sci.colormap,
+        invert_colormap: sci.invert_colormap,
+    })
+}
+
+fn band_math_colorbar_info(title: String, bm: &BandMathLayerData) -> Option<ColorbarInfo> {
+    if !bm.style.formula.is_scalar() {
+        return None;
+    }
+    Some(ColorbarInfo {
+        title,
+        units: bm.output_units(),
+        min: bm.style.stretch_min,
+        max: bm.style.stretch_max,
+        log10_db: false,
+        colormap: bm.style.colormap,
+        invert_colormap: bm.style.invert_colormap,
+    })
+}
+
 impl OverlayLayer {
     pub(super) fn colorbar_info(&self) -> Option<ColorbarInfo> {
         if !self.is_active() {
@@ -327,99 +399,44 @@ impl OverlayLayer {
         match self.kind() {
             LayerKind::SingleRaster { asset, style, .. } => {
                 let spec = asset.meta().spec;
-                if spec.format != PixelFormat::R32Float {
-                    return None;
-                }
                 let info = asset.source().description().band_info(spec.band);
-                let band_title = info.map(format_band_label);
-                let title = match band_title {
+                let title = match info.map(format_band_label) {
                     Some(bt) => format!("{} · {bt}", self.name()),
                     None => self.name().to_owned(),
                 };
-                let sci = style.scientific();
-                Some(ColorbarInfo {
-                    title,
-                    units: info.and_then(|b| b.units.clone()),
-                    min: sci.min,
-                    max: sci.max,
-                    log10_db: sci.preset.is_log10_db(),
-                    colormap: sci.colormap,
-                    invert_colormap: sci.invert_colormap,
-                })
+                single_colorbar_info(title, asset, style)
             }
             LayerKind::BandMath(bm) => {
-                if !bm.style.formula.is_scalar() {
-                    return None;
-                }
-                Some(ColorbarInfo {
-                    title: format!("{} · {}", self.name(), bm.style.recipe_label),
-                    units: bm.output_units(),
-                    min: bm.style.stretch_min,
-                    max: bm.style.stretch_max,
-                    log10_db: false,
-                    colormap: bm.style.colormap,
-                    invert_colormap: bm.style.invert_colormap,
-                })
+                band_math_colorbar_info(format!("{} · {}", self.name(), bm.style.recipe_label), bm)
             }
-            LayerKind::Timeline(tl) => match tl.compare {
+            LayerKind::Timeline(tl) => match tl.compare() {
                 TimelineCompareMode::ScalarDiff { ref_idx } if tl.is_scalar_diff_ready() => {
-                    let a_date = tl
-                        .epochs
-                        .get(ref_idx)
-                        .map_or("A", |e| e.date_label.as_str());
-                    let b_date = tl.active_epoch().map_or("B", |e| e.date_label.as_str());
+                    let a_date = tl.epoch(ref_idx).map_or("A", TimelineEpoch::date_label);
+                    let b_date = tl.active_epoch().map_or("B", TimelineEpoch::date_label);
                     let units = tl.active_ready_content().and_then(|c| match c {
                         TimelineEpochContent::BandMath(bm) => bm.output_units(),
-                        TimelineEpochContent::Single { asset, .. } => asset
-                            .source()
-                            .description()
-                            .band_info(asset.meta().spec.band)
-                            .and_then(|b| b.units.clone()),
+                        TimelineEpochContent::Single { asset, .. } => asset.band_units(),
                     });
+                    let diff = tl.diff_style();
                     Some(ColorbarInfo {
                         title: format!("Δ {} ({b_date} − {a_date})", self.name()),
                         units,
-                        min: tl.diff_stretch_min,
-                        max: tl.diff_stretch_max,
+                        min: diff.stretch_min,
+                        max: diff.stretch_max,
                         log10_db: false,
-                        colormap: tl.diff_colormap,
-                        invert_colormap: tl.diff_invert_colormap,
+                        colormap: diff.colormap,
+                        invert_colormap: diff.invert_colormap,
                     })
                 }
                 TimelineCompareMode::Single | TimelineCompareMode::ScalarDiff { .. } => {
                     let active = tl.active_ready_content()?;
-                    let date = tl.active_epoch().map_or("", |e| e.date_label.as_str());
+                    let date = tl.active_epoch().map_or("", TimelineEpoch::date_label);
+                    let title = format!("{} [{date}]", self.name());
                     match active {
-                        TimelineEpochContent::BandMath(bm) if bm.style.formula.is_scalar() => {
-                            Some(ColorbarInfo {
-                                title: format!("{} [{date}]", self.name()),
-                                units: bm.output_units(),
-                                min: bm.style.stretch_min,
-                                max: bm.style.stretch_max,
-                                log10_db: false,
-                                colormap: bm.style.colormap,
-                                invert_colormap: bm.style.invert_colormap,
-                            })
+                        TimelineEpochContent::BandMath(bm) => band_math_colorbar_info(title, bm),
+                        TimelineEpochContent::Single { asset, style } => {
+                            single_colorbar_info(title, asset, style)
                         }
-                        TimelineEpochContent::Single { asset, style }
-                            if asset.meta().spec.format == PixelFormat::R32Float =>
-                        {
-                            let sci = style.scientific();
-                            let info = asset
-                                .source()
-                                .description()
-                                .band_info(asset.meta().spec.band);
-                            Some(ColorbarInfo {
-                                title: format!("{} [{date}]", self.name()),
-                                units: info.and_then(|b| b.units.clone()),
-                                min: sci.min,
-                                max: sci.max,
-                                log10_db: sci.preset.is_log10_db(),
-                                colormap: sci.colormap,
-                                invert_colormap: sci.invert_colormap,
-                            })
-                        }
-                        _ => None,
                     }
                 }
                 TimelineCompareMode::CrossFade { .. } => None,

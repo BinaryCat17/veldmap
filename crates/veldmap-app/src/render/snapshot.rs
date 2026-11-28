@@ -13,6 +13,7 @@ use crate::gpu_tiles::{GpuTile, GpuTileCache};
 
 use super::graticule::adaptive_grid_step_deg;
 use super::scratch::ScratchDemand;
+use super::uniforms::CompositeShaderMode;
 
 /// Cache identity for an uploaded overlay cell warp-mesh vertex buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -363,8 +364,11 @@ impl DrawTemporalDiffLayer {
             .clamp(1, 2)
     }
 
-    pub(super) fn shader_mode(&self) -> u32 {
-        self.formula.map_or(4, BandMathFormula::shader_mode)
+    pub(super) fn shader_mode(&self) -> CompositeShaderMode {
+        self.formula.map_or(
+            CompositeShaderMode::SingleBandPassthrough,
+            CompositeShaderMode::from_formula,
+        )
     }
 }
 

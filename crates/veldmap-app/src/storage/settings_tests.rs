@@ -197,7 +197,6 @@ fn stac_settings_round_trip_and_redact_secrets_in_debug() {
             },
         ],
         active_profile: 0,
-        ..StacSettings::default()
     };
     draft.apply_into(&mut settings);
 

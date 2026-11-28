@@ -4,15 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use veldmap_core::geo::FootprintBounds;
-use veldmap_raster::ExternalBandMeta;
 
 use crate::display_name_from_path;
 use crate::layers::{
     BandMathAssetOpenSpec, LayerId, OpenOverlayRequest, OverlayIoEvent, RemoteBandMathRequest,
-    RemoteCogRequest, RemoteLayerKind, TimelineCompareMode, TimelineEpochSourceSpec,
-    TimelineEpochSpec, TimelineOpenRequest,
+    RemoteCogRequest, RemoteLayerKind, StacCogAuthMode, StacItemRefreshPolicy, TimelineCompareMode,
+    TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
 };
-use crate::measure::MeasureMode;
 use crate::scene::SceneIoEvent;
 use crate::stac::{
     AuthTrust, build_stac_item_refresh_policy, resolve_persisted_cog_auth,
@@ -29,6 +27,21 @@ use crate::vectors::VectorIoEvent;
 
 use super::VeldmapApp;
 use super::restore_tracker::RestoredEntryKind;
+
+fn resolve_persisted_remote_access(
+    url: &str,
+    auth_mode: StacCogAuthMode,
+    stac_item_href: Option<&str>,
+    asset_key: Option<&str>,
+    trust: AuthTrust,
+    stac_settings: &StacSettings,
+) -> (String, Vec<(String, String)>, Option<StacItemRefreshPolicy>) {
+    let (final_url, extra_headers) =
+        resolve_persisted_cog_auth(url, auth_mode, trust, stac_settings);
+    let refresh_policy =
+        build_stac_item_refresh_policy(stac_item_href, asset_key, trust, stac_settings);
+    (final_url, extra_headers, refresh_policy)
+}
 
 fn build_band_math_asset_spec(
     src: &SavedBandAssetSource,
@@ -50,16 +63,15 @@ fn build_band_math_asset_spec(
         SavedBandAssetSource::Remote {
             label,
             url,
-            external_bands,
             stac_item_href,
             asset_key,
             band_index,
             ..
         } => {
             let auth_mode = src.remote_auth_mode();
-            let (final_url, extra_headers) =
-                resolve_persisted_cog_auth(url, auth_mode, trust, stac_settings);
-            let refresh_policy = build_stac_item_refresh_policy(
+            let (final_url, extra_headers, refresh_policy) = resolve_persisted_remote_access(
+                url,
+                auth_mode,
                 stac_item_href.as_deref(),
                 asset_key.as_deref(),
                 trust,
@@ -70,7 +82,7 @@ fn build_band_math_asset_spec(
                 url: final_url,
                 auth_mode,
                 extra_headers,
-                external_bands: external_bands.iter().map(ExternalBandMeta::from).collect(),
+                external_bands: src.external_band_metas(),
                 stac_item_href: stac_item_href.clone(),
                 asset_key: asset_key.clone(),
                 refresh_policy,
@@ -98,26 +110,26 @@ fn build_timeline_open_request(
                 }
                 SavedTimelineEpochSource::RemoteSingle {
                     url,
-                    external_bands,
                     is_scl,
                     stac_item_href,
                     asset_key,
                     ..
                 } => {
                     let auth_mode = e.source.remote_auth_mode();
-                    let (final_url, extra_headers) =
-                        resolve_persisted_cog_auth(url, auth_mode, trust, stac_settings);
-                    let refresh_policy = build_stac_item_refresh_policy(
-                        stac_item_href.as_deref(),
-                        asset_key.as_deref(),
-                        trust,
-                        stac_settings,
-                    );
+                    let (final_url, extra_headers, refresh_policy) =
+                        resolve_persisted_remote_access(
+                            url,
+                            auth_mode,
+                            stac_item_href.as_deref(),
+                            asset_key.as_deref(),
+                            trust,
+                            stac_settings,
+                        );
                     TimelineEpochSourceSpec::RemoteSingle {
                         url: final_url,
                         auth_mode,
                         extra_headers,
-                        external_bands: external_bands.iter().map(ExternalBandMeta::from).collect(),
+                        external_bands: e.source.external_band_metas(),
                         is_scl: *is_scl,
                         stac_item_href: stac_item_href.clone(),
                         asset_key: asset_key.clone(),
@@ -216,14 +228,15 @@ impl VeldmapApp {
                 }
                 SavedLayerEntry::RemoteCog(entry) => {
                     let auth_mode = entry.auth_mode();
-                    let (final_url, extra_headers) =
-                        resolve_persisted_cog_auth(&entry.url, auth_mode, trust, &stac_settings);
-                    let refresh_policy = build_stac_item_refresh_policy(
-                        entry.stac_item_href.as_deref(),
-                        entry.asset_key.as_deref(),
-                        trust,
-                        &stac_settings,
-                    );
+                    let (final_url, extra_headers, refresh_policy) =
+                        resolve_persisted_remote_access(
+                            &entry.url,
+                            auth_mode,
+                            entry.stac_item_href.as_deref(),
+                            entry.asset_key.as_deref(),
+                            trust,
+                            &stac_settings,
+                        );
                     self.scene.begin_open_remote_cog(RemoteCogRequest {
                         url: final_url,
                         title: entry.title.clone(),
@@ -366,17 +379,7 @@ impl VeldmapApp {
 
         // Reset transient tools, UI error/picker state, and in-flight opens
         // cleanly without writing intermediate partial session snapshots.
-        self.deactivate_draw_aoi();
-        self.scene.mutate_measure(|m| {
-            m.clear();
-            m.set_mode(MeasureMode::Off);
-        });
-        self.panels.measure.clear_notice();
-        self.panels.layers.clear_error();
-        self.panels.crs_picker.close();
-        self.swipe.reset();
-        self.viewport.cancel_swipe_drag();
-        self.viewport.set_swipe_bar_rect(None);
+        self.reset_transient_tools();
 
         let _ = self.scene.clear_workspace_layers();
         self.restore_tracker

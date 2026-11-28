@@ -12,7 +12,8 @@
 //! - `basemap` — Bundled NASA Blue Marble tiling, map-tile decoding, and
 //!   harmonic polar-rim synthesis.
 //! - `color` — sRGB/linear conversion helpers.
-//! - `image_codec` — Bounded RGBA8 PNG encoding (`encode_png_rgba8`).
+//! - `image_codec` — PNG/JPEG magic probes, hardened decoders, RGB8/RGBA8
+//!   conversion helpers, and bounded RGBA8 PNG encoding (`encode_png_rgba8`).
 //! - `mipmap` — CPU linear-light RGBA8 and NaN-skipping `R32Float` mipmaps.
 //! - `open` — Format sniffing and sidecar-aware raster opener facade.
 //! - `pipeline` — `RasterSource` contract, `SharedChunkCache`, singleflight,
@@ -50,25 +51,31 @@ pub use basemap::{
     BundledBasemap, BundledBasemapConfig, POLAR_RIM_BINS, PolarRimPyramid,
     decode_map_tile_with_mipmaps, extract_srgb_rim_row, render_harmonic_polar_cap_with_mipmaps,
 };
-pub use image_codec::{encode_png_rgba8, has_jpeg_magic, has_png_magic};
+pub use image_codec::encode_png_rgba8;
+#[cfg(any(test, feature = "test-support"))]
+pub use image_codec::{has_jpeg_magic, has_png_magic};
 pub use mipmap::generate_tile_mipmaps;
 pub use open::{
     OpenRasterOptions, OpenedRaster, SidecarReader, open_raster, open_raster_with_options,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use pipeline::MAX_SOURCE_SIDE;
 pub use pipeline::{
     AdmittedPass, AdmittedTile, BandInfo, BandSample, BandStats, ByteRange,
     DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC,
-    DecodeContext, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS, LevelPlan,
-    MAX_SOURCE_SIDE, PlacementCrs, PyramidMeta, RasterDescription, RasterSource, SampleType,
-    ServeMode, SharedChunkCache, TileEmit, TileFailureOutcome, TileScheduler, coalesce_byte_ranges,
-    frame_from_description, frame_from_description_with_override, stream_spec_for_band,
+    DecodeContext, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS, LevelPlan, PlacementCrs,
+    PyramidMeta, RasterDescription, RasterSource, SampleType, ServeMode, SharedChunkCache,
+    TileEmit, TileFailureOutcome, TileScheduler, coalesce_byte_ranges, frame_from_description,
+    frame_from_description_with_override, stream_spec_for_band,
 };
 pub use pool::{
     DecodeJob, DecodeJobKey, DecodePool, DecodePoolConfig, DecodePoolHandle, SubmitError,
     TwoLaneDecodePool, TwoLaneDecodePoolConfig,
 };
 pub use sidecar::{SidecarGeoref, parse_prj_text, parse_world_file};
-pub use tiff::{MAX_IFDS, TiffSource, has_tiff_magic, read_tiff_datetime};
+#[cfg(any(test, feature = "test-support"))]
+pub use tiff::{MAX_IFDS, has_tiff_magic};
+pub use tiff::{TiffSource, read_tiff_datetime};
 pub use tile_codec::{
     MAX_CACHED_TILE_DECODED_BYTES, decode_lz4_raw_tile, decode_qoi_rgba8, encode_lz4_raw_tile,
     encode_qoi_rgba8,

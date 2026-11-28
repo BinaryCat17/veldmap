@@ -1,6 +1,7 @@
 //! STAC catalog presets, async search & `links[rel="next"]` pagination
 //! orchestration (`StacSession`), and Pass-2 footprint/highlight overlay caches.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -15,7 +16,7 @@ use crate::layers::{StacCogAuthMode, TimelineOpenRequest};
 use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::storage::settings::StacSettings;
 
-use super::aoi::{AoiState, build_vector_layer};
+use super::aoi::{AoiState, VectorOverlayStyle, build_vector_layer};
 use super::auth::{effective_persisted_auth_mode, resolve_cog_auth};
 use super::timeline::{
     StacTimelineGroupView, StacTimelineMode, build_stac_timeline_request, build_timeline_groups,
@@ -25,11 +26,19 @@ use super::views::{
 };
 use super::{StacItemView, StacViewSnapshot};
 
-/// Default visual colors (sRGB RGB + linear alpha) for STAC overlays on globe.
-const STAC_FOOTPRINT_FILL: [f32; 4] = [0.22, 0.62, 0.96, 0.08];
-const STAC_FOOTPRINT_LINE: [f32; 4] = [0.35, 0.78, 1.0, 0.85];
-const STAC_HIGHLIGHT_FILL: [f32; 4] = [1.0, 0.72, 0.14, 0.24];
-const STAC_HIGHLIGHT_LINE: [f32; 4] = [1.0, 0.86, 0.24, 0.98];
+/// Default visual styles (sRGB RGB + linear alpha) for STAC overlays on globe.
+const STAC_FOOTPRINT_STYLE: VectorOverlayStyle = VectorOverlayStyle {
+    fill_color: [0.22, 0.62, 0.96, 0.08],
+    line_color: [0.35, 0.78, 1.0, 0.85],
+    stroke_width_px: 1.8,
+    hatch_spacing_px: 0.0,
+};
+const STAC_HIGHLIGHT_STYLE: VectorOverlayStyle = VectorOverlayStyle {
+    fill_color: [1.0, 0.72, 0.14, 0.24],
+    line_color: [1.0, 0.86, 0.24, 0.98],
+    stroke_width_px: 3.0,
+    hatch_spacing_px: 10.0,
+};
 
 /// Read-only UI summary of one configured Custom STAC profile (never exposes
 /// credentials).
@@ -186,6 +195,151 @@ struct SearchDoneMsg {
 /// emitting infinite distinct empty-page cursors cannot loop unboundedly.
 const MAX_STAC_PAGES: usize = 50;
 
+/// In-flight STAC async search sequence, cancellation handle, and status flags.
+#[derive(Default)]
+struct SearchFlight {
+    seq: u64,
+    cancel: Option<CancelToken>,
+    searching: bool,
+    loading_more: bool,
+}
+
+impl SearchFlight {
+    fn start(&mut self, shutdown: &CancelToken, loading_more: bool) -> (u64, CancelToken) {
+        if let Some(prev) = self.cancel.take() {
+            prev.cancel();
+        }
+        self.seq = self.seq.saturating_add(1);
+        let cancel = shutdown.child_token();
+        self.cancel = Some(cancel.clone());
+        self.searching = true;
+        self.loading_more = loading_more;
+        (self.seq, cancel)
+    }
+
+    fn cancel(&mut self) {
+        if let Some(tok) = self.cancel.take() {
+            tok.cancel();
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.searching = false;
+        self.loading_more = false;
+    }
+
+    fn finish(&mut self) {
+        self.searching = false;
+        self.loading_more = false;
+        self.cancel = None;
+    }
+}
+
+/// Deduplication key for a STAC `links[rel="next"]` pagination cursor.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NextCursorKey {
+    href: String,
+    is_post: bool,
+    body: Option<String>,
+    merge: bool,
+}
+
+impl NextCursorKey {
+    fn from_link(link: &StacNextLink) -> Self {
+        Self {
+            href: link.href.clone(),
+            is_post: matches!(link.method, veldmap_net::StacNextMethod::Post),
+            body: link.body.clone(),
+            merge: link.merge,
+        }
+    }
+}
+
+/// Bounded `links[rel="next"]` pagination state and cycle guard.
+#[derive(Default)]
+struct PaginationState {
+    next_link: Option<StacNextLink>,
+    visited_cursors: HashSet<NextCursorKey>,
+    pages_fetched: usize,
+    truncated_at_cap: bool,
+}
+
+impl PaginationState {
+    fn reset(&mut self) {
+        self.next_link = None;
+        self.visited_cursors.clear();
+        self.pages_fetched = 0;
+        self.truncated_at_cap = false;
+    }
+
+    fn reset_first_page(&mut self, next_link: Option<StacNextLink>, truncated_at_cap: bool) {
+        self.visited_cursors.clear();
+        self.pages_fetched = 1;
+        self.truncated_at_cap = truncated_at_cap;
+        self.next_link = next_link;
+    }
+
+    fn try_take_next_link(&mut self) -> Option<StacNextLink> {
+        let next_link = self.next_link.clone()?;
+        if self.pages_fetched >= MAX_STAC_PAGES {
+            self.next_link = None;
+            return None;
+        }
+        if !self
+            .visited_cursors
+            .insert(NextCursorKey::from_link(&next_link))
+        {
+            self.next_link = None;
+            return None;
+        }
+        Some(next_link)
+    }
+
+    fn advance_page(&mut self, next_link: Option<StacNextLink>) {
+        self.pages_fetched = self.pages_fetched.saturating_add(1);
+        self.next_link = next_link.filter(|link| {
+            self.pages_fetched < MAX_STAC_PAGES
+                && !self
+                    .visited_cursors
+                    .contains(&NextCursorKey::from_link(link))
+        });
+    }
+}
+
+/// Origin-bound auth metadata captured for the active STAC search result set.
+#[derive(Default)]
+struct ResultAuthContext {
+    uses_custom_auth: bool,
+    catalog_endpoint: Option<String>,
+    auth: Option<StacAuth>,
+}
+
+impl ResultAuthContext {
+    fn clear(&mut self) {
+        self.uses_custom_auth = false;
+        self.catalog_endpoint = None;
+        self.auth = None;
+    }
+
+    fn set_from_catalog(&mut self, uses_custom_auth: bool, catalog: Option<&StacCatalogConfig>) {
+        self.uses_custom_auth = uses_custom_auth;
+        if let Some(cat) = catalog {
+            self.catalog_endpoint = Some(cat.endpoint.clone());
+            self.auth = uses_custom_auth.then(|| cat.auth.clone());
+        }
+    }
+}
+
+enum SearchTaskKind {
+    Initial {
+        catalog: StacCatalogConfig,
+        query: StacSearchQuery,
+    },
+    NextPage {
+        catalog: StacCatalogConfig,
+        prev_query: StacSearchQuery,
+        next_link: StacNextLink,
+    },
+}
+
 /// Domain controller for STAC catalog search, bounded pagination, AOI
 /// management, and globe scene footprint overlays.
 pub(crate) struct StacSession {
@@ -194,37 +348,21 @@ pub(crate) struct StacSession {
     shutdown: CancelToken,
     tx: Sender<SearchDoneMsg>,
     rx: Receiver<SearchDoneMsg>,
-    active_seq: u64,
-    active_cancel: Option<CancelToken>,
-    searching: bool,
-    loading_more: bool,
+    flight: SearchFlight,
     aoi: AoiState,
     last_result: Option<StacSearchResult>,
     last_catalog: Option<StacCatalogConfig>,
     last_query: Option<StacSearchQuery>,
-    next_link: Option<StacNextLink>,
-    visited_next_cursors: std::collections::HashSet<(String, u8, Option<String>, bool)>,
-    pages_fetched: usize,
-    truncated_at_cap: bool,
+    pagination: PaginationState,
     item_views: Vec<StacItemView>,
     timeline_groups: Vec<StacTimelineGroupView>,
-    result_uses_custom_auth: bool,
-    result_catalog_endpoint: Option<String>,
-    result_auth: Option<StacAuth>,
+    result_auth: ResultAuthContext,
     last_error: Option<String>,
     selected_idx: Option<usize>,
     hovered_idx: Option<usize>,
     rev: u64,
     footprints_draw: Option<DrawVectorLayer>,
     highlight_draw: Option<DrawVectorLayer>,
-}
-
-fn next_link_cursor_key(link: &StacNextLink) -> (String, u8, Option<String>, bool) {
-    let method_tag = match link.method {
-        veldmap_net::StacNextMethod::Get => 0,
-        veldmap_net::StacNextMethod::Post => 1,
-    };
-    (link.href.clone(), method_tag, link.body.clone(), link.merge)
 }
 
 impl StacSession {
@@ -236,23 +374,15 @@ impl StacSession {
             shutdown,
             tx,
             rx,
-            active_seq: 0,
-            active_cancel: None,
-            searching: false,
-            loading_more: false,
+            flight: SearchFlight::default(),
             aoi: AoiState::default(),
             last_result: None,
             last_catalog: None,
             last_query: None,
-            next_link: None,
-            visited_next_cursors: std::collections::HashSet::new(),
-            pages_fetched: 0,
-            truncated_at_cap: false,
+            pagination: PaginationState::default(),
             item_views: Vec::new(),
             timeline_groups: Vec::new(),
-            result_uses_custom_auth: false,
-            result_catalog_endpoint: None,
-            result_auth: None,
+            result_auth: ResultAuthContext::default(),
             last_error: None,
             selected_idx: None,
             hovered_idx: None,
@@ -277,9 +407,10 @@ impl StacSession {
     pub(crate) fn view_snapshot(&self, stac_settings: &StacSettings) -> StacViewSnapshot<'_> {
         let count = self.items().len();
         let reached_page_cap = count >= MAX_STAC_PAGINATED_ITEMS
-            && (self.next_link.is_some() || self.truncated_at_cap);
-        let can_load_more =
-            self.next_link.is_some() && !self.searching && count < MAX_STAC_PAGINATED_ITEMS;
+            && (self.pagination.next_link.is_some() || self.pagination.truncated_at_cap);
+        let can_load_more = self.pagination.next_link.is_some()
+            && !self.flight.searching
+            && count < MAX_STAC_PAGINATED_ITEMS;
         let custom_profiles = stac_settings
             .profiles
             .iter()
@@ -292,8 +423,8 @@ impl StacSession {
             })
             .collect();
         StacViewSnapshot {
-            is_searching: self.searching,
-            is_loading_more: self.loading_more,
+            is_searching: self.flight.searching,
+            is_loading_more: self.flight.loading_more,
             can_load_more,
             reached_page_cap,
             has_aoi: self.aoi.has_geometry(),
@@ -322,9 +453,9 @@ impl StacSession {
         resolve_cog_auth(
             url,
             mode,
-            self.result_uses_custom_auth,
-            self.result_catalog_endpoint.as_deref(),
-            self.result_auth.as_ref(),
+            self.result_auth.uses_custom_auth,
+            self.result_auth.catalog_endpoint.as_deref(),
+            self.result_auth.auth.as_ref(),
             stac_settings,
         )
     }
@@ -332,7 +463,7 @@ impl StacSession {
     /// Normalize `mode` against this session's active search-result auth flag
     /// for safe persistence in `session.json` / `.veldmap.json`.
     pub(crate) fn effective_persisted_auth_mode(&self, mode: StacCogAuthMode) -> StacCogAuthMode {
-        effective_persisted_auth_mode(mode, self.result_uses_custom_auth)
+        effective_persisted_auth_mode(mode, self.result_auth.uses_custom_auth)
     }
 
     /// Build a chronologically ordered [`TimelineOpenRequest`] from currently
@@ -378,9 +509,9 @@ impl StacSession {
         catalog_endpoint: &str,
         result: StacSearchResult,
     ) {
-        self.active_seq = seq;
-        self.searching = true;
-        self.loading_more = false;
+        self.flight.seq = seq;
+        self.flight.searching = true;
+        self.flight.loading_more = false;
         let _ = self.tx.send(SearchDoneMsg {
             seq,
             append: false,
@@ -401,9 +532,9 @@ impl StacSession {
         uses_custom_auth: bool,
         catalog_endpoint: Option<&str>,
     ) {
-        self.result_uses_custom_auth = uses_custom_auth;
-        self.result_catalog_endpoint = catalog_endpoint.map(str::to_owned);
-        self.result_auth = None;
+        self.result_auth.uses_custom_auth = uses_custom_auth;
+        self.result_auth.catalog_endpoint = catalog_endpoint.map(str::to_owned);
+        self.result_auth.auth = None;
     }
 
     #[cfg(test)]
@@ -508,15 +639,10 @@ impl StacSession {
         self.last_result = None;
         self.last_catalog = None;
         self.last_query = None;
-        self.next_link = None;
-        self.visited_next_cursors.clear();
-        self.pages_fetched = 0;
-        self.truncated_at_cap = false;
+        self.pagination.reset();
         self.item_views.clear();
         self.timeline_groups.clear();
-        self.result_uses_custom_auth = false;
-        self.result_catalog_endpoint = None;
-        self.result_auth = None;
+        self.result_auth.clear();
         self.last_error = None;
         self.selected_idx = None;
         self.hovered_idx = None;
@@ -526,6 +652,56 @@ impl StacSession {
             self.bump_rev();
         }
         true
+    }
+
+    fn spawn_search_task(
+        &mut self,
+        net: Arc<NetContext>,
+        uses_custom_auth: bool,
+        task: SearchTaskKind,
+    ) {
+        let append = matches!(task, SearchTaskKind::NextPage { .. });
+        let (seq, cancel) = self.flight.start(&self.shutdown, append);
+        self.last_error = None;
+
+        let tx = self.tx.clone();
+        let wakeup = Arc::clone(&self.wakeup);
+        let client = StacClient::new(Arc::clone(&net));
+        let handle = net.handle().clone();
+        handle.spawn(async move {
+            let (raw_outcome, catalog_for_msg, query_for_msg) = match task {
+                SearchTaskKind::Initial { catalog, query } => {
+                    let res = client.search_async(&catalog, &query, &cancel).await;
+                    (res, Some(catalog), Some(query))
+                }
+                SearchTaskKind::NextPage {
+                    catalog,
+                    prev_query,
+                    next_link,
+                } => {
+                    let res = client
+                        .search_next_async(&catalog, &prev_query, &next_link, &cancel)
+                        .await;
+                    (res, None, None)
+                }
+            };
+            let outcome = match raw_outcome {
+                Ok(res) => Ok(res),
+                Err(err) if err.is_cancelled() => return,
+                Err(err) => Err(err.to_string()),
+            };
+            if !cancel.is_cancelled() {
+                let _ = tx.send(SearchDoneMsg {
+                    seq,
+                    append,
+                    uses_custom_auth,
+                    catalog: catalog_for_msg,
+                    query: query_for_msg,
+                    outcome,
+                });
+                (wakeup)();
+            }
+        });
     }
 
     /// Launch an asynchronous STAC `/search` query from `request` and the
@@ -543,49 +719,18 @@ impl StacSession {
             .to_catalog_config(&request.collection_override, stac_settings)?;
         let uses_custom_auth = request.preset.is_custom();
         let query = request.preset.build_search_query(&self.aoi, request);
-
-        if let Some(prev) = self.active_cancel.take() {
-            prev.cancel();
-        }
-        self.active_seq = self.active_seq.saturating_add(1);
-        let seq = self.active_seq;
-        let cancel = self.shutdown.child_token();
-        self.active_cancel = Some(cancel.clone());
-        self.searching = true;
-        self.loading_more = false;
-        self.last_error = None;
-
-        let catalog_for_msg = catalog.clone();
-        let query_for_msg = query.clone();
-        let tx = self.tx.clone();
-        let wakeup = Arc::clone(&self.wakeup);
-        let client = StacClient::new(Arc::clone(&net));
-        let handle = net.handle().clone();
-        handle.spawn(async move {
-            let outcome = match client.search_async(&catalog, &query, &cancel).await {
-                Ok(res) => Ok(res),
-                Err(err) if err.is_cancelled() => return,
-                Err(err) => Err(err.to_string()),
-            };
-            if !cancel.is_cancelled() {
-                let _ = tx.send(SearchDoneMsg {
-                    seq,
-                    append: false,
-                    uses_custom_auth,
-                    catalog: Some(catalog_for_msg),
-                    query: Some(query_for_msg),
-                    outcome,
-                });
-                (wakeup)();
-            }
-        });
+        self.spawn_search_task(
+            net,
+            uses_custom_auth,
+            SearchTaskKind::Initial { catalog, query },
+        );
         Ok(())
     }
 
     /// Follow the current result's `links[rel="next"]` pagination link,
     /// appending up to [`MAX_STAC_PAGINATED_ITEMS`] cumulative items.
     pub(crate) fn begin_load_more(&mut self) -> Result<(), String> {
-        if self.searching {
+        if self.flight.searching {
             return Ok(());
         }
         if self.items().len() >= MAX_STAC_PAGINATED_ITEMS {
@@ -594,73 +739,31 @@ impl StacSession {
         let Some(net) = self.net.clone() else {
             return Err("network subsystem is unavailable".to_owned());
         };
-        let Some(next_link) = self.next_link.clone() else {
+        let Some(next_link) = self.pagination.try_take_next_link() else {
             return Ok(());
         };
-        if self.pages_fetched >= MAX_STAC_PAGES {
-            self.next_link = None;
-            return Ok(());
-        }
-        let cursor_key = next_link_cursor_key(&next_link);
-        if !self.visited_next_cursors.insert(cursor_key) {
-            self.next_link = None;
-            return Ok(());
-        }
         let (Some(catalog), Some(prev_query)) =
             (self.last_catalog.clone(), self.last_query.clone())
         else {
             return Err("no active STAC search context to paginate".to_owned());
         };
-
-        if let Some(prev) = self.active_cancel.take() {
-            prev.cancel();
-        }
-        self.active_seq = self.active_seq.saturating_add(1);
-        let seq = self.active_seq;
-        let cancel = self.shutdown.child_token();
-        self.active_cancel = Some(cancel.clone());
-        self.searching = true;
-        self.loading_more = true;
-        self.last_error = None;
-
-        let uses_custom_auth = self.result_uses_custom_auth;
-        let tx = self.tx.clone();
-        let wakeup = Arc::clone(&self.wakeup);
-        let client = StacClient::new(Arc::clone(&net));
-        let handle = net.handle().clone();
-        handle.spawn(async move {
-            let outcome = match client
-                .search_next_async(&catalog, &prev_query, &next_link, &cancel)
-                .await
-            {
-                Ok(res) => Ok(res),
-                Err(err) if err.is_cancelled() => return,
-                Err(err) => Err(err.to_string()),
-            };
-            if !cancel.is_cancelled() {
-                let _ = tx.send(SearchDoneMsg {
-                    seq,
-                    append: true,
-                    uses_custom_auth,
-                    catalog: None,
-                    query: None,
-                    outcome,
-                });
-                (wakeup)();
-            }
-        });
+        let uses_custom_auth = self.result_auth.uses_custom_auth;
+        self.spawn_search_task(
+            net,
+            uses_custom_auth,
+            SearchTaskKind::NextPage {
+                catalog,
+                prev_query,
+                next_link,
+            },
+        );
         Ok(())
     }
 
     /// Cancel any in-flight STAC search and invalidate its sequence number so
     /// an already-queued response can never overwrite session state.
     pub(crate) fn cancel(&mut self) {
-        if let Some(tok) = self.active_cancel.take() {
-            tok.cancel();
-        }
-        self.active_seq = self.active_seq.saturating_add(1);
-        self.searching = false;
-        self.loading_more = false;
+        self.flight.cancel();
         self.last_error = None;
     }
 
@@ -670,12 +773,10 @@ impl StacSession {
     pub(crate) fn poll_results(&mut self) -> bool {
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
-            if msg.seq != self.active_seq {
+            if msg.seq != self.flight.seq {
                 continue;
             }
-            self.searching = false;
-            self.loading_more = false;
-            self.active_cancel = None;
+            self.flight.finish();
             changed = true;
             match msg.outcome {
                 Ok(mut result) => {
@@ -684,26 +785,20 @@ impl StacSession {
                     if msg.append
                         && let Some(existing) = &mut self.last_result
                     {
-                        self.pages_fetched = self.pages_fetched.saturating_add(1);
                         if let Some(m) = result.matched {
                             existing.matched = Some(m);
                         }
                         for item in result.items {
                             if !existing.items.iter().any(|e| e.id == item.id) {
                                 if existing.items.len() >= MAX_STAC_PAGINATED_ITEMS {
-                                    self.truncated_at_cap = true;
+                                    self.pagination.truncated_at_cap = true;
                                     break;
                                 }
                                 self.item_views.push(build_item_view(&item));
                                 existing.items.push(item);
                             }
                         }
-                        self.next_link = next_link.filter(|link| {
-                            self.pages_fetched < MAX_STAC_PAGES
-                                && !self
-                                    .visited_next_cursors
-                                    .contains(&next_link_cursor_key(link))
-                        });
+                        self.pagination.advance_page(next_link);
                         if self.selected_idx.is_none() && !existing.items.is_empty() {
                             self.selected_idx = Some(0);
                         }
@@ -712,22 +807,19 @@ impl StacSession {
                         self.rebuild_footprints();
                         self.rebuild_highlight();
                     } else {
-                        self.visited_next_cursors.clear();
-                        self.pages_fetched = 1;
-                        self.truncated_at_cap = result.items.len() > MAX_STAC_PAGINATED_ITEMS;
+                        let truncated = result.items.len() > MAX_STAC_PAGINATED_ITEMS;
                         result.items.truncate(MAX_STAC_PAGINATED_ITEMS);
+                        self.pagination.reset_first_page(next_link, truncated);
                         self.selected_idx = (!result.items.is_empty()).then_some(0);
                         self.hovered_idx = None;
-                        self.result_uses_custom_auth = msg.uses_custom_auth;
+                        self.result_auth
+                            .set_from_catalog(msg.uses_custom_auth, msg.catalog.as_ref());
                         if let Some(cat) = msg.catalog {
-                            self.result_catalog_endpoint = Some(cat.endpoint.clone());
-                            self.result_auth = msg.uses_custom_auth.then(|| cat.auth.clone());
                             self.last_catalog = Some(cat);
                         }
                         if let Some(q) = msg.query {
                             self.last_query = Some(q);
                         }
-                        self.next_link = next_link;
                         self.item_views = result.items.iter().map(build_item_view).collect();
                         self.timeline_groups =
                             build_timeline_groups(&result.items, &self.item_views);
@@ -751,10 +843,7 @@ impl StacSession {
             DrawVectorId::StacFootprints,
             rev,
             geoms,
-            STAC_FOOTPRINT_FILL,
-            STAC_FOOTPRINT_LINE,
-            1.8,
-            0.0,
+            STAC_FOOTPRINT_STYLE,
         );
     }
 
@@ -769,10 +858,7 @@ impl StacSession {
                 DrawVectorId::StacHighlight,
                 rev,
                 vec![g],
-                STAC_HIGHLIGHT_FILL,
-                STAC_HIGHLIGHT_LINE,
-                3.0,
-                10.0,
+                STAC_HIGHLIGHT_STYLE,
             )
         });
     }

@@ -23,6 +23,7 @@ mod mesh_cache;
 mod overlay;
 mod palette_cache;
 mod pipelines;
+mod scissor;
 mod scratch;
 mod snapshot;
 mod swipe;
@@ -38,7 +39,7 @@ pub use crate::colormap::{CategoricalPaletteId, ColormapId};
 pub use bind_groups::TileBindGroupCache;
 pub use globe::{GlobeRenderer, OffscreenReadback};
 #[cfg(any(test, feature = "test-support"))]
-pub use scratch::compute_band_math_scissor_rect;
+pub use scissor::compute_band_math_scissor_rect;
 pub(crate) use scratch::{ScratchDemand, estimate_viewport_target_vram_bytes};
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot::DrawTile;
@@ -49,6 +50,7 @@ pub use snapshot::{
     DrawVectorLayer, OverlayMeshKey, SnapshotBuildParams, TileCarrierPolicy,
 };
 pub use swipe::{SwipeRenderState, snap_split_x};
+pub(crate) use swipe::{SwipeSide, swipe_excluded_side_at_divider};
 #[cfg(any(test, feature = "test-support"))]
 pub use uniforms::{UNIFORM_LAYOUT_SPECS, UniformLayoutSpec};
 pub use viewport::RenderParams;

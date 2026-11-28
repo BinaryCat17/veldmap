@@ -17,8 +17,10 @@
 //! - `fetcher` — Two-stage disk/HTTP live basemap scheduler and worker pool.
 //! - `http` — Custom header validation and redirect/transport safety policies.
 //! - `limiter` — Per-host concurrency permits and rate-limit cooldown tracking.
-//! - `range` — 1-RTT HTTP Range `ByteSource`, LRU block pool, and singleflight
-//!   coalesced prefetching.
+//! - `range` — 1-RTT HTTP Range `ByteSource` and singleflight coalesced
+//!   prefetching.
+//! - `range_pool` — Bounded 64 KiB O(1) LRU HTTP Range block pool and upfront
+//!   pinned-prefetch memory permit tracker.
 //! - `redact` — Credential, userinfo, and query-string display redaction.
 //! - `stac` — STAC search/pagination client, auth modes, and singleflight item
 //!   refresh cache.
@@ -35,6 +37,7 @@ mod fetcher;
 mod http;
 mod limiter;
 mod range;
+mod range_pool;
 mod redact;
 mod stac;
 mod url;
@@ -51,9 +54,9 @@ pub use fetcher::{
     LiveTilePipeline, NetworkStatus, TileBlobStore, TileDecodeExecutor,
 };
 pub use http::is_valid_custom_header_name;
-#[cfg(any(test, feature = "test-support"))]
-pub use range::RANGE_BLOCK_SIZE;
 pub use range::{HttpRangeConfig, HttpRangeSource, PrefetchPin, RangeOpenError};
+#[cfg(any(test, feature = "test-support"))]
+pub use range_pool::RANGE_BLOCK_SIZE;
 pub use redact::sanitize_url_for_display;
 pub use stac::{
     MAX_STAC_PAGINATED_ITEMS, StacAsset, StacAuth, StacCatalogConfig, StacClient, StacError,

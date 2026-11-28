@@ -139,7 +139,14 @@ impl StacAuth {
     /// Return whether this auth configuration carries any non-empty credentials
     /// (header or SAS query token).
     pub(crate) fn has_credentials(&self) -> bool {
-        !self.extra_headers().is_empty() || self.trimmed_sas_token().is_some()
+        match self {
+            Self::None => false,
+            Self::Bearer(tok) => !tok.trim().is_empty(),
+            Self::ApiKey { header_name, value } => {
+                !header_name.trim().is_empty() && !value.trim().is_empty()
+            }
+            Self::SasQuery(_) => self.trimmed_sas_token().is_some(),
+        }
     }
 
     /// Compute a canonical collision-resistant BLAKE3 fingerprint of this auth
@@ -334,7 +341,7 @@ impl StacAsset {
                 return true;
             }
         }
-        let path_part = self.href.split(['?', '#']).next().unwrap_or(&self.href);
+        let path_part = split_url_query_fragment(&self.href).0;
         let lower = path_part.to_ascii_lowercase();
         lower.ends_with(".tif") || lower.ends_with(".tiff")
     }

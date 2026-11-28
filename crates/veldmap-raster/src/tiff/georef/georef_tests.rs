@@ -233,3 +233,46 @@ fn wide_and_global_pixel_is_point_geographic_geotiffs_bind_without_wrapping_or_r
         assert_eq!(frame.geodetic(1.0, 1.0).0, -90.0);
     }
 }
+
+#[test]
+fn merge_georef_with_sidecar_preserves_trouble_when_sidecar_lacks_crs() {
+    let affine = [1.0, 0.0, 100.0, 0.0, -1.0, 200.0];
+    let sidecar_no_crs = SidecarGeoref {
+        affine: Some(affine),
+        crs: None,
+    };
+    let (placement, trouble) = merge_georef_with_sidecar(
+        None,
+        true,
+        None,
+        Some("embedded CRS error".to_owned()),
+        Some(sidecar_no_crs.clone()),
+    );
+    assert_eq!(placement.as_ref().map(|p| p.affine), Some(affine));
+    assert_eq!(trouble.as_deref(), Some("embedded CRS error"));
+
+    let (_, fallback_trouble) =
+        merge_georef_with_sidecar(None, true, None, None, Some(sidecar_no_crs));
+    assert!(
+        fallback_trouble
+            .as_deref()
+            .is_some_and(|msg| msg.contains(".prj"))
+    );
+
+    let sidecar_with_crs = SidecarGeoref {
+        affine: Some(affine),
+        crs: Some(CrsSpec::from_epsg(4326).expect("EPSG:4326")),
+    };
+    let (placement_ok, trouble_ok) = merge_georef_with_sidecar(
+        None,
+        true,
+        None,
+        Some("embedded CRS error".to_owned()),
+        Some(sidecar_with_crs),
+    );
+    assert!(matches!(
+        placement_ok.as_ref().and_then(|p| p.crs.as_ref()),
+        Some(PlacementCrs::Resolved { .. })
+    ));
+    assert!(trouble_ok.is_none());
+}
