@@ -3,15 +3,18 @@
 //! GDAL scale/offset metadata, and sparse chunks.
 
 use std::io::Cursor;
+use std::sync::Arc;
 
 use ::tiff::encoder::TiffEncoder;
 use ::tiff::tags::Tag;
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::{CrsSpec, PULKOVO_1942};
+use veldmap_core::io::testing::MemoryByteSource;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, PixelFormat};
 use veldmap_raster::{
-    BandSample, DISPLAY_STREAM_SPEC, RasterSource, generate_tile_mipmaps, stream_spec_for_band,
+    BandSample, DISPLAY_STREAM_SPEC, RasterSource, generate_tile_mipmaps, read_tiff_datetime,
+    stream_spec_for_band,
 };
 
 use crate::common::{
@@ -460,5 +463,112 @@ fn decodes_sparse_chunk_as_transparent_display_and_nodata_scientific() {
             .sample_band(BandKey::Index(0), PixelFormat::R32Float, 1, 1, &ctx)
             .expect("sparse sci"),
         BandSample::Nodata
+    );
+}
+
+const TAG_DATETIME: u16 = 306;
+
+fn build_eof_ifd_classic_tiff(pad_bytes: usize, big_endian: bool, dt: Option<&str>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let write_u16 = |b: &mut Vec<u8>, v: u16| {
+        b.extend_from_slice(&if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        });
+    };
+    let write_u32 = |b: &mut Vec<u8>, v: u32| {
+        b.extend_from_slice(&if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        });
+    };
+    buf.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+    write_u16(&mut buf, 42);
+    let ifd_offset = (8 + pad_bytes) as u32;
+    write_u32(&mut buf, ifd_offset);
+    buf.resize(8 + pad_bytes, 0);
+
+    if let Some(dt_str) = dt {
+        let mut ascii = dt_str.as_bytes().to_vec();
+        ascii.push(0);
+        let value_offset = ifd_offset + 2 + 12 + 4;
+        write_u16(&mut buf, 1);
+        write_u16(&mut buf, TAG_DATETIME);
+        write_u16(&mut buf, 2); // ASCII
+        write_u32(&mut buf, ascii.len() as u32);
+        if ascii.len() <= 4 {
+            let mut inline = [0u8; 4];
+            inline[..ascii.len()].copy_from_slice(&ascii);
+            buf.extend_from_slice(&inline);
+            write_u32(&mut buf, 0);
+        } else {
+            write_u32(&mut buf, value_offset);
+            write_u32(&mut buf, 0);
+            buf.extend_from_slice(&ascii);
+        }
+    } else {
+        write_u16(&mut buf, 0);
+        write_u32(&mut buf, 0);
+    }
+    buf
+}
+
+fn build_eof_ifd_bigtiff(pad_bytes: usize, dt: &str) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&43u16.to_le_bytes());
+    buf.extend_from_slice(&8u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    let ifd_offset = (16 + pad_bytes) as u64;
+    buf.extend_from_slice(&ifd_offset.to_le_bytes());
+    buf.resize(16 + pad_bytes, 0);
+
+    let mut ascii = dt.as_bytes().to_vec();
+    ascii.push(0);
+    let value_offset = ifd_offset + 8 + 20 + 8;
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    buf.extend_from_slice(&TAG_DATETIME.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    buf.extend_from_slice(&(ascii.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&value_offset.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&ascii);
+    buf
+}
+
+#[test]
+fn read_tiff_datetime_handles_eof_ifd_beyond_64k_classic_bigtiff_and_big_endian() {
+    let cancel = CancelToken::new();
+
+    let classic_le = build_eof_ifd_classic_tiff(128 * 1024, false, Some("2025:07:14 08:15:00"));
+    assert_eq!(
+        read_tiff_datetime(Arc::new(MemoryByteSource::from_vec(classic_le)), &cancel).as_deref(),
+        Some("2025:07:14 08:15:00")
+    );
+
+    let classic_be = build_eof_ifd_classic_tiff(96 * 1024, true, Some("2024:11:03 19:45:10"));
+    assert_eq!(
+        read_tiff_datetime(Arc::new(MemoryByteSource::from_vec(classic_be)), &cancel).as_deref(),
+        Some("2024:11:03 19:45:10")
+    );
+
+    let bigtiff = build_eof_ifd_bigtiff(128 * 1024, "2026:01:22 12:00:00");
+    assert_eq!(
+        read_tiff_datetime(Arc::new(MemoryByteSource::from_vec(bigtiff)), &cancel).as_deref(),
+        Some("2026:01:22 12:00:00")
+    );
+
+    let missing = build_eof_ifd_classic_tiff(96 * 1024, false, None);
+    assert_eq!(
+        read_tiff_datetime(Arc::new(MemoryByteSource::from_vec(missing)), &cancel),
+        None
+    );
+
+    let empty_dt = build_eof_ifd_classic_tiff(64, false, Some("   "));
+    assert_eq!(
+        read_tiff_datetime(Arc::new(MemoryByteSource::from_vec(empty_dt)), &cancel),
+        None
     );
 }

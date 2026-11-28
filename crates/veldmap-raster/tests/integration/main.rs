@@ -10,6 +10,7 @@
 mod codecs_and_sidecars;
 mod common;
 mod georef;
+mod open_and_metadata;
 mod stress_and_budget;
 mod tiff_and_cog;
 mod tiff_codecs;

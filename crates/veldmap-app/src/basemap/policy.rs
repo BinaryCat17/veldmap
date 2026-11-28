@@ -30,6 +30,7 @@ pub struct BasemapCarrierPolicy {
 }
 
 impl BasemapCarrierPolicy {
+    #[cfg(any(test, feature = "test-support"))]
     pub const fn new(active_source: SourceId) -> Self {
         Self {
             active_source,

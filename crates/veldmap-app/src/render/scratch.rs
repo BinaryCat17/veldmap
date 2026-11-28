@@ -1,12 +1,14 @@
-//! Lazy shared viewport-sized `R32Float` + `R8Uint` scratch target pool
-//! ([`ScratchTargetPool`]) and conservative projected-AABB scissor-rect
-//! calculation ([`compute_band_math_scissor_rect`]) for screen-space Band Math
-//! and `SCL` masking.
+//! Lazy shared viewport-sized `R32Float` + `R8Uint` + `Rgba8UnormSrgb` scratch
+//! target pool ([`ScratchTargetPool`]) and conservative projected-AABB
+//! scissor-rect calculation ([`compute_band_math_scissor_rect`]) for
+//! screen-space Band Math, `SCL` masking, and dual-epoch `TemporalDiff` /
+//! `TemporalCrossFade` passes.
 //!
 //! Scratch targets strictly use `RENDER_ATTACHMENT | TEXTURE_BINDING` (never
-//! `TRANSIENT_ATTACHMENT`), are allocated lazily for the exact active band
-//! count (`1..=4` `R32Float` + optional `R8Uint`), and are released immediately
-//! when no analytical Band Math layer is visible.
+//! `TRANSIENT_ATTACHMENT`), are allocated lazily for the exact active
+//! [`ScratchDemand`] (`0..=4` `R32Float`, optional `R8Uint`, and `0..=2`
+//! `Rgba8UnormSrgb`), and are released immediately when no scratch-using layer
+//! is visible.
 
 use veldmap_core::geo::{Camera, WGS84};
 use veldmap_core::glam::{DVec3, DVec4};

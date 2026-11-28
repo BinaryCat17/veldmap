@@ -507,5 +507,5 @@ impl SessionRestoreTracker {
 }
 
 #[cfg(test)]
-#[path = "session_sync_tests.rs"]
+#[path = "restore_tracker_tests.rs"]
 mod tests;

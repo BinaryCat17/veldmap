@@ -5,9 +5,10 @@
 //! `Depth32Float` Reverse-Z), followed by segmented depth-less Pass 2 post-body
 //! rendering in exact painter's order: direct display / scientific (`R32Float`)
 //! / categorical (`R8Uint`/`R16Uint`) raster warp meshes, multi-asset
-//! screen-space `BandMath` + `SCL` masking (backed by the lazy shared
-//! `R32Float` + `R8Uint` `ScratchTargetPool` with co-grid MRT & clamped
-//! scissor bounds), split-screen swipe curtain scissor clipping
+//! screen-space `BandMath` + `SCL` masking, dual-epoch `TemporalDiff`
+//! (`band_math_reduce.wgsl`) and `TemporalCrossFade` (backed by the lazy shared
+//! `R32Float` + `R8Uint` + `Rgba8UnormSrgb` `ScratchTargetPool` with co-grid
+//! MRT & clamped scissor bounds), split-screen swipe curtain scissor clipping
 //! ([`SwipeRenderState`]), draped GeoJSON / measurement / STAC AOI & HiDPI
 //! ribbon/hatch vector overlays, and the post-overlay procedural `fwidth()`
 //! graticule, supports clean-frame `COPY_SRC` offscreen PNG readback

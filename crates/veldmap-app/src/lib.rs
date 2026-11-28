@@ -16,16 +16,19 @@
 //!   distances, GSD, areas, and 1–2–5 scale bar geometry).
 //! - `gpu_tiles` — Bounded `GpuTileCache` and enqueue-bounded `PendingUploads`.
 //! - `layers` — `OverlayManager`, `LayerStack`, multi-asset `BandMath`,
-//!   background I/O/decode/tile-write orchestration, and CPU cursor probing.
+//!   multi-temporal `Timeline`, background I/O/decode/tile-write orchestration,
+//!   and CPU cursor probing.
 //! - `measure` — Interactive Karney WGS84 distance/area measurement session.
 //! - `render` — Offscreen two-pass `wgpu` `GlobeRenderer` (Pass 1
-//!   body + segmented depth-less Pass 2 overlays, `BandMath` scratch pool,
-//!   split-screen swipe scissors, vectors, and procedural graticule).
+//!   body + segmented depth-less Pass 2 overlays, `BandMath` / `TemporalDiff` /
+//!   `TemporalCrossFade` scratch pool, split-screen swipe scissors, vectors,
+//!   and procedural graticule).
 //! - `scene` — `SceneState` mediator coordinating camera snapshots, caches,
 //!   VRAM budgeting, and deterministic shutdown.
-//! - `stac` — Cloud/STAC search session, AOI state, and read-only UI DTOs.
+//! - `stac` — Cloud/STAC search session, named profiles & `401`/`403` refresh,
+//!   MGRS-tile timeline grouping, AOI state, and read-only UI DTOs.
 //! - `storage` — `settings.json`, `session.json`, portable `.veldmap.json`
-//!   project files, and `DiskCacheWorker`.
+//!   project files, tagged layer schemas, and `DiskCacheWorker`.
 //! - `ui` — Presentation-only `egui` views emitting typed actions (zero
 //!   `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports).
 //! - `vectors` — Retained GeoJSON vector layers and background tessellation.

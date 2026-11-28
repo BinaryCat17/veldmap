@@ -1,6 +1,6 @@
 //! Explicit user-saved `.veldmap.json` project files with sanitized remote
-//! COG / `BandMath` URLs (zero credentials/presigned query tokens) and
-//! same-root relative local path serialization with absolute fallback.
+//! COG / `BandMath` / `Timeline` URLs (zero credentials/presigned query tokens)
+//! and same-root relative local path serialization with absolute fallback.
 
 use std::path::{Component, Path, PathBuf};
 

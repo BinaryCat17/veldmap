@@ -178,7 +178,3 @@ pub fn open_raster(
     opened.ignored_sidecar_error = ignored_sidecar_error;
     Ok(opened)
 }
-
-#[cfg(test)]
-#[path = "open_tests.rs"]
-mod tests;

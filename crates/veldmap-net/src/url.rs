@@ -203,6 +203,22 @@ pub fn same_http_origin(a: &str, b: &str) -> bool {
     same_url_origin(&ua, &ub)
 }
 
+/// Return `true` if `url` already carries a cloud presigned-URL signature query
+/// parameter (AWS S3, Azure SAS, GCS) so callers never double-sign or attach
+/// conflicting auth headers.
+pub fn url_has_presigned_query(url: &str) -> bool {
+    let (_, Some(query), _) = split_url_query_fragment(url) else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let key = pair.split('=').next().unwrap_or("").trim();
+        key.eq_ignore_ascii_case("sig")
+            || key.eq_ignore_ascii_case("x-amz-signature")
+            || key.eq_ignore_ascii_case("signature")
+            || key.eq_ignore_ascii_case("x-goog-signature")
+    })
+}
+
 #[cfg(test)]
 #[path = "url_tests.rs"]
 mod tests;

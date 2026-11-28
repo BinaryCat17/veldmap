@@ -159,4 +159,24 @@ fn canonical_endpoint_origin_and_query_fragment_helpers_work() {
         split_url_query_fragment("https://host/v1#sec"),
         ("https://host/v1", None, Some("sec"))
     );
+
+    assert!(url_has_presigned_query(
+        "https://bucket.s3.amazonaws.com/a.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=deadbeef"
+    ));
+    assert!(url_has_presigned_query(
+        "https://acct.blob.core.windows.net/c/a.tif?sv=2023&SIG=abc"
+    ));
+    assert!(url_has_presigned_query(
+        "https://storage.googleapis.com/b/a.tif?X-Goog-Signature=123"
+    ));
+    assert!(url_has_presigned_query(
+        "https://cdn.example.com/a.tif?Signature=xyz"
+    ));
+    assert!(!url_has_presigned_query(
+        "https://example.com/a.tif#?sig=in-fragment"
+    ));
+    assert!(!url_has_presigned_query(
+        "https://example.com/a.tif?band=4&format=cog"
+    ));
+    assert!(!url_has_presigned_query("https://example.com/a.tif"));
 }

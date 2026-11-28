@@ -9,6 +9,21 @@
 //! `CancelToken` abort, stays decoupled from `veldmap-storage` via
 //! [`TileBlobStore`], and stays decoupled from `veldmap-raster` codecs via
 //! [`TileDecodeExecutor`].
+//!
+//! ## Internal Modules
+//! - `basemap` — Live WMTS/XYZ/TMS URL templates and validation specs.
+//! - `context` — Shared `NetContext` owning the `tokio` runtime, split HTTP
+//!   clients, host limiters, `RangeBlockPool`, and `PrefetchBudget`.
+//! - `fetcher` — Two-stage disk/HTTP live basemap scheduler and worker pool.
+//! - `http` — Custom header validation and redirect/transport safety policies.
+//! - `limiter` — Per-host concurrency permits and rate-limit cooldown tracking.
+//! - `range` — 1-RTT HTTP Range `ByteSource`, LRU block pool, and singleflight
+//!   coalesced prefetching.
+//! - `redact` — Credential, userinfo, and query-string display redaction.
+//! - `stac` — STAC search/pagination client, auth modes, and singleflight item
+//!   refresh cache.
+//! - `url` — URL authority, origin comparison, canonicalization, and presigned
+//!   query detection.
 
 #![forbid(unsafe_code)]
 
@@ -47,6 +62,7 @@ pub use stac::{
 };
 pub use url::{
     is_https_downgrade, is_valid_http_endpoint, same_http_origin, sanitize_url_for_persistence,
+    url_has_presigned_query,
 };
 
 /// Errors produced by live basemap configuration and HTTP streaming pipeline

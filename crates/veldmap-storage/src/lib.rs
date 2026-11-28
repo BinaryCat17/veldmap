@@ -6,6 +6,14 @@
 //! session, and project schemas live in `veldmap-app` and persist through
 //! [`read_json_or_default_with_backup`], [`write_json_durable_private`],
 //! [`read_json_limited`], and [`write_json_durable`].
+//!
+//! ## Internal Modules
+//! - `atomic` — Durable fsync'd atomic file and private (`0600`) JSON helpers.
+//! - `file_source` — Safe positioned local `ByteSource` (`pread`/`seek_read`).
+//! - `fingerprint` — Sampled BLAKE3 fingerprinting and bounded stat cache.
+//! - `host` — Cross-OS physical RAM detection (`detect_memory_budget`).
+//! - `paths` — Injectable OS-native `StoragePaths` directories.
+//! - `tile_cache` — Crash-safe vertically partitioned SQLite WAL LRU cache.
 
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 #![cfg_attr(target_os = "windows", deny(unsafe_code))]

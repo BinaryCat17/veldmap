@@ -150,26 +150,75 @@ jobs:
                   bad_direct = prod_deps & app_forbidden_direct
                   if bad_direct:
                       errors.append(f"veldmap-app must not directly depend on: {sorted(bad_direct)}")
+              else:
+                  errors.append(f"unclassified workspace crate `{crate_name}`: update DAG policy in ci.yml")
 
-          # 2. Presentation-only ui/ isolation check (strip comments first).
+          # 1b. Keep `tiff` strictly optional/test-support-only in `veldmap-raster`
+          # and never enabled via production `[dependencies]` anywhere in the workspace.
+          raster_manifest = manifests.get("veldmap-raster", {})
+          raster_deps = raster_manifest.get("dependencies", {})
+          if "tiff" in raster_deps:
+              tiff_spec = raster_deps["tiff"]
+              if not (isinstance(tiff_spec, dict) and tiff_spec.get("optional") is True):
+                  errors.append("veldmap-raster `tiff` dependency must be optional (test-support only)")
+          if "tiff" in collect_deps(raster_manifest, ("build-dependencies",)):
+              errors.append("veldmap-raster must not use `tiff` in build-dependencies")
+          for tgt_name, tgt in raster_manifest.get("target", {}).items():
+              if isinstance(tgt, dict) and "tiff" in tgt.get("dependencies", {}):
+                  errors.append(f"veldmap-raster target `{tgt_name}` must not depend on `tiff`")
+          for feat_name, feat_vals in raster_manifest.get("features", {}).items():
+              vals = set(feat_vals or [])
+              if feat_name == "default" and (vals & {"tiff", "dep:tiff", "test-support"}):
+                  errors.append("veldmap-raster default features must not enable `tiff` or `test-support`")
+              if feat_name != "test-support" and (vals & {"tiff", "dep:tiff"}):
+                  errors.append(f"veldmap-raster feature `{feat_name}` must not enable `tiff`")
+          for crate_name, data in manifests.items():
+              for sec in ("dependencies", "build-dependencies"):
+                  spec = data.get(sec, {}).get("veldmap-raster")
+                  if isinstance(spec, dict):
+                      enabled = set(spec.get("features", []))
+                      if enabled & {"test-support", "tiff"}:
+                          errors.append(
+                              f"{crate_name} [{sec}] must not enable veldmap-raster features {sorted(enabled & {'test-support', 'tiff'})}"
+                          )
+
+          # 2. Internal `veldmap-app` module isolation checks (strip comments first).
           comment_re = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
           ui_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|wgpu|egui_wgpu|rfd|"
               r"reqwest|tokio|rusqlite|serde_json|OverlayManager|VectorManager|"
-              r"BasemapManager|StacSession|MeasureSession|SceneState|GlobeRenderer)\b|"
-              r"\bcrate::(render|scene|gpu_tiles|app)\b"
+              r"BasemapManager|StacSession|MeasureSession|SceneState|GlobeRenderer|"
+              r"AppStorage|DiskCacheWorker|LayerStack|OverlayRuntime|RemoteOpenTracker|"
+              r"CursorProber|TileWriteWorker|SingleThreadWorker)\b|"
+              r"\bcrate::(render|scene|gpu_tiles|app|worker)\b|"
+              r"\bstd::(fs|net|process|thread)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/ui").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
               for match in ui_forbidden.finditer(stripped):
                   errors.append(f"{rs_path}: forbidden ui/ reference `{match.group(0)}`")
 
+          layers_forbidden = re.compile(r"\bcrate::stac\b")
+          for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/layers").rglob("*.rs")):
+              stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
+              for match in layers_forbidden.finditer(stripped):
+                  errors.append(f"{rs_path}: forbidden layers -> stac back-edge `{match.group(0)}`")
+
+          render_forbidden = re.compile(
+              r"\b(egui|eframe|rfd|veldmap_net|veldmap_raster|veldmap_storage)\b|"
+              r"\bcrate::(layers|stac|basemap|vectors|app|ui|storage|scene|worker|measure)\b"
+          )
+          for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/render").rglob("*.rs")):
+              stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
+              for match in render_forbidden.finditer(stripped):
+                  errors.append(f"{rs_path}: forbidden render/ reference `{match.group(0)}`")
+
           if errors:
               print("Architecture boundary check failed:", file=sys.stderr)
               for err in errors:
                   print(f"  - {err}", file=sys.stderr)
               sys.exit(1)
-          print("Workspace DAG and ui/ isolation checks passed.")
+          print("Workspace DAG and internal module isolation checks passed.")
           EOF
 
       - name: Check offline markdown links in docs/ and root markdown

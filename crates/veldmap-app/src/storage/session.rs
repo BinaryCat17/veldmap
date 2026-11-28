@@ -1,5 +1,5 @@
 //! Durable workstation session, recent-files, camera bookmarks, swipe layout,
-//! and sanitized local/cloud/`BandMath` workspace persistence
+//! and sanitized local/cloud/`BandMath`/`Timeline` workspace persistence
 //! (`config_dir/session.json` via `write_json_durable_private()`).
 
 use std::path::{Path, PathBuf};
@@ -19,8 +19,9 @@ pub(crate) use super::layers::{
 };
 use super::layers::{default_one_f32, default_true};
 
-/// Current on-disk schema version for `session.json` (tagged `open_layers`,
-/// sanitized remote COGs & `BandMath`, vector `outline_only`, and `swipe`).
+/// Current on-disk schema version for `session.json` (tagged `open_layers`
+/// covering local rasters, sanitized remote COGs, `BandMath`, and `Timeline`,
+/// plus vector `outline_only` and `swipe`).
 pub(super) const SESSION_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum number of recent files kept in `session.json`.

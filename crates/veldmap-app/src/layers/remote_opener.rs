@@ -13,7 +13,7 @@ use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_net::{
     HttpRangeConfig, HttpRangeSource, NetContext, RangeOpenError, StacClient, StacItemFlightCache,
     is_valid_http_endpoint, same_http_origin, sanitize_url_for_display,
-    sanitize_url_for_persistence,
+    sanitize_url_for_persistence, url_has_presigned_query,
 };
 use veldmap_raster::{DecodeJob, DecodeJobKey, ExternalBandMeta, RasterSource};
 
@@ -266,7 +266,7 @@ pub(super) fn validate_refreshed_asset_href(
             "refreshed STAC asset href does not match persisted canonical asset URL".to_owned(),
         );
     }
-    let headers = if crate::stac::url_has_presigned_query(trimmed) {
+    let headers = if url_has_presigned_query(trimmed) {
         Vec::new()
     } else if let Some(origin) = &policy.asset_auth_origin
         && same_http_origin(origin, trimmed)

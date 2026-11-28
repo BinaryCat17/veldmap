@@ -6,6 +6,22 @@
 //!
 //! Keeps `veldmap-core` permanently free of image/codec dependencies and keeps
 //! `veldmap-net` decoupled from raster codecs via an injected decode executor.
+//!
+//! ## Internal Modules
+//! - `adapters` — Streaming PNG and DCT-scaled JPEG raster adapters.
+//! - `basemap` — Bundled NASA Blue Marble tiling, map-tile decoding, and
+//!   harmonic polar-rim synthesis.
+//! - `color` — sRGB/linear conversion helpers.
+//! - `image_codec` — Bounded RGBA8 PNG encoding (`encode_png_rgba8`).
+//! - `mipmap` — CPU linear-light RGBA8 and NaN-skipping `R32Float` mipmaps.
+//! - `open` — Format sniffing and sidecar-aware raster opener facade.
+//! - `pipeline` — `RasterSource` contract, `SharedChunkCache`, singleflight,
+//!   resampling, streaming `Cascade`, radiometry, and `TileScheduler`.
+//! - `pool` — Bounded `DecodePool` and `TwoLaneDecodePool` workers.
+//! - `sidecar` — World-file (`.tfw`/`.pgw`/`.jgw`/`.wld`) and `.prj` parsers.
+//! - `tiff` — Pure-`ByteSource` `SinglePassIfdReader`, lock-free raw-chunk
+//!   GeoTIFF/BigTIFF/COG decoding, GeoKeys, GDAL metadata, and native probes.
+//! - `tile_codec` — Lossless `Qoi` and byte-shuffled `Lz4Raw` disk codecs.
 
 #![forbid(unsafe_code)]
 

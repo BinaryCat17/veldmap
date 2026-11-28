@@ -1,8 +1,9 @@
 //! `Layers` workbench tab for local and remote HTTP Range COG raster overlays
-//! (GeoTIFF/BigTIFF/COG, PNG/JPEG + world files) and read-only GeoJSON vector
-//! overlays, with layer reordering, analytical track/stretch/palette controls,
-//! CRS/radiometry metadata inspection, diagnostic banners, and loading shimmer
-//! indicators.
+//! (GeoTIFF/BigTIFF/COG, PNG/JPEG + world files), multi-asset `BandMath`
+//! builder & cards, multi-temporal `Timeline` cards, and read-only GeoJSON
+//! vector overlays, with layer reordering, analytical track/stretch/palette
+//! controls, CRS/radiometry metadata inspection, diagnostic banners, and
+//! loading shimmer indicators.
 
 mod band_math_builder;
 mod band_math_card;

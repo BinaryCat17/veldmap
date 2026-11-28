@@ -1,7 +1,7 @@
 //! Persistent user application settings (active basemap, NASA GIBS date,
 //! Custom XYZ/TMS template & API key, disk/GPU cache budgets, graticule toggle,
-//! and Custom STAC endpoint & auth credentials) stored via `veldmap-storage`'s
-//! durable private atomic JSON I/O.
+//! and named Custom STAC profiles & auth credentials) stored via
+//! `veldmap-storage`'s durable private atomic JSON I/O.
 //!
 //! Kept in `veldmap-app` rather than `veldmap-storage` so the low-level
 //! persistence crate stays free of UI and basemap domain schemas while

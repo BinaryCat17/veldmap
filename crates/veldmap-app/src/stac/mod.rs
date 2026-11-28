@@ -1,6 +1,7 @@
 //! STAC catalog search controller (`StacSession`), canonical AOI geometry
-//! ownership, origin-aware COG auth resolution, cached UI view DTOs (including
-//! 1-click STAC Scene Recipes), and redacted URL formatting.
+//! ownership, origin-aware COG auth & `401`/`403` item-refresh resolution,
+//! MGRS-tile `Timeline` grouping (`timeline.rs`), cached UI view DTOs
+//! (including 1-click STAC Scene Recipes), and redacted URL formatting.
 //!
 //! Kept outside `ui/` so UI panels stay strictly presentation-only and free of
 //! direct `veldmap-net` dependencies.
@@ -22,7 +23,7 @@ pub(crate) use crate::layers::StacCogAuthMode;
 
 pub(crate) use auth::{
     AuthTrust, build_stac_item_refresh_policy, resolve_persisted_cog_auth,
-    sanitize_imported_auth_mode, url_has_presigned_query,
+    sanitize_imported_auth_mode,
 };
 pub(crate) use session::{
     StacCatalogPreset, StacProfileView, StacSearchRequest, StacSession, StacSortOption,
