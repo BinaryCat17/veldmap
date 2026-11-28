@@ -5,7 +5,7 @@
 use eframe::egui;
 
 use crate::layers::{LayerId, OverlayEdit, TimelineCompareMode, TimelineEdit, TimelineSummary};
-use crate::ui::widgets::{DragCommit, paint_colormap_ramp, track_response_drag_commit};
+use crate::ui::widgets::{paint_colormap_ramp, track_response_drag_commit};
 
 use super::LayerUiAction;
 use super::style_controls::{MinMaxEvent, show_colormap_picker, show_min_max_drag};
@@ -184,15 +184,14 @@ pub(super) fn show_compare_mode_controls(
                     .fixed_decimals(2)
                     .trailing_fill(true),
             );
-            match track_response_drag_commit(ui, ("tl_blend_t", id), &r) {
-                DragCommit::None => {}
-                state @ (DragCommit::Preview | DragCommit::Commit) => {
-                    actions.push(LayerUiAction::edit_raster_drag(
-                        id,
-                        OverlayEdit::Timeline(TimelineEdit::SetBlendT(blend_t)),
-                        matches!(state, DragCommit::Commit),
-                    ));
-                }
+            if let Some(commit) =
+                track_response_drag_commit(ui, ("tl_blend_t", id), &r).into_commit()
+            {
+                actions.push(LayerUiAction::edit_raster_drag(
+                    id,
+                    OverlayEdit::Timeline(TimelineEdit::SetBlendT(blend_t)),
+                    commit,
+                ));
             }
         });
     }

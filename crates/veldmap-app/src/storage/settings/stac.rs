@@ -241,6 +241,14 @@ impl StacSettings {
         }
     }
 
+    fn clamp_active_profile(&mut self) {
+        if self.profiles.is_empty() {
+            self.active_profile = 0;
+        } else if self.active_profile >= self.profiles.len() {
+            self.active_profile = self.profiles.len() - 1;
+        }
+    }
+
     /// Cap `profiles`, trim whitespace, scrub unused secret material, and clamp
     /// `active_profile`.
     pub(crate) fn normalize(&mut self) {
@@ -248,11 +256,7 @@ impl StacSettings {
         for (idx, profile) in self.profiles.iter_mut().enumerate() {
             profile.normalize(idx);
         }
-        if self.profiles.is_empty() {
-            self.active_profile = 0;
-        } else if self.active_profile >= self.profiles.len() {
-            self.active_profile = self.profiles.len() - 1;
-        }
+        self.clamp_active_profile();
     }
 
     pub(crate) fn active_profile(&self) -> Option<&StacProfile> {
@@ -270,10 +274,8 @@ impl StacSettings {
     pub(crate) fn ensure_active_profile_mut(&mut self) -> &mut StacProfile {
         if self.profiles.is_empty() {
             self.profiles.push(StacProfile::default());
-            self.active_profile = 0;
-        } else if self.active_profile >= self.profiles.len() {
-            self.active_profile = self.profiles.len() - 1;
         }
+        self.clamp_active_profile();
         &mut self.profiles[self.active_profile]
     }
 
@@ -306,11 +308,7 @@ impl StacSettings {
         }
         let idx = self.active_profile.min(self.profiles.len() - 1);
         self.profiles.remove(idx);
-        if self.profiles.is_empty() {
-            self.active_profile = 0;
-        } else if self.active_profile >= self.profiles.len() {
-            self.active_profile = self.profiles.len() - 1;
-        }
+        self.clamp_active_profile();
         true
     }
 

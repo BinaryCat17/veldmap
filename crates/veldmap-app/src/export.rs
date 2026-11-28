@@ -479,15 +479,8 @@ fn draw_colorbar(
     canvas.stroke_rect(bx, by, box_w, box_h, m.border_t, BORDER_SUBTLE);
 
     let pad_x = (8.0 * m.ppp).round() as i32;
-    let unit_suffix = if cb.log10_db {
-        " [dB]".to_owned()
-    } else if let Some(ref u) = cb.units {
-        format!(" [{u}]")
-    } else {
-        String::new()
-    };
     let max_chars = ((box_w - pad_x * 2) / (6 * m.text_scale).max(1)).max(4) as usize;
-    let title_full = format!("{}{unit_suffix}", cb.title);
+    let title_full = cb.header_text();
     let title: String = title_full.chars().take(max_chars).collect();
     canvas.draw_text(
         bx + pad_x,

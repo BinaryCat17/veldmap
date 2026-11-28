@@ -15,35 +15,11 @@ struct ScratchMrtPatchUniform {
 };
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
-@group(1) @binding(0) var<uniform> patch_u: ScratchMrtPatchUniform;
+@group(1) @binding(0) var<uniform> tile: ScratchMrtPatchUniform;
 @group(2) @binding(0) var tex0: texture_2d<f32>;
 @group(2) @binding(1) var tex1: texture_2d<f32>;
 @group(2) @binding(2) var tex2: texture_2d<f32>;
 @group(2) @binding(3) var tex3: texture_2d<f32>;
-
-struct VertexIn {
-    @location(0) rel_pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-};
-
-struct VertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_rel: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(in: VertexIn) -> VertexOut {
-    let world_rel = patch_u.offset_eye + in.rel_pos;
-    var out: VertexOut;
-    out.clip_pos = camera.view_proj * vec4<f32>(world_rel, 1.0);
-    out.world_rel = world_rel;
-    out.normal = in.normal;
-    out.uv = in.uv;
-    return out;
-}
 
 fn eval_band_phys(
     tex: texture_2d<f32>,
@@ -76,15 +52,15 @@ struct MrtOut2 {
 };
 
 @fragment
-fn fs_band_mrt2(in: VertexOut) -> MrtOut2 {
+fn fs_band_mrt2(in: VsOut) -> MrtOut2 {
     let duv_dx = dpdx(in.uv);
     let duv_dy = dpdy(in.uv);
-    if dot(in.normal, -in.world_rel) <= 0.0 {
+    if dot(in.normal, -in.world) <= 0.0 {
         discard;
     }
-    let qnan = bitcast<f32>(patch_u.nan_bits);
-    let v0 = eval_band_phys(tex0, in.uv, duv_dx, duv_dy, patch_u.uv_rects[0], patch_u.scale_offsets[0], patch_u.mip_counts.x, qnan);
-    let v1 = eval_band_phys(tex1, in.uv, duv_dx, duv_dy, patch_u.uv_rects[1], patch_u.scale_offsets[1], patch_u.mip_counts.y, qnan);
+    let qnan = bitcast<f32>(tile.nan_bits);
+    let v0 = eval_band_phys(tex0, in.uv, duv_dx, duv_dy, tile.uv_rects[0], tile.scale_offsets[0], tile.mip_counts.x, qnan);
+    let v1 = eval_band_phys(tex1, in.uv, duv_dx, duv_dy, tile.uv_rects[1], tile.scale_offsets[1], tile.mip_counts.y, qnan);
     return MrtOut2(v0, v1);
 }
 
@@ -95,16 +71,16 @@ struct MrtOut3 {
 };
 
 @fragment
-fn fs_band_mrt3(in: VertexOut) -> MrtOut3 {
+fn fs_band_mrt3(in: VsOut) -> MrtOut3 {
     let duv_dx = dpdx(in.uv);
     let duv_dy = dpdy(in.uv);
-    if dot(in.normal, -in.world_rel) <= 0.0 {
+    if dot(in.normal, -in.world) <= 0.0 {
         discard;
     }
-    let qnan = bitcast<f32>(patch_u.nan_bits);
-    let v0 = eval_band_phys(tex0, in.uv, duv_dx, duv_dy, patch_u.uv_rects[0], patch_u.scale_offsets[0], patch_u.mip_counts.x, qnan);
-    let v1 = eval_band_phys(tex1, in.uv, duv_dx, duv_dy, patch_u.uv_rects[1], patch_u.scale_offsets[1], patch_u.mip_counts.y, qnan);
-    let v2 = eval_band_phys(tex2, in.uv, duv_dx, duv_dy, patch_u.uv_rects[2], patch_u.scale_offsets[2], patch_u.mip_counts.z, qnan);
+    let qnan = bitcast<f32>(tile.nan_bits);
+    let v0 = eval_band_phys(tex0, in.uv, duv_dx, duv_dy, tile.uv_rects[0], tile.scale_offsets[0], tile.mip_counts.x, qnan);
+    let v1 = eval_band_phys(tex1, in.uv, duv_dx, duv_dy, tile.uv_rects[1], tile.scale_offsets[1], tile.mip_counts.y, qnan);
+    let v2 = eval_band_phys(tex2, in.uv, duv_dx, duv_dy, tile.uv_rects[2], tile.scale_offsets[2], tile.mip_counts.z, qnan);
     return MrtOut3(v0, v1, v2);
 }
 
@@ -116,16 +92,16 @@ struct MrtOut4 {
 };
 
 @fragment
-fn fs_band_mrt4(in: VertexOut) -> MrtOut4 {
+fn fs_band_mrt4(in: VsOut) -> MrtOut4 {
     let duv_dx = dpdx(in.uv);
     let duv_dy = dpdy(in.uv);
-    if dot(in.normal, -in.world_rel) <= 0.0 {
+    if dot(in.normal, -in.world) <= 0.0 {
         discard;
     }
-    let qnan = bitcast<f32>(patch_u.nan_bits);
-    let v0 = eval_band_phys(tex0, in.uv, duv_dx, duv_dy, patch_u.uv_rects[0], patch_u.scale_offsets[0], patch_u.mip_counts.x, qnan);
-    let v1 = eval_band_phys(tex1, in.uv, duv_dx, duv_dy, patch_u.uv_rects[1], patch_u.scale_offsets[1], patch_u.mip_counts.y, qnan);
-    let v2 = eval_band_phys(tex2, in.uv, duv_dx, duv_dy, patch_u.uv_rects[2], patch_u.scale_offsets[2], patch_u.mip_counts.z, qnan);
-    let v3 = eval_band_phys(tex3, in.uv, duv_dx, duv_dy, patch_u.uv_rects[3], patch_u.scale_offsets[3], patch_u.mip_counts.w, qnan);
+    let qnan = bitcast<f32>(tile.nan_bits);
+    let v0 = eval_band_phys(tex0, in.uv, duv_dx, duv_dy, tile.uv_rects[0], tile.scale_offsets[0], tile.mip_counts.x, qnan);
+    let v1 = eval_band_phys(tex1, in.uv, duv_dx, duv_dy, tile.uv_rects[1], tile.scale_offsets[1], tile.mip_counts.y, qnan);
+    let v2 = eval_band_phys(tex2, in.uv, duv_dx, duv_dy, tile.uv_rects[2], tile.scale_offsets[2], tile.mip_counts.z, qnan);
+    let v3 = eval_band_phys(tex3, in.uv, duv_dx, duv_dy, tile.uv_rects[3], tile.scale_offsets[3], tile.mip_counts.w, qnan);
     return MrtOut4(v0, v1, v2, v3);
 }

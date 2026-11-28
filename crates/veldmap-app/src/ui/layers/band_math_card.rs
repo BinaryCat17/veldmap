@@ -6,7 +6,7 @@ use eframe::egui;
 use crate::colormap::{DEFAULT_SCL_MASK_BITS, SENTINEL2_SCL_NAMES};
 use crate::format;
 use crate::layers::{BandMathEdit, BandMathSummary, LayerId, OverlayEdit};
-use crate::ui::widgets::{DragCommit, track_response_drag_commit};
+use crate::ui::widgets::track_response_drag_commit;
 
 use super::LayerUiAction;
 use super::style_controls::{MinMaxEvent, show_colormap_picker, show_min_max_drag};
@@ -59,6 +59,134 @@ pub(super) fn show_band_math_controls(
     actions: &mut Vec<LayerUiAction>,
 ) {
     show_band_math_controls_with_options(ui, layer_id, bm, true, actions, OverlayEdit::BandMath);
+}
+
+fn show_rgb_stretch_controls(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    bm: &BandMathSummary,
+    actions: &mut Vec<LayerUiAction>,
+    wrap_edit: &mut impl FnMut(BandMathEdit) -> OverlayEdit,
+) {
+    let mut gamma = bm.rgb_gamma;
+    match show_min_max_drag(
+        ui,
+        ("bm_rgb_drag", layer_id),
+        bm.rgb_min[0],
+        bm.rgb_max[0],
+        Some("Reset RGB stretch and gamma to default"),
+    ) {
+        MinMaxEvent::None => {}
+        MinMaxEvent::Drag {
+            min: lo,
+            max: hi,
+            commit,
+        } => {
+            actions.push(LayerUiAction::edit_raster_drag(
+                layer_id,
+                wrap_edit(BandMathEdit::SetRgbStretch {
+                    min: [lo; 3],
+                    max: [hi; 3],
+                    gamma,
+                }),
+                commit,
+            ));
+        }
+        MinMaxEvent::Reset => {
+            actions.push(LayerUiAction::edit_raster(
+                layer_id,
+                wrap_edit(BandMathEdit::ResetStretch),
+            ));
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Gamma").small());
+        let r_g = ui.add(
+            egui::Slider::new(&mut gamma, 0.4..=2.5)
+                .fixed_decimals(2)
+                .show_value(true),
+        );
+        if let Some(commit) =
+            track_response_drag_commit(ui, ("bm_gamma_drag", layer_id), &r_g).into_commit()
+        {
+            actions.push(LayerUiAction::edit_raster_drag(
+                layer_id,
+                wrap_edit(BandMathEdit::SetRgbStretch {
+                    min: bm.rgb_min,
+                    max: bm.rgb_max,
+                    gamma,
+                }),
+                commit,
+            ));
+        }
+    });
+}
+
+fn show_scl_mask_controls(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    bm: &BandMathSummary,
+    actions: &mut Vec<LayerUiAction>,
+    wrap_edit: &mut impl FnMut(BandMathEdit) -> OverlayEdit,
+) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        let mut enabled = bm.scl_mask_enabled;
+        if ui
+            .checkbox(
+                &mut enabled,
+                egui::RichText::new("SCL Cloud/Shadow Mask")
+                    .small()
+                    .strong(),
+            )
+            .changed()
+        {
+            actions.push(LayerUiAction::edit_raster(
+                layer_id,
+                wrap_edit(BandMathEdit::SetSclEnabled(enabled)),
+            ));
+        }
+        if enabled
+            && bm.scl_mask_bits != DEFAULT_SCL_MASK_BITS
+            && ui.small_button("Default").clicked()
+        {
+            actions.push(LayerUiAction::edit_raster(
+                layer_id,
+                wrap_edit(BandMathEdit::SetSclMaskBits(DEFAULT_SCL_MASK_BITS)),
+            ));
+        }
+    });
+    if bm.scl_mask_enabled {
+        let mut bits = bm.scl_mask_bits;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            for (cls, short) in QUICK_SCL_CLASSES {
+                changed |= toggle_scl_checkbox(
+                    ui,
+                    cls,
+                    short,
+                    Some(format!("SCL {cls}: {}", SENTINEL2_SCL_NAMES[cls as usize])),
+                    &mut bits,
+                );
+            }
+        });
+        egui::CollapsingHeader::new(egui::RichText::new("Other SCL Classes").small())
+            .id_salt(("bm_scl_other", layer_id))
+            .default_open(false)
+            .show(ui, |ui| {
+                for cls in OTHER_SCL_CLASSES {
+                    let name = SENTINEL2_SCL_NAMES[cls as usize];
+                    changed |=
+                        toggle_scl_checkbox(ui, cls, &format!("{cls}: {name}"), None, &mut bits);
+                }
+            });
+        if changed {
+            actions.push(LayerUiAction::edit_raster(
+                layer_id,
+                wrap_edit(BandMathEdit::SetSclMaskBits(bits)),
+            ));
+        }
+    }
 }
 
 /// Render Band Math input summaries, optional single-epoch colormap/stretch
@@ -120,126 +248,10 @@ pub(super) fn show_band_math_controls_with_options(
             }
         }
     } else if show_style_controls {
-        // RGB Composite stretch (linked min/max + gamma).
-        let mut gamma = bm.rgb_gamma;
-        match show_min_max_drag(
-            ui,
-            ("bm_rgb_drag", layer_id),
-            bm.rgb_min[0],
-            bm.rgb_max[0],
-            Some("Reset RGB stretch and gamma to default"),
-        ) {
-            MinMaxEvent::None => {}
-            MinMaxEvent::Drag {
-                min: lo,
-                max: hi,
-                commit,
-            } => {
-                actions.push(LayerUiAction::edit_raster_drag(
-                    layer_id,
-                    wrap_edit(BandMathEdit::SetRgbStretch {
-                        min: [lo; 3],
-                        max: [hi; 3],
-                        gamma,
-                    }),
-                    commit,
-                ));
-            }
-            MinMaxEvent::Reset => {
-                actions.push(LayerUiAction::edit_raster(
-                    layer_id,
-                    wrap_edit(BandMathEdit::ResetStretch),
-                ));
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Gamma").small());
-            let r_g = ui.add(
-                egui::Slider::new(&mut gamma, 0.4..=2.5)
-                    .fixed_decimals(2)
-                    .show_value(true),
-            );
-            match track_response_drag_commit(ui, ("bm_gamma_drag", layer_id), &r_g) {
-                DragCommit::None => {}
-                state @ (DragCommit::Preview | DragCommit::Commit) => {
-                    let commit = matches!(state, DragCommit::Commit);
-                    actions.push(LayerUiAction::edit_raster_drag(
-                        layer_id,
-                        wrap_edit(BandMathEdit::SetRgbStretch {
-                            min: bm.rgb_min,
-                            max: bm.rgb_max,
-                            gamma,
-                        }),
-                        commit,
-                    ));
-                }
-            }
-        });
+        show_rgb_stretch_controls(ui, layer_id, bm, actions, &mut wrap_edit);
     }
 
     if bm.has_scl {
-        ui.separator();
-        ui.horizontal(|ui| {
-            let mut enabled = bm.scl_mask_enabled;
-            if ui
-                .checkbox(
-                    &mut enabled,
-                    egui::RichText::new("SCL Cloud/Shadow Mask")
-                        .small()
-                        .strong(),
-                )
-                .changed()
-            {
-                actions.push(LayerUiAction::edit_raster(
-                    layer_id,
-                    wrap_edit(BandMathEdit::SetSclEnabled(enabled)),
-                ));
-            }
-            if enabled
-                && bm.scl_mask_bits != DEFAULT_SCL_MASK_BITS
-                && ui.small_button("Default").clicked()
-            {
-                actions.push(LayerUiAction::edit_raster(
-                    layer_id,
-                    wrap_edit(BandMathEdit::SetSclMaskBits(DEFAULT_SCL_MASK_BITS)),
-                ));
-            }
-        });
-        if bm.scl_mask_enabled {
-            let mut bits = bm.scl_mask_bits;
-            let mut changed = false;
-            ui.horizontal_wrapped(|ui| {
-                for (cls, short) in QUICK_SCL_CLASSES {
-                    changed |= toggle_scl_checkbox(
-                        ui,
-                        cls,
-                        short,
-                        Some(format!("SCL {cls}: {}", SENTINEL2_SCL_NAMES[cls as usize])),
-                        &mut bits,
-                    );
-                }
-            });
-            egui::CollapsingHeader::new(egui::RichText::new("Other SCL Classes").small())
-                .id_salt(("bm_scl_other", layer_id))
-                .default_open(false)
-                .show(ui, |ui| {
-                    for cls in OTHER_SCL_CLASSES {
-                        let name = SENTINEL2_SCL_NAMES[cls as usize];
-                        changed |= toggle_scl_checkbox(
-                            ui,
-                            cls,
-                            &format!("{cls}: {name}"),
-                            None,
-                            &mut bits,
-                        );
-                    }
-                });
-            if changed {
-                actions.push(LayerUiAction::edit_raster(
-                    layer_id,
-                    wrap_edit(BandMathEdit::SetSclMaskBits(bits)),
-                ));
-            }
-        }
+        show_scl_mask_controls(ui, layer_id, bm, actions, &mut wrap_edit);
     }
 }

@@ -65,9 +65,7 @@ pub(super) fn asset_pixel_at(
 }
 
 pub(super) fn content_is_remote(content: &TimelineEpochContent) -> bool {
-    let mut remote = false;
-    content.for_each_asset(|a| remote |= a.is_remote());
-    remote
+    content.any_asset(|a| a.source().is_remote())
 }
 
 fn timeline_probe_epoch(tl: &TimelineLayerData) -> Option<(&TimelineEpoch, &TimelineEpochContent)> {
@@ -140,7 +138,7 @@ fn resolve_layer_probe(
                 let is_remote = content_is_remote(content_a) || content_is_remote(content_b);
                 let label_a = tl.epoch(ref_idx).map_or("A", TimelineEpoch::date_label);
                 let label_b = tl.active_epoch().map_or("B", TimelineEpoch::date_label);
-                let style_rev = tl.band_math_style().map_or(0, |s| s.style_rev);
+                let style_rev = tl.band_math_style().map_or(0, |s| s.style_rev());
                 return Some(ResolvedProbe {
                     layer_id,
                     display_name,
@@ -235,7 +233,7 @@ impl ResolvedProbe<'_> {
                 }
                 ProbeKey::BandMath {
                     layer_id: self.layer_id,
-                    style_rev: bm.style.style_rev,
+                    style_rev: bm.style.style_rev(),
                     sources,
                     pixels,
                 }
@@ -273,7 +271,7 @@ impl ResolvedProbe<'_> {
                     units: band_info.and_then(|b| b.units.clone()),
                     has_affine_scaling: band_info.is_some_and(has_affine_scaling),
                     log10_db: spec.format == PixelFormat::R32Float
-                        && style.scientific().preset.is_log10_db(),
+                        && style.scientific().preset().is_log10_db(),
                     value,
                 }
             }

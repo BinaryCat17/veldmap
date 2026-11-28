@@ -352,7 +352,10 @@ fn multi_stream_appetite_weight_and_opt_in_pin_root() {
 
     // Disabling SCL removes it from active streams, appetite weight, and pinned roots.
     let bm_ref = bm_stack.get_mut(LayerId(20)).expect("bm");
-    assert_eq!(bm_ref.set_band_math_scl_enabled(false), (true, vec![kscl]));
+    assert_eq!(
+        bm_ref.apply_band_math_edit(crate::layers::BandMathEdit::SetSclEnabled(false)),
+        (true, vec![kscl])
+    );
     assert_eq!(bm_ref.active_stream_count(), 2);
     assert_eq!(bm_ref.streams().count(), 2);
     assert_eq!(
@@ -435,14 +438,14 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
     assert!(layer.apply_band_stats_ready(source_id, BandKey::Index(0), sample_stats(0.0, 100.0)));
     assert_eq!(
         (
-            layer.style().scientific().min,
-            layer.style().scientific().max
+            layer.style().scientific().min(),
+            layer.style().scientific().max()
         ),
         (1.0, 99.0)
     );
 
     assert!(layer.style_mut().set_stretch_range(10.0, 80.0));
-    assert_eq!(layer.style().scientific().preset, StretchPreset::Custom);
+    assert_eq!(layer.style().scientific().preset(), StretchPreset::Custom);
     // No-op range and preset calls return false.
     assert!(!layer.style_mut().set_stretch_range(10.0, 80.0));
     assert!(!layer.style_mut().set_stretch_preset(StretchPreset::Custom));
@@ -458,17 +461,17 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
     assert_eq!(layer.needs_band_stats(), None);
     assert_eq!(
         (
-            layer.style().scientific().min,
-            layer.style().scientific().max
+            layer.style().scientific().min(),
+            layer.style().scientific().max()
         ),
         (10.0, 80.0)
     );
-    assert_eq!(layer.style().scientific().preset, StretchPreset::Custom);
+    assert_eq!(layer.style().scientific().preset(), StretchPreset::Custom);
 
     // Switching to DIFFERENT Band 1 resets Custom -> Percentile2_98 so new stats apply cleanly.
     assert!(layer.set_active_stream(b1_spec).expect("switch b1"));
     assert_eq!(
-        layer.style().scientific().preset,
+        layer.style().scientific().preset(),
         StretchPreset::Percentile2_98
     );
     assert_eq!(layer.needs_band_stats(), Some(BandKey::Index(1)));
@@ -479,8 +482,8 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
     ));
     assert_eq!(
         (
-            layer.style().scientific().min,
-            layer.style().scientific().max
+            layer.style().scientific().min(),
+            layer.style().scientific().max()
         ),
         (501.0, 999.0)
     );

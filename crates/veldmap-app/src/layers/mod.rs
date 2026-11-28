@@ -40,13 +40,17 @@ pub(crate) use manager::{
     BandMathEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, SingleRasterEdit, TimelineEdit,
 };
-pub(crate) use persist::{BandAssetPersistEntry, OverlayPersistEntry};
+pub(crate) use persist::{
+    BandAssetPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo, TimelinePersistEntry,
+};
 pub(crate) use style::{LayerStyleSpec, StretchPreset, TrackKind};
 pub(crate) use summary::{CategoricalSummary, LayerSummary, LayerSummaryKind, ScientificSummary};
+#[cfg(test)]
+pub(crate) use timeline::TimelineEpochPersistEntry;
 pub(crate) use timeline::{
-    ScannedTimelineFile, TimelineCompareMode, TimelineEpochLoadState, TimelineEpochPersistEntry,
-    TimelineEpochPersistSource, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
-    TimelineSummary, scan_dated_raster_folder,
+    ScannedTimelineFile, TimelineCompareMode, TimelineEpochLoadState, TimelineEpochPersistSource,
+    TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest, TimelineSummary,
+    scan_dated_raster_folder,
 };
 
 /// Lightweight raster-layer identity and visibility entry used by split-screen
@@ -112,20 +116,42 @@ pub(crate) struct StacItemRefreshPolicy {
     pub(crate) asset_headers: Vec<(String, String)>,
 }
 
-/// Parameters for queuing a non-blocking remote Cloud-Optimized GeoTIFF open.
+/// Shared remote Cloud-Optimized GeoTIFF source coordinates, credentials,
+/// external band metadata, and `401`/`403` STAC item-refresh policy shared by
+/// [`RemoteCogRequest`], [`BandMathAssetOpenSpec::Remote`], and
+/// [`TimelineEpochSourceSpec::RemoteSingle`].
 #[derive(Clone, Debug)]
-pub(crate) struct RemoteCogRequest {
+pub(crate) struct RemoteCogSourceSpec {
     pub(crate) url: String,
-    pub(crate) title: String,
     pub(crate) auth_mode: StacCogAuthMode,
     pub(crate) extra_headers: Vec<(String, String)>,
     pub(crate) external_bands: Vec<ExternalBandMeta>,
-    /// When `true`, explicitly opens the asset on the `R8Uint` track with
-    /// [`crate::colormap::CategoricalPaletteId::Sentinel2Scl`].
-    pub(crate) is_scl: bool,
     pub(crate) stac_item_href: Option<String>,
     pub(crate) asset_key: Option<String>,
     pub(crate) refresh_policy: Option<StacItemRefreshPolicy>,
+}
+
+impl RemoteCogSourceSpec {
+    pub(in crate::layers) fn to_persist(&self) -> RemoteAssetPersistInfo {
+        RemoteAssetPersistInfo {
+            canonical_url: veldmap_net::sanitize_url_for_persistence(&self.url)
+                .unwrap_or_else(|| veldmap_net::sanitize_url_for_display(&self.url)),
+            auth_mode: self.auth_mode,
+            external_bands: self.external_bands.clone(),
+            stac_item_href: self.stac_item_href.clone(),
+            asset_key: self.asset_key.clone(),
+        }
+    }
+}
+
+/// Parameters for queuing a non-blocking remote Cloud-Optimized GeoTIFF open.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteCogRequest {
+    pub(crate) remote: RemoteCogSourceSpec,
+    pub(crate) title: String,
+    /// When `true`, explicitly opens the asset on the `R8Uint` track with
+    /// [`crate::colormap::CategoricalPaletteId::Sentinel2Scl`].
+    pub(crate) is_scl: bool,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) style: Option<LayerStyleSpec>,
@@ -146,19 +172,13 @@ pub(crate) enum BandMathAssetOpenSpec {
     },
     Remote {
         label: String,
-        url: String,
-        auth_mode: StacCogAuthMode,
-        extra_headers: Vec<(String, String)>,
-        external_bands: Vec<ExternalBandMeta>,
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
-        refresh_policy: Option<StacItemRefreshPolicy>,
+        remote: RemoteCogSourceSpec,
         band_index: u16,
     },
 }
 
 impl BandMathAssetOpenSpec {
-    pub(crate) fn is_remote(&self) -> bool {
+    pub(super) fn is_remote(&self) -> bool {
         matches!(self, Self::Remote { .. })
     }
 }

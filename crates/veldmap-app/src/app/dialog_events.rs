@@ -13,6 +13,7 @@ use crate::ui::workbench::WorkbenchTab;
 
 use super::VeldmapApp;
 use super::dialogs::{DialogKind, DialogSpawnError, FileDialogEvent};
+use super::viewport_bridge::clamped_ppp;
 
 impl VeldmapApp {
     /// Open a user-initiated batch of local paths (drag-and-drop, native file
@@ -33,11 +34,10 @@ impl VeldmapApp {
         self.panels.layers.clear_error();
         if let Some(proj_path) = paths.iter().find(|p| is_project_path(p)).cloned() {
             if let Err(reason) = self.dialogs.spawn_load_project_path(proj_path.clone()) {
-                self.panels.layers.push_error(format!(
+                self.report_layer_error(format!(
                     "Failed to load project '{}': {reason}",
                     proj_path.display()
                 ));
-                self.open_workbench_tab(WorkbenchTab::Layers);
                 self.restore_deferred_startup_session();
             }
             return;
@@ -48,16 +48,20 @@ impl VeldmapApp {
     }
 
     fn restore_deferred_startup_session(&mut self) {
-        if let Some((open_layers, open_vectors, swipe)) = self.deferred_startup_session.take() {
-            self.queue_restored_session(open_layers, open_vectors, swipe, AuthTrust::LocalSession);
+        if let Some(deferred) = self.deferred_startup_session.take() {
+            self.queue_restored_session(
+                deferred.open_layers,
+                deferred.open_vectors,
+                deferred.swipe,
+                AuthTrust::LocalSession,
+            );
         }
     }
 
     fn open_local_path(&mut self, path: &Path, fly_to: bool, crs_override: Option<CrsOverride>) {
         if let Err(err) = self.scene.begin_open_local_path(path, fly_to, crs_override) {
             tracing::warn!(path = %path.display(), error = %err, "Failed to queue local layer open");
-            self.panels.layers.push_error(err);
-            self.open_workbench_tab(WorkbenchTab::Layers);
+            self.report_layer_error(err);
         }
     }
 
@@ -131,14 +135,12 @@ impl VeldmapApp {
                                 self.persist_session_snapshot(false, &[]);
                             }
                             Err(err) => {
-                                self.panels.layers.push_error(err);
-                                self.open_workbench_tab(WorkbenchTab::Layers);
+                                self.report_layer_error(err);
                             }
                         }
                     }
                     Err(err) => {
-                        self.panels.layers.push_error(err);
-                        self.open_workbench_tab(WorkbenchTab::Layers);
+                        self.report_layer_error(err);
                     }
                 },
                 FileDialogEvent::GeoJsonSaved { path, result } => match result {
@@ -162,8 +164,7 @@ impl VeldmapApp {
                         ));
                     }
                     Err(err) => {
-                        self.panels.layers.push_error(err);
-                        self.open_workbench_tab(WorkbenchTab::Layers);
+                        self.report_layer_error(err);
                     }
                 },
                 FileDialogEvent::ProjectLoaded { seq, path, result } => {
@@ -176,18 +177,19 @@ impl VeldmapApp {
                             self.apply_loaded_project(project, &path);
                         }
                         Err(err) => {
-                            self.panels.layers.push_error(err);
-                            self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.report_layer_error(err);
                             self.restore_deferred_startup_session();
                         }
                     }
                 }
                 FileDialogEvent::PngExportPathPicked(path) => {
-                    let ppp = ctx.pixels_per_point();
-                    let height_pt = self.viewport.viewport_rect().map_or(
-                        self.viewport.viewport_height_px() / f64::from(ppp.max(0.5)),
-                        |r| f64::from(r.height()).max(1.0),
-                    );
+                    let ppp = clamped_ppp(ctx);
+                    let height_pt = self
+                        .viewport
+                        .viewport_rect()
+                        .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
+                            f64::from(r.height()).max(1.0)
+                        });
                     let m_per_pt = self.camera.metres_per_pixel(height_pt);
                     let colorbar = self.scene.overlays().topmost_colorbar_info();
                     let spec = CartographicOverlaySpec::from_options(
@@ -197,7 +199,9 @@ impl VeldmapApp {
                         self.camera.heading_deg(),
                         colorbar,
                     );
-                    self.png_export.begin_capture(path, spec);
+                    if !self.png_export.begin_capture(path, spec) {
+                        self.set_status_notice("PNG export is already in progress.".to_owned());
+                    }
                 }
             }
         }

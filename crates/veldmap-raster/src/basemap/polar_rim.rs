@@ -132,7 +132,7 @@ impl PolarRimPyramid {
     /// where `rho = 1.0` lies on `±85.05112878°` (exact live rim color) and
     /// `rho = 0.0` lies at the exact pole (global mean rim color).
     #[inline]
-    pub fn sample_harmonic(&self, lon_deg: f64, rho: f64) -> [f32; 3] {
+    fn sample_harmonic(&self, lon_deg: f64, rho: f64) -> [f32; 3] {
         let u = ((lon_deg + 180.0) / 360.0).rem_euclid(1.0);
         let r = rho.clamp(0.0, 1.0);
         // Approximate isotropic Poisson filter width near `rho = 1`
@@ -213,16 +213,16 @@ pub fn extract_srgb_rim_row(tile: &DecodedTile, north: bool) -> Vec<Option<[f32;
 }
 
 /// Render one `tile_px x tile_px` `PolarCap` tile with CPU linear-light mipmaps
-/// by evaluating [`PolarRimPyramid::sample_harmonic`] across the elliptical
-/// square-to-disk polar stereographic cap.
+/// by evaluating the harmonic extension of [`PolarRimPyramid`] across the
+/// elliptical square-to-disk polar stereographic cap.
 pub fn render_harmonic_polar_cap_with_mipmaps(
     id: QuadTileId,
     tile_px: u32,
     max_polar_level: u8,
     rim: &PolarRimPyramid,
 ) -> Result<DecodedTile, RasterError> {
-    validate_basemap_tile_dim(tile_px)?;
     let PlanetaryScheme::PolarCap { north } = id.scheme else {
+        validate_basemap_tile_dim(tile_px)?;
         return Err(tile_out_of_range(id));
     };
 

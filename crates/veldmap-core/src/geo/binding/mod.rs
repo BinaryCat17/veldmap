@@ -8,7 +8,7 @@ mod frame;
 mod tie_grid;
 
 pub use frame::Frame;
-pub use tie_grid::{Tie, TieGrid};
+pub use tie_grid::{PixelGeoSample, SingletonAxisPolicy, Tie, TieGrid};
 
 #[cfg(test)]
 #[path = "binding_tests.rs"]

@@ -19,6 +19,14 @@ use crate::export::{
 
 use super::viewport_bridge::PngReadbackBridge;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureBridgePoll {
+    Waiting,
+    Ready,
+    Rearm,
+    Dropped,
+}
+
 struct ActiveCapture {
     path: PathBuf,
     spec: CartographicOverlaySpec,
@@ -95,9 +103,10 @@ impl PngExportController {
     }
 
     /// Arm a clean-frame-safe GPU readback for the next paint callback.
-    pub(super) fn begin_capture(&mut self, path: PathBuf, spec: CartographicOverlaySpec) {
+    /// Returns `false` if a capture or background PNG encode is already in flight.
+    pub(super) fn begin_capture(&mut self, path: PathBuf, spec: CartographicOverlaySpec) -> bool {
         if self.is_busy() {
-            return;
+            return false;
         }
         self.last_notice = Some("Capturing viewport…".to_owned());
         self.active_capture = Some(ActiveCapture {
@@ -107,6 +116,7 @@ impl PngExportController {
             submitted_to_gpu: false,
             rearm_attempts: 0,
         });
+        true
     }
 
     /// Refresh viewport-dependent cartographic metrics right before arming the
@@ -169,46 +179,104 @@ impl PngExportController {
         self.advance_capture_state()
     }
 
-    fn advance_capture_state(&mut self) -> Option<PngExportDone> {
-        enum PollAction {
-            Waiting,
-            Ready,
-            Rearm,
-            Dropped,
+    fn classify_capture_bridge(&self) -> CaptureBridgePoll {
+        let Some(capture) = &self.active_capture else {
+            return CaptureBridgePoll::Waiting;
+        };
+        if !capture.submitted_to_gpu {
+            return CaptureBridgePoll::Waiting;
         }
-
-        let action = if let Some(capture) = &self.active_capture
-            && capture.submitted_to_gpu
-        {
-            let guard = lock_unpoisoned(&capture.bridge);
-            if guard.capture_error.is_some() || guard.mapped.is_some() {
-                PollAction::Ready
-            } else if Arc::strong_count(&capture.bridge) == 1 && guard.readback.is_none() {
-                // `GlobePaintCallback` was dropped without running `prepare()`
-                // (e.g. an `egui` multi-pass layout discard or minimized frame).
-                // Allow two transparent re-arms before failing cleanly so
-                // multi-pass frames succeed while minimized windows never spin.
-                if capture.rearm_attempts < 2 {
-                    PollAction::Rearm
-                } else {
-                    PollAction::Dropped
-                }
+        let guard = lock_unpoisoned(&capture.bridge);
+        if guard.capture_error.is_some() || guard.mapped.is_some() {
+            CaptureBridgePoll::Ready
+        } else if Arc::strong_count(&capture.bridge) == 1 && guard.readback.is_none() {
+            // `GlobePaintCallback` was dropped without running `prepare()`
+            // (e.g. an `egui` multi-pass layout discard or minimized frame).
+            // Allow two transparent re-arms before failing cleanly so
+            // multi-pass frames succeed while minimized windows never spin.
+            if capture.rearm_attempts < 2 {
+                CaptureBridgePoll::Rearm
             } else {
-                PollAction::Waiting
+                CaptureBridgePoll::Dropped
             }
         } else {
-            PollAction::Waiting
-        };
+            CaptureBridgePoll::Waiting
+        }
+    }
 
-        match action {
-            PollAction::Waiting => {}
-            PollAction::Rearm => {
+    fn finish_ready_capture(&mut self, capture: ActiveCapture) -> Option<PngExportDone> {
+        let mut guard = lock_unpoisoned(&capture.bridge);
+        if let Some(err) = guard.capture_error.take() {
+            self.last_notice = Some(format!("Export failed: {err}"));
+            return Some(PngExportDone {
+                path: capture.path,
+                result: Err(err),
+            });
+        }
+        match guard.mapped.take() {
+            Some(Ok(())) => {
+                if let Some(readback) = guard.readback.take() {
+                    let width = readback.width();
+                    let height = readback.height();
+                    drop(guard);
+                    match readback.read_tight_rgba8() {
+                        Ok(rgba) => {
+                            self.spawn_background_encode(
+                                capture.path,
+                                width,
+                                height,
+                                rgba,
+                                capture.spec,
+                            );
+                        }
+                        Err(err) => {
+                            self.last_notice = Some(format!("GPU readback failed: {err}"));
+                            return Some(PngExportDone {
+                                path: capture.path,
+                                result: Err(err),
+                            });
+                        }
+                    }
+                }
+                None
+            }
+            Some(Err(err)) => {
+                self.last_notice = Some(format!("GPU readback failed: {err}"));
+                Some(PngExportDone {
+                    path: capture.path,
+                    result: Err(err),
+                })
+            }
+            None => None,
+        }
+    }
+
+    fn poll_encode_done(&mut self) -> Option<PngExportDone> {
+        let done = self.encode_rx.try_recv().ok()?;
+        if let Some(handle) = self.encode_thread.take() {
+            let _ = handle.join();
+        }
+        match &done.result {
+            Ok(()) => {
+                self.last_notice = Some(format!("Saved PNG to {}", done.path.display()));
+            }
+            Err(err) => {
+                self.last_notice = Some(format!("PNG export failed: {err}"));
+            }
+        }
+        Some(done)
+    }
+
+    fn advance_capture_state(&mut self) -> Option<PngExportDone> {
+        match self.classify_capture_bridge() {
+            CaptureBridgePoll::Waiting => {}
+            CaptureBridgePoll::Rearm => {
                 if let Some(capture) = self.active_capture.as_mut() {
                     capture.submitted_to_gpu = false;
                     capture.rearm_attempts = capture.rearm_attempts.saturating_add(1);
                 }
             }
-            PollAction::Dropped => {
+            CaptureBridgePoll::Dropped => {
                 let capture = self.active_capture.take()?;
                 let err =
                     "Viewport paint callback was skipped; cannot capture screenshot.".to_owned();
@@ -218,69 +286,14 @@ impl PngExportController {
                     result: Err(err),
                 });
             }
-            PollAction::Ready => {
+            CaptureBridgePoll::Ready => {
                 let capture = self.active_capture.take()?;
-                let mut guard = lock_unpoisoned(&capture.bridge);
-                if let Some(err) = guard.capture_error.take() {
-                    self.last_notice = Some(format!("Export failed: {err}"));
-                    return Some(PngExportDone {
-                        path: capture.path,
-                        result: Err(err),
-                    });
-                }
-                match guard.mapped.take() {
-                    Some(Ok(())) => {
-                        if let Some(readback) = guard.readback.take() {
-                            let width = readback.width();
-                            let height = readback.height();
-                            drop(guard);
-                            match readback.read_tight_rgba8() {
-                                Ok(rgba) => {
-                                    self.spawn_background_encode(
-                                        capture.path,
-                                        width,
-                                        height,
-                                        rgba,
-                                        capture.spec,
-                                    );
-                                }
-                                Err(err) => {
-                                    self.last_notice = Some(format!("GPU readback failed: {err}"));
-                                    return Some(PngExportDone {
-                                        path: capture.path,
-                                        result: Err(err),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        self.last_notice = Some(format!("GPU readback failed: {err}"));
-                        return Some(PngExportDone {
-                            path: capture.path,
-                            result: Err(err),
-                        });
-                    }
-                    None => {}
+                if let Some(done) = self.finish_ready_capture(capture) {
+                    return Some(done);
                 }
             }
         }
-
-        if let Ok(done) = self.encode_rx.try_recv() {
-            if let Some(handle) = self.encode_thread.take() {
-                let _ = handle.join();
-            }
-            match &done.result {
-                Ok(()) => {
-                    self.last_notice = Some(format!("Saved PNG to {}", done.path.display()));
-                }
-                Err(err) => {
-                    self.last_notice = Some(format!("PNG export failed: {err}"));
-                }
-            }
-            return Some(done);
-        }
-        None
+        self.poll_encode_done()
     }
 
     /// Join any in-flight background PNG encode/write thread deterministically
@@ -340,142 +353,5 @@ impl PngExportController {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_wakeup() -> Wakeup {
-        Arc::new(|| {})
-    }
-
-    fn test_spec() -> CartographicOverlaySpec {
-        CartographicOverlaySpec {
-            pixels_per_point: 1.0,
-            m_per_pt: 10.0,
-            heading_deg: 0.0,
-            include_scale_bar: true,
-            include_north_arrow: true,
-            include_colorbar: false,
-            colorbar: None,
-            caption: None,
-        }
-    }
-
-    #[test]
-    fn abort_unsubmitted_capture_aborts_armed_only_and_ignores_submitted() {
-        let mut ctrl = PngExportController::new(test_wakeup());
-        assert!(ctrl.abort_unsubmitted_capture("collapsed").is_none());
-
-        ctrl.begin_capture(PathBuf::from("out.png"), test_spec());
-        assert!(ctrl.is_busy());
-        assert!(ctrl.needs_gpu_poll());
-
-        let msg = ctrl
-            .abort_unsubmitted_capture("Viewport is collapsed")
-            .expect("armed capture must abort");
-        assert!(msg.contains("Viewport is collapsed"));
-        assert!(!ctrl.is_busy());
-        assert!(!ctrl.needs_gpu_poll());
-        assert_eq!(ctrl.last_notice(), Some(msg.as_str()));
-
-        // Once submitted to the GPU paint callback, abort_unsubmitted_capture is a no-op.
-        ctrl.begin_capture(PathBuf::from("out2.png"), test_spec());
-        let _bridge = ctrl
-            .take_bridge_for_callback()
-            .expect("first callback handoff");
-        assert!(ctrl.abort_unsubmitted_capture("collapsed").is_none());
-        assert!(ctrl.is_busy());
-        assert!(ctrl.needs_gpu_poll());
-    }
-
-    #[test]
-    fn state_transitions_handle_modal_refresh_submission_and_bridge_errors() {
-        let mut ctrl = PngExportController::new(test_wakeup());
-        ctrl.open_modal("Sentinel-2".to_owned());
-        assert_eq!(ctrl.options().caption_text, "Sentinel-2");
-        // Non-empty caption is preserved on reopen.
-        ctrl.open_modal("Other".to_owned());
-        assert_eq!(ctrl.options().caption_text, "Sentinel-2");
-
-        ctrl.begin_capture(PathBuf::from("scene.png"), test_spec());
-        ctrl.refresh_capture_metrics(2.0, 25.0, 45.0);
-        // Duplicate begin_capture while busy is ignored.
-        ctrl.begin_capture(PathBuf::from("ignored.png"), test_spec());
-        assert_eq!(
-            ctrl.active_capture.as_ref().map(|c| c.path.as_path()),
-            Some(std::path::Path::new("scene.png"))
-        );
-        assert_eq!(
-            ctrl.active_capture
-                .as_ref()
-                .map(|c| c.spec.pixels_per_point),
-            Some(2.0)
-        );
-
-        let bridge = ctrl
-            .take_bridge_for_callback()
-            .expect("bridge handed to callback");
-        assert!(ctrl.take_bridge_for_callback().is_none());
-        // Metrics are frozen after GPU submission.
-        ctrl.refresh_capture_metrics(3.0, 99.0, 180.0);
-        assert_eq!(
-            ctrl.active_capture
-                .as_ref()
-                .map(|c| c.spec.pixels_per_point),
-            Some(2.0)
-        );
-        // While callback still holds the bridge with no completion yet, poll waits.
-        assert!(ctrl.advance_capture_state().is_none());
-        assert!(ctrl.is_busy());
-
-        // Capture error completes cleanly and clears busy state.
-        lock_unpoisoned(&bridge).capture_error = Some("offscreen unavailable".to_owned());
-        let done = ctrl.advance_capture_state().expect("capture error done");
-        assert_eq!(done.path, PathBuf::from("scene.png"));
-        assert!(done.result.is_err());
-        assert!(!ctrl.is_busy());
-        assert!(!ctrl.needs_gpu_poll());
-
-        // Mapped error also completes cleanly.
-        ctrl.begin_capture(PathBuf::from("scene2.png"), test_spec());
-        let bridge2 = ctrl.take_bridge_for_callback().expect("second bridge");
-        lock_unpoisoned(&bridge2).mapped = Some(Err("buffer map failed".to_owned()));
-        let done2 = ctrl.advance_capture_state().expect("mapped error done");
-        assert_eq!(done2.path, PathBuf::from("scene2.png"));
-        assert!(done2.result.is_err());
-        assert!(!ctrl.is_busy());
-    }
-
-    #[test]
-    fn rearm_attempt_cap_rearms_twice_then_fails_cleanly() {
-        let mut ctrl = PngExportController::new(test_wakeup());
-        ctrl.begin_capture(PathBuf::from("capture.png"), test_spec());
-
-        // 1st dropped callback -> transparent re-arm #1.
-        let b0 = ctrl.take_bridge_for_callback().expect("handoff 0");
-        drop(b0);
-        assert!(ctrl.advance_capture_state().is_none());
-        assert!(ctrl.is_busy());
-
-        // 2nd dropped callback -> transparent re-arm #2.
-        let b1 = ctrl.take_bridge_for_callback().expect("handoff 1");
-        drop(b1);
-        assert!(ctrl.advance_capture_state().is_none());
-        assert!(ctrl.is_busy());
-
-        // 3rd dropped callback -> hits attempt cap (2) and fails without spinning.
-        let b2 = ctrl.take_bridge_for_callback().expect("handoff 2");
-        drop(b2);
-        let done = ctrl
-            .advance_capture_state()
-            .expect("must fail cleanly after 2 re-arm attempts");
-        assert_eq!(done.path, PathBuf::from("capture.png"));
-        let err = done.result.expect_err("expected skipped-callback error");
-        assert!(err.contains("skipped"));
-        assert!(!ctrl.is_busy());
-        assert!(!ctrl.needs_gpu_poll());
-        assert!(
-            ctrl.last_notice()
-                .is_some_and(|n| n.contains("Export failed"))
-        );
-    }
-}
+#[path = "png_export_tests.rs"]
+mod tests;

@@ -216,9 +216,7 @@ impl OverlayManager {
                 return Err("layer no longer exists".to_owned());
             };
             let Some((local_path, asset)) = layer.reload_target() else {
-                return Err(
-                    "remote COG and band-math layers do not support local disk reload".to_owned(),
-                );
+                return Err("only local single-raster layers support disk reload".to_owned());
             };
             let local_path = local_path.to_path_buf();
             let old_stream = asset.meta().stream_key();
@@ -227,9 +225,7 @@ impl OverlayManager {
             let crs_override = asset.geo().crs_override().cloned();
             layer.cancel_stats_job();
             let Some(prep) = layer.begin_reload(cancel.clone()) else {
-                return Err(
-                    "remote COG and band-math layers do not support local disk reload".to_owned(),
-                );
+                return Err("only local single-raster layers support disk reload".to_owned());
             };
             let request = ReloadRequest {
                 id,

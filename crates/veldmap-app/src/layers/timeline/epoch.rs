@@ -83,6 +83,13 @@ impl TimelineEpochContent {
         }
     }
 
+    pub(in crate::layers) fn any_asset(&self, mut f: impl FnMut(&RasterAsset) -> bool) -> bool {
+        match self {
+            Self::Single { asset, .. } => f(asset),
+            Self::BandMath(bm) => bm.assets().any(f),
+        }
+    }
+
     pub(in crate::layers) fn for_each_asset(&self, mut f: impl FnMut(&RasterAsset)) {
         match self {
             Self::Single { asset, .. } => f(asset),
@@ -140,14 +147,14 @@ impl TimelineEpochContent {
     pub(in crate::layers) fn supports_scalar_diff(&self) -> bool {
         match self {
             Self::Single { asset, .. } => asset.meta().spec.format == PixelFormat::R32Float,
-            Self::BandMath(bm) => bm.style.formula.is_scalar(),
+            Self::BandMath(bm) => bm.style.formula().is_scalar(),
         }
     }
 
     pub(in crate::layers) fn supports_cross_fade(&self) -> bool {
         match self {
             Self::Single { asset, .. } => asset.meta().spec.format == PixelFormat::Rgba8UnormSrgb,
-            Self::BandMath(bm) => !bm.style.formula.is_scalar() && bm.bands.len() >= 3,
+            Self::BandMath(bm) => !bm.style.formula().is_scalar() && bm.bands.len() >= 3,
         }
     }
 }

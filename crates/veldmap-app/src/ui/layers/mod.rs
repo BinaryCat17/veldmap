@@ -310,7 +310,7 @@ fn show_unavailable_session_banner(
 
 /// Render the Layers tab contents inside the left workbench panel and return
 /// user actions.
-pub(crate) fn show_layers_tab_contents(
+pub(super) fn show_layers_tab_contents(
     ui: &mut egui::Ui,
     layers: &[LayerSummary],
     vectors: &[VectorLayerSummary],

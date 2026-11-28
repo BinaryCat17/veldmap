@@ -40,19 +40,51 @@ fn band_bounds_deg(band: usize) -> (f64, f64) {
     (south_edge, south_edge + height)
 }
 
-struct SquareOrigin {
-    zone: u32,
-    south: bool,
-    easting: f64,
-    northing: f64,
-    south_edge: f64,
-    north_edge: f64,
-    west_lon: f64,
-    east_lon: f64,
+#[derive(Clone, Copy)]
+struct GeoBounds {
     min_lat: f64,
     max_lat: f64,
     min_lon: f64,
     max_lon: f64,
+}
+
+impl GeoBounds {
+    fn contains_point(self, lat: f64, lon: f64) -> bool {
+        (self.min_lat..=self.max_lat).contains(&lat) && (self.min_lon..=self.max_lon).contains(&lon)
+    }
+
+    fn overlaps_lat_strict(self, other: Self) -> bool {
+        self.max_lat > other.min_lat && self.min_lat < other.max_lat
+    }
+
+    fn overlaps_lon_strict(self, other: Self) -> bool {
+        self.max_lon > other.min_lon && self.min_lon < other.max_lon
+    }
+
+    fn overlaps_lat_eps(self, other: Self, eps: f64) -> bool {
+        self.max_lat >= other.min_lat - eps && self.min_lat <= other.max_lat + eps
+    }
+
+    fn overlaps_lon_eps(self, other: Self, eps: f64) -> bool {
+        self.max_lon >= other.min_lon - eps && self.min_lon <= other.max_lon + eps
+    }
+
+    fn clipped_center(self, clip: Self) -> (f64, f64) {
+        let south = self.min_lat.max(clip.min_lat);
+        let north = self.max_lat.min(clip.max_lat);
+        let west = self.min_lon.max(clip.min_lon);
+        let east = self.max_lon.min(clip.max_lon);
+        ((south + north) * 0.5, (west + east) * 0.5)
+    }
+}
+
+struct SquareOrigin {
+    zone: u32,
+    system: System,
+    easting: f64,
+    northing: f64,
+    zone_band: GeoBounds,
+    square: GeoBounds,
 }
 
 /// Special UTM zone-band longitude spans `(band, zone, west_deg, east_deg)`
@@ -157,12 +189,17 @@ fn square_origin(
     // and UTM zone longitude span (rejects out-of-band rows like `37MAA` and
     // out-of-zone high-latitude columns like `37XAA`).
     let system = System::utm(zone, south);
-    let (min_lat, max_lat, min_lon, max_lon) =
-        square_geo_bounds(&system, easting, northing, SQUARE_M);
-    if max_lat <= south_edge || min_lat >= north_edge {
+    let zone_band = GeoBounds {
+        min_lat: south_edge,
+        max_lat: north_edge,
+        min_lon: west_lon,
+        max_lon: east_lon,
+    };
+    let square = square_geo_bounds(&system, easting, northing, SQUARE_M);
+    if !square.overlaps_lat_strict(zone_band) {
         return Err(MgrsError::InvalidRow(row_char as char));
     }
-    if max_lon <= west_lon || min_lon >= east_lon {
+    if !square.overlaps_lon_strict(zone_band) {
         return Err(MgrsError::InvalidColumn {
             col: col_char as char,
             zone,
@@ -171,29 +208,17 @@ fn square_origin(
 
     Ok(SquareOrigin {
         zone,
-        south,
+        system,
         easting,
         northing,
-        south_edge,
-        north_edge,
-        west_lon,
-        east_lon,
-        min_lat,
-        max_lat,
-        min_lon,
-        max_lon,
+        zone_band,
+        square,
     })
 }
 
-/// Geodetic bounding box `(min_lat, max_lat, min_lon, max_lon)` of the 4
-/// corners of a UTM square of width `side_m` rooted at southwest corner
-/// `(easting, northing)`.
-fn square_geo_bounds(
-    system: &System,
-    easting: f64,
-    northing: f64,
-    side_m: f64,
-) -> (f64, f64, f64, f64) {
+/// Geodetic bounding box of the 4 corners of a UTM square of width `side_m`
+/// rooted at southwest corner `(easting, northing)`.
+fn square_geo_bounds(system: &System, easting: f64, northing: f64, side_m: f64) -> GeoBounds {
     let mut min_lat = f64::INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
     let mut min_lon = f64::INFINITY;
@@ -210,7 +235,12 @@ fn square_geo_bounds(
         min_lon = min_lon.min(lon);
         max_lon = max_lon.max(lon);
     }
-    (min_lat, max_lat, min_lon, max_lon)
+    GeoBounds {
+        min_lat,
+        max_lat,
+        min_lon,
+        max_lon,
+    }
 }
 
 /// Parse an MGRS grid reference (for example `"37UDQ"`, `"T40WFC"`,
@@ -266,8 +296,7 @@ pub(super) fn parse_to_wgs84(input: &str) -> Result<(f64, f64, f64), MgrsError> 
     let easting = sw_e + cell_side_m * 0.5;
     let northing = sw_n + cell_side_m * 0.5;
 
-    let system = System::utm(origin.zone, origin.south);
-    let (mut lat_deg, mut lon_deg) = system.to_geodetic(easting, northing);
+    let (mut lat_deg, mut lon_deg) = origin.system.to_geodetic(easting, northing);
     if has_digits {
         // Verify that the 4-corner geodetic bounding box of the addressed
         // sub-cell overlaps the stated zone-band cell. Using the exact UTM
@@ -275,31 +304,22 @@ pub(super) fn parse_to_wgs84(input: &str) -> Result<(f64, f64, f64), MgrsError> 
         // high-latitude Norway/Svalbard zones without rejecting valid boundary
         // cells.
         const GEO_EPS_DEG: f64 = 1e-5;
-        let (min_lat, max_lat, min_lon, max_lon) =
-            square_geo_bounds(&system, sw_e, sw_n, cell_side_m);
-        if max_lat < origin.south_edge - GEO_EPS_DEG || min_lat > origin.north_edge + GEO_EPS_DEG {
+        let sub_cell = square_geo_bounds(&origin.system, sw_e, sw_n, cell_side_m);
+        if !sub_cell.overlaps_lat_eps(origin.zone_band, GEO_EPS_DEG) {
             return Err(MgrsError::InvalidRow(row as char));
         }
-        if max_lon < origin.west_lon - GEO_EPS_DEG || min_lon > origin.east_lon + GEO_EPS_DEG {
+        if !sub_cell.overlaps_lon_eps(origin.zone_band, GEO_EPS_DEG) {
             return Err(MgrsError::InvalidColumn {
                 col: col as char,
                 zone: origin.zone,
             });
         }
-    } else if !is_sentinel_tile
-        && (!(origin.south_edge..=origin.north_edge).contains(&lat_deg)
-            || !(origin.west_lon..=origin.east_lon).contains(&lon_deg))
-    {
+    } else if !is_sentinel_tile && !origin.zone_band.contains_point(lat_deg, lon_deg) {
         // Standard MGRS 5-character squares clipped by a UTM zone or band
         // boundary (for example `31N AA`): center on the portion inside the
         // requested zone-band cell. Sentinel-2 granules (`T40WFC`) keep their
         // unclipped 100 km UTM square center.
-        let clipped_south = origin.min_lat.max(origin.south_edge);
-        let clipped_north = origin.max_lat.min(origin.north_edge);
-        let clipped_west = origin.min_lon.max(origin.west_lon);
-        let clipped_east = origin.max_lon.min(origin.east_lon);
-        lat_deg = (clipped_south + clipped_north) * 0.5;
-        lon_deg = (clipped_west + clipped_east) * 0.5;
+        (lat_deg, lon_deg) = origin.square.clipped_center(origin.zone_band);
     }
     let lon_deg = unwind(0.0, lon_deg);
     let radius_deg = (cell_side_m / 111_320.0).clamp(0.002, 1.0);

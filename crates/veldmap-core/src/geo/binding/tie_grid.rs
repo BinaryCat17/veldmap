@@ -39,6 +39,57 @@ fn line_index(axis: &[f64], at: f64) -> Option<usize> {
         .map(|_| index)
 }
 
+/// Sampled pixel-space geographic tie point produced by
+/// [`TieGrid::sample_geographic_affine_pixels`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelGeoSample {
+    pub px: f64,
+    pub py: f64,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Handling of 1-pixel axes in [`TieGrid::sample_geographic_affine_pixels`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingletonAxisPolicy {
+    /// Snap tiny IEEE-754 overshoot within `1e-6°` of `±90°`/`±360°` without
+    /// pre-validating or clamping 1-pixel axes.
+    SnapBounds,
+    /// Validate outer corners with widened 1-pixel tolerances and clamp 1-pixel
+    /// axis coordinates to `±90°`/`±360°`.
+    ValidateAndClamp,
+}
+
+fn corners_within_singleton_limits(
+    pixel_affine: [f64; 6],
+    width: u32,
+    height: u32,
+    bounds: ((f64, f64), (f64, f64)),
+    eval: impl Fn(f64, f64) -> (f64, f64),
+) -> bool {
+    const EPS_DEG: f64 = 1e-6;
+    let ((px0, px1), (py0, py1)) = bounds;
+    let corners = [
+        eval(px0, py0),
+        eval(px1, py0),
+        eval(px0, py1),
+        eval(px1, py1),
+    ];
+    let lat_limit = if height > 1 {
+        90.0 + EPS_DEG
+    } else {
+        90.0 + ((pixel_affine[3].abs() + pixel_affine[4].abs()) * 0.501).clamp(EPS_DEG, 2.0)
+    };
+    let lon_limit = if width > 1 {
+        360.0 + EPS_DEG
+    } else {
+        360.0 + ((pixel_affine[0].abs() + pixel_affine[1].abs()) * 0.501).clamp(EPS_DEG, 2.0)
+    };
+    corners.iter().all(|(lat, lon)| {
+        lat.is_finite() && lon.is_finite() && lat.abs() <= lat_limit && lon.abs() <= lon_limit
+    })
+}
+
 impl TieGrid {
     /// Assemble a rectangular tie-point grid from `ties`.
     ///
@@ -297,25 +348,23 @@ impl TieGrid {
 
     /// Sample a geographic pixel-space affine transform
     /// (`lon = a[0]*i + a[1]*j + a[2]`, `lat = a[3]*i + a[4]*j + a[5]`) into
-    /// `(px, py, lat, lon)` tie points, subdividing any axis whose longitude
+    /// [`PixelGeoSample`] tie points, subdividing any axis whose longitude
     /// span exceeds `170°` so adjacent lattice samples stay `< 180°` apart and
     /// snapping tiny IEEE-754 rounding noise within `1e-6°` of `±90°`/`±360°`.
     ///
     /// When `inset_px > 0.0` on an axis with `> 1` pixel, sampling is inset to
     /// `[inset_px, dim - inset_px]` (e.g. `0.5` for `PixelIsPoint` / world
     /// files); otherwise exact outer bounds `[0.0, dim]` are sampled (e.g.
-    /// `0.0` for `PixelIsArea`). When `clamp_singleton_axis` is true, 1-pixel
-    /// axes use widened corner tolerances and clamp sampled degrees to
-    /// `±90°`/`±360°`.
+    /// `0.0` for `PixelIsArea`). `singleton_policy` controls corner validation
+    /// and clamping on 1-pixel axes.
     pub fn sample_geographic_affine_pixels(
         pixel_affine: [f64; 6],
         width: u32,
         height: u32,
         inset_px: f64,
-        clamp_singleton_axis: bool,
-    ) -> Option<Vec<(f64, f64, f64, f64)>> {
-        const EPS_DEG: f64 = 1e-6;
-
+        singleton_policy: SingletonAxisPolicy,
+    ) -> Option<Vec<PixelGeoSample>> {
+        let clamp_singleton_axis = singleton_policy == SingletonAxisPolicy::ValidateAndClamp;
         let w = f64::from(width);
         let h = f64::from(height);
         let eval = |i: f64, j: f64| {
@@ -334,32 +383,16 @@ impl TieGrid {
             (0.0, h)
         };
 
-        if clamp_singleton_axis {
-            let corners = [
-                eval(px0, py0),
-                eval(px1, py0),
-                eval(px0, py1),
-                eval(px1, py1),
-            ];
-            let lat_limit = if height > 1 {
-                90.0 + EPS_DEG
-            } else {
-                90.0 + ((pixel_affine[3].abs() + pixel_affine[4].abs()) * 0.501).clamp(EPS_DEG, 2.0)
-            };
-            let lon_limit = if width > 1 {
-                360.0 + EPS_DEG
-            } else {
-                360.0
-                    + ((pixel_affine[0].abs() + pixel_affine[1].abs()) * 0.501).clamp(EPS_DEG, 2.0)
-            };
-            if !corners.iter().all(|(lat, lon)| {
-                lat.is_finite()
-                    && lon.is_finite()
-                    && lat.abs() <= lat_limit
-                    && lon.abs() <= lon_limit
-            }) {
-                return None;
-            }
+        if clamp_singleton_axis
+            && !corners_within_singleton_limits(
+                pixel_affine,
+                width,
+                height,
+                ((px0, px1), (py0, py1)),
+                eval,
+            )
+        {
+            return None;
         }
 
         let dlon_x = (pixel_affine[0] * (px1 - px0)).abs();
@@ -402,7 +435,7 @@ impl TieGrid {
                 } else {
                     raw_lon.clamp(-360.0, 360.0)
                 };
-                samples.push((px, py, lat, lon));
+                samples.push(PixelGeoSample { px, py, lat, lon });
             }
         }
         Some(samples)
@@ -420,17 +453,22 @@ impl TieGrid {
         // `±90°` or `[0°, 360°]` stay exact (`0.0°` pixel-center error) while
         // `TieGrid::geodetic` linearly extrapolates outer half-pixel edges (and
         // clamps pole overshoot cleanly without compressing interior rows).
-        let samples =
-            Self::sample_geographic_affine_pixels(pixel_affine, width, height, 0.5, true)?;
+        let samples = Self::sample_geographic_affine_pixels(
+            pixel_affine,
+            width,
+            height,
+            0.5,
+            SingletonAxisPolicy::ValidateAndClamp,
+        )?;
         let w = f64::from(width);
         let h = f64::from(height);
         let ties: Vec<Tie> = samples
             .into_iter()
-            .map(|(px, py, lat, lon)| Tie {
-                fx: px / w,
-                fy: py / h,
-                lat,
-                lon,
+            .map(|s| Tie {
+                fx: s.px / w,
+                fy: s.py / h,
+                lat: s.lat,
+                lon: s.lon,
             })
             .collect();
         Self::new(&ties)

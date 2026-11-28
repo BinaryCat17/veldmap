@@ -37,6 +37,7 @@ pub(super) struct BandMathUniformCtx<'a> {
     pub(super) eye: DVec3,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) swipe: Option<ResolvedSwipe>,
 }
 
 /// Prepared dynamic uniform offsets for one float-band + optional `SCL` epoch.
@@ -247,7 +248,7 @@ fn float_clear_attachments(
     (attachments, n)
 }
 
-pub(super) fn begin_color_only_pass<'a>(
+pub(in crate::render) fn begin_color_only_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     label: &'static str,
     color_attachments: &[Option<wgpu::RenderPassColorAttachment<'a>>],

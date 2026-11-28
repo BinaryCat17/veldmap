@@ -198,5 +198,5 @@ impl Drop for PrefetchBudgetLease {
 }
 
 #[cfg(test)]
-#[path = "range_pool_tests.rs"]
+#[path = "pool_tests.rs"]
 mod tests;

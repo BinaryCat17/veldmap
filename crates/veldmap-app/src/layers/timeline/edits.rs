@@ -71,16 +71,7 @@ impl TimelineLayerData {
             self.compare = TimelineCompareMode::Single;
             return;
         }
-        self.compare = match self.compare {
-            TimelineCompareMode::Single => TimelineCompareMode::Single,
-            TimelineCompareMode::ScalarDiff { .. } => TimelineCompareMode::ScalarDiff {
-                ref_idx: replacement,
-            },
-            TimelineCompareMode::CrossFade { blend_t, .. } => TimelineCompareMode::CrossFade {
-                ref_idx: replacement,
-                blend_t,
-            },
-        };
+        self.compare = self.compare.with_ref_idx(replacement);
     }
 
     /// Classify the active comparison pair `(ref_a, active_b)` when both epochs
@@ -135,10 +126,10 @@ impl TimelineLayerData {
         };
         match self.ready_compare_pair() {
             Some(ReadyComparePair::ScalarDiffBandMath { epoch_a, epoch_b }) => {
-                let n = epoch_b.style.formula.required_bands().clamp(1, 3);
+                let n = epoch_b.style.formula().required_bands().clamp(1, 3);
                 ScratchDemand {
                     float_bands: (n + 1).min(4),
-                    needs_u8_mask: epoch_b.style.scl_mask_enabled
+                    needs_u8_mask: epoch_b.style.scl_mask_enabled()
                         && (epoch_a.scl.is_some() || epoch_b.scl.is_some()),
                     rgba_targets: 0,
                 }
@@ -150,7 +141,7 @@ impl TimelineLayerData {
             },
             Some(ReadyComparePair::CrossFadeBandMath { epoch_a, epoch_b }) => ScratchDemand {
                 float_bands: 3,
-                needs_u8_mask: epoch_b.style.scl_mask_enabled
+                needs_u8_mask: epoch_b.style.scl_mask_enabled()
                     && (epoch_a.scl.is_some() || epoch_b.scl.is_some()),
                 rgba_targets: 1,
             },
@@ -186,10 +177,10 @@ impl TimelineLayerData {
         let mut disabled_scl = Vec::new();
         for epoch in &mut self.epochs {
             if let Some(TimelineEpochContent::BandMath(bm)) = epoch.ready_content_mut() {
-                let was_enabled = bm.style.scl_mask_enabled;
+                let was_enabled = bm.style.scl_mask_enabled();
                 bm.style = style.clone();
                 if was_enabled
-                    && !bm.style.scl_mask_enabled
+                    && !bm.style.scl_mask_enabled()
                     && let Some(sk) = bm.disable_scl_wanted()
                 {
                     disabled_scl.push(sk);
@@ -205,7 +196,7 @@ impl TimelineLayerData {
         }
         self.band_math_style
             .as_ref()
-            .is_some_and(|s| s.formula.is_scalar())
+            .is_some_and(|s| s.formula().is_scalar())
     }
 
     pub(super) fn supports_cross_fade(&self) -> bool {
@@ -214,7 +205,7 @@ impl TimelineLayerData {
         }
         self.band_math_style
             .as_ref()
-            .is_none_or(|s| !s.formula.is_scalar())
+            .is_none_or(|s| !s.formula().is_scalar())
     }
 
     fn pick_default_ref_idx(&self) -> usize {
@@ -243,24 +234,10 @@ impl TimelineLayerData {
         // Preserve `active_idx != ref_idx` when scrubbing onto the current
         // reference epoch by swapping `ref_idx` to the previous active epoch.
         if self.compare.ref_idx() == Some(idx) {
-            self.compare = match self.compare {
-                TimelineCompareMode::Single => TimelineCompareMode::Single,
-                TimelineCompareMode::ScalarDiff { .. } => TimelineCompareMode::ScalarDiff {
-                    ref_idx: prev_active,
-                },
-                TimelineCompareMode::CrossFade { blend_t, .. } => TimelineCompareMode::CrossFade {
-                    ref_idx: prev_active,
-                    blend_t,
-                },
-            };
+            self.compare = self.compare.with_ref_idx(prev_active);
         }
         // Allow explicit scrub-to-epoch to retry a previously failed epoch.
-        if matches!(
-            self.epochs.get(idx).map(|e| &e.state),
-            Some(TimelineEpochState::Failed(_))
-        ) {
-            self.epochs[idx].state = TimelineEpochState::Unloaded;
-        }
+        let _ = self.retry_epoch(idx);
         self.touch_needed_ready();
         true
     }
@@ -294,9 +271,7 @@ impl TimelineLayerData {
             }
         }
         if changed
-            && let Some(TimelineEpochContent::Single { asset, style }) = self
-                .active_ready_content()
-                .or_else(|| self.any_ready_content())
+            && let Some(TimelineEpochContent::Single { asset, style }) = self.any_ready_content()
         {
             self.single_style = style.saved_style(asset.source().as_ref(), asset.meta().spec);
         }
@@ -370,13 +345,8 @@ impl TimelineLayerData {
             return false;
         }
         self.compare = normalized;
-        if let Some(r) = self.compare.ref_idx()
-            && matches!(
-                self.epochs.get(r).map(|e| &e.state),
-                Some(TimelineEpochState::Failed(_))
-            )
-        {
-            self.epochs[r].state = TimelineEpochState::Unloaded;
+        if let Some(r) = self.compare.ref_idx() {
+            let _ = self.retry_epoch(r);
         }
         self.touch_needed_ready();
         true

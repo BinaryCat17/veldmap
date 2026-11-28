@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::clamp_opacity;
 #[cfg(test)]
 use crate::layers::StacCogAuthMode;
-use crate::layers::{CrsOverride, LayerStyleSpec};
+use crate::layers::{CrsOverride, LayerStyleSpec, RemoteAssetPersistInfo};
 
 use super::super::wire::{SavedCrsOverride, SavedLayerStyle};
 use super::remote::SavedRemoteAssetRef;
@@ -42,12 +42,36 @@ impl Default for SavedLocalRasterEntry {
 }
 
 impl SavedLocalRasterEntry {
+    pub(super) fn from_persist(
+        path: PathBuf,
+        visible: bool,
+        opacity: f32,
+        crs_override: Option<CrsOverride>,
+        style: Option<LayerStyleSpec>,
+    ) -> Self {
+        Self {
+            path,
+            visible,
+            opacity,
+            crs_override: crs_override.as_ref().map(SavedCrsOverride::from),
+            style: style.as_ref().map(SavedLayerStyle::from),
+        }
+    }
+
     pub(crate) fn crs_override(&self) -> Option<CrsOverride> {
         self.crs_override.as_ref().map(CrsOverride::from)
     }
 
     pub(crate) fn style(&self) -> Option<LayerStyleSpec> {
         self.style.as_ref().map(LayerStyleSpec::from)
+    }
+
+    pub(super) fn sanitize(&mut self) -> bool {
+        if self.path.as_os_str().is_empty() {
+            return false;
+        }
+        self.opacity = clamp_opacity(self.opacity);
+        true
     }
 }
 
@@ -83,6 +107,24 @@ impl Default for SavedRemoteCogEntry {
 }
 
 impl SavedRemoteCogEntry {
+    pub(super) fn from_persist(
+        remote: &RemoteAssetPersistInfo,
+        title: String,
+        is_scl: bool,
+        visible: bool,
+        opacity: f32,
+        style: Option<LayerStyleSpec>,
+    ) -> Self {
+        Self {
+            remote: SavedRemoteAssetRef::from_persist(remote),
+            title,
+            is_scl,
+            visible,
+            opacity,
+            style: style.as_ref().map(SavedLayerStyle::from),
+        }
+    }
+
     pub(crate) fn url(&self) -> &str {
         self.remote.url()
     }

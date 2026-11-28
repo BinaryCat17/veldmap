@@ -22,7 +22,7 @@ pub(crate) enum WorkbenchTab {
 
 /// Format the shared `"Layers"` / `"Layers (N)"` label used in both the top
 /// toolbar and the workbench tab strip.
-pub(crate) fn format_layers_tab_label(total_layers: usize) -> String {
+pub(super) fn format_layers_tab_label(total_layers: usize) -> String {
     if total_layers > 0 {
         format!("Layers ({total_layers})")
     } else {

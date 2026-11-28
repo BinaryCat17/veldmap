@@ -261,13 +261,6 @@ impl<K: Clone + Eq + Hash, V> TileCache<K, V> {
         Some((node.key, node.value, node.byte_size))
     }
 
-    /// Remove `key` from the cache in O(1), returning `(value, byte_size)`.
-    #[cfg(test)]
-    fn remove(&mut self, key: &K) -> Option<(V, usize)> {
-        let (_, value, byte_size) = self.remove_entry(key)?;
-        Some((value, byte_size))
-    }
-
     /// Clear all entries and return them.
     pub fn clear(&mut self) -> Vec<(K, V)> {
         let mut out = Vec::with_capacity(self.index.len());

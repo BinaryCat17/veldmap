@@ -59,12 +59,12 @@ fn remove_and_clear_maintain_intrusive_links_and_carrier_misses() {
     cache.insert(k2, "b", 100).expect("k2");
     cache.insert(k3, "c", 100).expect("k3");
 
-    assert_eq!(cache.remove(&k2), Some(("b", 100)));
-    assert_eq!(cache.remove(&k3), Some(("c", 100)));
-    assert_eq!(cache.remove(&k1), Some(("a", 100)));
+    assert_eq!(cache.remove_entry(&k2), Some((k2, "b", 100)));
+    assert_eq!(cache.remove_entry(&k3), Some((k3, "c", 100)));
+    assert_eq!(cache.remove_entry(&k1), Some((k1, "a", 100)));
     assert!(cache.is_empty());
     assert_eq!(cache.total_bytes(), 0);
-    assert_eq!(cache.remove(&k1), None);
+    assert_eq!(cache.remove_entry(&k1), None);
 
     cache.insert(k1, "x", 50).expect("re-insert k1");
     cache.insert(k2, "y", 50).expect("re-insert k2");

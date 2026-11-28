@@ -75,11 +75,11 @@ fn read_json_or_default_handles_missing_and_valid_files() {
     let dir = TestTempDir::new("json");
     let path = dir.path().join("sample.json");
 
-    let missing: Sample = read_json_or_default(&path).expect("missing returns default");
+    let missing: Sample = read_json_or_default_with_backup(&path);
     assert_eq!(missing, Sample { count: 0 });
 
     write_json_durable_private(&path, &Sample { count: 42 }).expect("write json");
-    let loaded: Sample = read_json_or_default(&path).expect("read json");
+    let loaded: Sample = read_json_or_default_with_backup(&path);
     assert_eq!(loaded, Sample { count: 42 });
 
     // Corrupt JSON is backed up to `<path>.corrupt` and falls back to Default.
@@ -146,7 +146,7 @@ fn read_json_or_default_backs_up_invalid_utf8_and_rejects_oversized_or_non_regul
     let bad_utf8 = dir.path().join("bad_utf8.json");
     fs::write(&bad_utf8, [0xFF, 0xFE, 0xFD]).expect("write invalid utf8");
     assert!(matches!(
-        read_json_or_default::<Sample>(&bad_utf8),
+        read_json_limited::<Sample>(&bad_utf8, MAX_DEFAULT_JSON_BYTES),
         Err(StorageError::Json(_))
     ));
     let fallback: Sample = read_json_or_default_with_backup(&bad_utf8);
@@ -162,7 +162,7 @@ fn read_json_or_default_backs_up_invalid_utf8_and_rejects_oversized_or_non_regul
     let sub_dir = dir.path().join("not_a_file.json");
     fs::create_dir_all(&sub_dir).expect("create dir");
     assert!(matches!(
-        read_json_or_default::<Sample>(&sub_dir),
+        read_json_limited::<Sample>(&sub_dir, MAX_DEFAULT_JSON_BYTES),
         Err(StorageError::InvalidPath(_))
     ));
     let dir_fallback: Sample = read_json_or_default_with_backup(&sub_dir);
@@ -174,7 +174,7 @@ fn read_json_or_default_backs_up_invalid_utf8_and_rejects_oversized_or_non_regul
     let big = dir.path().join("big.json");
     fs::write(&big, b"{\"count\":123456}").expect("write json");
     assert!(matches!(
-        read_json_or_default_limited::<Sample>(&big, 8),
+        read_json_limited::<Sample>(&big, 8),
         Err(StorageError::FileTooLarge { limit_bytes: 8, .. })
     ));
 }

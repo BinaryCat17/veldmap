@@ -81,19 +81,19 @@ pub(crate) struct OverlayFrameCtx<'a> {
 /// `NetContext` + `veldmap-remote-io`, `StreamKey`-scoped two-lane scheduling,
 /// offloaded lossless QOI & `Lz4Raw` disk caching, and zoom-invariant CPU cursor readouts.
 pub(crate) struct OverlayManager {
-    pub(super) stack: LayerStack,
-    pub(super) next_layer_id: u64,
-    pub(super) next_relaid: u64,
-    pub(super) next_timeline_open_seq: u64,
-    pub(super) workspace_epoch: u64,
-    pub(super) workspace_cancel: CancelToken,
-    pub(super) runtime: Arc<OverlayRuntime>,
+    stack: LayerStack,
+    next_layer_id: u64,
+    next_relaid: u64,
+    next_timeline_open_seq: u64,
+    workspace_epoch: u64,
+    workspace_cancel: CancelToken,
+    runtime: Arc<OverlayRuntime>,
     remote_pool: Option<DecodePool>,
     tile_writer: Option<TileWriteWorker>,
-    pub(super) remote_opener: RemoteOpenTracker,
-    pub(super) cursor: CursorProber,
-    pub(super) io_worker: SingleThreadWorker<OverlayIoCmd, OverlayIoResult>,
-    pub(super) band_stats: BandStatsTracker,
+    remote_opener: RemoteOpenTracker,
+    cursor: CursorProber,
+    io_worker: SingleThreadWorker<OverlayIoCmd, OverlayIoResult>,
+    band_stats: BandStatsTracker,
 }
 
 impl OverlayManager {

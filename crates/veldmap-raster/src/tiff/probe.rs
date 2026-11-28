@@ -57,46 +57,78 @@ fn admit_cursor_chunk_bytes(
     ctx: &DecodeContext<'_>,
     dims: ChunkDims,
     raw_depth: u32,
-    out_bpp: u32,
+    out_bpp: Option<u32>,
 ) -> Result<u64, RasterError> {
     let chunk_cap = (ctx.budget.decoded_chunk_cache_bytes as u64).min(MAX_CURSOR_CHUNK_BYTES);
-    if out_bpp > 0 {
-        let out_bytes = u64::from(dims.data_w)
-            .saturating_mul(u64::from(dims.data_h))
-            .saturating_mul(u64::from(out_bpp));
-        if out_bytes > chunk_cap {
-            return Err(RasterError::LimitExceeded {
-                width: dims.data_w,
-                height: dims.data_h,
-                estimated_bytes: out_bytes,
-                limit_bytes: chunk_cap,
-            });
+    match out_bpp {
+        Some(bpp) => {
+            let out_bytes = u64::from(dims.data_w)
+                .saturating_mul(u64::from(dims.data_h))
+                .saturating_mul(u64::from(bpp));
+            if out_bytes > chunk_cap {
+                return Err(RasterError::LimitExceeded {
+                    width: dims.data_w,
+                    height: dims.data_h,
+                    estimated_bytes: out_bytes,
+                    limit_bytes: chunk_cap,
+                });
+            }
+            let working_bytes = chunk_working_bytes(dims.stored_w, dims.stored_h, raw_depth, bpp);
+            if working_bytes > ctx.budget.decode_working_bytes {
+                return Err(RasterError::LimitExceeded {
+                    width: dims.stored_w,
+                    height: dims.stored_h,
+                    estimated_bytes: working_bytes,
+                    limit_bytes: ctx.budget.decode_working_bytes,
+                });
+            }
+            Ok(working_bytes)
         }
-        let working_bytes = chunk_working_bytes(dims.stored_w, dims.stored_h, raw_depth, out_bpp);
-        if working_bytes > ctx.budget.decode_working_bytes {
-            return Err(RasterError::LimitExceeded {
-                width: dims.stored_w,
-                height: dims.stored_h,
-                estimated_bytes: working_bytes,
-                limit_bytes: ctx.budget.decode_working_bytes,
-            });
+        None => {
+            let raw_bytes = u64::from(dims.stored_w)
+                .saturating_mul(u64::from(dims.stored_h))
+                .saturating_mul(u64::from(raw_depth));
+            let cap = chunk_cap.min(ctx.budget.decode_working_bytes);
+            if raw_bytes > cap {
+                return Err(RasterError::LimitExceeded {
+                    width: dims.stored_w,
+                    height: dims.stored_h,
+                    estimated_bytes: raw_bytes,
+                    limit_bytes: cap,
+                });
+            }
+            Ok(raw_bytes)
         }
-        Ok(working_bytes)
-    } else {
-        let raw_bytes = u64::from(dims.stored_w)
-            .saturating_mul(u64::from(dims.stored_h))
-            .saturating_mul(u64::from(raw_depth));
-        let cap = chunk_cap.min(ctx.budget.decode_working_bytes);
-        if raw_bytes > cap {
-            return Err(RasterError::LimitExceeded {
-                width: dims.stored_w,
-                height: dims.stored_h,
-                estimated_bytes: raw_bytes,
-                limit_bytes: cap,
-            });
-        }
-        Ok(raw_bytes)
     }
+}
+
+/// Fetch a base-IFD cached chunk and extract the byte slice for the pixel at
+/// `loc`, returning `Ok(None)` when the chunk is unavailable or out of bounds.
+fn fetch_cached_pixel_bytes(
+    view: TiffSourceView<'_>,
+    spec: TileStreamSpec,
+    loc: ChunkPixelLoc,
+    raw_depth: u32,
+    get_mapping: impl FnOnce() -> Result<Option<DisplayMapping>, RasterError>,
+    ctx: &DecodeContext<'_>,
+) -> Result<Option<(Arc<DecodedChunk>, usize, usize)>, RasterError> {
+    let bpp = spec.format.bytes_per_pixel();
+    admit_cursor_chunk_bytes(ctx, loc.dims, raw_depth, Some(bpp as u32))?;
+    let Some(chunk) = fetch_base_chunk(view, spec, loc.chunk_index, get_mapping, ctx)? else {
+        return Ok(None);
+    };
+    if loc.local_x >= chunk.width || loc.local_y >= chunk.height {
+        return Ok(None);
+    }
+    let off = (loc.local_y as usize)
+        .saturating_mul(chunk.width as usize)
+        .saturating_add(loc.local_x as usize)
+        .saturating_mul(bpp);
+    let end = off.saturating_add(bpp);
+    if end > chunk.data.len() {
+        return Ok(None);
+    }
+    Ok(Some((chunk, off, end)))
 }
 
 fn scalar_sample(raw: f64, nodata: Option<f64>, scale: f64, offset: f64) -> BandSample {
@@ -130,28 +162,18 @@ pub(super) fn sample_display_rgba(
 ) -> Result<BandSample, RasterError> {
     let base = view.base_ifd();
     let loc = base.chunk_loc(px, py)?;
-    admit_cursor_chunk_bytes(ctx, loc.dims, base.raw_pixel_bytes(), 4)?;
-
-    let Some(chunk) = fetch_base_chunk(
+    let Some((chunk, off, end)) = fetch_cached_pixel_bytes(
         view,
         DISPLAY_STREAM_SPEC,
-        loc.chunk_index,
+        loc,
+        base.raw_pixel_bytes(),
         || get_mapping().map(Some),
         ctx,
     )?
     else {
         return Ok(BandSample::Unavailable);
     };
-    if loc.local_x >= chunk.width || loc.local_y >= chunk.height {
-        return Ok(BandSample::Nodata);
-    }
-    let idx = (loc.local_y as usize)
-        .saturating_mul(chunk.width as usize)
-        .saturating_add(loc.local_x as usize)
-        .saturating_mul(4);
-    let Some(px_bytes) = chunk.data.get(idx..idx + 4) else {
-        return Ok(BandSample::Nodata);
-    };
+    let px_bytes = &chunk.data[off..end];
     let rgba = [px_bytes[0], px_bytes[1], px_bytes[2], px_bytes[3]];
     Ok(if rgba[3] > 0 {
         BandSample::Rgba(rgba)
@@ -200,40 +222,26 @@ fn sample_cached_band(
     loc: ChunkPixelLoc,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
-    admit_cursor_chunk_bytes(
-        ctx,
-        loc.dims,
+    let Some((chunk, off, end)) = fetch_cached_pixel_bytes(
+        view,
+        spec,
+        loc,
         base.band_raw_pixel_bytes(),
-        spec.format.bytes_per_pixel() as u32,
-    )?;
-    let Some(chunk) = fetch_base_chunk(view, spec, loc.chunk_index, || Ok(None), ctx)? else {
+        || Ok(None),
+        ctx,
+    )?
+    else {
         return Ok(BandSample::Unavailable);
     };
-    if loc.local_x >= chunk.width || loc.local_y >= chunk.height {
-        return Ok(BandSample::Unavailable);
-    }
-    let pix_idx = (loc.local_y as usize) * (chunk.width as usize) + (loc.local_x as usize);
+    let slice = &chunk.data[off..end];
     let band_nodata = view.nodata_for_band(band_idx);
     match spec.format {
-        PixelFormat::R8Uint => {
-            let Some(&v) = chunk.data.get(pix_idx) else {
-                return Ok(BandSample::Unavailable);
-            };
-            Ok(categorical_sample(u16::from(v), band_nodata))
-        }
+        PixelFormat::R8Uint => Ok(categorical_sample(u16::from(slice[0]), band_nodata)),
         PixelFormat::R16Uint => {
-            let off = pix_idx * 2;
-            let Some(slice) = chunk.data.get(off..off + 2) else {
-                return Ok(BandSample::Unavailable);
-            };
             let v = u16::from_ne_bytes([slice[0], slice[1]]);
             Ok(categorical_sample(v, band_nodata))
         }
         PixelFormat::R32Float => {
-            let off = pix_idx * 4;
-            let Some(slice) = chunk.data.get(off..off + 4) else {
-                return Ok(BandSample::Unavailable);
-            };
             let raw = f64::from(f32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]));
             // Cached R32Float chunks already map declared nodata to `f32::NAN`,
             // so pass `nodata = None` (checking finiteness only).
@@ -251,7 +259,8 @@ fn sample_raw_f64_band(
     loc: ChunkPixelLoc,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
-    let chunk_raw_bytes = admit_cursor_chunk_bytes(ctx, loc.dims, base.band_raw_pixel_bytes(), 0)?;
+    let chunk_raw_bytes =
+        admit_cursor_chunk_bytes(ctx, loc.dims, base.band_raw_pixel_bytes(), None)?;
     let _lease = ctx
         .budget_tracker
         .reserve_blocking(chunk_raw_bytes, ctx.cancel)?;

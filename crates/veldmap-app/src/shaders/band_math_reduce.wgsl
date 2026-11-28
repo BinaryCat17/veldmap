@@ -30,23 +30,7 @@ fn fs_reduce(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
         return qnan;
     }
 
-    let a = textureLoad(band0_tex, px, 0).r;
-    if !is_finite_f32(a) {
-        return qnan;
-    }
-
-    // Mode 4: single-band scientific/SAR passthrough (`N = 1`, checked before
-    // loading `band1_tex` so the 1x1 dummy texture is never read out of bounds).
-    if params.mode == 4u {
-        return a;
-    }
-
-    let b = textureLoad(band1_tex, px, 0).r;
-    if !is_finite_f32(b) {
-        return qnan;
-    }
-
-    let res = eval_scalar_formula(params.mode, a, b);
+    let res = eval_band_scalar(params.mode, band0_tex, band1_tex, px);
     if !res.valid {
         return qnan;
     }

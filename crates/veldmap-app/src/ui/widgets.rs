@@ -12,7 +12,7 @@ use crate::colormap::{ColormapId, sample_colormap_srgb};
 
 /// Return `true` when a single-line `egui::TextEdit` was submitted by pressing
 /// `Enter`.
-pub(crate) fn submitted_with_enter(ui: &egui::Ui, resp: &egui::Response) -> bool {
+pub(super) fn submitted_with_enter(ui: &egui::Ui, resp: &egui::Response) -> bool {
     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
@@ -20,16 +20,29 @@ pub(crate) fn submitted_with_enter(ui: &egui::Ui, resp: &egui::Response) -> bool
 /// so dragging previews continuously without thrashing `session.json` and a
 /// no-op click/release without value changes never emits a spurious commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DragCommit {
+pub(super) enum DragCommit {
     None,
     Preview,
     Commit,
 }
 
+impl DragCommit {
+    /// Convert a drag state into `Some(commit_bool)` when the control either
+    /// previewed a live change (`Some(false)`) or finished committing
+    /// (`Some(true)`), returning `None` when idle.
+    pub(super) const fn into_commit(self) -> Option<bool> {
+        match self {
+            Self::None => None,
+            Self::Preview => Some(false),
+            Self::Commit => Some(true),
+        }
+    }
+}
+
 /// Track whether a drag gesture actually mutated a value before committing on
 /// release. Persists a single `bool` in `egui` temporary memory keyed by
 /// `dirty_id`.
-pub(crate) fn track_drag_commit(
+pub(super) fn track_drag_commit(
     ui: &mut egui::Ui,
     dirty_id: egui::Id,
     changed: bool,
@@ -59,7 +72,7 @@ pub(crate) fn track_drag_commit(
 
 /// Convenience wrapper over [`track_drag_commit`] for an `egui::Response`
 /// scoped to `id_salt`.
-pub(crate) fn track_response_drag_commit(
+pub(super) fn track_response_drag_commit(
     ui: &mut egui::Ui,
     id_salt: impl Hash + Debug,
     resp: &egui::Response,
@@ -75,7 +88,7 @@ pub(crate) fn track_response_drag_commit(
 }
 
 /// Paint a horizontal linear colormap gradient strip cleanly clipped to `rect`.
-pub(crate) fn paint_colormap_ramp(
+pub(super) fn paint_colormap_ramp(
     painter: &egui::Painter,
     rect: egui::Rect,
     colormap: ColormapId,
@@ -97,7 +110,7 @@ pub(crate) fn paint_colormap_ramp(
 
 /// Render a compact opacity slider returning `Some((opacity, commit))` only
 /// when the value changed or a mutating drag finished.
-pub(crate) fn show_opacity_slider(
+pub(super) fn show_opacity_slider(
     ui: &mut egui::Ui,
     id_salt: impl Hash + Debug,
     current: f32,
@@ -107,10 +120,10 @@ pub(crate) fn show_opacity_slider(
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Opacity").small());
         let resp = ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).show_value(false));
-        match track_response_drag_commit(ui, ("opacity_drag_dirty", id_salt), &resp) {
-            DragCommit::None => {}
-            DragCommit::Preview => update = Some((opacity, false)),
-            DragCommit::Commit => update = Some((opacity, true)),
+        if let Some(commit) =
+            track_response_drag_commit(ui, ("opacity_drag_dirty", id_salt), &resp).into_commit()
+        {
+            update = Some((opacity, commit));
         }
         ui.monospace(egui::RichText::new(format!("{:.0}%", opacity * 100.0)).small());
     });
@@ -119,7 +132,7 @@ pub(crate) fn show_opacity_slider(
 
 /// Paint an animated indeterminate shimmer bar while a raster overlay is
 /// loading or reloading tiles.
-pub(crate) fn paint_loading_shimmer(ui: &mut egui::Ui) {
+pub(super) fn paint_loading_shimmer(ui: &mut egui::Ui) {
     let width = ui.available_width().max(40.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 3.0), egui::Sense::hover());
     let t = ui.input(|i| i.time) as f32;

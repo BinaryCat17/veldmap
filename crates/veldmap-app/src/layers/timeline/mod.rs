@@ -6,6 +6,7 @@
 
 mod edits;
 mod epoch;
+mod lifecycle;
 mod scan;
 mod summary;
 mod types;
@@ -23,8 +24,7 @@ use super::style::{LayerStyleSpec, ScientificStyle};
 
 use epoch::TimelineEpochState;
 pub(super) use epoch::{
-    CompletedEpochOpen, LoadingEpochBuildContext, PendingEpochLoad, TimelineEpoch,
-    TimelineEpochContent,
+    LoadingEpochBuildContext, PendingEpochLoad, TimelineEpoch, TimelineEpochContent,
 };
 pub(crate) use scan::{ScannedTimelineFile, scan_dated_raster_folder};
 pub(crate) use types::{
@@ -49,6 +49,63 @@ pub(super) struct TimelineDiffStyle {
     pub(super) invert_colormap: bool,
     pub(super) stretch_min: f64,
     pub(super) stretch_max: f64,
+}
+
+fn normalize_initial_diff_range(
+    band_math_style: Option<&BandMathStyle>,
+    req_min: Option<f64>,
+    req_max: Option<f64>,
+) -> (f64, f64) {
+    let (default_min, default_max) = match band_math_style {
+        Some(s) if s.formula().is_scalar() => (-0.5, 0.5),
+        _ => (-10.0, 10.0),
+    };
+    let raw_min = req_min.filter(|v| v.is_finite()).unwrap_or(default_min);
+    let raw_max = req_max.filter(|v| v.is_finite()).unwrap_or(default_max);
+    if (raw_max - raw_min).abs() > 1e-12 {
+        if raw_min < raw_max {
+            (raw_min, raw_max)
+        } else {
+            (raw_max, raw_min)
+        }
+    } else {
+        (default_min, default_max)
+    }
+}
+
+fn normalize_initial_compare_mode(
+    len: usize,
+    band_math_style: Option<&BandMathStyle>,
+    req_compare: Option<TimelineCompareMode>,
+) -> TimelineCompareMode {
+    // Validate compare mode against known BandMath style and epoch count
+    // (for Single timelines where pixel format isn't known until open,
+    // preserve ScalarDiff/CrossFade and gate rendering/readout on ready formats).
+    if len < 2 {
+        return TimelineCompareMode::Single;
+    }
+    match req_compare.unwrap_or(TimelineCompareMode::Single) {
+        TimelineCompareMode::Single => TimelineCompareMode::Single,
+        TimelineCompareMode::ScalarDiff { ref_idx } => {
+            if band_math_style.is_some_and(|s| !s.formula().is_scalar()) {
+                TimelineCompareMode::Single
+            } else {
+                TimelineCompareMode::ScalarDiff {
+                    ref_idx: ref_idx.min(len - 1),
+                }
+            }
+        }
+        TimelineCompareMode::CrossFade { ref_idx, blend_t } => {
+            if band_math_style.is_some_and(|s| s.formula().is_scalar()) {
+                TimelineCompareMode::Single
+            } else {
+                TimelineCompareMode::CrossFade {
+                    ref_idx: ref_idx.min(len - 1),
+                    blend_t: clamp_unit_ratio(blend_t),
+                }
+            }
+        }
+    }
 }
 
 /// Data payload for `LayerKind::Timeline`.
@@ -96,62 +153,12 @@ impl TimelineLayerData {
                 req.recipe_preset
                     .map(|preset| BandMathStyle::from_preset(preset, has_scl))
             });
-        let (default_diff_min, default_diff_max) = match &band_math_style {
-            Some(s) if s.formula.is_scalar() => (-0.5, 0.5),
-            _ => (-10.0, 10.0),
-        };
-        let raw_min = req
-            .diff_stretch_min
-            .filter(|v| v.is_finite())
-            .unwrap_or(default_diff_min);
-        let raw_max = req
-            .diff_stretch_max
-            .filter(|v| v.is_finite())
-            .unwrap_or(default_diff_max);
-        let (diff_stretch_min, diff_stretch_max) = if (raw_max - raw_min).abs() > 1e-12 {
-            if raw_min < raw_max {
-                (raw_min, raw_max)
-            } else {
-                (raw_max, raw_min)
-            }
-        } else {
-            (default_diff_min, default_diff_max)
-        };
-        // Validate compare mode against known BandMath style and epoch count
-        // (for Single timelines where pixel format isn't known until open,
-        // preserve ScalarDiff/CrossFade and gate rendering/readout on ready formats).
-        let compare = if len < 2 {
-            TimelineCompareMode::Single
-        } else {
-            match req.compare.unwrap_or(TimelineCompareMode::Single) {
-                TimelineCompareMode::Single => TimelineCompareMode::Single,
-                TimelineCompareMode::ScalarDiff { ref_idx } => {
-                    if band_math_style
-                        .as_ref()
-                        .is_some_and(|s| !s.formula.is_scalar())
-                    {
-                        TimelineCompareMode::Single
-                    } else {
-                        TimelineCompareMode::ScalarDiff {
-                            ref_idx: ref_idx.min(len - 1),
-                        }
-                    }
-                }
-                TimelineCompareMode::CrossFade { ref_idx, blend_t } => {
-                    if band_math_style
-                        .as_ref()
-                        .is_some_and(|s| s.formula.is_scalar())
-                    {
-                        TimelineCompareMode::Single
-                    } else {
-                        TimelineCompareMode::CrossFade {
-                            ref_idx: ref_idx.min(len - 1),
-                            blend_t: clamp_unit_ratio(blend_t),
-                        }
-                    }
-                }
-            }
-        };
+        let (diff_stretch_min, diff_stretch_max) = normalize_initial_diff_range(
+            band_math_style.as_ref(),
+            req.diff_stretch_min,
+            req.diff_stretch_max,
+        );
+        let compare = normalize_initial_compare_mode(len, band_math_style.as_ref(), req.compare);
         let epochs = req
             .epochs
             .into_iter()
@@ -191,6 +198,15 @@ impl TimelineLayerData {
         data
     }
 
+    pub(super) fn has_any_scl_source(&self) -> bool {
+        self.epochs.iter().any(|e| {
+            matches!(
+                &e.source,
+                TimelineEpochSourceSpec::BandMath { scl: Some(_), .. }
+            )
+        })
+    }
+
     pub(super) fn active_idx(&self) -> usize {
         self.active_idx
     }
@@ -212,10 +228,6 @@ impl TimelineLayerData {
         self.band_math_style.as_ref()
     }
 
-    pub(super) fn has_band_math_style(&self) -> bool {
-        self.band_math_style.is_some()
-    }
-
     pub(super) fn epoch(&self, idx: usize) -> Option<&TimelineEpoch> {
         self.epochs.get(idx)
     }
@@ -228,154 +240,6 @@ impl TimelineLayerData {
         self.epochs
             .get_mut(idx)
             .and_then(TimelineEpoch::ready_content_mut)
-    }
-
-    /// Record all `SourceId`s and `StreamKey`s belonging to a newly opened
-    /// epoch so later LRU eviction does not prevent full cache purge on layer
-    /// removal or workspace reset.
-    fn record_opened_content(&mut self, content: &TimelineEpochContent) {
-        content.for_each_asset(|a| {
-            let src = a.source_id();
-            if !self.seen_source_ids.contains(&src) {
-                self.seen_source_ids.push(src);
-            }
-            let sk = a.meta().stream_key();
-            if !self.seen_stream_keys.contains(&sk) {
-                self.seen_stream_keys.push(sk);
-            }
-        });
-    }
-
-    fn next_use_seq(&mut self) -> u64 {
-        let seq = self.use_seq;
-        self.use_seq = self.use_seq.saturating_add(1);
-        seq
-    }
-
-    /// Cancel/evict unneeded epochs and transition any `Unloaded` needed epochs
-    /// into `Loading`, returning `(to_load, cancelled_streams)`.
-    pub(super) fn take_epochs_to_load(
-        &mut self,
-        workspace_cancel: &CancelToken,
-        mut alloc_open_seq: impl FnMut() -> u64,
-    ) -> (Vec<PendingEpochLoad>, Vec<StreamKey>) {
-        let cancelled_streams = self.trim_and_cancel_unneeded();
-        let needed = self.needed_epoch_indices();
-        let mut to_load = Vec::new();
-        for epoch_idx in needed {
-            let Some(epoch) = self.epochs.get_mut(epoch_idx) else {
-                continue;
-            };
-            if matches!(epoch.state, TimelineEpochState::Unloaded) {
-                let open_seq = alloc_open_seq();
-                let cancel = workspace_cancel.child_token();
-                epoch.state = TimelineEpochState::Loading {
-                    open_seq,
-                    cancel: cancel.clone(),
-                };
-                to_load.push(PendingEpochLoad {
-                    epoch_idx,
-                    open_seq,
-                    source: epoch.source.clone(),
-                    cancel,
-                });
-            }
-        }
-        (to_load, cancelled_streams)
-    }
-
-    /// Mark an epoch failed if `(epoch_idx, open_seq)` still matches its active
-    /// `Loading` state.
-    pub(super) fn mark_epoch_failed(
-        &mut self,
-        epoch_idx: usize,
-        open_seq: u64,
-        error: String,
-    ) -> bool {
-        let Some(epoch) = self.epochs.get_mut(epoch_idx) else {
-            return false;
-        };
-        if matches!(epoch.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq) {
-            epoch.state = TimelineEpochState::Failed(error);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Inspect style and label context for `(epoch_idx, open_seq)` if it still
-    /// matches the active `Loading` state.
-    pub(super) fn loading_epoch_build_context(
-        &self,
-        epoch_idx: usize,
-        open_seq: u64,
-    ) -> Option<LoadingEpochBuildContext> {
-        let epoch = self.epochs.get(epoch_idx)?;
-        if !matches!(epoch.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq)
-        {
-            return None;
-        }
-        Some(LoadingEpochBuildContext {
-            label: epoch.label.clone(),
-            single_style: self.single_style.clone(),
-            band_math_style: self.band_math_style.clone(),
-            recipe_preset: self.recipe_preset,
-        })
-    }
-
-    /// Commit an epoch open outcome if `(epoch_idx, open_seq)` still matches
-    /// the active `Loading` state. Returns `Some(CompletedEpochOpen)` if the
-    /// epoch state transitioned, or `None` if superseded/stale.
-    pub(super) fn complete_epoch_open(
-        &mut self,
-        epoch_idx: usize,
-        open_seq: u64,
-        outcome: Result<TimelineEpochContent, String>,
-    ) -> Option<CompletedEpochOpen> {
-        let is_matching = self.epochs.get(epoch_idx).is_some_and(
-            |e| matches!(e.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq),
-        );
-        if !is_matching {
-            return None;
-        }
-        match outcome {
-            Ok(content) => {
-                let opened_single = matches!(content, TimelineEpochContent::Single { .. });
-                if self.last_known_footprint.is_none() {
-                    self.last_known_footprint = content.footprint();
-                }
-                self.record_opened_content(&content);
-                let seq = self.next_use_seq();
-                if let Some(epoch) = self.epochs.get_mut(epoch_idx) {
-                    epoch.state = TimelineEpochState::Ready {
-                        content,
-                        last_used_seq: seq,
-                    };
-                }
-                let evicted_streams = self.trim_and_cancel_unneeded();
-                let first_ready_fly_to = if self.fly_to_on_first_ready {
-                    self.fly_to_on_first_ready = false;
-                    Some(self.footprint())
-                } else {
-                    None
-                };
-                Some(CompletedEpochOpen {
-                    opened_single,
-                    evicted_streams,
-                    first_ready_fly_to,
-                })
-            }
-            Err(err) => {
-                if let Some(epoch) = self.epochs.get_mut(epoch_idx) {
-                    epoch.state = TimelineEpochState::Failed(err);
-                }
-                Some(CompletedEpochOpen {
-                    opened_single: false,
-                    evicted_streams: Vec::new(),
-                    first_ready_fly_to: None,
-                })
-            }
-        }
     }
 
     pub(super) fn is_remote(&self) -> bool {
@@ -475,8 +339,9 @@ impl TimelineLayerData {
         self.active_ready_content()
             .and_then(TimelineEpochContent::footprint)
             .or_else(|| {
-                self.any_ready_content()
-                    .and_then(TimelineEpochContent::footprint)
+                self.epochs
+                    .iter()
+                    .find_map(|e| e.ready_content().and_then(TimelineEpochContent::footprint))
             })
             .or(self.last_known_footprint)
     }
@@ -485,8 +350,10 @@ impl TimelineLayerData {
         self.active_ready_content()
             .and_then(TimelineEpochContent::source_pixel_size_m)
             .or_else(|| {
-                self.any_ready_content()
-                    .and_then(TimelineEpochContent::source_pixel_size_m)
+                self.epochs.iter().find_map(|e| {
+                    e.ready_content()
+                        .and_then(TimelineEpochContent::source_pixel_size_m)
+                })
             })
     }
 
@@ -533,15 +400,9 @@ impl TimelineLayerData {
 
     pub(super) fn has_source(&self, source_id: SourceId) -> bool {
         self.epochs.iter().any(|epoch| {
-            let mut found = false;
-            if let Some(content) = epoch.ready_content() {
-                content.for_each_asset(|a| {
-                    if a.source_id() == source_id {
-                        found = true;
-                    }
-                });
-            }
-            found
+            epoch
+                .ready_content()
+                .is_some_and(|c| c.any_asset(|a| a.source_id() == source_id))
         })
     }
 
@@ -557,15 +418,9 @@ impl TimelineLayerData {
 
     pub(super) fn has_remote_source(&self, source_id: SourceId) -> bool {
         self.epochs.iter().any(|epoch| {
-            let mut found = false;
-            if let Some(content) = epoch.ready_content() {
-                content.for_each_asset(|a| {
-                    if a.source_id() == source_id && a.source().is_remote() {
-                        found = true;
-                    }
-                });
-            }
-            found
+            epoch.ready_content().is_some_and(|c| {
+                c.any_asset(|a| a.source_id() == source_id && a.source().is_remote())
+            })
         })
     }
 
@@ -614,91 +469,6 @@ impl TimelineLayerData {
             }
         }
         changed
-    }
-
-    pub(super) fn cancel_all_loading(&mut self) {
-        for epoch in &mut self.epochs {
-            if let TimelineEpochState::Loading { cancel, .. } = &epoch.state {
-                cancel.cancel();
-                epoch.state = TimelineEpochState::Unloaded;
-            }
-        }
-    }
-
-    /// Cancel in-flight opens for epochs no longer in `needed_epoch_indices()`
-    /// and evict oldest non-needed ready epochs above [`MAX_OPEN_TIMELINE_EPOCHS`],
-    /// returning the `StreamKey`s of unneeded ready epochs so the manager can
-    /// cancel their decode jobs (while intentionally leaving `GpuTileCache` warm).
-    fn trim_and_cancel_unneeded(&mut self) -> Vec<StreamKey> {
-        let needed = self.needed_epoch_indices();
-        let mut cancelled_streams = Vec::new();
-
-        for (idx, epoch) in self.epochs.iter_mut().enumerate() {
-            if needed.contains(&idx) {
-                continue;
-            }
-            match &mut epoch.state {
-                TimelineEpochState::Loading { cancel, .. } => {
-                    cancel.cancel();
-                    epoch.state = TimelineEpochState::Unloaded;
-                }
-                TimelineEpochState::Ready { content, .. } => {
-                    content.clear_wanted();
-                    content.for_each_asset(|a| {
-                        let sk = a.meta().stream_key();
-                        if !cancelled_streams.contains(&sk) {
-                            cancelled_streams.push(sk);
-                        }
-                    });
-                }
-                TimelineEpochState::Unloaded | TimelineEpochState::Failed(_) => {}
-            }
-        }
-
-        // Enforce bounded LRU of open epochs (never evicting needed epochs;
-        // every non-needed ready victim's streams were already recorded above).
-        loop {
-            let ready_count = self
-                .epochs
-                .iter()
-                .filter(|e| matches!(e.state, TimelineEpochState::Ready { .. }))
-                .count();
-            if ready_count <= MAX_OPEN_TIMELINE_EPOCHS {
-                break;
-            }
-            let victim = self
-                .epochs
-                .iter()
-                .enumerate()
-                .filter(|(idx, e)| {
-                    !needed.contains(idx) && matches!(e.state, TimelineEpochState::Ready { .. })
-                })
-                .min_by_key(|(_, e)| match &e.state {
-                    TimelineEpochState::Ready { last_used_seq, .. } => *last_used_seq,
-                    _ => u64::MAX,
-                })
-                .map(|(idx, _)| idx);
-            let Some(victim_idx) = victim else {
-                break;
-            };
-            self.epochs[victim_idx].state = TimelineEpochState::Unloaded;
-        }
-
-        cancelled_streams
-    }
-
-    /// Touch `last_used_seq` on all currently needed ready epochs so LRU
-    /// preserves active, ref, and adjacent epochs.
-    pub(super) fn touch_needed_ready(&mut self) {
-        let needed = self.needed_epoch_indices();
-        for idx in needed {
-            let seq = self.next_use_seq();
-            if let Some(epoch) = self.epochs.get_mut(idx)
-                && let TimelineEpochState::Ready { last_used_seq, .. } = &mut epoch.state
-            {
-                *last_used_seq = seq;
-            }
-        }
     }
 
     pub(super) fn clear_all_wanted(&mut self) {

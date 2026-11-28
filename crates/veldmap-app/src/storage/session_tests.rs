@@ -268,50 +268,57 @@ fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
     let proj_path = tmp.path().join("study.veldmap.json");
     let local_tif = tmp.path().join("scenes").join("2024-06-01.tif");
 
-    let entry = SavedLayerEntry::from_persist(OverlayPersistEntry::Timeline {
-        title: "Study Timeline".to_owned(),
-        visible: true,
-        opacity: 0.9,
-        epochs: vec![
-            TimelineEpochPersistEntry {
-                label: "2024-06-01".to_owned(),
-                date_label: "2024-06-01".to_owned(),
-                sort_key: "0:2024-06-01".to_owned(),
-                cloud_cover: Some(4.5),
-                source: TimelineEpochPersistSource::LocalSingle {
-                    path: local_tif.clone(),
-                    crs_override: None,
+    let entry = SavedLayerEntry::from_persist(OverlayPersistEntry::Timeline(Box::new(
+        crate::layers::TimelinePersistEntry {
+            title: "Study Timeline".to_owned(),
+            visible: true,
+            opacity: 0.9,
+            epochs: vec![
+                TimelineEpochPersistEntry {
+                    label: "2024-06-01".to_owned(),
+                    date_label: "2024-06-01".to_owned(),
+                    sort_key: "0:2024-06-01".to_owned(),
+                    cloud_cover: Some(4.5),
+                    source: TimelineEpochPersistSource::LocalSingle {
+                        path: local_tif.clone(),
+                        crs_override: None,
+                    },
                 },
-            },
-            TimelineEpochPersistEntry {
-                label: "2024-07-01".to_owned(),
-                date_label: "2024-07-01".to_owned(),
-                sort_key: "0:2024-07-01".to_owned(),
-                cloud_cover: Some(12.0),
-                source: TimelineEpochPersistSource::RemoteSingle {
-                    canonical_url: "https://user:pw@cdn.example/b.tif?sig=secret_sas".to_owned(),
-                    auth_mode: StacCogAuthMode::DirectCustom,
-                    external_bands: Vec::new(),
-                    is_scl: false,
-                    stac_item_href: Some("https://stac.example/items/i1?api_key=leak".to_owned()),
-                    asset_key: Some("visual".to_owned()),
+                TimelineEpochPersistEntry {
+                    label: "2024-07-01".to_owned(),
+                    date_label: "2024-07-01".to_owned(),
+                    sort_key: "0:2024-07-01".to_owned(),
+                    cloud_cover: Some(12.0),
+                    source: TimelineEpochPersistSource::RemoteSingle {
+                        remote: crate::layers::RemoteAssetPersistInfo {
+                            canonical_url: "https://user:pw@cdn.example/b.tif?sig=secret_sas"
+                                .to_owned(),
+                            auth_mode: StacCogAuthMode::DirectCustom,
+                            external_bands: Vec::new(),
+                            stac_item_href: Some(
+                                "https://stac.example/items/i1?api_key=leak".to_owned(),
+                            ),
+                            asset_key: Some("visual".to_owned()),
+                        },
+                        is_scl: false,
+                    },
                 },
+            ],
+            recipe_preset: None,
+            band_math_style: None,
+            single_style: None,
+            active_idx: 1,
+            compare: TimelineCompareMode::CrossFade {
+                ref_idx: 0,
+                blend_t: 0.4,
             },
-        ],
-        recipe_preset: None,
-        band_math_style: None,
-        single_style: None,
-        active_idx: 1,
-        compare: TimelineCompareMode::CrossFade {
-            ref_idx: 0,
-            blend_t: 0.4,
+            max_cloud_cover: Some(25.0),
+            diff_colormap: ColormapId::RdBu,
+            diff_invert_colormap: false,
+            diff_stretch_min: -0.5,
+            diff_stretch_max: 0.5,
         },
-        max_cloud_cover: Some(25.0),
-        diff_colormap: ColormapId::RdBu,
-        diff_invert_colormap: false,
-        diff_stretch_min: -0.5,
-        diff_stretch_max: 0.5,
-    });
+    )));
 
     let project = ProjectFile {
         open_layers: vec![entry],

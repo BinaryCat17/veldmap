@@ -343,6 +343,44 @@ fn sample_temporal_diff_pixel(
     }));
 }
 
+fn make_band_math_probe_inputs(
+    bm: &BandMathLayerData,
+    target: ProbeTarget,
+) -> (Vec<BandMathBandProbeSpec>, Option<BandMathBandProbeSpec>) {
+    let bands = bm
+        .bands
+        .iter()
+        .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, false))
+        .collect();
+    let scl = bm
+        .scl
+        .as_ref()
+        .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, true));
+    (bands, scl)
+}
+
+fn make_probe_decode_job(
+    ref_asset: &RasterAsset,
+    pixel: (u32, u32),
+    queued_bytes: usize,
+    cancel: CancelToken,
+    work: impl FnOnce() + Send + 'static,
+) -> DecodeJob {
+    let ref_spec = ref_asset.meta().spec;
+    DecodeJob {
+        key: DecodeJobKey::Probe {
+            source: ref_asset.source_id(),
+            band: ref_spec.band,
+            format: ref_spec.format,
+            x: pixel.0,
+            y: pixel.1,
+        },
+        queued_bytes,
+        cancel,
+        work: Box::new(work),
+    }
+}
+
 fn build_single_probe_job(
     asset: &RasterAsset,
     style: &LayerStyle,
@@ -362,20 +400,10 @@ fn build_single_probe_job(
         is_scl_palette,
         pixel,
     };
-    let job = DecodeJob {
-        key: DecodeJobKey::Probe {
-            source: asset.source_id(),
-            band: spec.band,
-            format: spec.format,
-            x: pixel.0,
-            y: pixel.1,
-        },
-        queued_bytes: 4096,
-        cancel: cancel.clone(),
-        work: Box::new(move || {
-            sample_single_pixel(&rt, job_spec, &cancel, probe_guard);
-        }),
-    };
+    let job_cancel = cancel.clone();
+    let job = make_probe_decode_job(asset, pixel, 4096, cancel, move || {
+        sample_single_pixel(&rt, job_spec, &job_cancel, probe_guard);
+    });
     (job, is_remote)
 }
 
@@ -387,39 +415,25 @@ fn build_band_math_probe_job(
     probe_guard: CursorProbeGuard,
 ) -> (DecodeJob, bool) {
     let any_remote = bm.assets().any(|a| a.source().is_remote());
-    let bands = bm
-        .bands
-        .iter()
-        .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, false))
-        .collect();
-    let scl = bm
-        .scl
-        .as_ref()
-        .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, true));
+    let (bands, scl) = make_band_math_probe_inputs(bm, target);
     let job_spec = BandMathProbeJobSpec {
-        formula: bm.style.formula,
-        formula_label: bm.style.recipe_label.clone(),
-        scl_mask_enabled: bm.style.scl_mask_enabled,
-        scl_mask_bits: bm.style.scl_mask_bits,
+        formula: bm.style.formula(),
+        formula_label: bm.style.recipe_label().to_owned(),
+        scl_mask_enabled: bm.style.scl_mask_enabled(),
+        scl_mask_bits: bm.style.scl_mask_bits(),
         bands,
         scl,
     };
-    let ref_asset = bm.reference_asset();
-    let ref_spec = ref_asset.meta().spec;
-    let job = DecodeJob {
-        key: DecodeJobKey::Probe {
-            source: ref_asset.source_id(),
-            band: ref_spec.band,
-            format: ref_spec.format,
-            x: target.pixel.0,
-            y: target.pixel.1,
+    let job_cancel = cancel.clone();
+    let job = make_probe_decode_job(
+        bm.reference_asset(),
+        target.pixel,
+        8192,
+        cancel,
+        move || {
+            sample_band_math_pixel(&rt, job_spec, &job_cancel, probe_guard);
         },
-        queued_bytes: 8192,
-        cancel: cancel.clone(),
-        work: Box::new(move || {
-            sample_band_math_pixel(&rt, job_spec, &cancel, probe_guard);
-        }),
-    };
+    );
     (job, any_remote)
 }
 
@@ -440,21 +454,52 @@ fn make_diff_epoch_probe_spec(
             )],
             scl: None,
         },
-        TimelineEpochContent::BandMath(bm) => DiffEpochProbeSpec {
-            formula: Some(bm.style.formula),
-            scl_mask_enabled: bm.style.scl_mask_enabled,
-            scl_mask_bits: bm.style.scl_mask_bits,
-            bands: bm
-                .bands
-                .iter()
-                .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, false))
-                .collect(),
-            scl: bm
-                .scl
-                .as_ref()
-                .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, true)),
-        },
+        TimelineEpochContent::BandMath(bm) => {
+            let (bands, scl) = make_band_math_probe_inputs(bm, target);
+            DiffEpochProbeSpec {
+                formula: Some(bm.style.formula()),
+                scl_mask_enabled: bm.style.scl_mask_enabled(),
+                scl_mask_bits: bm.style.scl_mask_bits(),
+                bands,
+                scl,
+            }
+        }
     }
+}
+
+fn build_temporal_diff_probe_job(
+    epoch_a: (&str, &TimelineEpochContent),
+    epoch_b: (&str, &TimelineEpochContent),
+    target: ProbeTarget,
+    cancel: CancelToken,
+    rt: Arc<OverlayRuntime>,
+    probe_guard: CursorProbeGuard,
+) -> (DecodeJob, bool) {
+    let (label_a, content_a) = epoch_a;
+    let (label_b, content_b) = epoch_b;
+    let formula_label = match content_b {
+        TimelineEpochContent::BandMath(bm) => format!("Δ{}", bm.style.recipe_label()),
+        TimelineEpochContent::Single { .. } => "Δ".to_owned(),
+    };
+    let is_remote = content_is_remote(content_a) || content_is_remote(content_b);
+    let job_spec = TemporalDiffProbeJobSpec {
+        formula_label,
+        label_a: label_a.to_owned(),
+        label_b: label_b.to_owned(),
+        epoch_a: make_diff_epoch_probe_spec(content_a, target),
+        epoch_b: make_diff_epoch_probe_spec(content_b, target),
+    };
+    let job_cancel = cancel.clone();
+    let job = make_probe_decode_job(
+        content_b.reference_asset(),
+        target.pixel,
+        12_288,
+        cancel,
+        move || {
+            sample_temporal_diff_pixel(&rt, job_spec, &job_cancel, probe_guard);
+        },
+    );
+    (job, is_remote)
 }
 
 pub(super) fn build_probe_job(
@@ -476,36 +521,13 @@ pub(super) fn build_probe_job(
             content_a,
             content_b,
             ..
-        } => {
-            let formula_label = match content_b {
-                TimelineEpochContent::BandMath(bm) => format!("Δ{}", bm.style.recipe_label),
-                TimelineEpochContent::Single { .. } => "Δ".to_owned(),
-            };
-            let ref_asset = content_b.reference_asset();
-            let ref_spec = ref_asset.meta().spec;
-            let is_remote = content_is_remote(content_a) || content_is_remote(content_b);
-            let job_spec = TemporalDiffProbeJobSpec {
-                formula_label,
-                label_a: label_a.to_owned(),
-                label_b: label_b.to_owned(),
-                epoch_a: make_diff_epoch_probe_spec(content_a, resolved.target),
-                epoch_b: make_diff_epoch_probe_spec(content_b, resolved.target),
-            };
-            let job = DecodeJob {
-                key: DecodeJobKey::Probe {
-                    source: ref_asset.source_id(),
-                    band: ref_spec.band,
-                    format: ref_spec.format,
-                    x: resolved.target.pixel.0,
-                    y: resolved.target.pixel.1,
-                },
-                queued_bytes: 12_288,
-                cancel: cancel.clone(),
-                work: Box::new(move || {
-                    sample_temporal_diff_pixel(&rt, job_spec, &cancel, probe_guard);
-                }),
-            };
-            (job, is_remote)
-        }
+        } => build_temporal_diff_probe_job(
+            (label_a, content_a),
+            (label_b, content_b),
+            resolved.target,
+            cancel,
+            rt,
+            probe_guard,
+        ),
     }
 }

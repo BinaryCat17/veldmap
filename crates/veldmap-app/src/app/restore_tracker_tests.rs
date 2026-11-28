@@ -30,13 +30,15 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
         Some(&custom_style),
     );
     let saved_remote = SavedLayerEntry::from_persist(OverlayPersistEntry::RemoteCog {
-        canonical_url: "https://example.org/s2/B08.tif".to_owned(),
+        remote: crate::layers::RemoteAssetPersistInfo {
+            canonical_url: "https://example.org/s2/B08.tif".to_owned(),
+            auth_mode: StacCogAuthMode::DirectCustom,
+            external_bands: Vec::new(),
+            stac_item_href: Some("https://stac.example.org/items/1".to_owned()),
+            asset_key: Some("nir".to_owned()),
+        },
         title: "S2 NIR".to_owned(),
-        auth_mode: StacCogAuthMode::DirectCustom,
-        external_bands: Vec::new(),
         is_scl: false,
-        stac_item_href: Some("https://stac.example.org/items/1".to_owned()),
-        asset_key: Some("nir".to_owned()),
         visible: true,
         opacity: 0.9,
         style: Some(custom_style.clone()),
@@ -48,20 +50,24 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
         bands: vec![
             BandAssetPersistEntry::Remote {
                 label: "NIR".to_owned(),
-                canonical_url: "https://example.org/b08.tif".to_owned(),
-                auth_mode: StacCogAuthMode::None,
-                external_bands: Vec::new(),
-                stac_item_href: None,
-                asset_key: Some("B08".to_owned()),
+                remote: crate::layers::RemoteAssetPersistInfo {
+                    canonical_url: "https://example.org/b08.tif".to_owned(),
+                    auth_mode: StacCogAuthMode::None,
+                    external_bands: Vec::new(),
+                    stac_item_href: None,
+                    asset_key: Some("B08".to_owned()),
+                },
                 band_index: 0,
             },
             BandAssetPersistEntry::Remote {
                 label: "Red".to_owned(),
-                canonical_url: "https://example.org/b04.tif".to_owned(),
-                auth_mode: StacCogAuthMode::None,
-                external_bands: Vec::new(),
-                stac_item_href: None,
-                asset_key: Some("B04".to_owned()),
+                remote: crate::layers::RemoteAssetPersistInfo {
+                    canonical_url: "https://example.org/b04.tif".to_owned(),
+                    auth_mode: StacCogAuthMode::None,
+                    external_bands: Vec::new(),
+                    stac_item_href: None,
+                    asset_key: Some("B04".to_owned()),
+                },
                 band_index: 0,
             },
         ],
@@ -145,7 +151,7 @@ fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order
     let e1 = SavedLayerEntry::new(PathBuf::from("/data/l1.tif"), true, 1.0, None);
     let e2 = SavedLayerEntry::new(PathBuf::from("/data/l2.tif"), true, 1.0, None);
 
-    tracker.set_pending_swipe(
+    tracker.begin_session_restore(
         Some(SavedSwipeState {
             active: true,
             split_t: 0.4,

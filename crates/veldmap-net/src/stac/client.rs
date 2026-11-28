@@ -274,6 +274,28 @@ impl StacClient {
         }
     }
 
+    /// Link cancellation tokens, validate/prepare the request via `prepare`,
+    /// execute the HTTP call, and decode the JSON body with secret redaction.
+    async fn execute_stac_json(
+        &self,
+        cancel: &CancelToken,
+        prepare: impl FnOnce() -> Result<(PreparedStacRequest, Method, Option<Vec<u8>>), StacError>,
+    ) -> Result<(Value, String), StacError> {
+        let (linked_cancel, _cancel_guard) = link_cancel_token(&self.shutdown, cancel);
+        if linked_cancel.is_cancelled() {
+            return Err(StacError::Cancelled);
+        }
+
+        let (prepared, method, body_bytes) = prepare()?;
+        let (raw, final_url) = self
+            .execute_stac_http(&prepared, method, body_bytes, &linked_cancel)
+            .await?;
+
+        let value: Value = serde_json::from_slice(&raw)
+            .map_err(|e| StacError::InvalidJson(prepared.redact(&e.to_string())))?;
+        Ok((value, final_url))
+    }
+
     /// Execute a STAC `/search` query asynchronously against `catalog`.
     pub async fn search_async(
         &self,
@@ -281,18 +303,12 @@ impl StacClient {
         query: &StacSearchQuery,
         cancel: &CancelToken,
     ) -> Result<StacSearchResult, StacError> {
-        let (linked_cancel, _cancel_guard) = link_cancel_token(&self.shutdown, cancel);
-        if linked_cancel.is_cancelled() {
-            return Err(StacError::Cancelled);
-        }
-
-        let (prepared, body_bytes) = prepare_search_request(catalog, query)?;
-        let (raw, final_url) = self
-            .execute_stac_http(&prepared, Method::POST, Some(body_bytes), &linked_cancel)
+        let (value, final_url) = self
+            .execute_stac_json(cancel, || {
+                let (prepared, body_bytes) = prepare_search_request(catalog, query)?;
+                Ok((prepared, Method::POST, Some(body_bytes)))
+            })
             .await?;
-
-        let value: Value = serde_json::from_slice(&raw)
-            .map_err(|e| StacError::InvalidJson(prepared.redact(&e.to_string())))?;
         parse_search_response(&value, &final_url)
     }
 
@@ -306,18 +322,11 @@ impl StacClient {
         next_link: &StacNextLink,
         cancel: &CancelToken,
     ) -> Result<StacSearchResult, StacError> {
-        let (linked_cancel, _cancel_guard) = link_cancel_token(&self.shutdown, cancel);
-        if linked_cancel.is_cancelled() {
-            return Err(StacError::Cancelled);
-        }
-
-        let (prepared, method, body_bytes) = prepare_next_request(catalog, prev_query, next_link)?;
-        let (raw, final_url) = self
-            .execute_stac_http(&prepared, method, body_bytes, &linked_cancel)
+        let (value, final_url) = self
+            .execute_stac_json(cancel, || {
+                prepare_next_request(catalog, prev_query, next_link)
+            })
             .await?;
-
-        let value: Value = serde_json::from_slice(&raw)
-            .map_err(|e| StacError::InvalidJson(prepared.redact(&e.to_string())))?;
         parse_search_response(&value, &final_url)
     }
 
@@ -333,18 +342,12 @@ impl StacClient {
         auth: &StacAuth,
         cancel: &CancelToken,
     ) -> Result<StacItem, StacError> {
-        let (linked_cancel, _cancel_guard) = link_cancel_token(&self.shutdown, cancel);
-        if linked_cancel.is_cancelled() {
-            return Err(StacError::Cancelled);
-        }
-
-        let prepared = prepare_request_auth(item_href, auth)?;
-        let (raw, _) = self
-            .execute_stac_http(&prepared, Method::GET, None, &linked_cancel)
+        let (value, _) = self
+            .execute_stac_json(cancel, || {
+                let prepared = prepare_request_auth(item_href, auth)?;
+                Ok((prepared, Method::GET, None))
+            })
             .await?;
-
-        let value: Value = serde_json::from_slice(&raw)
-            .map_err(|e| StacError::InvalidJson(prepared.redact(&e.to_string())))?;
         parse_single_item_response(&value)
     }
 }
@@ -405,139 +408,5 @@ fn append_search_path(endpoint: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::types::StacAuth;
-    use super::*;
-
-    #[test]
-    fn append_search_path_and_sas_preserve_query_and_fragment() {
-        assert_eq!(
-            append_search_path("https://example.org/stac/v1/?api=1#top"),
-            "https://example.org/stac/v1/search?api=1#top"
-        );
-        assert_eq!(
-            append_search_path("https://example.org/stac/v1/search?api=1"),
-            "https://example.org/stac/v1/search?api=1"
-        );
-
-        let sas = StacAuth::SasQuery("?sv=2024&sig=abc".to_owned());
-        assert_eq!(
-            sas.apply_to_url("https://blob.example/a.tif#band1"),
-            "https://blob.example/a.tif?sv=2024&sig=abc#band1"
-        );
-        assert_eq!(
-            sas.apply_to_url("https://blob.example/a.tif?x=1#band1"),
-            "https://blob.example/a.tif?x=1&sv=2024&sig=abc#band1"
-        );
-    }
-
-    #[test]
-    fn prepare_search_request_redacts_short_custom_api_key_and_sas_and_bearer() {
-        let query = StacSearchQuery {
-            bbox: Some([0.0, 0.0, 1.0, 1.0]),
-            intersects: None,
-            datetime: None,
-            max_cloud_cover: None,
-            sort_by: None,
-            limit: 10,
-        };
-
-        let api_key_cfg = StacCatalogConfig {
-            endpoint: "https://stac.example.org/v1".to_owned(),
-            collection: "sentinel-2-l2a".to_owned(),
-            auth: StacAuth::ApiKey {
-                header_name: "X-Custom-Pass".to_owned(),
-                value: "s3cr!".to_owned(),
-            },
-        };
-        let (prepared_key, _) = prepare_search_request(&api_key_cfg, &query).expect("api key");
-        assert!(prepared_key.secrets.iter().any(|s| s.raw() == "s3cr!"));
-
-        let sas_cfg = StacCatalogConfig {
-            auth: StacAuth::SasQuery("?sv=2024&sig=tok".to_owned()),
-            ..api_key_cfg.clone()
-        };
-        let (prepared_sas, _) = prepare_search_request(&sas_cfg, &query).expect("sas");
-        assert!(
-            prepared_sas
-                .secrets
-                .iter()
-                .any(|s| s.raw() == "sv=2024&sig=tok")
-        );
-
-        let bearer_cfg = StacCatalogConfig {
-            auth: StacAuth::Bearer("abc".to_owned()),
-            ..api_key_cfg
-        };
-        let (prepared_bearer, _) = prepare_search_request(&bearer_cfg, &query).expect("bearer");
-        assert!(prepared_bearer.secrets.iter().any(|s| s.raw() == "abc"));
-    }
-
-    #[test]
-    fn whitespace_only_auth_does_not_block_off_origin_next_links() {
-        let query = StacSearchQuery::default();
-        let off_origin_next = StacNextLink {
-            href: "https://cdn.other.example/v1/search?page=2".to_owned(),
-            method: StacNextMethod::Get,
-            body: None,
-            merge: false,
-        };
-
-        let empty_auths = [
-            StacAuth::None,
-            StacAuth::Bearer("   \t\n  ".to_owned()),
-            StacAuth::ApiKey {
-                header_name: "   ".to_owned(),
-                value: "secret".to_owned(),
-            },
-            StacAuth::ApiKey {
-                header_name: "x-api-key".to_owned(),
-                value: " \t ".to_owned(),
-            },
-            StacAuth::SasQuery("  ??&&  ".to_owned()),
-        ];
-
-        for auth in empty_auths {
-            assert!(
-                !auth.has_credentials(),
-                "expected empty/whitespace auth to report no credentials: {auth:?}"
-            );
-            let catalog = StacCatalogConfig {
-                endpoint: "https://stac.example.org/v1".to_owned(),
-                collection: "sentinel-2-l2a".to_owned(),
-                auth,
-            };
-            let (prepared, method, body) = prepare_next_request(&catalog, &query, &off_origin_next)
-                .expect("whitespace-only auth must not trigger off-origin next-link rejection");
-            assert_eq!(method, Method::GET);
-            assert!(body.is_none());
-            assert!(!prepared.uses_auth);
-            assert!(prepared.custom_headers.is_empty());
-        }
-
-        let active_auths = [
-            StacAuth::Bearer("tok".to_owned()),
-            StacAuth::ApiKey {
-                header_name: "x-api-key".to_owned(),
-                value: "tok".to_owned(),
-            },
-            StacAuth::SasQuery("?sig=abc".to_owned()),
-        ];
-
-        for auth in active_auths {
-            assert!(
-                auth.has_credentials(),
-                "expected active auth to report credentials: {auth:?}"
-            );
-            let catalog = StacCatalogConfig {
-                endpoint: "https://stac.example.org/v1".to_owned(),
-                collection: "sentinel-2-l2a".to_owned(),
-                auth,
-            };
-            let err = prepare_next_request(&catalog, &query, &off_origin_next)
-                .err()
-                .expect("active auth must still reject off-origin next link");
-            assert!(matches!(err, StacError::LinkRejected(_)));
-        }
-    }
-}
+#[path = "client_tests.rs"]
+mod tests;

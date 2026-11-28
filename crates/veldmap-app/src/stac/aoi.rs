@@ -109,6 +109,50 @@ fn rect_polygon_parallels(west: f64, south: f64, east: f64, north: f64, step_deg
     }
 }
 
+/// Validated, clamped `[west, south, east, north]` WGS84 bounding box.
+#[derive(Clone, Copy)]
+struct SanitizedBbox {
+    west: f64,
+    south: f64,
+    east: f64,
+    north: f64,
+}
+
+impl SanitizedBbox {
+    fn parse(bbox: [f64; 4], max_lat: f64) -> Option<Self> {
+        if !bbox.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            west: bbox[0].clamp(-180.0, 180.0),
+            south: bbox[1].min(bbox[3]).clamp(-max_lat, max_lat),
+            east: bbox[2].clamp(-180.0, 180.0),
+            north: bbox[1].max(bbox[3]).clamp(-max_lat, max_lat),
+        })
+    }
+
+    fn as_array(self) -> [f64; 4] {
+        [self.west, self.south, self.east, self.north]
+    }
+
+    fn for_each_lon_segment(self, mut emit: impl FnMut(f64, f64)) {
+        if self.west <= self.east {
+            emit(self.west, self.east);
+        } else {
+            emit(self.west, 180.0);
+            emit(-180.0, self.east);
+        }
+    }
+}
+
+fn wrap_polygons(polys: Vec<Polygon>) -> Option<GeoJsonGeometry> {
+    match polys.len() {
+        0 => None,
+        1 => polys.into_iter().next().map(GeoJsonGeometry::Polygon),
+        _ => Some(GeoJsonGeometry::MultiPolygon(polys)),
+    }
+}
+
 /// Construct a render-ready constant-latitude parallel geometry for `bbox`.
 ///
 /// - Polar caps (`[-180, south, 180, ~90]` or `[-180, ~-90, 180, north]`)
@@ -120,36 +164,30 @@ fn rect_polygon_parallels(west: f64, south: f64, east: f64, north: f64, step_deg
 /// - All other rectangles (including wide `179°..350°` spans) render as a
 ///   single parallel-sampled polygon with no interior seam.
 pub(super) fn render_geometry_from_bbox(bbox: [f64; 4]) -> Option<GeoJsonGeometry> {
-    if !bbox.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let west = bbox[0].clamp(-180.0, 180.0);
-    let east = bbox[2].clamp(-180.0, 180.0);
-    let south = bbox[1].min(bbox[3]).clamp(-89.9999, 89.9999);
-    let north = bbox[1].max(bbox[3]).clamp(-89.9999, 89.9999);
-    if (north - south) <= 1e-9 {
+    let b = SanitizedBbox::parse(bbox, 89.9999)?;
+    if (b.north - b.south) <= 1e-9 {
         return None;
     }
 
-    let is_full_lon = west <= -179.999 && east >= 179.999;
-    if is_full_lon && north >= 89.85 && south > -89.85 {
-        let eff_span = (90.0 - south).max(360.0 * south.to_radians().cos().abs());
+    let is_full_lon = b.west <= -179.999 && b.east >= 179.999;
+    if is_full_lon && b.north >= 89.85 && b.south > -89.85 {
+        let eff_span = (90.0 - b.south).max(360.0 * b.south.to_radians().cos().abs());
         let step_deg = (eff_span / 24.0).clamp(DEFAULT_VECTOR_MAX_CHORD_DEG, MAX_AOI_CHORD_DEG);
         return Some(GeoJsonGeometry::Polygon(polar_cap_circle_polygon(
-            south, true, step_deg,
+            b.south, true, step_deg,
         )));
     }
-    if is_full_lon && south <= -89.85 && north < 89.85 {
-        let eff_span = (north + 90.0).max(360.0 * north.to_radians().cos().abs());
+    if is_full_lon && b.south <= -89.85 && b.north < 89.85 {
+        let eff_span = (b.north + 90.0).max(360.0 * b.north.to_radians().cos().abs());
         let step_deg = (eff_span / 24.0).clamp(DEFAULT_VECTOR_MAX_CHORD_DEG, MAX_AOI_CHORD_DEG);
         return Some(GeoJsonGeometry::Polygon(polar_cap_circle_polygon(
-            north, false, step_deg,
+            b.north, false, step_deg,
         )));
     }
 
     let mut intervals: Vec<(f64, f64)> = Vec::with_capacity(3);
-    let push_split = |a: f64, b: f64, out: &mut Vec<(f64, f64)>| {
-        let span = b - a;
+    b.for_each_lon_segment(|a, c| {
+        let span = c - a;
         if span <= 1e-9 {
             return;
         }
@@ -157,39 +195,29 @@ pub(super) fn render_geometry_from_bbox(bbox: [f64; 4]) -> Option<GeoJsonGeometr
         // the same meridian at ±180°, avoiding interior stroke lines on wide
         // regional/continental boxes.
         if span > 350.0 {
-            let mid = 0.5 * (a + b);
-            out.push((a, mid));
-            out.push((mid, b));
+            let mid = 0.5 * (a + c);
+            intervals.push((a, mid));
+            intervals.push((mid, c));
         } else {
-            out.push((a, b));
+            intervals.push((a, c));
         }
-    };
+    });
 
-    if west <= east {
-        push_split(west, east, &mut intervals);
-    } else {
-        push_split(west, 180.0, &mut intervals);
-        push_split(-180.0, east, &mut intervals);
-    }
-
-    let total_lon_span: f64 = intervals.iter().map(|(a, b)| b - a).sum();
-    let max_cos = south
+    let total_lon_span: f64 = intervals.iter().map(|(a, c)| c - a).sum();
+    let max_cos = b
+        .south
         .to_radians()
         .cos()
         .abs()
-        .max(north.to_radians().cos().abs());
-    let eff_span = (north - south).max(total_lon_span * max_cos);
+        .max(b.north.to_radians().cos().abs());
+    let eff_span = (b.north - b.south).max(total_lon_span * max_cos);
     let step_deg = (eff_span / 24.0).clamp(DEFAULT_VECTOR_MAX_CHORD_DEG, MAX_AOI_CHORD_DEG);
     let polys: Vec<Polygon> = intervals
         .into_iter()
-        .map(|(a, b)| rect_polygon_parallels(a, south, b, north, step_deg))
+        .map(|(a, c)| rect_polygon_parallels(a, b.south, c, b.north, step_deg))
         .collect();
 
-    match polys.len() {
-        0 => None,
-        1 => polys.into_iter().next().map(GeoJsonGeometry::Polygon),
-        _ => Some(GeoJsonGeometry::MultiPolygon(polys)),
-    }
+    wrap_polygons(polys)
 }
 
 /// Construct an OGC-valid closed CCW RFC 7946 WGS84 polygon (or `MultiPolygon`
@@ -200,61 +228,38 @@ pub(super) fn render_geometry_from_bbox(bbox: [f64; 4]) -> Option<GeoJsonGeometr
 /// exported GeoJSON/WKT polygons match the rendered parallel bounds without
 /// OGC-invalid shared interior meridian edges.
 pub(super) fn polygon_geometry_from_bbox(bbox: [f64; 4]) -> Option<GeoJsonGeometry> {
-    if !bbox.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let west = bbox[0].clamp(-180.0, 180.0);
-    let east = bbox[2].clamp(-180.0, 180.0);
-    let south = bbox[1].min(bbox[3]).clamp(-89.9999, 89.9999);
-    let north = bbox[1].max(bbox[3]).clamp(-89.9999, 89.9999);
-    if (north - south) <= 1e-9 {
+    let b = SanitizedBbox::parse(bbox, 89.9999)?;
+    if (b.north - b.south) <= 1e-9 {
         return None;
     }
 
     const EXPORT_PARALLEL_STEP_DEG: f64 = 10.0;
     let mut polys: Vec<Polygon> = Vec::with_capacity(2);
-    let mut push_rect = |a: f64, b: f64| {
-        if (b - a) > 1e-9 {
+    b.for_each_lon_segment(|a, c| {
+        if (c - a) > 1e-9 {
             polys.push(rect_polygon_parallels(
                 a,
-                south,
-                b,
-                north,
+                b.south,
+                c,
+                b.north,
                 EXPORT_PARALLEL_STEP_DEG,
             ));
         }
-    };
+    });
 
-    if west <= east {
-        push_rect(west, east);
-    } else {
-        push_rect(west, 180.0);
-        push_rect(-180.0, east);
-    }
-
-    match polys.len() {
-        0 => None,
-        1 => polys.into_iter().next().map(GeoJsonGeometry::Polygon),
-        _ => Some(GeoJsonGeometry::MultiPolygon(polys)),
-    }
+    wrap_polygons(polys)
 }
 
 /// Compute a camera [`FootprintBounds`] covering a `[west, south, east, north]`
 /// RFC 7946 bbox (including `west > east` antimeridian crossings).
 pub(super) fn footprint_bounds_from_bbox(bbox: [f64; 4]) -> Option<FootprintBounds> {
-    if !bbox.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let west = bbox[0].clamp(-180.0, 180.0);
-    let east = bbox[2].clamp(-180.0, 180.0);
-    let min_lat = bbox[1].min(bbox[3]).clamp(-90.0, 90.0);
-    let max_lat = bbox[1].max(bbox[3]).clamp(-90.0, 90.0);
-    let lat = 0.5 * (min_lat + max_lat);
-    let (lon, lon_span) = if west <= east {
-        (0.5 * (west + east), east - west)
+    let b = SanitizedBbox::parse(bbox, 90.0)?;
+    let lat = 0.5 * (b.south + b.north);
+    let (lon, lon_span) = if b.west <= b.east {
+        (0.5 * (b.west + b.east), b.east - b.west)
     } else {
-        let span = (east - west) + 360.0;
-        let raw_mid = west + 0.5 * span;
+        let span = (b.east - b.west) + 360.0;
+        let raw_mid = b.west + 0.5 * span;
         let wrapped = if raw_mid > 180.0 {
             raw_mid - 360.0
         } else {
@@ -262,7 +267,7 @@ pub(super) fn footprint_bounds_from_bbox(bbox: [f64; 4]) -> Option<FootprintBoun
         };
         (wrapped, span)
     };
-    let half_lat = 0.5 * (max_lat - min_lat).abs();
+    let half_lat = 0.5 * (b.north - b.south).abs();
     let half_lon = 0.5 * lon_span.abs() * lat.to_radians().cos().abs().max(0.1);
     let radius_deg = half_lat.hypot(half_lon).max(0.01);
     Some(FootprintBounds {
@@ -367,12 +372,10 @@ impl AoiState {
         let Some(geom) = polygon_geometry_from_bbox(bbox) else {
             return false;
         };
-        let sanitized_bbox = [
-            bbox[0].clamp(-180.0, 180.0),
-            bbox[1].min(bbox[3]).clamp(-90.0, 90.0),
-            bbox[2].clamp(-180.0, 180.0),
-            bbox[1].max(bbox[3]).clamp(-90.0, 90.0),
-        ];
+        let Some(sanitized) = SanitizedBbox::parse(bbox, 90.0) else {
+            return false;
+        };
+        let sanitized_bbox = sanitized.as_array();
         let render_geom = render_geometry_from_bbox(sanitized_bbox).unwrap_or_else(|| geom.clone());
         self.preview_draw = None;
         self.query_bbox = Some(sanitized_bbox);

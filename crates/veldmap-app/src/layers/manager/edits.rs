@@ -7,7 +7,6 @@ use veldmap_core::tile::{SourceId, TileStreamSpec};
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 
 use super::super::opener::bind_frame_with_override;
-use super::super::stack::OverlayLayer;
 use super::super::timeline::TimelineCompareMode;
 use super::super::{CrsOverride, LayerId, StretchPreset};
 use super::{OverlayManager, alloc_seq};
@@ -135,62 +134,35 @@ impl OverlayManager {
         }
     }
 
-    pub(super) fn edit_single_raster_layer(
+    fn edit_single_raster_layer(
         &mut self,
         id: LayerId,
         sr_edit: SingleRasterEdit,
     ) -> OverlayMutation {
-        match sr_edit {
-            SingleRasterEdit::StretchPreset(preset) => {
-                self.mutate_layer(id, |layer| layer.set_stretch_preset(preset))
-            }
-            SingleRasterEdit::StretchRange { min, max } => {
-                self.mutate_layer(id, |layer| layer.set_stretch_range(min, max))
-            }
-            SingleRasterEdit::Colormap { colormap, invert } => {
-                self.mutate_layer(id, |layer| layer.set_colormap(colormap, invert))
-            }
-            SingleRasterEdit::CategoricalPalette(palette) => {
-                self.mutate_layer(id, |layer| layer.set_categorical_palette(palette))
-            }
-        }
+        self.mutate_layer(id, |layer| layer.apply_single_raster_edit(sr_edit))
     }
 
-    pub(super) fn edit_band_math_layer(
+    fn edit_band_math_layer(&mut self, id: LayerId, bm_edit: BandMathEdit) -> OverlayMutation {
+        let (changed, disabled_scl_streams) =
+            self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
+                layer.apply_band_math_edit(bm_edit)
+            });
+        self.finish_band_math_edit(changed, disabled_scl_streams, bm_edit)
+    }
+
+    pub(super) fn finish_band_math_edit(
         &mut self,
-        id: LayerId,
+        changed: bool,
+        disabled_scl_streams: Vec<veldmap_core::tile::StreamKey>,
         bm_edit: BandMathEdit,
     ) -> OverlayMutation {
-        match bm_edit {
-            BandMathEdit::SetStretchRange { min, max } => {
-                self.mutate_layer(id, |layer| layer.set_stretch_range(min, max))
-            }
-            BandMathEdit::SetColormap { colormap, invert } => {
-                self.mutate_layer(id, |layer| layer.set_colormap(colormap, invert))
-            }
-            BandMathEdit::SetRgbStretch { min, max, gamma } => {
-                self.mutate_layer(id, |layer| layer.set_band_math_rgb_stretch(min, max, gamma))
-            }
-            BandMathEdit::ResetStretch => {
-                self.mutate_layer(id, OverlayLayer::reset_band_math_stretch)
-            }
-            BandMathEdit::SetSclEnabled(enabled) => {
-                let (changed, disabled_scl_streams) =
-                    self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
-                        layer.set_band_math_scl_enabled(enabled)
-                    });
-                for sk in disabled_scl_streams {
-                    self.cancel_stream_if_unused(sk);
-                }
-                OverlayMutation {
-                    changed,
-                    topology_changed: changed,
-                    purge_sources: Vec::new(),
-                }
-            }
-            BandMathEdit::SetSclMaskBits(bits) => {
-                self.mutate_layer(id, |layer| layer.set_band_math_scl_mask_bits(bits))
-            }
+        for sk in disabled_scl_streams {
+            self.cancel_stream_if_unused(sk);
+        }
+        OverlayMutation {
+            changed,
+            topology_changed: changed && matches!(bm_edit, BandMathEdit::SetSclEnabled(_)),
+            purge_sources: Vec::new(),
         }
     }
 

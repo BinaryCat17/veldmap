@@ -33,36 +33,44 @@ fn apply_profile_cog_auth(
     }
 }
 
+/// Active STAC search result auth context passed into [`resolve_cog_auth`].
+pub(super) struct SearchAuthContext<'a> {
+    pub(super) uses_custom_auth: bool,
+    pub(super) catalog_endpoint: Option<&'a str>,
+    pub(super) result_auth: Option<&'a StacAuth>,
+}
+
 /// Resolve the final URL and custom HTTP headers for opening a remote COG,
 /// preventing accidental credential leaks onto public or cross-origin hosts and
 /// avoiding dual-auth errors on already-presigned URLs.
 pub(super) fn resolve_cog_auth(
     url: &str,
     mode: StacCogAuthMode,
-    result_uses_custom_auth: bool,
-    result_catalog_endpoint: Option<&str>,
-    result_auth: Option<&StacAuth>,
+    search: SearchAuthContext<'_>,
     stac_settings: &StacSettings,
 ) -> (String, Vec<(String, String)>) {
     if mode == StacCogAuthMode::None || url_has_presigned_query(url) {
         return (url.to_owned(), Vec::new());
     }
-    if mode == StacCogAuthMode::FromSearchResult && !result_uses_custom_auth {
+    if mode == StacCogAuthMode::FromSearchResult && !search.uses_custom_auth {
         return (url.to_owned(), Vec::new());
     }
 
     let (auth, origin_ep): (StacAuth, Option<&str>) = match mode {
         StacCogAuthMode::FromSearchResult => {
-            if let Some(a) = result_auth {
-                (a.clone(), result_catalog_endpoint)
+            if let Some(a) = search.result_auth {
+                (a.clone(), search.catalog_endpoint)
             } else if let Some(profile) = stac_settings
                 .profile_matching_origin(url)
                 .or_else(|| {
-                    result_catalog_endpoint.and_then(|ep| stac_settings.profile_matching_origin(ep))
+                    search
+                        .catalog_endpoint
+                        .and_then(|ep| stac_settings.profile_matching_origin(ep))
                 })
                 .or_else(|| stac_settings.active_profile())
             {
-                let ep = result_catalog_endpoint
+                let ep = search
+                    .catalog_endpoint
                     .or_else(|| profile.is_configured().then_some(profile.endpoint.as_str()));
                 (profile.to_stac_auth(), ep)
             } else {
@@ -73,7 +81,7 @@ pub(super) fn resolve_cog_auth(
             let auth = stac_settings
                 .profile_matching_origin(url)
                 .map_or_else(|| stac_settings.to_stac_auth(), StacProfile::to_stac_auth);
-            (auth, result_catalog_endpoint)
+            (auth, search.catalog_endpoint)
         }
         StacCogAuthMode::None => (StacAuth::None, None),
     };

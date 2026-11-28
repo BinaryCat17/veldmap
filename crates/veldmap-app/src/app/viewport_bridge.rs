@@ -196,6 +196,11 @@ impl ViewportPixels {
     }
 }
 
+/// Return `egui`'s current DPI scale clamped to a safe positive floor (`0.5`).
+pub(super) fn clamped_ppp(ctx: &egui::Context) -> f32 {
+    ctx.pixels_per_point().max(0.5)
+}
+
 /// Estimate physical viewport origin and dimensions from `egui::Context` during
 /// `App::ui` (where `egui_wgpu::ScreenDescriptor::size_in_pixels` is not
 /// exposed yet; `GlobePaintCallback::prepare` uses the exact framebuffer size

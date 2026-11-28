@@ -27,7 +27,9 @@ mod ycbcr;
 use std::sync::Arc;
 
 use veldmap_core::budget::MemoryBudget;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec};
+use veldmap_core::tile::{
+    BandKey, DecodedTile, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec,
+};
 
 use crate::RasterError;
 use crate::pipeline::{
@@ -332,14 +334,14 @@ impl RasterSource for TiffSource {
         )
     }
 
-    fn produce_direct(
+    fn decode_pointwise_tile(
         &self,
         spec: TileStreamSpec,
         level: u8,
-        wants: &[(u32, u32)],
+        tx: u32,
+        ty: u32,
         ctx: &DecodeContext<'_>,
-        emit: TileEmit<'_>,
-    ) -> Result<(), RasterError> {
+    ) -> Result<DecodedTile, RasterError> {
         self.validate_stream_spec(spec)?;
         let mapping = if spec.format == PixelFormat::Rgba8UnormSrgb {
             Some(self.display_mapping(ctx)?)
@@ -354,17 +356,39 @@ impl RasterSource for TiffSource {
                 budget_tracker: ctx.budget_tracker,
             },
         );
+        let wants = [(tx, ty)];
         let req = DirectRead {
             grid: &self.grid,
             base: (self.description.width, self.description.height),
             format: spec.format,
             level,
-            wants,
+            wants: &wants,
             budget: ctx.budget,
             budget_tracker: ctx.budget_tracker,
             cancel: ctx.cancel,
         };
-        direct(&mut reader, &req, emit)
+        let mut produced: Option<DecodedTile> = None;
+        direct(&mut reader, &req, &mut |_lvl, _x, _y, tw, th, bytes| {
+            let tile = DecodedTile::try_new(tw, th, spec.format, bytes)
+                .map_err(|e| RasterError::Decode(e.to_string()))?;
+            produced = Some(tile);
+            Ok(())
+        })?;
+        produced.ok_or_else(|| {
+            let scheme = self
+                .pyramid_meta(spec)
+                .map(|m| m.scheme())
+                .unwrap_or_else(|_| {
+                    let max_level = self.description.levels.len().saturating_sub(1) as u8;
+                    veldmap_core::tile::TileScheme::RasterPyramid { max_level }
+                });
+            RasterError::TileOutOfRange {
+                scheme,
+                level,
+                x: tx,
+                y: ty,
+            }
+        })
     }
 
     fn produce_pass(

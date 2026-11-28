@@ -283,6 +283,7 @@ impl DecodedTile {
 
     /// Construct a validated decoded tile carrying precomputed mip levels
     /// `1..N` (`gutter = 0`, full valid interior).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn try_with_mips(
         width: u32,
         height: u32,

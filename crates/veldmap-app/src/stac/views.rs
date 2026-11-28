@@ -328,10 +328,7 @@ fn is_surface_reflectance_level(level: &str) -> bool {
 }
 
 pub(super) fn build_item_view(item: &StacItem) -> StacItemView {
-    let short_date = item
-        .datetime
-        .as_deref()
-        .map(|dt| dt.split('T').next().unwrap_or(dt));
+    let short_date = item.datetime.as_deref().map(super::short_iso_date);
     let mut meta_parts = Vec::with_capacity(3);
     if let Some(date) = short_date {
         meta_parts.push(date.to_owned());

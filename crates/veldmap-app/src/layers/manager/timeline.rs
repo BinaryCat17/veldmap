@@ -4,12 +4,11 @@
 use super::super::asset::LayerOrigin;
 use super::super::band_math::{BandMathLayerData, BandMathPreset, BandMathStyle};
 use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster_parts};
-use super::super::remote_opener::{
-    TimelineEpochOpenPayload, TimelineEpochOpenSpec, TimelineEpochOpenedData,
-};
+use super::super::remote_opener::{TimelineEpochOpenPayload, TimelineEpochOpenedData};
 use super::super::stack::OverlayLayer;
 use super::super::timeline::{
-    LoadingEpochBuildContext, TimelineEpochContent, TimelineLayerData, TimelineOpenRequest,
+    LoadingEpochBuildContext, PendingEpochLoad, TimelineEpochContent, TimelineLayerData,
+    TimelineOpenRequest,
 };
 use super::super::{LayerId, OverlayIoEvent};
 use super::{OverlayManager, OverlayMutation, TimelineEdit, alloc_seq};
@@ -42,8 +41,16 @@ impl OverlayManager {
         edit: TimelineEdit,
     ) -> OverlayMutation {
         match edit {
-            TimelineEdit::SingleRaster(sr_edit) => self.edit_single_raster_layer(id, sr_edit),
-            TimelineEdit::BandMath(bm_edit) => self.edit_band_math_layer(id, bm_edit),
+            TimelineEdit::SingleRaster(sr_edit) => {
+                self.mutate_layer(id, |layer| layer.apply_timeline_single_raster_edit(sr_edit))
+            }
+            TimelineEdit::BandMath(bm_edit) => {
+                let (changed, disabled_scl_streams) =
+                    self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
+                        layer.apply_timeline_band_math_edit(bm_edit)
+                    });
+                self.finish_band_math_edit(changed, disabled_scl_streams, bm_edit)
+            }
             TimelineEdit::SetBlendT(blend_t) => {
                 self.mutate_timeline_style(id, |tl| tl.set_blend_t(blend_t))
             }
@@ -109,7 +116,7 @@ impl OverlayManager {
     }
 
     pub(super) fn sync_timeline_epochs(&mut self, id: LayerId) {
-        let mut to_spawn: Vec<TimelineEpochOpenSpec> = Vec::new();
+        let mut to_spawn: Vec<PendingEpochLoad> = Vec::new();
         let mut cancelled_streams = Vec::new();
         let workspace_epoch = self.workspace_epoch;
         let workspace_cancel = self.workspace_cancel.clone();
@@ -124,14 +131,7 @@ impl OverlayManager {
                     alloc_seq(&mut self.next_timeline_open_seq)
                 });
                 cancelled_streams = cancelled;
-                to_spawn.extend(pending.into_iter().map(|p| TimelineEpochOpenSpec {
-                    workspace_epoch,
-                    layer_id: id,
-                    epoch_idx: p.epoch_idx,
-                    open_seq: p.open_seq,
-                    source: p.source,
-                    cancel: p.cancel,
-                }));
+                to_spawn = pending;
             }
         }
 
@@ -139,13 +139,15 @@ impl OverlayManager {
             self.cancel_stream_if_unused(sk);
         }
 
-        for spec in to_spawn {
-            let epoch_idx = spec.epoch_idx;
-            let open_seq = spec.open_seq;
-            if let Err(err) = self
-                .remote_opener
-                .begin_open_timeline_epoch(&self.runtime, spec)
-                && let Some(layer) = self.stack.get_mut(id)
+        for load in to_spawn {
+            let epoch_idx = load.epoch_idx;
+            let open_seq = load.open_seq;
+            if let Err(err) = self.remote_opener.begin_open_timeline_epoch(
+                &self.runtime,
+                workspace_epoch,
+                id,
+                load,
+            ) && let Some(layer) = self.stack.get_mut(id)
                 && let LayerKind::Timeline(tl) = layer.kind_mut()
             {
                 let _ = tl.mark_epoch_failed(epoch_idx, open_seq, err);

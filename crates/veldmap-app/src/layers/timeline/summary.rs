@@ -1,13 +1,12 @@
 //! UI summary and persistence snapshot projections for [`TimelineLayerData`].
 
-use super::super::OverlayPersistEntry;
 use super::super::band_math::BandMathStyle;
 use super::super::summary::{build_band_math_summary, build_scientific_categorical_summaries};
+use super::super::{OverlayPersistEntry, TimelinePersistEntry};
 use super::TimelineLayerData;
 use super::epoch::{TimelineEpochContent, TimelineEpochState};
 use super::types::{
-    TimelineEpochLoadState, TimelineEpochPersistEntry, TimelineEpochSourceSpec,
-    TimelineEpochSummary, TimelineSummary,
+    TimelineEpochLoadState, TimelineEpochPersistEntry, TimelineEpochSummary, TimelineSummary,
 };
 
 impl TimelineLayerData {
@@ -17,7 +16,7 @@ impl TimelineLayerData {
         visible: bool,
         opacity: f32,
     ) -> OverlayPersistEntry {
-        OverlayPersistEntry::Timeline {
+        OverlayPersistEntry::Timeline(Box::new(TimelinePersistEntry {
             title,
             visible,
             opacity,
@@ -42,7 +41,7 @@ impl TimelineLayerData {
             diff_invert_colormap: self.diff_invert_colormap,
             diff_stretch_min: self.diff_stretch_min,
             diff_stretch_max: self.diff_stretch_max,
-        }
+        }))
     }
 
     pub(in crate::layers) fn to_summary(&self) -> TimelineSummary {
@@ -81,20 +80,11 @@ impl TimelineLayerData {
                 TimelineEpochContent::Single { .. } => None,
             });
             let (width, height) = dims.unwrap_or((0, 0));
-            let fallback_has_scl = self.epochs.iter().any(|e| {
-                matches!(
-                    &e.source,
-                    TimelineEpochSourceSpec::BandMath { scl: Some(_), .. }
-                )
-            });
-            build_band_math_summary(style, width, height, ready_bm, fallback_has_scl)
+            build_band_math_summary(style, width, height, ready_bm, self.has_any_scl_source())
         });
 
         let (scientific, categorical) = if band_math.is_none() {
-            match self
-                .active_ready_content()
-                .or_else(|| self.any_ready_content())
-            {
+            match self.any_ready_content() {
                 Some(TimelineEpochContent::Single { asset, style }) => {
                     build_scientific_categorical_summaries(asset, style)
                 }

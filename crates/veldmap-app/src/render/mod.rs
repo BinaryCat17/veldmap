@@ -95,6 +95,8 @@ pub const OVERLAY_WGSL: &str = concat!(
     include_str!("../shaders/camera_common.wgsl"),
     "\n",
     include_str!("../shaders/overlay.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
 );
 /// Embedded WGSL source for depth-less post-body scientific (`R32Float`) raster overlays.
 pub const OVERLAY_SCIENTIFIC_WGSL: &str = concat!(
@@ -107,6 +109,8 @@ pub const OVERLAY_SCIENTIFIC_WGSL: &str = concat!(
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
     include_str!("../shaders/overlay_scientific.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
 );
 /// Embedded WGSL source for depth-less post-body categorical (`R8Uint`/`R16Uint`) raster overlays.
 pub const OVERLAY_CATEGORICAL_WGSL: &str = concat!(
@@ -114,7 +118,11 @@ pub const OVERLAY_CATEGORICAL_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/palette_common.wgsl"),
     "\n",
+    include_str!("../shaders/uint_common.wgsl"),
+    "\n",
     include_str!("../shaders/overlay_categorical.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
 );
 /// Embedded WGSL source for fullscreen quiet-NaN scratch target initialization.
 pub const SCRATCH_NAN_FILL_WGSL: &str = concat!(
@@ -130,7 +138,11 @@ pub const BAND_MATH_SCRATCH_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
+    include_str!("../shaders/scratch_single_common.wgsl"),
+    "\n",
     include_str!("../shaders/band_math_scratch.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
 );
 /// Embedded WGSL source for 2..=4 attachment MRT `R32Float` Band Math scratch rasterization.
 pub const BAND_MATH_SCRATCH_MRT_WGSL: &str = concat!(
@@ -141,12 +153,20 @@ pub const BAND_MATH_SCRATCH_MRT_WGSL: &str = concat!(
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
     include_str!("../shaders/band_math_scratch_mrt.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
 );
 /// Embedded WGSL source for nearest-neighbor `R8Uint` `SCL` mask scratch rasterization.
 pub const BAND_MATH_MASK_WGSL: &str = concat!(
     include_str!("../shaders/camera_common.wgsl"),
     "\n",
+    include_str!("../shaders/uint_common.wgsl"),
+    "\n",
+    include_str!("../shaders/scratch_single_common.wgsl"),
+    "\n",
     include_str!("../shaders/band_math_mask.wgsl"),
+    "\n",
+    include_str!("../shaders/warp_vertex_common.wgsl"),
 );
 /// Embedded WGSL source for Epoch A scalar reduction in dual-epoch temporal diffing.
 pub const BAND_MATH_REDUCE_WGSL: &str = concat!(

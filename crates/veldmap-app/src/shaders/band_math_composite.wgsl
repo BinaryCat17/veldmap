@@ -111,87 +111,56 @@ fn fs_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32
         discard;
     }
 
+    var out_color: vec4<f32>;
+
     // Mode 6: Direct Display dual-epoch RGB cross-fade (`rgba0_tex` vs `rgba1_tex`).
     if params.mode == 6u {
         let c0 = load_rgba_safe(rgba0_tex, px);
         let c1 = load_rgba_safe(rgba1_tex, px);
-        let blended = cross_fade_straight(c0, c1, params.rgb_inv_range.w);
-        let alpha = blended.a * opacity;
-        if alpha <= 0.001 {
-            discard;
-        }
-        return vec4<f32>(blended.rgb, alpha);
-    }
-
-    // Mode 5: BandMath RGB dual-epoch cross-fade (`rgba0_tex` vs live Epoch B `band0..2 + mask`).
-    if params.mode == 5u {
+        out_color = cross_fade_straight(c0, c1, params.rgb_inv_range.w);
+    } else if params.mode == 5u {
+        // Mode 5: BandMath RGB dual-epoch cross-fade (`rgba0_tex` vs live Epoch B `band0..2 + mask`).
         let c0 = load_rgba_safe(rgba0_tex, px);
         let c1 = stretch_band_rgb_linear(px);
-        let blended = cross_fade_straight(c0, c1, params.rgb_inv_range.w);
-        let alpha = blended.a * opacity;
-        if alpha <= 0.001 {
-            discard;
-        }
-        return vec4<f32>(blended.rgb, alpha);
-    }
-
-    // Mode 3: 3-band physical RGB composite (also used with `blend: None` to bake Epoch A).
-    if params.mode == 3u {
-        let c = stretch_band_rgb_linear(px);
-        let alpha = c.a * opacity;
-        if alpha <= 0.001 {
-            discard;
-        }
-        return vec4<f32>(c.rgb, alpha);
-    }
-
-    if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {
-        discard;
-    }
-
-    // Scalar modes: 0 = (A-B)/(A+B), 1 = A-B, 2 = A/B, 4 = 1-band passthrough (A).
-    let a = textureLoad(band0_tex, px, 0).r;
-    if !is_finite_f32(a) {
-        discard;
-    }
-
-    var val: f32 = 0.0;
-    if params.mode == 4u {
-        val = a;
+        out_color = cross_fade_straight(c0, c1, params.rgb_inv_range.w);
+    } else if params.mode == 3u {
+        // Mode 3: 3-band physical RGB composite (also used with `blend: None` to bake Epoch A).
+        out_color = stretch_band_rgb_linear(px);
     } else {
-        let b = textureLoad(band1_tex, px, 0).r;
-        if !is_finite_f32(b) {
+        if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {
             discard;
         }
-        let res = eval_scalar_formula(params.mode, a, b);
+
+        // Scalar modes: 0 = (A-B)/(A+B), 1 = A-B, 2 = A/B, 4 = 1-band passthrough (A).
+        let res = eval_band_scalar(params.mode, band0_tex, band1_tex, px);
         if !res.valid {
             discard;
         }
-        val = res.value;
-    }
+        var val = res.value;
 
-    // Optional dual-epoch scalar diff: `formula(B, mask_B) - reduced_A`.
-    if params.diff_slot != 0u {
-        let epoch_a = load_diff_epoch_a(px, params.diff_slot);
-        if !is_finite_f32(epoch_a) {
+        // Optional dual-epoch scalar diff: `formula(B, mask_B) - reduced_A`.
+        if params.diff_slot != 0u {
+            let epoch_a = load_diff_epoch_a(px, params.diff_slot);
+            if !is_finite_f32(epoch_a) {
+                discard;
+            }
+            val = val - epoch_a;
+        }
+
+        if !is_finite_f32(val) {
             discard;
         }
-        val = val - epoch_a;
+
+        var t = clamp((val - params.stretch_min) * params.stretch_inv_range, 0.0, 1.0);
+        if params.invert_colormap != 0u {
+            t = 1.0 - t;
+        }
+        out_color = sample_palette_lut(t);
     }
 
-    if !is_finite_f32(val) {
-        discard;
-    }
-
-    var t = clamp((val - params.stretch_min) * params.stretch_inv_range, 0.0, 1.0);
-    if params.invert_colormap != 0u {
-        t = 1.0 - t;
-    }
-
-    let lut_color = sample_palette_lut(t);
-    let alpha = lut_color.a * opacity;
+    let alpha = out_color.a * opacity;
     if alpha <= 0.001 {
         discard;
     }
-    return vec4<f32>(lut_color.rgb, alpha);
+    return vec4<f32>(out_color.rgb, alpha);
 }

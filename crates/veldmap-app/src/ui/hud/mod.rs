@@ -278,14 +278,7 @@ pub(crate) fn paint_colorbar(
     paint_hud_card(painter, box_rect);
 
     let pad_x = 8.0;
-    let unit_suffix = if info.log10_db {
-        " [dB]".to_owned()
-    } else if let Some(ref u) = info.units {
-        format!(" [{u}]")
-    } else {
-        String::new()
-    };
-    let header = format!("{}{unit_suffix}", info.title);
+    let header = info.header_text();
     let galley = painter.layout_no_wrap(header, egui::FontId::proportional(10.5), HUD_INK_PRIMARY);
     painter.with_clip_rect(box_rect.shrink(4.0)).galley(
         egui::pos2(box_rect.left() + pad_x, box_rect.top() + 5.0),
@@ -335,6 +328,27 @@ pub(crate) fn paint_colorbar(
 
 /// Globe secondary-click context menu allowing the user to copy cursor or
 /// camera-center coordinates as signed DD, DMS, or MGRS.
+fn show_coord_copy_section(
+    ui: &mut egui::Ui,
+    heading: &str,
+    (lat, lon): (f64, f64),
+    buttons: [(&str, &'static str); 3],
+    copied_choice: &mut Option<(&'static str, String)>,
+) {
+    ui.label(egui::RichText::new(heading).strong().small());
+    let formatters: [fn(f64, f64) -> String; 3] = [
+        format::format_signed_dd,
+        format::format_dms,
+        format::format_mgrs_copy,
+    ];
+    for ((btn_label, copy_label), fmt_fn) in buttons.into_iter().zip(formatters) {
+        if ui.button(btn_label).clicked() {
+            *copied_choice = Some((copy_label, fmt_fn(lat, lon)));
+            ui.close();
+        }
+    }
+}
+
 pub(crate) fn show_coord_context_menu(
     response: &egui::Response,
     open_command: Option<egui::SetOpenCommand>,
@@ -347,50 +361,31 @@ pub(crate) fn show_coord_context_menu(
         .at_pointer_fixed()
         .open_memory(open_command)
         .show(|ui| {
-            if let Some((lat, lon)) = cursor_geo {
-                ui.label(
-                    egui::RichText::new("Copy Cursor Coordinates")
-                        .strong()
-                        .small(),
+            if let Some(pt) = cursor_geo {
+                show_coord_copy_section(
+                    ui,
+                    "Copy Cursor Coordinates",
+                    pt,
+                    [
+                        ("Decimal Degrees (DD)", "Cursor DD"),
+                        ("Degrees Minutes Seconds (DMS)", "Cursor DMS"),
+                        ("MGRS", "Cursor MGRS"),
+                    ],
+                    &mut copied_choice,
                 );
-                if ui.button("Decimal Degrees (DD)").clicked() {
-                    copied_choice = Some(("Cursor DD", format::format_signed_dd(lat, lon)));
-                    ui.close();
-                }
-                if ui.button("Degrees Minutes Seconds (DMS)").clicked() {
-                    copied_choice = Some(("Cursor DMS", format::format_dms(lat, lon)));
-                    ui.close();
-                }
-                if ui.button("MGRS").clicked() {
-                    copied_choice = Some(("Cursor MGRS", format::format_mgrs_copy(lat, lon)));
-                    ui.close();
-                }
                 ui.separator();
             }
-            ui.label(
-                egui::RichText::new("Copy Center Coordinates")
-                    .strong()
-                    .small(),
+            show_coord_copy_section(
+                ui,
+                "Copy Center Coordinates",
+                center_geo,
+                [
+                    ("Center DD", "Center DD"),
+                    ("Center DMS", "Center DMS"),
+                    ("Center MGRS", "Center MGRS"),
+                ],
+                &mut copied_choice,
             );
-            if ui.button("Center DD").clicked() {
-                copied_choice = Some((
-                    "Center DD",
-                    format::format_signed_dd(center_geo.0, center_geo.1),
-                ));
-                ui.close();
-            }
-            if ui.button("Center DMS").clicked() {
-                copied_choice =
-                    Some(("Center DMS", format::format_dms(center_geo.0, center_geo.1)));
-                ui.close();
-            }
-            if ui.button("Center MGRS").clicked() {
-                copied_choice = Some((
-                    "Center MGRS",
-                    format::format_mgrs_copy(center_geo.0, center_geo.1),
-                ));
-                ui.close();
-            }
         });
     copied_choice
 }

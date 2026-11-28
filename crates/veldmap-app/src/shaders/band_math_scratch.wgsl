@@ -7,59 +7,28 @@
 // fragments so uncovered pixels keep their quiet-NaN sentinel while valid
 // `0.0` reflectance is preserved intact.
 
-struct ScratchSinglePatchUniform {
-    offset_eye: vec3<f32>,
-    scale: f32,
-    uv_rect: vec4<f32>,
-    offset: f32,
-    mip_count: u32,
-    has_nodata: u32,
-    nodata_value: u32,
-};
-
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
-@group(1) @binding(0) var<uniform> patch_u: ScratchSinglePatchUniform;
+@group(1) @binding(0) var<uniform> tile: ScratchSinglePatchUniform;
 @group(2) @binding(0) var tile_tex: texture_2d<f32>;
 
-struct VertexIn {
-    @location(0) rel_pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-};
-
-struct VertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_rel: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(in: VertexIn) -> VertexOut {
-    let world_rel = patch_u.offset_eye + in.rel_pos;
-    var out: VertexOut;
-    out.clip_pos = camera.view_proj * vec4<f32>(world_rel, 1.0);
-    out.world_rel = world_rel;
-    out.normal = in.normal;
-    out.uv = patch_u.uv_rect.xy + in.uv * patch_u.uv_rect.zw;
-    return out;
-}
-
 @fragment
-fn fs_band_single(in: VertexOut) -> @location(0) f32 {
-    let duv_dx = dpdx(in.uv);
-    let duv_dy = dpdy(in.uv);
+fn fs_band_single(in: VsOut) -> @location(0) f32 {
+    // Evaluate UV scaling and derivatives in uniform control flow strictly
+    // BEFORE horizon discard.
+    let sample_uv = tile.uv_rect.xy + in.uv * tile.uv_rect.zw;
+    let duv_dx = dpdx(sample_uv);
+    let duv_dy = dpdy(sample_uv);
 
-    if dot(in.normal, -in.world_rel) <= 0.0 {
+    if dot(in.normal, -in.world) <= 0.0 {
         discard;
     }
 
-    let sample = sample_trilinear_r32f(tile_tex, in.uv, duv_dx, duv_dy, patch_u.mip_count);
+    let sample = sample_trilinear_r32f(tile_tex, sample_uv, duv_dx, duv_dy, tile.mip_count);
     if sample.y < 0.5 {
         discard;
     }
 
-    let physical = fma(sample.x, patch_u.scale, patch_u.offset);
+    let physical = fma(sample.x, tile.scale, tile.offset);
     if !is_finite_f32(physical) {
         discard;
     }

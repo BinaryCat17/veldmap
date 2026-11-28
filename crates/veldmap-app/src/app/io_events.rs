@@ -212,8 +212,7 @@ impl VeldmapApp {
                         {
                             self.scene.mutate_stac(|s| s.set_error(msg));
                         } else {
-                            self.panels.layers.push_error(msg);
-                            self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.report_layer_error(msg);
                         }
                     }
                 }

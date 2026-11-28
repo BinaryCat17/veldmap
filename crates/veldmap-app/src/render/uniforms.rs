@@ -328,6 +328,12 @@ pub(super) enum UniformSlot {
     BandMathReduce = 8,
 }
 
+struct UniformSlotSpec {
+    layout_label: &'static str,
+    bind_group_label: &'static str,
+    binding_size: usize,
+}
+
 impl UniformSlot {
     pub(super) const ALL: [Self; UNIFORM_SLOT_COUNT] = [
         Self::Tile,
@@ -345,46 +351,66 @@ impl UniformSlot {
         self as usize
     }
 
-    pub(super) const fn layout_label(self) -> &'static str {
+    const fn spec(self) -> UniformSlotSpec {
         match self {
-            Self::Tile => "globe per-tile dynamic uniform layout",
-            Self::Overlay => "overlay patch dynamic uniform layout",
-            Self::Scientific => "scientific overlay patch dynamic uniform layout",
-            Self::Categorical => "categorical overlay patch dynamic uniform layout",
-            Self::Vector => "vector dynamic uniform layout",
-            Self::ScratchSingle => "scratch single-band patch dynamic uniform layout",
-            Self::ScratchMrt => "scratch MRT patch dynamic uniform layout",
-            Self::BandMathComposite => "band-math composite dynamic uniform layout",
-            Self::BandMathReduce => "band-math reduce dynamic uniform layout",
+            Self::Tile => UniformSlotSpec {
+                layout_label: "globe per-tile dynamic uniform layout",
+                bind_group_label: "arena tile dynamic uniform bind group",
+                binding_size: std::mem::size_of::<TileUniform>(),
+            },
+            Self::Overlay => UniformSlotSpec {
+                layout_label: "overlay patch dynamic uniform layout",
+                bind_group_label: "arena overlay dynamic uniform bind group",
+                binding_size: std::mem::size_of::<OverlayPatchUniform>(),
+            },
+            Self::Scientific => UniformSlotSpec {
+                layout_label: "scientific overlay patch dynamic uniform layout",
+                bind_group_label: "arena scientific overlay dynamic uniform bind group",
+                binding_size: std::mem::size_of::<ScientificPatchUniform>(),
+            },
+            Self::Categorical => UniformSlotSpec {
+                layout_label: "categorical overlay patch dynamic uniform layout",
+                bind_group_label: "arena categorical overlay dynamic uniform bind group",
+                binding_size: std::mem::size_of::<CategoricalPatchUniform>(),
+            },
+            Self::Vector => UniformSlotSpec {
+                layout_label: "vector dynamic uniform layout",
+                bind_group_label: "arena vector dynamic uniform bind group",
+                binding_size: std::mem::size_of::<VectorUniform>(),
+            },
+            Self::ScratchSingle => UniformSlotSpec {
+                layout_label: "scratch single-band patch dynamic uniform layout",
+                bind_group_label: "arena scratch single-band dynamic uniform bind group",
+                binding_size: std::mem::size_of::<ScratchSinglePatchUniform>(),
+            },
+            Self::ScratchMrt => UniformSlotSpec {
+                layout_label: "scratch MRT patch dynamic uniform layout",
+                bind_group_label: "arena scratch MRT dynamic uniform bind group",
+                binding_size: std::mem::size_of::<ScratchMrtPatchUniform>(),
+            },
+            Self::BandMathComposite => UniformSlotSpec {
+                layout_label: "band-math composite dynamic uniform layout",
+                bind_group_label: "arena band-math composite dynamic uniform bind group",
+                binding_size: std::mem::size_of::<BandMathCompositeUniform>(),
+            },
+            Self::BandMathReduce => UniformSlotSpec {
+                layout_label: "band-math reduce dynamic uniform layout",
+                bind_group_label: "arena band-math reduce dynamic uniform bind group",
+                binding_size: std::mem::size_of::<BandMathReduceUniform>(),
+            },
         }
+    }
+
+    pub(super) const fn layout_label(self) -> &'static str {
+        self.spec().layout_label
     }
 
     const fn bind_group_label(self) -> &'static str {
-        match self {
-            Self::Tile => "arena tile dynamic uniform bind group",
-            Self::Overlay => "arena overlay dynamic uniform bind group",
-            Self::Scientific => "arena scientific overlay dynamic uniform bind group",
-            Self::Categorical => "arena categorical overlay dynamic uniform bind group",
-            Self::Vector => "arena vector dynamic uniform bind group",
-            Self::ScratchSingle => "arena scratch single-band dynamic uniform bind group",
-            Self::ScratchMrt => "arena scratch MRT dynamic uniform bind group",
-            Self::BandMathComposite => "arena band-math composite dynamic uniform bind group",
-            Self::BandMathReduce => "arena band-math reduce dynamic uniform bind group",
-        }
+        self.spec().bind_group_label
     }
 
     pub(super) const fn binding_size(self) -> usize {
-        match self {
-            Self::Tile => std::mem::size_of::<TileUniform>(),
-            Self::Overlay => std::mem::size_of::<OverlayPatchUniform>(),
-            Self::Scientific => std::mem::size_of::<ScientificPatchUniform>(),
-            Self::Categorical => std::mem::size_of::<CategoricalPatchUniform>(),
-            Self::Vector => std::mem::size_of::<VectorUniform>(),
-            Self::ScratchSingle => std::mem::size_of::<ScratchSinglePatchUniform>(),
-            Self::ScratchMrt => std::mem::size_of::<ScratchMrtPatchUniform>(),
-            Self::BandMathComposite => std::mem::size_of::<BandMathCompositeUniform>(),
-            Self::BandMathReduce => std::mem::size_of::<BandMathReduceUniform>(),
-        }
+        self.spec().binding_size
     }
 }
 

@@ -178,6 +178,27 @@ fn create_scratch_view(
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
+fn create_texture_views_bind_group(
+    device: &wgpu::Device,
+    label: &'static str,
+    layout: &wgpu::BindGroupLayout,
+    views: &[&wgpu::TextureView],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = views
+        .iter()
+        .enumerate()
+        .map(|(binding, view)| wgpu::BindGroupEntry {
+            binding: binding as u32,
+            resource: wgpu::BindingResource::TextureView(view),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
+
 impl ScratchTargetPool {
     pub(super) fn new(
         device: &wgpu::Device,
@@ -225,20 +246,12 @@ impl ScratchTargetPool {
             wgpu::TextureFormat::Rgba8UnormSrgb,
             &[0, 0, 0, 0],
         );
-        let dummy_rgba_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scratch dummy rgba bind group (@group(3))"),
-            layout: &pipelines.rgba_scratch_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&dummy_rgba_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&dummy_rgba_view),
-                },
-            ],
-        });
+        let dummy_rgba_bind_group = create_texture_views_bind_group(
+            device,
+            "scratch dummy rgba bind group (@group(3))",
+            &pipelines.rgba_scratch_layout,
+            &[&dummy_rgba_view, &dummy_rgba_view],
+        );
 
         Self {
             _nan_clear_buffer: nan_clear_buffer,
@@ -278,6 +291,28 @@ impl ScratchTargetPool {
             return;
         }
 
+        let normalized = ScratchDemand {
+            float_bands,
+            needs_u8_mask: needs_mask,
+            rgba_targets,
+        };
+        self.allocated =
+            Some(self.build_allocated_scratch(device, pipelines, width, height, normalized));
+    }
+
+    fn build_allocated_scratch(
+        &self,
+        device: &wgpu::Device,
+        pipelines: &BandMathPipelines,
+        width: u32,
+        height: u32,
+        demand: ScratchDemand,
+    ) -> AllocatedScratch {
+        let ScratchDemand {
+            float_bands,
+            needs_u8_mask: needs_mask,
+            rgba_targets,
+        } = demand;
         let size = wgpu::Extent3d {
             width,
             height,
@@ -315,54 +350,37 @@ impl ScratchTargetPool {
             float_views.get(idx).unwrap_or(&self.dummy_float_view)
         };
         let mask_binding = mask_view.as_ref().unwrap_or(&self.dummy_mask_view);
-        let composite_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("band-math composite scratch textures bind group"),
-            layout: &pipelines.composite_scratch_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view_for(0)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(view_for(1)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(view_for(2)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(view_for(3)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(mask_binding),
-                },
+        let composite_bind_group = create_texture_views_bind_group(
+            device,
+            "band-math composite scratch textures bind group",
+            &pipelines.composite_scratch_layout,
+            &[
+                view_for(0),
+                view_for(1),
+                view_for(2),
+                view_for(3),
+                mask_binding,
             ],
-        });
+        );
 
         let rgba_for = |idx: usize| -> &wgpu::TextureView {
             rgba_views.get(idx).unwrap_or(&self.dummy_rgba_view)
         };
-        let rgba_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scratch rgba bind group (@group(3))"),
-            layout: &pipelines.rgba_scratch_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(rgba_for(0)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(rgba_for(1)),
-                },
-            ],
-        });
+        let rgba_bind_group = create_texture_views_bind_group(
+            device,
+            "scratch rgba bind group (@group(3))",
+            &pipelines.rgba_scratch_layout,
+            &[rgba_for(0), rgba_for(1)],
+        );
 
         // Build non-overlapping reduce bind groups for `N = 1, 2, 3` whenever
         // `float_bands >= N + 1`: bind ONLY `float_views[0..N]` + `mask`, NEVER
         // `float_views[N]` (which serves as the reduce render target).
+        let reduce_labels = [
+            "band-math reduce non-overlapping bind group (N=1)",
+            "band-math reduce non-overlapping bind group (N=2)",
+            "band-math reduce non-overlapping bind group (N=3)",
+        ];
         let reduce_bind_groups: [Option<wgpu::BindGroup>; 3] = std::array::from_fn(|idx| {
             let n = idx + 1;
             if float_bands <= n {
@@ -375,35 +393,15 @@ impl ScratchTargetPool {
                     &self.dummy_float_view
                 }
             };
-            Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(match n {
-                    1 => "band-math reduce non-overlapping bind group (N=1)",
-                    2 => "band-math reduce non-overlapping bind group (N=2)",
-                    _ => "band-math reduce non-overlapping bind group (N=3)",
-                }),
-                layout: &pipelines.reduce_scratch_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(r_view(0)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(r_view(1)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(r_view(2)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(mask_binding),
-                    },
-                ],
-            }))
+            Some(create_texture_views_bind_group(
+                device,
+                reduce_labels[idx],
+                &pipelines.reduce_scratch_layout,
+                &[r_view(0), r_view(1), r_view(2), mask_binding],
+            ))
         });
 
-        self.allocated = Some(AllocatedScratch {
+        AllocatedScratch {
             width,
             height,
             float_views,
@@ -412,7 +410,7 @@ impl ScratchTargetPool {
             composite_bind_group,
             rgba_bind_group,
             reduce_bind_groups,
-        });
+        }
     }
 
     pub(super) fn release(&mut self) {

@@ -8,6 +8,8 @@
 
 mod aoi;
 mod auth;
+mod pagination;
+mod requests;
 mod session;
 mod timeline;
 mod types;
@@ -29,6 +31,11 @@ pub(crate) use auth::{
 pub(crate) use session::StacSession;
 pub(crate) use timeline::{StacTimelineGroupView, StacTimelineMode};
 pub(crate) use types::{StacCatalogPreset, StacProfileView, StacSearchRequest, StacSortOption};
+
+/// Extract the leading `YYYY-MM-DD` date prefix from an RFC 3339 timestamp.
+pub(super) fn short_iso_date(datetime: &str) -> &str {
+    datetime.split('T').next().unwrap_or(datetime)
+}
 
 /// URL string wrapper whose [`fmt::Debug`] implementation delegates to
 /// [`veldmap_net::sanitize_url_for_display`] so userinfo and query tokens

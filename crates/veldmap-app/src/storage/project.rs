@@ -165,7 +165,7 @@ fn map_layer_paths(layers: &mut [SavedLayerEntry], mut f: impl FnMut(&Path) -> P
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ProjectFile {
-    pub(crate) version: u32,
+    pub(super) version: u32,
     pub(crate) open_layers: Vec<SavedLayerEntry>,
     pub(crate) open_vectors: Vec<SavedVectorEntry>,
     pub(crate) bookmarks: Vec<CameraBookmark>,

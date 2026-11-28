@@ -63,18 +63,20 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
     ));
     proj.open_layers
         .push(SavedLayerEntry::from_persist(OverlayPersistEntry::RemoteCog {
-            canonical_url: "https://user:supersecret@sentinel-cogs.example.org/B04.tif?X-Amz-Signature=deadbeef&sig=secret#frag".to_owned(),
+            remote: crate::layers::RemoteAssetPersistInfo {
+                canonical_url: "https://user:supersecret@sentinel-cogs.example.org/B04.tif?X-Amz-Signature=deadbeef&sig=secret#frag".to_owned(),
+                auth_mode: StacCogAuthMode::FromSearchResult,
+                external_bands: vec![veldmap_raster::ExternalBandMeta {
+                    scale: Some(0.0001),
+                    offset: Some(-0.1),
+                    nodata: Some(0.0),
+                    unit: Some("reflectance".to_owned()),
+                }],
+                stac_item_href: Some("https://user:pw@stac.example.org/items/s2?token=abc".to_owned()),
+                asset_key: Some("red".to_owned()),
+            },
             title: "S2 Red".to_owned(),
-            auth_mode: StacCogAuthMode::FromSearchResult,
-            external_bands: vec![veldmap_raster::ExternalBandMeta {
-                scale: Some(0.0001),
-                offset: Some(-0.1),
-                nodata: Some(0.0),
-                unit: Some("reflectance".to_owned()),
-            }],
             is_scl: false,
-            stac_item_href: Some("https://user:pw@stac.example.org/items/s2?token=abc".to_owned()),
-            asset_key: Some("red".to_owned()),
             visible: true,
             opacity: 0.85,
             style: None,
@@ -93,11 +95,13 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
                 },
                 BandAssetPersistEntry::Remote {
                     label: "Red".to_owned(),
-                    canonical_url: "https://api:key@example.org/b04.tif?sig=xyz".to_owned(),
-                    auth_mode: StacCogAuthMode::DirectCustom,
-                    external_bands: Vec::new(),
-                    stac_item_href: None,
-                    asset_key: Some("B04".to_owned()),
+                    remote: crate::layers::RemoteAssetPersistInfo {
+                        canonical_url: "https://api:key@example.org/b04.tif?sig=xyz".to_owned(),
+                        auth_mode: StacCogAuthMode::DirectCustom,
+                        external_bands: Vec::new(),
+                        stac_item_href: None,
+                        asset_key: Some("B04".to_owned()),
+                    },
                     band_index: 0,
                 },
             ],

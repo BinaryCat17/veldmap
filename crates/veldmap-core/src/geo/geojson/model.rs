@@ -97,17 +97,6 @@ impl GeoJsonFeatureCollection {
             }
         })
     }
-
-    /// Axis-aligned WGS84 bounding box `[min_lon, min_lat, max_lon, max_lat]`
-    /// across all finite vertices in the collection.
-    #[cfg(test)]
-    pub(crate) fn bbox(&self) -> Option<[f64; 4]> {
-        let mut acc = BboxAccumulator::new();
-        for feature in &self.features {
-            acc.extend_geometry(&feature.geometry);
-        }
-        acc.finish()
-    }
 }
 
 struct BboxAccumulator {

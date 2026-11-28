@@ -4,102 +4,36 @@
 //! pool (`TwoLaneDecodePool`), shared [`NetContext`], [`BasemapManager`],
 //! raster [`OverlayManager`], GeoJSON [`VectorManager`], interactive geodesic
 //! [`MeasureSession`], Cloud/STAC [`StacSession`], cached immutable
-//! [`DrawSnapshot`], and monotonic `scene_generation`.
+//! `DrawSnapshot`, and monotonic `scene_generation`.
 
-use std::collections::HashSet;
+mod frame;
+mod vram;
+
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use veldmap_core::budget::MemoryBudget;
-use veldmap_core::geo::Camera;
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_core::tile::{SourceId, StreamKey, TileKey, TileStreamSpec};
+use veldmap_core::tile::{SourceId, StreamKey, TileStreamSpec};
 use veldmap_net::{NetConfig, NetContext};
 use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 use veldmap_storage::TileDiskCache;
 
 use crate::basemap::{BasemapManager, BasemapManagerDeps};
-use crate::gpu_tiles::{
-    DEFAULT_UPLOAD_BYTE_BUDGET, DEFAULT_UPLOAD_TIME_BUDGET, GpuTileCache, PendingUploads,
-    UploadBatchReport, UploadChannelClosed, UploadPassParams,
-};
+use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadChannelClosed};
 use crate::layers::{
     CrsOverride, CursorReadout, LayerId, LocalBandMathSpec, OpenOverlayRequest, OverlayEdit,
-    OverlayFrameCtx, OverlayIoEvent, OverlayManager, OverlayManagerDeps, OverlayMutation,
-    RemoteBandMathRequest, RemoteCogRequest,
+    OverlayIoEvent, OverlayManager, OverlayManagerDeps, OverlayMutation, RemoteBandMathRequest,
+    RemoteCogRequest,
 };
 use crate::measure::MeasureSession;
-use crate::render::{
-    DrawSnapshot, SnapshotBuildParams, TileCarrierPolicy, estimate_viewport_target_vram_bytes,
-};
 use crate::stac::StacSession;
 use crate::storage::settings::BasemapConfigView;
 use crate::vectors::{VectorEdit, VectorIoEvent, VectorLayerId, VectorManager, is_geojson_path};
 
-/// Hard minimum `GpuTileCache` VRAM floor (`64 MiB`) enforced when subtracting
-/// dynamic viewport `OffscreenTarget` + Band Math scratch VRAM from the total
-/// GPU cache budget, ensuring 5K HiDPI viewports on 4–8 GiB hosts never starve
-/// `GpuTileCache` to `0`.
-const MIN_GPU_TILE_CACHE_FLOOR_BYTES: usize = 64 * 1024 * 1024;
-
-/// Compute the effective `GpuTileCache` byte cap after accounting for dynamic
-/// viewport `OffscreenTarget` + active Band Math scratch target VRAM, subject
-/// to [`MIN_GPU_TILE_CACHE_FLOOR_BYTES`].
-fn effective_gpu_tile_cache_cap(
-    total_vram_budget_bytes: usize,
-    reserved_target_vram_bytes: usize,
-) -> usize {
-    let floor = MIN_GPU_TILE_CACHE_FLOOR_BYTES.min(total_vram_budget_bytes);
-    total_vram_budget_bytes
-        .saturating_sub(reserved_target_vram_bytes)
-        .max(floor)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnapshotKey {
-    eye_bits: [u64; 3],
-    up_bits: [u64; 3],
-    width_px: u32,
-    height_px: u32,
-    ppp_bits: u32,
-    show_graticule: bool,
-    scene_generation: u64,
-}
-
-impl SnapshotKey {
-    fn new(
-        camera: &Camera,
-        viewport_px: [u32; 2],
-        pixels_per_point: f32,
-        show_graticule: bool,
-        scene_generation: u64,
-    ) -> Self {
-        let eye = camera.eye_ecef();
-        let (_, up, _) = camera.basis();
-        Self {
-            eye_bits: eye.to_array().map(f64::to_bits),
-            up_bits: up.to_array().map(f64::to_bits),
-            width_px: viewport_px[0],
-            height_px: viewport_px[1],
-            ppp_bits: pixels_per_point.to_bits(),
-            show_graticule,
-            scene_generation,
-        }
-    }
-}
-
-/// Repaint scheduling hint returned by [`SceneState::end_frame`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SceneRepaintHint {
-    /// No scene-driven repaint needed.
-    None,
-    /// Schedule a delayed retry after an overlay decode lane saturation backoff.
-    After(Duration),
-    /// Request an immediate follow-up frame (budget-deferred uploads remain or
-    /// partial upload progress may have unprotected a deferred tile).
-    Immediate,
-}
+pub(crate) use self::frame::SceneRepaintHint;
+use self::frame::{CachedFrameSnapshot, FrameState};
+use self::vram::VramBudgetState;
 
 /// Unified background I/O event drained from both raster and vector managers at
 /// the start of each frame.
@@ -109,35 +43,12 @@ pub(crate) enum SceneIoEvent {
     Vector(VectorIoEvent),
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct FrameState {
-    reconciled: bool,
-    uploaded: usize,
-    remaining_ready: usize,
-    deferred_protected: usize,
-}
-
-struct CachedFrameSnapshot {
-    key: SnapshotKey,
-    snapshot: Arc<DrawSnapshot>,
-    /// Exact GPU carrier tile keys referenced by `snapshot`'s basemap and
-    /// overlay layers, retained outside [`DrawSnapshot`] for active-frame
-    /// upload eviction protection.
-    carrier_keys: HashSet<TileKey>,
-    /// Whether `snapshot` contains any visible `PolarCap` tiles (used to avoid
-    /// spurious `DrawSnapshot` rebuilds when off-screen polar rims flush).
-    has_polar_tiles: bool,
-}
-
 /// Coordinates tile caches, bounded GPU uploads, shared two-lane CPU decode
 /// threads, active basemap + raster/vector overlay scheduling, cursor probes,
 /// and cached frame snapshots.
 pub(crate) struct SceneState {
     gpu_tile_cache: GpuTileCache,
-    default_gpu_tile_cache_bytes: usize,
-    total_gpu_vram_budget_bytes: usize,
-    reserved_target_vram_bytes: usize,
-    last_viewport_px: (u32, u32),
+    vram_budget: VramBudgetState,
     pending_uploads: PendingUploads,
     decode_shutdown: CancelToken,
     decode_pool: Option<TwoLaneDecodePool>,
@@ -206,13 +117,11 @@ impl SceneState {
             shutdown: decode_shutdown.clone(),
         });
 
-        let total_vram = gpu_tile_cache_override_bytes.unwrap_or(budget.gpu_tile_cache_bytes);
+        let vram_budget =
+            VramBudgetState::new(budget.gpu_tile_cache_bytes, gpu_tile_cache_override_bytes);
         let scene = Self {
-            gpu_tile_cache: GpuTileCache::new(total_vram),
-            default_gpu_tile_cache_bytes: budget.gpu_tile_cache_bytes,
-            total_gpu_vram_budget_bytes: total_vram,
-            reserved_target_vram_bytes: 0,
-            last_viewport_px: (0, 0),
+            gpu_tile_cache: GpuTileCache::new(vram_budget.total_budget_bytes()),
+            vram_budget,
             pending_uploads,
             decode_shutdown,
             decode_pool: Some(decode_pool),
@@ -246,7 +155,7 @@ impl SceneState {
 
     /// Bump `scene_generation` after internal basemap, layer, or upload state
     /// changes.
-    fn mark_dirty(&mut self) {
+    pub(super) fn mark_dirty(&mut self) {
         self.scene_generation = self.scene_generation.wrapping_add(1);
     }
 
@@ -329,36 +238,25 @@ impl SceneState {
         Ok((id, bounds))
     }
 
-    fn sync_gpu_tile_cache_cap(&mut self) -> bool {
-        let effective = effective_gpu_tile_cache_cap(
-            self.total_gpu_vram_budget_bytes,
-            self.reserved_target_vram_bytes,
-        );
-        if self.gpu_tile_cache.max_bytes() != effective {
-            self.gpu_tile_cache.set_max_bytes(effective);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Dynamically adjust `GpuTileCache`'s effective byte cap to account for
     /// the current viewport `OffscreenTarget` + active Band Math scratch pool
-    /// VRAM while preserving [`MIN_GPU_TILE_CACHE_FLOOR_BYTES`].
-    fn update_viewport_target_vram(&mut self, width_px: u32, height_px: u32) {
-        self.last_viewport_px = (width_px, height_px);
-        self.sync_viewport_target_vram();
+    /// VRAM while preserving the hard minimum tile-cache floor.
+    pub(super) fn update_viewport_target_vram(&mut self, width_px: u32, height_px: u32) {
+        let demand = self.overlays.max_scratch_requirements();
+        if self
+            .vram_budget
+            .update_viewport(width_px, height_px, demand, &mut self.gpu_tile_cache)
+        {
+            self.mark_dirty();
+        }
     }
 
     fn sync_viewport_target_vram(&mut self) {
-        let (width_px, height_px) = self.last_viewport_px;
         let demand = self.overlays.max_scratch_requirements();
-        let reserved = estimate_viewport_target_vram_bytes(width_px, height_px, demand);
-        if self.reserved_target_vram_bytes == reserved {
-            return;
-        }
-        self.reserved_target_vram_bytes = reserved;
-        if self.sync_gpu_tile_cache_cap() {
+        if self
+            .vram_budget
+            .sync_demand(demand, &mut self.gpu_tile_cache)
+        {
             self.mark_dirty();
         }
     }
@@ -565,19 +463,15 @@ impl SceneState {
         basemap_config: BasemapConfigView<'_>,
         gpu_tile_cache_override_bytes: Option<usize>,
     ) -> bool {
-        let next_total_vram =
-            gpu_tile_cache_override_bytes.unwrap_or(self.default_gpu_tile_cache_bytes);
-        self.total_gpu_vram_budget_bytes = next_total_vram;
-        let gpu_changed = self.sync_gpu_tile_cache_cap();
+        let gpu_changed = self
+            .vram_budget
+            .sync_override(gpu_tile_cache_override_bytes, &mut self.gpu_tile_cache);
         let outcome = self.basemap.sync_settings(basemap_config);
         if let Some(evict) = outcome.evict_source {
             self.purge_source_caches(evict);
         }
         if outcome.evict_polar_revs {
-            let basemap = &self.basemap;
-            let is_stale_polar = |k: &TileKey| basemap.is_stale_polar_key(k);
-            self.gpu_tile_cache.remove_where(is_stale_polar);
-            self.pending_uploads.clear_where(is_stale_polar);
+            self.purge_stale_polar_caches();
         }
         if outcome.changed {
             self.mark_topology_changed();
@@ -591,213 +485,6 @@ impl SceneState {
     pub(crate) fn retry_live_and_reconcile(&mut self) {
         self.basemap.retry_live();
         self.reconcile_providers();
-    }
-
-    /// Reconcile background tile providers against current GPU + pending state.
-    fn reconcile_providers(&mut self) {
-        self.basemap
-            .reconcile_providers(&self.gpu_tile_cache, &self.pending_uploads);
-        self.overlays
-            .reconcile(&self.gpu_tile_cache, &self.pending_uploads);
-        if let Some(frame) = &mut self.active_frame {
-            frame.reconciled = true;
-        }
-    }
-
-    /// Begin a UI frame by draining background tile completions into VRAM
-    /// within the per-frame byte/time budget while protecting active-frame
-    /// carriers. Call [`Self::end_frame`] once the frame's UI/viewport pass
-    /// completes.
-    pub(crate) fn begin_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let report = self.drain_tile_uploads(device, queue);
-        self.active_frame = Some(FrameState {
-            reconciled: false,
-            uploaded: report.uploaded,
-            remaining_ready: report.remaining_ready,
-            deferred_protected: report.deferred_protected,
-        });
-    }
-
-    /// Drain background tile completions and upload coarsest-first within the
-    /// per-frame VRAM/time budget while protecting active-frame carriers.
-    fn drain_tile_uploads(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> UploadBatchReport {
-        let mut wanted = self.basemap.wanted_tile_sets().to_vec();
-        self.overlays.extend_wanted_tile_sets(&mut wanted);
-        let protected = self
-            .cached_snapshot
-            .as_ref()
-            .map(|cached| &cached.carrier_keys);
-        let report = self.pending_uploads.drain_and_upload(
-            device,
-            queue,
-            &mut self.gpu_tile_cache,
-            UploadPassParams {
-                wanted: &wanted,
-                protected,
-                byte_budget: DEFAULT_UPLOAD_BYTE_BUDGET,
-                time_budget: DEFAULT_UPLOAD_TIME_BUDGET,
-            },
-        );
-        self.basemap.record_upload_report(&report);
-        self.overlays.record_upload_report(&report);
-        let (polar_changed, evict_old_polar) = self.basemap.sync_polar_rim(&self.gpu_tile_cache);
-        if evict_old_polar {
-            let basemap = &self.basemap;
-            let is_unreachable_polar = |k: &TileKey| basemap.is_stale_polar_key(k);
-            self.gpu_tile_cache.remove_where(is_unreachable_polar);
-            self.pending_uploads.clear_where(is_unreachable_polar);
-        }
-        let polar_visible = self
-            .cached_snapshot
-            .as_ref()
-            .is_some_and(|c| c.has_polar_tiles);
-        if report.uploaded > 0
-            || (polar_changed && polar_visible)
-            || self.overlays.take_reschedule_needed()
-        {
-            self.mark_dirty();
-        }
-        report
-    }
-
-    /// Return the cached immutable `Arc<DrawSnapshot>` when `(camera, viewport,
-    /// show_graticule, scene_generation)` is unchanged (avoiding quadtree
-    /// traversal on 120 Hz mouse hover), or rebuild and schedule missing tiles.
-    pub(crate) fn snapshot_for_frame(
-        &mut self,
-        camera: Camera,
-        width_px: u32,
-        height_px: u32,
-        pixels_per_point: f32,
-        show_graticule: bool,
-    ) -> Arc<DrawSnapshot> {
-        self.update_viewport_target_vram(width_px, height_px);
-        let key = SnapshotKey::new(
-            &camera,
-            [width_px, height_px],
-            pixels_per_point,
-            show_graticule,
-            self.scene_generation,
-        );
-        if let Some(cached) = &self.cached_snapshot
-            && cached.key == key
-        {
-            return Arc::clone(&cached.snapshot);
-        }
-
-        let textured = self.basemap.is_textured();
-        let quadtree_config = self.basemap.quadtree_config();
-        let policy = self.basemap.carrier_policy();
-        let carrier =
-            textured.then_some((&policy as &dyn TileCarrierPolicy, &mut self.gpu_tile_cache));
-        let (mut snapshot_inner, mut carrier_keys) = DrawSnapshot::build(
-            SnapshotBuildParams {
-                camera,
-                width_px,
-                height_px,
-                pixels_per_point,
-                show_graticule,
-                config: &quadtree_config,
-            },
-            carrier,
-        );
-
-        let raw_basemap_weight = if textured {
-            self.basemap.appetite_weight_bytes()
-        } else {
-            0
-        };
-        let overlay_weight = self
-            .overlays
-            .visible_appetite_weight_bytes(&camera, width_px, height_px);
-        // Reserve at least 25% of the combined `< 50%` VRAM appetite ceiling for
-        // the basemap whenever overlays are on screen (and 100% when all
-        // overlays are off-screen) so multi-band overlay stacks never starve
-        // visible basemap tiles into permanent low-LOD mosaics.
-        let basemap_weight = if textured {
-            raw_basemap_weight.max(overlay_weight.div_ceil(3))
-        } else {
-            0
-        };
-        let total_weight = basemap_weight.saturating_add(overlay_weight).max(1);
-
-        let overlay_layers = self.overlays.build_and_schedule(&mut OverlayFrameCtx {
-            camera: &camera,
-            width_px,
-            height_px,
-            gpu_cache: &mut self.gpu_tile_cache,
-            pending: &self.pending_uploads,
-            total_appetite_weight: total_weight,
-            carrier_keys: &mut carrier_keys,
-        });
-        snapshot_inner.overlays = overlay_layers;
-        let mut draw_vectors = self.vectors.draw_layers();
-        self.stac.push_draw_layers(&mut draw_vectors);
-        if let Some(measure_layer) = self.measure.draw_layer() {
-            draw_vectors.push(measure_layer);
-        }
-        snapshot_inner.vectors = draw_vectors;
-
-        let snapshot = Arc::new(snapshot_inner);
-
-        let basemap_appetite_bytes = self
-            .gpu_tile_cache
-            .proportional_pyramid_byte_cap(basemap_weight, total_weight);
-        self.basemap.schedule_for_prioritized_tiles(
-            snapshot.visible_tex_priorities(),
-            &self.gpu_tile_cache,
-            &self.pending_uploads,
-            basemap_appetite_bytes,
-        );
-
-        let has_polar_tiles = snapshot.visible_tex_priorities().any(|(id, _)| {
-            matches!(
-                id.scheme,
-                veldmap_core::tile::PlanetaryScheme::PolarCap { .. }
-            )
-        });
-        self.cached_snapshot = Some(CachedFrameSnapshot {
-            key,
-            snapshot: Arc::clone(&snapshot),
-            carrier_keys,
-            has_polar_tiles,
-        });
-        if let Some(frame) = &mut self.active_frame {
-            frame.reconciled = true;
-        }
-        snapshot
-    }
-
-    /// Finalize the active UI frame: reconcile background providers if uploads
-    /// progressed or remained deferred without a snapshot rebuild (e.g. a
-    /// collapsed window), and return the scene-driven [`SceneRepaintHint`].
-    pub(crate) fn end_frame(&mut self) -> SceneRepaintHint {
-        let frame = self.active_frame.take().unwrap_or_default();
-        if !frame.reconciled
-            && (frame.uploaded > 0 || frame.remaining_ready > 0 || frame.deferred_protected > 0)
-        {
-            self.reconcile_providers();
-        }
-
-        if frame.remaining_ready > 0 || (frame.uploaded > 0 && frame.deferred_protected > 0) {
-            return SceneRepaintHint::Immediate;
-        }
-        let min_delay = match (
-            self.overlays.retry_delay(),
-            self.basemap.polar_rim_retry_delay(),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        match min_delay {
-            Some(delay) if delay.is_zero() => SceneRepaintHint::Immediate,
-            Some(delay) => SceneRepaintHint::After(delay),
-            None => SceneRepaintHint::None,
-        }
     }
 
     /// Phase 1 of deterministic shutdown: cancel all worker tokens and signal
@@ -841,67 +528,5 @@ impl Drop for SceneState {
         self.begin_shutdown();
         self.close_uploads();
         self.finish_shutdown();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::render::ScratchDemand;
-
-    use super::*;
-
-    #[test]
-    fn dynamic_vram_accounting_enforces_hard_minimum_tile_cache_floor_at_5k() {
-        // 4K offscreen (8 B/px) + 4x R32Float + 1x R8Uint (17 B/px) = 25 B/px.
-        let full_demand = ScratchDemand {
-            float_bands: 4,
-            needs_u8_mask: true,
-            rgba_targets: 0,
-        };
-        let vram_4k = estimate_viewport_target_vram_bytes(3840, 2160, full_demand);
-        assert_eq!(vram_4k, 3840 * 2160 * 25);
-        // BandMath RGB cross-fade: offscreen (8 B/px) + 3x R32Float (12) + 1x R8Uint (1) + 1x Rgba8 (4) = 25 B/px.
-        let rgb_cf_demand = ScratchDemand {
-            float_bands: 3,
-            needs_u8_mask: true,
-            rgba_targets: 1,
-        };
-        assert_eq!(
-            estimate_viewport_target_vram_bytes(3840, 2160, rgb_cf_demand),
-            3840 * 2160 * 25
-        );
-        // DirectDisplay cross-fade: offscreen (8 B/px) + 2x Rgba8 (8 B/px) = 16 B/px.
-        let disp_cf_demand = ScratchDemand {
-            float_bands: 0,
-            needs_u8_mask: false,
-            rgba_targets: 2,
-        };
-        assert_eq!(
-            estimate_viewport_target_vram_bytes(3840, 2160, disp_cf_demand),
-            3840 * 2160 * 16
-        );
-        // 5K viewport: ~351.6 MiB total offscreen + 4-band + mask scratch.
-        let vram_5k = estimate_viewport_target_vram_bytes(5120, 2880, full_demand);
-        assert_eq!(vram_5k, 5120 * 2880 * 25);
-        assert_eq!(estimate_viewport_target_vram_bytes(0, 2160, full_demand), 0);
-
-        // Even on a small 4-8 GiB host (128 MiB or 256 MiB total budget) at 5K,
-        // the effective GpuTileCache cap NEVER starves to 0 and respects the 64 MiB floor.
-        let low_host_budget = 128 * 1024 * 1024;
-        assert_eq!(
-            effective_gpu_tile_cache_cap(low_host_budget, vram_5k),
-            MIN_GPU_TILE_CACHE_FLOOR_BYTES
-        );
-        // When total budget is below the floor itself, cap gracefully at total budget.
-        assert_eq!(
-            effective_gpu_tile_cache_cap(32 * 1024 * 1024, vram_5k),
-            32 * 1024 * 1024
-        );
-        // On a 1 GiB budget at 4K, target VRAM is subtracted cleanly above the floor.
-        let high_budget = 1024 * 1024 * 1024;
-        assert_eq!(
-            effective_gpu_tile_cache_cap(high_budget, vram_4k),
-            high_budget - vram_4k
-        );
     }
 }

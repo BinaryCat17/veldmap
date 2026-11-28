@@ -12,9 +12,6 @@ use super::super::geodesy;
 use super::tie_grid::Tie;
 use super::tie_grid::TieGrid;
 
-/// Web Mercator equatorial circumference in metres (`2 * pi * a`).
-const WEB_MERCATOR_WORLD_M: f64 = geodesy::EQUATORIAL_CIRCUMFERENCE_M;
-
 #[derive(Clone, Debug, PartialEq)]
 enum GeographicShift {
     /// Static 7-parameter Helmert datum (identity when [`WGS84_DATUM`]).
@@ -345,8 +342,8 @@ impl Frame {
                 if let Some(hit) = try_xy(x_base) {
                     return Some(hit);
                 }
-                if matches!(system, Projection::WebMercator) {
-                    for shift in [-WEB_MERCATOR_WORLD_M, WEB_MERCATOR_WORLD_M] {
+                if let Some(period) = system.x_wrap_period_m() {
+                    for shift in [-period, period] {
                         if let Some(hit) = try_xy(x_base + shift) {
                             return Some(hit);
                         }
@@ -424,55 +421,43 @@ impl Frame {
         ((probed_x, probed_y), samples_finite)
     }
 
-    fn compute_ground_spans_and_validity(&self) -> ((f64, f64), bool) {
+    fn corners_and_center_valid(&self, center: Option<(f64, f64)>) -> bool {
         const CORNERS: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+        let center_sample = center.unwrap_or_else(|| self.geodetic(0.5, 0.5));
+        valid_geodetic_sample(center_sample)
+            && CORNERS
+                .into_iter()
+                .all(|(fx, fy)| valid_geodetic_sample(self.geodetic(fx, fy)))
+    }
 
+    fn compute_ground_spans_and_validity(&self) -> ((f64, f64), bool) {
         match &self.kind {
-            FrameKind::Projected {
-                system: Projection::WebMercator,
-                affine,
-            } => {
-                let center = self.geodetic(0.5, 0.5);
-                let scale = center.0.to_radians().cos().abs().max(1e-6);
-                let spans = (
-                    affine[0].hypot(affine[3]) * scale,
-                    affine[1].hypot(affine[4]) * scale,
-                );
-                let samples_finite = valid_geodetic_sample(center)
-                    && CORNERS
-                        .into_iter()
-                        .all(|(fx, fy)| valid_geodetic_sample(self.geodetic(fx, fy)));
-                (spans, samples_finite)
-            }
-            FrameKind::Projected {
-                system: sys @ Projection::Transverse { .. },
-                affine,
-            } => {
-                let unit = sys.unit_to_metres();
-                let spans = (
+            FrameKind::Projected { system, affine } => {
+                let unit = system.unit_to_metres();
+                let nominal = (
                     affine[0].hypot(affine[3]) * unit,
                     affine[1].hypot(affine[4]) * unit,
                 );
-                let samples_finite = CORNERS
-                    .into_iter()
-                    .chain(std::iter::once((0.5, 0.5)))
-                    .all(|(fx, fy)| valid_geodetic_sample(self.geodetic(fx, fy)));
-                (spans, samples_finite)
-            }
-            FrameKind::Projected {
-                system: Projection::Proj4(proj),
-                affine,
-            } => {
-                let unit = proj.unit_to_metres();
-                let nominal_x = affine[0].hypot(affine[3]) * unit;
-                let nominal_y = affine[1].hypot(affine[4]) * unit;
-                let ((probed_x, probed_y), samples_finite) =
-                    self.probe_ground_spans_m_and_validity();
-                let spans = (
-                    if probed_x > 0.0 { probed_x } else { nominal_x },
-                    if probed_y > 0.0 { probed_y } else { nominal_y },
-                );
-                (spans, samples_finite)
+                match system {
+                    Projection::WebMercator => {
+                        let center = self.geodetic(0.5, 0.5);
+                        let scale = center.0.to_radians().cos().abs().max(1e-6);
+                        (
+                            (nominal.0 * scale, nominal.1 * scale),
+                            self.corners_and_center_valid(Some(center)),
+                        )
+                    }
+                    Projection::Transverse { .. } => (nominal, self.corners_and_center_valid(None)),
+                    Projection::Proj4(_) => {
+                        let ((probed_x, probed_y), samples_finite) =
+                            self.probe_ground_spans_m_and_validity();
+                        let spans = (
+                            if probed_x > 0.0 { probed_x } else { nominal.0 },
+                            if probed_y > 0.0 { probed_y } else { nominal.1 },
+                        );
+                        (spans, samples_finite)
+                    }
+                }
             }
             FrameKind::Grid { grid, .. } => {
                 let (widest_x, widest_y) = grid.widest_spans_m();
@@ -490,11 +475,9 @@ impl Frame {
     /// `O(N)` separable trig evaluation during culling and warp-mesh builds).
     pub fn axial(&self) -> bool {
         match &self.kind {
-            FrameKind::Projected {
-                system: Projection::WebMercator,
-                affine,
-            } => affine[1] == 0.0 && affine[3] == 0.0,
-            FrameKind::Projected { .. } => false,
+            FrameKind::Projected { system, affine } => {
+                system.is_cylindrical_axial() && affine[1] == 0.0 && affine[3] == 0.0
+            }
             FrameKind::Grid { grid, shift, .. } => {
                 matches!(shift, GeographicShift::Datum(d) if d.is_wgs84()) && grid.is_axial()
             }

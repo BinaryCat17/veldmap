@@ -1,0 +1,279 @@
+//! Direct-track post-body warp-mesh overlay uniform preparation and Pass-2
+//! draw recording (`Display`, `Scientific`, and `Categorical` tracks).
+
+use std::sync::Arc;
+
+use veldmap_core::glam::DVec3;
+use veldmap_core::tile::PixelFormat;
+
+use crate::gpu_tiles::GpuTile;
+
+use super::super::bind_groups::TileBindGroupCache;
+use super::super::palette_cache::PaletteCache;
+use super::super::pipelines::OverlayPipelines;
+use super::super::snapshot::{DrawOverlayPatch, DrawOverlayTrack, WarpPatchSet};
+use super::super::uniforms::{
+    CategoricalPatchUniform, DynamicUniformArena, OverlayPatchUniform, ScientificPatchUniform,
+    UniformSlot,
+};
+use super::mesh::OverlayMeshPool;
+use super::{safe_inv_range, sanitize_scale_offset};
+
+type TileTextureLookup =
+    for<'a, 'b> fn(&'a TileBindGroupCache, &'b Arc<GpuTile>) -> Option<&'a wgpu::BindGroup>;
+
+fn lookup_rgba8_tile<'a>(
+    bind_groups: &'a TileBindGroupCache,
+    tile: &Arc<GpuTile>,
+) -> Option<&'a wgpu::BindGroup> {
+    bind_groups.get(tile, PixelFormat::Rgba8UnormSrgb)
+}
+
+fn lookup_r32f_tile<'a>(
+    bind_groups: &'a TileBindGroupCache,
+    tile: &Arc<GpuTile>,
+) -> Option<&'a wgpu::BindGroup> {
+    bind_groups.get(tile, PixelFormat::R32Float)
+}
+
+/// Per-layer Pass-2 pipeline, dynamic uniform slot, optional palette LUT, and
+/// tile-format bind-group lookup resolved once per direct overlay layer.
+struct LayerDrawBindings<'a> {
+    pipeline: &'a wgpu::RenderPipeline,
+    uniform_bg: &'a wgpu::BindGroup,
+    palette_bg: Option<&'a wgpu::BindGroup>,
+    texture_lookup: TileTextureLookup,
+}
+
+impl<'a> LayerDrawBindings<'a> {
+    fn resolve(
+        track: &DrawOverlayTrack,
+        pipelines: &'a OverlayPipelines,
+        arena: &'a DynamicUniformArena,
+        palettes: &'a PaletteCache,
+    ) -> Option<Self> {
+        match track {
+            DrawOverlayTrack::Display => Some(Self {
+                pipeline: &pipelines.display,
+                uniform_bg: arena.bind_group(UniformSlot::Overlay),
+                palette_bg: None,
+                texture_lookup: lookup_rgba8_tile,
+            }),
+            DrawOverlayTrack::Scientific { .. } => Some(Self {
+                pipeline: &pipelines.scientific,
+                uniform_bg: arena.bind_group(UniformSlot::Scientific),
+                palette_bg: Some(palettes.bind_group(track)?),
+                texture_lookup: lookup_r32f_tile,
+            }),
+            DrawOverlayTrack::Categorical { .. } => Some(Self {
+                pipeline: &pipelines.categorical,
+                uniform_bg: arena.bind_group(UniformSlot::Categorical),
+                palette_bg: Some(palettes.bind_group(track)?),
+                texture_lookup: TileBindGroupCache::get_uint,
+            }),
+        }
+    }
+
+    fn texture_bind_group(
+        &self,
+        bind_groups: &'a TileBindGroupCache,
+        texture: &Arc<GpuTile>,
+    ) -> Option<&'a wgpu::BindGroup> {
+        (self.texture_lookup)(bind_groups, texture)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PreparedTrackParams {
+    Display,
+    Scientific {
+        scale: f32,
+        offset: f32,
+        stretch_min: f32,
+        stretch_inv_range: f32,
+        stretch_mode: u32,
+        invert_colormap: u32,
+    },
+    Categorical {
+        has_nodata: u32,
+        nodata_value: u32,
+    },
+}
+
+impl PreparedTrackParams {
+    fn from_track(track: &DrawOverlayTrack) -> Self {
+        match track {
+            DrawOverlayTrack::Display => Self::Display,
+            DrawOverlayTrack::Scientific {
+                scale,
+                offset,
+                stretch_min,
+                stretch_max,
+                log10_db,
+                invert_colormap,
+                ..
+            } => {
+                let (safe_scale, safe_offset) = sanitize_scale_offset(*scale, *offset);
+                let (stretch_min, stretch_inv_range) = safe_inv_range(*stretch_min, *stretch_max);
+                Self::Scientific {
+                    scale: safe_scale,
+                    offset: safe_offset,
+                    stretch_min,
+                    stretch_inv_range,
+                    stretch_mode: u32::from(*log10_db),
+                    invert_colormap: u32::from(*invert_colormap),
+                }
+            }
+            DrawOverlayTrack::Categorical { nodata_value, .. } => Self::Categorical {
+                has_nodata: u32::from(nodata_value.is_some()),
+                nodata_value: nodata_value.unwrap_or(0),
+            },
+        }
+    }
+}
+
+/// Push `OverlayPatchUniform` entries for a list of Display (`Rgba8UnormSrgb`)
+/// warp patches (shared by direct Display layers and DirectDisplay temporal
+/// cross-fade scratch passes).
+pub(super) fn push_display_patch_uniforms(
+    meshes: &OverlayMeshPool,
+    arena: &mut DynamicUniformArena,
+    eye: DVec3,
+    patches: &[DrawOverlayPatch],
+    opacity: f32,
+) -> Vec<Option<u32>> {
+    let mut offsets = Vec::with_capacity(patches.len());
+    for patch in patches {
+        let off = meshes.peek(&patch.mesh_key).map(|mesh| {
+            let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
+            arena.push(&OverlayPatchUniform {
+                offset_eye,
+                opacity,
+                uv_rect: patch.uv_rect,
+            })
+        });
+        offsets.push(off);
+    }
+    offsets
+}
+
+/// Push dynamic uniforms for one direct-track (`Display` / `Scientific` /
+/// `Categorical`) overlay layer.
+pub(super) fn push_direct_uniforms(
+    meshes: &OverlayMeshPool,
+    arena: &mut DynamicUniformArena,
+    eye: DVec3,
+    track: &DrawOverlayTrack,
+    warp: &WarpPatchSet,
+    opacity: f32,
+) -> Vec<Option<u32>> {
+    if opacity <= 0.001 {
+        return Vec::new();
+    }
+    let params = PreparedTrackParams::from_track(track);
+    if matches!(params, PreparedTrackParams::Display) {
+        return push_display_patch_uniforms(meshes, arena, eye, &warp.patches, opacity);
+    }
+    let mut patch_offsets = Vec::with_capacity(warp.patches.len());
+    for patch in &warp.patches {
+        let offset = meshes.peek(&patch.mesh_key).map(|mesh| {
+            let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
+            match params {
+                PreparedTrackParams::Display => unreachable!("handled above"),
+                PreparedTrackParams::Scientific {
+                    scale,
+                    offset,
+                    stretch_min,
+                    stretch_inv_range,
+                    stretch_mode,
+                    invert_colormap,
+                } => arena.push(&ScientificPatchUniform {
+                    offset_eye,
+                    opacity,
+                    uv_rect: patch.uv_rect,
+                    scale,
+                    offset,
+                    stretch_min,
+                    stretch_inv_range,
+                    stretch_mode,
+                    invert_colormap,
+                    mip_count: patch.texture.mip_level_count.max(1),
+                    _pad0: 0,
+                }),
+                PreparedTrackParams::Categorical {
+                    has_nodata,
+                    nodata_value,
+                } => arena.push(&CategoricalPatchUniform {
+                    offset_eye,
+                    opacity,
+                    uv_rect: patch.uv_rect,
+                    has_nodata,
+                    nodata_value,
+                    _pad0: 0,
+                    _pad1: 0,
+                }),
+            }
+        });
+        patch_offsets.push(offset);
+    }
+    patch_offsets
+}
+
+/// Borrowed GPU resources shared across direct-track overlay pass recording.
+pub(super) struct DirectDrawCtx<'a> {
+    pub(super) meshes: &'a OverlayMeshPool,
+    pub(super) palettes: &'a PaletteCache,
+    pub(super) pipelines: &'a OverlayPipelines,
+    pub(super) arena: &'a DynamicUniformArena,
+    pub(super) bind_groups: &'a TileBindGroupCache,
+}
+
+/// Record one direct overlay layer inside an already-open depth-less color
+/// render pass (`@group(0)` camera already bound).
+pub(super) fn record_direct_layer<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    track: &DrawOverlayTrack,
+    warp: &'a WarpPatchSet,
+    patch_offsets: &[Option<u32>],
+    ctx: &DirectDrawCtx<'a>,
+) {
+    let Some(bindings) = LayerDrawBindings::resolve(track, ctx.pipelines, ctx.arena, ctx.palettes)
+    else {
+        return;
+    };
+
+    let mut pipeline_bound = false;
+    let mut last_index_key: Option<(u32, bool)> = None;
+    let mut last_tex_id: Option<u64> = None;
+
+    for (patch, &dyn_offset) in warp.patches.iter().zip(patch_offsets.iter()) {
+        let Some(dyn_offset) = dyn_offset else {
+            continue;
+        };
+        let Some(mesh) = ctx.meshes.peek(&patch.mesh_key) else {
+            continue;
+        };
+        let Some(tex_bg) = bindings.texture_bind_group(ctx.bind_groups, &patch.texture) else {
+            continue;
+        };
+
+        if !pipeline_bound {
+            pass.set_pipeline(bindings.pipeline);
+            if let Some(pbg) = bindings.palette_bg {
+                pass.set_bind_group(3, pbg, &[]);
+            }
+            pipeline_bound = true;
+        }
+        if last_tex_id != Some(patch.texture.tile_id) {
+            pass.set_bind_group(2, tex_bg, &[]);
+            last_tex_id = Some(patch.texture.tile_id);
+        }
+        ctx.meshes.draw_indexed_patch(
+            pass,
+            mesh,
+            &mut last_index_key,
+            bindings.uniform_bg,
+            dyn_offset,
+        );
+    }
+}

@@ -16,6 +16,18 @@ use super::layer::{LayerKind, OverlayLayer};
 use super::style::LayerStyleSpec;
 use super::timeline::{TimelineCompareMode, TimelineEpochPersistEntry};
 
+/// Shared sanitized remote COG persistence fields embedded across
+/// [`OverlayPersistEntry::RemoteCog`], [`BandAssetPersistEntry::Remote`], and
+/// [`super::timeline::TimelineEpochPersistSource::RemoteSingle`].
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteAssetPersistInfo {
+    pub(crate) canonical_url: String,
+    pub(crate) auth_mode: StacCogAuthMode,
+    pub(crate) external_bands: Vec<ExternalBandMeta>,
+    pub(crate) stac_item_href: Option<String>,
+    pub(crate) asset_key: Option<String>,
+}
+
 /// Constituent local or remote asset snapshot inside
 /// [`OverlayPersistEntry::BandMath`].
 #[derive(Clone, Debug)]
@@ -28,13 +40,29 @@ pub(crate) enum BandAssetPersistEntry {
     },
     Remote {
         label: String,
-        canonical_url: String,
-        auth_mode: StacCogAuthMode,
-        external_bands: Vec<ExternalBandMeta>,
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
+        remote: RemoteAssetPersistInfo,
         band_index: u16,
     },
+}
+
+/// Owned persistence snapshot payload for a multi-temporal `Timeline` layer
+/// inside [`OverlayPersistEntry::Timeline`].
+#[derive(Clone, Debug)]
+pub(crate) struct TimelinePersistEntry {
+    pub(crate) title: String,
+    pub(crate) visible: bool,
+    pub(crate) opacity: f32,
+    pub(crate) epochs: Vec<TimelineEpochPersistEntry>,
+    pub(crate) recipe_preset: Option<BandMathPreset>,
+    pub(crate) band_math_style: Option<BandMathStyleSpec>,
+    pub(crate) single_style: Option<LayerStyleSpec>,
+    pub(crate) active_idx: usize,
+    pub(crate) compare: TimelineCompareMode,
+    pub(crate) max_cloud_cover: Option<f32>,
+    pub(crate) diff_colormap: ColormapId,
+    pub(crate) diff_invert_colormap: bool,
+    pub(crate) diff_stretch_min: f64,
+    pub(crate) diff_stretch_max: f64,
 }
 
 /// Owned persistence snapshot of a loaded raster overlay layer (local raster,
@@ -51,13 +79,9 @@ pub(crate) enum OverlayPersistEntry {
         style: Option<LayerStyleSpec>,
     },
     RemoteCog {
-        canonical_url: String,
+        remote: RemoteAssetPersistInfo,
         title: String,
-        auth_mode: StacCogAuthMode,
-        external_bands: Vec<ExternalBandMeta>,
         is_scl: bool,
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
         visible: bool,
         opacity: f32,
         style: Option<LayerStyleSpec>,
@@ -70,22 +94,7 @@ pub(crate) enum OverlayPersistEntry {
         scl: Option<BandAssetPersistEntry>,
         style: BandMathStyleSpec,
     },
-    Timeline {
-        title: String,
-        visible: bool,
-        opacity: f32,
-        epochs: Vec<TimelineEpochPersistEntry>,
-        recipe_preset: Option<BandMathPreset>,
-        band_math_style: Option<BandMathStyleSpec>,
-        single_style: Option<LayerStyleSpec>,
-        active_idx: usize,
-        compare: TimelineCompareMode,
-        max_cloud_cover: Option<f32>,
-        diff_colormap: ColormapId,
-        diff_invert_colormap: bool,
-        diff_stretch_min: f64,
-        diff_stretch_max: f64,
-    },
+    Timeline(Box<TimelinePersistEntry>),
 }
 
 impl OverlayLayer {
@@ -109,13 +118,9 @@ impl OverlayLayer {
                     style: self.saved_style(),
                 },
                 LayerOrigin::Remote { meta, .. } => OverlayPersistEntry::RemoteCog {
-                    canonical_url: meta.canonical_url.clone(),
+                    remote: meta.to_persist_info(),
                     title: self.name().to_owned(),
-                    auth_mode: meta.auth_mode,
-                    external_bands: meta.external_bands.clone(),
                     is_scl: meta.is_scl,
-                    stac_item_href: meta.stac_item_href.clone(),
-                    asset_key: meta.asset_key.clone(),
                     visible: self.is_visible(),
                     opacity: self.opacity(),
                     style: self.saved_style(),

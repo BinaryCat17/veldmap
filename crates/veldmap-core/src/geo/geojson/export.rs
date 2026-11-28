@@ -24,7 +24,7 @@ pub fn export_geojson_feature_collection(collection: &GeoJsonFeatureCollection) 
             json!({
                 "type": "Feature",
                 "properties": Value::Object(props),
-                "geometry": geometry_to_rfc7946_value(&f.geometry),
+                "geometry": geojson_geometry_to_value(&f.geometry),
             })
         })
         .collect();
@@ -45,7 +45,35 @@ pub fn export_geojson_geometry(geom: &GeoJsonGeometry) -> String {
 /// Convert a [`GeoJsonGeometry`] directly into an RFC 7946 [`serde_json::Value`]
 /// object without intermediate string serialization.
 pub fn geojson_geometry_to_value(geom: &GeoJsonGeometry) -> Value {
-    geometry_to_rfc7946_value(geom)
+    match geom {
+        GeoJsonGeometry::Point(p) => {
+            let coords = point_to_json(*p).unwrap_or_else(|| json!([0.0, 0.0]));
+            json!({
+                "type": "Point",
+                "coordinates": coords,
+            })
+        }
+        GeoJsonGeometry::MultiPoint(pts) => json!({
+            "type": "MultiPoint",
+            "coordinates": points_to_json(pts),
+        }),
+        GeoJsonGeometry::LineString(pts) => json!({
+            "type": "LineString",
+            "coordinates": points_to_json(pts),
+        }),
+        GeoJsonGeometry::MultiLineString(lines) => json!({
+            "type": "MultiLineString",
+            "coordinates": lines.iter().map(|line| points_to_json(line)).collect::<Vec<_>>(),
+        }),
+        GeoJsonGeometry::Polygon(poly) => json!({
+            "type": "Polygon",
+            "coordinates": polygon_to_rfc7946_rings(poly),
+        }),
+        GeoJsonGeometry::MultiPolygon(polys) => json!({
+            "type": "MultiPolygon",
+            "coordinates": polys.iter().map(polygon_to_rfc7946_rings).collect::<Vec<_>>(),
+        }),
+    }
 }
 
 /// Export a [`GeoJsonGeometry`] as OGC Well-Known Text (WKT) in WGS84
@@ -172,38 +200,6 @@ fn point_to_json(p: GeoPoint) -> Option<Value> {
 
 fn points_to_json(pts: &[GeoPoint]) -> Vec<Value> {
     pts.iter().copied().filter_map(point_to_json).collect()
-}
-
-fn geometry_to_rfc7946_value(geom: &GeoJsonGeometry) -> Value {
-    match geom {
-        GeoJsonGeometry::Point(p) => {
-            let coords = point_to_json(*p).unwrap_or_else(|| json!([0.0, 0.0]));
-            json!({
-                "type": "Point",
-                "coordinates": coords,
-            })
-        }
-        GeoJsonGeometry::MultiPoint(pts) => json!({
-            "type": "MultiPoint",
-            "coordinates": points_to_json(pts),
-        }),
-        GeoJsonGeometry::LineString(pts) => json!({
-            "type": "LineString",
-            "coordinates": points_to_json(pts),
-        }),
-        GeoJsonGeometry::MultiLineString(lines) => json!({
-            "type": "MultiLineString",
-            "coordinates": lines.iter().map(|line| points_to_json(line)).collect::<Vec<_>>(),
-        }),
-        GeoJsonGeometry::Polygon(poly) => json!({
-            "type": "Polygon",
-            "coordinates": polygon_to_rfc7946_rings(poly),
-        }),
-        GeoJsonGeometry::MultiPolygon(polys) => json!({
-            "type": "MultiPolygon",
-            "coordinates": polys.iter().map(polygon_to_rfc7946_rings).collect::<Vec<_>>(),
-        }),
-    }
 }
 
 fn polygon_to_rfc7946_rings(poly: &Polygon) -> Vec<Value> {

@@ -95,13 +95,22 @@ pub(crate) fn paint_swipe_curtain(
 }
 
 fn truncate_badge_label(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        let trimmed: String = head.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{trimmed}…")
-    } else {
-        head
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut indices = text.char_indices();
+    match indices.nth(max_chars) {
+        None => text.to_owned(),
+        Some(_) => {
+            let cut = text
+                .char_indices()
+                .nth(max_chars.saturating_sub(1))
+                .map_or(0, |(idx, _)| idx);
+            let mut out = String::with_capacity(cut + '…'.len_utf8());
+            out.push_str(&text[..cut]);
+            out.push('…');
+            out
+        }
     }
 }
 

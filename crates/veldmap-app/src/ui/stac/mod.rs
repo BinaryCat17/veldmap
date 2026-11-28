@@ -291,7 +291,7 @@ fn show_timeline_builder_bar(
 }
 
 /// Render the Cloud / STAC tab contents inside the left workbench panel.
-pub(crate) fn show_stac_tab_contents(
+pub(super) fn show_stac_tab_contents(
     ui: &mut egui::Ui,
     stac: &StacViewSnapshot<'_>,
     vectors: &[VectorLayerSummary],

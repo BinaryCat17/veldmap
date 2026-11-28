@@ -1,6 +1,5 @@
 //! Per-layer analytical rendering style (`ScientificStyle`, `CategoricalStyle`,
-//! `StretchPreset`, `LayerStyleSpec`), band/track option descriptors, and
-//! colorbar HUD projection.
+//! `StretchPreset`, `LayerStyleSpec`) and band/track option descriptors.
 //!
 //! Kept strictly free of `serde` and `session.json` wire-format concerns;
 //! persistence proxies live in `crate::storage::wire` and
@@ -15,6 +14,8 @@ use veldmap_raster::{
 };
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
+
+use super::manager::SingleRasterEdit;
 
 /// High-level track classification for a selectable raster stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,13 +84,13 @@ enum BandStatsState {
 /// Live GPU stretch & colormap state for a scientific (`R32Float`) layer.
 #[derive(Clone, Debug)]
 pub(super) struct ScientificStyle {
-    pub(super) preset: StretchPreset,
-    pub(super) min: f64,
-    pub(super) max: f64,
-    pub(super) custom_range_applied: bool,
-    pub(super) colormap: ColormapId,
-    pub(super) invert_colormap: bool,
-    pub(super) last_scientific_band: Option<BandKey>,
+    preset: StretchPreset,
+    min: f64,
+    max: f64,
+    custom_range_applied: bool,
+    colormap: ColormapId,
+    invert_colormap: bool,
+    last_scientific_band: Option<BandKey>,
     stats_state: BandStatsState,
 }
 
@@ -139,6 +140,26 @@ pub(super) fn normalize_stretch_range(
 }
 
 impl ScientificStyle {
+    pub(super) const fn preset(&self) -> StretchPreset {
+        self.preset
+    }
+
+    pub(super) const fn min(&self) -> f64 {
+        self.min
+    }
+
+    pub(super) const fn max(&self) -> f64 {
+        self.max
+    }
+
+    pub(super) const fn colormap(&self) -> ColormapId {
+        self.colormap
+    }
+
+    pub(super) const fn invert_colormap(&self) -> bool {
+        self.invert_colormap
+    }
+
     pub(super) fn stats(&self) -> Option<&Arc<BandStats>> {
         match &self.stats_state {
             BandStatsState::Ready(stats) => Some(stats),
@@ -395,6 +416,15 @@ impl LayerStyle {
 
     pub(super) fn on_stream_switched(&mut self, spec: TileStreamSpec) {
         self.scientific.on_stream_switched(spec);
+    }
+
+    pub(super) fn apply_edit(&mut self, edit: SingleRasterEdit) -> bool {
+        match edit {
+            SingleRasterEdit::StretchPreset(preset) => self.set_stretch_preset(preset),
+            SingleRasterEdit::StretchRange { min, max } => self.set_stretch_range(min, max),
+            SingleRasterEdit::Colormap { colormap, invert } => self.set_colormap(colormap, invert),
+            SingleRasterEdit::CategoricalPalette(palette) => self.set_categorical_palette(palette),
+        }
     }
 
     pub(super) fn set_stretch_preset(&mut self, preset: StretchPreset) -> bool {

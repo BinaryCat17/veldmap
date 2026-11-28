@@ -16,11 +16,11 @@ use veldmap_core::tile::SourceFingerprint;
 use crate::context::NetContext;
 use crate::http::{link_cancel_token, parse_custom_headers};
 use crate::limiter::HostLimiters;
-use crate::range_pool::{BlockPoolKey, PrefetchBudget, RANGE_BLOCK_SIZE, RangeBlockPool};
 use crate::redact::{EncodedSecret, sanitize_url_for_display};
 use crate::url::extract_host;
 
 use super::config::{HttpRangeConfig, RangeOpenError};
+use super::pool::{BlockPoolKey, PrefetchBudget, RANGE_BLOCK_SIZE, RangeBlockPool};
 use super::protocol::fingerprint_remote_source;
 use super::singleflight::{
     BlockFlight, LeaderCleanupGuard, SharedRangeError, SingleflightTable, WaiterGuard,

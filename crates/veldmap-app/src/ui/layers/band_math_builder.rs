@@ -165,6 +165,47 @@ impl BandMathBuilderState {
     }
 }
 
+fn build_local_band_math_spec(
+    state: &BandMathBuilderState,
+    choices: &[BandChoice],
+) -> Option<LocalBandMathSpec> {
+    let to_input = |key: (LayerId, u16)| {
+        let c = choices.iter().find(|c| c.key() == key)?;
+        Some(LocalBandMathInput {
+            layer_id: c.layer_id,
+            band_index: c.band_index,
+            label: c.short_label.clone(),
+        })
+    };
+    let req = state.formula.required_bands();
+    let inputs: Vec<LocalBandMathInput> = (0..req)
+        .filter_map(|i| to_input(state.slot_keys[i]?))
+        .collect();
+    if inputs.len() != req {
+        return None;
+    }
+    let scl = state.scl_key.and_then(to_input);
+    let title = if state.title.trim().is_empty() {
+        format!(
+            "{} ({})",
+            state.formula.short_label(),
+            inputs
+                .iter()
+                .map(|b| b.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        state.title.trim().to_owned()
+    };
+    Some(LocalBandMathSpec {
+        title,
+        formula: state.formula,
+        inputs,
+        scl,
+    })
+}
+
 /// Render the collapsible Band Math / RGB Composite builder inside the Layers
 /// panel so analysts can combine bands from local multi-band GeoTIFFs (e.g.
 /// 4-band RGB+NIR orthophotos) or distinct loaded raster layers.
@@ -283,48 +324,9 @@ pub(super) fn show_band_math_builder(
             if ui
                 .add_enabled(!duplicate_scalar, egui::Button::new("Create Layer").small())
                 .clicked()
+                && let Some(spec) = build_local_band_math_spec(state, &choices)
             {
-                let req = state.formula.required_bands();
-                let inputs: Vec<LocalBandMathInput> = (0..req)
-                    .filter_map(|i| {
-                        let key = state.slot_keys[i]?;
-                        let c = choices.iter().find(|c| c.key() == key)?;
-                        Some(LocalBandMathInput {
-                            layer_id: c.layer_id,
-                            band_index: c.band_index,
-                            label: c.short_label.clone(),
-                        })
-                    })
-                    .collect();
-                if inputs.len() == req {
-                    let scl = state.scl_key.and_then(|key| {
-                        let c = choices.iter().find(|c| c.key() == key)?;
-                        Some(LocalBandMathInput {
-                            layer_id: c.layer_id,
-                            band_index: c.band_index,
-                            label: c.short_label.clone(),
-                        })
-                    });
-                    let title = if state.title.trim().is_empty() {
-                        format!(
-                            "{} ({})",
-                            state.formula.short_label(),
-                            inputs
-                                .iter()
-                                .map(|b| b.label.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    } else {
-                        state.title.trim().to_owned()
-                    };
-                    actions.push(LayerUiAction::CreateBandMath(LocalBandMathSpec {
-                        title,
-                        formula: state.formula,
-                        inputs,
-                        scl,
-                    }));
-                }
+                actions.push(LayerUiAction::CreateBandMath(spec));
             }
         });
     });

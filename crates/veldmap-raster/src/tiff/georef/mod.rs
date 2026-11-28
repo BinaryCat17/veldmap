@@ -208,11 +208,22 @@ fn geo_placement(
 }
 
 fn synthesize_affine_ties(a: [f64; 6], width: u32, height: u32, half: f64) -> Vec<GeoTie> {
-    veldmap_core::geo::TieGrid::sample_geographic_affine_pixels(a, width, height, half, false)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(px, py, lat, lon)| GeoTie { px, py, lon, lat })
-        .collect()
+    veldmap_core::geo::TieGrid::sample_geographic_affine_pixels(
+        a,
+        width,
+        height,
+        half,
+        veldmap_core::geo::SingletonAxisPolicy::SnapBounds,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .map(|s| GeoTie {
+        px: s.px,
+        py: s.py,
+        lon: s.lon,
+        lat: s.lat,
+    })
+    .collect()
 }
 
 fn geo_ties(

@@ -5,7 +5,7 @@ use eframe::egui;
 use crate::format;
 use crate::layers::{LayerSummary, LayerSummaryKind, OverlayEdit};
 use crate::ui::widgets::{paint_loading_shimmer, show_opacity_slider};
-use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use super::LayerUiAction;
 use super::band_math_card::show_band_math_controls;
@@ -234,12 +234,12 @@ pub(super) fn show_raster_card(
             ui.horizontal(|ui| {
                 if let LayerSummaryKind::BandMath(ref bm) = layer.kind {
                     ui.colored_label(
-                        crate::ui::BADGE_RECIPE_COLOR,
+                        BADGE_RECIPE_COLOR,
                         egui::RichText::new(&bm.recipe_label).small().strong(),
                     );
                 } else if let LayerSummaryKind::Timeline(ref tl) = layer.kind {
                     ui.colored_label(
-                        crate::ui::BADGE_RECIPE_COLOR,
+                        BADGE_RECIPE_COLOR,
                         egui::RichText::new(format!("Timeline ({})", tl.epochs.len()))
                             .small()
                             .strong(),
@@ -247,7 +247,7 @@ pub(super) fn show_raster_card(
                 }
                 if layer.is_remote {
                     ui.colored_label(
-                        crate::ui::BADGE_CLOUD_COLOR,
+                        BADGE_CLOUD_COLOR,
                         egui::RichText::new("Cloud COG").small().strong(),
                     );
                 }

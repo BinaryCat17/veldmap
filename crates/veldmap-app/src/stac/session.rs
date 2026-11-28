@@ -1,39 +1,27 @@
 //! STAC async search & `links[rel="next"]` pagination orchestration
-//! (`StacSession`), Pass-2 footprint/highlight overlay caches, and
-//! auth/refresh-aware request builders for single COGs, recipes, and timelines.
+//! (`StacSession`) and Pass-2 footprint/highlight overlay caches.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use veldmap_core::geo::GeoJsonGeometry;
 use veldmap_core::sync::{CancelToken, Wakeup};
-#[cfg(test)]
-use veldmap_net::StacAuth;
 use veldmap_net::{
-    MAX_STAC_PAGINATED_ITEMS, NetContext, StacCatalogConfig, StacClient, StacItem, StacNextLink,
-    StacSearchQuery, StacSearchResult,
+    MAX_STAC_PAGINATED_ITEMS, NetContext, StacAuth, StacCatalogConfig, StacClient, StacItem,
+    StacNextLink, StacSearchQuery, StacSearchResult,
 };
 
-use crate::layers::{
-    BandMathPreset, RemoteBandMathRequest, RemoteCogRequest, StacCogAuthMode, TimelineOpenRequest,
-};
 use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::storage::settings::StacSettings;
 
 use super::aoi::{AoiState, VectorOverlayStyle, build_vector_layer};
-use super::auth::{
-    AuthTrust, build_stac_item_refresh_policy, effective_persisted_auth_mode, resolve_cog_auth,
-};
-use super::timeline::{
-    StacTimelineGroupView, StacTimelineMode, build_stac_timeline_request, build_timeline_groups,
-    to_remote_band_spec,
-};
+use super::pagination::{PaginationState, SearchFlight};
+use super::timeline::{StacTimelineGroupView, build_timeline_groups};
 use super::types::{StacProfileView, StacSearchRequest};
 use super::views::{
     build_item_view, builtin_sample_recipe_views, builtin_sample_scene_views, item_geometry,
 };
-use super::{StacCogStreamSpec, StacItemView, StacRecipeAssetView, StacViewSnapshot};
+use super::{StacItemView, StacViewSnapshot};
 
 /// Default visual styles (sRGB RGB + linear alpha) for STAC overlays on globe.
 const STAC_FOOTPRINT_STYLE: VectorOverlayStyle = VectorOverlayStyle {
@@ -56,114 +44,6 @@ struct SearchDoneMsg {
     catalog: Option<StacCatalogConfig>,
     query: Option<StacSearchQuery>,
     outcome: Result<StacSearchResult, String>,
-}
-
-/// Hard bound on paginated STAC page fetches per search session so a server
-/// emitting infinite distinct empty-page cursors cannot loop unboundedly.
-const MAX_STAC_PAGES: usize = 50;
-
-/// In-flight STAC async search sequence, cancellation handle, and status flags.
-#[derive(Default)]
-struct SearchFlight {
-    seq: u64,
-    cancel: Option<CancelToken>,
-    searching: bool,
-    loading_more: bool,
-}
-
-impl SearchFlight {
-    fn start(&mut self, shutdown: &CancelToken, loading_more: bool) -> (u64, CancelToken) {
-        if let Some(prev) = self.cancel.take() {
-            prev.cancel();
-        }
-        self.seq = self.seq.saturating_add(1);
-        let cancel = shutdown.child_token();
-        self.cancel = Some(cancel.clone());
-        self.searching = true;
-        self.loading_more = loading_more;
-        (self.seq, cancel)
-    }
-
-    fn cancel(&mut self) {
-        if let Some(tok) = self.cancel.take() {
-            tok.cancel();
-        }
-        self.seq = self.seq.saturating_add(1);
-        self.searching = false;
-        self.loading_more = false;
-    }
-
-    fn finish(&mut self) {
-        self.searching = false;
-        self.loading_more = false;
-        self.cancel = None;
-    }
-}
-
-/// Deduplication key for a STAC `links[rel="next"]` pagination cursor.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct NextCursorKey {
-    href: String,
-    is_post: bool,
-    body: Option<String>,
-    merge: bool,
-}
-
-impl NextCursorKey {
-    fn from_link(link: &StacNextLink) -> Self {
-        Self {
-            href: link.href.clone(),
-            is_post: matches!(link.method, veldmap_net::StacNextMethod::Post),
-            body: link.body.clone(),
-            merge: link.merge,
-        }
-    }
-}
-
-/// Bounded `links[rel="next"]` pagination state and cycle guard.
-#[derive(Default)]
-struct PaginationState {
-    next_link: Option<StacNextLink>,
-    visited_cursors: HashSet<NextCursorKey>,
-    pages_fetched: usize,
-    truncated_at_cap: bool,
-}
-
-impl PaginationState {
-    fn first_page(next_link: Option<StacNextLink>, truncated_at_cap: bool) -> Self {
-        Self {
-            next_link,
-            visited_cursors: HashSet::new(),
-            pages_fetched: 1,
-            truncated_at_cap,
-        }
-    }
-
-    fn try_take_next_link(&mut self) -> Option<StacNextLink> {
-        let next_link = self.next_link.clone()?;
-        if self.pages_fetched >= MAX_STAC_PAGES {
-            self.next_link = None;
-            return None;
-        }
-        if !self
-            .visited_cursors
-            .insert(NextCursorKey::from_link(&next_link))
-        {
-            self.next_link = None;
-            return None;
-        }
-        Some(next_link)
-    }
-
-    fn advance_page(&mut self, next_link: Option<StacNextLink>) {
-        self.pages_fetched = self.pages_fetched.saturating_add(1);
-        self.next_link = next_link.filter(|link| {
-            self.pages_fetched < MAX_STAC_PAGES
-                && !self
-                    .visited_cursors
-                    .contains(&NextCursorKey::from_link(link))
-        });
-    }
 }
 
 /// Cohesive state for the currently loaded STAC search result set, keeping
@@ -328,134 +208,24 @@ impl StacSession {
         }
     }
 
-    fn uses_custom_auth(&self) -> bool {
+    pub(super) fn uses_custom_auth(&self) -> bool {
         self.active.as_ref().is_some_and(|a| a.uses_custom_auth)
     }
 
-    /// Resolve origin-aware URL & custom HTTP headers for opening a remote COG
-    /// using this session's last search-result auth context and `stac_settings`.
-    pub(super) fn resolve_cog_auth(
-        &self,
-        url: &str,
-        mode: StacCogAuthMode,
-        stac_settings: &StacSettings,
-    ) -> (String, Vec<(String, String)>) {
+    pub(super) fn search_auth_context(&self) -> (bool, Option<&str>, Option<&StacAuth>) {
         let uses_custom_auth = self.uses_custom_auth();
         let catalog_endpoint = self.active.as_ref().map(|a| a.catalog.endpoint.as_str());
         let result_auth = self
             .active
             .as_ref()
             .and_then(|a| a.uses_custom_auth.then_some(&a.catalog.auth));
-        resolve_cog_auth(
-            url,
-            mode,
-            uses_custom_auth,
-            catalog_endpoint,
-            result_auth,
-            stac_settings,
-        )
+        (uses_custom_auth, catalog_endpoint, result_auth)
     }
 
-    /// Normalize `mode` against this session's active search-result auth flag
-    /// for safe persistence in `session.json` / `.veldmap.json`.
-    fn effective_persisted_auth_mode(&self, mode: StacCogAuthMode) -> StacCogAuthMode {
-        effective_persisted_auth_mode(mode, self.uses_custom_auth())
-    }
-
-    /// Build an authenticated, refresh-capable [`RemoteCogRequest`] from a UI
-    /// [`StacCogStreamSpec`].
-    pub(crate) fn build_cog_request(
-        &self,
-        spec: StacCogStreamSpec,
-        stac_settings: &StacSettings,
-    ) -> RemoteCogRequest {
-        let raw_url = spec.url.into_inner();
-        let persisted_auth = self.effective_persisted_auth_mode(spec.auth_mode);
-        let (url, extra_headers) = self.resolve_cog_auth(&raw_url, spec.auth_mode, stac_settings);
-        let refresh_policy = build_stac_item_refresh_policy(
-            spec.stac_item_href.as_deref(),
-            spec.asset_key.as_deref(),
-            AuthTrust::LocalSession,
-            stac_settings,
-        );
-        RemoteCogRequest {
-            url,
-            title: spec.title,
-            auth_mode: persisted_auth,
-            extra_headers,
-            external_bands: spec.external_bands,
-            is_scl: spec.is_scl,
-            stac_item_href: spec.stac_item_href,
-            asset_key: spec.asset_key,
-            refresh_policy,
-            visible: true,
-            opacity: 1.0,
-            style: None,
-            fly_to: true,
-            restore_id: None,
-        }
-    }
-
-    /// Build an authenticated, refresh-capable [`RemoteBandMathRequest`] for a
-    /// 1-click STAC Scene Recipe or built-in sample recipe.
-    pub(crate) fn build_recipe_request(
-        &self,
-        title: String,
-        preset: BandMathPreset,
-        auth_mode: StacCogAuthMode,
-        bands: Vec<StacRecipeAssetView>,
-        scl: Option<StacRecipeAssetView>,
-        stac_settings: &StacSettings,
-    ) -> RemoteBandMathRequest {
-        let persisted_auth = self.effective_persisted_auth_mode(auth_mode);
-        let resolve = |url: &str, m: StacCogAuthMode| self.resolve_cog_auth(url, m, stac_settings);
-        let resolved_bands = bands
-            .iter()
-            .map(|b| to_remote_band_spec(b, persisted_auth, stac_settings, &resolve))
-            .collect();
-        let resolved_scl = scl
-            .as_ref()
-            .map(|s| to_remote_band_spec(s, persisted_auth, stac_settings, &resolve));
-        RemoteBandMathRequest {
-            title,
-            preset,
-            bands: resolved_bands,
-            scl: resolved_scl,
-            visible: true,
-            opacity: 1.0,
-            style: None,
-            fly_to: true,
-            restore_id: None,
-        }
-    }
-
-    /// Build a chronologically ordered [`TimelineOpenRequest`] from currently
-    /// loaded STAC search results matching `group_key` (`mgrs_tile` or `"AOI"`).
-    pub(crate) fn build_timeline_request(
-        &self,
-        group_key: &str,
-        mode: StacTimelineMode,
-        stac_settings: &StacSettings,
-    ) -> Result<TimelineOpenRequest, String> {
-        let auth_mode = self.effective_persisted_auth_mode(StacCogAuthMode::FromSearchResult);
-        let item_views = self
-            .active
-            .as_ref()
-            .map_or(&[][..], |a| a.item_views.as_slice());
-        build_stac_timeline_request(
-            self.items(),
-            item_views,
-            group_key,
-            mode,
-            auth_mode,
-            stac_settings,
-            |url, m| self.resolve_cog_auth(url, m, stac_settings),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
+    pub(super) fn active_items_and_views(&self) -> (&[StacItem], &[StacItemView]) {
+        self.active.as_ref().map_or((&[], &[]), |a| {
+            (a.result.items.as_slice(), a.item_views.as_slice())
+        })
     }
 
     /// Record a STAC/Cloud error as the single source of truth without bumping
@@ -467,72 +237,6 @@ impl StacSession {
     /// Clear the active STAC/Cloud error without bumping [`Self::rev`].
     pub(crate) fn clear_error(&mut self) {
         self.last_error = None;
-    }
-
-    #[cfg(test)]
-    pub(super) fn seed_queued_search_for_test(
-        &mut self,
-        seq: u64,
-        catalog_endpoint: &str,
-        result: StacSearchResult,
-    ) {
-        self.flight.seq = seq;
-        self.flight.searching = true;
-        self.flight.loading_more = false;
-        let _ = self.tx.send(SearchDoneMsg {
-            seq,
-            append: false,
-            uses_custom_auth: false,
-            catalog: Some(StacCatalogConfig {
-                endpoint: catalog_endpoint.to_owned(),
-                collection: String::new(),
-                auth: StacAuth::None,
-            }),
-            query: Some(StacSearchQuery::default()),
-            outcome: Ok(result),
-        });
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_result_auth_context_for_test(
-        &mut self,
-        uses_custom_auth: bool,
-        catalog_endpoint: Option<&str>,
-        auth: StacAuth,
-    ) {
-        match catalog_endpoint {
-            Some(endpoint) => {
-                self.active = Some(ActiveSearchResults {
-                    result: StacSearchResult {
-                        items: Vec::new(),
-                        matched: None,
-                        next_link: None,
-                    },
-                    catalog: StacCatalogConfig {
-                        endpoint: endpoint.to_owned(),
-                        collection: String::new(),
-                        auth,
-                    },
-                    query: StacSearchQuery::default(),
-                    uses_custom_auth,
-                    pagination: PaginationState::default(),
-                    item_views: Vec::new(),
-                    timeline_groups: Vec::new(),
-                    selected_idx: None,
-                    hovered_idx: None,
-                    footprints_draw: None,
-                    highlight_draw: None,
-                });
-            }
-            None => {
-                self.active = None;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn aoi_bbox(&self) -> Option<[f64; 4]> {
-        self.aoi.bbox()
     }
 
     pub(crate) fn export_aoi_geojson(&self) -> Option<String> {
@@ -585,51 +289,39 @@ impl StacSession {
         true
     }
 
-    pub(crate) fn items(&self) -> &[StacItem] {
-        self.active
-            .as_ref()
-            .map_or(&[], |a| a.result.items.as_slice())
-    }
-
-    #[cfg(test)]
-    pub(super) fn matched(&self) -> Option<u64> {
-        self.active.as_ref().and_then(|a| a.result.matched)
+    fn set_active_index(&mut self, idx: Option<usize>, is_hover: bool) -> bool {
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        let clamped = idx.filter(|&i| i < active.result.items.len());
+        let slot = if is_hover {
+            &mut active.hovered_idx
+        } else {
+            &mut active.selected_idx
+        };
+        if *slot == clamped {
+            return false;
+        }
+        let prev_active = active.hovered_idx.or(active.selected_idx);
+        if is_hover {
+            active.hovered_idx = clamped;
+        } else {
+            active.selected_idx = clamped;
+        }
+        if active.hovered_idx.or(active.selected_idx) != prev_active {
+            let rev = self.rev.wrapping_add(1);
+            self.rev = rev;
+            active.rebuild_highlight(rev);
+        }
+        true
     }
 
     pub(crate) fn set_selected(&mut self, idx: Option<usize>) -> bool {
-        let Some(active) = &mut self.active else {
-            return false;
-        };
-        let clamped = idx.filter(|&i| i < active.result.items.len());
-        if active.selected_idx == clamped {
-            return false;
-        }
-        let prev_active = active.hovered_idx.or(active.selected_idx);
-        active.selected_idx = clamped;
-        if active.hovered_idx.or(active.selected_idx) != prev_active {
-            let rev = self.rev.wrapping_add(1);
-            self.rev = rev;
-            active.rebuild_highlight(rev);
-        }
-        true
+        self.set_active_index(idx, false)
     }
 
     pub(crate) fn set_hovered(&mut self, idx: Option<usize>) -> bool {
-        let Some(active) = &mut self.active else {
-            return false;
-        };
-        let clamped = idx.filter(|&i| i < active.result.items.len());
-        if active.hovered_idx == clamped {
-            return false;
-        }
-        let prev_active = active.hovered_idx.or(active.selected_idx);
-        active.hovered_idx = clamped;
-        if active.hovered_idx.or(active.selected_idx) != prev_active {
-            let rev = self.rev.wrapping_add(1);
-            self.rev = rev;
-            active.rebuild_highlight(rev);
-        }
-        true
+        self.set_active_index(idx, true)
     }
 
     pub(crate) fn clear_results(&mut self) -> bool {
@@ -725,7 +417,7 @@ impl StacSession {
         if self.flight.searching {
             return Ok(());
         }
-        if self.items().len() >= MAX_STAC_PAGINATED_ITEMS {
+        if self.active_items_and_views().0.len() >= MAX_STAC_PAGINATED_ITEMS {
             return Ok(());
         }
         let Some(net) = self.net.clone() else {
@@ -849,6 +541,80 @@ impl StacSession {
         }
         if let Some(aoi) = self.aoi.draw_layer() {
             out.push(aoi.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+impl StacSession {
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub(crate) const fn aoi_bbox(&self) -> Option<[f64; 4]> {
+        self.aoi.bbox()
+    }
+
+    pub(super) fn matched(&self) -> Option<u64> {
+        self.active.as_ref().and_then(|a| a.result.matched)
+    }
+
+    pub(super) fn seed_queued_search_for_test(
+        &mut self,
+        seq: u64,
+        catalog_endpoint: &str,
+        result: StacSearchResult,
+    ) {
+        self.flight.seq = seq;
+        self.flight.searching = true;
+        self.flight.loading_more = false;
+        let _ = self.tx.send(SearchDoneMsg {
+            seq,
+            append: false,
+            uses_custom_auth: false,
+            catalog: Some(StacCatalogConfig {
+                endpoint: catalog_endpoint.to_owned(),
+                collection: String::new(),
+                auth: StacAuth::None,
+            }),
+            query: Some(StacSearchQuery::default()),
+            outcome: Ok(result),
+        });
+    }
+
+    pub(super) fn set_result_auth_context_for_test(
+        &mut self,
+        uses_custom_auth: bool,
+        catalog_endpoint: Option<&str>,
+        auth: StacAuth,
+    ) {
+        match catalog_endpoint {
+            Some(endpoint) => {
+                self.active = Some(ActiveSearchResults {
+                    result: StacSearchResult {
+                        items: Vec::new(),
+                        matched: None,
+                        next_link: None,
+                    },
+                    catalog: StacCatalogConfig {
+                        endpoint: endpoint.to_owned(),
+                        collection: String::new(),
+                        auth,
+                    },
+                    query: StacSearchQuery::default(),
+                    uses_custom_auth,
+                    pagination: PaginationState::default(),
+                    item_views: Vec::new(),
+                    timeline_groups: Vec::new(),
+                    selected_idx: None,
+                    hovered_idx: None,
+                    footprints_draw: None,
+                    highlight_draw: None,
+                });
+            }
+            None => {
+                self.active = None;
+            }
         }
     }
 }

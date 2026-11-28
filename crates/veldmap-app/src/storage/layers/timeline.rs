@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::colormap::ColormapId;
 use crate::layers::{
-    BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, TimelineCompareMode,
-    TimelineEpochPersistSource,
+    BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, StacCogAuthMode,
+    TimelineCompareMode, TimelineEpochPersistSource, TimelinePersistEntry,
 };
 use crate::{clamp_opacity, clamp_unit_ratio};
 
@@ -49,21 +49,8 @@ impl SavedTimelineEpochSource {
                 path: path.clone(),
                 crs_override: crs_override.as_ref().map(OpaqueCrsOverride::from),
             },
-            TimelineEpochPersistSource::RemoteSingle {
-                canonical_url,
-                auth_mode,
-                external_bands,
-                is_scl,
-                stac_item_href,
-                asset_key,
-            } => Self::RemoteSingle {
-                remote: SavedRemoteAssetRef::from_persist_parts(
-                    canonical_url.clone(),
-                    *auth_mode,
-                    external_bands,
-                    stac_item_href.clone(),
-                    asset_key.clone(),
-                ),
+            TimelineEpochPersistSource::RemoteSingle { remote, is_scl } => Self::RemoteSingle {
+                remote: SavedRemoteAssetRef::from_persist(remote),
                 is_scl: *is_scl,
             },
             TimelineEpochPersistSource::BandMath { bands, scl } => Self::BandMath {
@@ -224,6 +211,64 @@ impl Default for SavedTimelineEntry {
 }
 
 impl SavedTimelineEntry {
+    pub(super) fn from_persist(entry: TimelinePersistEntry) -> Self {
+        Self {
+            title: entry.title,
+            visible: entry.visible,
+            opacity: entry.opacity,
+            epochs: entry
+                .epochs
+                .into_iter()
+                .map(|e| SavedTimelineEpoch {
+                    label: e.label,
+                    date_label: e.date_label,
+                    sort_key: e.sort_key,
+                    cloud_cover: e.cloud_cover,
+                    source: SavedTimelineEpochSource::from_persist(&e.source),
+                })
+                .collect(),
+            recipe_preset: entry.recipe_preset.map(WireBandMathPreset::from),
+            band_math_style: entry.band_math_style.as_ref().map(SavedBandMathStyle::from),
+            single_style: entry.single_style.as_ref().map(SavedLayerStyle::from),
+            active_idx: entry.active_idx,
+            compare: SavedTimelineCompareMode::from(entry.compare),
+            max_cloud_cover: entry.max_cloud_cover,
+            diff_colormap: Some(WireColormapId::from(entry.diff_colormap)),
+            diff_invert_colormap: entry.diff_invert_colormap,
+            diff_stretch_min: entry.diff_stretch_min,
+            diff_stretch_max: entry.diff_stretch_max,
+        }
+    }
+
+    pub(super) fn visit_local_paths_mut(&mut self, mut f: impl FnMut(&mut PathBuf)) {
+        for epoch in &mut self.epochs {
+            match &mut epoch.source {
+                SavedTimelineEpochSource::LocalSingle { path, .. } => f(path),
+                SavedTimelineEpochSource::RemoteSingle { .. } => {}
+                src @ SavedTimelineEpochSource::BandMath { .. } => {
+                    src.for_each_band_asset_mut(|asset| asset.visit_local_path_mut(&mut f));
+                }
+            }
+        }
+    }
+
+    pub(super) fn map_remote_auth_modes(
+        &mut self,
+        mut map_mode: impl FnMut(&str, StacCogAuthMode) -> StacCogAuthMode,
+    ) {
+        for epoch in &mut self.epochs {
+            match &mut epoch.source {
+                SavedTimelineEpochSource::LocalSingle { .. } => {}
+                SavedTimelineEpochSource::RemoteSingle { remote, .. } => {
+                    remote.map_auth_mode(&mut map_mode);
+                }
+                src @ SavedTimelineEpochSource::BandMath { .. } => {
+                    src.for_each_band_asset_mut(|asset| asset.map_remote_auth_mode(&mut map_mode));
+                }
+            }
+        }
+    }
+
     pub(crate) fn recipe_preset(&self) -> Option<BandMathPreset> {
         self.recipe_preset.map(BandMathPreset::from)
     }

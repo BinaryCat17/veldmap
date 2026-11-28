@@ -10,7 +10,7 @@ use crate::layers::{
     TimelineSummary,
 };
 use crate::ui::ERROR_TEXT_COLOR;
-use crate::ui::widgets::{DragCommit, track_response_drag_commit};
+use crate::ui::widgets::track_response_drag_commit;
 
 use super::LayerUiAction;
 use super::band_math_card::show_band_math_controls_with_options;
@@ -98,20 +98,19 @@ fn show_scrubber_bar(
                 .show_value(false)
                 .trailing_fill(true),
         );
-        match track_response_drag_commit(ui, ("tl_scrub", id), &slider) {
-            DragCommit::None => {}
-            state @ (DragCommit::Preview | DragCommit::Commit) => {
-                let target_idx = tl
-                    .filtered_indices
-                    .get(pos)
-                    .copied()
-                    .unwrap_or(tl.active_idx);
-                actions.push(LayerUiAction::edit_raster_drag(
-                    id,
-                    OverlayEdit::Timeline(TimelineEdit::SetActiveEpoch(target_idx)),
-                    matches!(state, DragCommit::Commit),
-                ));
-            }
+        if let Some(commit) =
+            track_response_drag_commit(ui, ("tl_scrub", id), &slider).into_commit()
+        {
+            let target_idx = tl
+                .filtered_indices
+                .get(pos)
+                .copied()
+                .unwrap_or(tl.active_idx);
+            actions.push(LayerUiAction::edit_raster_drag(
+                id,
+                OverlayEdit::Timeline(TimelineEdit::SetActiveEpoch(target_idx)),
+                commit,
+            ));
         }
         if ui
             .add_enabled(
@@ -152,15 +151,13 @@ fn show_cloud_filter_row(
                     .suffix("%")
                     .fixed_decimals(0),
             );
-            match track_response_drag_commit(ui, ("tl_cloud", id), &r) {
-                DragCommit::None => {}
-                state @ (DragCommit::Preview | DragCommit::Commit) => {
-                    actions.push(LayerUiAction::edit_raster_drag(
-                        id,
-                        OverlayEdit::Timeline(TimelineEdit::SetCloudFilter(Some(limit))),
-                        matches!(state, DragCommit::Commit),
-                    ));
-                }
+            if let Some(commit) = track_response_drag_commit(ui, ("tl_cloud", id), &r).into_commit()
+            {
+                actions.push(LayerUiAction::edit_raster_drag(
+                    id,
+                    OverlayEdit::Timeline(TimelineEdit::SetCloudFilter(Some(limit))),
+                    commit,
+                ));
             }
         }
     });

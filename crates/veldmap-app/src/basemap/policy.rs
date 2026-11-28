@@ -39,7 +39,7 @@ impl BasemapCarrierPolicy {
         }
     }
 
-    pub(crate) const fn with_polar_revs(
+    pub(super) const fn with_polar_revs(
         active_source: SourceId,
         polar_revs: [u32; 2],
         polar_fallback_revs: [u32; 2],
@@ -52,7 +52,7 @@ impl BasemapCarrierPolicy {
     }
 
     /// Primary [`TileKey`] serving `tex_id` under this basemap policy.
-    pub(crate) const fn primary_key(self, tex_id: QuadTileId) -> TileKey {
+    pub(super) const fn primary_key(self, tex_id: QuadTileId) -> TileKey {
         match tex_id.scheme {
             PlanetaryScheme::PolarCap { north } => {
                 let idx = if north { 0 } else { 1 };
@@ -66,7 +66,7 @@ impl BasemapCarrierPolicy {
 
     /// Optional offline bundled fallback [`TileKey`] when `primary_key(tex_id)`
     /// has no cached carrier in VRAM yet.
-    pub(crate) const fn fallback_key(self, tex_id: QuadTileId) -> Option<TileKey> {
+    pub(super) const fn fallback_key(self, tex_id: QuadTileId) -> Option<TileKey> {
         match tex_id.scheme {
             PlanetaryScheme::PolarCap { north } => {
                 let idx = if north { 0 } else { 1 };
@@ -129,7 +129,7 @@ pub const fn bundled_tile_key(id: QuadTileId) -> TileKey {
 
 /// Build the display `TileKey` for a bundled/harmonic `PolarCap` tile at
 /// `decode_rev`.
-pub const fn bundled_polar_tile_key(id: QuadTileId, decode_rev: u32) -> TileKey {
+pub(super) const fn bundled_polar_tile_key(id: QuadTileId, decode_rev: u32) -> TileKey {
     let mut key = TileKey::display_quad(SourceId::BUNDLED_BASEMAP, id);
     key.decode_rev = decode_rev;
     key

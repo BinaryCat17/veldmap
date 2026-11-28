@@ -17,7 +17,7 @@ use veldmap_raster::{ExternalBandMeta, PyramidMeta, RasterSource};
 
 use crate::gpu_tiles::tile_format_bytes;
 
-use super::{BandAssetPersistEntry, CrsOverride};
+use super::{BandAssetPersistEntry, CrsOverride, RemoteAssetPersistInfo};
 
 /// Authentication policy for opening a remote Cloud-Optimized GeoTIFF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +212,18 @@ pub(super) struct RemoteAssetMeta {
     pub(super) asset_key: Option<String>,
 }
 
+impl RemoteAssetMeta {
+    pub(super) fn to_persist_info(&self) -> RemoteAssetPersistInfo {
+        RemoteAssetPersistInfo {
+            canonical_url: self.canonical_url.clone(),
+            auth_mode: self.auth_mode,
+            external_bands: self.external_bands.clone(),
+            stac_item_href: self.stac_item_href.clone(),
+            asset_key: self.asset_key.clone(),
+        }
+    }
+}
+
 /// Origin of a [`RasterAsset`]: either a local file on disk or a remote
 /// Cloud-Optimized GeoTIFF accessed via HTTP Range requests.
 #[derive(Clone)]
@@ -343,11 +355,7 @@ impl RasterAsset {
             },
             LayerOrigin::Remote { meta, .. } => BandAssetPersistEntry::Remote {
                 label: self.label.clone(),
-                canonical_url: meta.canonical_url.clone(),
-                auth_mode: meta.auth_mode,
-                external_bands: meta.external_bands.clone(),
-                stac_item_href: meta.stac_item_href.clone(),
-                asset_key: meta.asset_key.clone(),
+                remote: meta.to_persist_info(),
                 band_index,
             },
         }

@@ -2,14 +2,16 @@
 //! (`SingleRaster` | `BandMath` | `Timeline`, extensible to Slice 5B
 //! `DemMosaic`) backed by cohesive [`RasterAsset`] units.
 
+mod edits;
+mod reload;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
-use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileStreamSpec};
+use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey};
 use veldmap_net::HttpRangeSource;
-use veldmap_raster::{BandStats, PyramidMeta, RasterSource, stream_spec_for_band};
+use veldmap_raster::{PyramidMeta, RasterSource, stream_spec_for_band};
 
 use crate::colormap::CategoricalPaletteId;
 use crate::render::ScratchDemand;
@@ -17,9 +19,13 @@ use crate::{clamp_opacity, display_name_from_path};
 
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathLayerData, BandMathStyle};
-use super::style::{LayerStyle, LayerStyleSpec, ScientificStyle, TrackKind};
-use super::timeline::{TimelineEpochContent, TimelineLayerData, TimelineOpenRequest};
+use super::style::{LayerStyle, LayerStyleSpec, TrackKind};
+#[cfg(test)]
+use super::timeline::TimelineEpochContent;
+use super::timeline::{TimelineLayerData, TimelineOpenRequest};
 use super::{CrsOverride, LayerId, LayerInitOptions};
+
+use self::reload::ReloadState;
 
 /// Iterator over every actively rendered or prefetched [`LayerStream`] owned
 /// by an [`OverlayLayer`] (omitting a `BandMath` layer's `SCL` stream while its
@@ -44,51 +50,6 @@ impl<'a> Iterator for ActiveStreams<'a> {
             }
             Self::Timeline(iter) => iter.next(),
         }
-    }
-}
-
-/// Layer-domain state transition record returned by [`OverlayLayer::begin_reload`].
-pub(super) struct ReloadPrep {
-    pub(super) reload_seq: u64,
-    pub(super) old_source: SourceId,
-    pub(super) old_cancel: Option<CancelToken>,
-}
-
-/// Cohesive per-layer reload lifecycle state.
-#[derive(Default)]
-struct ReloadState {
-    in_progress: bool,
-    seq: u64,
-    cancel: Option<CancelToken>,
-}
-
-impl ReloadState {
-    const fn is_in_progress(&self) -> bool {
-        self.in_progress
-    }
-
-    const fn seq(&self) -> u64 {
-        self.seq
-    }
-
-    const fn matches_seq(&self, seq: u64) -> bool {
-        self.seq == seq
-    }
-
-    fn begin(&mut self, cancel: CancelToken) -> (u64, Option<CancelToken>) {
-        let old_cancel = self.cancel.replace(cancel);
-        self.seq = self.seq.saturating_add(1);
-        self.in_progress = true;
-        (self.seq, old_cancel)
-    }
-
-    fn clear_active(&mut self) {
-        self.in_progress = false;
-        self.cancel = None;
-    }
-
-    fn take_cancel(&mut self) -> Option<CancelToken> {
-        self.cancel.take()
     }
 }
 
@@ -445,7 +406,7 @@ impl OverlayLayer {
                 bands: bm.bands.iter(),
                 scl: bm
                     .style
-                    .scl_mask_enabled
+                    .scl_mask_enabled()
                     .then(|| bm.scl.as_ref().map(RasterAsset::stream))
                     .flatten(),
             },
@@ -511,263 +472,6 @@ impl OverlayLayer {
         }
     }
 
-    /// Return the active single-raster [`RasterAsset`] that should receive
-    /// background band statistics (`SingleRaster` or active ready `Single`
-    /// epoch of a `Timeline`).
-    pub(super) fn stats_target_asset(&self) -> Option<&RasterAsset> {
-        match &self.kind {
-            LayerKind::SingleRaster { asset, .. } => Some(asset),
-            LayerKind::Timeline(tl) => match tl.active_ready_content() {
-                Some(TimelineEpochContent::Single { asset, .. }) => Some(asset),
-                _ => None,
-            },
-            LayerKind::BandMath(_) => None,
-        }
-    }
-
-    pub(super) fn has_single_source(&self, source_id: SourceId) -> bool {
-        match &self.kind {
-            LayerKind::SingleRaster { asset, .. } => asset.source_id() == source_id,
-            LayerKind::Timeline(tl) => tl.has_single_source(source_id),
-            LayerKind::BandMath(_) => false,
-        }
-    }
-
-    pub(super) fn needs_band_stats(&self) -> Option<BandKey> {
-        if !self.is_active() {
-            return None;
-        }
-        let check = |asset: &RasterAsset, style: &LayerStyle| {
-            let spec = asset.meta().spec;
-            (spec.format == PixelFormat::R32Float && style.scientific().needs_stats())
-                .then_some(spec.band)
-        };
-        match &self.kind {
-            LayerKind::SingleRaster { asset, style, .. } => check(asset, style),
-            LayerKind::Timeline(tl) => match tl.active_ready_content() {
-                Some(TimelineEpochContent::Single { asset, style }) => check(asset, style),
-                _ => None,
-            },
-            LayerKind::BandMath(_) => None,
-        }
-    }
-
-    pub(super) fn begin_stats_job(&mut self, job_id: u64, cancel: CancelToken) {
-        match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => {
-                style.scientific_mut().begin_loading(job_id, cancel);
-            }
-            LayerKind::Timeline(tl) => tl.begin_active_stats_job(job_id, cancel),
-            LayerKind::BandMath(_) => {}
-        }
-    }
-
-    pub(super) fn cancel_stats_job(&mut self) {
-        match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => {
-                style.scientific_mut().cancel_loading();
-            }
-            LayerKind::Timeline(tl) => tl.cancel_stats_jobs(),
-            LayerKind::BandMath(_) => {}
-        }
-    }
-
-    fn apply_scientific_stats_for_source(
-        &mut self,
-        source_id: SourceId,
-        band: BandKey,
-        mut apply: impl FnMut(&mut ScientificStyle) -> bool,
-    ) -> bool {
-        match &mut self.kind {
-            LayerKind::SingleRaster { asset, style, .. } => {
-                if asset.source_id() == source_id
-                    && asset.meta().spec.band == band
-                    && asset.meta().spec.format == PixelFormat::R32Float
-                {
-                    apply(style.scientific_mut())
-                } else {
-                    false
-                }
-            }
-            LayerKind::Timeline(tl) => tl.apply_scientific_stats_for_source(source_id, band, apply),
-            LayerKind::BandMath(_) => false,
-        }
-    }
-
-    pub(super) fn apply_band_stats_ready(
-        &mut self,
-        source_id: SourceId,
-        band: BandKey,
-        stats: Arc<BandStats>,
-    ) -> bool {
-        self.apply_scientific_stats_for_source(source_id, band, |sci| {
-            sci.apply_ready(Arc::clone(&stats));
-            true
-        })
-    }
-
-    pub(super) fn apply_band_stats_empty(
-        &mut self,
-        source_id: SourceId,
-        band: BandKey,
-        job_id: u64,
-    ) -> bool {
-        self.apply_scientific_stats_for_source(source_id, band, |sci| sci.apply_empty(job_id))
-    }
-
-    pub(super) fn apply_band_stats_cancelled(
-        &mut self,
-        source_id: SourceId,
-        band: BandKey,
-        job_id: u64,
-    ) -> bool {
-        self.apply_scientific_stats_for_source(source_id, band, |sci| sci.apply_cancelled(job_id))
-    }
-
-    /// Switch a single-raster layer's active stream (`Display` / `Scientific` /
-    /// `Categorical` + band index). Returns `true` if the active stream changed.
-    pub(super) fn set_active_stream(&mut self, spec: TileStreamSpec) -> Result<bool, String> {
-        let LayerKind::SingleRaster { asset, style } = &mut self.kind else {
-            return Err(
-                "only single-raster layers support switching single-band streams".to_owned(),
-            );
-        };
-        let changed = asset.set_active_stream(spec)?;
-        if changed {
-            style.on_stream_switched(spec);
-        }
-        Ok(changed)
-    }
-
-    pub(super) fn set_visible(&mut self, visible: bool) -> bool {
-        if self.visible == visible {
-            return false;
-        }
-        self.visible = visible;
-        if !visible {
-            self.clear_wanted();
-        }
-        true
-    }
-
-    pub(super) fn set_opacity(&mut self, opacity: f32) -> bool {
-        let clamped = clamp_opacity(opacity);
-        if (self.opacity - clamped).abs() <= f32::EPSILON {
-            return false;
-        }
-        self.opacity = clamped;
-        true
-    }
-
-    pub(super) fn set_stretch_preset(&mut self, preset: super::StretchPreset) -> bool {
-        match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => style.set_stretch_preset(preset),
-            LayerKind::Timeline(tl) => tl.apply_single_style_edit(|s| s.set_stretch_preset(preset)),
-            LayerKind::BandMath(_) => false,
-        }
-    }
-
-    pub(super) fn set_stretch_range(&mut self, min: f64, max: f64) -> bool {
-        match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => style.set_stretch_range(min, max),
-            LayerKind::BandMath(bm) => bm.style.set_stretch_range(min, max),
-            LayerKind::Timeline(tl) => {
-                if tl.has_band_math_style() {
-                    tl.apply_band_math_style_edit(|s| s.set_stretch_range(min, max))
-                        .0
-                } else {
-                    tl.apply_single_style_edit(|s| s.set_stretch_range(min, max))
-                }
-            }
-        }
-    }
-
-    pub(super) fn set_colormap(
-        &mut self,
-        colormap: crate::colormap::ColormapId,
-        invert: bool,
-    ) -> bool {
-        match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => style.set_colormap(colormap, invert),
-            LayerKind::BandMath(bm) => bm.style.set_colormap(colormap, invert),
-            LayerKind::Timeline(tl) => {
-                if tl.has_band_math_style() {
-                    tl.apply_band_math_style_edit(|s| s.set_colormap(colormap, invert))
-                        .0
-                } else {
-                    tl.apply_single_style_edit(|s| s.set_colormap(colormap, invert))
-                }
-            }
-        }
-    }
-
-    pub(super) fn set_categorical_palette(&mut self, palette: CategoricalPaletteId) -> bool {
-        match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => style.set_categorical_palette(palette),
-            LayerKind::Timeline(tl) => {
-                tl.apply_single_style_edit(|s| s.set_categorical_palette(palette))
-            }
-            LayerKind::BandMath(_) => false,
-        }
-    }
-
-    pub(super) fn set_band_math_rgb_stretch(
-        &mut self,
-        min: [f64; 3],
-        max: [f64; 3],
-        gamma: f32,
-    ) -> bool {
-        match &mut self.kind {
-            LayerKind::BandMath(bm) => bm.style.set_rgb_stretch(min, max, gamma),
-            LayerKind::Timeline(tl) => {
-                tl.apply_band_math_style_edit(|s| s.set_rgb_stretch(min, max, gamma))
-                    .0
-            }
-            LayerKind::SingleRaster { .. } => false,
-        }
-    }
-
-    pub(super) fn reset_band_math_stretch(&mut self) -> bool {
-        match &mut self.kind {
-            LayerKind::BandMath(bm) => bm.style.reset_stretch(),
-            LayerKind::Timeline(tl) => {
-                tl.apply_band_math_style_edit(BandMathStyle::reset_stretch)
-                    .0
-            }
-            LayerKind::SingleRaster { .. } => false,
-        }
-    }
-
-    pub(super) fn set_band_math_scl_enabled(&mut self, enabled: bool) -> (bool, Vec<StreamKey>) {
-        match &mut self.kind {
-            LayerKind::BandMath(bm) => {
-                if !bm.style.set_scl_mask_enabled(enabled) {
-                    return (false, Vec::new());
-                }
-                let mut disabled = Vec::new();
-                if !enabled && let Some(sk) = bm.disable_scl_wanted() {
-                    disabled.push(sk);
-                }
-                (true, disabled)
-            }
-            LayerKind::Timeline(tl) => {
-                tl.apply_band_math_style_edit(|s| s.set_scl_mask_enabled(enabled))
-            }
-            LayerKind::SingleRaster { .. } => (false, Vec::new()),
-        }
-    }
-
-    pub(super) fn set_band_math_scl_mask_bits(&mut self, bits: u32) -> bool {
-        match &mut self.kind {
-            LayerKind::BandMath(bm) => bm.style.set_scl_mask_bits(bits),
-            LayerKind::Timeline(tl) => {
-                tl.apply_band_math_style_edit(|s| s.set_scl_mask_bits(bits))
-                    .0
-            }
-            LayerKind::SingleRaster { .. } => false,
-        }
-    }
-
     pub(super) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
         match &mut self.kind {
             LayerKind::SingleRaster { asset, .. } => {
@@ -779,18 +483,6 @@ impl OverlayLayer {
                 }
             }
             LayerKind::Timeline(tl) => tl.observe_stream_tile_bytes(stream, bytes),
-        }
-    }
-
-    pub(super) fn apply_rebound_frame(
-        &mut self,
-        frame: Frame,
-        crs_override: Option<CrsOverride>,
-        relaid: u64,
-    ) {
-        if let LayerKind::SingleRaster { asset, .. } = &mut self.kind {
-            asset.apply_rebound_frame(frame, crs_override, relaid);
-            self.last_error = None;
         }
     }
 
@@ -867,76 +559,6 @@ impl OverlayLayer {
                 }
             }
         }
-    }
-
-    pub(super) fn is_active(&self) -> bool {
-        self.visible && !self.reload.is_in_progress()
-    }
-
-    pub(super) fn is_reloading(&self) -> bool {
-        self.reload.is_in_progress()
-    }
-
-    pub(super) fn begin_reload(&mut self, cancel: CancelToken) -> Option<ReloadPrep> {
-        let old_source = self.single_asset()?.source_id();
-        let (reload_seq, old_cancel) = self.reload.begin(cancel);
-        self.clear_wanted();
-        Some(ReloadPrep {
-            reload_seq,
-            old_source,
-            old_cancel,
-        })
-    }
-
-    pub(super) fn abort_reload(&mut self) {
-        self.reload.clear_active();
-    }
-
-    pub(super) fn matches_reload_seq(&self, seq: u64) -> bool {
-        self.reload.matches_seq(seq)
-    }
-
-    pub(super) fn fail_reload(&mut self, error: String) {
-        self.reload.clear_active();
-        self.last_error = Some(error);
-    }
-
-    pub(super) fn replace_reloaded(
-        &mut self,
-        path: PathBuf,
-        source: Arc<dyn RasterSource>,
-        frame: Frame,
-        relaid: u64,
-    ) -> Option<SourceId> {
-        let asset = self.single_asset()?;
-        let old_src = asset.source_id();
-        let old_override = asset.geo().crs_override().cloned();
-        let old_epoch = asset.geo().crs_override_epoch();
-        let saved_style = self.saved_style();
-        let mut replacement = Self::from_source(
-            self.id,
-            path,
-            source,
-            frame,
-            LayerInitOptions {
-                crs_override: old_override,
-                visible: self.visible,
-                opacity: self.opacity,
-                style: saved_style,
-            },
-            relaid,
-        );
-        replacement.pin_root = self.pin_root;
-        replacement.reload.seq = self.reload.seq();
-        if let LayerKind::SingleRaster { asset, .. } = &mut replacement.kind {
-            asset.geo_mut().set_crs_override_epoch(old_epoch);
-        }
-        *self = replacement;
-        Some(old_src)
-    }
-
-    pub(super) fn take_reload_cancel(&mut self) -> Option<CancelToken> {
-        self.reload.take_cancel()
     }
 
     pub(super) fn clear_wanted(&mut self) {

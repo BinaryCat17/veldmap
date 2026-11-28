@@ -21,6 +21,7 @@ mod polar_rim;
 mod policy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod policy;
+mod scheduler;
 
 use veldmap_core::tile::SourceId;
 use veldmap_net::NetworkStatus;

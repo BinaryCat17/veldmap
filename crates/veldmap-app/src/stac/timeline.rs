@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use veldmap_net::StacItem;
 
 use crate::layers::{
-    BandMathAssetOpenSpec, BandMathPreset, StacCogAuthMode, TimelineEpochSourceSpec,
+    BandMathPreset, RemoteCogSourceSpec, StacCogAuthMode, TimelineEpochSourceSpec,
     TimelineEpochSpec, TimelineOpenRequest,
 };
 use crate::storage::settings::StacSettings;
 
 use super::auth::{AuthTrust, build_stac_item_refresh_policy};
-use super::{StacItemView, StacRecipeAssetView, StacRecipeView};
+use super::requests::to_remote_band_spec;
+use super::{StacItemView, StacRecipeView, short_iso_date};
 
 /// Asset/recipe mode available when constructing a STAC multi-temporal timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,7 +54,7 @@ fn group_key_for_item(item: &StacItem) -> String {
 fn short_date_for_item(item: &StacItem) -> String {
     item.datetime
         .as_deref()
-        .map(|dt| dt.split('T').next().unwrap_or(dt))
+        .map(short_iso_date)
         .unwrap_or(&item.id)
         .to_owned()
 }
@@ -169,32 +170,6 @@ fn find_recipe(view: &StacItemView, preset: BandMathPreset) -> Option<&StacRecip
     view.recipes.iter().find(|r| r.preset == preset)
 }
 
-pub(super) fn to_remote_band_spec(
-    asset: &StacRecipeAssetView,
-    auth_mode: StacCogAuthMode,
-    stac_settings: &StacSettings,
-    resolve_auth: &impl Fn(&str, StacCogAuthMode) -> (String, Vec<(String, String)>),
-) -> BandMathAssetOpenSpec {
-    let (url, extra_headers) = resolve_auth(asset.href.as_str(), auth_mode);
-    let refresh_policy = build_stac_item_refresh_policy(
-        asset.stac_item_href.as_deref(),
-        asset.asset_key.as_deref(),
-        AuthTrust::LocalSession,
-        stac_settings,
-    );
-    BandMathAssetOpenSpec::Remote {
-        label: asset.label.clone(),
-        url,
-        auth_mode,
-        extra_headers,
-        external_bands: asset.external_bands.clone(),
-        stac_item_href: asset.stac_item_href.clone(),
-        asset_key: asset.asset_key.clone(),
-        refresh_policy,
-        band_index: 0,
-    }
-}
-
 /// Construct a [`TimelineOpenRequest`] from currently loaded STAC search
 /// results for `group_key` and `mode`, resolving each COG URL and header set
 /// through `resolve_auth` (honoring the active search session's profile auth).
@@ -225,14 +200,16 @@ pub(super) fn build_stac_timeline_request(
                     stac_settings,
                 );
                 TimelineEpochSourceSpec::RemoteSingle {
-                    url,
-                    auth_mode,
-                    extra_headers,
-                    external_bands: asset.external_bands.clone(),
+                    remote: RemoteCogSourceSpec {
+                        url,
+                        auth_mode,
+                        extra_headers,
+                        external_bands: asset.external_bands.clone(),
+                        stac_item_href: view.self_href.clone(),
+                        asset_key: Some(asset.key.clone()),
+                        refresh_policy,
+                    },
                     is_scl: asset.is_scl,
-                    stac_item_href: view.self_href.clone(),
-                    asset_key: Some(asset.key.clone()),
-                    refresh_policy,
                 }
             }
             StacTimelineMode::Recipe(preset) => {

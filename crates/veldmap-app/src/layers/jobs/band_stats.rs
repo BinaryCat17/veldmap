@@ -57,7 +57,7 @@ fn build_stats_decode_job(
 ) -> DecodeJob {
     let source_id = guard.source_id;
     let band = guard.band;
-    let layer_tag = guard.layer_id.0;
+    let layer_tag = guard.layer_id.raw();
     let job_cancel = cancel.clone();
     DecodeJob {
         key: DecodeJobKey::BandStats {

@@ -1,21 +1,18 @@
-//! Immutable per-frame draw snapshots decoupled from concrete layer/basemap
-//! policy implementations via [`TileCarrierPolicy`].
+//! Raster overlay draw snapshot payload types (`WarpPatchSet`,
+//! `DrawOverlayLayer`, `DrawBandMathLayer`, `DrawTemporalDiffLayer`,
+//! `DrawTemporalCrossFadeLayer`) and MRT co-grid compatibility checks.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use veldmap_core::geo::{Camera, Frame, VectorMesh};
-use veldmap_core::tile::{
-    PixelFormat, QuadTileId, QuadtreeConfig, SourceId, TileKey, VisibleTile, traverse,
-};
+use veldmap_core::geo::Frame;
+use veldmap_core::tile::{PixelFormat, SourceId};
 
 use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, ColormapId};
-use crate::gpu_tiles::{GpuTile, GpuTileCache};
+use crate::gpu_tiles::GpuTile;
 
-use super::graticule::adaptive_grid_step_deg;
-use super::scratch::ScratchDemand;
-use super::uniforms::CompositeShaderMode;
+use super::super::scratch::ScratchDemand;
+use super::super::uniforms::CompositeShaderMode;
 
 /// Cache identity for an uploaded overlay cell warp-mesh vertex buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -25,41 +22,6 @@ pub struct OverlayMeshKey {
     pub level: u8,
     pub x: u32,
     pub y: u32,
-}
-
-/// Strategy resolving the finest cached GPU carrier tile and composed UV
-/// sub-rectangle for a visible quadtree texture tile.
-pub trait TileCarrierPolicy {
-    fn resolve_carrier(
-        &self,
-        tex_id: QuadTileId,
-        uv_rect: [f32; 4],
-        gpu_cache: &mut GpuTileCache,
-    ) -> Option<(TileKey, [f32; 4], Arc<GpuTile>)>;
-}
-
-/// Grouped inputs for [`DrawSnapshot::build`].
-#[derive(Clone, Copy)]
-pub struct SnapshotBuildParams<'a> {
-    pub camera: Camera,
-    pub width_px: u32,
-    pub height_px: u32,
-    pub pixels_per_point: f32,
-    pub show_graticule: bool,
-    pub config: &'a QuadtreeConfig,
-}
-
-/// Single planetary basemap tile draw entry inside an immutable
-/// [`DrawSnapshot`].
-#[derive(Clone, Debug)]
-pub struct DrawTile {
-    pub visible: VisibleTile,
-    /// Resolved GPU carrier texture (`None` in Ellipsoid-only mode or before
-    /// any coarse ancestor tile has uploaded).
-    pub texture: Option<Arc<GpuTile>>,
-    /// Final UV sub-rectangle `(u_offset, v_offset, u_scale, v_scale)` in
-    /// `texture`'s coordinate space.
-    pub uv_rect: [f32; 4],
 }
 
 /// Single draped raster overlay warp-mesh cell inside [`DrawOverlayLayer`].
@@ -90,7 +52,7 @@ pub struct WarpPatchSet {
 }
 
 impl WarpPatchSet {
-    pub(super) fn as_ref(&self) -> WarpPatchSetRef<'_> {
+    pub(in crate::render) fn as_ref(&self) -> WarpPatchSetRef<'_> {
         WarpPatchSetRef {
             frame: &self.frame,
             image_width: self.image_width,
@@ -108,12 +70,12 @@ impl WarpPatchSet {
 /// Borrowed view of [`WarpPatchSet`] shared across warp-mesh caching and
 /// projected-AABB scissor calculations.
 #[derive(Clone, Copy)]
-pub(super) struct WarpPatchSetRef<'a> {
-    pub(super) frame: &'a Frame,
-    pub(super) image_width: u32,
-    pub(super) image_height: u32,
-    pub(super) segments: u32,
-    pub(super) patches: &'a [DrawOverlayPatch],
+pub(in crate::render) struct WarpPatchSetRef<'a> {
+    pub(in crate::render) frame: &'a Frame,
+    pub(in crate::render) image_width: u32,
+    pub(in crate::render) image_height: u32,
+    pub(in crate::render) segments: u32,
+    pub(in crate::render) patches: &'a [DrawOverlayPatch],
 }
 
 /// Per-layer rendering track configuration for [`DrawOverlayLayer`].
@@ -153,7 +115,7 @@ pub struct DrawScratchBand {
 }
 
 impl DrawScratchBand {
-    pub(super) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
+    pub(in crate::render) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
         self.warp.as_ref()
     }
 }
@@ -168,7 +130,7 @@ pub struct DrawScratchMask {
 }
 
 impl DrawScratchMask {
-    pub(super) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
+    pub(in crate::render) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
         self.warp.as_ref()
     }
 }
@@ -200,7 +162,7 @@ fn frames_share_exact_grid(a: &Arc<Frame>, b: &Arc<Frame>) -> bool {
     true
 }
 
-pub(super) fn can_bands_use_mrt(bands: &[DrawScratchBand]) -> bool {
+fn can_bands_use_mrt(bands: &[DrawScratchBand]) -> bool {
     if bands.len() < 2 || bands.len() > 4 {
         return false;
     }
@@ -236,11 +198,11 @@ pub struct DrawBandEpoch {
 }
 
 impl DrawBandEpoch {
-    pub(super) fn has_bands(&self, band_count: usize) -> bool {
+    pub(in crate::render) fn has_bands(&self, band_count: usize) -> bool {
         self.bands.len() >= band_count
     }
 
-    pub(super) fn has_active_scl(&self, scl_mask_enabled: bool) -> bool {
+    pub(in crate::render) fn has_active_scl(&self, scl_mask_enabled: bool) -> bool {
         scl_mask_enabled && self.scl.as_ref().is_some_and(|m| !m.warp.is_empty())
     }
 
@@ -253,7 +215,7 @@ impl DrawBandEpoch {
         self.has_bands(band_count) && can_bands_use_mrt(&self.bands[..band_count])
     }
 
-    pub(super) fn active_warp_patch_sets_for(
+    pub(in crate::render) fn active_warp_patch_sets_for(
         &self,
         band_count: usize,
         mrt: bool,
@@ -296,12 +258,12 @@ pub struct DrawBandMathLayer {
 
 impl DrawBandMathLayer {
     /// Return whether `self.epoch` holds all bands required by `self.formula`.
-    pub(super) fn is_ready(&self) -> bool {
+    pub(in crate::render) fn is_ready(&self) -> bool {
         self.epoch.has_bands(self.formula.required_bands())
     }
 
     /// Active input bands consumed by `self.formula`.
-    pub(super) fn active_bands(&self) -> &[DrawScratchBand] {
+    pub(in crate::render) fn active_bands(&self) -> &[DrawScratchBand] {
         let n = self.formula.required_bands().min(self.epoch.bands.len());
         &self.epoch.bands[..n]
     }
@@ -315,7 +277,7 @@ impl DrawBandMathLayer {
     /// Iterate over active warp-mesh patch sets needed for this layer (band 0
     /// only when `mrt` is `true`, otherwise all active float bands, followed by
     /// the `SCL` mask when enabled).
-    pub(super) fn active_warp_patch_sets(
+    pub(in crate::render) fn active_warp_patch_sets(
         &self,
         mrt: bool,
     ) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
@@ -350,11 +312,11 @@ pub struct DrawTemporalDiffLayer {
 }
 
 impl DrawTemporalDiffLayer {
-    pub(super) fn is_valid_scalar(&self) -> bool {
+    pub(in crate::render) fn is_valid_scalar(&self) -> bool {
         self.formula.is_none_or(BandMathFormula::is_scalar)
     }
 
-    pub(super) fn required_input_bands(&self) -> usize {
+    pub(in crate::render) fn required_input_bands(&self) -> usize {
         self.formula
             .map_or(1, BandMathFormula::required_bands)
             .clamp(1, 2)
@@ -362,16 +324,30 @@ impl DrawTemporalDiffLayer {
 
     /// Return whether the formula is scalar and both epochs provide the
     /// required number of input bands.
-    pub(super) fn is_ready(&self) -> bool {
+    pub(in crate::render) fn is_ready(&self) -> bool {
         let n = self.required_input_bands();
         self.is_valid_scalar() && self.epoch_a.has_bands(n) && self.epoch_b.has_bands(n)
     }
 
-    pub(super) fn shader_mode(&self) -> CompositeShaderMode {
+    pub(in crate::render) fn shader_mode(&self) -> CompositeShaderMode {
         self.formula.map_or(
             CompositeShaderMode::SingleBandPassthrough,
             CompositeShaderMode::from_formula,
         )
+    }
+
+    pub(in crate::render) fn active_warp_patch_sets(
+        &self,
+        mrt_a: bool,
+        mrt_b: bool,
+    ) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
+        let n = self.required_input_bands();
+        self.epoch_a
+            .active_warp_patch_sets_for(n, mrt_a, self.scl_mask_enabled)
+            .chain(
+                self.epoch_b
+                    .active_warp_patch_sets_for(n, mrt_b, self.scl_mask_enabled),
+            )
     }
 }
 
@@ -397,6 +373,28 @@ pub enum DrawTemporalCrossFadeSource {
     },
 }
 
+/// Iterate active warp-mesh patch sets across both epochs of a 3-band
+/// `BandMathRgb` cross-fade source, skipping any epoch lacking 3 bands.
+pub(in crate::render) fn active_rgb_cross_fade_patch_sets<'a>(
+    epoch_a: &'a DrawBandEpoch,
+    epoch_b: &'a DrawBandEpoch,
+    scl_mask_enabled: bool,
+    mrt_a: bool,
+    mrt_b: bool,
+) -> impl Iterator<Item = WarpPatchSetRef<'a>> {
+    let sets_a = epoch_a
+        .has_bands(3)
+        .then(|| epoch_a.active_warp_patch_sets_for(3, mrt_a, scl_mask_enabled))
+        .into_iter()
+        .flatten();
+    let sets_b = epoch_b
+        .has_bands(3)
+        .then(|| epoch_b.active_warp_patch_sets_for(3, mrt_b, scl_mask_enabled))
+        .into_iter()
+        .flatten();
+    sets_a.chain(sets_b)
+}
+
 /// Dual-epoch RGB cross-fade draw payload (`0.0` = Epoch A, `1.0` = Epoch B)
 /// with 0% basemap bleed-through.
 #[derive(Clone, Debug)]
@@ -418,14 +416,14 @@ pub enum DrawOverlayContent {
 }
 
 impl DrawOverlayContent {
-    pub(super) fn direct_warp_patch_set(&self) -> Option<WarpPatchSetRef<'_>> {
+    pub(in crate::render) fn direct_warp_patch_set(&self) -> Option<WarpPatchSetRef<'_>> {
         match self {
             Self::Direct { warp, .. } => Some(warp.as_ref()),
             Self::BandMath(_) | Self::TemporalDiff(_) | Self::TemporalCrossFade(_) => None,
         }
     }
 
-    pub(super) const fn uses_scratch_passes(&self) -> bool {
+    pub(in crate::render) const fn uses_scratch_passes(&self) -> bool {
         !matches!(self, Self::Direct { .. })
     }
 }
@@ -442,7 +440,7 @@ pub struct DrawOverlayLayer {
 impl DrawOverlayLayer {
     /// Return the shared viewport [`ScratchDemand`] required for this layer
     /// (`ScratchDemand::NONE` for direct overlays).
-    pub(crate) fn scratch_requirements(&self) -> ScratchDemand {
+    pub(in crate::render) fn scratch_requirements(&self) -> ScratchDemand {
         match &self.content {
             DrawOverlayContent::Direct { .. } => ScratchDemand::NONE,
             DrawOverlayContent::BandMath(bm) => {
@@ -498,134 +496,5 @@ impl DrawOverlayLayer {
                 }
             },
         }
-    }
-}
-
-/// Typed GPU buffer cache key for [`DrawVectorLayer`], keeping loaded vector
-/// layer IDs strictly separate from transient overlays such as interactive
-/// geodesic measurements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DrawVectorId {
-    Layer(u64),
-    Measurement,
-    StacAoi,
-    StacFootprints,
-    StacHighlight,
-}
-
-/// Draped GeoJSON / measurement vector layer drawn in Pass 2 above raster
-/// overlays and below the procedural graticule.
-#[derive(Clone, Debug)]
-pub struct DrawVectorLayer {
-    pub id: DrawVectorId,
-    pub rev: u64,
-    pub opacity: f32,
-    /// Polygon fill color as **sRGB RGB (`0.0..=1.0`) + linear alpha (`0.0..=1.0`)**.
-    /// RGB channels are converted to linear light once per layer on CPU in
-    /// `VectorRenderer::push_uniforms` before writing to the `Rgba8UnormSrgb`
-    /// offscreen target.
-    pub fill_color: [f32; 4],
-    /// Stroke / point-marker color as **sRGB RGB (`0.0..=1.0`) + linear alpha (`0.0..=1.0`)**.
-    /// RGB channels are converted to linear light once per layer on CPU in
-    /// `VectorRenderer::push_uniforms` before writing to the `Rgba8UnormSrgb`
-    /// offscreen target.
-    pub line_color: [f32; 4],
-    /// Logical stroke width in points (scaled by `pixels_per_point` on CPU in
-    /// `VectorRenderer::push_uniforms` for crisp HiDPI screen-space ribbon outlines).
-    pub stroke_width_px: f32,
-    /// Optional diagonal screen-space hatch period in logical points (`0.0` =
-    /// solid polygon fill; `> 0.0` = hatched fill for AOI / selected footprints).
-    pub hatch_spacing_px: f32,
-    pub mesh: Arc<VectorMesh>,
-}
-
-/// Immutable per-frame draw snapshot built on the app thread (cached by
-/// `(camera_key, scene_generation)` so 120 Hz mouse hover never rebuilds tile
-/// lists) and handed to `GlobePaintCallback`.
-#[derive(Clone, Debug)]
-pub struct DrawSnapshot {
-    pub camera: Camera,
-    pub tiles: Vec<DrawTile>,
-    /// Ordered post-body draped raster overlays rendered bottom-to-top inside
-    /// Pass 2 (`depth_stencil_attachment: None`) before the procedural
-    /// graticule.
-    pub overlays: Vec<DrawOverlayLayer>,
-    /// Ordered draped vector overlays (GeoJSON, geodesic measurements, and
-    /// STAC AOI / footprints / highlights) rendered in Pass 2 above raster
-    /// overlays and below the procedural graticule.
-    pub vectors: Vec<DrawVectorLayer>,
-    pub grid_cells: u32,
-    pub show_graticule: bool,
-    pub grid_step_deg: f64,
-    pub grid_width_px: f32,
-    pub pixels_per_point: f32,
-}
-
-impl DrawSnapshot {
-    /// Iterator over the texture tile IDs needed by the basemap quadtree paired
-    /// with their squared ECEF distance from the camera eye (smaller = closer
-    /// to screen center under the nadir camera).
-    pub(crate) fn visible_tex_priorities(&self) -> impl Iterator<Item = (QuadTileId, f64)> + '_ {
-        let eye = self.camera.eye_ecef();
-        self.tiles.iter().map(move |t| {
-            (
-                t.visible.tex_id,
-                t.visible.origin_ecef_m.distance_squared(eye),
-            )
-        })
-    }
-
-    /// Build a draw snapshot and its referenced GPU carrier tile keys from
-    /// grouped viewport, camera, graticule, and quadtree parameters plus an
-    /// optional ([`TileCarrierPolicy`], [`GpuTileCache`]) pair (`Some` for
-    /// textured rendering, `None` for untextured ellipsoid rendering).
-    pub fn build(
-        params: SnapshotBuildParams<'_>,
-        mut carrier: Option<(&dyn TileCarrierPolicy, &mut GpuTileCache)>,
-    ) -> (Self, HashSet<TileKey>) {
-        let visible = traverse(
-            &params.camera,
-            params.width_px,
-            params.height_px,
-            params.config,
-        );
-        let ppp = f64::from(params.pixels_per_point.max(0.5));
-        let height_pt = (f64::from(params.height_px.max(1)) / ppp).max(1.0);
-        let m_per_pt = params.camera.metres_per_pixel(height_pt);
-        let grid_step_deg = adaptive_grid_step_deg(m_per_pt);
-        let grid_width_px = (0.75 * params.pixels_per_point.max(1.0)).clamp(0.65, 3.0);
-
-        let mut tiles = Vec::with_capacity(visible.len());
-        let mut carrier_keys = HashSet::new();
-        for vis in visible {
-            let resolved = carrier.as_mut().and_then(|(policy, gpu_cache)| {
-                policy.resolve_carrier(vis.tex_id, vis.uv_rect, gpu_cache)
-            });
-            let (texture, uv_rect) = match resolved {
-                Some((carrier_key, uv_rect, gpu_tile)) => {
-                    carrier_keys.insert(carrier_key);
-                    (Some(gpu_tile), uv_rect)
-                }
-                None => (None, vis.uv_rect),
-            };
-            tiles.push(DrawTile {
-                visible: vis,
-                texture,
-                uv_rect,
-            });
-        }
-
-        let snapshot = Self {
-            camera: params.camera,
-            tiles,
-            overlays: Vec::new(),
-            vectors: Vec::new(),
-            grid_cells: params.config.grid_cells.max(1),
-            show_graticule: params.show_graticule,
-            grid_step_deg,
-            grid_width_px,
-            pixels_per_point: params.pixels_per_point.max(0.5),
-        };
-        (snapshot, carrier_keys)
     }
 }

@@ -37,7 +37,7 @@ fn settings_round_trip_and_redact_api_key_userinfo_and_query_in_debug() {
     settings.normalize();
     assert_eq!(loaded, settings);
     assert_eq!(loaded.gibs_date, "2024-08-15");
-    assert_eq!(loaded.custom_xyz.max_level, CUSTOM_MAX_LEVEL_MAX);
+    assert_eq!(loaded.custom_xyz.max_level, *CUSTOM_MAX_LEVEL_RANGE.end());
 }
 
 #[test]

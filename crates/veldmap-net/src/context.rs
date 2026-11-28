@@ -13,7 +13,7 @@ use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 use crate::NetError;
 use crate::http::{HttpClientConfig, build_http_client, default_user_agent};
 use crate::limiter::HostLimiters;
-use crate::range_pool::{PrefetchBudget, RangeBlockPool};
+use crate::range::{PrefetchBudget, RangeBlockPool};
 
 /// Default maximum concurrent HTTP requests per remote host.
 const DEFAULT_MAX_CONCURRENT_PER_HOST: usize = 6;

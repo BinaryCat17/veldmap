@@ -14,7 +14,7 @@ use crate::{clamp_opacity, clamp_unit_ratio};
 
 pub(crate) use super::layers::{
     SavedBandAssetSource, SavedBandMathEntry, SavedLayerEntry, SavedLocalRasterEntry,
-    SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpochSource,
+    SavedRemoteAssetRef, SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpochSource,
 };
 use super::layers::{default_one_f32, default_true};
 
@@ -147,7 +147,7 @@ pub(crate) struct CameraBookmark {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSession {
-    pub(crate) version: u32,
+    pub(super) version: u32,
     pub(crate) open_layers: Vec<SavedLayerEntry>,
     pub(crate) open_vectors: Vec<SavedVectorEntry>,
     pub(crate) recent_files: Vec<PathBuf>,

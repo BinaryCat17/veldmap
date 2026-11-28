@@ -3,29 +3,39 @@
 
 use crate::layers::{
     BandMathAssetOpenSpec, OpenOverlayRequest, RemoteBandMathRequest, RemoteCogRequest,
-    StacCogAuthMode, StacItemRefreshPolicy, TimelineCompareMode, TimelineEpochSourceSpec,
-    TimelineEpochSpec, TimelineOpenRequest,
+    RemoteCogSourceSpec, TimelineCompareMode, TimelineEpochSourceSpec, TimelineEpochSpec,
+    TimelineOpenRequest,
 };
 use crate::stac::{AuthTrust, build_stac_item_refresh_policy, resolve_persisted_cog_auth};
 use crate::storage::session::{
-    SavedBandAssetSource, SavedBandMathEntry, SavedLocalRasterEntry, SavedRemoteCogEntry,
-    SavedTimelineEntry, SavedTimelineEpochSource,
+    SavedBandAssetSource, SavedBandMathEntry, SavedLocalRasterEntry, SavedRemoteAssetRef,
+    SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpochSource,
 };
 use crate::storage::settings::StacSettings;
 
-fn resolve_persisted_remote_access(
-    url: &str,
-    auth_mode: StacCogAuthMode,
-    stac_item_href: Option<&str>,
-    asset_key: Option<&str>,
+fn resolve_remote_source_spec(
+    remote: &SavedRemoteAssetRef,
     trust: AuthTrust,
     stac_settings: &StacSettings,
-) -> (String, Vec<(String, String)>, Option<StacItemRefreshPolicy>) {
-    let (final_url, extra_headers) =
-        resolve_persisted_cog_auth(url, auth_mode, trust, stac_settings);
-    let refresh_policy =
-        build_stac_item_refresh_policy(stac_item_href, asset_key, trust, stac_settings);
-    (final_url, extra_headers, refresh_policy)
+) -> RemoteCogSourceSpec {
+    let auth_mode = remote.auth_mode();
+    let (url, extra_headers) =
+        resolve_persisted_cog_auth(remote.url(), auth_mode, trust, stac_settings);
+    let refresh_policy = build_stac_item_refresh_policy(
+        remote.stac_item_href(),
+        remote.asset_key(),
+        trust,
+        stac_settings,
+    );
+    RemoteCogSourceSpec {
+        url,
+        auth_mode,
+        extra_headers,
+        external_bands: remote.external_band_metas(),
+        stac_item_href: remote.stac_item_href().map(str::to_owned),
+        asset_key: remote.asset_key().map(str::to_owned),
+        refresh_policy,
+    }
 }
 
 fn build_band_math_asset_spec(
@@ -49,28 +59,11 @@ fn build_band_math_asset_spec(
             label,
             remote,
             band_index,
-        } => {
-            let auth_mode = remote.auth_mode();
-            let (final_url, extra_headers, refresh_policy) = resolve_persisted_remote_access(
-                remote.url(),
-                auth_mode,
-                remote.stac_item_href(),
-                remote.asset_key(),
-                trust,
-                stac_settings,
-            );
-            BandMathAssetOpenSpec::Remote {
-                label: label.clone(),
-                url: final_url,
-                auth_mode,
-                extra_headers,
-                external_bands: remote.external_band_metas(),
-                stac_item_href: remote.stac_item_href().map(str::to_owned),
-                asset_key: remote.asset_key().map(str::to_owned),
-                refresh_policy,
-                band_index: *band_index,
-            }
-        }
+        } => BandMathAssetOpenSpec::Remote {
+            label: label.clone(),
+            remote: resolve_remote_source_spec(remote, trust, stac_settings),
+            band_index: *band_index,
+        },
     }
 }
 
@@ -95,25 +88,10 @@ pub(super) fn build_remote_cog_request(
     trust: AuthTrust,
     stac_settings: &StacSettings,
 ) -> RemoteCogRequest {
-    let auth_mode = entry.remote.auth_mode();
-    let (final_url, extra_headers, refresh_policy) = resolve_persisted_remote_access(
-        entry.remote.url(),
-        auth_mode,
-        entry.remote.stac_item_href(),
-        entry.remote.asset_key(),
-        trust,
-        stac_settings,
-    );
     RemoteCogRequest {
-        url: final_url,
+        remote: resolve_remote_source_spec(&entry.remote, trust, stac_settings),
         title: entry.title.clone(),
-        auth_mode,
-        extra_headers,
-        external_bands: entry.remote.external_band_metas(),
         is_scl: entry.is_scl,
-        stac_item_href: entry.remote.stac_item_href().map(str::to_owned),
-        asset_key: entry.remote.asset_key().map(str::to_owned),
-        refresh_policy,
         visible: entry.visible,
         opacity: entry.opacity,
         style: entry.style(),
@@ -168,25 +146,9 @@ pub(super) fn build_timeline_open_request(
                     }
                 }
                 SavedTimelineEpochSource::RemoteSingle { remote, is_scl } => {
-                    let auth_mode = remote.auth_mode();
-                    let (final_url, extra_headers, refresh_policy) =
-                        resolve_persisted_remote_access(
-                            remote.url(),
-                            auth_mode,
-                            remote.stac_item_href(),
-                            remote.asset_key(),
-                            trust,
-                            stac_settings,
-                        );
                     TimelineEpochSourceSpec::RemoteSingle {
-                        url: final_url,
-                        auth_mode,
-                        extra_headers,
-                        external_bands: remote.external_band_metas(),
+                        remote: resolve_remote_source_spec(remote, trust, stac_settings),
                         is_scl: *is_scl,
-                        stac_item_href: remote.stac_item_href().map(str::to_owned),
-                        asset_key: remote.asset_key().map(str::to_owned),
-                        refresh_policy,
                     }
                 }
                 SavedTimelineEpochSource::BandMath { bands, scl } => {

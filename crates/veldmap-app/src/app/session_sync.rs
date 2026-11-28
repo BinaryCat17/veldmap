@@ -16,7 +16,6 @@ use super::restore_requests::{
     build_local_open_request, build_remote_band_math_request, build_remote_cog_request,
     build_timeline_open_request,
 };
-use super::restore_tracker::RestoredEntryKind;
 
 impl VeldmapApp {
     /// Queue persisted open layers (local rasters, sanitized remote COGs, and
@@ -29,7 +28,7 @@ impl VeldmapApp {
         swipe: Option<SavedSwipeState>,
         trust: AuthTrust,
     ) {
-        self.restore_tracker.set_pending_swipe(swipe, trust);
+        self.restore_tracker.begin_session_restore(swipe, trust);
         let indexed_layers: Vec<(Option<usize>, SavedLayerEntry)> = open_layers
             .into_iter()
             .enumerate()
@@ -47,35 +46,42 @@ impl VeldmapApp {
         let stac_settings = self.storage.settings().stac.clone();
 
         for (layer_idx, saved) in open_layers {
-            let restore_id = self.restore_tracker.alloc_restore_id();
-            let res = match &saved {
-                SavedLayerEntry::LocalRaster(entry) => self
-                    .scene
-                    .begin_open_overlay(build_local_open_request(entry, restore_id)),
-                SavedLayerEntry::RemoteCog(entry) => self.scene.begin_open_remote_cog(
-                    build_remote_cog_request(entry, restore_id, trust, &stac_settings),
-                ),
+            let (restore_id, res) = match &saved {
+                SavedLayerEntry::LocalRaster(entry) => {
+                    let restore_id = self.restore_tracker.alloc_restore_id();
+                    let res = self
+                        .scene
+                        .begin_open_overlay(build_local_open_request(entry, restore_id));
+                    (restore_id, res)
+                }
+                SavedLayerEntry::RemoteCog(entry) => {
+                    let restore_id = self.restore_tracker.alloc_restore_id();
+                    let res = self.scene.begin_open_remote_cog(build_remote_cog_request(
+                        entry,
+                        restore_id,
+                        trust,
+                        &stac_settings,
+                    ));
+                    (restore_id, res)
+                }
                 SavedLayerEntry::BandMath(entry) => {
-                    self.scene
-                        .begin_open_remote_band_math(build_remote_band_math_request(
-                            entry,
-                            restore_id,
-                            trust,
-                            &stac_settings,
-                        ))
+                    let restore_id = self.restore_tracker.alloc_restore_id();
+                    let res =
+                        self.scene
+                            .begin_open_remote_band_math(build_remote_band_math_request(
+                                entry,
+                                restore_id,
+                                trust,
+                                &stac_settings,
+                            ));
+                    (restore_id, res)
                 }
                 SavedLayerEntry::Timeline(entry) => {
                     let req = build_timeline_open_request(entry, trust, &stac_settings);
                     match self.scene.open_timeline(req) {
                         Ok(id) => {
-                            self.restore_tracker
-                                .push_layer(restore_id, layer_idx, saved);
-                            let saved_slot = self.restore_tracker.on_opened(
-                                Some(restore_id),
-                                Some(id),
-                                RestoredEntryKind::Timeline,
-                                None,
-                            );
+                            let saved_slot =
+                                self.restore_tracker.record_opened_layer(layer_idx, id);
                             self.place_restored_layer_in_order(id, saved_slot);
                         }
                         Err(err) => {
@@ -140,14 +146,13 @@ impl VeldmapApp {
     /// export).
     pub(super) fn build_project_file(&self) -> ProjectFile {
         let (open_layers, open_vectors, swipe) = self.collect_workspace_state();
-        ProjectFile {
-            open_layers,
-            open_vectors,
-            bookmarks: self.storage.session().bookmarks.clone(),
-            last_camera: Some(SavedCameraPose::from_camera(&self.camera)),
-            swipe,
-            ..ProjectFile::default()
-        }
+        let mut project = ProjectFile::default();
+        project.open_layers = open_layers;
+        project.open_vectors = open_vectors;
+        project.bookmarks = self.storage.session().bookmarks.clone();
+        project.last_camera = Some(SavedCameraPose::from_camera(&self.camera));
+        project.swipe = swipe;
+        project
     }
 
     /// Replace the active workspace with a loaded `.veldmap.json` project file,

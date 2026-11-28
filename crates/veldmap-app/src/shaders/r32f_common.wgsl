@@ -1,6 +1,6 @@
-// Shared Metal fast-math safe finiteness check and 8-tap nodata-aware
-// trilinear `R32Float` sampling helper (requiring zero `FLOAT32_FILTERABLE`
-// feature flags and handling NPOT clipped edge tiles via per-mip
+// Shared 8-tap nodata-aware trilinear `R32Float` sampling helper (relying on
+// `is_finite_f32` from `float_common.wgsl`, requiring zero `FLOAT32_FILTERABLE`
+// feature flags, and handling NPOT clipped edge tiles via per-mip
 // `textureDimensions`).
 //
 // Callers MUST evaluate `dpdx`/`dpdy` in uniform control flow strictly before

@@ -131,21 +131,6 @@ pub trait RasterSource: Send + Sync {
     /// Estimated peak working bytes required by [`Self::produce_pass`] for `spec`.
     fn pass_peak_bytes(&self, spec: TileStreamSpec) -> u64;
 
-    /// Produce pointwise tiles `wants` at `level` for stream `spec`.
-    fn produce_direct(
-        &self,
-        spec: TileStreamSpec,
-        level: u8,
-        wants: &[(u32, u32)],
-        ctx: &DecodeContext<'_>,
-        emit: TileEmit<'_>,
-    ) -> Result<(), RasterError> {
-        let _ = (spec, wants, ctx, emit);
-        Err(RasterError::Decode(format!(
-            "raster source does not support pointwise random access at level {level}; use sequential pass"
-        )))
-    }
-
     /// Run a sequential top-to-bottom pass for stream `spec`, emitting every
     /// pyramid tile via `emit`.
     fn produce_pass(
@@ -165,34 +150,10 @@ pub trait RasterSource: Send + Sync {
         ty: u32,
         ctx: &DecodeContext<'_>,
     ) -> Result<DecodedTile, RasterError> {
-        let mut produced: Option<DecodedTile> = None;
-        self.produce_direct(
-            spec,
-            level,
-            &[(tx, ty)],
-            ctx,
-            &mut |_lvl, _x, _y, tw, th, bytes| {
-                let tile = DecodedTile::try_new(tw, th, spec.format, bytes)
-                    .map_err(|e| RasterError::Decode(e.to_string()))?;
-                produced = Some(tile);
-                Ok(())
-            },
-        )?;
-        produced.ok_or_else(|| {
-            let scheme = self
-                .pyramid_meta(spec)
-                .map(|m| m.scheme())
-                .unwrap_or_else(|_| {
-                    let max_level = self.description().levels.len().saturating_sub(1) as u8;
-                    veldmap_core::tile::TileScheme::RasterPyramid { max_level }
-                });
-            RasterError::TileOutOfRange {
-                scheme,
-                level,
-                x: tx,
-                y: ty,
-            }
-        })
+        let _ = (spec, tx, ty, ctx);
+        Err(RasterError::Decode(format!(
+            "raster source does not support pointwise random access at level {level}; use sequential pass"
+        )))
     }
 
     /// Zoom-invariant native-resolution CPU sample readout for `band` and

@@ -192,32 +192,14 @@ pub fn read_json_limited<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn read_json_or_default_limited<T: DeserializeOwned + Default>(
-    path: &Path,
-    max_bytes: u64,
-) -> Result<T, StorageError> {
-    match read_json_limited(path, max_bytes) {
-        Ok(value) => Ok(value),
-        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-            Ok(T::default())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Read bounded regular-file JSON from `path`, returning `T::default()` if the
-/// file does not exist.
-fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T, StorageError> {
-    read_json_or_default_limited(path, MAX_DEFAULT_JSON_BYTES)
-}
-
 /// Read JSON from `path`, falling back to `T::default()` when missing or
 /// unreadable. On JSON parse failure, preserves the corrupt file as
 /// `<path>.corrupt` via atomic rename so a subsequent save never silently
 /// destroys a hand-edited configuration file.
 pub fn read_json_or_default_with_backup<T: DeserializeOwned + Default>(path: &Path) -> T {
-    match read_json_or_default::<T>(path) {
+    match read_json_limited::<T>(path, MAX_DEFAULT_JSON_BYTES) {
         Ok(value) => value,
+        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => T::default(),
         Err(StorageError::Json(err)) => {
             let backup = append_path_suffix(path, ".corrupt");
             match rename_replace(path, &backup) {

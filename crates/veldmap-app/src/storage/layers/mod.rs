@@ -11,21 +11,17 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::clamp_opacity;
 #[cfg(test)]
 use crate::layers::{CrsOverride, LayerStyleSpec};
-use crate::layers::{OverlayPersistEntry, StacCogAuthMode, TimelineEpochPersistEntry};
+use crate::layers::{OverlayPersistEntry, StacCogAuthMode};
 
-use super::wire::{
-    SavedBandMathStyle, SavedCrsOverride, SavedLayerStyle, WireBandMathPreset, WireColormapId,
-};
+#[cfg(test)]
+use super::wire::{SavedCrsOverride, SavedLayerStyle};
 
 pub(crate) use band_math::{SavedBandAssetSource, SavedBandMathEntry};
 pub(crate) use remote::SavedRemoteAssetRef;
 pub(crate) use single::{SavedLocalRasterEntry, SavedRemoteCogEntry};
-pub(crate) use timeline::{
-    SavedTimelineCompareMode, SavedTimelineEntry, SavedTimelineEpoch, SavedTimelineEpochSource,
-};
+pub(crate) use timeline::{SavedTimelineEntry, SavedTimelineEpochSource};
 
 pub(super) fn default_true() -> bool {
     true
@@ -134,38 +130,23 @@ impl SavedLayerEntry {
                 opacity,
                 crs_override,
                 style,
-            } => Self::LocalRaster(SavedLocalRasterEntry {
+            } => Self::LocalRaster(SavedLocalRasterEntry::from_persist(
                 path,
                 visible,
                 opacity,
-                crs_override: crs_override.as_ref().map(SavedCrsOverride::from),
-                style: style.as_ref().map(SavedLayerStyle::from),
-            }),
+                crs_override,
+                style,
+            )),
             OverlayPersistEntry::RemoteCog {
-                canonical_url,
+                remote,
                 title,
-                auth_mode,
-                external_bands,
                 is_scl,
-                stac_item_href,
-                asset_key,
                 visible,
                 opacity,
                 style,
-            } => Self::RemoteCog(SavedRemoteCogEntry {
-                remote: SavedRemoteAssetRef::from_persist_parts(
-                    canonical_url,
-                    auth_mode,
-                    &external_bands,
-                    stac_item_href,
-                    asset_key,
-                ),
-                title,
-                is_scl,
-                visible,
-                opacity,
-                style: style.as_ref().map(SavedLayerStyle::from),
-            }),
+            } => Self::RemoteCog(SavedRemoteCogEntry::from_persist(
+                &remote, title, is_scl, visible, opacity, style,
+            )),
             OverlayPersistEntry::BandMath {
                 title,
                 visible,
@@ -173,57 +154,17 @@ impl SavedLayerEntry {
                 bands,
                 scl,
                 style,
-            } => Self::BandMath(SavedBandMathEntry {
+            } => Self::BandMath(SavedBandMathEntry::from_persist(
                 title,
                 visible,
                 opacity,
-                bands: bands
-                    .iter()
-                    .map(SavedBandAssetSource::from_persist)
-                    .collect(),
-                scl: scl.as_ref().map(SavedBandAssetSource::from_persist),
-                style: SavedBandMathStyle::from(&style),
-            }),
-            OverlayPersistEntry::Timeline {
-                title,
-                visible,
-                opacity,
-                epochs,
-                recipe_preset,
-                band_math_style,
-                single_style,
-                active_idx,
-                compare,
-                max_cloud_cover,
-                diff_colormap,
-                diff_invert_colormap,
-                diff_stretch_min,
-                diff_stretch_max,
-            } => Self::Timeline(Box::new(SavedTimelineEntry {
-                title,
-                visible,
-                opacity,
-                epochs: epochs
-                    .iter()
-                    .map(|e: &TimelineEpochPersistEntry| SavedTimelineEpoch {
-                        label: e.label.clone(),
-                        date_label: e.date_label.clone(),
-                        sort_key: e.sort_key.clone(),
-                        cloud_cover: e.cloud_cover,
-                        source: SavedTimelineEpochSource::from_persist(&e.source),
-                    })
-                    .collect(),
-                recipe_preset: recipe_preset.map(WireBandMathPreset::from),
-                band_math_style: band_math_style.as_ref().map(SavedBandMathStyle::from),
-                single_style: single_style.as_ref().map(SavedLayerStyle::from),
-                active_idx,
-                compare: SavedTimelineCompareMode::from(compare),
-                max_cloud_cover,
-                diff_colormap: Some(WireColormapId::from(diff_colormap)),
-                diff_invert_colormap,
-                diff_stretch_min,
-                diff_stretch_max,
-            })),
+                &bands,
+                scl.as_ref(),
+                &style,
+            )),
+            OverlayPersistEntry::Timeline(entry) => {
+                Self::Timeline(Box::new(SavedTimelineEntry::from_persist(*entry)))
+            }
         }
     }
 
@@ -268,13 +209,7 @@ impl SavedLayerEntry {
 
     pub(super) fn sanitize(&mut self) -> bool {
         match self {
-            Self::LocalRaster(e) => {
-                if e.path.as_os_str().is_empty() {
-                    return false;
-                }
-                e.opacity = clamp_opacity(e.opacity);
-                true
-            }
+            Self::LocalRaster(e) => e.sanitize(),
             Self::RemoteCog(e) => e.sanitize(),
             Self::BandMath(e) => e.sanitize(),
             Self::Timeline(e) => e.sanitize(),
@@ -290,19 +225,7 @@ impl SavedLayerEntry {
             Self::BandMath(e) => {
                 e.for_each_band_asset_mut(|src| src.visit_local_path_mut(&mut f));
             }
-            Self::Timeline(e) => {
-                for epoch in &mut e.epochs {
-                    match &mut epoch.source {
-                        SavedTimelineEpochSource::LocalSingle { path, .. } => f(path),
-                        SavedTimelineEpochSource::RemoteSingle { .. } => {}
-                        src @ SavedTimelineEpochSource::BandMath { .. } => {
-                            src.for_each_band_asset_mut(|asset| {
-                                asset.visit_local_path_mut(&mut f);
-                            });
-                        }
-                    }
-                }
-            }
+            Self::Timeline(e) => e.visit_local_paths_mut(f),
         }
     }
 
@@ -321,21 +244,7 @@ impl SavedLayerEntry {
             Self::BandMath(e) => {
                 e.for_each_band_asset_mut(|src| src.map_remote_auth_mode(&mut map_mode));
             }
-            Self::Timeline(e) => {
-                for epoch in &mut e.epochs {
-                    match &mut epoch.source {
-                        SavedTimelineEpochSource::LocalSingle { .. } => {}
-                        SavedTimelineEpochSource::RemoteSingle { remote, .. } => {
-                            remote.map_auth_mode(&mut map_mode);
-                        }
-                        src @ SavedTimelineEpochSource::BandMath { .. } => {
-                            src.for_each_band_asset_mut(|asset| {
-                                asset.map_remote_auth_mode(&mut map_mode);
-                            });
-                        }
-                    }
-                }
-            }
+            Self::Timeline(e) => e.map_remote_auth_modes(map_mode),
         }
     }
 }

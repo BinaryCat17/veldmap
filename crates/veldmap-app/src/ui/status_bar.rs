@@ -20,6 +20,10 @@ pub(crate) struct StatusBarInputs<'a> {
     pub(crate) status_notice: Option<&'a str>,
 }
 
+fn format_unit_suffix(units: Option<&str>) -> String {
+    units.map(|u| format!(" {u}")).unwrap_or_default()
+}
+
 fn format_band_channel_sample(sample: BandChannelSample) -> String {
     match sample {
         BandChannelSample::Value(v) => format::format_scalar(v),
@@ -55,11 +59,7 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
     let main_str = if bm.is_scalar {
         match bm.computed {
             Some(v) => {
-                let unit = readout
-                    .units
-                    .as_deref()
-                    .map(|u| format!(" {u}"))
-                    .unwrap_or_default();
+                let unit = format_unit_suffix(readout.units.as_deref());
                 format!(
                     "{}: {}{unit}{masked_tag}",
                     bm.formula_label,
@@ -111,11 +111,7 @@ fn format_cursor_readout(readout: &CursorReadout) -> (String, String) {
             }
         }
         CursorReadoutValue::Scalar { raw, physical } => {
-            let unit = readout
-                .units
-                .as_deref()
-                .map(|u| format!(" {u}"))
-                .unwrap_or_default();
+            let unit = format_unit_suffix(readout.units.as_deref());
             let db_part = if readout.log10_db && *physical > 0.0 {
                 format!(" ({:.2} dB)", 10.0 * physical.log10())
             } else {
@@ -172,11 +168,7 @@ fn format_cursor_readout(readout: &CursorReadout) -> (String, String) {
             match td.delta {
                 Some(d) => {
                     let sign = if d > 0.0 { "+" } else { "" };
-                    let unit = readout
-                        .units
-                        .as_deref()
-                        .map(|u| format!(" {u}"))
-                        .unwrap_or_default();
+                    let unit = format_unit_suffix(readout.units.as_deref());
                     format!(
                         "{}: {sign}{}{unit}",
                         td.formula_label,

@@ -62,6 +62,19 @@ pub(crate) struct ColorbarInfo {
     pub(crate) invert_colormap: bool,
 }
 
+impl ColorbarInfo {
+    /// Format the colorbar header with its optional unit suffix (`[dB]` or `[unit]`).
+    pub(crate) fn header_text(&self) -> String {
+        if self.log10_db {
+            format!("{} [dB]", self.title)
+        } else if let Some(ref u) = self.units {
+            format!("{} [{u}]", self.title)
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
 /// Discrete categorical palette presets for `R8Uint` / `R16Uint` layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CategoricalPaletteId {

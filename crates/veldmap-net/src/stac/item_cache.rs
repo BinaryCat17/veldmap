@@ -205,10 +205,14 @@ impl Default for StacItemFlightCache {
 
 impl StacItemFlightCache {
     pub fn new() -> Self {
-        Self::with_ttl(DEFAULT_ITEM_FLIGHT_TTL)
+        Self {
+            inner: Arc::new(Mutex::new(ItemFlightCacheInner::default())),
+            ttl: DEFAULT_ITEM_FLIGHT_TTL,
+        }
     }
 
     /// Construct a cache with a custom success-entry TTL.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ItemFlightCacheInner::default())),

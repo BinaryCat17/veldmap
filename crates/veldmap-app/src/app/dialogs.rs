@@ -130,6 +130,12 @@ impl Drop for BusyResetGuard {
     }
 }
 
+fn load_project_event(seq: u64, path: PathBuf) -> FileDialogEvent {
+    let result = ProjectFile::load_from(&path)
+        .map_err(|e| format!("failed to load '{}': {e}", path.display()));
+    FileDialogEvent::ProjectLoaded { seq, path, result }
+}
+
 /// Manages off-UI-thread native `rfd` open/save dialogs so modal OS pickers
 /// never freeze the `eframe` render loop.
 pub(super) struct DialogHost {
@@ -175,9 +181,7 @@ impl DialogHost {
         thread::Builder::new()
             .name("veldmap-load-project".to_owned())
             .spawn(move || {
-                let result = ProjectFile::load_from(&path)
-                    .map_err(|e| format!("failed to load '{}': {e}", path.display()));
-                let _ = tx.send(FileDialogEvent::ProjectLoaded { seq, path, result });
+                let _ = tx.send(load_project_event(seq, path));
                 (wakeup)();
             })
             .map_err(|_| "failed to spawn background project loader".to_owned())?;
@@ -342,9 +346,7 @@ impl DialogHost {
                 let handle = fut.await?;
                 let path = PathBuf::from(handle);
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-                let result = ProjectFile::load_from(&path)
-                    .map_err(|e| format!("failed to load '{}': {e}", path.display()));
-                Some(FileDialogEvent::ProjectLoaded { seq, path, result })
+                Some(load_project_event(seq, path))
             }
         })
     }

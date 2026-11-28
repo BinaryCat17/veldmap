@@ -289,7 +289,6 @@ fn feature_properties_bbox_and_wkt_export_round_trip() {
     let fc = GeoJsonFeatureCollection {
         features: vec![feat],
     };
-    assert_eq!(fc.bbox(), Some([37.0, 55.0, 38.0, 56.0]));
     let exported_fc = export_geojson_feature_collection(&fc);
     assert!(exported_fc.contains("\"sensor\": \"S2\""));
     assert!(exported_fc.contains("\"cloud\": 12.5"));

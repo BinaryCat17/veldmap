@@ -14,7 +14,6 @@ mod stac;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
-use veldmap_net::{CUSTOM_MAX_LEVEL_MAX, CUSTOM_MAX_LEVEL_MIN};
 use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
@@ -118,7 +117,7 @@ impl AppSettingsDraft {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
-    pub(crate) version: u32,
+    pub(super) version: u32,
     #[serde(deserialize_with = "deserialize_lossy_default")]
     pub(crate) active_basemap: BasemapSelection,
     pub(crate) gibs_date: String,
@@ -158,10 +157,7 @@ impl AppSettings {
     /// Clamp numeric settings and sanitize fields loaded from disk.
     pub(super) fn normalize(&mut self) {
         self.version = SETTINGS_SCHEMA_VERSION;
-        self.custom_xyz.max_level = self
-            .custom_xyz
-            .max_level
-            .clamp(CUSTOM_MAX_LEVEL_MIN, CUSTOM_MAX_LEVEL_MAX);
+        self.custom_xyz.normalize();
         self.disk_cache_max_mb = self
             .disk_cache_max_mb
             .clamp(MIN_DISK_CACHE_MAX_MB, MAX_DISK_CACHE_MAX_MB);

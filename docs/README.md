@@ -33,7 +33,7 @@ VeldMap is a strict 3-tier acyclic workspace with zero horizontal dependencies a
 ### Runtime Tile & Frame Dataflow (`veldmap-app`)
 
 1. **UI / Input (`app/*`, `ui/*`):** Action-only views (top toolbar, collapsible `Layers` / `Cloud / STAC` workbench, tabbed Settings modal, Export PNG modal, and Swipe HUD controls) emit typed UI actions (`ToolbarAction`, `BasemapUiAction`, `SettingsAction`, `LayerUiAction`, `StacUiAction`, `CrsPickerAction`, `MeasureAction`, `ExportPngUiAction`, `SwipeHudAction`) into `SceneState` / `VeldmapApp` with zero `veldmap-net`, `veldmap-raster`, or `veldmap-storage` imports in `ui/`.
-2. **Scene Mediator (`scene.rs`):** Coordinates `Camera`, shared `Arc<NetContext>`, `BasemapManager`, `OverlayManager`, `VectorManager`, `StacSession`, `GpuTileCache`, and `PendingUploads`, computing proportional VRAM appetite caps, `ScratchDemand`-adjusted target VRAM budgets, and an immutable `DrawSnapshot` (`SnapshotKey`).
+2. **Scene Mediator (`scene/`):** Coordinates `Camera`, shared `Arc<NetContext>`, `BasemapManager`, `OverlayManager`, `VectorManager`, `StacSession`, `GpuTileCache`, and `PendingUploads`, computing proportional VRAM appetite caps, `ScratchDemand`-adjusted target VRAM budgets, and an immutable `DrawSnapshot` (`SnapshotKey`).
 3. **Background Work:**
    - Local raster opens/reloads (`LocalFingerprintCache` → `LocalFileSource` → `SinglePassIfdReader` / `TiffSource` / `PngSource` / `JpegSource` + sidecars → `Frame`) run off the UI thread on the overlay I/O `SingleThreadWorker` (`spawn_overlay_io_worker`); GeoJSON vector loads/tessellations run independently on the vector I/O `SingleThreadWorker` (`spawn_vector_io_worker`).
    - Remote COG opens (`HttpRangeSource` 1-RTT head probe on `NetContext` → `SinglePassIfdReader` IFD parsing on dedicated `veldmap-remote-io`), remote `band_stats`, cache-only remote cursor probes, and `StacClient` searches stay strictly isolated from local SSD decodes.
@@ -66,12 +66,12 @@ VeldMap is a strict 3-tier acyclic workspace with zero horizontal dependencies a
 | `export.rs` | Off-UI-thread CPU cartographic PNG compositor (scale bar, rotated North arrow, scientific colorbar, caption) backed by `veldmap-raster::encode_png_rgba8` |
 | `format.rs` | Pure-Rust GIS display formatters (coordinates, MGRS, metric distances, GSD, areas, and 1–2–5 scale bar geometry) |
 | `gpu_tiles/` | Bounded `GpuTileCache` and enqueue-bounded `PendingUploads` coarsest-first uploader |
-| `layers/` | `OverlayManager`, `LayerStack`, `RasterAsset`, multi-asset `BandMath`, multi-temporal `Timeline` (`timeline.rs`, `timeline_scan.rs`), background I/O/decode/tile-write workers, and CPU `CursorProber` |
+| `layers/` | `OverlayManager`, `LayerStack`, `OverlayLayer` (`layer/`), `RasterAsset`, multi-asset `BandMath`, multi-temporal `Timeline` (`timeline/`), background I/O/decode/tile-write workers, and CPU `CursorProber` |
 | `measure.rs` | Interactive Karney WGS84 geodesic distance/area measurement session & GeoJSON export |
-| `render/` | Offscreen `GlobeRenderer`, `OverlayRenderer`, `VectorRenderer`, `ScratchTargetPool` (`R32Float`, `R8Uint`, and `Rgba8UnormSrgb` targets), `TemporalDiff`/`TemporalCrossFade` (`band_math_reduce.wgsl`), `SwipeRenderState`/`ResolvedSwipe`, `OffscreenReadback`, `DynamicUniformArena`, `TileBindGroupCache`, and `DrawSnapshot` |
-| `scene.rs` | `SceneState` mediator owning caches, decode pool, shared `NetContext`, managers, VRAM accounting, and deterministic shutdown |
+| `render/` | Offscreen `GlobeRenderer`, `OverlayRenderer`, `VectorRenderer`, `ScratchTargetPool` (`R32Float`, `R8Uint`, and `Rgba8UnormSrgb` targets), `TemporalDiff`/`TemporalCrossFade` (`band_math_reduce.wgsl`), `SwipeRenderState`/`ResolvedSwipe`, `OffscreenReadback`, `DynamicUniformArena`, `TileBindGroupCache`, and `DrawSnapshot` (`snapshot/`) |
+| `scene/` | `SceneState` mediator owning caches, dynamic VRAM accounting (`vram.rs`), per-frame upload/snapshot orchestration (`frame.rs`), decode pool, shared `NetContext`, managers, and deterministic shutdown |
 | `stac/` | `StacSession` async catalog search (`sortby`, bounded `GET`/`POST`+`merge` pagination), named profiles & `401`/`403` refresh policies, MGRS-tile `Timeline` grouping (`timeline.rs`), AOI state, and read-only UI DTOs |
-| `storage/` | `settings.json`, `session.json`, portable `.veldmap.json` (`project.rs`), tagged layer schemas (`layers.rs`, `wire.rs`), and async `DiskCacheWorker` |
+| `storage/` | `settings.json` (`settings/`), `session.json`, portable `.veldmap.json` (`project.rs`), tagged layer schemas (`layers/`, `wire.rs`), and async `DiskCacheWorker` |
 | `ui/` | Presentation-only `egui` views emitting typed actions (zero `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports) |
 | `vectors.rs` | Retained GeoJSON vector layers and off-UI-thread spherical tessellation |
 | `worker.rs` | Lightweight single-thread background worker primitive |

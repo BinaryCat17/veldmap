@@ -134,8 +134,11 @@ fn resolve_cog_auth_enforces_origin_presigned_and_result_coupling() {
         },
         &stac_settings,
     );
-    assert!(cog_req.refresh_policy.is_some());
-    assert_eq!(cog_req.url, "https://blob.example/a.tif?sv=2024&sig=custom");
+    assert!(cog_req.remote.refresh_policy.is_some());
+    assert_eq!(
+        cog_req.remote.url,
+        "https://blob.example/a.tif?sv=2024&sig=custom"
+    );
 }
 
 #[test]

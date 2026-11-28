@@ -30,6 +30,31 @@ fn eval_scalar_formula(mode: u32, a: f32, b: f32) -> ScalarEval {
     return ScalarEval(0.0, false);
 }
 
+/// Load and evaluate a scalar formula (`0 = (A-B)/(A+B)`, `1 = A-B`, `2 = A/B`,
+/// `4 = single-band passthrough A`) from `band0`/`band1` at pixel `px`.
+///
+/// Mode `4u` returns before loading `band1` so a 1×1 dummy texture is never
+/// read out of bounds on single-band passthrough layers.
+fn eval_band_scalar(
+    mode: u32,
+    band0: texture_2d<f32>,
+    band1: texture_2d<f32>,
+    px: vec2<i32>,
+) -> ScalarEval {
+    let a = textureLoad(band0, px, 0).r;
+    if !is_finite_f32(a) {
+        return ScalarEval(0.0, false);
+    }
+    if mode == 4u {
+        return ScalarEval(a, true);
+    }
+    let b = textureLoad(band1, px, 0).r;
+    if !is_finite_f32(b) {
+        return ScalarEval(0.0, false);
+    }
+    return eval_scalar_formula(mode, a, b);
+}
+
 /// Return `true` when `SCL` masking is enabled and the `R8Uint` mask texel at
 /// `px` matches an enabled bit in `mask_bits` (`class < 32`).
 fn is_scl_masked(

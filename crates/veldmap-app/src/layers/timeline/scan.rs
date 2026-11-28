@@ -15,7 +15,7 @@ use veldmap_raster::read_tiff_datetime;
 use veldmap_storage::LocalFileSource;
 
 /// Upper bound on local raster files admitted from one folder scan.
-pub(crate) const MAX_FOLDER_TIMELINE_EPOCHS: usize = 200;
+const MAX_FOLDER_TIMELINE_EPOCHS: usize = 200;
 
 /// Parsed date metadata for one scanned local raster epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +57,7 @@ fn boundary_ok(bytes: &[u8], start: usize, end: usize) -> bool {
 ///
 /// Recognizes `YYYY-MM-DD`, `YYYY:MM:DD`, `YYYY_MM_DD`, and compact `YYYYMMDD`
 /// (with digit-boundary guards so longer numeric IDs are not misparsed).
-pub(crate) fn extract_iso_date(text: &str) -> Option<String> {
+fn extract_iso_date(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     // Pass 1: separated dates (`YYYY-MM-DD`, `YYYY:MM:DD`, `YYYY_MM_DD`).
     if bytes.len() >= 10 {

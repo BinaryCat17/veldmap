@@ -71,6 +71,36 @@ pub(super) struct ViewportInputCtx<'a> {
 /// hover highlighting, resize cursor, and drag capture.
 const SWIPE_HIT_HALF_PT: f32 = 14.0;
 
+/// Hit-test bounding rectangles for floating HUD cards overlaid on the globe
+/// viewport so pointer clicks/hovers never bleed through onto the globe.
+#[derive(Default)]
+struct HudBounds {
+    compass: Option<egui::Rect>,
+    scale_bar: Option<egui::Rect>,
+    attribution: Option<egui::Rect>,
+    colorbar: Option<egui::Rect>,
+    swipe_bar: Option<egui::Rect>,
+}
+
+impl HudBounds {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn contains(&self, pos: egui::Pos2) -> bool {
+        [
+            self.compass,
+            self.scale_bar,
+            self.attribution,
+            self.colorbar,
+            self.swipe_bar,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|r| r.contains(pos))
+    }
+}
+
 /// Tracks globe viewport geometry, HUD overlay bounds, hovered geodetic
 /// cursor coordinates, and pointer/keyboard navigation gestures.
 pub(super) struct ViewportInteraction {
@@ -79,11 +109,7 @@ pub(super) struct ViewportInteraction {
     aoi_drag_start: Option<(f64, f64)>,
     swipe_dragging: bool,
     last_viewport_rect: Option<egui::Rect>,
-    last_compass_rect: Option<egui::Rect>,
-    last_scale_bar_rect: Option<egui::Rect>,
-    last_attribution_rect: Option<egui::Rect>,
-    last_colorbar_rect: Option<egui::Rect>,
-    last_swipe_bar_rect: Option<egui::Rect>,
+    hud_bounds: HudBounds,
     last_viewport_height_px: f64,
     last_viewport_aspect: f64,
 }
@@ -96,11 +122,7 @@ impl Default for ViewportInteraction {
             aoi_drag_start: None,
             swipe_dragging: false,
             last_viewport_rect: None,
-            last_compass_rect: None,
-            last_scale_bar_rect: None,
-            last_attribution_rect: None,
-            last_colorbar_rect: None,
-            last_swipe_bar_rect: None,
+            hud_bounds: HudBounds::default(),
             last_viewport_height_px: 800.0,
             last_viewport_aspect: 1.6,
         }
@@ -128,20 +150,16 @@ impl ViewportInteraction {
 
     pub(super) fn clear_viewport(&mut self) {
         self.last_viewport_rect = None;
-        self.last_compass_rect = None;
-        self.last_scale_bar_rect = None;
-        self.last_attribution_rect = None;
-        self.last_colorbar_rect = None;
-        self.last_swipe_bar_rect = None;
+        self.hud_bounds.clear();
         self.swipe_dragging = false;
     }
 
     pub(super) fn set_compass_rect(&mut self, rect: egui::Rect) {
-        self.last_compass_rect = Some(rect);
+        self.hud_bounds.compass = Some(rect);
     }
 
     pub(super) fn set_swipe_bar_rect(&mut self, rect: Option<egui::Rect>) {
-        self.last_swipe_bar_rect = rect;
+        self.hud_bounds.swipe_bar = rect;
     }
 
     pub(super) fn is_swipe_dragging(&self) -> bool {
@@ -158,17 +176,13 @@ impl ViewportInteraction {
         attribution: Option<egui::Rect>,
         colorbar: Option<egui::Rect>,
     ) {
-        self.last_scale_bar_rect = scale_bar;
-        self.last_attribution_rect = attribution;
-        self.last_colorbar_rect = colorbar;
+        self.hud_bounds.scale_bar = scale_bar;
+        self.hud_bounds.attribution = attribution;
+        self.hud_bounds.colorbar = colorbar;
     }
 
     pub(super) fn is_over_hud(&self, pos: egui::Pos2) -> bool {
-        self.last_compass_rect.is_some_and(|r| r.contains(pos))
-            || self.last_scale_bar_rect.is_some_and(|r| r.contains(pos))
-            || self.last_attribution_rect.is_some_and(|r| r.contains(pos))
-            || self.last_colorbar_rect.is_some_and(|r| r.contains(pos))
-            || self.last_swipe_bar_rect.is_some_and(|r| r.contains(pos))
+        self.hud_bounds.contains(pos)
     }
 
     pub(super) fn cursor_screen_pos(&self) -> Option<egui::Pos2> {

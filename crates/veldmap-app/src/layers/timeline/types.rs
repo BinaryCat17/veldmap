@@ -3,18 +3,14 @@
 
 use std::path::{Path, PathBuf};
 
-use veldmap_net::sanitize_url_for_display;
-use veldmap_raster::ExternalBandMeta;
-
 use crate::colormap::ColormapId;
 
-use super::super::asset::StacCogAuthMode;
 use super::super::band_math::{BandMathPreset, BandMathStyleSpec, BandMathSummary};
 use super::super::crs_override::CrsOverride;
 use super::super::style::LayerStyleSpec;
 use super::super::{
-    BandAssetPersistEntry, BandMathAssetOpenSpec, CategoricalSummary, ScientificSummary,
-    StacItemRefreshPolicy,
+    BandAssetPersistEntry, BandMathAssetOpenSpec, CategoricalSummary, RemoteAssetPersistInfo,
+    RemoteCogSourceSpec, ScientificSummary,
 };
 use super::scan::ScannedTimelineFile;
 
@@ -38,6 +34,14 @@ impl TimelineCompareMode {
             Self::ScalarDiff { ref_idx } | Self::CrossFade { ref_idx, .. } => Some(ref_idx),
         }
     }
+
+    pub(super) const fn with_ref_idx(self, ref_idx: usize) -> Self {
+        match self {
+            Self::Single => Self::Single,
+            Self::ScalarDiff { .. } => Self::ScalarDiff { ref_idx },
+            Self::CrossFade { blend_t, .. } => Self::CrossFade { ref_idx, blend_t },
+        }
+    }
 }
 
 /// Source specification for opening one epoch inside a [`TimelineOpenRequest`].
@@ -48,14 +52,8 @@ pub(crate) enum TimelineEpochSourceSpec {
         crs_override: Option<CrsOverride>,
     },
     RemoteSingle {
-        url: String,
-        auth_mode: StacCogAuthMode,
-        extra_headers: Vec<(String, String)>,
-        external_bands: Vec<ExternalBandMeta>,
+        remote: RemoteCogSourceSpec,
         is_scl: bool,
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
-        refresh_policy: Option<StacItemRefreshPolicy>,
     },
     BandMath {
         bands: Vec<BandMathAssetOpenSpec>,
@@ -64,7 +62,7 @@ pub(crate) enum TimelineEpochSourceSpec {
 }
 
 impl TimelineEpochSourceSpec {
-    pub(crate) fn is_remote(&self) -> bool {
+    pub(super) fn is_remote(&self) -> bool {
         match self {
             Self::LocalSingle { .. } => false,
             Self::RemoteSingle { .. } => true,
@@ -75,28 +73,15 @@ impl TimelineEpochSourceSpec {
         }
     }
 
-    pub(crate) fn to_persist(&self) -> TimelineEpochPersistSource {
+    pub(super) fn to_persist(&self) -> TimelineEpochPersistSource {
         match self {
             Self::LocalSingle { path, crs_override } => TimelineEpochPersistSource::LocalSingle {
                 path: path.clone(),
                 crs_override: crs_override.clone(),
             },
-            Self::RemoteSingle {
-                url,
-                auth_mode,
-                external_bands,
-                is_scl,
-                stac_item_href,
-                asset_key,
-                ..
-            } => TimelineEpochPersistSource::RemoteSingle {
-                canonical_url: veldmap_net::sanitize_url_for_persistence(url)
-                    .unwrap_or_else(|| sanitize_url_for_display(url)),
-                auth_mode: *auth_mode,
-                external_bands: external_bands.clone(),
+            Self::RemoteSingle { remote, is_scl } => TimelineEpochPersistSource::RemoteSingle {
+                remote: remote.to_persist(),
                 is_scl: *is_scl,
-                stac_item_href: stac_item_href.clone(),
-                asset_key: asset_key.clone(),
             },
             Self::BandMath { bands, scl } => TimelineEpochPersistSource::BandMath {
                 bands: bands.iter().map(persist_from_band_open_spec).collect(),
@@ -121,21 +106,11 @@ fn persist_from_band_open_spec(spec: &BandMathAssetOpenSpec) -> BandAssetPersist
         },
         BandMathAssetOpenSpec::Remote {
             label,
-            url,
-            auth_mode,
-            external_bands,
-            stac_item_href,
-            asset_key,
+            remote,
             band_index,
-            ..
         } => BandAssetPersistEntry::Remote {
             label: label.clone(),
-            canonical_url: veldmap_net::sanitize_url_for_persistence(url)
-                .unwrap_or_else(|| sanitize_url_for_display(url)),
-            auth_mode: *auth_mode,
-            external_bands: external_bands.clone(),
-            stac_item_href: stac_item_href.clone(),
-            asset_key: asset_key.clone(),
+            remote: remote.to_persist(),
             band_index: *band_index,
         },
     }
@@ -221,12 +196,8 @@ pub(crate) enum TimelineEpochPersistSource {
         crs_override: Option<CrsOverride>,
     },
     RemoteSingle {
-        canonical_url: String,
-        auth_mode: StacCogAuthMode,
-        external_bands: Vec<ExternalBandMeta>,
+        remote: RemoteAssetPersistInfo,
         is_scl: bool,
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
     },
     BandMath {
         bands: Vec<BandAssetPersistEntry>,

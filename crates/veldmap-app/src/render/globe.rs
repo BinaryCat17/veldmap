@@ -23,7 +23,7 @@ use super::CLEAR_COLOR_LINEAR;
 use super::bind_groups::TileBindGroupCache;
 use super::graticule::{TILE_KIND_GEO, tile_graticule_uniform};
 use super::mesh::TileMeshCache;
-use super::overlay::{BandMathPassCtx, OverlayRenderer};
+use super::overlay::{BandMathPassCtx, OverlayRenderer, begin_color_only_pass};
 use super::pipelines::GlobePipelines;
 use super::readback::{OffscreenReadback, encode_offscreen_readback};
 use super::scratch::ScratchDemand;
@@ -331,92 +331,104 @@ impl GlobeRenderer {
         }
     }
 
-    fn record_offscreen_passes(
+    fn record_opaque_body_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        target: &super::viewport::OffscreenTarget,
+        bind_groups: &TileBindGroupCache,
+        snapshot: &DrawSnapshot,
+    ) {
+        let mut body_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("globe opaque body pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.color_srgb_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR_LINEAR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &target.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        body_pass.set_index_buffer(
+            self.meshes.index_buffer().slice(..),
+            wgpu::IndexFormat::Uint32,
+        );
+        body_pass.set_bind_group(0, self.viewport.camera_bind_group(), &[]);
+        self.record_body_pass(&mut body_pass, bind_groups, snapshot);
+    }
+
+    fn record_direct_overlay_run<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        range: std::ops::Range<usize>,
+        target_dims: [u32; 2],
+        snapshot: &'a DrawSnapshot,
+        swipe: Option<ResolvedSwipe>,
+        bind_groups: &'a TileBindGroupCache,
+    ) {
+        let full_scissor = [0, 0, target_dims[0], target_dims[1]];
+        let mut active_scissor = full_scissor;
+        for idx in range {
+            let layer = &snapshot.overlays[idx];
+            let layer_scissor = match swipe {
+                Some(sw) => sw.scissor_for_layer(layer.layer_id, target_dims[0], target_dims[1]),
+                None => Some(full_scissor),
+            };
+            if let Some(scissor) = layer_scissor {
+                if scissor != active_scissor {
+                    pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                    active_scissor = scissor;
+                }
+                self.overlay.record_direct_layer(
+                    pass,
+                    idx,
+                    layer,
+                    &self.pipelines.overlay,
+                    self.viewport.uniform_arena(),
+                    bind_groups,
+                );
+            }
+        }
+        if active_scissor != full_scissor {
+            pass.set_scissor_rect(0, 0, target_dims[0], target_dims[1]);
+        }
+    }
+
+    fn record_post_body_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &super::viewport::OffscreenTarget,
         bind_groups: &TileBindGroupCache,
         snapshot: &DrawSnapshot,
         swipe: Option<ResolvedSwipe>,
     ) {
-        let Some(target) = self.viewport.offscreen() else {
-            return;
-        };
-
-        // Pass 1: Opaque WGS84 quadtree surface + downward skirts (Reverse-Z).
-        {
-            let mut body_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("globe opaque body pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.color_srgb_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR_LINEAR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            body_pass.set_index_buffer(
-                self.meshes.index_buffer().slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            body_pass.set_bind_group(0, self.viewport.camera_bind_group(), &[]);
-            self.record_body_pass(&mut body_pass, bind_groups, snapshot);
-        }
-
-        // Pass 2: Segmented depth-less (`depth_stencil_attachment: None`,
-        // `LoadOp::Load`) post-body overlays, vectors, and procedural graticule.
-        //
-        // Consecutive direct overlays batch into a single color pass; each
-        // scratch-backed layer interleaves `[shared <=4-target scratch passes]
-        // -> [depth-less color LoadOp::Load composite pass]` in exact painter's
-        // order so transient scratch VRAM stays bounded to one viewport pool
-        // regardless of layer count.
-        let has_post_work = !snapshot.overlays.is_empty()
-            || !snapshot.vectors.is_empty()
-            || snapshot.show_graticule;
-        if !has_post_work {
-            return;
-        }
-
-        fn begin_color_load_pass<'a>(
-            encoder: &'a mut wgpu::CommandEncoder,
-            color_view: &'a wgpu::TextureView,
-        ) -> wgpu::RenderPass<'a> {
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("globe post-body overlay, vector & graticule pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            })
-        }
-
+        let color_load_attachment = [Some(wgpu::RenderPassColorAttachment {
+            view: &target.color_srgb_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })];
         let has_tail = !snapshot.vectors.is_empty() || snapshot.show_graticule;
         let mut tail_drawn = false;
         let mut layer_cursor = 0usize;
         let overlay_len = snapshot.overlays.len();
+        let target_dims = [target.width, target.height];
         let full_scissor = [0, 0, target.width, target.height];
 
         while layer_cursor < overlay_len {
@@ -476,7 +488,11 @@ impl GlobeRenderer {
                 continue;
             }
 
-            let mut post_pass = begin_color_load_pass(encoder, &target.color_srgb_view);
+            let mut post_pass = begin_color_only_pass(
+                encoder,
+                "globe post-body overlay, vector & graticule pass",
+                &color_load_attachment,
+            );
             if let Some((scratch_idx, bm_ctx)) = scratch_to_composite {
                 self.overlay.record_scratch_layer_composite(
                     &mut post_pass,
@@ -487,31 +503,14 @@ impl GlobeRenderer {
                 );
             }
             post_pass.set_bind_group(0, self.viewport.camera_bind_group(), &[]);
-            let mut active_scissor = full_scissor;
-            for idx in direct_start..layer_cursor {
-                let layer = &snapshot.overlays[idx];
-                let layer_scissor = match swipe {
-                    Some(sw) => sw.scissor_for_layer(layer.layer_id, target.width, target.height),
-                    None => Some(full_scissor),
-                };
-                if let Some(scissor) = layer_scissor {
-                    if scissor != active_scissor {
-                        post_pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                        active_scissor = scissor;
-                    }
-                    self.overlay.record_direct_layer(
-                        &mut post_pass,
-                        idx,
-                        layer,
-                        &self.pipelines.overlay,
-                        self.viewport.uniform_arena(),
-                        bind_groups,
-                    );
-                }
-            }
-            if active_scissor != full_scissor {
-                post_pass.set_scissor_rect(0, 0, target.width, target.height);
-            }
+            self.record_direct_overlay_run(
+                &mut post_pass,
+                direct_start..layer_cursor,
+                target_dims,
+                snapshot,
+                swipe,
+                bind_groups,
+            );
             if draw_tail_here {
                 self.record_vector_and_graticule_tail(&mut post_pass, snapshot);
                 tail_drawn = true;
@@ -521,9 +520,37 @@ impl GlobeRenderer {
         // If no overlay color pass reached the tail (zero overlays, or trailing
         // skipped/off-screen BandMath layers), record vectors & graticule once.
         if has_tail && !tail_drawn {
-            let mut post_pass = begin_color_load_pass(encoder, &target.color_srgb_view);
+            let mut post_pass = begin_color_only_pass(
+                encoder,
+                "globe post-body overlay, vector & graticule pass",
+                &color_load_attachment,
+            );
             post_pass.set_bind_group(0, self.viewport.camera_bind_group(), &[]);
             self.record_vector_and_graticule_tail(&mut post_pass, snapshot);
+        }
+    }
+
+    fn record_offscreen_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bind_groups: &TileBindGroupCache,
+        snapshot: &DrawSnapshot,
+        swipe: Option<ResolvedSwipe>,
+    ) {
+        let Some(target) = self.viewport.offscreen() else {
+            return;
+        };
+
+        // Pass 1: Opaque WGS84 quadtree surface + downward skirts (Reverse-Z).
+        self.record_opaque_body_pass(encoder, target, bind_groups, snapshot);
+
+        // Pass 2: Segmented depth-less (`depth_stencil_attachment: None`,
+        // `LoadOp::Load`) post-body overlays, vectors, and procedural graticule.
+        let has_post_work = !snapshot.overlays.is_empty()
+            || !snapshot.vectors.is_empty()
+            || snapshot.show_graticule;
+        if has_post_work {
+            self.record_post_body_passes(encoder, target, bind_groups, snapshot, swipe);
         }
     }
 }

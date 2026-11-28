@@ -120,17 +120,11 @@ pub(super) fn show_stac_tab(ui: &mut egui::Ui, stac: &mut StacSettings) -> bool 
             }
 
             if profile.auth_kind != StacAuthKind::None {
-                let label = match profile.auth_kind {
-                    StacAuthKind::Bearer => "Bearer token:",
-                    StacAuthKind::ApiKey => "API key value:",
-                    StacAuthKind::SasQuery => "SAS query:",
-                    StacAuthKind::None => "Secret:",
-                };
-                let hint = match profile.auth_kind {
-                    StacAuthKind::Bearer => "Paste bearer token",
-                    StacAuthKind::ApiKey => "Paste API key",
-                    StacAuthKind::SasQuery => "sv=2022-...&sig=...",
-                    StacAuthKind::None => "",
+                let (label, hint) = match profile.auth_kind {
+                    StacAuthKind::Bearer => ("Bearer token:", "Paste bearer token"),
+                    StacAuthKind::ApiKey => ("API key value:", "Paste API key"),
+                    StacAuthKind::SasQuery => ("SAS query:", "sv=2022-...&sig=..."),
+                    StacAuthKind::None => ("Secret:", ""),
                 };
                 ui.label(label);
                 ui.add(

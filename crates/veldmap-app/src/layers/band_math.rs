@@ -11,6 +11,7 @@ use crate::colormap::{ColormapId, DEFAULT_SCL_MASK_BITS};
 use crate::render::ScratchDemand;
 
 use super::asset::{LayerStream, RasterAsset};
+use super::manager::BandMathEdit;
 use super::style::{ensure_non_degenerate_max, normalize_stretch_range};
 
 /// Upper exclusive bound on discrete `SCL` class IDs representable in the
@@ -142,22 +143,26 @@ pub(crate) struct BandMathStyleSpec {
 
 /// Live GPU styling, stretch, colormap, and `SCL` mask configuration for a
 /// [`BandMathLayerData`] layer.
+///
+/// Fields stay private so mutations always go through validated setters that
+/// preserve non-degenerate stretch ranges and bump `style_rev` on `SCL` mask
+/// changes.
 #[derive(Clone, Debug)]
 pub(super) struct BandMathStyle {
-    pub(super) preset: BandMathPreset,
-    pub(super) formula: BandMathFormula,
-    pub(super) recipe_label: String,
-    pub(super) colormap: ColormapId,
-    pub(super) invert_colormap: bool,
-    pub(super) stretch_min: f64,
-    pub(super) stretch_max: f64,
-    pub(super) rgb_min: [f64; 3],
-    pub(super) rgb_max: [f64; 3],
+    preset: BandMathPreset,
+    formula: BandMathFormula,
+    recipe_label: String,
+    colormap: ColormapId,
+    invert_colormap: bool,
+    stretch_min: f64,
+    stretch_max: f64,
+    rgb_min: [f64; 3],
+    rgb_max: [f64; 3],
     default_rgb_range: ([f64; 3], [f64; 3]),
-    pub(super) rgb_gamma: f32,
-    pub(super) scl_mask_enabled: bool,
-    pub(super) scl_mask_bits: u32,
-    pub(super) style_rev: u64,
+    rgb_gamma: f32,
+    scl_mask_enabled: bool,
+    scl_mask_bits: u32,
+    style_rev: u64,
 }
 
 impl BandMathStyle {
@@ -271,6 +276,67 @@ impl BandMathStyle {
         style
     }
 
+    pub(super) const fn formula(&self) -> BandMathFormula {
+        self.formula
+    }
+
+    pub(super) fn recipe_label(&self) -> &str {
+        &self.recipe_label
+    }
+
+    pub(super) const fn colormap(&self) -> ColormapId {
+        self.colormap
+    }
+
+    pub(super) const fn invert_colormap(&self) -> bool {
+        self.invert_colormap
+    }
+
+    pub(super) const fn stretch_min(&self) -> f64 {
+        self.stretch_min
+    }
+
+    pub(super) const fn stretch_max(&self) -> f64 {
+        self.stretch_max
+    }
+
+    pub(super) const fn rgb_min(&self) -> [f64; 3] {
+        self.rgb_min
+    }
+
+    pub(super) const fn rgb_max(&self) -> [f64; 3] {
+        self.rgb_max
+    }
+
+    pub(super) const fn rgb_gamma(&self) -> f32 {
+        self.rgb_gamma
+    }
+
+    pub(super) const fn scl_mask_enabled(&self) -> bool {
+        self.scl_mask_enabled
+    }
+
+    pub(super) const fn scl_mask_bits(&self) -> u32 {
+        self.scl_mask_bits
+    }
+
+    pub(super) const fn style_rev(&self) -> u64 {
+        self.style_rev
+    }
+
+    pub(super) fn apply_edit(&mut self, edit: BandMathEdit) -> bool {
+        match edit {
+            BandMathEdit::SetStretchRange { min, max } => self.set_stretch_range(min, max),
+            BandMathEdit::SetColormap { colormap, invert } => self.set_colormap(colormap, invert),
+            BandMathEdit::SetRgbStretch { min, max, gamma } => {
+                self.set_rgb_stretch(min, max, gamma)
+            }
+            BandMathEdit::ResetStretch => self.reset_stretch(),
+            BandMathEdit::SetSclEnabled(enabled) => self.set_scl_mask_enabled(enabled),
+            BandMathEdit::SetSclMaskBits(bits) => self.set_scl_mask_bits(bits),
+        }
+    }
+
     fn bump_rev(&mut self) {
         self.style_rev = self.style_rev.wrapping_add(1);
     }
@@ -359,7 +425,8 @@ pub(super) const fn is_scl_class_masked(enabled: bool, mask_bits: u32, scl_class
     enabled && (scl_class as u32) < MAX_SCL_MASK_CLASSES && ((mask_bits & (1u32 << scl_class)) != 0)
 }
 
-/// Multi-asset data owned by [`super::layer::LayerKind::BandMath`].
+/// Multi-asset data owned by [`super::layer::LayerKind::BandMath`] or
+/// [`super::timeline::TimelineEpochContent::BandMath`].
 pub(super) struct BandMathLayerData {
     /// Active float band assets (`2` for index/diff/ratio, `3` for RGB).
     pub(super) bands: Vec<RasterAsset>,

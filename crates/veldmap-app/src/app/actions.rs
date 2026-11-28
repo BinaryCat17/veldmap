@@ -338,12 +338,10 @@ impl VeldmapApp {
         match action {
             SettingsAction::ApplyDraft(draft) => {
                 needs_repaint |= self.storage.mutate_settings(|s| draft.apply_into(s));
-                let settings = self.storage.settings();
-                needs_repaint |= self.scene.sync_settings(
-                    settings.basemap_config(),
-                    settings.gpu_tile_cache_override_bytes(),
-                );
-                self.panels.settings.sync_from_settings(settings);
+                needs_repaint |= self.sync_scene_settings();
+                self.panels
+                    .settings
+                    .sync_from_settings(self.storage.settings());
             }
             SettingsAction::ClearDiskCache => {
                 self.storage.request_clear_disk_cache();
@@ -360,14 +358,11 @@ impl VeldmapApp {
                 needs_repaint |= self
                     .storage
                     .mutate_settings(|s| s.active_basemap = selection);
-                let settings = self.storage.settings();
-                needs_repaint |= self.scene.sync_settings(
-                    settings.basemap_config(),
-                    settings.gpu_tile_cache_override_bytes(),
-                );
+                needs_repaint |= self.sync_scene_settings();
+                let active_basemap = self.storage.settings().active_basemap;
                 self.panels
                     .settings
-                    .set_draft_active_basemap(settings.active_basemap);
+                    .set_draft_active_basemap(active_basemap);
             }
             BasemapUiAction::ConfigureCustomXyz => {
                 self.open_settings_tab(SettingsTab::Basemap);

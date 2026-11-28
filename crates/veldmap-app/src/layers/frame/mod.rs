@@ -39,11 +39,11 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
             DrawOverlayTrack::Scientific {
                 scale: scale as f32,
                 offset: offset as f32,
-                stretch_min: sci.min as f32,
-                stretch_max: sci.max as f32,
-                log10_db: sci.preset.is_log10_db(),
-                colormap: sci.colormap,
-                invert_colormap: sci.invert_colormap,
+                stretch_min: sci.min() as f32,
+                stretch_max: sci.max() as f32,
+                log10_db: sci.preset().is_log10_db(),
+                colormap: sci.colormap(),
+                invert_colormap: sci.invert_colormap(),
             }
         }
         PixelFormat::R8Uint | PixelFormat::R16Uint => DrawOverlayTrack::Categorical {
@@ -180,7 +180,7 @@ pub(super) fn prepare_band_math_plan(
         .map(|b| prepare_single_asset_with_cap(b, ctx, cap_override))
         .collect();
     let scl = if let Some(scl_asset) = &mut bm.scl {
-        if bm.style.scl_mask_enabled {
+        if bm.style.scl_mask_enabled() {
             Some(prepare_single_asset_with_cap(scl_asset, ctx, cap_override))
         } else {
             scl_asset.clear_wanted();
@@ -295,16 +295,16 @@ pub(super) fn build_band_math_draw_layer(
         layer_id,
         opacity,
         content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-            formula: style.formula,
-            colormap: style.colormap,
-            invert_colormap: style.invert_colormap,
-            stretch_min: style.stretch_min as f32,
-            stretch_max: style.stretch_max as f32,
-            rgb_min: style.rgb_min.map(|v| v as f32),
-            rgb_max: style.rgb_max.map(|v| v as f32),
-            rgb_gamma: style.rgb_gamma,
-            scl_mask_enabled: style.scl_mask_enabled,
-            scl_mask_bits: style.scl_mask_bits,
+            formula: style.formula(),
+            colormap: style.colormap(),
+            invert_colormap: style.invert_colormap(),
+            stretch_min: style.stretch_min() as f32,
+            stretch_max: style.stretch_max() as f32,
+            rgb_min: style.rgb_min().map(|v| v as f32),
+            rgb_max: style.rgb_max().map(|v| v as f32),
+            rgb_gamma: style.rgb_gamma(),
+            scl_mask_enabled: style.scl_mask_enabled(),
+            scl_mask_bits: style.scl_mask_bits(),
             epoch,
         })),
     }

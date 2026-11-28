@@ -114,6 +114,13 @@ impl Default for CustomXyzSettings {
 }
 
 impl CustomXyzSettings {
+    /// Clamp `max_level` to the allowed Custom XYZ / TMS zoom range.
+    pub(super) fn normalize(&mut self) {
+        self.max_level = self
+            .max_level
+            .clamp(CUSTOM_MAX_LEVEL_MIN, CUSTOM_MAX_LEVEL_MAX);
+    }
+
     /// Borrow fields as a `veldmap-net` [`CustomBasemapConfig`].
     pub(crate) fn as_net_config(&self) -> CustomBasemapConfig<'_> {
         CustomBasemapConfig {

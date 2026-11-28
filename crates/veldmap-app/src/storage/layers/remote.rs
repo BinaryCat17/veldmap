@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use veldmap_net::sanitize_url_for_persistence;
 use veldmap_raster::ExternalBandMeta;
 
-use crate::layers::StacCogAuthMode;
+use crate::layers::{RemoteAssetPersistInfo, StacCogAuthMode};
 
 use super::super::wire::{SavedExternalBandMeta, WireStacCogAuthMode, deserialize_lossy_opt};
 
@@ -41,22 +41,17 @@ impl Default for SavedRemoteAssetRef {
 }
 
 impl SavedRemoteAssetRef {
-    pub(super) fn from_persist_parts(
-        url: String,
-        auth_mode: StacCogAuthMode,
-        external_bands: &[ExternalBandMeta],
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
-    ) -> Self {
+    pub(super) fn from_persist(info: &RemoteAssetPersistInfo) -> Self {
         Self {
-            url,
-            auth_mode: Some(WireStacCogAuthMode::from(auth_mode)),
-            external_bands: external_bands
+            url: info.canonical_url.clone(),
+            auth_mode: Some(WireStacCogAuthMode::from(info.auth_mode)),
+            external_bands: info
+                .external_bands
                 .iter()
                 .map(SavedExternalBandMeta::from)
                 .collect(),
-            stac_item_href,
-            asset_key,
+            stac_item_href: info.stac_item_href.clone(),
+            asset_key: info.asset_key.clone(),
         }
     }
 

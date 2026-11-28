@@ -170,6 +170,7 @@ impl Projection {
     /// (`28402..=28432`), and MSK-61 (`6336101..=6336103`), falling back to
     /// pure-Rust `proj4rs` + `crs-definitions` for all other projected EPSG
     /// codes.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_epsg(code: u32) -> Option<Self> {
         if let Some(in_house) = Self::from_epsg_in_house(code) {
             return Some(in_house);
@@ -225,12 +226,28 @@ impl Projection {
     }
 
     /// Scale factor from this projection's linear units to metres.
-    pub fn unit_to_metres(&self) -> f64 {
+    pub(in crate::geo) fn unit_to_metres(&self) -> f64 {
         match self {
             Self::Transverse { system, .. } => system.safe_unit_to_metres(),
             Self::WebMercator => 1.0,
             Self::Proj4(proj) => proj.unit_to_metres(),
         }
+    }
+
+    /// Periodic easting wrap width in projection units for cylindrical
+    /// antimeridian-wrapping projections (Web Mercator `2 * pi * a`), or `None`
+    /// when easting does not wrap periodically.
+    pub(in crate::geo) const fn x_wrap_period_m(&self) -> Option<f64> {
+        match self {
+            Self::WebMercator => Some(crate::geo::EQUATORIAL_CIRCUMFERENCE_M),
+            Self::Transverse { .. } | Self::Proj4(_) => None,
+        }
+    }
+
+    /// Whether parallels map to horizontal lines and meridians to vertical
+    /// lines (so an axis-aligned affine is separable in `(lat, lon)`).
+    pub(in crate::geo) const fn is_cylindrical_axial(&self) -> bool {
+        matches!(self, Self::WebMercator)
     }
 
     /// Optional datum warning attached to this projection.

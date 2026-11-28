@@ -122,12 +122,15 @@ impl Drop for BasemapTestHarness {
     }
 }
 
+fn settings_with_basemap(active_basemap: BasemapSelection) -> AppSettings {
+    let mut settings = AppSettings::default();
+    settings.active_basemap = active_basemap;
+    settings
+}
+
 #[test]
 fn ellipsoid_only_avoids_bundled_decode_and_invalid_configs_fall_back() {
-    let initial = AppSettings {
-        active_basemap: BasemapSelection::EllipsoidOnly,
-        ..AppSettings::default()
-    };
+    let initial = settings_with_basemap(BasemapSelection::EllipsoidOnly);
     let mut h = BasemapTestHarness::with_storage("ellipsoid-and-errors", Some(&initial));
     let storage = h.storage.as_mut().expect("storage");
 
@@ -201,10 +204,7 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
         wanted_live: HashSet::new(),
     };
 
-    let settings = AppSettings {
-        active_basemap: BasemapSelection::EoxSentinel2Cloudless,
-        ..AppSettings::default()
-    };
+    let settings = settings_with_basemap(BasemapSelection::EoxSentinel2Cloudless);
     manager.sync_active_spec(settings.basemap_config());
 
     assert_eq!(manager.active_source(), SourceId::BUNDLED_BASEMAP);
@@ -357,17 +357,14 @@ fn rejected_or_cancelled_decode_request_signals_aborted() {
 
 #[test]
 fn in_place_custom_xyz_spec_edit_marks_changed_without_evicting_source() {
-    let mut settings = AppSettings {
-        active_basemap: BasemapSelection::CustomXyz,
-        custom_xyz: crate::storage::settings::CustomXyzSettings {
-            name: "Custom Test".to_string(),
-            url_template: "https://tiles.example.test/{z}/{x}/{y}.png?key={key}".to_string(),
-            max_level: 10,
-            api_key: "old-secret".to_string(),
-            attribution: "Example v1".to_string(),
-            tms_flip_y: false,
-        },
-        ..AppSettings::default()
+    let mut settings = settings_with_basemap(BasemapSelection::CustomXyz);
+    settings.custom_xyz = crate::storage::settings::CustomXyzSettings {
+        name: "Custom Test".to_string(),
+        url_template: "https://tiles.example.test/{z}/{x}/{y}.png?key={key}".to_string(),
+        max_level: 10,
+        api_key: "old-secret".to_string(),
+        attribution: "Example v1".to_string(),
+        tms_flip_y: false,
     };
 
     let mut h = BasemapTestHarness::without_storage(&settings);
@@ -401,10 +398,7 @@ fn in_place_custom_xyz_spec_edit_marks_changed_without_evicting_source() {
 
 #[test]
 fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev() {
-    let settings = AppSettings {
-        active_basemap: BasemapSelection::NasaGibsBlueMarble,
-        ..AppSettings::default()
-    };
+    let settings = settings_with_basemap(BasemapSelection::NasaGibsBlueMarble);
     let mut h = BasemapTestHarness::without_storage(&settings);
     let gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
     let live_src = h.manager.active_source();
@@ -502,10 +496,7 @@ fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev(
 
     // Switching live basemaps allocates strictly monotonic revision IDs (never
     // reusing rev=1 across sources, eliminating cross-source ABA).
-    let next_settings = AppSettings {
-        active_basemap: BasemapSelection::EoxSentinel2Cloudless,
-        ..AppSettings::default()
-    };
+    let next_settings = settings_with_basemap(BasemapSelection::EoxSentinel2Cloudless);
     let outcome = h.manager.sync_settings(next_settings.basemap_config());
     assert!(outcome.evict_polar_revs);
     assert_eq!(h.manager.polar_revs, [0, 0]);

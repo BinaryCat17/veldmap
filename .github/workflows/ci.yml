@@ -189,7 +189,9 @@ jobs:
               r"reqwest|tokio|rusqlite|serde_json|OverlayManager|VectorManager|"
               r"BasemapManager|StacSession|MeasureSession|SceneState|GlobeRenderer|"
               r"AppStorage|DiskCacheWorker|LayerStack|OverlayRuntime|RemoteOpenTracker|"
-              r"CursorProber|TileWriteWorker|SingleThreadWorker)\b|"
+              r"CursorProber|TileWriteWorker|SingleThreadWorker|VeldmapApp|SwipeState|"
+              r"PngExportController|SessionRestoreTracker|DialogHost|GlobePaintCallback|"
+              r"NetContext|TileDiskCache|TwoLaneDecodePool|StacClient)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|worker)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )
@@ -198,15 +200,17 @@ jobs:
               for match in ui_forbidden.finditer(stripped):
                   errors.append(f"{rs_path}: forbidden ui/ reference `{match.group(0)}`")
 
-          layers_forbidden = re.compile(r"\bcrate::stac\b")
+          layers_forbidden = re.compile(
+              r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|measure|format)\b"
+          )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/layers").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
               for match in layers_forbidden.finditer(stripped):
-                  errors.append(f"{rs_path}: forbidden layers -> stac back-edge `{match.group(0)}`")
+                  errors.append(f"{rs_path}: forbidden layers/ reference `{match.group(0)}`")
 
           render_forbidden = re.compile(
               r"\b(egui|eframe|rfd|veldmap_net|veldmap_raster|veldmap_storage)\b|"
-              r"\bcrate::(layers|stac|basemap|vectors|app|ui|storage|scene|worker|measure)\b"
+              r"\bcrate::(layers|stac|basemap|vectors|app|ui|storage|scene|worker|measure|export|format)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/render").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))

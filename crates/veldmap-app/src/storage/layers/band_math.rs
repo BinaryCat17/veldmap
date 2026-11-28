@@ -50,21 +50,11 @@ impl SavedBandAssetSource {
             },
             BandAssetPersistEntry::Remote {
                 label,
-                canonical_url,
-                auth_mode,
-                external_bands,
-                stac_item_href,
-                asset_key,
+                remote,
                 band_index,
             } => Self::Remote {
                 label: label.clone(),
-                remote: SavedRemoteAssetRef::from_persist_parts(
-                    canonical_url.clone(),
-                    *auth_mode,
-                    external_bands,
-                    stac_item_href.clone(),
-                    asset_key.clone(),
-                ),
+                remote: SavedRemoteAssetRef::from_persist(remote),
                 band_index: *band_index,
             },
         }
@@ -130,6 +120,27 @@ impl Default for SavedBandMathEntry {
 }
 
 impl SavedBandMathEntry {
+    pub(super) fn from_persist(
+        title: String,
+        visible: bool,
+        opacity: f32,
+        bands: &[BandAssetPersistEntry],
+        scl: Option<&BandAssetPersistEntry>,
+        style: &BandMathStyleSpec,
+    ) -> Self {
+        Self {
+            title,
+            visible,
+            opacity,
+            bands: bands
+                .iter()
+                .map(SavedBandAssetSource::from_persist)
+                .collect(),
+            scl: scl.map(SavedBandAssetSource::from_persist),
+            style: SavedBandMathStyle::from(style),
+        }
+    }
+
     pub(crate) fn style(&self) -> BandMathStyleSpec {
         self.style.to_spec()
     }

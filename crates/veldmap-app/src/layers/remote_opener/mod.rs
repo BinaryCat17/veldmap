@@ -8,6 +8,7 @@
 
 mod band_set;
 mod single;
+mod timeline;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,17 +17,16 @@ use std::sync::{Arc, Mutex};
 
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
-use veldmap_net::{HttpRangeSource, NetContext, StacItemFlightCache};
+use veldmap_net::{HttpRangeSource, StacItemFlightCache};
 use veldmap_raster::RasterSource;
 
 use crate::clamp_opacity;
 
 use super::asset::RemoteAssetMeta;
 use super::runtime::OverlayRuntime;
-use super::timeline::TimelineEpochSourceSpec;
 use super::{
     BandMathPreset, BandMathStyleSpec, CrsOverride, LayerId, LayerInitOptions,
-    RemoteBandMathRequest, RemoteCogRequest, StacItemRefreshPolicy,
+    RemoteBandMathRequest, RemoteCogRequest, RemoteCogSourceSpec, StacItemRefreshPolicy,
 };
 
 use self::band_set::{
@@ -121,24 +121,6 @@ pub(super) enum RemoteOpenResult {
     TimelineEpoch(TimelineEpochOpenPayload),
 }
 
-/// Parameters identifying one `Timeline` epoch open request.
-pub(super) struct TimelineEpochOpenSpec {
-    pub(super) workspace_epoch: u64,
-    pub(super) layer_id: LayerId,
-    pub(super) epoch_idx: usize,
-    pub(super) open_seq: u64,
-    pub(super) source: TimelineEpochSourceSpec,
-    pub(super) cancel: CancelToken,
-}
-
-struct PreparedRemoteSingle {
-    net: Arc<NetContext>,
-    trimmed_url: String,
-    meta: RemoteAssetMeta,
-    refresh: Option<RemoteRefreshContext>,
-    open_id: u64,
-}
-
 /// Manages non-blocking remote COG, multi-asset Band Math, and `Timeline` epoch
 /// open requests, routing remote HTTP Range probes onto `NetContext` +
 /// `remote_pool` and local band/timeline opens onto `fast_pool`.
@@ -183,25 +165,63 @@ impl RemoteOpenTracker {
         })
     }
 
-    fn prepare_remote_single(
+    /// Validate a single [`RemoteCogSourceSpec`] and spawn its non-blocking
+    /// HTTP Range + IFD open onto `NetContext` + `remote_pool`, passing the
+    /// resolved [`RemoteAssetMeta`] and open outcome into `on_done`.
+    fn spawn_remote_single<F>(
         &self,
-        runtime: &OverlayRuntime,
+        runtime: &Arc<OverlayRuntime>,
         epoch: u64,
-        meta_input: RemoteAssetMetaInput,
-        refresh_policy: Option<StacItemRefreshPolicy>,
-    ) -> Result<PreparedRemoteSingle, String> {
+        remote: RemoteCogSourceSpec,
+        is_scl: bool,
+        cancel: CancelToken,
+        on_done: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(RemoteAssetMeta, Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String>)
+            + Send
+            + 'static,
+    {
         let Some(net) = runtime.net.clone() else {
             return Err("network subsystem is unavailable".to_owned());
         };
-        let (trimmed_url, meta) = build_remote_asset_meta(meta_input, None)?;
+        let RemoteCogSourceSpec {
+            url,
+            auth_mode,
+            extra_headers,
+            external_bands,
+            stac_item_href,
+            asset_key,
+            refresh_policy,
+        } = remote;
+        let (trimmed_url, meta) = build_remote_asset_meta(
+            RemoteAssetMetaInput {
+                url,
+                auth_mode,
+                external_bands: external_bands.clone(),
+                is_scl,
+                stac_item_href,
+                asset_key,
+            },
+            None,
+        )?;
         let refresh = self.build_refresh_ctx(epoch, &meta, refresh_policy);
-        Ok(PreparedRemoteSingle {
-            net,
-            trimmed_url,
-            meta,
-            refresh,
-            open_id: self.alloc_open_id(),
-        })
+        let open_id = self.alloc_open_id();
+
+        spawn_remote_asset_open(
+            RemoteAssetOpenSpec {
+                net,
+                rt: Arc::clone(runtime),
+                open_id,
+                url: trimmed_url,
+                extra_headers,
+                external_bands,
+                refresh,
+                cancel,
+            },
+            move |outcome| on_done(meta, outcome),
+        );
+        Ok(())
     }
 
     /// Queue a non-blocking remote Cloud-Optimized GeoTIFF open onto
@@ -215,39 +235,15 @@ impl RemoteOpenTracker {
         request: RemoteCogRequest,
     ) -> Result<(), String> {
         let RemoteCogRequest {
-            url,
+            remote,
             title,
-            auth_mode,
-            extra_headers,
-            external_bands,
             is_scl,
-            stac_item_href,
-            asset_key,
-            refresh_policy,
             visible,
             opacity,
             style,
             fly_to,
             restore_id,
         } = request;
-        let prepared = self.prepare_remote_single(
-            runtime,
-            epoch,
-            RemoteAssetMetaInput {
-                url,
-                auth_mode,
-                external_bands: external_bands.clone(),
-                is_scl,
-                stac_item_href,
-                asset_key,
-            },
-            refresh_policy,
-        )?;
-        let title = if title.trim().is_empty() {
-            prepared.meta.canonical_url.clone()
-        } else {
-            title.trim().to_owned()
-        };
         let options = LayerInitOptions {
             visible,
             opacity: clamp_opacity(opacity),
@@ -257,20 +253,19 @@ impl RemoteOpenTracker {
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);
         let cancel = workspace_cancel.child_token();
-        let meta = prepared.meta;
 
-        spawn_remote_asset_open(
-            RemoteAssetOpenSpec {
-                net: prepared.net,
-                rt: Arc::clone(runtime),
-                open_id: prepared.open_id,
-                url: prepared.trimmed_url,
-                extra_headers,
-                external_bands,
-                refresh: prepared.refresh,
-                cancel,
-            },
-            move |outcome| {
+        self.spawn_remote_single(
+            runtime,
+            epoch,
+            remote,
+            is_scl,
+            cancel,
+            move |meta, outcome| {
+                let title = if title.trim().is_empty() {
+                    meta.canonical_url.clone()
+                } else {
+                    title.trim().to_owned()
+                };
                 let _ = tx.send(RemoteOpenResult::Single(RemoteSingleOpenPayload {
                     epoch,
                     title,
@@ -282,8 +277,7 @@ impl RemoteOpenTracker {
                 }));
                 (wakeup)();
             },
-        );
-        Ok(())
+        )
     }
 
     fn spawn_validated_band_asset(
@@ -291,7 +285,6 @@ impl RemoteOpenTracker {
         runtime: &Arc<OverlayRuntime>,
         workspace_epoch: u64,
         asset: ValidatedBandAsset,
-        net: Option<Arc<NetContext>>,
         cancel: CancelToken,
         on_done: impl FnOnce(Result<OpenedBandAsset, String>) + Send + 'static,
     ) {
@@ -329,6 +322,7 @@ impl RemoteOpenTracker {
                 );
             }
             ValidatedBandAsset::Remote {
+                net,
                 label,
                 url,
                 meta,
@@ -337,9 +331,6 @@ impl RemoteOpenTracker {
                 refresh_policy,
                 band_index,
             } => {
-                let Some(net) = net else {
-                    return;
-                };
                 let refresh = self.build_refresh_ctx(workspace_epoch, &meta, refresh_policy);
                 spawn_remote_asset_open(
                     RemoteAssetOpenSpec {
@@ -380,7 +371,7 @@ impl RemoteOpenTracker {
         let BandSetOpenSpec {
             workspace_epoch,
             context_label,
-            validated: ValidatedBandSet { bands, scl, net },
+            validated: ValidatedBandSet { bands, scl },
             cancel,
         } = spec;
         let collector = Arc::new(Mutex::new(BandSetCollector::new(
@@ -397,7 +388,6 @@ impl RemoteOpenTracker {
                 runtime,
                 workspace_epoch,
                 asset,
-                net.clone(),
                 cancel.clone(),
                 move |mapped| {
                     lock_unpoisoned(&col).on_slot_done(Some(slot), mapped);
@@ -410,7 +400,6 @@ impl RemoteOpenTracker {
                 runtime,
                 workspace_epoch,
                 asset,
-                net,
                 cancel,
                 move |mapped| {
                     lock_unpoisoned(&col).on_slot_done(None, mapped);
@@ -494,135 +483,6 @@ impl RemoteOpenTracker {
             },
         );
         Ok(())
-    }
-
-    /// Queue a non-blocking open for one epoch inside a `LayerKind::Timeline`
-    /// layer, cancelling cleanly via `spec.cancel` if the user scrubs away.
-    pub(super) fn begin_open_timeline_epoch(
-        &self,
-        runtime: &Arc<OverlayRuntime>,
-        spec: TimelineEpochOpenSpec,
-    ) -> Result<(), String> {
-        let TimelineEpochOpenSpec {
-            workspace_epoch,
-            layer_id,
-            epoch_idx,
-            open_seq,
-            source,
-            cancel,
-        } = spec;
-        let tx = self.tx.clone();
-        let wakeup = Arc::clone(&runtime.wakeup);
-        let send_epoch = move |outcome: Result<TimelineEpochOpenedData, String>| {
-            let _ = tx.send(RemoteOpenResult::TimelineEpoch(TimelineEpochOpenPayload {
-                epoch: workspace_epoch,
-                layer_id,
-                epoch_idx,
-                open_seq,
-                outcome,
-            }));
-            (wakeup)();
-        };
-        match source {
-            TimelineEpochSourceSpec::LocalSingle { path, crs_override } => {
-                if path.as_os_str().is_empty() {
-                    return Err("timeline epoch local path cannot be empty".to_owned());
-                }
-                let open_id = self.alloc_open_id();
-                let path_for_res = path.clone();
-                let crs_for_res = crs_override.clone();
-                spawn_local_band_open(
-                    Arc::clone(runtime),
-                    open_id,
-                    path,
-                    crs_override,
-                    cancel,
-                    move |res| {
-                        send_epoch(res.map(|(source, frame)| {
-                            TimelineEpochOpenedData::LocalSingle {
-                                path: path_for_res,
-                                crs_override: crs_for_res,
-                                source,
-                                frame,
-                            }
-                        }));
-                    },
-                );
-                Ok(())
-            }
-            TimelineEpochSourceSpec::RemoteSingle {
-                url,
-                auth_mode,
-                extra_headers,
-                external_bands,
-                is_scl,
-                stac_item_href,
-                asset_key,
-                refresh_policy,
-            } => {
-                let prepared = self.prepare_remote_single(
-                    runtime,
-                    workspace_epoch,
-                    RemoteAssetMetaInput {
-                        url,
-                        auth_mode,
-                        external_bands: external_bands.clone(),
-                        is_scl,
-                        stac_item_href,
-                        asset_key,
-                    },
-                    refresh_policy,
-                )?;
-                let meta = prepared.meta;
-                spawn_remote_asset_open(
-                    RemoteAssetOpenSpec {
-                        net: prepared.net,
-                        rt: Arc::clone(runtime),
-                        open_id: prepared.open_id,
-                        url: prepared.trimmed_url,
-                        extra_headers,
-                        external_bands,
-                        refresh: prepared.refresh,
-                        cancel,
-                    },
-                    move |res| {
-                        send_epoch(res.map(|(range_source, source, frame)| {
-                            TimelineEpochOpenedData::RemoteSingle {
-                                meta,
-                                range_source,
-                                source,
-                                frame,
-                            }
-                        }));
-                    },
-                );
-                Ok(())
-            }
-            TimelineEpochSourceSpec::BandMath { bands, scl } => {
-                if bands.is_empty() {
-                    return Err("timeline BandMath epoch has no bands".to_owned());
-                }
-                let validated = validate_band_set_inputs(runtime, bands, scl)?;
-                self.spawn_band_set_open(
-                    runtime,
-                    BandSetOpenSpec {
-                        workspace_epoch,
-                        context_label: format!("timeline {layer_id:?} epoch {epoch_idx}"),
-                        validated,
-                        cancel,
-                    },
-                    move |res| {
-                        send_epoch(
-                            res.map(|(bands, scl)| TimelineEpochOpenedData::BandMath {
-                                bands,
-                                scl,
-                            }),
-                        );
-                    },
-                );
-                Ok(())
-            }
-        }
     }
 
     /// Drain all completed remote open results without blocking.

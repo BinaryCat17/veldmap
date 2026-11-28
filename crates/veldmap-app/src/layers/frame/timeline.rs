@@ -1,8 +1,6 @@
 //! Per-frame `Timeline` epoch preparation, adjacent-epoch prefetch scheduling,
 //! and dual-epoch scalar diff / 0%-bleed-through RGB cross-fade draw assembly.
 
-use veldmap_core::tile::PixelFormat;
-
 use crate::render::{
     DrawBandEpoch, DrawOverlayContent, DrawOverlayLayer, DrawScratchBand,
     DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer,
@@ -158,6 +156,7 @@ fn finish_timeline_scalar_diff(
         active_content,
         active_plan,
     } = pair;
+    let can_diff = ref_content.supports_scalar_diff() && active_content.supports_scalar_diff();
     match (ref_content, ref_plan, active_content, active_plan) {
         (
             TimelineEpochContent::BandMath(bm_a),
@@ -170,7 +169,7 @@ fn finish_timeline_scalar_diff(
                 bands: bands_b,
                 scl: scl_b,
             },
-        ) if bm_a.style.formula.is_scalar() && bm_b.style.formula.is_scalar() => {
+        ) if can_diff => {
             let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
             let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
             if !ready_b {
@@ -190,13 +189,13 @@ fn finish_timeline_scalar_diff(
                 layer_id,
                 opacity,
                 content: DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
-                    formula: Some(bm_b.style.formula),
+                    formula: Some(bm_b.style.formula()),
                     colormap: diff.colormap,
                     invert_colormap: diff.invert_colormap,
                     stretch_min: diff.stretch_min as f32,
                     stretch_max: diff.stretch_max as f32,
-                    scl_mask_enabled: bm_b.style.scl_mask_enabled,
-                    scl_mask_bits: bm_b.style.scl_mask_bits,
+                    scl_mask_enabled: bm_b.style.scl_mask_enabled(),
+                    scl_mask_bits: bm_b.style.scl_mask_bits(),
                     epoch_a,
                     epoch_b,
                 })),
@@ -210,9 +209,7 @@ fn finish_timeline_scalar_diff(
                 style: style_b,
             },
             PreparedEpochPlan::Single(plan_b),
-        ) if asset_a.meta().spec.format == PixelFormat::R32Float
-            && asset_b.meta().spec.format == PixelFormat::R32Float =>
-        {
+        ) if can_diff => {
             let warp_a = finish_single_asset(asset_a, plan_a, ctx);
             let warp_b = finish_single_asset(asset_b, plan_b, ctx);
             if warp_b.is_empty() {
@@ -272,6 +269,7 @@ fn finish_timeline_cross_fade(
         active_content,
         active_plan,
     } = pair;
+    let can_fade = ref_content.supports_cross_fade() && active_content.supports_cross_fade();
     match (ref_content, ref_plan, active_content, active_plan) {
         (
             TimelineEpochContent::BandMath(bm_a),
@@ -284,11 +282,7 @@ fn finish_timeline_cross_fade(
                 bands: bands_b,
                 scl: scl_b,
             },
-        ) if !bm_a.style.formula.is_scalar()
-            && !bm_b.style.formula.is_scalar()
-            && bm_a.bands.len() >= 3
-            && bm_b.bands.len() >= 3 =>
-        {
+        ) if can_fade => {
             let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
             let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
             (ready_a || ready_b).then(|| DrawOverlayLayer {
@@ -298,11 +292,11 @@ fn finish_timeline_cross_fade(
                     DrawTemporalCrossFadeLayer {
                         blend_t,
                         source: DrawTemporalCrossFadeSource::BandMathRgb {
-                            rgb_min: bm_b.style.rgb_min.map(|v| v as f32),
-                            rgb_max: bm_b.style.rgb_max.map(|v| v as f32),
-                            rgb_gamma: bm_b.style.rgb_gamma,
-                            scl_mask_enabled: bm_b.style.scl_mask_enabled,
-                            scl_mask_bits: bm_b.style.scl_mask_bits,
+                            rgb_min: bm_b.style.rgb_min().map(|v| v as f32),
+                            rgb_max: bm_b.style.rgb_max().map(|v| v as f32),
+                            rgb_gamma: bm_b.style.rgb_gamma(),
+                            scl_mask_enabled: bm_b.style.scl_mask_enabled(),
+                            scl_mask_bits: bm_b.style.scl_mask_bits(),
                             epoch_a,
                             epoch_b,
                         },
@@ -315,9 +309,7 @@ fn finish_timeline_cross_fade(
             PreparedEpochPlan::Single(plan_a),
             TimelineEpochContent::Single { asset: asset_b, .. },
             PreparedEpochPlan::Single(plan_b),
-        ) if asset_a.meta().spec.format == PixelFormat::Rgba8UnormSrgb
-            && asset_b.meta().spec.format == PixelFormat::Rgba8UnormSrgb =>
-        {
+        ) if can_fade => {
             let epoch_a = finish_single_asset(asset_a, plan_a, ctx);
             let epoch_b = finish_single_asset(asset_b, plan_b, ctx);
             (!epoch_a.is_empty() || !epoch_b.is_empty()).then(|| DrawOverlayLayer {

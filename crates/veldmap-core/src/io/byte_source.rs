@@ -52,6 +52,22 @@ impl IoError {
     }
 }
 
+fn read_at_checked(
+    source: &(impl ByteSource + ?Sized),
+    offset: u64,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+) -> Result<usize, IoError> {
+    let n = source.read_at(offset, buf, cancel)?;
+    if n > buf.len() {
+        return Err(IoError::InvalidInput(format!(
+            "ByteSource::read_at returned {n} bytes for a {}-byte buffer",
+            buf.len()
+        )));
+    }
+    Ok(n)
+}
+
 /// Strictly synchronous, caller-buffered, thread-safe positioned byte source.
 pub trait ByteSource: Send + Sync {
     /// Total byte length of the source.
@@ -88,13 +104,7 @@ pub trait ByteSource: Send + Sync {
             if cancel.is_cancelled() {
                 return Err(IoError::Cancelled);
             }
-            let n = self.read_at(cursor, buf, cancel)?;
-            if n > buf.len() {
-                return Err(IoError::InvalidInput(format!(
-                    "ByteSource::read_at returned {n} bytes for a {}-byte buffer",
-                    buf.len()
-                )));
-            }
+            let n = read_at_checked(self, cursor, buf, cancel)?;
             if n == 0 {
                 return Err(IoError::UnexpectedEof {
                     offset,
@@ -158,17 +168,8 @@ impl BufferedByteReader {
         // Invalidate the cached window before calling `read_at` so a failed or
         // short-written refill cannot leave stale metadata pointing at overwritten bytes.
         self.buf_len = 0;
-        let n = self
-            .source
-            .read_at(offset, &mut self.buf, &self.cancel)
+        let n = read_at_checked(&*self.source, offset, &mut self.buf, &self.cancel)
             .map_err(IoError::into_std_io)?;
-        if n > self.buf.len() {
-            return Err(IoError::InvalidInput(format!(
-                "ByteSource::read_at returned {n} bytes for a {}-byte window",
-                self.buf.len()
-            ))
-            .into_std_io());
-        }
         self.buf_offset = offset;
         self.buf_len = n;
         Ok(n)
@@ -189,17 +190,8 @@ impl Read for BufferedByteReader {
         let end = self.buffered_end();
         let in_window = self.pos >= self.buf_offset && self.pos < end;
         if !in_window && out.len() >= self.buf.len() {
-            let n = self
-                .source
-                .read_at(self.pos, out, &self.cancel)
+            let n = read_at_checked(&*self.source, self.pos, out, &self.cancel)
                 .map_err(IoError::into_std_io)?;
-            if n > out.len() {
-                return Err(IoError::InvalidInput(format!(
-                    "ByteSource::read_at returned {n} bytes for a {}-byte output buffer",
-                    out.len()
-                ))
-                .into_std_io());
-            }
             self.pos = self.pos.saturating_add(n as u64);
             return Ok(n);
         }

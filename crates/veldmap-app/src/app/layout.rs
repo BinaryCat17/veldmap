@@ -1,0 +1,414 @@
+//! Frame UI layout, floating windows, collapsible workbench, globe viewport
+//! painting, HUD overlays, fault banners, and global keyboard/drag-drop input
+//! for [`VeldmapApp`].
+
+use std::path::PathBuf;
+
+use eframe::egui;
+use eframe::egui_wgpu;
+
+use crate::format;
+use crate::ui;
+use crate::ui::crs_picker::show_crs_picker_window;
+use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
+use crate::ui::hud;
+use crate::ui::measure::show_measure_window;
+use crate::ui::settings::show_settings_window;
+use crate::ui::toolbar::{self, ToolbarInputs};
+use crate::ui::workbench::{
+    WorkbenchInputs, WorkbenchTab, WorkbenchTabInputs, show_workbench_panel,
+};
+
+use super::VeldmapApp;
+use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
+use super::viewport_input::{ViewportInputCtx, ViewportToolMode};
+
+impl VeldmapApp {
+    pub(super) fn show_toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
+        let settings = self.storage.settings();
+        let basemap_status = self.scene.basemap().status_snapshot();
+        let toolbar_actions = toolbar::show_top_toolbar(
+            ui,
+            ToolbarInputs {
+                active_basemap: settings.active_basemap,
+                custom_xyz_configured: !settings.custom_xyz.url_template.trim().is_empty(),
+                show_graticule: settings.show_graticule,
+                basemap_status: &basemap_status,
+                adapter_label: &self.adapter_label,
+                layer_count: self.scene.total_layer_count(),
+                raster_layer_count: self.scene.overlays().layer_count(),
+                unavailable_layer_count: self.restore_tracker.unavailable_count(),
+                layers_open: self.panels.workbench_open
+                    && self.panels.workbench_tab == WorkbenchTab::Layers,
+                cloud_open: self.panels.workbench_open
+                    && self.panels.workbench_tab == WorkbenchTab::CloudStac,
+                measure_active: self.scene.measure().is_active(),
+                swipe_active: self.swipe.is_active(),
+                recent_files: &self.storage.session().recent_files,
+                bookmarks: &self.storage.session().bookmarks,
+            },
+            &mut self.panels.toolbar,
+        );
+        self.apply_toolbar_actions(toolbar_actions, frame)
+    }
+
+    fn show_settings_if_open(&mut self, ctx: &egui::Context) -> bool {
+        if !self.panels.settings.is_open() {
+            return false;
+        }
+        self.storage.maybe_refresh_disk_stats(false);
+        let disk_status = self.storage.disk_cache_status();
+        let settings_actions = show_settings_window(
+            ctx,
+            self.storage.settings(),
+            &disk_status,
+            &mut self.panels.settings,
+        );
+        let mut needs_repaint = false;
+        for action in settings_actions {
+            needs_repaint |= self.apply_settings_action(action);
+        }
+        needs_repaint
+    }
+
+    pub(super) fn show_floating_windows(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+    ) -> bool {
+        let mut needs_repaint = self.show_settings_if_open(ctx);
+        if let Some(crs_action) = show_crs_picker_window(ctx, &mut self.panels.crs_picker) {
+            needs_repaint |= self.apply_crs_picker_action(crs_action);
+        }
+        let measure_summary = self.scene.measure().summary();
+        if let Some(measure_action) =
+            show_measure_window(ctx, measure_summary, &self.panels.measure)
+        {
+            needs_repaint |= self.apply_measure_action(measure_action, frame);
+        }
+        let has_colorbar = self.scene.overlays().topmost_colorbar_info().is_some();
+        let export_busy = self.png_export.is_busy();
+        let export_notice = self.png_export.last_notice().map(str::to_owned);
+        let (export_open, export_opts) = self.png_export.modal_state_mut();
+        if let Some(ExportPngUiAction::SaveAs) = show_export_png_window(
+            ctx,
+            export_open,
+            export_opts,
+            ExportPngWindowInputs {
+                has_colorbar,
+                busy: export_busy,
+                last_notice: export_notice.as_deref(),
+            },
+        ) {
+            self.trigger_export_png_save_dialog(frame);
+            needs_repaint = true;
+        }
+        needs_repaint
+    }
+
+    pub(super) fn show_workbench_if_open(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        frame: &eframe::Frame,
+    ) -> bool {
+        if !self.panels.workbench_open {
+            return false;
+        }
+        let total_layers = self.scene.total_layer_count();
+        let vector_summaries = self.scene.vectors().summaries();
+        let wb_out = match self.panels.workbench_tab {
+            WorkbenchTab::Layers => {
+                let layer_summaries = self.scene.overlays().layer_summaries();
+                let visible_notices = self.restore_tracker.visible_notices();
+                show_workbench_panel(
+                    ui,
+                    WorkbenchInputs {
+                        total_layers,
+                        vector_summaries: &vector_summaries,
+                        tab: WorkbenchTabInputs::Layers {
+                            layer_summaries: &layer_summaries,
+                            unavailable_notices: &visible_notices,
+                            state: &mut self.panels.layers,
+                        },
+                    },
+                )
+            }
+            WorkbenchTab::CloudStac => {
+                let stac_view = self
+                    .scene
+                    .stac()
+                    .view_snapshot(&self.storage.settings().stac);
+                show_workbench_panel(
+                    ui,
+                    WorkbenchInputs {
+                        total_layers,
+                        vector_summaries: &vector_summaries,
+                        tab: WorkbenchTabInputs::CloudStac {
+                            stac: stac_view,
+                            draw_aoi_active: self.panels.draw_aoi_active,
+                            state: &mut self.panels.stac,
+                        },
+                    },
+                )
+            }
+        };
+        let mut needs_repaint = self.apply_layer_actions(wb_out.layer_actions, frame);
+        needs_repaint |= self.apply_stac_actions(wb_out.stac_actions, ctx);
+        if wb_out.close_requested {
+            self.toggle_workbench_tab(self.panels.workbench_tab);
+            needs_repaint = true;
+        } else if let Some(tab) = wb_out.selected_tab {
+            self.open_workbench_tab(tab);
+            needs_repaint = true;
+        }
+        needs_repaint
+    }
+
+    fn handle_viewport_collapsed(&mut self, frame: &eframe::Frame) -> bool {
+        let was_positive = self.viewport.viewport_rect().is_some();
+        self.scene.on_viewport_collapsed();
+        self.viewport.clear_viewport();
+        let mut needs_repaint = false;
+        if let Some(err) = self
+            .png_export
+            .abort_unsubmitted_capture("Viewport is collapsed; cannot capture screenshot.")
+        {
+            self.set_status_notice(err);
+            needs_repaint = true;
+        }
+        if was_positive {
+            viewport_bridge::release_viewport_resources(frame);
+        }
+        needs_repaint
+    }
+
+    pub(super) fn show_globe_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        frame: &eframe::Frame,
+    ) -> (Option<egui::Rect>, bool) {
+        let mut viewport_rect = None;
+        let mut viewport_needs_repaint = false;
+        let swipe_entries = if self.swipe.is_active() {
+            let entries = self.scene.overlays().layer_list_entries();
+            if self.swipe.reconcile_layers(&entries) {
+                self.persist_session_snapshot(false, &[]);
+            }
+            entries
+        } else {
+            Vec::new()
+        };
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let available = ui.available_size();
+                let (response, painter) =
+                    ui.allocate_painter(available, egui::Sense::click_and_drag());
+                let rect = response.rect;
+
+                if rect.is_positive() {
+                    viewport_rect = Some(rect);
+                    let vp = viewport_pixels(ctx, rect);
+                    let ppp = clamped_ppp(ctx);
+                    let height_pt = f64::from(rect.height()).max(1.0);
+                    self.viewport.record_viewport(rect, vp.height_px, vp.aspect);
+
+                    // Open the Copy Coordinates popup strictly on clean
+                    // secondary clicks over the globe (never over painted HUD
+                    // cards or conflicting with secondary-drag heading rotation).
+                    let open_coord_menu = if response.secondary_clicked()
+                        && let Some(pos) = response.interact_pointer_pos()
+                        && !self.viewport.is_over_hud(pos)
+                    {
+                        self.context_menu_geo =
+                            self.viewport.probe_screen_pos(&self.camera, rect, pos);
+                        Some(egui::SetOpenCommand::Bool(true))
+                    } else {
+                        None
+                    };
+
+                    if let Some((label, text)) = hud::show_coord_context_menu(
+                        &response,
+                        open_coord_menu,
+                        self.context_menu_geo,
+                        self.camera.center(),
+                    ) {
+                        self.copy_coord_to_clipboard(ctx, label, text);
+                        viewport_needs_repaint = true;
+                    }
+
+                    let swipe_divider_x = self
+                        .swipe
+                        .is_active()
+                        .then(|| vp.swipe_divider_x(self.swipe.split_t(), ppp));
+
+                    let tool_mode = self.active_viewport_tool();
+                    if let Some(ev) = self.viewport.handle_viewport_input(
+                        &mut self.camera,
+                        ViewportInputCtx {
+                            ctx,
+                            response: &response,
+                            rect,
+                            tool_mode,
+                            swipe_divider_x,
+                        },
+                    ) {
+                        self.apply_viewport_event(ev);
+                    }
+
+                    let m_per_pt = self.camera.metres_per_pixel(height_pt);
+                    let show_graticule = self.storage.settings().show_graticule;
+                    let snapshot = self.scene.snapshot_for_frame(
+                        self.camera,
+                        vp.width_px,
+                        vp.height_px,
+                        ppp,
+                        show_graticule,
+                    );
+                    let swipe_render = self.swipe.to_render_state();
+                    self.png_export.refresh_capture_metrics(
+                        ppp,
+                        m_per_pt,
+                        self.camera.heading_deg(),
+                    );
+                    let png_readback = self.png_export.take_bridge_for_callback();
+
+                    // Register offscreen globe + 1:1 nearest composite paint callback.
+                    painter.add(egui_wgpu::Callback::new_paint_callback(
+                        rect,
+                        GlobePaintCallback {
+                            rect,
+                            snapshot,
+                            swipe: swipe_render,
+                            png_readback,
+                        },
+                    ));
+
+                    // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
+                    if self.swipe.is_active() {
+                        let div_x = vp.swipe_divider_x(self.swipe.split_t(), ppp);
+                        let hovered_or_drag = self.viewport.is_swipe_dragging()
+                            || self.viewport.is_hovering_swipe_divider(&response, div_x);
+                        hud::paint_swipe_curtain(
+                            &painter,
+                            rect,
+                            div_x,
+                            &swipe_entries,
+                            (self.swipe.left_layer(), self.swipe.right_layer()),
+                            hovered_or_drag,
+                        );
+                    }
+
+                    // Floating dynamic metric scale bar, scientific colorbar, and basemap attribution pill.
+                    let scale_rect = hud::paint_scale_bar(&painter, rect, m_per_pt);
+                    let attr_rect = self
+                        .scene
+                        .basemap()
+                        .attribution()
+                        .and_then(|attr| hud::paint_attribution_badge(&painter, rect, attr));
+                    let colorbar_rect = self
+                        .scene
+                        .overlays()
+                        .topmost_colorbar_info()
+                        .and_then(|cb| hud::paint_colorbar(&painter, rect, scale_rect, &cb));
+                    self.viewport
+                        .set_hud_rects(scale_rect, attr_rect, colorbar_rect);
+                } else {
+                    viewport_needs_repaint |= self.handle_viewport_collapsed(frame);
+                }
+            });
+
+        // Floating Swipe controls bar in its own Background-ordered Area.
+        if let Some(rect) = viewport_rect
+            && self.swipe.is_active()
+        {
+            let (action, bar_rect) = hud::show_swipe_controls(
+                ctx,
+                rect,
+                &swipe_entries,
+                self.swipe.left_layer(),
+                self.swipe.right_layer(),
+            );
+            self.viewport.set_swipe_bar_rect(Some(bar_rect));
+            if let Some(act) = action {
+                viewport_needs_repaint |= self.apply_swipe_action(act);
+            }
+        } else {
+            self.viewport.set_swipe_bar_rect(None);
+        }
+
+        (viewport_rect, viewport_needs_repaint)
+    }
+
+    pub(super) fn handle_global_input_and_drops(&mut self, ctx: &egui::Context) -> bool {
+        // Advance active quaternion camera flights (cap dt to 50 ms so a
+        // frame hitch never jumps abruptly through a 0.6 s flight).
+        let dt_s = f64::from(ctx.input(|i| i.stable_dt)).clamp(0.0, 0.05);
+        self.camera.advance(dt_s);
+
+        // Keyboard pan (`WASD`/Arrows), zoom (`+`/`-`), heading (`Q`/`E`), and
+        // North reset (`N`) when no text field holds focus.
+        let mut active = self
+            .viewport
+            .handle_keyboard_navigation(ctx, &mut self.camera, dt_s);
+
+        if !ctx.egui_wants_keyboard_input() {
+            if (self.panels.draw_aoi_active || self.swipe.is_active())
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                active = true;
+            }
+            // `Ctrl+Shift+C` / `Cmd+Shift+C`: quick copy cursor (or center) DD coordinates.
+            if ctx.input(|i| {
+                (i.modifiers.ctrl || i.modifiers.command)
+                    && i.modifiers.shift
+                    && i.key_pressed(egui::Key::C)
+            }) {
+                let (label, (lat, lon)) = match self.viewport.cursor_geo() {
+                    Some(pt) => ("Cursor DD", pt),
+                    None => ("Center DD", self.camera.center()),
+                };
+                self.copy_coord_to_clipboard(ctx, label, format::format_signed_dd(lat, lon));
+                active = true;
+            }
+        }
+
+        // Handle OS drag-and-drop of local GeoTIFF/PNG/JPEG/GeoJSON/.veldmap.json files.
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            self.open_user_paths(dropped_paths, None);
+            active = true;
+        }
+        active
+    }
+
+    pub(super) fn show_system_fault_banner(&self, ui: &mut egui::Ui) -> bool {
+        let gpu_fault = self.gpu_faults.summary();
+        let storage_fault = self.storage.persistence_fault_summary();
+        let action = ui::show_system_fault_banner(
+            ui,
+            gpu_fault
+                .as_ref()
+                .map(|(msg, is_lost)| (msg.as_str(), *is_lost)),
+            storage_fault.as_deref(),
+        );
+        if action.dismiss_gpu {
+            self.gpu_faults.dismiss();
+        }
+        if action.dismiss_storage {
+            self.storage.dismiss_persistence_fault();
+        }
+        action.dismiss_gpu || action.dismiss_storage
+    }
+}

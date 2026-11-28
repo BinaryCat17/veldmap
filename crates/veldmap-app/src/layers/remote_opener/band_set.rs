@@ -11,7 +11,9 @@ use veldmap_raster::ExternalBandMeta;
 
 use super::super::asset::RemoteAssetMeta;
 use super::super::runtime::OverlayRuntime;
-use super::super::{BandMathAssetOpenSpec, CrsOverride, StacItemRefreshPolicy};
+use super::super::{
+    BandMathAssetOpenSpec, CrsOverride, RemoteCogSourceSpec, StacItemRefreshPolicy,
+};
 use super::OpenedBandAsset;
 use super::single::{RemoteAssetMetaInput, build_remote_asset_meta};
 
@@ -120,6 +122,7 @@ pub(super) enum ValidatedBandAsset {
         band_index: u16,
     },
     Remote {
+        net: Arc<NetContext>,
         label: String,
         url: String,
         meta: RemoteAssetMeta,
@@ -140,6 +143,7 @@ impl ValidatedBandAsset {
 }
 
 fn validate_band_math_asset(
+    runtime: &OverlayRuntime,
     spec: BandMathAssetOpenSpec,
     is_scl: bool,
 ) -> Result<ValidatedBandAsset, String> {
@@ -162,15 +166,22 @@ fn validate_band_math_asset(
         }
         BandMathAssetOpenSpec::Remote {
             label,
-            url,
-            auth_mode,
-            extra_headers,
-            external_bands,
-            stac_item_href,
-            asset_key,
-            refresh_policy,
+            remote:
+                RemoteCogSourceSpec {
+                    url,
+                    auth_mode,
+                    extra_headers,
+                    external_bands,
+                    stac_item_href,
+                    asset_key,
+                    refresh_policy,
+                },
             band_index,
         } => {
+            let net = runtime
+                .net
+                .clone()
+                .ok_or_else(|| "network subsystem is unavailable".to_owned())?;
             let prefix = format!("band '{label}'");
             let (trimmed, meta) = build_remote_asset_meta(
                 RemoteAssetMetaInput {
@@ -184,6 +195,7 @@ fn validate_band_math_asset(
                 Some(&prefix),
             )?;
             Ok(ValidatedBandAsset::Remote {
+                net,
                 label,
                 url: trimmed,
                 meta,
@@ -199,7 +211,6 @@ fn validate_band_math_asset(
 pub(super) struct ValidatedBandSet {
     pub(super) bands: Vec<ValidatedBandAsset>,
     pub(super) scl: Option<ValidatedBandAsset>,
-    pub(super) net: Option<Arc<NetContext>>,
 }
 
 pub(super) fn validate_band_set_inputs(
@@ -207,29 +218,16 @@ pub(super) fn validate_band_set_inputs(
     bands: Vec<BandMathAssetOpenSpec>,
     scl: Option<BandMathAssetOpenSpec>,
 ) -> Result<ValidatedBandSet, String> {
-    let needs_net = bands.iter().any(BandMathAssetOpenSpec::is_remote)
-        || scl.as_ref().is_some_and(BandMathAssetOpenSpec::is_remote);
-    let net = if needs_net {
-        Some(
-            runtime
-                .net
-                .clone()
-                .ok_or_else(|| "network subsystem is unavailable".to_owned())?,
-        )
-    } else {
-        None
-    };
     let validated_bands: Vec<ValidatedBandAsset> = bands
         .into_iter()
-        .map(|spec| validate_band_math_asset(spec, false))
+        .map(|spec| validate_band_math_asset(runtime, spec, false))
         .collect::<Result<_, _>>()?;
     let validated_scl = scl
-        .map(|spec| validate_band_math_asset(spec, true))
+        .map(|spec| validate_band_math_asset(runtime, spec, true))
         .transpose()?;
     Ok(ValidatedBandSet {
         bands: validated_bands,
         scl: validated_scl,
-        net,
     })
 }
 

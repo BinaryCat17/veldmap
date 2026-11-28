@@ -162,7 +162,7 @@ impl SessionRestoreTracker {
         self.layer_slots.clear();
     }
 
-    pub(super) fn set_pending_swipe(
+    pub(super) fn begin_session_restore(
         &mut self,
         swipe: Option<SavedSwipeState>,
         auth_trust: AuthTrust,
@@ -171,6 +171,20 @@ impl SessionRestoreTracker {
         self.pending_swipe = swipe;
         self.restored_layer_ids.clear();
         self.layer_slots.clear();
+    }
+
+    /// Record a synchronously opened restored layer (such as a `Timeline`
+    /// entry) directly against its saved painter's-order slot without staging
+    /// a temporary pending entry.
+    pub(super) fn record_opened_layer(
+        &mut self,
+        layer_index: Option<usize>,
+        id: LayerId,
+    ) -> Option<usize> {
+        let idx = layer_index?;
+        self.restored_layer_ids.insert(idx, id);
+        self.layer_slots.insert(id, idx);
+        Some(idx)
     }
 
     pub(super) fn clear_pending_swipe(&mut self) {
@@ -385,15 +399,12 @@ impl SessionRestoreTracker {
             .collect()
     }
 
-    /// Assemble live + preserved raster entries in original saved painter's
-    /// order and compute [`SavedSwipeState`] indices directly against the final
-    /// serialized `open_layers` list (preventing index skew across out-of-order
-    /// opens, unavailable offline layers, or user deletions).
-    pub(super) fn assemble_layers_and_swipe(
+    /// Merge live raster entries with pending/unavailable preserved entries in
+    /// original saved painter's order, returning `(live_id, saved_slot, entry)`.
+    fn merge_slotted_layers(
         &self,
         live_entries: Vec<(LayerId, SavedLayerEntry)>,
-        live_swipe: Option<(f32, Option<LayerId>, Option<LayerId>)>,
-    ) -> (Vec<SavedLayerEntry>, Option<SavedSwipeState>) {
+    ) -> Vec<(Option<LayerId>, Option<usize>, SavedLayerEntry)> {
         let mut slotted_preserved: Vec<(usize, SavedLayerEntry)> = Vec::new();
         let mut unslotted_preserved: Vec<SavedLayerEntry> = Vec::new();
         for (layer_index, saved) in self
@@ -441,44 +452,59 @@ impl SessionRestoreTracker {
         for pe in unslotted_preserved {
             merged.push((None, None, pe));
         }
+        merged
+    }
 
-        let swipe = if let Some((split_t, left_id, right_id)) = live_swipe {
-            if merged.is_empty() {
-                None
-            } else {
-                let find_live = |target: Option<LayerId>| {
-                    target.and_then(|tid| merged.iter().position(|(lid, _, _)| *lid == Some(tid)))
-                };
-                Some(SavedSwipeState {
-                    active: true,
-                    split_t,
-                    left_layer_index: find_live(left_id),
-                    right_layer_index: find_live(right_id),
-                })
-            }
-        } else if let Some(sw) = self.pending_swipe
-            && sw.active
-            && !merged.is_empty()
-        {
-            let remap_slot = |old_slot: Option<usize>| {
-                old_slot.and_then(|os| merged.iter().position(|(_, slot, _)| *slot == Some(os)))
+    /// Remap either live swipe layer IDs or deferred restored swipe slot
+    /// indices onto the final merged `open_layers` vector.
+    fn remap_swipe_state(
+        &self,
+        merged: &[(Option<LayerId>, Option<usize>, SavedLayerEntry)],
+        live_swipe: Option<(f32, Option<LayerId>, Option<LayerId>)>,
+    ) -> Option<SavedSwipeState> {
+        if merged.is_empty() {
+            return None;
+        }
+        if let Some((split_t, left_id, right_id)) = live_swipe {
+            let find_live = |target: Option<LayerId>| {
+                target.and_then(|tid| merged.iter().position(|(lid, _, _)| *lid == Some(tid)))
             };
-            let left = remap_slot(sw.left_layer_index);
-            let right = remap_slot(sw.right_layer_index);
-            if left.is_none() && right.is_none() {
-                None
-            } else {
-                Some(SavedSwipeState {
-                    active: true,
-                    split_t: sw.split_t,
-                    left_layer_index: left,
-                    right_layer_index: right,
-                })
-            }
-        } else {
-            None
+            return Some(SavedSwipeState {
+                active: true,
+                split_t,
+                left_layer_index: find_live(left_id),
+                right_layer_index: find_live(right_id),
+            });
+        }
+        let sw = self.pending_swipe.filter(|s| s.active)?;
+        let remap_slot = |old_slot: Option<usize>| {
+            old_slot.and_then(|os| merged.iter().position(|(_, slot, _)| *slot == Some(os)))
         };
+        let left = remap_slot(sw.left_layer_index);
+        let right = remap_slot(sw.right_layer_index);
+        if left.is_none() && right.is_none() {
+            None
+        } else {
+            Some(SavedSwipeState {
+                active: true,
+                split_t: sw.split_t,
+                left_layer_index: left,
+                right_layer_index: right,
+            })
+        }
+    }
 
+    /// Assemble live + preserved raster entries in original saved painter's
+    /// order and compute [`SavedSwipeState`] indices directly against the final
+    /// serialized `open_layers` list (preventing index skew across out-of-order
+    /// opens, unavailable offline layers, or user deletions).
+    pub(super) fn assemble_layers_and_swipe(
+        &self,
+        live_entries: Vec<(LayerId, SavedLayerEntry)>,
+        live_swipe: Option<(f32, Option<LayerId>, Option<LayerId>)>,
+    ) -> (Vec<SavedLayerEntry>, Option<SavedSwipeState>) {
+        let merged = self.merge_slotted_layers(live_entries);
+        let swipe = self.remap_swipe_state(&merged, live_swipe);
         let open_layers = merged.into_iter().map(|(_, _, entry)| entry).collect();
         (open_layers, swipe)
     }

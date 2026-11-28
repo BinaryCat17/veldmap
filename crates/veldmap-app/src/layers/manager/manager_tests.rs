@@ -1,5 +1,8 @@
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use veldmap_core::budget::MemoryBudget;
@@ -13,8 +16,110 @@ use veldmap_storage::test_support::TestTempDir;
 use crate::gpu_tiles::{GpuTileCache, PendingUploads};
 use crate::layers::{
     CursorReadout, CursorReadoutValue, OpenOverlayRequest, OverlayFrameCtx, OverlayIoEvent,
-    OverlayManager, OverlayManagerDeps, RemoteCogRequest,
+    OverlayManager, OverlayManagerDeps, RemoteCogRequest, RemoteCogSourceSpec,
 };
+
+struct TestHttpServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TestHttpServer {
+    fn spawn<F>(handler: F) -> Self
+    where
+        F: Fn(&str, Option<&str>, SocketAddr, &mut TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let (path, range_hdr) = {
+                            let mut reader = BufReader::new(&stream);
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).is_err() {
+                                continue;
+                            }
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                            let mut range_hdr: Option<String> = None;
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0
+                                    || line == "\r\n"
+                                    || line == "\n"
+                                {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("range")
+                                {
+                                    range_hdr = Some(v.trim().to_owned());
+                                }
+                            }
+                            (path, range_hdr)
+                        };
+                        handler(&path, range_hdr.as_deref(), addr, &mut stream);
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for TestHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn write_range_206(stream: &mut TcpStream, payload: &[u8], range_hdr: Option<&str>, etag: &str) {
+    let total = payload.len();
+    let (start, end) = range_hdr
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|s| s.split_once('-'))
+        .and_then(|(a, b)| {
+            let s: usize = a.parse().ok()?;
+            let e: usize = b.parse().ok()?;
+            Some((s, e.min(total.saturating_sub(1))))
+        })
+        .unwrap_or((0, total.saturating_sub(1)));
+    let slice = &payload[start..=end];
+    let header = format!(
+        "HTTP/1.1 206 Partial Content\r\n\
+         Content-Range: bytes {start}-{end}/{total}\r\n\
+         Content-Length: {}\r\n\
+         ETag: \"{etag}\"\r\n\
+         Connection: close\r\n\r\n",
+        slice.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(slice);
+}
 
 fn wait_for_io_event(mgr: &mut OverlayManager) -> OverlayIoEvent {
     let start = Instant::now();
@@ -204,77 +309,17 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
 
 #[test]
 fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::AtomicBool;
     use veldmap_net::{NetConfig, NetContext};
 
     let dir = TestTempDir::new("remote-cog-lifecycle");
     let tif_path = dir.path().join("remote_scene.tif");
     write_tiled_geotiff_cog(&tif_path, 512, 512, [90, 160, 230]).expect("write geotiff");
     let payload = Arc::new(std::fs::read(&tif_path).expect("read geotiff"));
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock range server");
-    let addr = listener.local_addr().expect("local addr");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_srv = Arc::clone(&stop);
     let data_srv = Arc::clone(&payload);
-
-    let srv_handle = std::thread::spawn(move || {
-        while !stop_srv.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut reader = BufReader::new(&stream);
-                    let mut line = String::new();
-                    let _ = reader.read_line(&mut line);
-                    let mut range_hdr: Option<String> = None;
-                    loop {
-                        line.clear();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0
-                            || line == "\r\n"
-                            || line == "\n"
-                        {
-                            break;
-                        }
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("range")
-                        {
-                            range_hdr = Some(v.trim().to_owned());
-                        }
-                    }
-                    let total = data_srv.len();
-                    let (start, end) = range_hdr
-                        .as_deref()
-                        .and_then(|r| r.strip_prefix("bytes="))
-                        .and_then(|s| s.split_once('-'))
-                        .and_then(|(a, b)| {
-                            let s: usize = a.parse().ok()?;
-                            let e: usize = b.parse().ok()?;
-                            Some((s, e.min(total.saturating_sub(1))))
-                        })
-                        .unwrap_or((0, total.saturating_sub(1)));
-                    let slice = &data_srv[start..=end];
-                    let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\n\
-                         Content-Range: bytes {start}-{end}/{total}\r\n\
-                         Content-Length: {}\r\n\
-                         ETag: \"cog-v1\"\r\n\
-                         Connection: close\r\n\r\n",
-                        slice.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(slice);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
+    let srv = TestHttpServer::spawn(move |_path, range_hdr, _addr, stream| {
+        write_range_206(stream, &data_srv, range_hdr, "cog-v1");
     });
+    let addr = srv.addr();
 
     let disk_cache = Arc::new(
         TileDiskCache::open(dir.path().join("tiles.sqlite"), 32 * 1024 * 1024).expect("disk cache"),
@@ -303,15 +348,17 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
 
     let url = format!("http://{addr}/scene.tif?token=secret-query");
     mgr.begin_open_remote_cog(RemoteCogRequest {
-        url,
+        remote: RemoteCogSourceSpec {
+            url,
+            auth_mode: crate::layers::StacCogAuthMode::None,
+            extra_headers: Vec::new(),
+            external_bands: Vec::new(),
+            stac_item_href: None,
+            asset_key: Some("visual".to_owned()),
+            refresh_policy: None,
+        },
         title: "Test Remote COG".to_owned(),
-        auth_mode: crate::layers::StacCogAuthMode::None,
-        extra_headers: Vec::new(),
-        external_bands: Vec::new(),
         is_scl: false,
-        stac_item_href: None,
-        asset_key: Some("visual".to_owned()),
-        refresh_policy: None,
         visible: true,
         opacity: 1.0,
         style: None,
@@ -345,14 +392,10 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].0, layer_id);
     match &persisted[0].1 {
-        crate::layers::OverlayPersistEntry::RemoteCog {
-            canonical_url,
-            asset_key,
-            ..
-        } => {
-            assert!(!canonical_url.contains("secret-query"));
-            assert!(canonical_url.ends_with("/scene.tif"));
-            assert_eq!(asset_key.as_deref(), Some("visual"));
+        crate::layers::OverlayPersistEntry::RemoteCog { remote, .. } => {
+            assert!(!remote.canonical_url.contains("secret-query"));
+            assert!(remote.canonical_url.ends_with("/scene.tif"));
+            assert_eq!(remote.asset_key.as_deref(), Some("visual"));
         }
         other => panic!("expected RemoteCog persist entry, got {other:?}"),
     }
@@ -419,8 +462,7 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     pool.shutdown();
     mgr.finish_shutdown();
     net.shutdown();
-    stop.store(true, Ordering::Relaxed);
-    let _ = srv_handle.join();
+    drop(srv);
 }
 
 #[test]
@@ -656,6 +698,25 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
     );
     assert!(mut_scl_off.changed && mut_scl_off.topology_changed);
 
+    // Kind-safety check: SingleRaster edits must be a no-op on BandMath layers,
+    // and BandMath edits must be a no-op on SingleRaster layers.
+    let misrouted_single = mgr.edit_layer(
+        bm_id,
+        OverlayEdit::SingleRaster(SingleRasterEdit::StretchRange { min: 0.2, max: 0.8 }),
+    );
+    assert!(
+        !misrouted_single.changed,
+        "SingleRasterEdit must not mutate BandMath layers"
+    );
+    let misrouted_bm = mgr.edit_layer(
+        rgbnir_id,
+        OverlayEdit::BandMath(BandMathEdit::SetStretchRange { min: 0.2, max: 0.8 }),
+    );
+    assert!(
+        !misrouted_bm.changed,
+        "BandMathEdit must not mutate SingleRaster layers"
+    );
+
     // Verify multi-source refcounting: removing rgbnir_id while bm_id still references its SourceId
     // MUST NOT purge its SourceId; removing bm_id afterward MUST purge it.
     let rgbnir_src = mgr
@@ -747,9 +808,6 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
 
 #[test]
 fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::AtomicBool;
     use veldmap_net::{NetConfig, NetContext, StacAuth};
 
     use crate::layers::{
@@ -762,92 +820,40 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
     write_tiled_geotiff_cog(&tif_path, 512, 512, [100, 150, 200]).expect("write tiled cog");
     let payload = Arc::new(std::fs::read(&tif_path).expect("read tif"));
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let stop = Arc::new(AtomicBool::new(false));
     let item_get_count = Arc::new(AtomicUsize::new(0));
-    let stop_srv = Arc::clone(&stop);
     let payload_srv = Arc::clone(&payload);
     let item_hits_srv = Arc::clone(&item_get_count);
-    let srv_handle = std::thread::spawn(move || {
-        while !stop_srv.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                    let mut req_line = String::new();
-                    if reader.read_line(&mut req_line).is_err() {
-                        continue;
-                    }
-                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
-                    let mut range_hdr = None;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
-                        }
-                        if let Some(v) = line
-                            .strip_prefix("Range:")
-                            .or_else(|| line.strip_prefix("range:"))
-                        {
-                            range_hdr = Some(v.trim().to_owned());
-                        }
-                    }
-
-                    if path == "/stac/items/S2_ITEM_1" {
-                        item_hits_srv.fetch_add(1, Ordering::SeqCst);
-                        // Small delay so both concurrent bands coalesce on singleflight.
-                        std::thread::sleep(Duration::from_millis(30));
-                        let json = format!(
-                            r#"{{
-                                "type": "Feature",
-                                "id": "S2_ITEM_1",
-                                "properties": {{"datetime": "2026-06-01T10:00:00Z"}},
-                                "assets": {{
-                                    "nir": {{"href": "http://{addr}/cogs/nir.tif?sig=fresh_ok"}},
-                                    "red": {{"href": "http://{addr}/cogs/red.tif?sig=fresh_ok"}}
-                                }}
-                            }}"#
-                        );
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/geo+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            json.len(),
-                            json
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                    } else if path.contains("sig=fresh_ok") {
-                        let total = payload_srv.len();
-                        let (s, e) = range_hdr
-                            .as_deref()
-                            .and_then(|r| r.strip_prefix("bytes="))
-                            .and_then(|r| r.split_once('-'))
-                            .map_or((0, total - 1), |(a, b)| {
-                                let lo = a.parse::<usize>().unwrap_or(0);
-                                let hi = b.parse::<usize>().unwrap_or(total - 1).min(total - 1);
-                                (lo, hi)
-                            });
-                        let slice = &payload_srv[s..=e];
-                        let head = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                            slice.len()
-                        );
-                        let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(slice);
-                    } else {
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
-                        );
-                    }
-                    let _ = stream.flush();
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
+    let srv = TestHttpServer::spawn(move |path, range_hdr, addr, stream| {
+        if path == "/stac/items/S2_ITEM_1" {
+            item_hits_srv.fetch_add(1, Ordering::SeqCst);
+            // Small delay so both concurrent bands coalesce on singleflight.
+            std::thread::sleep(Duration::from_millis(30));
+            let json = format!(
+                r#"{{
+                    "type": "Feature",
+                    "id": "S2_ITEM_1",
+                    "properties": {{"datetime": "2026-06-01T10:00:00Z"}},
+                    "assets": {{
+                        "nir": {{"href": "http://{addr}/cogs/nir.tif?sig=fresh_ok"}},
+                        "red": {{"href": "http://{addr}/cogs/red.tif?sig=fresh_ok"}}
+                    }}
+                }}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/geo+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        } else if path.contains("sig=fresh_ok") {
+            write_range_206(stream, &payload_srv, range_hdr, "v1");
+        } else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
+            );
         }
     });
+    let addr = srv.addr();
 
     let budget = MemoryBudget::default();
     let shutdown = CancelToken::new();
@@ -882,24 +888,28 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
         bands: vec![
             BandMathAssetOpenSpec::Remote {
                 label: "NIR".to_owned(),
-                url: format!("http://{addr}/cogs/nir.tif"),
-                auth_mode: StacCogAuthMode::None,
-                extra_headers: Vec::new(),
-                external_bands: Vec::new(),
-                stac_item_href: Some(item_href.clone()),
-                asset_key: Some("nir".to_owned()),
-                refresh_policy: Some(policy.clone()),
+                remote: RemoteCogSourceSpec {
+                    url: format!("http://{addr}/cogs/nir.tif"),
+                    auth_mode: StacCogAuthMode::None,
+                    extra_headers: Vec::new(),
+                    external_bands: Vec::new(),
+                    stac_item_href: Some(item_href.clone()),
+                    asset_key: Some("nir".to_owned()),
+                    refresh_policy: Some(policy.clone()),
+                },
                 band_index: 1,
             },
             BandMathAssetOpenSpec::Remote {
                 label: "Red".to_owned(),
-                url: format!("http://{addr}/cogs/red.tif"),
-                auth_mode: StacCogAuthMode::None,
-                extra_headers: Vec::new(),
-                external_bands: Vec::new(),
-                stac_item_href: Some(item_href),
-                asset_key: Some("red".to_owned()),
-                refresh_policy: Some(policy),
+                remote: RemoteCogSourceSpec {
+                    url: format!("http://{addr}/cogs/red.tif"),
+                    auth_mode: StacCogAuthMode::None,
+                    extra_headers: Vec::new(),
+                    external_bands: Vec::new(),
+                    stac_item_href: Some(item_href),
+                    asset_key: Some("red".to_owned()),
+                    refresh_policy: Some(policy),
+                },
                 band_index: 0,
             },
         ],
@@ -933,8 +943,7 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
     pool.shutdown();
     mgr.finish_shutdown();
     net.shutdown();
-    stop.store(true, Ordering::Relaxed);
-    let _ = srv_handle.join();
+    drop(srv);
 }
 
 #[test]
