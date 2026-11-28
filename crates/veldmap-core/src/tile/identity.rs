@@ -113,16 +113,6 @@ pub enum BandKey {
     Display,
     /// Zero-based numeric band index in a multi-band raster.
     Index(u16),
-    /// Deterministic 64-bit FNV-1a hash of a named band/variable (e.g. `"B08"`,
-    /// `"SCL"`, or NetCDF variable name).
-    NamedHash(u64),
-}
-
-impl BandKey {
-    /// Compute a deterministic 64-bit FNV-1a hash for a band or variable name.
-    pub const fn from_name(name: &str) -> Self {
-        Self::NamedHash(fnv1a_64(name.as_bytes()))
-    }
 }
 
 /// Pixel storage format for GPU and CPU tile caches.

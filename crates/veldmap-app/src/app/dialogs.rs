@@ -168,7 +168,7 @@ impl DialogHost {
     /// Load a `.veldmap.json` project file off the UI thread (used for
     /// drag-and-drop, Recent Files, Open Path prompt, and CLI startup args
     /// without blocking on or racing with native OS dialog state).
-    pub(super) fn spawn_load_project_path(&self, path: PathBuf) -> Result<u64, DialogSpawnError> {
+    pub(super) fn spawn_load_project_path(&self, path: PathBuf) -> Result<u64, String> {
         let seq = self.project_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&self.wakeup);
@@ -180,7 +180,7 @@ impl DialogHost {
                 let _ = tx.send(FileDialogEvent::ProjectLoaded { seq, path, result });
                 (wakeup)();
             })
-            .map_err(|_| DialogSpawnError::SpawnFailed)?;
+            .map_err(|_| "failed to spawn background project loader".to_owned())?;
         Ok(seq)
     }
 
@@ -212,29 +212,44 @@ impl DialogHost {
             .is_ok()
     }
 
-    /// Spawn a non-blocking native multi-file open dialog for GeoTIFF, PNG,
-    /// JPEG, and GeoJSON files, parented to `frame`.
-    pub(super) fn spawn_open_files(&self, frame: &eframe::Frame) -> Result<(), DialogSpawnError> {
+    /// Acquire the single-dialog busy gate BEFORE invoking `build_fut` on the
+    /// UI thread (macOS AppKit opens a sheet immediately inside `.pick_file*()`
+    /// / `.save_file()`), then drive the resulting future off-thread.
+    fn run_exclusive_dialog<F>(
+        &self,
+        thread_name: &str,
+        build_fut: impl FnOnce() -> F,
+    ) -> Result<(), DialogSpawnError>
+    where
+        F: Future<Output = Option<FileDialogEvent>> + Send + 'static,
+    {
         if !self.try_acquire_busy() {
             return Err(DialogSpawnError::Busy);
         }
-        // Construct the future on the UI thread so macOS begins a non-blocking
-        // sheet on AppKit's main thread; Windows/Linux return a lazy future.
-        let fut = rfd::AsyncFileDialog::new()
-            .set_parent(frame)
-            .set_title("Open Raster or GeoJSON")
-            .add_filter(
-                "Geospatial Rasters & GeoJSON",
-                &["tif", "tiff", "png", "jpg", "jpeg", "geojson", "json"],
-            )
-            .add_filter("GeoTIFF / COG", &["tif", "tiff"])
-            .add_filter("Images (with world file)", &["png", "jpg", "jpeg"])
-            .add_filter("GeoJSON", &["geojson", "json"])
-            .pick_files();
-        self.spawn_dialog_future("veldmap-file-dialog", async move {
-            let handles = fut.await?;
-            let paths: Vec<PathBuf> = handles.into_iter().map(PathBuf::from).collect();
-            (!paths.is_empty()).then_some(FileDialogEvent::OpenFiles(paths))
+        let fut = build_fut();
+        self.spawn_dialog_future(thread_name, fut)
+    }
+
+    /// Spawn a non-blocking native multi-file open dialog for GeoTIFF, PNG,
+    /// JPEG, and GeoJSON files, parented to `frame`.
+    pub(super) fn spawn_open_files(&self, frame: &eframe::Frame) -> Result<(), DialogSpawnError> {
+        self.run_exclusive_dialog("veldmap-file-dialog", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Open Raster or GeoJSON")
+                .add_filter(
+                    "Geospatial Rasters & GeoJSON",
+                    &["tif", "tiff", "png", "jpg", "jpeg", "geojson", "json"],
+                )
+                .add_filter("GeoTIFF / COG", &["tif", "tiff"])
+                .add_filter("Images (with world file)", &["png", "jpg", "jpeg"])
+                .add_filter("GeoJSON", &["geojson", "json"])
+                .pick_files();
+            async move {
+                let handles = fut.await?;
+                let paths: Vec<PathBuf> = handles.into_iter().map(PathBuf::from).collect();
+                (!paths.is_empty()).then_some(FileDialogEvent::OpenFiles(paths))
+            }
         })
     }
 
@@ -245,19 +260,18 @@ impl DialogHost {
         &self,
         frame: &eframe::Frame,
     ) -> Result<(), DialogSpawnError> {
-        if !self.try_acquire_busy() {
-            return Err(DialogSpawnError::Busy);
-        }
-        let fut = rfd::AsyncFileDialog::new()
-            .set_parent(frame)
-            .set_title("Open Dated Raster Folder as Timeline")
-            .pick_folder();
         let cancel = self.shutdown.child_token();
-        self.spawn_dialog_future("veldmap-folder-timeline", async move {
-            let handle = fut.await?;
-            let dir = PathBuf::from(handle);
-            let result = scan_dated_raster_folder(&dir, &cancel);
-            Some(FileDialogEvent::TimelineFolderScanned { dir, result })
+        self.run_exclusive_dialog("veldmap-folder-timeline", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Open Dated Raster Folder as Timeline")
+                .pick_folder();
+            async move {
+                let handle = fut.await?;
+                let dir = PathBuf::from(handle);
+                let result = scan_dated_raster_folder(&dir, &cancel);
+                Some(FileDialogEvent::TimelineFolderScanned { dir, result })
+            }
         })
     }
 
@@ -270,21 +284,21 @@ impl DialogHost {
         geojson_payload: String,
         frame: &eframe::Frame,
     ) -> Result<(), DialogSpawnError> {
-        if !self.try_acquire_busy() {
-            return Err(DialogSpawnError::Busy);
-        }
-        let fut = rfd::AsyncFileDialog::new()
-            .set_parent(frame)
-            .set_title("Export Measurement as RFC 7946 GeoJSON")
-            .set_file_name(default_name)
-            .add_filter("GeoJSON", &["geojson", "json"])
-            .save_file();
-        self.spawn_dialog_future("veldmap-save-dialog", async move {
-            let handle = fut.await?;
-            let path = PathBuf::from(handle);
-            let result = veldmap_storage::write_atomic_durable(&path, geojson_payload.as_bytes())
-                .map_err(|e| format!("failed to write '{}': {e}", path.display()));
-            Some(FileDialogEvent::GeoJsonSaved { path, result })
+        self.run_exclusive_dialog("veldmap-save-dialog", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Export Measurement as RFC 7946 GeoJSON")
+                .set_file_name(default_name)
+                .add_filter("GeoJSON", &["geojson", "json"])
+                .save_file();
+            async move {
+                let handle = fut.await?;
+                let path = PathBuf::from(handle);
+                let result =
+                    veldmap_storage::write_atomic_durable(&path, geojson_payload.as_bytes())
+                        .map_err(|e| format!("failed to write '{}': {e}", path.display()));
+                Some(FileDialogEvent::GeoJsonSaved { path, result })
+            }
         })
     }
 
@@ -296,44 +310,42 @@ impl DialogHost {
         project: ProjectFile,
         frame: &eframe::Frame,
     ) -> Result<(), DialogSpawnError> {
-        if !self.try_acquire_busy() {
-            return Err(DialogSpawnError::Busy);
-        }
-        let fut = rfd::AsyncFileDialog::new()
-            .set_parent(frame)
-            .set_title("Save VeldMap Project")
-            .set_file_name(default_name)
-            .add_filter("VeldMap Project (*.veldmap.json)", &["json"])
-            .save_file();
-        self.spawn_dialog_future("veldmap-save-project", async move {
-            let handle = fut.await?;
-            let path = normalize_project_save_path(PathBuf::from(handle));
-            let result = project
-                .save_to(&path)
-                .map_err(|e| format!("failed to save '{}': {e}", path.display()));
-            Some(FileDialogEvent::ProjectSaved { path, result })
+        self.run_exclusive_dialog("veldmap-save-project", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Save VeldMap Project")
+                .set_file_name(default_name)
+                .add_filter("VeldMap Project (*.veldmap.json)", &["json"])
+                .save_file();
+            async move {
+                let handle = fut.await?;
+                let path = normalize_project_save_path(PathBuf::from(handle));
+                let result = project
+                    .save_to(&path)
+                    .map_err(|e| format!("failed to save '{}': {e}", path.display()));
+                Some(FileDialogEvent::ProjectSaved { path, result })
+            }
         })
     }
 
     /// Spawn a non-blocking native open dialog for a `.veldmap.json` project
     /// file, reading and resolving relative paths off the UI thread.
     pub(super) fn spawn_open_project(&self, frame: &eframe::Frame) -> Result<(), DialogSpawnError> {
-        if !self.try_acquire_busy() {
-            return Err(DialogSpawnError::Busy);
-        }
         let seq_counter = Arc::clone(&self.project_load_seq);
-        let fut = rfd::AsyncFileDialog::new()
-            .set_parent(frame)
-            .set_title("Open VeldMap Project")
-            .add_filter("VeldMap Project (*.veldmap.json)", &["json"])
-            .pick_file();
-        self.spawn_dialog_future("veldmap-open-project", async move {
-            let handle = fut.await?;
-            let path = PathBuf::from(handle);
-            let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-            let result = ProjectFile::load_from(&path)
-                .map_err(|e| format!("failed to load '{}': {e}", path.display()));
-            Some(FileDialogEvent::ProjectLoaded { seq, path, result })
+        self.run_exclusive_dialog("veldmap-open-project", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Open VeldMap Project")
+                .add_filter("VeldMap Project (*.veldmap.json)", &["json"])
+                .pick_file();
+            async move {
+                let handle = fut.await?;
+                let path = PathBuf::from(handle);
+                let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let result = ProjectFile::load_from(&path)
+                    .map_err(|e| format!("failed to load '{}': {e}", path.display()));
+                Some(FileDialogEvent::ProjectLoaded { seq, path, result })
+            }
         })
     }
 
@@ -344,19 +356,18 @@ impl DialogHost {
         default_name: &str,
         frame: &eframe::Frame,
     ) -> Result<(), DialogSpawnError> {
-        if !self.try_acquire_busy() {
-            return Err(DialogSpawnError::Busy);
-        }
-        let fut = rfd::AsyncFileDialog::new()
-            .set_parent(frame)
-            .set_title("Export Globe Viewport as PNG")
-            .set_file_name(default_name)
-            .add_filter("PNG Image", &["png"])
-            .save_file();
-        self.spawn_dialog_future("veldmap-export-png-dialog", async move {
-            let handle = fut.await?;
-            let path = normalize_png_save_path(PathBuf::from(handle));
-            Some(FileDialogEvent::PngExportPathPicked(path))
+        self.run_exclusive_dialog("veldmap-export-png-dialog", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Export Globe Viewport as PNG")
+                .set_file_name(default_name)
+                .add_filter("PNG Image", &["png"])
+                .save_file();
+            async move {
+                let handle = fut.await?;
+                let path = normalize_png_save_path(PathBuf::from(handle));
+                Some(FileDialogEvent::PngExportPathPicked(path))
+            }
         })
     }
 

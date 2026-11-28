@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::GpuTileCache;
 use veldmap_app::render::{
-    BandMathFormula, ColormapId, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer,
-    DrawOverlayPatch, DrawOverlayTrack, DrawScratchMask, OverlayMeshKey,
-    compute_band_math_scissor_rect,
+    BandMathFormula, ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent,
+    DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchMask, OverlayMeshKey,
+    WarpPatchSet, compute_band_math_scissor_rect,
 };
 use veldmap_core::geo::{Camera, Frame, Projection};
 use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
@@ -98,29 +98,33 @@ fn band_math_nan_fill_preserves_zero_reflectance_and_scl_masking() {
         rgb_gamma: 1.0,
         scl_mask_enabled: scl_enabled,
         scl_mask_bits,
-        bands: vec![
-            scratch_band(&frame, src_nir, 1, 512, 512, 1.0, 0.0, Arc::clone(&tex_nir)),
-            scratch_band(&frame, src_red, 2, 512, 512, 1.0, 0.0, Arc::clone(&tex_red)),
-        ],
-        scl: Some(DrawScratchMask {
-            frame: Arc::clone(&frame),
-            image_width: 512,
-            image_height: 512,
-            segments: MIN_WARP_SEGMENTS,
-            nodata_value: None,
-            patches: vec![DrawOverlayPatch {
-                mesh_key: OverlayMeshKey {
-                    source: src_scl,
-                    relaid: 3,
-                    level: 0,
-                    x: 0,
-                    y: 0,
+        epoch: DrawBandEpoch {
+            bands: vec![
+                scratch_band(&frame, src_nir, 1, 512, 512, 1.0, 0.0, Arc::clone(&tex_nir)),
+                scratch_band(&frame, src_red, 2, 512, 512, 1.0, 0.0, Arc::clone(&tex_red)),
+            ],
+            scl: Some(DrawScratchMask {
+                warp: WarpPatchSet {
+                    frame: Arc::clone(&frame),
+                    image_width: 512,
+                    image_height: 512,
+                    segments: MIN_WARP_SEGMENTS,
+                    patches: vec![DrawOverlayPatch {
+                        mesh_key: OverlayMeshKey {
+                            source: src_scl,
+                            relaid: 3,
+                            level: 0,
+                            x: 0,
+                            y: 0,
+                        },
+                        cell_rect: [256.0, 0.0, 512.0, 512.0],
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        texture: Arc::clone(&tex_scl),
+                    }],
                 },
-                cell_rect: [256.0, 0.0, 512.0, 512.0],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                texture: Arc::clone(&tex_scl),
-            }],
-        }),
+                nodata_value: None,
+            }),
+        },
     };
 
     let mut snap = build_empty_snapshot(cam, width, height, &config);
@@ -271,39 +275,41 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
         rgb_gamma: 1.0,
         scl_mask_enabled: false,
         scl_mask_bits: 0,
-        bands: vec![
-            scratch_band(
-                &frame_10m,
-                src_r,
-                1,
-                512,
-                512,
-                0.0001,
-                -0.1,
-                Arc::clone(&tex_r),
-            ),
-            scratch_band(
-                &frame_10m,
-                src_g,
-                2,
-                512,
-                512,
-                0.0001,
-                -0.1,
-                Arc::clone(&tex_g),
-            ),
-            scratch_band(
-                &frame_10m,
-                src_b,
-                3,
-                512,
-                512,
-                0.0001,
-                -0.1,
-                Arc::clone(&tex_b),
-            ),
-        ],
-        scl: None,
+        epoch: DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame_10m,
+                    src_r,
+                    1,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Arc::clone(&tex_r),
+                ),
+                scratch_band(
+                    &frame_10m,
+                    src_g,
+                    2,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Arc::clone(&tex_g),
+                ),
+                scratch_band(
+                    &frame_10m,
+                    src_b,
+                    3,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Arc::clone(&tex_b),
+                ),
+            ],
+            scl: None,
+        },
     };
     assert!(
         bm_mrt.can_use_mrt(),
@@ -335,38 +341,41 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
 
     // 2. Non-MRT path (band 2 on 256x256 frame_20m -> mixed-GSD fallback).
     let bm_non_mrt = DrawBandMathLayer {
-        bands: vec![
-            scratch_band(
-                &frame_10m,
-                src_r,
-                1,
-                512,
-                512,
-                0.0001,
-                -0.1,
-                Arc::clone(&tex_r),
-            ),
-            scratch_band(
-                &frame_10m,
-                src_g,
-                2,
-                512,
-                512,
-                0.0001,
-                -0.1,
-                Arc::clone(&tex_g),
-            ),
-            scratch_band(
-                &frame_20m,
-                src_b,
-                4,
-                256,
-                256,
-                0.0001,
-                -0.1,
-                Arc::clone(&tex_b),
-            ),
-        ],
+        epoch: DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &frame_10m,
+                    src_r,
+                    1,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Arc::clone(&tex_r),
+                ),
+                scratch_band(
+                    &frame_10m,
+                    src_g,
+                    2,
+                    512,
+                    512,
+                    0.0001,
+                    -0.1,
+                    Arc::clone(&tex_g),
+                ),
+                scratch_band(
+                    &frame_20m,
+                    src_b,
+                    4,
+                    256,
+                    256,
+                    0.0001,
+                    -0.1,
+                    Arc::clone(&tex_b),
+                ),
+            ],
+            scl: None,
+        },
         ..bm_mrt.clone()
     };
     assert!(
@@ -507,29 +516,31 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
         rgb_gamma: 1.0,
         scl_mask_enabled: false,
         scl_mask_bits: 0,
-        bands: vec![
-            scratch_band(
-                &geo_frame,
-                src_r,
-                10,
-                512,
-                512,
-                1.0,
-                0.0,
-                Arc::clone(&tex_r),
-            ),
-            scratch_band(
-                &merc_frame,
-                src_g,
-                11,
-                512,
-                512,
-                1.0,
-                0.0,
-                Arc::clone(&tex_g),
-            ),
-        ],
-        scl: None,
+        epoch: DrawBandEpoch {
+            bands: vec![
+                scratch_band(
+                    &geo_frame,
+                    src_r,
+                    10,
+                    512,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&tex_r),
+                ),
+                scratch_band(
+                    &merc_frame,
+                    src_g,
+                    11,
+                    512,
+                    512,
+                    1.0,
+                    0.0,
+                    Arc::clone(&tex_g),
+                ),
+            ],
+            scl: None,
+        },
     };
     assert!(
         !bm_diff_proj.can_use_mrt(),
@@ -554,8 +565,10 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
         layer_id: 9005,
         opacity: 1.0,
         content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-            bands: Vec::new(),
-            scl: None,
+            epoch: DrawBandEpoch {
+                bands: Vec::new(),
+                scl: None,
+            },
             ..bm_diff_proj
         })),
     });

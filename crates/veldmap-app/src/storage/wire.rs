@@ -58,7 +58,7 @@ macro_rules! wire_enum {
     ($wire:ident <-> $domain:ident { $($variant:ident),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub(crate) enum $wire {
+        pub(super) enum $wire {
             $($variant,)+
         }
 
@@ -193,15 +193,15 @@ impl From<&SavedLayerStyle> for LayerStyleSpec {
 /// Persisted per-band radiometric metadata (`scale`, `offset`, `nodata`, `unit`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct SavedExternalBandMeta {
+pub(super) struct SavedExternalBandMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) scale: Option<f64>,
+    pub(super) scale: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) offset: Option<f64>,
+    pub(super) offset: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) nodata: Option<f64>,
+    pub(super) nodata: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) unit: Option<String>,
+    pub(super) unit: Option<String>,
 }
 
 impl From<&ExternalBandMeta> for SavedExternalBandMeta {
@@ -236,7 +236,7 @@ wire_enum!(WireLinearUnit <-> LinearUnit {
 /// files defaults to [`Self::Wgs84`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum WireDatumPreset {
+pub(super) enum WireDatumPreset {
     #[default]
     Wgs84,
     Pulkovo1942,
@@ -263,7 +263,7 @@ impl From<WireDatumPreset> for DatumPreset {
 /// Wire proxy for [`CustomTmParams`] preserving the exact `session.json` schema
 /// (with omitted `datum` defaulting to `wgs84`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct SavedCustomTmParams {
+pub(super) struct SavedCustomTmParams {
     name: String,
     #[serde(default)]
     datum: WireDatumPreset,
@@ -305,11 +305,30 @@ impl From<&SavedCustomTmParams> for CustomTmParams {
     }
 }
 
+/// Opaque transparent wrapper around [`SavedCrsOverride`] so `pub(crate)` enum
+/// variants in `storage::layers` can embed it without leaking internal wire
+/// variants outside `crate::storage`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct OpaqueCrsOverride(SavedCrsOverride);
+
+impl From<&CrsOverride> for OpaqueCrsOverride {
+    fn from(ov: &CrsOverride) -> Self {
+        Self(SavedCrsOverride::from(ov))
+    }
+}
+
+impl From<&OpaqueCrsOverride> for CrsOverride {
+    fn from(saved: &OpaqueCrsOverride) -> Self {
+        CrsOverride::from(&saved.0)
+    }
+}
+
 /// Minimal serde proxy preserving the exact flat `session.json` wire format
 /// (`{"kind": "...", ...}`) for [`CrsOverride`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum SavedCrsOverride {
+pub(super) enum SavedCrsOverride {
     Epsg { code: u32 },
     Wkt { wkt: String },
     Proj { proj: String },
@@ -341,7 +360,7 @@ impl From<&SavedCrsOverride> for CrsOverride {
 /// Persisted style payload for a `BandMath` layer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct SavedBandMathStyle {
+pub(super) struct SavedBandMathStyle {
     #[serde(deserialize_with = "deserialize_lossy_opt")]
     preset: Option<WireBandMathPreset>,
     #[serde(deserialize_with = "deserialize_lossy_opt")]
@@ -432,7 +451,7 @@ impl SavedBandMathStyle {
         self.rgb_gamma = clamp_rgb_gamma(self.rgb_gamma);
     }
 
-    pub(crate) fn to_spec(&self) -> BandMathStyleSpec {
+    pub(super) fn to_spec(&self) -> BandMathStyleSpec {
         let preset = self
             .preset
             .map_or(BandMathPreset::CustomNormalizedDiff, BandMathPreset::from);

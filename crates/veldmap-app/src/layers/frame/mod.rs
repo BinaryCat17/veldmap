@@ -1,0 +1,454 @@
+//! Per-frame UI-thread overlay LOD selection, frustum culling, wanted-set
+//! reconciliation, and immutable [`DrawOverlayLayer`] patch assembly across
+//! `SingleRaster`, multi-asset `BandMath`, and multi-temporal `Timeline`
+//! layers.
+
+mod timeline;
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use veldmap_core::geo::CullFrustum;
+use veldmap_core::tile::{
+    CarrierLayout, PixelFormat, TileKey, cell_image_rect, cell_uv_rect, grid_dim, level_segments,
+    level_size,
+};
+
+use crate::gpu_tiles::{GpuTileCache, PendingUploads};
+use crate::render::{
+    DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
+    DrawOverlayTrack, DrawScratchBand, DrawScratchMask, OverlayMeshKey, WarpPatchSet,
+};
+
+use super::asset::RasterAsset;
+use super::band_math::{BandMathLayerData, BandMathStyle, scl_gpu_nodata_value};
+use super::jobs::schedule_asset_rungs;
+use super::layer::{LayerKind, OverlayLayer};
+use super::runtime::OverlayRuntime;
+use super::style::LayerStyle;
+
+use timeline::{finish_timeline_layer, prepare_timeline_layer};
+
+fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack {
+    let spec = asset.meta().spec;
+    match spec.format {
+        PixelFormat::Rgba8UnormSrgb => DrawOverlayTrack::Display,
+        PixelFormat::R32Float => {
+            let (scale, offset) = asset.band_scale_offset();
+            let sci = style.scientific();
+            DrawOverlayTrack::Scientific {
+                scale: scale as f32,
+                offset: offset as f32,
+                stretch_min: sci.min as f32,
+                stretch_max: sci.max as f32,
+                log10_db: sci.preset.is_log10_db(),
+                colormap: sci.colormap,
+                invert_colormap: sci.invert_colormap,
+            }
+        }
+        PixelFormat::R8Uint | PixelFormat::R16Uint => DrawOverlayTrack::Categorical {
+            source: asset.source_id(),
+            palette: style.categorical_palette(),
+            custom_color_map: style.custom_color_map().cloned(),
+            nodata_value: asset.categorical_nodata_value(),
+        },
+    }
+}
+
+/// Shared read-only inputs for Phase 1 (`prepare_layer_wanted`), before the
+/// frame-wide unioned `reconcile_pointwise_streams` pass runs.
+pub(super) struct PrepareFrameCtx<'a> {
+    pub(super) frustum: &'a CullFrustum,
+    pub(super) viewport_mpp: f64,
+    pub(super) gpu_cache: &'a GpuTileCache,
+    pub(super) total_appetite_weight: u64,
+}
+
+/// Per-frame shared inputs passed down to [`finish_scheduled_layer`].
+pub(super) struct LayerFrameCtx<'a> {
+    pub(super) runtime: &'a Arc<OverlayRuntime>,
+    pub(super) gpu_cache: &'a mut GpuTileCache,
+    pub(super) pending: &'a PendingUploads,
+    pub(super) carrier_keys: &'a mut HashSet<TileKey>,
+}
+
+pub(super) struct PreparedAssetPlan {
+    img_w: u32,
+    img_h: u32,
+    target_level: u8,
+    pub(super) target_cells: Vec<(u32, u32)>,
+    pub(super) ladder_cells: Vec<(u8, Vec<(u32, u32)>)>,
+}
+
+pub(super) enum PreparedEpochPlan {
+    Single(PreparedAssetPlan),
+    BandMath {
+        bands: Vec<PreparedAssetPlan>,
+        scl: Option<PreparedAssetPlan>,
+    },
+}
+
+pub(super) enum PreparedLayerPlan {
+    Leaf(PreparedEpochPlan),
+    Timeline {
+        active: Option<(usize, PreparedEpochPlan)>,
+        ref_epoch: Option<(usize, PreparedEpochPlan)>,
+        prefetch: Vec<(usize, PreparedEpochPlan)>,
+    },
+}
+
+/// Select the finest fitting pyramid rung whose visible cells fit within
+/// `cap_tiles`, returning `(target_level, visible_cells)`.
+fn select_target_rung(
+    asset: &mut RasterAsset,
+    sharpest: u8,
+    cap_tiles: usize,
+    frustum: &CullFrustum,
+) -> (u8, Vec<(u32, u32)>) {
+    let max_level = asset.meta().max_level();
+    let finest = asset
+        .meta()
+        .finest_fitting_level()
+        .map_or(max_level, |fit| sharpest.max(fit));
+
+    let mut level = finest.min(max_level);
+    loop {
+        let cells = asset.geo_mut().visible_cells(level, frustum);
+        if cells.len() <= cap_tiles || level >= max_level {
+            return (level, cells);
+        }
+        level = level.saturating_add(1);
+    }
+}
+
+pub(super) fn prepare_single_asset_with_cap(
+    asset: &mut RasterAsset,
+    ctx: &PrepareFrameCtx<'_>,
+    cap_override: Option<usize>,
+) -> PreparedAssetPlan {
+    let desc = asset.source().description();
+    let (img_w, img_h) = (desc.width, desc.height);
+    let max_level = asset.meta().max_level();
+
+    let cap_tiles = match cap_override {
+        Some(cap) => cap.max(1),
+        None => {
+            let weight = asset.appetite_weight_bytes();
+            let appetite_bytes = ctx
+                .gpu_cache
+                .proportional_pyramid_byte_cap(weight, ctx.total_appetite_weight);
+            (appetite_bytes / asset.observed_tile_bytes()).max(1)
+        }
+    };
+
+    let sharpest = asset
+        .geo()
+        .frame()
+        .sharpest_level(img_w, img_h, ctx.viewport_mpp, max_level);
+    let (target_level, target_cells) = select_target_rung(asset, sharpest, cap_tiles, ctx.frustum);
+
+    let ladder = asset.meta().ladder(target_level);
+    let mut ladder_cells: Vec<(u8, Vec<(u32, u32)>)> = Vec::with_capacity(ladder.len());
+    for &rung in &ladder {
+        let cells = if rung == target_level {
+            target_cells.clone()
+        } else {
+            asset.geo_mut().visible_cells(rung, ctx.frustum)
+        };
+        ladder_cells.push((rung, cells));
+    }
+
+    update_wanted(asset, img_w, img_h, &ladder_cells);
+
+    PreparedAssetPlan {
+        img_w,
+        img_h,
+        target_level,
+        target_cells,
+        ladder_cells,
+    }
+}
+
+pub(super) fn prepare_band_math_plan(
+    bm: &mut BandMathLayerData,
+    ctx: &PrepareFrameCtx<'_>,
+    cap_override: Option<usize>,
+) -> (Vec<PreparedAssetPlan>, Option<PreparedAssetPlan>) {
+    let bands = bm
+        .bands
+        .iter_mut()
+        .map(|b| prepare_single_asset_with_cap(b, ctx, cap_override))
+        .collect();
+    let scl = if let Some(scl_asset) = &mut bm.scl {
+        if bm.style.scl_mask_enabled {
+            Some(prepare_single_asset_with_cap(scl_asset, ctx, cap_override))
+        } else {
+            scl_asset.clear_wanted();
+            None
+        }
+    } else {
+        None
+    };
+    (bands, scl)
+}
+
+pub(super) fn finish_single_asset(
+    asset: &RasterAsset,
+    plan: PreparedAssetPlan,
+    ctx: &mut LayerFrameCtx<'_>,
+) -> WarpPatchSet {
+    let segments = level_segments(
+        asset.geo().frame(),
+        plan.img_w,
+        plan.img_h,
+        plan.target_level,
+    );
+    let patches = build_draw_patches(
+        asset,
+        plan.img_w,
+        plan.img_h,
+        plan.target_level,
+        &plan.target_cells,
+        ctx.gpu_cache,
+        ctx.carrier_keys,
+    );
+
+    if !plan.target_cells.is_empty() {
+        schedule_asset_rungs(
+            asset,
+            &plan.ladder_cells,
+            ctx.runtime,
+            ctx.gpu_cache,
+            ctx.pending,
+        );
+    }
+
+    WarpPatchSet {
+        frame: Arc::clone(asset.geo().frame()),
+        image_width: plan.img_w,
+        image_height: plan.img_h,
+        segments,
+        patches,
+    }
+}
+
+pub(super) fn finish_band_math_epoch(
+    bm: &BandMathLayerData,
+    band_plans: Vec<PreparedAssetPlan>,
+    scl_plan: Option<PreparedAssetPlan>,
+    ctx: &mut LayerFrameCtx<'_>,
+) -> (DrawBandEpoch, bool) {
+    let mut draw_bands = Vec::with_capacity(bm.bands.len());
+    let mut all_have_patches = !bm.bands.is_empty();
+    for (band_asset, band_plan) in bm.bands.iter().zip(band_plans) {
+        let (scale, offset) = band_asset.band_scale_offset();
+        let warp = finish_single_asset(band_asset, band_plan, ctx);
+        if warp.is_empty() {
+            all_have_patches = false;
+        }
+        draw_bands.push(DrawScratchBand {
+            warp,
+            scale: scale as f32,
+            offset: offset as f32,
+        });
+    }
+    let draw_scl = if let (Some(scl_asset), Some(scl_plan)) = (&bm.scl, scl_plan) {
+        let nodata_value = scl_gpu_nodata_value(scl_asset);
+        let warp = finish_single_asset(scl_asset, scl_plan, ctx);
+        (!warp.is_empty()).then(|| DrawScratchMask { warp, nodata_value })
+    } else {
+        None
+    };
+    (
+        DrawBandEpoch {
+            bands: draw_bands,
+            scl: draw_scl,
+        },
+        all_have_patches,
+    )
+}
+
+pub(super) fn build_direct_draw_layer(
+    layer_id: u64,
+    opacity: f32,
+    asset: &RasterAsset,
+    style: &LayerStyle,
+    warp: WarpPatchSet,
+) -> Option<DrawOverlayLayer> {
+    (!warp.is_empty()).then(|| DrawOverlayLayer {
+        layer_id,
+        opacity,
+        content: DrawOverlayContent::Direct {
+            track: build_draw_track(asset, style),
+            warp,
+        },
+    })
+}
+
+pub(super) fn build_band_math_draw_layer(
+    layer_id: u64,
+    opacity: f32,
+    style: &BandMathStyle,
+    epoch: DrawBandEpoch,
+) -> DrawOverlayLayer {
+    DrawOverlayLayer {
+        layer_id,
+        opacity,
+        content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            formula: style.formula,
+            colormap: style.colormap,
+            invert_colormap: style.invert_colormap,
+            stretch_min: style.stretch_min as f32,
+            stretch_max: style.stretch_max as f32,
+            rgb_min: style.rgb_min.map(|v| v as f32),
+            rgb_max: style.rgb_max.map(|v| v as f32),
+            rgb_gamma: style.rgb_gamma,
+            scl_mask_enabled: style.scl_mask_enabled,
+            scl_mask_bits: style.scl_mask_bits,
+            epoch,
+        })),
+    }
+}
+
+/// Phase 1: compute visible target + ladder rungs and update `wanted` for all
+/// active assets of `layer` (clearing `wanted` on inactive layers or disabled
+/// `SCL` masks) before the frame-wide unioned reconcile runs.
+pub(super) fn prepare_layer_wanted(
+    layer: &mut OverlayLayer,
+    ctx: &PrepareFrameCtx<'_>,
+) -> Option<PreparedLayerPlan> {
+    if !layer.is_active() {
+        layer.clear_wanted();
+        return None;
+    }
+
+    match layer.kind_mut() {
+        LayerKind::SingleRaster { asset, .. } => Some(PreparedLayerPlan::Leaf(
+            PreparedEpochPlan::Single(prepare_single_asset_with_cap(asset, ctx, None)),
+        )),
+        LayerKind::BandMath(bm) => {
+            let (bands, scl) = prepare_band_math_plan(bm, ctx, None);
+            Some(PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath {
+                bands,
+                scl,
+            }))
+        }
+        LayerKind::Timeline(tl) => Some(prepare_timeline_layer(tl, ctx)),
+    }
+}
+
+/// Phase 3: build the immutable [`DrawOverlayLayer`] from cached carrier tiles
+/// and submit missing tiles onto `fast_pool` / `bulk_pool`.
+pub(super) fn finish_scheduled_layer(
+    layer: &OverlayLayer,
+    plan: PreparedLayerPlan,
+    ctx: &mut LayerFrameCtx<'_>,
+) -> Option<DrawOverlayLayer> {
+    let layer_id = layer.id().raw();
+    let opacity = layer.opacity();
+    match (layer.kind(), plan) {
+        (
+            LayerKind::SingleRaster { asset, style },
+            PreparedLayerPlan::Leaf(PreparedEpochPlan::Single(asset_plan)),
+        ) => {
+            let warp = finish_single_asset(asset, asset_plan, ctx);
+            build_direct_draw_layer(layer_id, opacity, asset, style, warp)
+        }
+        (
+            LayerKind::BandMath(bm),
+            PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath { bands, scl }),
+        ) => {
+            let (epoch, all_ready) = finish_band_math_epoch(bm, bands, scl, ctx);
+            // Only emit a BandMath draw once every required input band has at
+            // least one cached carrier tile so we avoid allocating scratch
+            // targets for all-NaN frames while bands are still opening/streaming.
+            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, &bm.style, epoch))
+        }
+        (
+            LayerKind::Timeline(tl),
+            PreparedLayerPlan::Timeline {
+                active,
+                ref_epoch,
+                prefetch,
+            },
+        ) => finish_timeline_layer(layer, tl, active, ref_epoch, prefetch, ctx),
+        _ => None,
+    }
+}
+
+fn update_wanted(
+    asset: &mut RasterAsset,
+    img_w: u32,
+    img_h: u32,
+    ladder_cells: &[(u8, Vec<(u32, u32)>)],
+) {
+    let max_level = asset.meta().max_level();
+    // Populate `wanted` with apex root tiles AND visible cells across ALL
+    // ladder rungs so `PendingUploads` never prunes intermediate coarse rungs
+    // during progressive refinement.
+    let top_w = grid_dim(level_size(img_w, u32::from(max_level)));
+    let top_h = grid_dim(level_size(img_h, u32::from(max_level)));
+    let mut next_wanted = Vec::with_capacity(
+        (top_w as usize) * (top_h as usize)
+            + ladder_cells
+                .iter()
+                .map(|(_, cells)| cells.len())
+                .sum::<usize>(),
+    );
+    for ry in 0..top_h {
+        for rx in 0..top_w {
+            next_wanted.push(asset.meta().tile_key(max_level, rx, ry));
+        }
+    }
+    for (rung, cells) in ladder_cells {
+        for &(x, y) in cells {
+            next_wanted.push(asset.meta().tile_key(*rung, x, y));
+        }
+    }
+    asset.stream_mut().replace_wanted(next_wanted);
+}
+
+fn build_draw_patches(
+    asset: &RasterAsset,
+    img_w: u32,
+    img_h: u32,
+    target_level: u8,
+    target_cells: &[(u32, u32)],
+    gpu_cache: &mut GpuTileCache,
+    carrier_keys: &mut HashSet<TileKey>,
+) -> Vec<DrawOverlayPatch> {
+    let mut patches = Vec::with_capacity(target_cells.len());
+    for &(x, y) in target_cells {
+        let want_key = asset.meta().tile_key(target_level, x, y);
+        let Some((carrier_key, gpu_tile)) = gpu_cache.find_carrier(&want_key) else {
+            continue;
+        };
+        carrier_keys.insert(carrier_key);
+
+        let cell_rect = cell_image_rect(x, y, u32::from(target_level), img_w, img_h);
+        let uv_rect = cell_uv_rect(
+            cell_rect,
+            &carrier_key,
+            CarrierLayout {
+                width: gpu_tile.width,
+                height: gpu_tile.height,
+                valid_w: gpu_tile.valid_w,
+                valid_h: gpu_tile.valid_h,
+                gutter: gpu_tile.gutter,
+            },
+        );
+        patches.push(DrawOverlayPatch {
+            mesh_key: OverlayMeshKey {
+                source: asset.source_id(),
+                relaid: asset.geo().relaid(),
+                level: target_level,
+                x,
+                y,
+            },
+            cell_rect,
+            uv_rect,
+            texture: gpu_tile,
+        });
+    }
+    patches
+}

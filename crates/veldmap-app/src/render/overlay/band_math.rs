@@ -1,5 +1,6 @@
 //! Single-epoch multi-asset screen-space `BandMath` uniform preparation,
-//! scratch-pass dispatch, and shared scissored fullscreen composite recording.
+//! scratch-pass dispatch, shared [`BandMathCompositeUniform`] packing, and
+//! scissored fullscreen composite recording.
 
 use crate::band_math::clamp_rgb_gamma;
 use crate::colormap::ColormapId;
@@ -17,6 +18,47 @@ use super::scratch_epoch::{
     BandMathPassCtx, BandMathUniformCtx, PreparedBandEpoch, apply_swipe_scissor,
     empty_prepared_epoch, push_band_epoch_uniforms, record_band_epoch_scratch,
 };
+
+/// Shared inputs for packing and pushing one [`BandMathCompositeUniform`]
+/// across single-epoch `BandMath`, dual-epoch `TemporalDiff`, and RGB
+/// `TemporalCrossFade` (both Epoch A bake and final composite).
+pub(super) struct CompositeUniformSpec {
+    pub(super) mode: CompositeShaderMode,
+    pub(super) opacity: f32,
+    pub(super) stretch_min: f32,
+    pub(super) stretch_max: f32,
+    pub(super) rgb_min: [f32; 3],
+    pub(super) rgb_max: [f32; 3],
+    pub(super) rgb_gamma: f32,
+    pub(super) blend_t: f32,
+    pub(super) invert_colormap: bool,
+    pub(super) has_active_mask: bool,
+    pub(super) scl_mask_bits: u32,
+    pub(super) diff_slot: u32,
+}
+
+pub(super) fn push_composite_uniform(
+    arena: &mut DynamicUniformArena,
+    spec: CompositeUniformSpec,
+) -> u32 {
+    let (stretch_min, stretch_inv_range) = safe_inv_range(spec.stretch_min, spec.stretch_max);
+    let (r_min, r_inv) = safe_inv_range(spec.rgb_min[0], spec.rgb_max[0]);
+    let (g_min, g_inv) = safe_inv_range(spec.rgb_min[1], spec.rgb_max[1]);
+    let (b_min, b_inv) = safe_inv_range(spec.rgb_min[2], spec.rgb_max[2]);
+    let inv_gamma = 1.0 / clamp_rgb_gamma(spec.rgb_gamma);
+    arena.push(&BandMathCompositeUniform {
+        opacity: spec.opacity,
+        mode: spec.mode.as_u32(),
+        stretch_min,
+        stretch_inv_range,
+        rgb_min: [r_min, g_min, b_min, inv_gamma],
+        rgb_inv_range: [r_inv, g_inv, b_inv, spec.blend_t.clamp(0.0, 1.0)],
+        invert_colormap: u32::from(spec.invert_colormap),
+        scl_mask_enabled: u32::from(spec.has_active_mask),
+        scl_mask_bits: spec.scl_mask_bits,
+        diff_slot: spec.diff_slot,
+    })
+}
 
 /// Prepared dynamic uniform offsets and clamped scissor bounds for one
 /// `BandMath` layer.
@@ -36,8 +78,7 @@ pub(super) fn push_band_math_uniforms(
     opacity: f32,
     swipe: Option<ResolvedSwipe>,
 ) -> PreparedBandMath {
-    let has_required_bands = opacity > 0.001 && bm.bands.len() >= bm.formula.required_bands();
-    let projected_scissor = has_required_bands
+    let projected_scissor = (opacity > 0.001 && bm.is_ready())
         .then(|| compute_band_math_scissor_rect(&ctx.snapshot.camera, ctx.width, ctx.height, bm))
         .flatten();
     let scissor = apply_swipe_scissor(projected_scissor, swipe, layer_id, ctx.width, ctx.height);
@@ -55,27 +96,27 @@ pub(super) fn push_band_math_uniforms(
         arena,
         ctx.eye,
         bm.active_bands(),
-        bm.scl.as_ref(),
+        bm.epoch.scl.as_ref(),
         bm.scl_mask_enabled,
         use_mrt,
     );
-    let (stretch_min, stretch_inv_range) = safe_inv_range(bm.stretch_min, bm.stretch_max);
-    let (r_min, r_inv) = safe_inv_range(bm.rgb_min[0], bm.rgb_max[0]);
-    let (g_min, g_inv) = safe_inv_range(bm.rgb_min[1], bm.rgb_max[1]);
-    let (b_min, b_inv) = safe_inv_range(bm.rgb_min[2], bm.rgb_max[2]);
-    let inv_gamma = 1.0 / clamp_rgb_gamma(bm.rgb_gamma);
-    let composite_offset = arena.push(&BandMathCompositeUniform {
-        opacity,
-        mode: CompositeShaderMode::from_formula(bm.formula).as_u32(),
-        stretch_min,
-        stretch_inv_range,
-        rgb_min: [r_min, g_min, b_min, inv_gamma],
-        rgb_inv_range: [r_inv, g_inv, b_inv, 0.0],
-        invert_colormap: u32::from(bm.invert_colormap),
-        scl_mask_enabled: u32::from(epoch.has_active_mask),
-        scl_mask_bits: bm.scl_mask_bits,
-        diff_slot: 0,
-    });
+    let composite_offset = push_composite_uniform(
+        arena,
+        CompositeUniformSpec {
+            mode: CompositeShaderMode::from_formula(bm.formula),
+            opacity,
+            stretch_min: bm.stretch_min,
+            stretch_max: bm.stretch_max,
+            rgb_min: bm.rgb_min,
+            rgb_max: bm.rgb_max,
+            rgb_gamma: bm.rgb_gamma,
+            blend_t: 0.0,
+            invert_colormap: bm.invert_colormap,
+            has_active_mask: epoch.has_active_mask,
+            scl_mask_bits: bm.scl_mask_bits,
+            diff_slot: 0,
+        },
+    );
 
     PreparedBandMath {
         scissor,
@@ -95,7 +136,7 @@ pub(super) fn record_scratch_passes<'a>(
     let Some(scissor) = prepared.scissor else {
         return false;
     };
-    if bm.bands.len() < bm.formula.required_bands() {
+    if !bm.is_ready() {
         return false;
     }
     record_band_epoch_scratch(
@@ -103,7 +144,7 @@ pub(super) fn record_scratch_passes<'a>(
         encoder,
         scissor,
         bm.active_bands(),
-        bm.scl.as_ref(),
+        bm.epoch.scl.as_ref(),
         &prepared.epoch,
         ctx,
     )
@@ -120,13 +161,44 @@ pub(super) struct CompositeDrawSpec {
     pub(super) viewport: [u32; 2],
 }
 
+/// Bind all 4 composite bind groups (`@group(0)` scratch, `@group(1)` dynamic
+/// composite uniform, `@group(2)` palette LUT, `@group(3)` RGBA scratch or
+/// dummy) and issue a scissored fullscreen triangle draw.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal GPU draw helper unifying the 4-group fullscreen composite binding sequence."
+)]
+pub(super) fn record_composite_fullscreen_draw<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    pipeline: &'a wgpu::RenderPipeline,
+    scissor: [u32; 4],
+    scratch_bg: &'a wgpu::BindGroup,
+    arena: &'a DynamicUniformArena,
+    comp_offset: u32,
+    palette_bg: &'a wgpu::BindGroup,
+    rgba_bg: &'a wgpu::BindGroup,
+) {
+    let [sx, sy, sw, sh] = scissor;
+    pass.set_scissor_rect(sx, sy, sw, sh);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, scratch_bg, &[]);
+    pass.set_bind_group(
+        1,
+        arena.bind_group(UniformSlot::BandMathComposite),
+        &[comp_offset],
+    );
+    pass.set_bind_group(2, palette_bg, &[]);
+    pass.set_bind_group(3, rgba_bg, &[]);
+    pass.draw(0..3, 0..1);
+}
+
 pub(super) fn record_composite_draw<'a>(
     palettes: &'a PaletteCache,
     pass: &mut wgpu::RenderPass<'a>,
     spec: CompositeDrawSpec,
     ctx: &BandMathPassCtx<'a>,
 ) {
-    let (Some([sx, sy, sw, sh]), Some(comp_offset)) = (spec.scissor, spec.composite_offset) else {
+    let (Some(scissor), Some(comp_offset)) = (spec.scissor, spec.composite_offset) else {
         return;
     };
     let Some(scratch_bg) = ctx.scratch.composite_bind_group() else {
@@ -150,16 +222,15 @@ pub(super) fn record_composite_draw<'a>(
         ctx.scratch.dummy_rgba_bind_group()
     };
 
-    pass.set_scissor_rect(sx, sy, sw, sh);
-    pass.set_pipeline(&ctx.pipelines.composite);
-    pass.set_bind_group(0, scratch_bg, &[]);
-    pass.set_bind_group(
-        1,
-        ctx.arena.bind_group(UniformSlot::BandMathComposite),
-        &[comp_offset],
+    record_composite_fullscreen_draw(
+        pass,
+        &ctx.pipelines.composite,
+        scissor,
+        scratch_bg,
+        ctx.arena,
+        comp_offset,
+        palette_bg,
+        rgba_bg,
     );
-    pass.set_bind_group(2, palette_bg, &[]);
-    pass.set_bind_group(3, rgba_bg, &[]);
-    pass.draw(0..3, 0..1);
     pass.set_scissor_rect(0, 0, spec.viewport[0], spec.viewport[1]);
 }

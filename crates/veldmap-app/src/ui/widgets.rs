@@ -57,6 +57,23 @@ pub(crate) fn track_drag_commit(
     }
 }
 
+/// Convenience wrapper over [`track_drag_commit`] for an `egui::Response`
+/// scoped to `id_salt`.
+pub(crate) fn track_response_drag_commit(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + Debug,
+    resp: &egui::Response,
+) -> DragCommit {
+    let dirty_id = ui.scope_id().with(id_salt);
+    track_drag_commit(
+        ui,
+        dirty_id,
+        resp.changed(),
+        resp.dragged(),
+        resp.drag_stopped(),
+    )
+}
+
 /// Paint a horizontal linear colormap gradient strip cleanly clipped to `rect`.
 pub(crate) fn paint_colormap_ramp(
     painter: &egui::Painter,
@@ -87,17 +104,10 @@ pub(crate) fn show_opacity_slider(
 ) -> Option<(f32, bool)> {
     let mut opacity = current;
     let mut update = None;
-    let dirty_id = ui.scope_id().with(("opacity_drag_dirty", id_salt));
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Opacity").small());
         let resp = ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0).show_value(false));
-        match track_drag_commit(
-            ui,
-            dirty_id,
-            resp.changed(),
-            resp.dragged(),
-            resp.drag_stopped(),
-        ) {
+        match track_response_drag_commit(ui, ("opacity_drag_dirty", id_salt), &resp) {
             DragCommit::None => {}
             DragCommit::Preview => update = Some((opacity, false)),
             DragCommit::Commit => update = Some((opacity, true)),

@@ -154,33 +154,46 @@ impl fmt::Debug for DecodedTile {
 }
 
 impl DecodedTile {
-    fn validate_with_mips(&self, mips: &[Vec<u8>]) -> Result<(), DecodedTileError> {
-        if self.width == 0 || self.height == 0 || self.valid_w == 0 || self.valid_h == 0 {
+    /// Validate tile dimensions, valid region, and gutter bounds before
+    /// allocating or decompressing pixel buffers.
+    pub fn validate_geometry(
+        width: u32,
+        height: u32,
+        valid_w: u32,
+        valid_h: u32,
+        gutter: u8,
+    ) -> Result<(), DecodedTileError> {
+        if width == 0 || height == 0 || valid_w == 0 || valid_h == 0 {
             return Err(DecodedTileError::ZeroDimension {
-                width: self.width,
-                height: self.height,
-                valid_w: self.valid_w,
-                valid_h: self.valid_h,
+                width,
+                height,
+                valid_w,
+                valid_h,
             });
         }
-        let two_gutter = u32::from(self.gutter) * 2;
-        if self
-            .valid_w
-            .checked_add(two_gutter)
-            .is_none_or(|w| w > self.width)
-            || self
-                .valid_h
-                .checked_add(two_gutter)
-                .is_none_or(|h| h > self.height)
+        let two_gutter = u32::from(gutter) * 2;
+        if valid_w.checked_add(two_gutter).is_none_or(|w| w > width)
+            || valid_h.checked_add(two_gutter).is_none_or(|h| h > height)
         {
             return Err(DecodedTileError::InvalidValidRegion {
-                width: self.width,
-                height: self.height,
-                valid_w: self.valid_w,
-                valid_h: self.valid_h,
-                gutter: self.gutter,
+                width,
+                height,
+                valid_w,
+                valid_h,
+                gutter,
             });
         }
+        Ok(())
+    }
+
+    fn validate_with_mips(&self, mips: &[Vec<u8>]) -> Result<(), DecodedTileError> {
+        Self::validate_geometry(
+            self.width,
+            self.height,
+            self.valid_w,
+            self.valid_h,
+            self.gutter,
+        )?;
         if (self.gutter != 0 || self.valid_w != self.width || self.valid_h != self.height)
             && !mips.is_empty()
         {

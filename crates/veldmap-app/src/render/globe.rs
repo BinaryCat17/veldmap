@@ -25,80 +25,13 @@ use super::graticule::{TILE_KIND_GEO, tile_graticule_uniform};
 use super::mesh::TileMeshCache;
 use super::overlay::{BandMathPassCtx, OverlayRenderer};
 use super::pipelines::GlobePipelines;
+use super::readback::{OffscreenReadback, encode_offscreen_readback};
 use super::scratch::ScratchDemand;
 use super::snapshot::{DrawOverlayContent, DrawSnapshot};
 use super::swipe::ResolvedSwipe;
 use super::uniforms::{CameraUniform, TileUniform, UniformSlot};
 use super::vector::VectorRenderer;
 use super::viewport::{RenderParams, ViewportState};
-
-/// Staging buffer holding a GPU-to-CPU copy of [`GlobeRenderer`]'s offscreen
-/// `Rgba8UnormSrgb` color target with `256 B`-aligned rows.
-pub struct OffscreenReadback {
-    buffer: wgpu::Buffer,
-    width: u32,
-    height: u32,
-    padded_bytes_per_row: u32,
-}
-
-impl OffscreenReadback {
-    /// Physical pixel width of the captured offscreen color target.
-    pub const fn width(&self) -> u32 {
-        self.width
-    }
-
-    /// Physical pixel height of the captured offscreen color target.
-    pub const fn height(&self) -> u32 {
-        self.height
-    }
-
-    /// Initiate a non-blocking `map_async(MapMode::Read)` on the staging
-    /// buffer; call strictly after submitting the encoder that recorded the
-    /// copy.
-    pub fn map_async(
-        &self,
-        callback: impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static,
-    ) {
-        self.buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, callback);
-    }
-
-    /// Unpad the mapped staging buffer into tightly packed `width * height * 4`
-    /// sRGB RGBA8 bytes and unmap the buffer.
-    pub fn read_tight_rgba8(self) -> Result<Vec<u8>, String> {
-        let row_bytes = (self.width as usize).saturating_mul(4);
-        let stride = self.padded_bytes_per_row as usize;
-        let height = self.height as usize;
-        let mut out = Vec::with_capacity(row_bytes.saturating_mul(height));
-        let map_res = {
-            match self.buffer.slice(..).get_mapped_range() {
-                Ok(mapped) => {
-                    let mut truncated = None;
-                    for row in 0..height {
-                        let start = row.saturating_mul(stride);
-                        let end = start.saturating_add(row_bytes);
-                        if end > mapped.len() {
-                            truncated = Some(format!(
-                                "staging buffer truncated at row {row}/{height} ({end} > {})",
-                                mapped.len()
-                            ));
-                            break;
-                        }
-                        out.extend_from_slice(&mapped[start..end]);
-                    }
-                    match truncated {
-                        Some(msg) => Err(msg),
-                        None => Ok(()),
-                    }
-                }
-                Err(err) => Err(err.to_string()),
-            }
-        };
-        self.buffer.unmap();
-        map_res.map(|()| out)
-    }
-}
 
 /// Standalone offscreen `wgpu` WGS84 quadtree globe renderer.
 pub struct GlobeRenderer {
@@ -211,41 +144,7 @@ impl GlobeRenderer {
         encoder: &mut wgpu::CommandEncoder,
     ) -> Option<OffscreenReadback> {
         let target = self.viewport.offscreen()?;
-        if target.width == 0 || target.height == 0 {
-            return None;
-        }
-        let unpadded_bpr = target.width.checked_mul(4)?;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = unpadded_bpr.div_ceil(align).checked_mul(align)?;
-        let buffer_size = u64::from(padded_bytes_per_row).checked_mul(u64::from(target.height))?;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globe offscreen PNG readback staging"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            target.color_texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(target.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: target.width,
-                height: target.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        Some(OffscreenReadback {
-            buffer,
-            width: target.width,
-            height: target.height,
-            padded_bytes_per_row,
-        })
+        encode_offscreen_readback(device, encoder, target)
     }
 
     /// Drop offscreen color/depth and Band Math scratch targets immediately
@@ -481,10 +380,10 @@ impl GlobeRenderer {
         // `LoadOp::Load`) post-body overlays, vectors, and procedural graticule.
         //
         // Consecutive direct overlays batch into a single color pass; each
-        // scratch-backed `BandMath` layer interleaves `[shared <=4-target
-        // scratch passes] -> [depth-less color LoadOp::Load composite pass]` in
-        // exact painter's order so transient scratch VRAM stays bounded to one
-        // viewport pool regardless of layer count.
+        // scratch-backed layer interleaves `[shared <=4-target scratch passes]
+        // -> [depth-less color LoadOp::Load composite pass]` in exact painter's
+        // order so transient scratch VRAM stays bounded to one viewport pool
+        // regardless of layer count.
         let has_post_work = !snapshot.overlays.is_empty()
             || !snapshot.vectors.is_empty()
             || snapshot.show_graticule;
@@ -518,6 +417,7 @@ impl GlobeRenderer {
         let mut tail_drawn = false;
         let mut layer_cursor = 0usize;
         let overlay_len = snapshot.overlays.len();
+        let full_scissor = [0, 0, target.width, target.height];
 
         while layer_cursor < overlay_len {
             let scratch_to_composite = if snapshot.overlays[layer_cursor]
@@ -532,7 +432,6 @@ impl GlobeRenderer {
                 let bm_ctx = BandMathPassCtx {
                     camera_bg: self.viewport.camera_bind_group(),
                     pipelines: &self.pipelines.band_math,
-                    display_scratch: &self.pipelines.overlay.display_scratch,
                     scratch,
                     arena: self.viewport.uniform_arena(),
                     bind_groups,
@@ -551,9 +450,32 @@ impl GlobeRenderer {
                 None
             };
 
-            // Batch an optional scratch-backed fullscreen composite plus any
-            // immediately following direct overlays (and final vectors /
-            // graticule if this reaches the tail) into one `LoadOp::Load` pass.
+            // Determine the contiguous direct-overlay run that follows so we
+            // skip opening a `LoadOp::Load` pass altogether when every direct
+            // layer in the run is clipped away by swipe and no scratch
+            // composite or tail work belongs to this pass.
+            let direct_start = layer_cursor;
+            let mut any_visible_direct = false;
+            while layer_cursor < overlay_len
+                && matches!(
+                    snapshot.overlays[layer_cursor].content,
+                    DrawOverlayContent::Direct { .. }
+                )
+            {
+                let layer_id = snapshot.overlays[layer_cursor].layer_id;
+                let visible = swipe
+                    .map_or(Some(full_scissor), |sw| {
+                        sw.scissor_for_layer(layer_id, target.width, target.height)
+                    })
+                    .is_some();
+                any_visible_direct |= visible;
+                layer_cursor += 1;
+            }
+            let draw_tail_here = layer_cursor == overlay_len && has_tail;
+            if scratch_to_composite.is_none() && !any_visible_direct && !draw_tail_here {
+                continue;
+            }
+
             let mut post_pass = begin_color_load_pass(encoder, &target.color_srgb_view);
             if let Some((scratch_idx, bm_ctx)) = scratch_to_composite {
                 self.overlay.record_scratch_layer_composite(
@@ -565,15 +487,9 @@ impl GlobeRenderer {
                 );
             }
             post_pass.set_bind_group(0, self.viewport.camera_bind_group(), &[]);
-            let full_scissor = [0, 0, target.width, target.height];
             let mut active_scissor = full_scissor;
-            while layer_cursor < overlay_len
-                && matches!(
-                    snapshot.overlays[layer_cursor].content,
-                    DrawOverlayContent::Direct { .. }
-                )
-            {
-                let layer = &snapshot.overlays[layer_cursor];
+            for idx in direct_start..layer_cursor {
+                let layer = &snapshot.overlays[idx];
                 let layer_scissor = match swipe {
                     Some(sw) => sw.scissor_for_layer(layer.layer_id, target.width, target.height),
                     None => Some(full_scissor),
@@ -585,19 +501,18 @@ impl GlobeRenderer {
                     }
                     self.overlay.record_direct_layer(
                         &mut post_pass,
-                        layer_cursor,
+                        idx,
                         layer,
                         &self.pipelines.overlay,
                         self.viewport.uniform_arena(),
                         bind_groups,
                     );
                 }
-                layer_cursor += 1;
             }
             if active_scissor != full_scissor {
                 post_pass.set_scissor_rect(0, 0, target.width, target.height);
             }
-            if layer_cursor == overlay_len && has_tail {
+            if draw_tail_here {
                 self.record_vector_and_graticule_tail(&mut post_pass, snapshot);
                 tail_drawn = true;
             }

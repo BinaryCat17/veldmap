@@ -67,7 +67,7 @@ fn durable_json_and_sqlite_disk_cache_persist_across_reopen() {
 
     let key = TileKey {
         source: SourceId::new(77),
-        band: BandKey::from_name("B08"),
+        band: BandKey::Index(7),
         scheme: TileScheme::RasterPyramid { max_level: 3 },
         format: PixelFormat::R32Float,
         gutter: 0,

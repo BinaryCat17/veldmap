@@ -79,6 +79,16 @@ pub(crate) fn clamp_opacity(opacity: f32) -> f32 {
     }
 }
 
+/// Clamp a normalized split/blend ratio into `0.0..=1.0`, falling back to `0.5`
+/// for non-finite values (`NaN` / infinities).
+pub(crate) fn clamp_unit_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
 /// Extract a human-readable display name from `path` (falling back to its full
 /// display string when no valid UTF-8 filename component is present).
 pub(crate) fn display_name_from_path(path: &Path) -> String {
@@ -89,7 +99,7 @@ pub(crate) fn display_name_from_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_opacity;
+    use super::{clamp_opacity, clamp_unit_ratio};
 
     #[test]
     fn clamp_opacity_clamps_and_guards_non_finite_values() {
@@ -99,5 +109,15 @@ mod tests {
         assert_eq!(clamp_opacity(f32::NAN), 1.0);
         assert_eq!(clamp_opacity(f32::INFINITY), 1.0);
         assert_eq!(clamp_opacity(f32::NEG_INFINITY), 1.0);
+    }
+
+    #[test]
+    fn clamp_unit_ratio_clamps_and_defaults_non_finite_to_half() {
+        assert_eq!(clamp_unit_ratio(0.25), 0.25);
+        assert_eq!(clamp_unit_ratio(-1.0), 0.0);
+        assert_eq!(clamp_unit_ratio(2.0), 1.0);
+        assert_eq!(clamp_unit_ratio(f32::NAN), 0.5);
+        assert_eq!(clamp_unit_ratio(f32::INFINITY), 0.5);
+        assert_eq!(clamp_unit_ratio(f32::NEG_INFINITY), 0.5);
     }
 }

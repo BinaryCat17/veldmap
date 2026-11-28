@@ -158,31 +158,35 @@ impl BundledBasemapProvider {
                     lock_unpoisoned(&state).failed.insert(key);
                     return;
                 };
+                let deliver_tile = |result: Result<_, _>, label: &str| match result {
+                    Ok(tile) => {
+                        if matches!(
+                            done_tx.send_if_uncancelled((key, tile), &work_cancel),
+                            Ok(true)
+                        ) {
+                            (wakeup)();
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(?key, error = %err, "Skipping out-of-range {label} tile");
+                        lock_unpoisoned(&state).failed.insert(key);
+                    }
+                };
                 if let PlanetaryScheme::PolarCap { north } = quad_id.scheme
                     && key.decode_rev > 0
                 {
                     // Never fall through to offline Blue Marble for a harmonic
                     // `decode_rev > 0` key; if superseded or reset, drop cleanly.
                     if let Some(rim) = polar_rim.pyramid_for_revision(north, key.decode_rev) {
-                        match render_harmonic_polar_cap_with_mipmaps(
-                            quad_id,
-                            BUNDLED_TILE_PX,
-                            BUNDLED_POLAR_MAX_LEVEL,
-                            &rim,
-                        ) {
-                            Ok(tile) => {
-                                if matches!(
-                                    done_tx.send_if_uncancelled((key, tile), &work_cancel),
-                                    Ok(true)
-                                ) {
-                                    (wakeup)();
-                                }
-                            }
-                            Err(err) => {
-                                tracing::debug!(?key, error = %err, "Skipping out-of-range harmonic polar tile");
-                                lock_unpoisoned(&state).failed.insert(key);
-                            }
-                        }
+                        deliver_tile(
+                            render_harmonic_polar_cap_with_mipmaps(
+                                quad_id,
+                                BUNDLED_TILE_PX,
+                                BUNDLED_POLAR_MAX_LEVEL,
+                                &rim,
+                            ),
+                            "harmonic polar",
+                        );
                     }
                     return;
                 }
@@ -203,20 +207,7 @@ impl BundledBasemapProvider {
                 if work_cancel.is_cancelled() {
                     return;
                 }
-                match map.render_tile_with_mipmaps(quad_id) {
-                    Ok(tile) => {
-                        if matches!(
-                            done_tx.send_if_uncancelled((key, tile), &work_cancel),
-                            Ok(true)
-                        ) {
-                            (wakeup)();
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(?key, error = %err, "Skipping out-of-range bundled tile");
-                        lock_unpoisoned(&state).failed.insert(key);
-                    }
-                }
+                deliver_tile(map.render_tile_with_mipmaps(quad_id), "bundled");
             }),
         })
     }

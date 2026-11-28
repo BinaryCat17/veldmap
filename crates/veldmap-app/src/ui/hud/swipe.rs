@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::layers::{LayerId, LayerSummary};
+use crate::layers::{LayerId, LayerListEntry};
 
 use super::{HUD_BORDER_STRONG, HUD_INK_PRIMARY, HUD_PANEL_BG, HUD_PANEL_BG_HOVER, paint_hud_card};
 
@@ -22,7 +22,7 @@ pub(crate) fn paint_swipe_curtain(
     painter: &egui::Painter,
     viewport_rect: egui::Rect,
     divider_x: f32,
-    layers: &[LayerSummary],
+    layers: &[LayerListEntry],
     sides: (Option<LayerId>, Option<LayerId>),
     hovered_or_dragging: bool,
 ) {
@@ -105,7 +105,7 @@ fn truncate_badge_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_swipe_layer_label(layer: &LayerSummary) -> String {
+fn format_swipe_layer_label(layer: &LayerListEntry) -> String {
     if layer.visible {
         layer.name.clone()
     } else {
@@ -113,7 +113,7 @@ fn format_swipe_layer_label(layer: &LayerSummary) -> String {
     }
 }
 
-fn format_swipe_side_label(selected: Option<LayerId>, layers: &[LayerSummary]) -> String {
+fn format_swipe_side_label(selected: Option<LayerId>, layers: &[LayerListEntry]) -> String {
     selected
         .and_then(|target| layers.iter().find(|l| l.id == target))
         .map_or_else(|| "Basemap".to_owned(), format_swipe_layer_label)
@@ -124,7 +124,7 @@ fn show_swipe_side_combo(
     id_salt: &str,
     width: f32,
     selected: Option<LayerId>,
-    layers: &[LayerSummary],
+    layers: &[LayerListEntry],
     on_select: impl FnOnce(Option<LayerId>) -> SwipeHudAction,
 ) -> Option<SwipeHudAction> {
     let mut action = None;
@@ -163,7 +163,7 @@ fn show_swipe_side_combo(
 pub(crate) fn show_swipe_controls(
     ctx: &egui::Context,
     viewport_rect: egui::Rect,
-    layers: &[LayerSummary],
+    layers: &[LayerListEntry],
     left_layer: Option<LayerId>,
     right_layer: Option<LayerId>,
 ) -> (Option<SwipeHudAction>, egui::Rect) {

@@ -6,8 +6,8 @@ mod swipe;
 
 use eframe::egui;
 
+use crate::colormap::ColorbarInfo;
 use crate::format::{self, compute_scale_bar};
-use crate::layers::ColorbarInfo;
 use crate::ui::widgets::paint_colormap_ramp;
 
 pub(crate) use swipe::{SwipeHudAction, paint_swipe_curtain, show_swipe_controls};

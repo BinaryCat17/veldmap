@@ -104,18 +104,126 @@ pub enum BudgetError {
     Cancelled,
 }
 
-#[derive(Default)]
-struct TrackerState {
+/// Opaque FIFO queue ticket issued by [`FifoByteLedger::enqueue_waiter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitTicket(u64);
+
+/// Runtime-agnostic FIFO ticketed byte-reservation ledger enforcing
+/// `active_bytes <= cap_bytes` without starving large waiters behind smaller
+/// concurrent requests.
+///
+/// Sync ([`DecodeBudgetTracker`]) and async (`PrefetchBudget` in `veldmap-net`)
+/// trackers wrap this ledger in their own `Mutex` + wakeup primitive (`Condvar`
+/// or `tokio::sync::Notify`) so fairness and wake-up rules stay identical.
+pub struct FifoByteLedger {
+    cap_bytes: u64,
     active_bytes: u64,
     #[cfg(any(test, feature = "test-support"))]
     peak_bytes: u64,
     next_ticket: u64,
-    waiters: VecDeque<u64>,
+    waiters: VecDeque<WaitTicket>,
+}
+
+impl FifoByteLedger {
+    /// Create a new ledger capped at `cap_bytes`.
+    pub const fn new(cap_bytes: u64) -> Self {
+        Self {
+            cap_bytes,
+            active_bytes: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            peak_bytes: 0,
+            next_ticket: 0,
+            waiters: VecDeque::new(),
+        }
+    }
+
+    /// Configured capacity ceiling in bytes.
+    pub const fn cap_bytes(&self) -> u64 {
+        self.cap_bytes
+    }
+
+    /// Currently reserved active bytes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn active_bytes(&self) -> u64 {
+        self.active_bytes
+    }
+
+    /// High-water mark of `active_bytes` observed over the ledger's lifetime.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn peak_bytes(&self) -> u64 {
+        self.peak_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_waiters(&self) -> bool {
+        !self.waiters.is_empty()
+    }
+
+    fn record_grant(&mut self, bytes: u64) {
+        self.active_bytes += bytes;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.peak_bytes = self.peak_bytes.max(self.active_bytes);
+        }
+    }
+
+    /// Attempt to reserve `bytes` immediately when no waiters are queued ahead
+    /// and sufficient headroom is available.
+    pub fn try_acquire_now(&mut self, bytes: u64) -> bool {
+        if !self.waiters.is_empty() || bytes > self.cap_bytes.saturating_sub(self.active_bytes) {
+            return false;
+        }
+        self.record_grant(bytes);
+        true
+    }
+
+    /// Enqueue a FIFO waiter ticket at the tail of the queue.
+    pub fn enqueue_waiter(&mut self) -> WaitTicket {
+        let ticket = WaitTicket(self.next_ticket);
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.waiters.push_back(ticket);
+        ticket
+    }
+
+    /// Attempt to claim `bytes` for `ticket` when it is at the queue head and
+    /// fits within remaining capacity. Returns `Some(should_wake_next)` on
+    /// grant, or `None` while still waiting.
+    pub fn try_acquire_ticket(&mut self, ticket: WaitTicket, bytes: u64) -> Option<bool> {
+        if self.waiters.front() == Some(&ticket)
+            && bytes <= self.cap_bytes.saturating_sub(self.active_bytes)
+        {
+            self.waiters.pop_front();
+            self.record_grant(bytes);
+            Some(!self.waiters.is_empty())
+        } else {
+            None
+        }
+    }
+
+    /// Remove a cancelled/dropped waiter `ticket`. Returns `true` when the
+    /// removed ticket was the queue head and additional waiters remain (meaning
+    /// the caller should wake waiting tasks outside the lock).
+    pub fn cancel_waiter(&mut self, ticket: WaitTicket) -> bool {
+        let removed_head = if let Some(pos) = self.waiters.iter().position(|&t| t == ticket) {
+            self.waiters.remove(pos);
+            pos == 0
+        } else {
+            false
+        };
+        removed_head && !self.waiters.is_empty()
+    }
+
+    /// Release `bytes` previously reserved from this ledger. Returns `true`
+    /// when waiters are queued and should be woken outside the lock.
+    pub fn release(&mut self, bytes: u64) -> bool {
+        self.active_bytes = self.active_bytes.saturating_sub(bytes);
+        !self.waiters.is_empty()
+    }
 }
 
 struct WaiterGuard<'a> {
     inner: &'a TrackerInner,
-    ticket: Option<u64>,
+    ticket: Option<WaitTicket>,
 }
 
 impl Drop for WaiterGuard<'_> {
@@ -123,19 +231,16 @@ impl Drop for WaiterGuard<'_> {
         let Some(ticket) = self.ticket.take() else {
             return;
         };
-        let mut state = lock_unpoisoned(&self.inner.state);
-        if let Some(pos) = state.waiters.iter().position(|&t| t == ticket) {
-            state.waiters.remove(pos);
-            if !state.waiters.is_empty() {
-                self.inner.cvar.notify_all();
-            }
+        let wake = lock_unpoisoned(&self.inner.state).cancel_waiter(ticket);
+        if wake {
+            self.inner.cvar.notify_all();
         }
     }
 }
 
 struct TrackerInner {
     cap_bytes: u64,
-    state: Mutex<TrackerState>,
+    state: Mutex<FifoByteLedger>,
     cvar: Condvar,
 }
 
@@ -152,7 +257,7 @@ impl DecodeBudgetTracker {
         Self {
             inner: Arc::new(TrackerInner {
                 cap_bytes,
-                state: Mutex::new(TrackerState::default()),
+                state: Mutex::new(FifoByteLedger::new(cap_bytes)),
                 cvar: Condvar::new(),
             }),
         }
@@ -161,13 +266,13 @@ impl DecodeBudgetTracker {
     /// Currently reserved active working bytes.
     #[cfg(any(test, feature = "test-support"))]
     pub fn active_bytes(&self) -> u64 {
-        lock_unpoisoned(&self.inner.state).active_bytes
+        lock_unpoisoned(&self.inner.state).active_bytes()
     }
 
     /// High-water mark of `active_bytes` observed over the tracker's lifetime.
     #[cfg(any(test, feature = "test-support"))]
     pub fn peak_bytes(&self) -> u64 {
-        lock_unpoisoned(&self.inner.state).peak_bytes
+        lock_unpoisoned(&self.inner.state).peak_bytes()
     }
 
     fn check_cap(&self, bytes: u64) -> Result<(), BudgetError> {
@@ -181,12 +286,7 @@ impl DecodeBudgetTracker {
         Ok(())
     }
 
-    fn grant_lease(&self, state: &mut TrackerState, bytes: u64) -> BudgetLease {
-        state.active_bytes += bytes;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            state.peak_bytes = state.peak_bytes.max(state.active_bytes);
-        }
+    fn make_lease(&self, bytes: u64) -> BudgetLease {
         BudgetLease {
             inner: Arc::clone(&self.inner),
             bytes,
@@ -194,13 +294,8 @@ impl DecodeBudgetTracker {
     }
 
     fn try_reserve_unchecked(&self, bytes: u64) -> Option<BudgetLease> {
-        let mut state = lock_unpoisoned(&self.inner.state);
-        if !state.waiters.is_empty()
-            || bytes > self.inner.cap_bytes.saturating_sub(state.active_bytes)
-        {
-            return None;
-        }
-        Some(self.grant_lease(&mut state, bytes))
+        let granted = lock_unpoisoned(&self.inner.state).try_acquire_now(bytes);
+        granted.then(|| self.make_lease(bytes))
     }
 
     /// Attempt to reserve `bytes` immediately without blocking.
@@ -247,28 +342,24 @@ impl DecodeBudgetTracker {
         if cancel.is_cancelled() {
             return Err(BudgetError::Cancelled);
         }
-        let ticket = state.next_ticket;
-        state.next_ticket = state.next_ticket.wrapping_add(1);
-        state.waiters.push_back(ticket);
+        let ticket = state.enqueue_waiter();
         waiter_guard.ticket = Some(ticket);
 
-        loop {
+        let wake_next = loop {
             if cancel.is_cancelled() {
                 return Err(BudgetError::Cancelled);
             }
-            if state.waiters.front() == Some(&ticket)
-                && bytes <= self.inner.cap_bytes.saturating_sub(state.active_bytes)
-            {
-                state.waiters.pop_front();
+            if let Some(wake_next) = state.try_acquire_ticket(ticket, bytes) {
                 waiter_guard.ticket = None;
-                let lease = self.grant_lease(&mut state, bytes);
-                if !state.waiters.is_empty() {
-                    self.inner.cvar.notify_all();
-                }
-                return Ok(lease);
+                break wake_next;
             }
             state = crate::sync::wait_unpoisoned(&self.inner.cvar, state);
+        };
+        drop(state);
+        if wake_next {
+            self.inner.cvar.notify_all();
         }
+        Ok(self.make_lease(bytes))
     }
 }
 
@@ -289,9 +380,10 @@ impl BudgetLease {
 
 impl Drop for BudgetLease {
     fn drop(&mut self) {
-        let mut state = lock_unpoisoned(&self.inner.state);
-        state.active_bytes = state.active_bytes.saturating_sub(self.bytes);
-        self.inner.cvar.notify_all();
+        let wake = lock_unpoisoned(&self.inner.state).release(self.bytes);
+        if wake {
+            self.inner.cvar.notify_all();
+        }
     }
 }
 

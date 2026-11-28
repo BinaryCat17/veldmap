@@ -10,12 +10,11 @@ use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
-use crate::clamp_opacity;
+use crate::{clamp_opacity, clamp_unit_ratio};
 
-#[cfg(test)]
-pub(crate) use super::layers::SavedLocalRasterEntry;
 pub(crate) use super::layers::{
-    SavedBandAssetSource, SavedLayerEntry, SavedTimelineEntry, SavedTimelineEpochSource,
+    SavedBandAssetSource, SavedBandMathEntry, SavedLayerEntry, SavedLocalRasterEntry,
+    SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpochSource,
 };
 use super::layers::{default_one_f32, default_true};
 
@@ -85,11 +84,7 @@ impl Default for SavedSwipeState {
 
 impl SavedSwipeState {
     pub(super) fn normalize(&mut self, layer_count: usize) -> bool {
-        if !self.split_t.is_finite() {
-            self.split_t = 0.5;
-        } else {
-            self.split_t = self.split_t.clamp(0.0, 1.0);
-        }
+        self.split_t = clamp_unit_ratio(self.split_t);
         if self.left_layer_index.is_some_and(|i| i >= layer_count) {
             self.left_layer_index = None;
         }

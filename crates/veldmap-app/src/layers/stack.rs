@@ -6,11 +6,11 @@ use std::collections::HashSet;
 use veldmap_core::geo::CullFrustum;
 use veldmap_core::tile::{SourceId, StreamKey, TileKey};
 
+use crate::colormap::ColorbarInfo;
 use crate::render::ScratchDemand;
 
 use super::LayerId;
 pub(super) use super::layer::OverlayLayer;
-use super::style::ColorbarInfo;
 
 /// Ordered collection of draped raster overlays in painter's order.
 #[derive(Default)]

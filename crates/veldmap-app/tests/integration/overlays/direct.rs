@@ -286,8 +286,8 @@ fn overlay_compositing_respects_painter_order_opacity_nodata_and_ancestor_uv_rec
         DrawOverlayTrack::Display,
         tex_bot,
     );
-    if let DrawOverlayContent::Direct { patches, .. } = &mut bot_layer.content {
-        patches[0].uv_rect = [0.5, 0.0, 0.5, 1.0];
+    if let DrawOverlayContent::Direct { warp, .. } = &mut bot_layer.content {
+        warp.patches[0].uv_rect = [0.5, 0.0, 0.5, 1.0];
     }
     snap.overlays.push(bot_layer);
 

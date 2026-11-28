@@ -214,7 +214,7 @@ fn multi_band_format_gutter_and_encoding_never_alias() {
     let source = "sentinel2-s36uvb";
     let base = TileKey {
         source: veldmap_core::tile::SourceId::from_stable_key(source),
-        band: BandKey::from_name("B04"),
+        band: BandKey::Index(3),
         scheme: TileScheme::RasterPyramid { max_level: 4 },
         format: PixelFormat::R32Float,
         gutter: 0,
@@ -227,14 +227,14 @@ fn multi_band_format_gutter_and_encoding_never_alias() {
     let k_b08 = DiskTileKey::from_tile_key(
         source,
         &TileKey {
-            band: BandKey::from_name("B08"),
+            band: BandKey::Index(7),
             ..base
         },
     );
     let k_scl = DiskTileKey::from_tile_key(
         source,
         &TileKey {
-            band: BandKey::from_name("SCL"),
+            band: BandKey::Index(11),
             format: PixelFormat::R8Uint,
             ..base
         },

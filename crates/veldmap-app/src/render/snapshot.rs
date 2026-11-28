@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use veldmap_core::geo::{Camera, Frame, VectorMesh};
-use veldmap_core::tile::{QuadTileId, QuadtreeConfig, SourceId, TileKey, VisibleTile, traverse};
+use veldmap_core::tile::{
+    PixelFormat, QuadTileId, QuadtreeConfig, SourceId, TileKey, VisibleTile, traverse,
+};
 
 use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, ColormapId};
@@ -75,6 +77,45 @@ pub struct DrawOverlayPatch {
     pub texture: Arc<GpuTile>,
 }
 
+/// Owned warp-mesh geometry descriptor and visible patch list shared across
+/// direct overlays, `BandMath` float scratch bands, `SCL` mask scratch passes,
+/// and direct Display RGB cross-fade epochs.
+#[derive(Clone, Debug)]
+pub struct WarpPatchSet {
+    pub frame: Arc<Frame>,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub segments: u32,
+    pub patches: Vec<DrawOverlayPatch>,
+}
+
+impl WarpPatchSet {
+    pub(super) fn as_ref(&self) -> WarpPatchSetRef<'_> {
+        WarpPatchSetRef {
+            frame: &self.frame,
+            image_width: self.image_width,
+            image_height: self.image_height,
+            segments: self.segments,
+            patches: &self.patches,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.patches.is_empty()
+    }
+}
+
+/// Borrowed view of [`WarpPatchSet`] shared across warp-mesh caching and
+/// projected-AABB scissor calculations.
+#[derive(Clone, Copy)]
+pub(super) struct WarpPatchSetRef<'a> {
+    pub(super) frame: &'a Frame,
+    pub(super) image_width: u32,
+    pub(super) image_height: u32,
+    pub(super) segments: u32,
+    pub(super) patches: &'a [DrawOverlayPatch],
+}
+
 /// Per-layer rendering track configuration for [`DrawOverlayLayer`].
 #[derive(Clone, Debug)]
 pub enum DrawOverlayTrack {
@@ -103,80 +144,33 @@ pub enum DrawOverlayTrack {
 }
 
 /// Single float input band rasterized into a viewport-sized `R32Float` scratch
-/// target for [`DrawBandMathLayer`].
+/// target for [`DrawBandEpoch`] / [`DrawBandMathLayer`].
 #[derive(Clone, Debug)]
 pub struct DrawScratchBand {
-    pub frame: Arc<Frame>,
-    pub image_width: u32,
-    pub image_height: u32,
-    pub segments: u32,
+    pub warp: WarpPatchSet,
     pub scale: f32,
     pub offset: f32,
-    pub patches: Vec<DrawOverlayPatch>,
-}
-
-/// Optional discrete `R8Uint` QA / `SCL` mask rasterized nearest-neighbor into
-/// the viewport-sized `R8Uint` scratch target for [`DrawBandMathLayer`].
-#[derive(Clone, Debug)]
-pub struct DrawScratchMask {
-    pub frame: Arc<Frame>,
-    pub image_width: u32,
-    pub image_height: u32,
-    pub segments: u32,
-    pub nodata_value: Option<u32>,
-    pub patches: Vec<DrawOverlayPatch>,
-}
-
-/// Borrowed view of the warp-mesh geometry and patch list shared across direct
-/// overlays, `BandMath` float scratch bands, and `SCL` mask scratch passes.
-#[derive(Clone, Copy)]
-pub(super) struct WarpPatchSetRef<'a> {
-    pub(super) frame: &'a Frame,
-    pub(super) image_width: u32,
-    pub(super) image_height: u32,
-    pub(super) segments: u32,
-    pub(super) patches: &'a [DrawOverlayPatch],
 }
 
 impl DrawScratchBand {
     pub(super) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
-        WarpPatchSetRef {
-            frame: &self.frame,
-            image_width: self.image_width,
-            image_height: self.image_height,
-            segments: self.segments,
-            patches: &self.patches,
-        }
+        self.warp.as_ref()
     }
+}
+
+/// Optional discrete `R8Uint` QA / `SCL` mask rasterized nearest-neighbor into
+/// the viewport-sized `R8Uint` scratch target for [`DrawBandEpoch`] /
+/// [`DrawBandMathLayer`].
+#[derive(Clone, Debug)]
+pub struct DrawScratchMask {
+    pub warp: WarpPatchSet,
+    pub nodata_value: Option<u32>,
 }
 
 impl DrawScratchMask {
     pub(super) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
-        WarpPatchSetRef {
-            frame: &self.frame,
-            image_width: self.image_width,
-            image_height: self.image_height,
-            segments: self.segments,
-            patches: &self.patches,
-        }
+        self.warp.as_ref()
     }
-}
-
-/// Multi-band screen-space float band-math & RGB composite draw payload.
-#[derive(Clone, Debug)]
-pub struct DrawBandMathLayer {
-    pub formula: BandMathFormula,
-    pub colormap: ColormapId,
-    pub invert_colormap: bool,
-    pub stretch_min: f32,
-    pub stretch_max: f32,
-    pub rgb_min: [f32; 3],
-    pub rgb_max: [f32; 3],
-    pub rgb_gamma: f32,
-    pub scl_mask_enabled: bool,
-    pub scl_mask_bits: u32,
-    pub bands: Vec<DrawScratchBand>,
-    pub scl: Option<DrawScratchMask>,
 }
 
 fn frames_share_exact_grid(a: &Arc<Frame>, b: &Arc<Frame>) -> bool {
@@ -210,72 +204,31 @@ pub(super) fn can_bands_use_mrt(bands: &[DrawScratchBand]) -> bool {
     if bands.len() < 2 || bands.len() > 4 {
         return false;
     }
-    let first = &bands[0];
+    let first = &bands[0].warp;
     if first.patches.is_empty()
         || !first
             .patches
             .iter()
-            .all(|p| p.texture.format == veldmap_core::tile::PixelFormat::R32Float)
+            .all(|p| p.texture.format == PixelFormat::R32Float)
     {
         return false;
     }
     bands[1..].iter().all(|band| {
-        first.image_width == band.image_width
-            && first.image_height == band.image_height
-            && first.segments == band.segments
-            && first.patches.len() == band.patches.len()
-            && frames_share_exact_grid(&first.frame, &band.frame)
-            && first.patches.iter().zip(&band.patches).all(|(p0, p1)| {
-                p0.cell_rect == p1.cell_rect
-                    && p1.texture.format == veldmap_core::tile::PixelFormat::R32Float
+        let bw = &band.warp;
+        first.image_width == bw.image_width
+            && first.image_height == bw.image_height
+            && first.segments == bw.segments
+            && first.patches.len() == bw.patches.len()
+            && frames_share_exact_grid(&first.frame, &bw.frame)
+            && first.patches.iter().zip(&bw.patches).all(|(p0, p1)| {
+                p0.cell_rect == p1.cell_rect && p1.texture.format == PixelFormat::R32Float
             })
     })
 }
 
-impl DrawBandMathLayer {
-    /// Active input bands consumed by `self.formula`.
-    pub(super) fn active_bands(&self) -> &[DrawScratchBand] {
-        let n = self.formula.required_bands().min(self.bands.len());
-        &self.bands[..n]
-    }
-
-    /// Return whether all active float bands share one geodetic grid, image
-    /// dimensions, subdivision density, `R32Float` tile format, and identical
-    /// patch `cell_rect` list so they can be rasterized in a single MRT render
-    /// pass (`2..=4` `R32Float` attachments, fitting `downlevel_defaults()`
-    /// `max_color_attachments = 4`).
-    pub fn can_use_mrt(&self) -> bool {
-        self.bands.len() >= self.formula.required_bands() && can_bands_use_mrt(self.active_bands())
-    }
-
-    /// Iterate over active warp-mesh patch sets needed for this layer (band 0
-    /// only when `mrt` is `true`, otherwise all active float bands, followed by
-    /// the `SCL` mask when enabled).
-    pub(super) fn active_warp_patch_sets(
-        &self,
-        mrt: bool,
-    ) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
-        let active = self.active_bands();
-        let band_limit = if mrt {
-            1.min(active.len())
-        } else {
-            active.len()
-        };
-        let bands = active
-            .iter()
-            .take(band_limit)
-            .map(DrawScratchBand::warp_patch_set);
-        let mask = self
-            .scl
-            .as_ref()
-            .filter(|_| self.scl_mask_enabled)
-            .map(DrawScratchMask::warp_patch_set);
-        bands.chain(mask)
-    }
-}
-
-/// One epoch's float bands (`1..=3` `R32Float`) and optional `R8Uint` `SCL`
-/// mask inside a dual-epoch scalar diff or RGB cross-fade draw payload.
+/// One epoch's float bands (`1..=4` `R32Float`) and optional `R8Uint` `SCL`
+/// mask shared by [`DrawBandMathLayer`], [`DrawTemporalDiffLayer`], and
+/// [`DrawTemporalCrossFadeSource::BandMathRgb`].
 #[derive(Clone, Debug)]
 pub struct DrawBandEpoch {
     pub bands: Vec<DrawScratchBand>,
@@ -283,8 +236,21 @@ pub struct DrawBandEpoch {
 }
 
 impl DrawBandEpoch {
+    pub(super) fn has_bands(&self, band_count: usize) -> bool {
+        self.bands.len() >= band_count
+    }
+
+    pub(super) fn has_active_scl(&self, scl_mask_enabled: bool) -> bool {
+        scl_mask_enabled && self.scl.as_ref().is_some_and(|m| !m.warp.is_empty())
+    }
+
+    /// Return whether the first `band_count` float bands share one geodetic
+    /// grid, image dimensions, subdivision density, `R32Float` tile format,
+    /// and identical patch `cell_rect` list so they can be rasterized in a
+    /// single MRT render pass (`2..=4` `R32Float` attachments, fitting
+    /// `downlevel_defaults()` `max_color_attachments = 4`).
     pub fn can_use_mrt_for(&self, band_count: usize) -> bool {
-        self.bands.len() >= band_count && can_bands_use_mrt(&self.bands[..band_count])
+        self.has_bands(band_count) && can_bands_use_mrt(&self.bands[..band_count])
     }
 
     pub(super) fn active_warp_patch_sets_for(
@@ -312,28 +278,58 @@ impl DrawBandEpoch {
     }
 }
 
-/// One epoch's direct `Rgba8UnormSrgb` warp patches inside a dual-epoch Display
-/// RGB cross-fade layer.
+/// Multi-band screen-space float band-math & RGB composite draw payload.
 #[derive(Clone, Debug)]
-pub struct DrawDisplayEpoch {
-    pub frame: Arc<Frame>,
-    pub image_width: u32,
-    pub image_height: u32,
-    pub segments: u32,
-    pub patches: Vec<DrawOverlayPatch>,
+pub struct DrawBandMathLayer {
+    pub formula: BandMathFormula,
+    pub colormap: ColormapId,
+    pub invert_colormap: bool,
+    pub stretch_min: f32,
+    pub stretch_max: f32,
+    pub rgb_min: [f32; 3],
+    pub rgb_max: [f32; 3],
+    pub rgb_gamma: f32,
+    pub scl_mask_enabled: bool,
+    pub scl_mask_bits: u32,
+    pub epoch: DrawBandEpoch,
 }
 
-impl DrawDisplayEpoch {
-    pub(super) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
-        WarpPatchSetRef {
-            frame: &self.frame,
-            image_width: self.image_width,
-            image_height: self.image_height,
-            segments: self.segments,
-            patches: &self.patches,
-        }
+impl DrawBandMathLayer {
+    /// Return whether `self.epoch` holds all bands required by `self.formula`.
+    pub(super) fn is_ready(&self) -> bool {
+        self.epoch.has_bands(self.formula.required_bands())
+    }
+
+    /// Active input bands consumed by `self.formula`.
+    pub(super) fn active_bands(&self) -> &[DrawScratchBand] {
+        let n = self.formula.required_bands().min(self.epoch.bands.len());
+        &self.epoch.bands[..n]
+    }
+
+    /// Return whether all active float bands can be rasterized in a single MRT
+    /// render pass.
+    pub fn can_use_mrt(&self) -> bool {
+        self.epoch.can_use_mrt_for(self.formula.required_bands())
+    }
+
+    /// Iterate over active warp-mesh patch sets needed for this layer (band 0
+    /// only when `mrt` is `true`, otherwise all active float bands, followed by
+    /// the `SCL` mask when enabled).
+    pub(super) fn active_warp_patch_sets(
+        &self,
+        mrt: bool,
+    ) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
+        self.epoch.active_warp_patch_sets_for(
+            self.formula.required_bands(),
+            mrt,
+            self.scl_mask_enabled,
+        )
     }
 }
+
+/// One epoch's direct `Rgba8UnormSrgb` warp patches inside a dual-epoch Display
+/// RGB cross-fade layer.
+pub type DrawDisplayEpoch = WarpPatchSet;
 
 /// Dual-epoch scalar temporal difference draw payload (`formula(B, mask_B) -
 /// formula(A, mask_A)`), supporting `N = 1` single-band scientific/SAR
@@ -362,6 +358,13 @@ impl DrawTemporalDiffLayer {
         self.formula
             .map_or(1, BandMathFormula::required_bands)
             .clamp(1, 2)
+    }
+
+    /// Return whether the formula is scalar and both epochs provide the
+    /// required number of input bands.
+    pub(super) fn is_ready(&self) -> bool {
+        let n = self.required_input_bands();
+        self.is_valid_scalar() && self.epoch_a.has_bands(n) && self.epoch_b.has_bands(n)
     }
 
     pub(super) fn shader_mode(&self) -> CompositeShaderMode {
@@ -407,11 +410,7 @@ pub struct DrawTemporalCrossFadeLayer {
 pub enum DrawOverlayContent {
     Direct {
         track: DrawOverlayTrack,
-        frame: Arc<Frame>,
-        image_width: u32,
-        image_height: u32,
-        segments: u32,
-        patches: Vec<DrawOverlayPatch>,
+        warp: WarpPatchSet,
     },
     BandMath(Box<DrawBandMathLayer>),
     TemporalDiff(Box<DrawTemporalDiffLayer>),
@@ -421,20 +420,7 @@ pub enum DrawOverlayContent {
 impl DrawOverlayContent {
     pub(super) fn direct_warp_patch_set(&self) -> Option<WarpPatchSetRef<'_>> {
         match self {
-            Self::Direct {
-                frame,
-                image_width,
-                image_height,
-                segments,
-                patches,
-                ..
-            } => Some(WarpPatchSetRef {
-                frame,
-                image_width: *image_width,
-                image_height: *image_height,
-                segments: *segments,
-                patches,
-            }),
+            Self::Direct { warp, .. } => Some(warp.as_ref()),
             Self::BandMath(_) | Self::TemporalDiff(_) | Self::TemporalCrossFade(_) => None,
         }
     }
@@ -460,40 +446,22 @@ impl DrawOverlayLayer {
         match &self.content {
             DrawOverlayContent::Direct { .. } => ScratchDemand::NONE,
             DrawOverlayContent::BandMath(bm) => {
-                let req = bm.formula.required_bands();
-                if bm.bands.len() < req {
+                if !bm.is_ready() {
                     return ScratchDemand::NONE;
                 }
-                let float_bands = req.min(4);
-                let needs_u8_mask = bm
-                    .scl
-                    .as_ref()
-                    .is_some_and(|m| bm.scl_mask_enabled && !m.patches.is_empty());
                 ScratchDemand {
-                    float_bands,
-                    needs_u8_mask,
+                    float_bands: bm.formula.required_bands().min(4),
+                    needs_u8_mask: bm.epoch.has_active_scl(bm.scl_mask_enabled),
                     rgba_targets: 0,
                 }
             }
             DrawOverlayContent::TemporalDiff(diff) => {
-                if !diff.is_valid_scalar() {
+                if !diff.is_ready() {
                     return ScratchDemand::NONE;
                 }
                 let n = diff.required_input_bands();
-                if diff.epoch_a.bands.len() < n || diff.epoch_b.bands.len() < n {
-                    return ScratchDemand::NONE;
-                }
-                let needs_u8_mask = diff.scl_mask_enabled
-                    && (diff
-                        .epoch_a
-                        .scl
-                        .as_ref()
-                        .is_some_and(|m| !m.patches.is_empty())
-                        || diff
-                            .epoch_b
-                            .scl
-                            .as_ref()
-                            .is_some_and(|m| !m.patches.is_empty()));
+                let needs_u8_mask = diff.epoch_a.has_active_scl(diff.scl_mask_enabled)
+                    || diff.epoch_b.has_active_scl(diff.scl_mask_enabled);
                 ScratchDemand {
                     float_bands: (n + 1).min(4),
                     needs_u8_mask,
@@ -507,12 +475,11 @@ impl DrawOverlayLayer {
                     epoch_b,
                     ..
                 } => {
-                    if epoch_a.bands.len() < 3 && epoch_b.bands.len() < 3 {
+                    if !epoch_a.has_bands(3) && !epoch_b.has_bands(3) {
                         return ScratchDemand::NONE;
                     }
-                    let needs_u8_mask = *scl_mask_enabled
-                        && (epoch_a.scl.as_ref().is_some_and(|m| !m.patches.is_empty())
-                            || epoch_b.scl.as_ref().is_some_and(|m| !m.patches.is_empty()));
+                    let needs_u8_mask = epoch_a.has_active_scl(*scl_mask_enabled)
+                        || epoch_b.has_active_scl(*scl_mask_enabled);
                     ScratchDemand {
                         float_bands: 3,
                         needs_u8_mask,
@@ -520,7 +487,7 @@ impl DrawOverlayLayer {
                     }
                 }
                 DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
-                    if epoch_a.patches.is_empty() && epoch_b.patches.is_empty() {
+                    if epoch_a.is_empty() && epoch_b.is_empty() {
                         return ScratchDemand::NONE;
                     }
                     ScratchDemand {

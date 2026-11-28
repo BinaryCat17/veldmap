@@ -211,37 +211,25 @@ impl IfdDirectory {
         let order = self.byte_order();
         let mut out = Vec::with_capacity(count);
         match field_type {
-            1 => out.extend(bytes.iter().take(count).map(|&b| f64::from(b))),
+            1 | 3 | 4 | 13 | 16 | 18 => {
+                for_each_unsigned_value(order, field_type, bytes, count, |v| {
+                    out.push(v as f64);
+                    Ok(())
+                })
+                .ok()?;
+            }
             6 => out.extend(bytes.iter().take(count).map(|&b| f64::from(b as i8))),
-            3 => out.extend(
-                bytes
-                    .chunks_exact(2)
-                    .take(count)
-                    .map(|c| f64::from(order.read_u16(c))),
-            ),
             8 => out.extend(
                 bytes
                     .chunks_exact(2)
                     .take(count)
                     .map(|c| f64::from(order.read_i16(c))),
             ),
-            4 | 13 => out.extend(
-                bytes
-                    .chunks_exact(4)
-                    .take(count)
-                    .map(|c| f64::from(order.read_u32(c))),
-            ),
             9 => out.extend(
                 bytes
                     .chunks_exact(4)
                     .take(count)
                     .map(|c| f64::from(order.read_i32(c))),
-            ),
-            16 | 18 => out.extend(
-                bytes
-                    .chunks_exact(8)
-                    .take(count)
-                    .map(|c| order.read_u64(c) as f64),
             ),
             17 => out.extend(
                 bytes
@@ -253,18 +241,20 @@ impl IfdDirectory {
                 for c in bytes.chunks_exact(8).take(count) {
                     let n = order.read_u32(&c[0..4]);
                     let d = order.read_u32(&c[4..8]);
-                    if d != 0 {
-                        out.push(f64::from(n) / f64::from(d));
+                    if d == 0 {
+                        return None;
                     }
+                    out.push(f64::from(n) / f64::from(d));
                 }
             }
             10 => {
                 for c in bytes.chunks_exact(8).take(count) {
                     let n = order.read_i32(&c[0..4]);
                     let d = order.read_i32(&c[4..8]);
-                    if d != 0 {
-                        out.push(f64::from(n) / f64::from(d));
+                    if d == 0 {
+                        return None;
                     }
+                    out.push(f64::from(n) / f64::from(d));
                 }
             }
             11 => out.extend(

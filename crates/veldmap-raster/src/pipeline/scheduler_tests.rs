@@ -119,7 +119,7 @@ fn pointwise_runs_concurrently_while_pass_is_single_per_stream_key() {
     // `pass_a` without touching the active pass's flight entries or sibling
     // band streams sharing the same `SourceId`.
     let mut sibling_band_meta = meta_a.clone();
-    sibling_band_meta.spec.band = veldmap_core::tile::BandKey::from_name("B08");
+    sibling_band_meta.spec.band = veldmap_core::tile::BandKey::Index(7);
     let sibling_key = sibling_band_meta.tile_key(0, 0, 0);
     let sibling_admitted = sched.admit_pointwise(
         &sibling_band_meta,
@@ -190,15 +190,8 @@ fn multi_band_streams_under_same_source_schedule_and_forgive_independently() {
     let mut sched = TileScheduler::new();
     let root_cancel = CancelToken::new();
     let src = SourceId::new(42);
-    let b04 = sample_band_meta(
-        src,
-        BandKey::from_name("B04"),
-        PixelFormat::R32Float,
-        0,
-        1,
-        3,
-    );
-    let scl = sample_band_meta(src, BandKey::from_name("SCL"), PixelFormat::R8Uint, 0, 1, 3);
+    let b04 = sample_band_meta(src, BandKey::Index(3), PixelFormat::R32Float, 0, 1, 3);
+    let scl = sample_band_meta(src, BandKey::Index(11), PixelFormat::R8Uint, 0, 1, 3);
 
     let k_b04 = b04.tile_key(0, 0, 0);
     let k_scl = scl.tile_key(0, 0, 0);

@@ -5,9 +5,7 @@
 use eframe::egui;
 
 use crate::format;
-use crate::layers::{
-    BandMathAssetOpenSpec, LayerId, OverlayEdit, RemoteBandMathRequest, RemoteCogRequest,
-};
+use crate::layers::{LayerId, OverlayEdit};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
 use crate::storage::session::SavedCameraPose;
@@ -250,32 +248,11 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 StacUiAction::StreamCog(spec) => {
-                    let raw_url = spec.url.into_inner();
-                    let persisted_auth = self
+                    let req = self
                         .scene
                         .stac()
-                        .effective_persisted_auth_mode(spec.auth_mode);
-                    let (final_url, headers) = self.scene.stac().resolve_cog_auth(
-                        &raw_url,
-                        spec.auth_mode,
-                        &self.storage.settings().stac,
-                    );
-                    if let Err(err) = self.scene.begin_open_remote_cog(RemoteCogRequest {
-                        url: final_url,
-                        title: spec.title,
-                        auth_mode: persisted_auth,
-                        extra_headers: headers,
-                        external_bands: spec.external_bands,
-                        is_scl: spec.is_scl,
-                        stac_item_href: spec.stac_item_href,
-                        asset_key: spec.asset_key,
-                        refresh_policy: None,
-                        visible: true,
-                        opacity: 1.0,
-                        style: None,
-                        fly_to: true,
-                        restore_id: None,
-                    }) {
+                        .build_cog_request(spec, &self.storage.settings().stac);
+                    if let Err(err) = self.scene.begin_open_remote_cog(req) {
                         self.scene.mutate_stac(|s| s.set_error(err));
                     } else {
                         self.scene.mutate_stac(StacSession::clear_error);
@@ -289,43 +266,15 @@ impl VeldmapApp {
                     bands,
                     scl,
                 } => {
-                    let stac_settings = &self.storage.settings().stac;
-                    let persisted_auth = self.scene.stac().effective_persisted_auth_mode(auth_mode);
-                    let resolve_asset = |asset: crate::stac::StacRecipeAssetView| {
-                        let raw_url = asset.href.into_inner();
-                        let (final_url, extra_headers) =
-                            self.scene
-                                .stac()
-                                .resolve_cog_auth(&raw_url, auth_mode, stac_settings);
-                        BandMathAssetOpenSpec::Remote {
-                            label: asset.label,
-                            url: final_url,
-                            auth_mode: persisted_auth,
-                            extra_headers,
-                            external_bands: asset.external_bands,
-                            stac_item_href: asset.stac_item_href,
-                            asset_key: asset.asset_key,
-                            refresh_policy: None,
-                            band_index: 0,
-                        }
-                    };
-                    let resolved_bands: Vec<BandMathAssetOpenSpec> =
-                        bands.into_iter().map(resolve_asset).collect();
-                    let resolved_scl = scl.map(resolve_asset);
-                    if let Err(err) =
-                        self.scene
-                            .begin_open_remote_band_math(RemoteBandMathRequest {
-                                title,
-                                preset,
-                                bands: resolved_bands,
-                                scl: resolved_scl,
-                                visible: true,
-                                opacity: 1.0,
-                                style: None,
-                                fly_to: true,
-                                restore_id: None,
-                            })
-                    {
+                    let req = self.scene.stac().build_recipe_request(
+                        title,
+                        preset,
+                        auth_mode,
+                        bands,
+                        scl,
+                        &self.storage.settings().stac,
+                    );
+                    if let Err(err) = self.scene.begin_open_remote_band_math(req) {
                         self.scene.mutate_stac(|s| s.set_error(err));
                     } else {
                         self.scene.mutate_stac(StacSession::clear_error);

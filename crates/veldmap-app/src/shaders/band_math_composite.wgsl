@@ -27,10 +27,6 @@ struct BandMathCompositeUniform {
     diff_slot: u32,
 };
 
-struct PaletteUniform {
-    entries: array<vec4<f32>, 256>,
-};
-
 @group(0) @binding(0) var band0_tex: texture_2d<f32>;
 @group(0) @binding(1) var band1_tex: texture_2d<f32>;
 @group(0) @binding(2) var band2_tex: texture_2d<f32>;
@@ -192,11 +188,7 @@ fn fs_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32
         t = 1.0 - t;
     }
 
-    let scaled = t * 255.0;
-    let idx0 = min(u32(floor(scaled)), 255u);
-    let idx1 = min(idx0 + 1u, 255u);
-    let frac = scaled - f32(idx0);
-    let lut_color = mix(palette.entries[idx0], palette.entries[idx1], frac);
+    let lut_color = sample_palette_lut(t);
     let alpha = lut_color.a * opacity;
     if alpha <= 0.001 {
         discard;

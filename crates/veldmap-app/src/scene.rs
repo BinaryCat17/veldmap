@@ -41,12 +41,12 @@ use crate::vectors::{VectorEdit, VectorIoEvent, VectorLayerId, VectorManager, is
 /// dynamic viewport `OffscreenTarget` + Band Math scratch VRAM from the total
 /// GPU cache budget, ensuring 5K HiDPI viewports on 4–8 GiB hosts never starve
 /// `GpuTileCache` to `0`.
-pub(crate) const MIN_GPU_TILE_CACHE_FLOOR_BYTES: usize = 64 * 1024 * 1024;
+const MIN_GPU_TILE_CACHE_FLOOR_BYTES: usize = 64 * 1024 * 1024;
 
 /// Compute the effective `GpuTileCache` byte cap after accounting for dynamic
 /// viewport `OffscreenTarget` + active Band Math scratch target VRAM, subject
 /// to [`MIN_GPU_TILE_CACHE_FLOOR_BYTES`].
-pub(crate) fn effective_gpu_tile_cache_cap(
+fn effective_gpu_tile_cache_cap(
     total_vram_budget_bytes: usize,
     reserved_target_vram_bytes: usize,
 ) -> usize {
@@ -574,7 +574,8 @@ impl SceneState {
             self.purge_source_caches(evict);
         }
         if outcome.evict_polar_revs {
-            let is_stale_polar = crate::basemap::policy::is_harmonic_polar_key;
+            let basemap = &self.basemap;
+            let is_stale_polar = |k: &TileKey| basemap.is_stale_polar_key(k);
             self.gpu_tile_cache.remove_where(is_stale_polar);
             self.pending_uploads.clear_where(is_stale_polar);
         }
@@ -646,10 +647,7 @@ impl SceneState {
         let (polar_changed, evict_old_polar) = self.basemap.sync_polar_rim(&self.gpu_tile_cache);
         if evict_old_polar {
             let basemap = &self.basemap;
-            let is_unreachable_polar = |k: &TileKey| {
-                crate::basemap::policy::is_harmonic_polar_key(k)
-                    && !basemap.is_retained_polar_rev(k)
-            };
+            let is_unreachable_polar = |k: &TileKey| basemap.is_stale_polar_key(k);
             self.gpu_tile_cache.remove_where(is_unreachable_polar);
             self.pending_uploads.clear_where(is_unreachable_polar);
         }

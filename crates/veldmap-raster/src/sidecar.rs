@@ -4,8 +4,8 @@
 //! Decoders themselves remain pure [`veldmap_core::io::ByteSource`] consumers;
 //! callers load optional sidecars at the filesystem boundary and inject the
 //! resulting [`SidecarGeoref`] / [`GeoPlacement`] into
-//! [`crate::open_raster_with_options`], [`crate::PngSource::open`], or
-//! [`crate::JpegSource::open`].
+//! [`crate::open_raster_with_options`], [`crate::adapters::PngSource::open`], or
+//! [`crate::adapters::JpegSource::open`].
 
 use std::path::{Path, PathBuf};
 

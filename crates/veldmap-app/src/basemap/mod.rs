@@ -18,7 +18,7 @@ mod bundled;
 mod manager;
 mod polar_rim;
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) mod policy;
+mod policy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod policy;
 

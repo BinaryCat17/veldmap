@@ -19,7 +19,7 @@ use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAsse
 use super::band_math::{BandMathLayerData, BandMathStyle};
 use super::style::{LayerStyle, LayerStyleSpec, ScientificStyle, TrackKind};
 use super::timeline::{TimelineEpochContent, TimelineLayerData, TimelineOpenRequest};
-use super::{CrsOverride, LayerId, LayerInitOptions, OverlayPersistEntry};
+use super::{CrsOverride, LayerId, LayerInitOptions};
 
 /// Iterator over every actively rendered or prefetched [`LayerStream`] owned
 /// by an [`OverlayLayer`] (omitting a `BandMath` layer's `SCL` stream while its
@@ -457,9 +457,7 @@ impl OverlayLayer {
     pub(super) fn active_stream_count(&self) -> usize {
         match &self.kind {
             LayerKind::SingleRaster { .. } => 1,
-            LayerKind::BandMath(bm) => {
-                bm.bands.len() + usize::from(bm.style.scl_mask_enabled && bm.scl.is_some())
-            }
+            LayerKind::BandMath(bm) => bm.active_stream_count(),
             LayerKind::Timeline(tl) => tl.active_stream_count(),
         }
     }
@@ -508,11 +506,7 @@ impl OverlayLayer {
         }
         match &self.kind {
             LayerKind::SingleRaster { .. } => ScratchDemand::NONE,
-            LayerKind::BandMath(bm) => ScratchDemand {
-                float_bands: bm.bands.len().min(4),
-                needs_u8_mask: bm.scl.is_some() && bm.style.scl_mask_enabled,
-                rgba_targets: 0,
-            },
+            LayerKind::BandMath(bm) => bm.scratch_requirements(),
             LayerKind::Timeline(tl) => tl.scratch_requirements(),
         }
     }
@@ -645,56 +639,6 @@ impl OverlayLayer {
         Ok(changed)
     }
 
-    pub(super) fn saved_style(&self) -> Option<LayerStyleSpec> {
-        match &self.kind {
-            LayerKind::SingleRaster { asset, style, .. } => {
-                style.saved_style(asset.source().as_ref(), asset.meta().spec)
-            }
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => None,
-        }
-    }
-
-    pub(super) fn persist_entry(&self) -> OverlayPersistEntry {
-        match &self.kind {
-            LayerKind::SingleRaster { asset, .. } => match asset.origin() {
-                LayerOrigin::Local { path } => OverlayPersistEntry::LocalRaster {
-                    path: path.clone(),
-                    visible: self.visible,
-                    opacity: self.opacity,
-                    crs_override: asset.geo().crs_override().cloned(),
-                    style: self.saved_style(),
-                },
-                LayerOrigin::Remote { meta, .. } => OverlayPersistEntry::RemoteCog {
-                    canonical_url: meta.canonical_url.clone(),
-                    title: self.name.clone(),
-                    auth_mode: meta.auth_mode,
-                    external_bands: meta.external_bands.clone(),
-                    is_scl: meta.is_scl,
-                    stac_item_href: meta.stac_item_href.clone(),
-                    asset_key: meta.asset_key.clone(),
-                    visible: self.visible,
-                    opacity: self.opacity,
-                    style: self.saved_style(),
-                },
-            },
-            LayerKind::BandMath(bm) => OverlayPersistEntry::BandMath {
-                title: self.name.clone(),
-                visible: self.visible,
-                opacity: self.opacity,
-                bands: bm
-                    .bands
-                    .iter()
-                    .map(RasterAsset::persist_band_asset)
-                    .collect(),
-                scl: bm.scl.as_ref().map(RasterAsset::persist_band_asset),
-                style: bm.style.to_spec(),
-            },
-            LayerKind::Timeline(tl) => {
-                tl.to_persist_entry(self.name.clone(), self.visible, self.opacity)
-            }
-        }
-    }
-
     pub(super) fn set_visible(&mut self, visible: bool) -> bool {
         if self.visible == visible {
             return false;
@@ -801,9 +745,8 @@ impl OverlayLayer {
                     return (false, Vec::new());
                 }
                 let mut disabled = Vec::new();
-                if !enabled && let Some(scl) = &mut bm.scl {
-                    scl.clear_wanted();
-                    disabled.push(scl.meta().stream_key());
+                if !enabled && let Some(sk) = bm.disable_scl_wanted() {
+                    disabled.push(sk);
                 }
                 (true, disabled)
             }
@@ -873,31 +816,15 @@ impl OverlayLayer {
         if !self.is_active() {
             return false;
         }
-        fn band_math_intersects(bm: &mut BandMathLayerData, frustum: &CullFrustum) -> bool {
-            bm.bands
-                .iter_mut()
-                .any(|b| b.geo_mut().intersects_frustum(frustum))
-                || (bm.style.scl_mask_enabled
-                    && bm
-                        .scl
-                        .as_mut()
-                        .is_some_and(|s| s.geo_mut().intersects_frustum(frustum)))
-        }
         match &mut self.kind {
             LayerKind::SingleRaster { asset, .. } => asset.geo_mut().intersects_frustum(frustum),
-            LayerKind::BandMath(bm) => band_math_intersects(bm, frustum),
+            LayerKind::BandMath(bm) => bm.intersects_frustum(frustum),
             LayerKind::Timeline(tl) => {
                 for idx in tl.render_epoch_indices().into_iter().flatten() {
-                    if let Some(content) = tl.epoch_content_mut(idx) {
-                        let hit = match content {
-                            TimelineEpochContent::Single { asset, .. } => {
-                                asset.geo_mut().intersects_frustum(frustum)
-                            }
-                            TimelineEpochContent::BandMath(bm) => band_math_intersects(bm, frustum),
-                        };
-                        if hit {
-                            return true;
-                        }
+                    if let Some(content) = tl.epoch_content_mut(idx)
+                        && content.intersects_frustum(frustum)
+                    {
+                        return true;
                     }
                 }
                 false
@@ -1017,11 +944,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => {
                 asset.clear_wanted();
             }
-            LayerKind::BandMath(bm) => {
-                for a in bm.assets_mut() {
-                    a.clear_wanted();
-                }
-            }
+            LayerKind::BandMath(bm) => bm.clear_wanted(),
             LayerKind::Timeline(tl) => tl.clear_all_wanted(),
         }
     }

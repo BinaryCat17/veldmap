@@ -13,7 +13,7 @@ use std::sync::Arc;
 use veldmap_app::gpu_tiles::{GpuTile, GpuTileCache};
 use veldmap_app::render::{
     DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand,
-    OverlayMeshKey,
+    OverlayMeshKey, WarpPatchSet,
 };
 use veldmap_core::geo::{Frame, Projection};
 use veldmap_core::tile::{
@@ -34,22 +34,24 @@ pub(super) fn single_patch_layer(
         opacity: 1.0,
         content: DrawOverlayContent::Direct {
             track,
-            frame: Arc::clone(frame),
-            image_width: 512,
-            image_height: 512,
-            segments,
-            patches: vec![DrawOverlayPatch {
-                mesh_key: OverlayMeshKey {
-                    source,
-                    relaid,
-                    level: 0,
-                    x: 0,
-                    y: 0,
-                },
-                cell_rect: [0.0, 0.0, 512.0, 512.0],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                texture,
-            }],
+            warp: WarpPatchSet {
+                frame: Arc::clone(frame),
+                image_width: 512,
+                image_height: 512,
+                segments,
+                patches: vec![DrawOverlayPatch {
+                    mesh_key: OverlayMeshKey {
+                        source,
+                        relaid,
+                        level: 0,
+                        x: 0,
+                        y: 0,
+                    },
+                    cell_rect: [0.0, 0.0, 512.0, 512.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    texture,
+                }],
+            },
         },
     }
 }
@@ -188,23 +190,25 @@ pub(super) fn scratch_band(
     texture: Arc<GpuTile>,
 ) -> DrawScratchBand {
     DrawScratchBand {
-        frame: Arc::clone(frame),
-        image_width: img_w,
-        image_height: img_h,
-        segments: MIN_WARP_SEGMENTS,
+        warp: WarpPatchSet {
+            frame: Arc::clone(frame),
+            image_width: img_w,
+            image_height: img_h,
+            segments: MIN_WARP_SEGMENTS,
+            patches: vec![DrawOverlayPatch {
+                mesh_key: OverlayMeshKey {
+                    source,
+                    relaid,
+                    level: 0,
+                    x: 0,
+                    y: 0,
+                },
+                cell_rect: [0.0, 0.0, f64::from(img_w), f64::from(img_h)],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                texture,
+            }],
+        },
         scale,
         offset,
-        patches: vec![DrawOverlayPatch {
-            mesh_key: OverlayMeshKey {
-                source,
-                relaid,
-                level: 0,
-                x: 0,
-                y: 0,
-            },
-            cell_rect: [0.0, 0.0, f64::from(img_w), f64::from(img_h)],
-            uv_rect: [0.0, 0.0, 1.0, 1.0],
-            texture,
-        }],
     }
 }

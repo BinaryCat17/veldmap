@@ -1,10 +1,10 @@
 //! Fixed host-RAM-scaled 64 KiB O(1) LRU block pool and upfront async memory
 //! permit tracker for pinned HTTP Range prefetch batches.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
+use veldmap_core::budget::{FifoByteLedger, WaitTicket};
 use veldmap_core::io::IoError;
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 use veldmap_core::tile::TileCache;
@@ -64,18 +64,12 @@ impl RangeBlockPool {
     }
 }
 
-struct PrefetchBudgetState {
-    active_bytes: usize,
-    next_ticket: u64,
-    waiters: VecDeque<u64>,
-}
-
-/// RAII waiter guard removing a queued ticket from [`PrefetchBudgetState`] on
-/// early cancel or future drop and waking remaining waiters outside the lock so
+/// RAII waiter guard removing a queued ticket from [`FifoByteLedger`] on early
+/// cancel or future drop and waking remaining waiters outside the lock so
 /// dropping the head waiter never stalls tasks queued behind it.
 struct PrefetchWaiterGuard<'a> {
     budget: &'a PrefetchBudget,
-    ticket: Option<u64>,
+    ticket: Option<WaitTicket>,
 }
 
 impl PrefetchWaiterGuard<'_> {
@@ -89,16 +83,7 @@ impl Drop for PrefetchWaiterGuard<'_> {
         let Some(ticket) = self.ticket.take() else {
             return;
         };
-        let wake = {
-            let mut st = lock_unpoisoned(&self.budget.state);
-            let removed_head = if let Some(pos) = st.waiters.iter().position(|&t| t == ticket) {
-                st.waiters.remove(pos);
-                pos == 0
-            } else {
-                false
-            };
-            removed_head && !st.waiters.is_empty()
-        };
+        let wake = lock_unpoisoned(&self.budget.state).cancel_waiter(ticket);
         if wake {
             self.budget.notify.notify_waiters();
         }
@@ -109,19 +94,16 @@ impl Drop for PrefetchWaiterGuard<'_> {
 /// prefetch bytes across concurrent remote COG tile fetches.
 pub(crate) struct PrefetchBudget {
     cap_bytes: usize,
-    state: Mutex<PrefetchBudgetState>,
+    state: Mutex<FifoByteLedger>,
     notify: Notify,
 }
 
 impl PrefetchBudget {
     pub(crate) fn new(cap_bytes: usize) -> Self {
+        let cap_bytes = cap_bytes.max(RANGE_BLOCK_SIZE);
         Self {
-            cap_bytes: cap_bytes.max(RANGE_BLOCK_SIZE),
-            state: Mutex::new(PrefetchBudgetState {
-                active_bytes: 0,
-                next_ticket: 0,
-                waiters: VecDeque::new(),
-            }),
+            cap_bytes,
+            state: Mutex::new(FifoByteLedger::new(cap_bytes as u64)),
             notify: Notify::new(),
         }
     }
@@ -151,22 +133,19 @@ impl PrefetchBudget {
             return Err(IoError::Cancelled);
         }
 
+        let bytes_u64 = bytes as u64;
         // Fast path when no waiters are queued and capacity is available;
         // otherwise enqueue a FIFO ticket so smaller batches cannot starve a
         // waiting multi-megabyte prefetch.
         let ticket = {
             let mut st = lock_unpoisoned(&self.state);
-            if st.waiters.is_empty() && bytes <= self.cap_bytes.saturating_sub(st.active_bytes) {
-                st.active_bytes += bytes;
+            if st.try_acquire_now(bytes_u64) {
                 return Ok(PrefetchBudgetLease {
                     budget: Arc::clone(self),
                     bytes,
                 });
             }
-            let ticket = st.next_ticket;
-            st.next_ticket = st.next_ticket.wrapping_add(1);
-            st.waiters.push_back(ticket);
-            ticket
+            st.enqueue_waiter()
         };
         let mut waiter_guard = PrefetchWaiterGuard {
             budget: self,
@@ -180,18 +159,7 @@ impl PrefetchBudget {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let granted = {
-                let mut st = lock_unpoisoned(&self.state);
-                if st.waiters.front() == Some(&ticket)
-                    && bytes <= self.cap_bytes.saturating_sub(st.active_bytes)
-                {
-                    st.waiters.pop_front();
-                    st.active_bytes += bytes;
-                    Some(!st.waiters.is_empty())
-                } else {
-                    None
-                }
-            };
+            let granted = lock_unpoisoned(&self.state).try_acquire_ticket(ticket, bytes_u64);
             if let Some(wake_next) = granted {
                 waiter_guard.disarm();
                 if wake_next {
@@ -222,11 +190,10 @@ impl Drop for PrefetchBudgetLease {
         if self.bytes == 0 {
             return;
         }
-        {
-            let mut st = lock_unpoisoned(&self.budget.state);
-            st.active_bytes = st.active_bytes.saturating_sub(self.bytes);
+        let wake = lock_unpoisoned(&self.budget.state).release(self.bytes as u64);
+        if wake {
+            self.budget.notify.notify_waiters();
         }
-        self.budget.notify.notify_waiters();
     }
 }
 

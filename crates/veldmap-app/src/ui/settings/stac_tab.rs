@@ -7,7 +7,7 @@ use eframe::egui;
 use crate::storage::settings::{StacAuthKind, StacSettings};
 use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
-pub(super) fn show_stac_tab(ui: &mut egui::Ui, stac: &mut StacSettings) {
+pub(super) fn show_stac_tab(ui: &mut egui::Ui, stac: &mut StacSettings) -> bool {
     ui.heading("Custom STAC API Profiles & Auth");
     ui.label(
         egui::RichText::new(
@@ -62,7 +62,7 @@ pub(super) fn show_stac_tab(ui: &mut egui::Ui, stac: &mut StacSettings) {
             )
             .small(),
         );
-        return;
+        return true;
     }
 
     ui.add_space(4.0);
@@ -145,13 +145,18 @@ pub(super) fn show_stac_tab(ui: &mut egui::Ui, stac: &mut StacSettings) {
 
     if let Some(err) = stac.validation_error() {
         ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
-    } else if let Some(active) = stac.active_profile()
-        && active.auth_kind != StacAuthKind::None
-        && active.auth_secret.trim().is_empty()
-    {
-        ui.colored_label(
-            WARN_TEXT_COLOR,
-            egui::RichText::new("Secret is empty — requests will be sent without auth.").small(),
-        );
+        false
+    } else {
+        if let Some(active) = stac.active_profile()
+            && active.auth_kind != StacAuthKind::None
+            && active.auth_secret.trim().is_empty()
+        {
+            ui.colored_label(
+                WARN_TEXT_COLOR,
+                egui::RichText::new("Secret is empty — requests will be sent without auth.")
+                    .small(),
+            );
+        }
+        true
     }
 }

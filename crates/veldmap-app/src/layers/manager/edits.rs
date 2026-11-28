@@ -1,0 +1,310 @@
+//! Typed overlay layer edit enums, [`OverlayMutation`] records, and stack /
+//! stream / visibility / CRS-override mutations on [`OverlayManager`].
+
+use veldmap_core::geo::FootprintBounds;
+use veldmap_core::tile::{SourceId, TileStreamSpec};
+
+use crate::colormap::{CategoricalPaletteId, ColormapId};
+
+use super::super::opener::bind_frame_with_override;
+use super::super::stack::OverlayLayer;
+use super::super::timeline::TimelineCompareMode;
+use super::super::{CrsOverride, LayerId, StretchPreset};
+use super::{OverlayManager, alloc_seq};
+
+/// Kind-specific infallible edits for `SingleRaster` overlay layers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SingleRasterEdit {
+    StretchPreset(StretchPreset),
+    StretchRange { min: f64, max: f64 },
+    Colormap { colormap: ColormapId, invert: bool },
+    CategoricalPalette(CategoricalPaletteId),
+}
+
+/// Kind-specific infallible edits for `BandMath` overlay layers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BandMathEdit {
+    SetStretchRange {
+        min: f64,
+        max: f64,
+    },
+    SetColormap {
+        colormap: ColormapId,
+        invert: bool,
+    },
+    SetRgbStretch {
+        min: [f64; 3],
+        max: [f64; 3],
+        gamma: f32,
+    },
+    ResetStretch,
+    SetSclEnabled(bool),
+    SetSclMaskBits(u32),
+}
+
+/// Kind-specific infallible edits for `Timeline` overlay layers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TimelineEdit {
+    SetActiveEpoch(usize),
+    StepEpoch(i32),
+    RetryEpoch(usize),
+    SetCloudFilter(Option<f32>),
+    SetCompareMode(TimelineCompareMode),
+    SetBlendT(f32),
+    SetDiffStretchRange { min: f64, max: f64 },
+    SetDiffColormap { colormap: ColormapId, invert: bool },
+    SingleRaster(SingleRasterEdit),
+    BandMath(BandMathEdit),
+}
+
+/// Typed infallible edit operation applied to an overlay layer via
+/// [`OverlayManager::edit_layer`] / `SceneState::edit_overlay`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OverlayEdit {
+    SetVisible(bool),
+    SetOpacity(f32),
+    MoveUp,
+    MoveDown,
+    Remove,
+    SingleRaster(SingleRasterEdit),
+    BandMath(BandMathEdit),
+    Timeline(TimelineEdit),
+}
+
+/// Cache-purge side effects returned by [`OverlayManager`] mutations for
+/// `SceneState` to apply cleanly to `GpuTileCache` and `PendingUploads`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OverlayMutation {
+    pub(crate) changed: bool,
+    pub(crate) topology_changed: bool,
+    pub(crate) purge_sources: Vec<SourceId>,
+}
+
+impl OverlayManager {
+    /// Move an existing layer to painter's-order index `target_idx` (used when
+    /// asynchronously restored layers settle out of order).
+    pub(crate) fn move_layer_to_index(
+        &mut self,
+        id: LayerId,
+        target_idx: usize,
+    ) -> OverlayMutation {
+        OverlayMutation {
+            changed: self.stack.move_to_index(id, target_idx),
+            ..OverlayMutation::default()
+        }
+    }
+
+    /// Remove every loaded raster layer and cancel/fence any in-flight local or
+    /// remote opens from the prior workspace (e.g., before loading a
+    /// `.veldmap.json` project), returning purged `SourceId`s.
+    pub(crate) fn clear_all(&mut self) -> OverlayMutation {
+        self.workspace_cancel.cancel();
+        self.workspace_cancel = self.runtime.shutdown.child_token();
+        self.workspace_epoch = self.workspace_epoch.saturating_add(1);
+        let ids: Vec<LayerId> = self.layer_ids();
+        let mut combined = OverlayMutation::default();
+        for id in ids {
+            let m = self.remove_layer(id);
+            combined.changed |= m.changed;
+            combined.topology_changed |= m.topology_changed;
+            combined.purge_sources.extend(m.purge_sources);
+        }
+        combined
+    }
+
+    /// Apply an infallible [`OverlayEdit`] to `id`, returning cache-purge and
+    /// topology side effects for `SceneState`.
+    pub(crate) fn edit_layer(&mut self, id: LayerId, edit: OverlayEdit) -> OverlayMutation {
+        match edit {
+            OverlayEdit::SetVisible(visible) => self.set_visible(id, visible),
+            OverlayEdit::Remove => self.remove_layer(id),
+            OverlayEdit::MoveUp => OverlayMutation {
+                changed: self.stack.move_up(id),
+                ..OverlayMutation::default()
+            },
+            OverlayEdit::MoveDown => OverlayMutation {
+                changed: self.stack.move_down(id),
+                ..OverlayMutation::default()
+            },
+            OverlayEdit::SetOpacity(opacity) => {
+                self.mutate_layer(id, |layer| layer.set_opacity(opacity))
+            }
+            OverlayEdit::SingleRaster(sr_edit) => self.edit_single_raster_layer(id, sr_edit),
+            OverlayEdit::BandMath(bm_edit) => self.edit_band_math_layer(id, bm_edit),
+            OverlayEdit::Timeline(tl_edit) => self.edit_timeline_layer(id, tl_edit),
+        }
+    }
+
+    pub(super) fn edit_single_raster_layer(
+        &mut self,
+        id: LayerId,
+        sr_edit: SingleRasterEdit,
+    ) -> OverlayMutation {
+        match sr_edit {
+            SingleRasterEdit::StretchPreset(preset) => {
+                self.mutate_layer(id, |layer| layer.set_stretch_preset(preset))
+            }
+            SingleRasterEdit::StretchRange { min, max } => {
+                self.mutate_layer(id, |layer| layer.set_stretch_range(min, max))
+            }
+            SingleRasterEdit::Colormap { colormap, invert } => {
+                self.mutate_layer(id, |layer| layer.set_colormap(colormap, invert))
+            }
+            SingleRasterEdit::CategoricalPalette(palette) => {
+                self.mutate_layer(id, |layer| layer.set_categorical_palette(palette))
+            }
+        }
+    }
+
+    pub(super) fn edit_band_math_layer(
+        &mut self,
+        id: LayerId,
+        bm_edit: BandMathEdit,
+    ) -> OverlayMutation {
+        match bm_edit {
+            BandMathEdit::SetStretchRange { min, max } => {
+                self.mutate_layer(id, |layer| layer.set_stretch_range(min, max))
+            }
+            BandMathEdit::SetColormap { colormap, invert } => {
+                self.mutate_layer(id, |layer| layer.set_colormap(colormap, invert))
+            }
+            BandMathEdit::SetRgbStretch { min, max, gamma } => {
+                self.mutate_layer(id, |layer| layer.set_band_math_rgb_stretch(min, max, gamma))
+            }
+            BandMathEdit::ResetStretch => {
+                self.mutate_layer(id, OverlayLayer::reset_band_math_stretch)
+            }
+            BandMathEdit::SetSclEnabled(enabled) => {
+                let (changed, disabled_scl_streams) =
+                    self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
+                        layer.set_band_math_scl_enabled(enabled)
+                    });
+                for sk in disabled_scl_streams {
+                    self.cancel_stream_if_unused(sk);
+                }
+                OverlayMutation {
+                    changed,
+                    topology_changed: changed,
+                    purge_sources: Vec::new(),
+                }
+            }
+            BandMathEdit::SetSclMaskBits(bits) => {
+                self.mutate_layer(id, |layer| layer.set_band_math_scl_mask_bits(bits))
+            }
+        }
+    }
+
+    /// Rebind an existing layer's affine placement to `crs_override` (or reset
+    /// to its embedded/sidecar CRS when `None`), bumping `relaid` to rebuild
+    /// warp meshes without re-decoding image tiles.
+    pub(crate) fn override_layer_crs(
+        &mut self,
+        id: LayerId,
+        crs_override: Option<CrsOverride>,
+    ) -> Result<(Option<FootprintBounds>, OverlayMutation), String> {
+        let Some(layer) = self.stack.get_mut(id) else {
+            return Err("layer no longer exists".to_owned());
+        };
+        let Some(asset) = layer.single_asset() else {
+            return Err("only single-raster layers support per-layer CRS overrides".to_owned());
+        };
+        let frame = bind_frame_with_override(asset.source().description(), crs_override.as_ref())?;
+        let relaid = alloc_seq(&mut self.next_relaid);
+        layer.apply_rebound_frame(frame, crs_override, relaid);
+        Ok((
+            layer.footprint(),
+            OverlayMutation {
+                changed: true,
+                ..OverlayMutation::default()
+            },
+        ))
+    }
+
+    /// Remove a layer from `LayerStack`, cancelling active jobs and returning
+    /// its `SourceId`(s) for GPU/pending purge unless another layer still shares
+    /// that exact content fingerprint.
+    fn remove_layer(&mut self, id: LayerId) -> OverlayMutation {
+        let Some(mut removed) = self.stack.remove(id) else {
+            return OverlayMutation::default();
+        };
+        removed.cancel_stats_job();
+        removed.cancel_timeline_loading();
+        if let Some(tok) = removed.take_reload_cancel() {
+            tok.cancel();
+        }
+        let sources = removed.all_source_ids();
+        let stream_keys = removed.all_stream_keys();
+        let mut mutation = OverlayMutation {
+            changed: true,
+            topology_changed: true,
+            purge_sources: Vec::new(),
+        };
+        self.release_sources_and_streams(
+            &sources,
+            &stream_keys,
+            Some(0),
+            &mut mutation.purge_sources,
+        );
+        mutation
+    }
+
+    fn set_visible(&mut self, id: LayerId, visible: bool) -> OverlayMutation {
+        let (sources, stream_keys) = {
+            let Some(layer) = self.stack.get_mut(id) else {
+                return OverlayMutation::default();
+            };
+            if !layer.set_visible(visible) {
+                return OverlayMutation::default();
+            }
+            if !visible {
+                layer.cancel_timeline_loading();
+            }
+            (layer.all_source_ids(), layer.all_stream_keys())
+        };
+        if !visible {
+            let mut unused_gpu_purge = Vec::new();
+            self.release_sources_and_streams(&sources, &stream_keys, None, &mut unused_gpu_purge);
+        } else {
+            self.sync_timeline_epochs(id);
+            self.request_band_stats_if_needed(id);
+        }
+        OverlayMutation {
+            changed: true,
+            topology_changed: true,
+            purge_sources: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_layer_stream(
+        &mut self,
+        id: LayerId,
+        spec: TileStreamSpec,
+    ) -> Result<OverlayMutation, String> {
+        let (changed, old_stream, source_id) = {
+            let Some(layer) = self.stack.get_mut(id) else {
+                return Err("layer no longer exists".to_owned());
+            };
+            let Some(asset) = layer.single_asset() else {
+                return Err(
+                    "only single-raster layers support switching single-band streams".to_owned(),
+                );
+            };
+            let prev_stream = asset.meta().stream_key();
+            let source_id = asset.source_id();
+            let changed = layer.set_active_stream(spec)?;
+            (changed, prev_stream, source_id)
+        };
+        if !changed {
+            return Ok(OverlayMutation::default());
+        }
+        self.cancel_stream_if_unused(old_stream);
+        self.cursor.invalidate_source(source_id);
+        self.request_band_stats_if_needed(id);
+        self.runtime.request_reschedule();
+        Ok(OverlayMutation {
+            changed: true,
+            topology_changed: true,
+            purge_sources: Vec::new(),
+        })
+    }
+}

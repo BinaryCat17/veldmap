@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::GpuTileCache;
 use veldmap_app::render::{
-    BandMathFormula, ColormapId, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer,
-    DrawOverlayTrack, RenderParams, SwipeRenderState,
+    BandMathFormula, ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent,
+    DrawOverlayLayer, DrawOverlayTrack, RenderParams, SwipeRenderState,
 };
 use veldmap_core::geo::{Camera, Frame};
 use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
@@ -95,12 +95,14 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
             rgb_gamma: 1.0,
             scl_mask_enabled: false,
             scl_mask_bits: 0,
-            bands: vec![
-                scratch_band(&frame, src_r, 2, 512, 512, 1.0, 0.0, tex_r),
-                scratch_band(&frame, src_g, 3, 512, 512, 1.0, 0.0, tex_g),
-                scratch_band(&frame, src_b, 4, 512, 512, 1.0, 0.0, tex_b),
-            ],
-            scl: None,
+            epoch: DrawBandEpoch {
+                bands: vec![
+                    scratch_band(&frame, src_r, 2, 512, 512, 1.0, 0.0, tex_r),
+                    scratch_band(&frame, src_g, 3, 512, 512, 1.0, 0.0, tex_g),
+                    scratch_band(&frame, src_b, 4, 512, 512, 1.0, 0.0, tex_b),
+                ],
+                scl: None,
+            },
         })),
     };
 

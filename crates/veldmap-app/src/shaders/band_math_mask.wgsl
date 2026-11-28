@@ -2,14 +2,6 @@
 // into a dedicated viewport-sized `R8Uint` scratch target (`blend: None`,
 // cleared to `255u` uncovered sentinel).
 
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
-    grid_step_deg: f32,
-    grid_width_px: f32,
-    polar_r_cap: f32,
-    _pad0: f32,
-};
-
 struct ScratchSinglePatchUniform {
     offset_eye: vec3<f32>,
     scale: f32,

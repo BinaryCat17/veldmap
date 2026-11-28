@@ -9,7 +9,7 @@ use veldmap_app::render::{
     BandMathFormula, ColormapId, DrawBandEpoch, DrawDisplayEpoch, DrawOverlayContent,
     DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchMask,
     DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, OverlayMeshKey,
-    RenderParams, SwipeRenderState,
+    RenderParams, SwipeRenderState, WarpPatchSet,
 };
 use veldmap_core::geo::{Camera, Frame, Projection};
 use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
@@ -151,23 +151,25 @@ fn temporal_scalar_diff_n1_and_n2_preserve_zero_diff_and_independent_scl_masks()
                 ),
             ],
             scl: Some(DrawScratchMask {
-                frame: Arc::clone(&frame_a),
-                image_width: 512,
-                image_height: 512,
-                segments: MIN_WARP_SEGMENTS,
+                warp: WarpPatchSet {
+                    frame: Arc::clone(&frame_a),
+                    image_width: 512,
+                    image_height: 512,
+                    segments: MIN_WARP_SEGMENTS,
+                    patches: vec![DrawOverlayPatch {
+                        mesh_key: OverlayMeshKey {
+                            source: src_a_scl,
+                            relaid: 3,
+                            level: 0,
+                            x: 0,
+                            y: 0,
+                        },
+                        cell_rect: [0.0, 0.0, 512.0, 512.0],
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        texture: Arc::clone(&tex_a_scl),
+                    }],
+                },
                 nodata_value: None,
-                patches: vec![DrawOverlayPatch {
-                    mesh_key: OverlayMeshKey {
-                        source: src_a_scl,
-                        relaid: 3,
-                        level: 0,
-                        x: 0,
-                        y: 0,
-                    },
-                    cell_rect: [0.0, 0.0, 512.0, 512.0],
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
-                    texture: Arc::clone(&tex_a_scl),
-                }],
             }),
         },
         epoch_b: DrawBandEpoch {
@@ -505,23 +507,25 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
                     scratch_band(&frame, sa_b, 12, 512, 512, 1.0, 0.0, Arc::clone(&tex_zero)),
                 ],
                 scl: Some(DrawScratchMask {
-                    frame: Arc::clone(&frame),
-                    image_width: 512,
-                    image_height: 512,
-                    segments: MIN_WARP_SEGMENTS,
+                    warp: WarpPatchSet {
+                        frame: Arc::clone(&frame),
+                        image_width: 512,
+                        image_height: 512,
+                        segments: MIN_WARP_SEGMENTS,
+                        patches: vec![DrawOverlayPatch {
+                            mesh_key: OverlayMeshKey {
+                                source: sa_scl,
+                                relaid: 13,
+                                level: 0,
+                                x: 0,
+                                y: 0,
+                            },
+                            cell_rect: [0.0, 0.0, 512.0, 512.0],
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            texture: tex_scl_clear,
+                        }],
+                    },
                     nodata_value: None,
-                    patches: vec![DrawOverlayPatch {
-                        mesh_key: OverlayMeshKey {
-                            source: sa_scl,
-                            relaid: 13,
-                            level: 0,
-                            x: 0,
-                            y: 0,
-                        },
-                        cell_rect: [0.0, 0.0, 512.0, 512.0],
-                        uv_rect: [0.0, 0.0, 1.0, 1.0],
-                        texture: tex_scl_clear,
-                    }],
                 }),
             },
             epoch_b: DrawBandEpoch {
@@ -531,23 +535,25 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
                     scratch_band(&frame, sb_b, 16, 512, 512, 1.0, 0.0, Arc::clone(&tex_one)),
                 ],
                 scl: Some(DrawScratchMask {
-                    frame: Arc::clone(&frame),
-                    image_width: 512,
-                    image_height: 512,
-                    segments: MIN_WARP_SEGMENTS,
+                    warp: WarpPatchSet {
+                        frame: Arc::clone(&frame),
+                        image_width: 512,
+                        image_height: 512,
+                        segments: MIN_WARP_SEGMENTS,
+                        patches: vec![DrawOverlayPatch {
+                            mesh_key: OverlayMeshKey {
+                                source: sb_scl,
+                                relaid: 17,
+                                level: 0,
+                                x: 0,
+                                y: 0,
+                            },
+                            cell_rect: [0.0, 0.0, 512.0, 512.0],
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            texture: tex_scl_half,
+                        }],
+                    },
                     nodata_value: None,
-                    patches: vec![DrawOverlayPatch {
-                        mesh_key: OverlayMeshKey {
-                            source: sb_scl,
-                            relaid: 17,
-                            level: 0,
-                            x: 0,
-                            y: 0,
-                        },
-                        cell_rect: [0.0, 0.0, 512.0, 512.0],
-                        uv_rect: [0.0, 0.0, 1.0, 1.0],
-                        texture: tex_scl_half,
-                    }],
                 }),
             },
         },

@@ -2,7 +2,7 @@ use veldmap_core::io::testing::{CountingByteSource, MemoryByteSource};
 
 use super::super::super::tag_ids::{
     TAG_COMPRESSION, TAG_GDAL_METADATA, TAG_IMAGE_WIDTH, TAG_MODEL_PIXEL_SCALE,
-    TAG_NEW_SUBFILE_TYPE, TAG_TILE_OFFSETS,
+    TAG_NEW_SUBFILE_TYPE, TAG_TILE_OFFSETS, TAG_YCBCR_COEFFICIENTS,
 };
 use super::super::is_overview;
 use super::*;
@@ -297,5 +297,51 @@ fn read_ascii_opt_preserves_latin1_tags_lossily_without_blanking() {
     assert_eq!(
         dir.read_ascii_bytes_opt(&reader, TAG_GDAL_METADATA),
         &payload[..payload.len() - 1]
+    );
+}
+
+#[test]
+fn read_numeric_f64_vec_opt_rejects_zero_denominator_rationals() {
+    let cancel = CancelToken::new();
+    let order = TiffByteOrder::Little;
+    let payload_off: u32 = 32;
+    let mut data = vec![0u8; payload_off as usize + 24];
+
+    let mut hdr = b"II".to_vec();
+    put_u16(&mut hdr, order, 42);
+    put_u32(&mut hdr, order, 8);
+    data[..8].copy_from_slice(&hdr);
+
+    // 3 RATIONALs where element 1 has denominator == 0.
+    let mut ifd = Vec::new();
+    put_u16(&mut ifd, order, 1);
+    put_u16(&mut ifd, order, TAG_YCBCR_COEFFICIENTS);
+    put_u16(&mut ifd, order, 5); // RATIONAL
+    put_u32(&mut ifd, order, 3);
+    put_u32(&mut ifd, order, payload_off);
+    put_u32(&mut ifd, order, 0);
+    data[8..8 + ifd.len()].copy_from_slice(&ifd);
+
+    let mut payload = Vec::new();
+    put_u32(&mut payload, order, 299);
+    put_u32(&mut payload, order, 1000);
+    put_u32(&mut payload, order, 587);
+    put_u32(&mut payload, order, 0); // zero denominator
+    put_u32(&mut payload, order, 114);
+    put_u32(&mut payload, order, 1000);
+    data[payload_off as usize..payload_off as usize + payload.len()].copy_from_slice(&payload);
+
+    let mut reader = SinglePassIfdReader::open(
+        Arc::new(MemoryByteSource::new(data.into())),
+        u64::MAX,
+        &cancel,
+    )
+    .expect("open");
+    let dir = reader
+        .read_directory(reader.first_ifd, &cancel)
+        .expect("ifd");
+    assert_eq!(
+        dir.read_numeric_f64_vec_opt(&reader, TAG_YCBCR_COEFFICIENTS),
+        None
     );
 }

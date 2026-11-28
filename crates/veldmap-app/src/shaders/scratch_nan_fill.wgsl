@@ -12,13 +12,6 @@ struct ScratchClearUniform {
 
 @group(0) @binding(0) var<uniform> clear_u: ScratchClearUniform;
 
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let x = f32(i32(vid & 1u) * 4 - 1);
-    let y = f32(i32(vid >> 1u) * 4 - 1);
-    return vec4<f32>(x, y, 0.0, 1.0);
-}
-
 @fragment
 fn fs_clear_1() -> @location(0) f32 {
     return bitcast<f32>(clear_u.nan_bits);

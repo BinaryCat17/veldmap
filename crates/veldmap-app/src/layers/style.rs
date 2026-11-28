@@ -501,18 +501,6 @@ pub(super) fn format_band_label(info: &BandInfo) -> String {
     }
 }
 
-/// Viewport HUD colorbar snapshot for the topmost visible scientific layer.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ColorbarInfo {
-    pub(crate) title: String,
-    pub(crate) units: Option<String>,
-    pub(crate) min: f64,
-    pub(crate) max: f64,
-    pub(crate) log10_db: bool,
-    pub(crate) colormap: ColormapId,
-    pub(crate) invert_colormap: bool,
-}
-
 /// Pure domain snapshot of a layer's analytical rendering style used for
 /// session restore/persistence and in-memory reload preservation.
 #[derive(Clone, Debug, Default, PartialEq)]

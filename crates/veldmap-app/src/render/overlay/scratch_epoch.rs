@@ -25,7 +25,6 @@ use super::sanitize_scale_offset;
 pub(in crate::render) struct BandMathPassCtx<'a> {
     pub(in crate::render) camera_bg: &'a wgpu::BindGroup,
     pub(in crate::render) pipelines: &'a BandMathPipelines,
-    pub(in crate::render) display_scratch: &'a wgpu::RenderPipeline,
     pub(in crate::render) scratch: &'a ScratchTargetPool,
     pub(in crate::render) arena: &'a DynamicUniformArena,
     pub(in crate::render) bind_groups: &'a TileBindGroupCache,
@@ -61,19 +60,19 @@ pub(super) fn mrt_tiles_for_bands(
     bands: &[DrawScratchBand],
     patch_idx: usize,
 ) -> Option<[&Arc<GpuTile>; 4]> {
-    let first = &bands.first()?.patches.get(patch_idx)?.texture;
+    let first = &bands.first()?.warp.patches.get(patch_idx)?.texture;
     let t0 = first;
     let t1 = bands
         .get(1)
-        .and_then(|b| b.patches.get(patch_idx))
+        .and_then(|b| b.warp.patches.get(patch_idx))
         .map_or(first, |p| &p.texture);
     let t2 = bands
         .get(2)
-        .and_then(|b| b.patches.get(patch_idx))
+        .and_then(|b| b.warp.patches.get(patch_idx))
         .map_or(first, |p| &p.texture);
     let t3 = bands
         .get(3)
-        .and_then(|b| b.patches.get(patch_idx))
+        .and_then(|b| b.warp.patches.get(patch_idx))
         .map_or(first, |p| &p.texture);
     Some([t0, t1, t2, t3])
 }
@@ -84,7 +83,7 @@ fn push_mrt_uniforms(
     eye: DVec3,
     bands: &[DrawScratchBand],
 ) -> Vec<Option<u32>> {
-    let first = &bands[0];
+    let first = &bands[0].warp;
     let mut offsets = Vec::with_capacity(first.patches.len());
     for (patch_idx, patch) in first.patches.iter().enumerate() {
         let off = meshes.peek(&patch.mesh_key).map(|mesh| {
@@ -93,7 +92,7 @@ fn push_mrt_uniforms(
             let mut scale_offsets = [[1.0f32, 0.0, 0.0, 0.0]; 4];
             let mut mip_counts = [1u32; 4];
             for (b_idx, band) in bands.iter().take(4).enumerate() {
-                if let Some(bp) = band.patches.get(patch_idx) {
+                if let Some(bp) = band.warp.patches.get(patch_idx) {
                     uv_rects[b_idx] = bp.uv_rect;
                     let (sc, of) = sanitize_scale_offset(band.scale, band.offset);
                     scale_offsets[b_idx] = [sc, of, 0.0, 0.0];
@@ -122,8 +121,8 @@ fn push_per_band_uniforms(
     let mut all_band_offs = Vec::with_capacity(bands.len());
     for band in bands {
         let (sc, of) = sanitize_scale_offset(band.scale, band.offset);
-        let mut b_offs = Vec::with_capacity(band.patches.len());
-        for patch in &band.patches {
+        let mut b_offs = Vec::with_capacity(band.warp.patches.len());
+        for patch in &band.warp.patches {
             let off = meshes.peek(&patch.mesh_key).map(|mesh| {
                 let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
                 arena.push(&ScratchSinglePatchUniform {
@@ -150,13 +149,13 @@ fn push_mask_uniforms(
     scl: Option<&DrawScratchMask>,
     scl_mask_enabled: bool,
 ) -> (Vec<Option<u32>>, bool) {
-    let has_active_mask = scl.is_some_and(|m| scl_mask_enabled && !m.patches.is_empty());
+    let has_active_mask = scl.is_some_and(|m| scl_mask_enabled && !m.warp.is_empty());
     let mut mask_offsets = Vec::new();
     if has_active_mask && let Some(scl) = scl {
         let has_nodata = u32::from(scl.nodata_value.is_some());
         let nodata_value = scl.nodata_value.unwrap_or(0);
-        mask_offsets.reserve(scl.patches.len());
-        for patch in &scl.patches {
+        mask_offsets.reserve(scl.warp.patches.len());
+        for patch in &scl.warp.patches {
             let off = meshes.peek(&patch.mesh_key).map(|mesh| {
                 let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
                 arena.push(&ScratchSinglePatchUniform {
@@ -233,6 +232,21 @@ pub(super) fn color_clear_attachment(
     })
 }
 
+fn float_clear_attachments(
+    views: &[wgpu::TextureView],
+    count: usize,
+) -> ([Option<wgpu::RenderPassColorAttachment<'_>>; 4], usize) {
+    let n = count.min(views.len()).min(4);
+    let attachments = std::array::from_fn(|idx| {
+        if idx < n {
+            color_clear_attachment(&views[idx], wgpu::Color::TRANSPARENT)
+        } else {
+            None
+        }
+    });
+    (attachments, n)
+}
+
 pub(super) fn begin_color_only_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     label: &'static str,
@@ -298,22 +312,21 @@ pub(super) fn record_band_epoch_scratch<'a>(
     }
 
     if let Some(mrt_offsets) = &prepared.mrt_patch_offsets {
-        let attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> = float_views
-            [..band_count]
-            .iter()
-            .map(|view| color_clear_attachment(view, wgpu::Color::TRANSPARENT))
-            .collect();
-        let mut pass =
-            begin_color_only_pass(encoder, "band-math scratch NaN fill + MRT", &attachments);
+        let (attachments, n) = float_clear_attachments(float_views, band_count);
+        let mut pass = begin_color_only_pass(
+            encoder,
+            "band-math scratch NaN fill + MRT",
+            &attachments[..n],
+        );
         pass.set_scissor_rect(sx, sy, sw, sh);
-        pass.set_pipeline(ctx.pipelines.clear_for_count(band_count));
+        pass.set_pipeline(ctx.pipelines.clear_for_count(n));
         pass.set_bind_group(0, ctx.scratch.nan_clear_bind_group(), &[]);
         pass.draw(0..3, 0..1);
 
-        pass.set_pipeline(ctx.pipelines.mrt_for_count(band_count));
+        pass.set_pipeline(ctx.pipelines.mrt_for_count(n));
         pass.set_bind_group(0, ctx.camera_bg, &[]);
         let uniform_bg = ctx.arena.bind_group(UniformSlot::ScratchMrt);
-        let first = &bands[0];
+        let first = &bands[0].warp;
         let mut last_idx_key: Option<(u32, bool)> = None;
         let mut last_mrt_ids: Option<[u64; 4]> = None;
         for (patch_idx, (patch, &dyn_offset)) in
@@ -360,7 +373,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
             record_scratch_single_patches(
                 meshes,
                 &mut pass,
-                &band.patches,
+                &band.warp.patches,
                 offsets,
                 ctx.arena,
                 UniformSlot::ScratchSingle,
@@ -391,7 +404,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
         record_scratch_single_patches(
             meshes,
             &mut pass,
-            &scl.patches,
+            &scl.warp.patches,
             &prepared.mask_offsets,
             ctx.arena,
             UniformSlot::ScratchSingle,
@@ -411,16 +424,11 @@ pub(super) fn clear_float_scratch_to_nan<'a>(
     ctx: &BandMathPassCtx<'a>,
 ) {
     let [sx, sy, sw, sh] = scissor;
-    let float_views = ctx.scratch.float_views();
-    let n = count.min(float_views.len()).min(4);
+    let (attachments, n) = float_clear_attachments(ctx.scratch.float_views(), count);
     if n == 0 {
         return;
     }
-    let attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> = float_views[..n]
-        .iter()
-        .map(|view| color_clear_attachment(view, wgpu::Color::TRANSPARENT))
-        .collect();
-    let mut pass = begin_color_only_pass(encoder, "scratch quiet-NaN clear", &attachments);
+    let mut pass = begin_color_only_pass(encoder, "scratch quiet-NaN clear", &attachments[..n]);
     pass.set_scissor_rect(sx, sy, sw, sh);
     pass.set_pipeline(ctx.pipelines.clear_for_count(n));
     pass.set_bind_group(0, ctx.scratch.nan_clear_bind_group(), &[]);

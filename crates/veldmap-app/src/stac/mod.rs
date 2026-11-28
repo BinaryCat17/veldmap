@@ -10,6 +10,7 @@ mod aoi;
 mod auth;
 mod session;
 mod timeline;
+mod types;
 mod views;
 
 use std::fmt;
@@ -25,10 +26,9 @@ pub(crate) use auth::{
     AuthTrust, build_stac_item_refresh_policy, resolve_persisted_cog_auth,
     sanitize_imported_auth_mode,
 };
-pub(crate) use session::{
-    StacCatalogPreset, StacProfileView, StacSearchRequest, StacSession, StacSortOption,
-};
+pub(crate) use session::StacSession;
 pub(crate) use timeline::{StacTimelineGroupView, StacTimelineMode};
+pub(crate) use types::{StacCatalogPreset, StacProfileView, StacSearchRequest, StacSortOption};
 
 /// URL string wrapper whose [`fmt::Debug`] implementation delegates to
 /// [`veldmap_net::sanitize_url_for_display`] so userinfo and query tokens

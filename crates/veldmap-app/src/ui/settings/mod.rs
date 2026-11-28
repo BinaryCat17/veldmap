@@ -145,9 +145,14 @@ pub(crate) fn show_settings_window(
             });
             ui.separator();
 
-            match state.active_tab {
+            let (date_valid, custom_valid, stac_valid) = match state.active_tab {
                 SettingsTab::Basemap => {
-                    show_basemap_tab(ui, settings, state);
+                    let v = show_basemap_tab(ui, settings, state);
+                    (
+                        v.date_valid,
+                        v.custom_valid,
+                        state.draft.stac.validation_error().is_none(),
+                    )
                 }
                 SettingsTab::CacheGpu => {
                     show_cache_tab(
@@ -157,20 +162,25 @@ pub(crate) fn show_settings_window(
                         &mut state.draft.gpu_tile_cache_max_mb,
                         &mut actions,
                     );
+                    (
+                        validate_gibs_date(&state.draft.gibs_date),
+                        state.custom_validation().is_ok(),
+                        state.draft.stac.validation_error().is_none(),
+                    )
                 }
                 SettingsTab::StacCloud => {
-                    show_stac_tab(ui, &mut state.draft.stac);
+                    let stac_valid = show_stac_tab(ui, &mut state.draft.stac);
+                    (
+                        validate_gibs_date(&state.draft.gibs_date),
+                        state.custom_validation().is_ok(),
+                        stac_valid,
+                    )
                 }
-            }
+            };
 
-            // Evaluate validation AFTER tab widgets mutate `state.draft` so
-            // button enablement is always fresh on the same frame.
-            let date_valid = validate_gibs_date(&state.draft.gibs_date);
-            let custom_valid = state.custom_validation().is_ok();
             let basemap_valid = (state.draft.active_basemap != BasemapSelection::NasaGibsViirs
                 || date_valid)
                 && (state.draft.active_basemap != BasemapSelection::CustomXyz || custom_valid);
-            let stac_valid = state.draft.stac.validation_error().is_none();
             let can_apply = basemap_valid && stac_valid;
 
             ui.separator();

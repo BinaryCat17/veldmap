@@ -6,10 +6,6 @@
 // Callers MUST evaluate `dpdx`/`dpdy` in uniform control flow strictly before
 // any `discard` and pass `(duv_dx, duv_dy)` into `sample_trilinear_r32f`.
 
-fn is_finite_f32(v: f32) -> bool {
-    return (bitcast<u32>(v) & 0x7F800000u) != 0x7F800000u;
-}
-
 fn sample_bilinear_r32f(tex: texture_2d<f32>, uv: vec2<f32>, mip: i32) -> vec2<f32> {
     let dims = vec2<i32>(textureDimensions(tex, mip));
     let max_coord = max(dims - vec2<i32>(1, 1), vec2<i32>(0, 0));

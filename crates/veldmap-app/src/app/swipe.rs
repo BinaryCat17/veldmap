@@ -2,8 +2,16 @@
 //! `DrawSnapshot` so dragging the curtain at 120 Hz never rebuilds the globe
 //! quadtree or overlay cull lists).
 
-use crate::layers::{LayerId, LayerSummary};
+use crate::layers::{LayerId, LayerListEntry};
 use crate::render::{SwipeRenderState, SwipeSide, swipe_excluded_side_at_divider};
+
+fn sanitize_split_t(t: f32) -> f32 {
+    if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
 
 /// Interactive split-screen swipe curtain state comparing any two loaded raster
 /// layers (or one raster layer against the underlying stack / basemap).
@@ -44,11 +52,7 @@ impl SwipeState {
     }
 
     pub(super) fn set_split_t(&mut self, t: f32) -> bool {
-        let clamped = if t.is_finite() {
-            t.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
+        let clamped = sanitize_split_t(t);
         if (self.split_t - clamped).abs() <= f32::EPSILON {
             return false;
         }
@@ -76,7 +80,7 @@ impl SwipeState {
         std::mem::swap(&mut self.left_layer, &mut self.right_layer);
     }
 
-    pub(super) fn activate(&mut self, layers: &[LayerSummary]) {
+    pub(super) fn activate(&mut self, layers: &[LayerListEntry]) {
         self.active = true;
         self.reconcile_layers(layers);
         if self.left_layer.is_none() && self.right_layer.is_none() {
@@ -107,11 +111,7 @@ impl SwipeState {
         right_layer: Option<LayerId>,
     ) {
         self.active = true;
-        self.split_t = if split_t.is_finite() {
-            split_t.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
+        self.split_t = sanitize_split_t(split_t);
         self.left_layer = left_layer;
         self.right_layer = right_layer;
     }
@@ -127,7 +127,7 @@ impl SwipeState {
     /// clearing removed layers and exiting swipe cleanly if no raster layers
     /// remain or if removing selected layer(s) leaves both sides unselected.
     /// Returns `true` when active swipe state changed.
-    pub(super) fn reconcile_layers(&mut self, layers: &[LayerSummary]) -> bool {
+    pub(super) fn reconcile_layers(&mut self, layers: &[LayerListEntry]) -> bool {
         let mut removed_any = false;
         if let Some(id) = self.left_layer
             && !layers.iter().any(|l| l.id == id)
@@ -181,46 +181,12 @@ impl SwipeState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layers::{ColormapId, LayerSummaryKind, TimelineCompareMode, TimelineSummary};
 
-    fn test_layer(raw_id: u64, visible: bool) -> LayerSummary {
-        LayerSummary {
+    fn test_layer(raw_id: u64, visible: bool) -> LayerListEntry {
+        LayerListEntry {
             id: LayerId::from_raw_for_test(raw_id),
             name: format!("Layer {raw_id}"),
-            is_remote: false,
-            remote_url: None,
             visible,
-            opacity: 1.0,
-            source_pixel_size_m: None,
-            footprint: None,
-            in_flight: 0,
-            pass_active: false,
-            crs_label: "EPSG:4326".to_owned(),
-            datum_warning: None,
-            sample_info: "RGBA8".to_owned(),
-            detail_limit_level: 0,
-            last_error: None,
-            can_move_up: false,
-            can_move_down: false,
-            kind: LayerSummaryKind::Timeline(Box::new(TimelineSummary {
-                width: None,
-                height: None,
-                epochs: Vec::new(),
-                filtered_indices: Vec::new(),
-                active_idx: 0,
-                compare: TimelineCompareMode::Single,
-                max_cloud_cover: None,
-                has_cloud_cover_data: false,
-                supports_scalar_diff: false,
-                supports_cross_fade: false,
-                diff_colormap: ColormapId::RdBu,
-                diff_invert_colormap: false,
-                diff_stretch_min: -1.0,
-                diff_stretch_max: 1.0,
-                band_math: None,
-                scientific: None,
-                categorical: None,
-            })),
         }
     }
 

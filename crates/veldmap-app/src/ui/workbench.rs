@@ -40,15 +40,18 @@ pub(crate) struct WorkbenchFrameOutput {
 }
 
 /// Active tab payload for [`show_workbench_panel`], avoiding per-frame
-/// snapshot allocations for whichever tab is currently inactive.
+/// snapshot allocations and unused mutable state borrows for whichever tab is
+/// currently inactive.
 pub(crate) enum WorkbenchTabInputs<'a> {
     Layers {
         layer_summaries: &'a [LayerSummary],
         unavailable_notices: &'a [UnavailableLayerNotice],
+        state: &'a mut LayersPanelState,
     },
     CloudStac {
         stac: StacViewSnapshot<'a>,
         draw_aoi_active: bool,
+        state: &'a mut StacUiState,
     },
 }
 
@@ -73,8 +76,6 @@ pub(crate) struct WorkbenchInputs<'a> {
 pub(crate) fn show_workbench_panel(
     ui: &mut egui::Ui,
     inputs: WorkbenchInputs<'_>,
-    layers_state: &mut LayersPanelState,
-    stac_state: &mut StacUiState,
 ) -> WorkbenchFrameOutput {
     let mut out = WorkbenchFrameOutput::default();
     let active_tab = inputs.tab.active_tab();
@@ -109,25 +110,27 @@ pub(crate) fn show_workbench_panel(
                 WorkbenchTabInputs::Layers {
                     layer_summaries,
                     unavailable_notices,
+                    state,
                 } => {
                     out.layer_actions = show_layers_tab_contents(
                         ui,
                         layer_summaries,
                         inputs.vector_summaries,
                         unavailable_notices,
-                        layers_state,
+                        state,
                     );
                 }
                 WorkbenchTabInputs::CloudStac {
                     stac,
                     draw_aoi_active,
+                    state,
                 } => {
                     out.stac_actions = show_stac_tab_contents(
                         ui,
                         &stac,
                         inputs.vector_summaries,
                         draw_aoi_active,
-                        stac_state,
+                        state,
                     );
                 }
             }

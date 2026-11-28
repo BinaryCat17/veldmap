@@ -1,7 +1,7 @@
 //! Request, persistence, and UI summary DTOs for multi-temporal `Timeline`
 //! overlay layers, decoupled from runtime epoch state and `serde` wire types.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use veldmap_net::sanitize_url_for_display;
 use veldmap_raster::ExternalBandMeta;
@@ -16,6 +16,7 @@ use super::super::{
     BandAssetPersistEntry, BandMathAssetOpenSpec, CategoricalSummary, ScientificSummary,
     StacItemRefreshPolicy,
 };
+use super::scan::ScannedTimelineFile;
 
 /// Comparison rendering mode for a multi-temporal `Timeline` layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -190,6 +191,24 @@ impl TimelineOpenRequest {
             diff_stretch_max: None,
             fly_to: true,
         }
+    }
+
+    pub(crate) fn from_scanned_folder(dir: &Path, files: Vec<ScannedTimelineFile>) -> Self {
+        let title = format!("Timeline — {}", crate::display_name_from_path(dir));
+        let epochs = files
+            .into_iter()
+            .map(|f| TimelineEpochSpec {
+                label: crate::display_name_from_path(&f.path),
+                date_label: f.date_label,
+                sort_key: f.sort_key,
+                cloud_cover: None,
+                source: TimelineEpochSourceSpec::LocalSingle {
+                    path: f.path,
+                    crs_override: None,
+                },
+            })
+            .collect();
+        Self::new_default(title, epochs)
     }
 }
 

@@ -7,14 +7,6 @@
 // fragments so uncovered pixels keep their quiet-NaN sentinel while valid
 // `0.0` reflectance is preserved intact.
 
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
-    grid_step_deg: f32,
-    grid_width_px: f32,
-    polar_r_cap: f32,
-    _pad0: f32,
-};
-
 struct ScratchSinglePatchUniform {
     offset_eye: vec3<f32>,
     scale: f32,

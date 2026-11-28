@@ -89,7 +89,7 @@ fn decode_budget_tracker_enforces_cap_and_cancels_waiters() {
     });
     rx_queued.recv().unwrap();
     // Wait until the large waiter is enqueued, then verify small try_reserve yields to it.
-    while lock_unpoisoned(&fifo.inner.state).waiters.is_empty() {
+    while !lock_unpoisoned(&fifo.inner.state).has_waiters() {
         std::thread::yield_now();
     }
     assert!(fifo.try_reserve(20).unwrap().is_none());

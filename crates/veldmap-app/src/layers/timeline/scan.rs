@@ -188,5 +188,5 @@ pub(crate) fn scan_dated_raster_folder(
 }
 
 #[cfg(test)]
-#[path = "timeline_scan_tests.rs"]
+#[path = "scan_tests.rs"]
 mod tests;

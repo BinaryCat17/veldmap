@@ -1,0 +1,312 @@
+//! Topmost overlay hit-testing, single-pass [`ResolvedProbe`] resolution,
+//! cache-key generation, and [`CursorReadout`] metadata construction.
+
+use veldmap_core::tile::{PixelFormat, SourceId};
+
+use crate::colormap::CategoricalPaletteId;
+
+use super::super::LayerId;
+use super::super::asset::{RasterAsset, has_affine_scaling};
+use super::super::band_math::BandMathLayerData;
+use super::super::layer::{LayerKind, OverlayLayer};
+use super::super::stack::LayerStack;
+use super::super::style::LayerStyle;
+use super::super::timeline::{
+    TimelineCompareMode, TimelineEpoch, TimelineEpochContent, TimelineLayerData,
+};
+use super::{CursorReadout, CursorReadoutValue, ProbeKey};
+
+#[derive(Clone, Copy)]
+pub(super) struct ProbeTarget {
+    pub(super) pixel: (u32, u32),
+    pub(super) lat_deg: f64,
+    pub(super) lon_deg: f64,
+}
+
+/// Unified probe target resolved once from `LayerStack` so cache key generation,
+/// readout metadata construction, and background job submission never re-dispatch
+/// across `LayerKind` / `Timeline` variants.
+pub(super) enum ResolvedProbeTarget<'a> {
+    Single {
+        asset: &'a RasterAsset,
+        style: &'a LayerStyle,
+    },
+    BandMath(&'a BandMathLayerData),
+    TemporalDiff {
+        label_a: &'a str,
+        label_b: &'a str,
+        content_a: &'a TimelineEpochContent,
+        content_b: &'a TimelineEpochContent,
+        style_rev: u64,
+        source_pixel_size_m: Option<(f64, f64)>,
+    },
+}
+
+pub(super) struct ResolvedProbe<'a> {
+    pub(super) layer_id: LayerId,
+    pub(super) display_name: String,
+    pub(super) is_remote: bool,
+    pub(super) target: ProbeTarget,
+    pub(super) kind: ResolvedProbeTarget<'a>,
+}
+
+pub(super) fn asset_pixel_at(
+    asset: &RasterAsset,
+    lat_deg: f64,
+    lon_deg: f64,
+) -> Option<(u32, u32)> {
+    let (fx, fy) = asset.geo().frame().fraction_at(lat_deg, lon_deg)?;
+    let desc = asset.source().description();
+    let px = ((fx * f64::from(desc.width)).floor() as i64)
+        .clamp(0, i64::from(desc.width.saturating_sub(1))) as u32;
+    let py = ((fy * f64::from(desc.height)).floor() as i64)
+        .clamp(0, i64::from(desc.height.saturating_sub(1))) as u32;
+    Some((px, py))
+}
+
+pub(super) fn content_is_remote(content: &TimelineEpochContent) -> bool {
+    let mut remote = false;
+    content.for_each_asset(|a| remote |= a.is_remote());
+    remote
+}
+
+fn timeline_probe_epoch(tl: &TimelineLayerData) -> Option<(&TimelineEpoch, &TimelineEpochContent)> {
+    let pick = |idx: usize| {
+        tl.epoch(idx)
+            .and_then(|e| e.ready_content().map(|c| (e, c)))
+    };
+    let active_idx = tl.active_idx();
+    match tl.compare() {
+        TimelineCompareMode::CrossFade {
+            ref_idx, blend_t, ..
+        } if blend_t < 0.5 && ref_idx != active_idx => pick(ref_idx).or_else(|| pick(active_idx)),
+        _ => pick(active_idx),
+    }
+}
+
+fn resolve_layer_probe(
+    layer: &OverlayLayer,
+    lat_deg: f64,
+    lon_deg: f64,
+) -> Option<ResolvedProbe<'_>> {
+    let layer_id = layer.id();
+    match layer.kind() {
+        LayerKind::SingleRaster { asset, style } => {
+            let pixel = asset_pixel_at(asset, lat_deg, lon_deg)?;
+            Some(ResolvedProbe {
+                layer_id,
+                display_name: layer.name().to_owned(),
+                is_remote: layer.is_remote(),
+                target: ProbeTarget {
+                    pixel,
+                    lat_deg,
+                    lon_deg,
+                },
+                kind: ResolvedProbeTarget::Single { asset, style },
+            })
+        }
+        LayerKind::BandMath(bm) => {
+            let pixel = asset_pixel_at(bm.reference_asset(), lat_deg, lon_deg)?;
+            Some(ResolvedProbe {
+                layer_id,
+                display_name: layer.name().to_owned(),
+                is_remote: layer.is_remote(),
+                target: ProbeTarget {
+                    pixel,
+                    lat_deg,
+                    lon_deg,
+                },
+                kind: ResolvedProbeTarget::BandMath(bm),
+            })
+        }
+        LayerKind::Timeline(tl) => {
+            let (epoch, content) = timeline_probe_epoch(tl)?;
+            let pixel = asset_pixel_at(content.reference_asset(), lat_deg, lon_deg)?;
+            let target = ProbeTarget {
+                pixel,
+                lat_deg,
+                lon_deg,
+            };
+
+            if tl.is_scalar_diff_ready()
+                && let TimelineCompareMode::ScalarDiff { ref_idx } = tl.compare()
+                && let Some((content_b, content_a)) = tl.active_and_ref_content()
+            {
+                let date_tag = tl
+                    .active_epoch()
+                    .map(|e| format!(" [{}]", e.date_label()))
+                    .unwrap_or_default();
+                let display_name = format!("{}{date_tag}", layer.name());
+                let is_remote = content_is_remote(content_a) || content_is_remote(content_b);
+                let label_a = tl.epoch(ref_idx).map_or("A", TimelineEpoch::date_label);
+                let label_b = tl.active_epoch().map_or("B", TimelineEpoch::date_label);
+                let style_rev = tl.band_math_style().map_or(0, |s| s.style_rev);
+                return Some(ResolvedProbe {
+                    layer_id,
+                    display_name,
+                    is_remote,
+                    target,
+                    kind: ResolvedProbeTarget::TemporalDiff {
+                        label_a,
+                        label_b,
+                        content_a,
+                        content_b,
+                        style_rev,
+                        source_pixel_size_m: tl.source_pixel_size_m(),
+                    },
+                });
+            }
+
+            let display_name = format!("{} [{}]", layer.name(), epoch.date_label());
+            let is_remote = content_is_remote(content);
+            let kind = match content {
+                TimelineEpochContent::Single { asset, style } => {
+                    ResolvedProbeTarget::Single { asset, style }
+                }
+                TimelineEpochContent::BandMath(bm) => ResolvedProbeTarget::BandMath(bm),
+            };
+            Some(ResolvedProbe {
+                layer_id,
+                display_name,
+                is_remote,
+                target,
+                kind,
+            })
+        }
+    }
+}
+
+pub(super) fn resolve_topmost_probe(
+    stack: &LayerStack,
+    lat_deg: f64,
+    lon_deg: f64,
+    excluded_layer: Option<LayerId>,
+) -> Option<ResolvedProbe<'_>> {
+    stack.layers().iter().rev().find_map(|layer| {
+        if !layer.is_active() || excluded_layer == Some(layer.id()) {
+            return None;
+        }
+        resolve_layer_probe(layer, lat_deg, lon_deg)
+    })
+}
+
+type EpochKeySlots = ([Option<SourceId>; 4], [Option<(u32, u32)>; 4]);
+
+fn fill_epoch_key_slots(content: &TimelineEpochContent, target: ProbeTarget) -> EpochKeySlots {
+    let mut sources = [None; 4];
+    let mut pixels = [None; 4];
+    let mut idx = 0usize;
+    content.for_each_asset(|asset| {
+        if idx < 4 {
+            sources[idx] = Some(asset.source_id());
+            pixels[idx] = asset_pixel_at(asset, target.lat_deg, target.lon_deg);
+            idx += 1;
+        }
+    });
+    (sources, pixels)
+}
+
+impl ResolvedProbe<'_> {
+    pub(super) fn probe_key(&self) -> ProbeKey {
+        match self.kind {
+            ResolvedProbeTarget::Single { asset, style } => {
+                let spec = asset.meta().spec;
+                let is_scl_palette =
+                    style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl;
+                ProbeKey::Single {
+                    source: asset.source_id(),
+                    band: spec.band,
+                    format: spec.format,
+                    is_scl_palette,
+                    x: self.target.pixel.0,
+                    y: self.target.pixel.1,
+                }
+            }
+            ResolvedProbeTarget::BandMath(bm) => {
+                let mut sources = [None; 5];
+                let mut pixels = [None; 5];
+                for (idx, asset) in bm.assets().take(5).enumerate() {
+                    sources[idx] = Some(asset.source_id());
+                    pixels[idx] = if idx == 0 {
+                        Some(self.target.pixel)
+                    } else {
+                        asset_pixel_at(asset, self.target.lat_deg, self.target.lon_deg)
+                    };
+                }
+                ProbeKey::BandMath {
+                    layer_id: self.layer_id,
+                    style_rev: bm.style.style_rev,
+                    sources,
+                    pixels,
+                }
+            }
+            ResolvedProbeTarget::TemporalDiff {
+                content_a,
+                content_b,
+                style_rev,
+                ..
+            } => {
+                let (sources_a, pixels_a) = fill_epoch_key_slots(content_a, self.target);
+                let (sources_b, pixels_b) = fill_epoch_key_slots(content_b, self.target);
+                ProbeKey::TemporalDiff {
+                    layer_id: self.layer_id,
+                    style_rev,
+                    sources_a,
+                    sources_b,
+                    pixels_a,
+                    pixels_b,
+                }
+            }
+        }
+    }
+
+    pub(super) fn build_readout(&self, value: CursorReadoutValue) -> CursorReadout {
+        match self.kind {
+            ResolvedProbeTarget::Single { asset, style } => {
+                let spec = asset.meta().spec;
+                let band_info = asset.source().description().band_info(spec.band);
+                CursorReadout {
+                    layer_name: self.display_name.clone(),
+                    is_remote: self.is_remote,
+                    pixel: self.target.pixel,
+                    source_pixel_size_m: asset.geo().source_pixel_size_m(),
+                    units: band_info.and_then(|b| b.units.clone()),
+                    has_affine_scaling: band_info.is_some_and(has_affine_scaling),
+                    log10_db: spec.format == PixelFormat::R32Float
+                        && style.scientific().preset.is_log10_db(),
+                    value,
+                }
+            }
+            ResolvedProbeTarget::BandMath(bm) => CursorReadout {
+                layer_name: self.display_name.clone(),
+                is_remote: self.is_remote,
+                pixel: self.target.pixel,
+                source_pixel_size_m: bm.source_pixel_size_m(),
+                units: bm.output_units(),
+                has_affine_scaling: false,
+                log10_db: false,
+                value,
+            },
+            ResolvedProbeTarget::TemporalDiff {
+                content_b,
+                source_pixel_size_m,
+                ..
+            } => {
+                let units = match content_b {
+                    TimelineEpochContent::BandMath(bm) => bm.output_units(),
+                    TimelineEpochContent::Single { asset, .. } => asset.band_units(),
+                };
+                CursorReadout {
+                    layer_name: self.display_name.clone(),
+                    is_remote: self.is_remote,
+                    pixel: self.target.pixel,
+                    source_pixel_size_m,
+                    units,
+                    has_affine_scaling: false,
+                    log10_db: false,
+                    value,
+                }
+            }
+        }
+    }
+}

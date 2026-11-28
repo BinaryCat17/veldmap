@@ -10,13 +10,13 @@ use veldmap_core::tile::{PixelFormat, TileStreamSpec};
 use veldmap_raster::{BandStats, RasterDescription};
 
 use crate::band_math::BandMathFormula;
-use crate::colormap::{CategoricalPaletteId, ColormapId};
+use crate::colormap::{CategoricalPaletteId, ColorbarInfo, ColormapId};
 
 use super::LayerId;
 use super::asset::{RasterAsset, is_non_identity_affine};
 use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary};
 use super::layer::{LayerKind, OverlayLayer};
-use super::style::{ColorbarInfo, LayerBandOption, LayerStyle, StretchPreset, format_band_label};
+use super::style::{LayerBandOption, LayerStyle, StretchPreset, format_band_label};
 use super::timeline::{
     TimelineCompareMode, TimelineEpoch, TimelineEpochContent, TimelineLayerData, TimelineSummary,
 };

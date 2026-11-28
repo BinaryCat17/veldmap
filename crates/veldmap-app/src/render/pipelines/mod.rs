@@ -133,13 +133,10 @@ pub(super) struct BodyPipelines {
     pub(super) grid: wgpu::RenderPipeline,
 }
 
-/// Owned Pass-2 raster overlay render pipelines passed by reference into
+/// Owned Pass-2 direct raster overlay render pipelines passed by reference into
 /// [`super::overlay::OverlayRenderer::record_direct_layer`].
 pub(super) struct OverlayPipelines {
     pub(super) display: wgpu::RenderPipeline,
-    /// `blend: None` Display pipeline targeting `Rgba8UnormSrgb` scratch slots
-    /// for 0%-bleed-through dual-epoch Display RGB cross-fade.
-    pub(super) display_scratch: wgpu::RenderPipeline,
     pub(super) scientific: wgpu::RenderPipeline,
     pub(super) categorical: wgpu::RenderPipeline,
 }
@@ -384,7 +381,7 @@ fn create_overlay_pipelines(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
     tile_bind_groups: &TileBindGroupCache,
-) -> OverlayPipelines {
+) -> (OverlayPipelines, wgpu::RenderPipeline) {
     let display_shader = wgsl_module(device, "overlay warp-mesh wgsl", OVERLAY_WGSL);
     let display_layout = pipeline_layout(
         device,
@@ -454,12 +451,14 @@ fn create_overlay_pipelines(
         "fs_categorical",
     );
 
-    OverlayPipelines {
-        display,
+    (
+        OverlayPipelines {
+            display,
+            scientific,
+            categorical,
+        },
         display_scratch,
-        scientific,
-        categorical,
-    }
+    )
 }
 
 fn create_vector_pipelines(device: &wgpu::Device, layouts: &SharedLayouts) -> VectorPipelines {
@@ -557,8 +556,10 @@ impl GlobePipelines {
     ) -> Self {
         let layouts = create_shared_layouts(device);
         let body = create_body_pipelines(device, &layouts, tile_bind_groups.rgba8_layout());
-        let overlay = create_overlay_pipelines(device, &layouts, tile_bind_groups);
-        let band_math = create_band_math_pipelines(device, &layouts, tile_bind_groups);
+        let (overlay, display_scratch) =
+            create_overlay_pipelines(device, &layouts, tile_bind_groups);
+        let band_math =
+            create_band_math_pipelines(device, &layouts, tile_bind_groups, display_scratch);
         let vector = create_vector_pipelines(device, &layouts);
         let composite = create_composite_pipelines(device, target_format);
 

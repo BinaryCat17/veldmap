@@ -3,12 +3,15 @@
 //! (`veldmap-remote-io`), offloaded tile persistence (`veldmap-tile-write`),
 //! and the local overlay I/O worker.
 //!
-//! Asynchronous open, reload, and completion reconciliation methods live in the
-//! private [`lifecycle`] submodule. Returns [`OverlayMutation`] records rather
-//! than mutating `GpuTileCache` / `PendingUploads` directly, matching
-//! `BasemapManager`'s clean boundary with `SceneState`.
+//! Typed layer edits live in [`edits`], asynchronous local/remote open and
+//! reload reconciliation live in [`lifecycle`], and multi-temporal epoch
+//! lifecycle management lives in [`timeline`]. Returns [`OverlayMutation`]
+//! records rather than mutating `GpuTileCache` / `PendingUploads` directly,
+//! matching `BasemapManager`'s clean boundary with `SceneState`.
 
+mod edits;
 mod lifecycle;
+mod timeline;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,12 +20,12 @@ use std::time::Duration;
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_core::tile::{SourceId, StreamKey, TileKey, TileStreamSpec};
+use veldmap_core::tile::{SourceId, StreamKey, TileKey};
 use veldmap_net::NetContext;
 use veldmap_raster::{DecodePool, DecodePoolConfig, DecodePoolHandle};
 use veldmap_storage::TileDiskCache;
 
-use crate::colormap::{CategoricalPaletteId, ColormapId};
+use crate::colormap::ColorbarInfo;
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadBatchReport, UploadSender};
 use crate::render::{DrawOverlayLayer, ScratchDemand};
 use crate::worker::SingleThreadWorker;
@@ -32,17 +35,18 @@ use super::disk_cache::TileWriteWorker;
 use super::frame::{LayerFrameCtx, PrepareFrameCtx, finish_scheduled_layer, prepare_layer_wanted};
 use super::io_worker::{OverlayIoCmd, OverlayIoResult, spawn_overlay_io_worker};
 use super::jobs::BandStatsTracker;
-use super::opener::bind_frame_with_override;
 use super::remote_opener::RemoteOpenTracker;
 use super::runtime::{OverlayRuntime, OverlayRuntimeDeps};
 use super::stack::{LayerStack, OverlayLayer};
-use super::timeline::TimelineCompareMode;
 use super::{
-    ColorbarInfo, CrsOverride, CursorReadout, LayerId, LayerSummary, OverlayPersistEntry,
-    StretchPreset,
+    CrsOverride, CursorReadout, LayerId, LayerListEntry, LayerSummary, OverlayPersistEntry,
 };
 
-fn alloc_seq(counter: &mut u64) -> u64 {
+pub(crate) use edits::{
+    BandMathEdit, OverlayEdit, OverlayMutation, SingleRasterEdit, TimelineEdit,
+};
+
+pub(super) fn alloc_seq(counter: &mut u64) -> u64 {
     let value = *counter;
     *counter = counter.saturating_add(1);
     value
@@ -60,65 +64,6 @@ pub(crate) struct OverlayManagerDeps {
     pub(crate) shutdown: CancelToken,
 }
 
-/// Kind-specific infallible edits for `SingleRaster` overlay layers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum SingleRasterEdit {
-    StretchPreset(StretchPreset),
-    StretchRange { min: f64, max: f64 },
-    Colormap { colormap: ColormapId, invert: bool },
-    CategoricalPalette(CategoricalPaletteId),
-}
-
-/// Kind-specific infallible edits for `BandMath` overlay layers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum BandMathEdit {
-    SetStretchRange {
-        min: f64,
-        max: f64,
-    },
-    SetColormap {
-        colormap: ColormapId,
-        invert: bool,
-    },
-    SetRgbStretch {
-        min: [f64; 3],
-        max: [f64; 3],
-        gamma: f32,
-    },
-    ResetStretch,
-    SetSclEnabled(bool),
-    SetSclMaskBits(u32),
-}
-
-/// Kind-specific infallible edits for `Timeline` overlay layers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum TimelineEdit {
-    SetActiveEpoch(usize),
-    StepEpoch(i32),
-    RetryEpoch(usize),
-    SetCloudFilter(Option<f32>),
-    SetCompareMode(TimelineCompareMode),
-    SetBlendT(f32),
-    SetDiffStretchRange { min: f64, max: f64 },
-    SetDiffColormap { colormap: ColormapId, invert: bool },
-    SingleRaster(SingleRasterEdit),
-    BandMath(BandMathEdit),
-}
-
-/// Typed infallible edit operation applied to an overlay layer via
-/// [`OverlayManager::edit_layer`] / `SceneState::edit_overlay`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum OverlayEdit {
-    SetVisible(bool),
-    SetOpacity(f32),
-    MoveUp,
-    MoveDown,
-    Remove,
-    SingleRaster(SingleRasterEdit),
-    BandMath(BandMathEdit),
-    Timeline(TimelineEdit),
-}
-
 /// Per-frame camera, viewport, cache, and appetite inputs for
 /// [`OverlayManager::build_and_schedule`].
 pub(crate) struct OverlayFrameCtx<'a> {
@@ -131,33 +76,24 @@ pub(crate) struct OverlayFrameCtx<'a> {
     pub(crate) carrier_keys: &'a mut HashSet<TileKey>,
 }
 
-/// Cache-purge side effects returned by [`OverlayManager`] mutations for
-/// `SceneState` to apply cleanly to `GpuTileCache` and `PendingUploads`.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct OverlayMutation {
-    pub(crate) changed: bool,
-    pub(crate) topology_changed: bool,
-    pub(crate) purge_sources: Vec<SourceId>,
-}
-
 /// Coordinates local and remote COG raster overlays: non-blocking local open/reload
 /// via the overlay I/O worker, isolated remote HTTP Range open/prefetch via
 /// `NetContext` + `veldmap-remote-io`, `StreamKey`-scoped two-lane scheduling,
 /// offloaded lossless QOI & `Lz4Raw` disk caching, and zoom-invariant CPU cursor readouts.
 pub(crate) struct OverlayManager {
-    stack: LayerStack,
-    next_layer_id: u64,
-    next_relaid: u64,
-    next_timeline_open_seq: u64,
-    workspace_epoch: u64,
-    workspace_cancel: CancelToken,
-    runtime: Arc<OverlayRuntime>,
+    pub(super) stack: LayerStack,
+    pub(super) next_layer_id: u64,
+    pub(super) next_relaid: u64,
+    pub(super) next_timeline_open_seq: u64,
+    pub(super) workspace_epoch: u64,
+    pub(super) workspace_cancel: CancelToken,
+    pub(super) runtime: Arc<OverlayRuntime>,
     remote_pool: Option<DecodePool>,
     tile_writer: Option<TileWriteWorker>,
-    remote_opener: RemoteOpenTracker,
-    cursor: CursorProber,
-    io_worker: SingleThreadWorker<OverlayIoCmd, OverlayIoResult>,
-    band_stats: BandStatsTracker,
+    pub(super) remote_opener: RemoteOpenTracker,
+    pub(super) cursor: CursorProber,
+    pub(super) io_worker: SingleThreadWorker<OverlayIoCmd, OverlayIoResult>,
+    pub(super) band_stats: BandStatsTracker,
 }
 
 impl OverlayManager {
@@ -259,13 +195,13 @@ impl OverlayManager {
         self.stack.max_scratch_requirements()
     }
 
-    fn request_band_stats_if_needed(&mut self, id: LayerId) {
+    pub(super) fn request_band_stats_if_needed(&mut self, id: LayerId) {
         if let Some(layer) = self.stack.get_mut(id) {
             self.band_stats.request_if_needed(layer, &self.runtime);
         }
     }
 
-    fn purge_source(&self, src: SourceId) {
+    pub(super) fn purge_source(&self, src: SourceId) {
         self.runtime.purge_source_runtime(src);
         self.cursor.invalidate_source(src);
     }
@@ -280,7 +216,7 @@ impl OverlayManager {
     ///   runtime state only (keeping GPU tiles warm across hide/show toggles).
     /// - For every stream whose source was not purged, cancels its job if no
     ///   other active layer uses that `StreamKey`.
-    fn release_sources_and_streams(
+    pub(super) fn release_sources_and_streams(
         &self,
         sources: &[SourceId],
         stream_keys: &[StreamKey],
@@ -305,6 +241,42 @@ impl OverlayManager {
                 self.cancel_stream_if_unused(sk);
             }
         }
+    }
+
+    pub(super) fn cancel_stream_if_unused(&self, stream_key: StreamKey) {
+        let still_used = self
+            .stack
+            .layers()
+            .iter()
+            .any(|l| l.is_active() && l.streams().any(|s| s.stream_key() == stream_key));
+        if !still_used {
+            self.runtime.cancel_stream(stream_key);
+        }
+    }
+
+    pub(super) fn mutate_layer(
+        &mut self,
+        id: LayerId,
+        f: impl FnOnce(&mut OverlayLayer) -> bool,
+    ) -> OverlayMutation {
+        OverlayMutation {
+            changed: self.stack.get_mut(id).is_some_and(f),
+            ..OverlayMutation::default()
+        }
+    }
+
+    pub(super) fn insert_opened_layer(
+        &mut self,
+        layer: OverlayLayer,
+        mutation: &mut OverlayMutation,
+    ) -> Option<FootprintBounds> {
+        let id = layer.id();
+        let bounds = layer.footprint();
+        self.stack.push(layer);
+        self.request_band_stats_if_needed(id);
+        mutation.changed = true;
+        mutation.topology_changed = true;
+        bounds
     }
 
     /// Return immutable UI summaries of all loaded overlay layers.
@@ -344,6 +316,30 @@ impl OverlayManager {
         summaries
     }
 
+    /// Lightweight identity and visibility entries for all loaded raster layers
+    /// in painter's order (lock-free; avoids runtime flight-stats queries).
+    pub(crate) fn layer_list_entries(&self) -> Vec<LayerListEntry> {
+        self.stack
+            .layers()
+            .iter()
+            .map(|layer| LayerListEntry {
+                id: layer.id(),
+                name: layer.name().to_owned(),
+                visible: layer.is_visible(),
+            })
+            .collect()
+    }
+
+    /// Display name of the topmost visible raster layer, if any.
+    pub(crate) fn topmost_visible_layer_name(&self) -> Option<String> {
+        self.stack
+            .layers()
+            .iter()
+            .rev()
+            .find(|layer| layer.is_visible())
+            .map(|layer| layer.name().to_owned())
+    }
+
     /// Number of loaded raster layers (O(1), lock-free).
     pub(crate) fn layer_count(&self) -> usize {
         self.stack.layers().len()
@@ -373,257 +369,8 @@ impl OverlayManager {
             .map(|layer| (layer.id(), layer.persist_entry()))
     }
 
-    /// Move an existing layer to painter's-order index `target_idx` (used when
-    /// asynchronously restored layers settle out of order).
-    pub(crate) fn move_layer_to_index(
-        &mut self,
-        id: LayerId,
-        target_idx: usize,
-    ) -> OverlayMutation {
-        OverlayMutation {
-            changed: self.stack.move_to_index(id, target_idx),
-            ..OverlayMutation::default()
-        }
-    }
-
-    /// Remove every loaded raster layer and cancel/fence any in-flight local or
-    /// remote opens from the prior workspace (e.g., before loading a
-    /// `.veldmap.json` project), returning purged `SourceId`s.
-    pub(crate) fn clear_all(&mut self) -> OverlayMutation {
-        self.workspace_cancel.cancel();
-        self.workspace_cancel = self.runtime.shutdown.child_token();
-        self.workspace_epoch = self.workspace_epoch.saturating_add(1);
-        let ids: Vec<LayerId> = self.layer_ids();
-        let mut combined = OverlayMutation::default();
-        for id in ids {
-            let m = self.remove_layer(id);
-            combined.changed |= m.changed;
-            combined.topology_changed |= m.topology_changed;
-            combined.purge_sources.extend(m.purge_sources);
-        }
-        combined
-    }
-
-    fn mutate_layer(
-        &mut self,
-        id: LayerId,
-        f: impl FnOnce(&mut OverlayLayer) -> bool,
-    ) -> OverlayMutation {
-        OverlayMutation {
-            changed: self.stack.get_mut(id).is_some_and(f),
-            ..OverlayMutation::default()
-        }
-    }
-
-    /// Apply an infallible [`OverlayEdit`] to `id`, returning cache-purge and
-    /// topology side effects for `SceneState`.
-    pub(crate) fn edit_layer(&mut self, id: LayerId, edit: OverlayEdit) -> OverlayMutation {
-        match edit {
-            OverlayEdit::SetVisible(visible) => self.set_visible(id, visible),
-            OverlayEdit::Remove => self.remove_layer(id),
-            OverlayEdit::MoveUp => OverlayMutation {
-                changed: self.stack.move_up(id),
-                ..OverlayMutation::default()
-            },
-            OverlayEdit::MoveDown => OverlayMutation {
-                changed: self.stack.move_down(id),
-                ..OverlayMutation::default()
-            },
-            OverlayEdit::SetOpacity(opacity) => {
-                self.mutate_layer(id, |layer| layer.set_opacity(opacity))
-            }
-            OverlayEdit::SingleRaster(sr_edit) => self.edit_single_raster_layer(id, sr_edit),
-            OverlayEdit::BandMath(bm_edit) => self.edit_band_math_layer(id, bm_edit),
-            OverlayEdit::Timeline(tl_edit) => self.edit_timeline_layer(id, tl_edit),
-        }
-    }
-
-    pub(super) fn edit_single_raster_layer(
-        &mut self,
-        id: LayerId,
-        sr_edit: SingleRasterEdit,
-    ) -> OverlayMutation {
-        match sr_edit {
-            SingleRasterEdit::StretchPreset(preset) => {
-                self.mutate_layer(id, |layer| layer.set_stretch_preset(preset))
-            }
-            SingleRasterEdit::StretchRange { min, max } => {
-                self.mutate_layer(id, |layer| layer.set_stretch_range(min, max))
-            }
-            SingleRasterEdit::Colormap { colormap, invert } => {
-                self.mutate_layer(id, |layer| layer.set_colormap(colormap, invert))
-            }
-            SingleRasterEdit::CategoricalPalette(palette) => {
-                self.mutate_layer(id, |layer| layer.set_categorical_palette(palette))
-            }
-        }
-    }
-
-    pub(super) fn edit_band_math_layer(
-        &mut self,
-        id: LayerId,
-        bm_edit: BandMathEdit,
-    ) -> OverlayMutation {
-        match bm_edit {
-            BandMathEdit::SetStretchRange { min, max } => {
-                self.mutate_layer(id, |layer| layer.set_stretch_range(min, max))
-            }
-            BandMathEdit::SetColormap { colormap, invert } => {
-                self.mutate_layer(id, |layer| layer.set_colormap(colormap, invert))
-            }
-            BandMathEdit::SetRgbStretch { min, max, gamma } => {
-                self.mutate_layer(id, |layer| layer.set_band_math_rgb_stretch(min, max, gamma))
-            }
-            BandMathEdit::ResetStretch => {
-                self.mutate_layer(id, OverlayLayer::reset_band_math_stretch)
-            }
-            BandMathEdit::SetSclEnabled(enabled) => {
-                let (changed, disabled_scl_streams) =
-                    self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
-                        layer.set_band_math_scl_enabled(enabled)
-                    });
-                for sk in disabled_scl_streams {
-                    self.cancel_stream_if_unused(sk);
-                }
-                OverlayMutation {
-                    changed,
-                    topology_changed: changed,
-                    purge_sources: Vec::new(),
-                }
-            }
-            BandMathEdit::SetSclMaskBits(bits) => {
-                self.mutate_layer(id, |layer| layer.set_band_math_scl_mask_bits(bits))
-            }
-        }
-    }
-
-    /// Rebind an existing layer's affine placement to `crs_override` (or reset
-    /// to its embedded/sidecar CRS when `None`), bumping `relaid` to rebuild
-    /// warp meshes without re-decoding image tiles.
-    pub(crate) fn override_layer_crs(
-        &mut self,
-        id: LayerId,
-        crs_override: Option<CrsOverride>,
-    ) -> Result<(Option<FootprintBounds>, OverlayMutation), String> {
-        let Some(layer) = self.stack.get_mut(id) else {
-            return Err("layer no longer exists".to_owned());
-        };
-        let Some(asset) = layer.single_asset() else {
-            return Err("only single-raster layers support per-layer CRS overrides".to_owned());
-        };
-        let frame = bind_frame_with_override(asset.source().description(), crs_override.as_ref())?;
-        let relaid = alloc_seq(&mut self.next_relaid);
-        layer.apply_rebound_frame(frame, crs_override, relaid);
-        Ok((
-            layer.footprint(),
-            OverlayMutation {
-                changed: true,
-                ..OverlayMutation::default()
-            },
-        ))
-    }
-
-    fn cancel_stream_if_unused(&self, stream_key: StreamKey) {
-        let still_used = self
-            .stack
-            .layers()
-            .iter()
-            .any(|l| l.is_active() && l.streams().any(|s| s.stream_key() == stream_key));
-        if !still_used {
-            self.runtime.cancel_stream(stream_key);
-        }
-    }
-
     pub(crate) fn has_layer(&self, id: LayerId) -> bool {
         self.stack.get(id).is_some()
-    }
-
-    /// Remove a layer from [`LayerStack`], cancelling active jobs and returning
-    /// its `SourceId`(s) for GPU/pending purge unless another layer still shares
-    /// that exact content fingerprint.
-    fn remove_layer(&mut self, id: LayerId) -> OverlayMutation {
-        let Some(mut removed) = self.stack.remove(id) else {
-            return OverlayMutation::default();
-        };
-        removed.cancel_stats_job();
-        removed.cancel_timeline_loading();
-        if let Some(tok) = removed.take_reload_cancel() {
-            tok.cancel();
-        }
-        let sources = removed.all_source_ids();
-        let stream_keys = removed.all_stream_keys();
-        let mut mutation = OverlayMutation {
-            changed: true,
-            topology_changed: true,
-            purge_sources: Vec::new(),
-        };
-        self.release_sources_and_streams(
-            &sources,
-            &stream_keys,
-            Some(0),
-            &mut mutation.purge_sources,
-        );
-        mutation
-    }
-
-    fn set_visible(&mut self, id: LayerId, visible: bool) -> OverlayMutation {
-        let (sources, stream_keys) = {
-            let Some(layer) = self.stack.get_mut(id) else {
-                return OverlayMutation::default();
-            };
-            if !layer.set_visible(visible) {
-                return OverlayMutation::default();
-            }
-            if !visible {
-                layer.cancel_timeline_loading();
-            }
-            (layer.all_source_ids(), layer.all_stream_keys())
-        };
-        if !visible {
-            let mut unused_gpu_purge = Vec::new();
-            self.release_sources_and_streams(&sources, &stream_keys, None, &mut unused_gpu_purge);
-        } else {
-            self.sync_timeline_epochs(id);
-            self.request_band_stats_if_needed(id);
-        }
-        OverlayMutation {
-            changed: true,
-            topology_changed: true,
-            purge_sources: Vec::new(),
-        }
-    }
-
-    pub(crate) fn set_layer_stream(
-        &mut self,
-        id: LayerId,
-        spec: TileStreamSpec,
-    ) -> Result<OverlayMutation, String> {
-        let (changed, old_stream, source_id) = {
-            let Some(layer) = self.stack.get_mut(id) else {
-                return Err("layer no longer exists".to_owned());
-            };
-            let Some(asset) = layer.single_asset() else {
-                return Err(
-                    "only single-raster layers support switching single-band streams".to_owned(),
-                );
-            };
-            let prev_stream = asset.meta().stream_key();
-            let source_id = asset.source_id();
-            let changed = layer.set_active_stream(spec)?;
-            (changed, prev_stream, source_id)
-        };
-        if !changed {
-            return Ok(OverlayMutation::default());
-        }
-        self.cancel_stream_if_unused(old_stream);
-        self.cursor.invalidate_source(source_id);
-        self.request_band_stats_if_needed(id);
-        self.runtime.request_reschedule();
-        Ok(OverlayMutation {
-            changed: true,
-            topology_changed: true,
-            purge_sources: Vec::new(),
-        })
     }
 
     pub(crate) fn record_upload_report(&mut self, report: &UploadBatchReport) {
@@ -736,9 +483,11 @@ impl OverlayManager {
             .query(&self.stack, &self.runtime, lat_deg, lon_deg, excluded_layer)
     }
 
-    /// Phase 1 shutdown: cancel active overlay passes, pointwise jobs, reloads,
-    /// cursor probes, and close the I/O and tile-write worker channels.
+    /// Phase 1 shutdown: cancel active workspace opens, overlay passes,
+    /// pointwise jobs, reloads, cursor probes, and close the I/O and
+    /// tile-write worker channels.
     pub(crate) fn begin_shutdown(&mut self) {
+        self.workspace_cancel.cancel();
         let mut all_sources = Vec::new();
         for layer in self.stack.layers() {
             for src in layer.all_source_ids() {

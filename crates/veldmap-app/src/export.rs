@@ -3,9 +3,8 @@
 //! invoked strictly off the UI thread before encoding via
 //! [`veldmap_raster::encode_png_rgba8`].
 
-use crate::colormap::sample_colormap_srgb;
+use crate::colormap::{ColorbarInfo, sample_colormap_srgb};
 use crate::format::{self, compute_scale_bar};
-use crate::layers::ColorbarInfo;
 
 /// User-configurable toggles for the Export PNG dialog.
 #[derive(Clone, Debug)]
@@ -41,6 +40,33 @@ pub(crate) struct CartographicOverlaySpec {
     pub(crate) include_colorbar: bool,
     pub(crate) colorbar: Option<ColorbarInfo>,
     pub(crate) caption: Option<String>,
+}
+
+impl CartographicOverlaySpec {
+    /// Assemble a capture-time overlay specification from dialog toggles and
+    /// live viewport metrics.
+    pub(crate) fn from_options(
+        opts: &CartographicExportOptions,
+        pixels_per_point: f32,
+        m_per_pt: f64,
+        heading_deg: f64,
+        colorbar: Option<ColorbarInfo>,
+    ) -> Self {
+        let caption = opts
+            .include_caption
+            .then(|| opts.caption_text.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self {
+            pixels_per_point,
+            m_per_pt,
+            heading_deg,
+            include_scale_bar: opts.include_scale_bar,
+            include_north_arrow: opts.include_north_arrow,
+            include_colorbar: opts.include_colorbar,
+            colorbar,
+            caption,
+        }
+    }
 }
 
 const BG_CARD: [u8; 4] = [11, 19, 32, 204];

@@ -1,17 +1,6 @@
-// Shared fullscreen vertex shader and scalar Band Math helpers included by
+// Shared scalar Band Math and `SCL` mask helpers included by
 // `band_math_reduce.wgsl` and `band_math_composite.wgsl` so single-epoch,
 // dual-epoch reduction, and final compositing evaluate identical formulas.
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let x = f32(i32(vid & 1u) * 4 - 1);
-    let y = f32(i32(vid >> 1u) * 4 - 1);
-    return vec4<f32>(x, y, 0.0, 1.0);
-}
-
-fn is_finite_f32(v: f32) -> bool {
-    return (bitcast<u32>(v) & 0x7F800000u) != 0x7F800000u;
-}
 
 struct ScalarEval {
     value: f32,

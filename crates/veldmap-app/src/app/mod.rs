@@ -8,11 +8,14 @@ mod actions;
 mod dialog_events;
 mod dialogs;
 mod fonts;
+mod io_events;
 mod png_export;
+mod restore_requests;
 mod restore_tracker;
 mod session_sync;
 mod swipe;
 mod viewport_bridge;
+mod viewport_geo;
 mod viewport_input;
 
 use std::path::PathBuf;
@@ -28,7 +31,6 @@ use veldmap_storage::detect_memory_budget;
 
 use crate::format;
 use crate::gpu_tiles::UploadChannelClosed;
-use crate::layers::LayerSummary;
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::scene::{SceneRepaintHint, SceneState};
 use crate::stac::{AuthTrust, StacSession};
@@ -253,9 +255,8 @@ impl VeldmapApp {
     }
 
     fn default_export_caption(&self) -> String {
-        let summaries = self.scene.overlays().layer_summaries();
-        if let Some(top) = summaries.iter().rev().find(|l| l.visible) {
-            return top.name.clone();
+        if let Some(name) = self.scene.overlays().topmost_visible_layer_name() {
+            return name;
         }
         let settings = self.storage.settings();
         if !settings.gibs_date.trim().is_empty() {
@@ -368,10 +369,10 @@ impl VeldmapApp {
                 }
             },
             ViewportToolMode::Swipe => {
-                let summaries = self.scene.overlays().layer_summaries();
-                if !summaries.is_empty() {
+                let entries = self.scene.overlays().layer_list_entries();
+                if !entries.is_empty() {
                     self.restore_tracker.clear_pending_swipe();
-                    self.swipe.activate(&summaries);
+                    self.swipe.activate(&entries);
                     self.persist_session_snapshot(false, &[]);
                 }
             }
@@ -534,17 +535,17 @@ impl VeldmapApp {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         frame: &eframe::Frame,
-    ) -> (bool, Option<Vec<LayerSummary>>) {
+    ) -> bool {
         if !self.panels.workbench_open {
-            return (false, None);
+            return false;
         }
         let total_layers = self.scene.total_layer_count();
         let vector_summaries = self.scene.vectors().summaries();
-        let (wb_out, reusable_summaries) = match self.panels.workbench_tab {
+        let wb_out = match self.panels.workbench_tab {
             WorkbenchTab::Layers => {
                 let layer_summaries = self.scene.overlays().layer_summaries();
                 let visible_notices = self.restore_tracker.visible_notices();
-                let wb_out = show_workbench_panel(
+                show_workbench_panel(
                     ui,
                     WorkbenchInputs {
                         total_layers,
@@ -552,20 +553,17 @@ impl VeldmapApp {
                         tab: WorkbenchTabInputs::Layers {
                             layer_summaries: &layer_summaries,
                             unavailable_notices: &visible_notices,
+                            state: &mut self.panels.layers,
                         },
                     },
-                    &mut self.panels.layers,
-                    &mut self.panels.stac,
-                );
-                let reusable = wb_out.layer_actions.is_empty().then_some(layer_summaries);
-                (wb_out, reusable)
+                )
             }
             WorkbenchTab::CloudStac => {
                 let stac_view = self
                     .scene
                     .stac()
                     .view_snapshot(&self.storage.settings().stac);
-                let wb_out = show_workbench_panel(
+                show_workbench_panel(
                     ui,
                     WorkbenchInputs {
                         total_layers,
@@ -573,12 +571,10 @@ impl VeldmapApp {
                         tab: WorkbenchTabInputs::CloudStac {
                             stac: stac_view,
                             draw_aoi_active: self.panels.draw_aoi_active,
+                            state: &mut self.panels.stac,
                         },
                     },
-                    &mut self.panels.layers,
-                    &mut self.panels.stac,
-                );
-                (wb_out, None)
+                )
             }
         };
         let mut needs_repaint = self.apply_layer_actions(wb_out.layer_actions, frame);
@@ -590,7 +586,7 @@ impl VeldmapApp {
             self.open_workbench_tab(tab);
             needs_repaint = true;
         }
-        (needs_repaint, reusable_summaries)
+        needs_repaint
     }
 
     fn copy_coord_to_clipboard(&mut self, ctx: &egui::Context, label: &str, text: String) {
@@ -621,17 +617,15 @@ impl VeldmapApp {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         frame: &eframe::Frame,
-        cached_layer_summaries: Option<Vec<LayerSummary>>,
     ) -> (Option<egui::Rect>, bool) {
         let mut viewport_rect = None;
         let mut viewport_needs_repaint = false;
-        let swipe_reconcile_summaries = if self.swipe.is_active() {
-            let s =
-                cached_layer_summaries.unwrap_or_else(|| self.scene.overlays().layer_summaries());
-            if self.swipe.reconcile_layers(&s) {
+        let swipe_entries = if self.swipe.is_active() {
+            let entries = self.scene.overlays().layer_list_entries();
+            if self.swipe.reconcile_layers(&entries) {
                 self.persist_session_snapshot(false, &[]);
             }
-            s
+            entries
         } else {
             Vec::new()
         };
@@ -731,7 +725,7 @@ impl VeldmapApp {
                             &painter,
                             rect,
                             div_x,
-                            &swipe_reconcile_summaries,
+                            &swipe_entries,
                             (self.swipe.left_layer(), self.swipe.right_layer()),
                             hovered_or_drag,
                         );
@@ -763,7 +757,7 @@ impl VeldmapApp {
             let (action, bar_rect) = hud::show_swipe_controls(
                 ctx,
                 rect,
-                &swipe_reconcile_summaries,
+                &swipe_entries,
                 self.swipe.left_layer(),
                 self.swipe.right_layer(),
             );
@@ -944,11 +938,9 @@ impl eframe::App for VeldmapApp {
             },
         );
 
-        let (wb_repaint, cached_summaries) = self.show_workbench_if_open(&ctx, ui, frame);
-        needs_repaint |= wb_repaint;
+        needs_repaint |= self.show_workbench_if_open(&ctx, ui, frame);
 
-        let (viewport_rect, viewport_repaint) =
-            self.show_globe_viewport(&ctx, ui, frame, cached_summaries);
+        let (viewport_rect, viewport_repaint) = self.show_globe_viewport(&ctx, ui, frame);
         needs_repaint |= viewport_repaint;
         let scene_hint = self.scene.end_frame();
 

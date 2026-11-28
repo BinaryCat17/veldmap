@@ -175,15 +175,8 @@ fn parse_lz4_header(
     let valid_w = read_u32(16);
     let valid_h = read_u32(20);
 
-    if width == 0 || height == 0 || valid_w == 0 || valid_h == 0 {
-        return Err(RasterError::InvalidDimensions { width, height });
-    }
-    let gutter_twice = u32::from(gutter).saturating_mul(2);
-    if valid_w.checked_add(gutter_twice).is_none_or(|w| w > width)
-        || valid_h.checked_add(gutter_twice).is_none_or(|h| h > height)
-    {
-        return Err(RasterError::InvalidDimensions { width, height });
-    }
+    DecodedTile::validate_geometry(width, height, valid_w, valid_h, gutter)
+        .map_err(|_| RasterError::InvalidDimensions { width, height })?;
 
     Ok(Lz4Header {
         format,

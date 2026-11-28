@@ -1,6 +1,6 @@
 //! Thin format-agnostic analytical [`RasterSource`] seam over concrete
-//! decoders ([`crate::TiffSource`], [`crate::PngSource`], [`crate::JpegSource`],
-//! and future mission codecs).
+//! decoders ([`crate::tiff::TiffSource`], [`crate::adapters::PngSource`], and
+//! [`crate::adapters::JpegSource`]).
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::tile::{

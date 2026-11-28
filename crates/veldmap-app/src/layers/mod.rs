@@ -15,13 +15,13 @@ mod jobs;
 mod layer;
 mod manager;
 mod opener;
+mod persist;
 mod remote_opener;
 mod runtime;
 mod stack;
 mod style;
 mod summary;
 mod timeline;
-mod timeline_scan;
 
 use std::path::{Path, PathBuf};
 
@@ -30,7 +30,6 @@ use veldmap_net::StacAuth;
 use veldmap_raster::ExternalBandMeta;
 
 pub(crate) use crate::band_math::BandMathFormula;
-pub(crate) use crate::colormap::ColormapId;
 pub(crate) use asset::StacCogAuthMode;
 pub(crate) use band_math::{
     BandChannelSample, BandMathPreset, BandMathReadout, BandMathStyleSpec, BandMathSummary,
@@ -41,14 +40,24 @@ pub(crate) use manager::{
     BandMathEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, SingleRasterEdit, TimelineEdit,
 };
-pub(crate) use style::{ColorbarInfo, LayerStyleSpec, StretchPreset, TrackKind};
+pub(crate) use persist::{BandAssetPersistEntry, OverlayPersistEntry};
+pub(crate) use style::{LayerStyleSpec, StretchPreset, TrackKind};
 pub(crate) use summary::{CategoricalSummary, LayerSummary, LayerSummaryKind, ScientificSummary};
 pub(crate) use timeline::{
-    TimelineCompareMode, TimelineEpochLoadState, TimelineEpochPersistEntry,
+    ScannedTimelineFile, TimelineCompareMode, TimelineEpochLoadState, TimelineEpochPersistEntry,
     TimelineEpochPersistSource, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
-    TimelineSummary,
+    TimelineSummary, scan_dated_raster_folder,
 };
-pub(crate) use timeline_scan::{ScannedTimelineFile, scan_dated_raster_folder};
+
+/// Lightweight raster-layer identity and visibility entry used by split-screen
+/// Swipe controls and export caption defaults without cloning full
+/// [`LayerSummary`] snapshots or acquiring runtime stats mutexes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LayerListEntry {
+    pub(crate) id: LayerId,
+    pub(crate) name: String,
+    pub(crate) visible: bool,
+}
 
 /// Unique identifier for a loaded overlay layer in [`stack::LayerStack`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -188,78 +197,6 @@ pub(crate) struct LocalBandMathSpec {
     pub(crate) formula: BandMathFormula,
     pub(crate) inputs: Vec<LocalBandMathInput>,
     pub(crate) scl: Option<LocalBandMathInput>,
-}
-
-/// Constituent local or remote asset snapshot inside
-/// [`OverlayPersistEntry::BandMath`].
-#[derive(Clone, Debug)]
-pub(crate) enum BandAssetPersistEntry {
-    Local {
-        label: String,
-        path: PathBuf,
-        crs_override: Option<CrsOverride>,
-        band_index: u16,
-    },
-    Remote {
-        label: String,
-        canonical_url: String,
-        auth_mode: StacCogAuthMode,
-        external_bands: Vec<ExternalBandMeta>,
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
-        band_index: u16,
-    },
-}
-
-/// Owned persistence snapshot of a loaded raster overlay layer (local raster,
-/// remote COG, or heterogeneous local/remote Band Math recipe) for
-/// `session.json` and `.veldmap.json` serialization without coupling `layers`
-/// to `crate::storage::wire` or `crate::storage::layers`.
-#[derive(Clone, Debug)]
-pub(crate) enum OverlayPersistEntry {
-    LocalRaster {
-        path: PathBuf,
-        visible: bool,
-        opacity: f32,
-        crs_override: Option<CrsOverride>,
-        style: Option<LayerStyleSpec>,
-    },
-    RemoteCog {
-        canonical_url: String,
-        title: String,
-        auth_mode: StacCogAuthMode,
-        external_bands: Vec<ExternalBandMeta>,
-        is_scl: bool,
-        stac_item_href: Option<String>,
-        asset_key: Option<String>,
-        visible: bool,
-        opacity: f32,
-        style: Option<LayerStyleSpec>,
-    },
-    BandMath {
-        title: String,
-        visible: bool,
-        opacity: f32,
-        bands: Vec<BandAssetPersistEntry>,
-        scl: Option<BandAssetPersistEntry>,
-        style: BandMathStyleSpec,
-    },
-    Timeline {
-        title: String,
-        visible: bool,
-        opacity: f32,
-        epochs: Vec<TimelineEpochPersistEntry>,
-        recipe_preset: Option<BandMathPreset>,
-        band_math_style: Option<BandMathStyleSpec>,
-        single_style: Option<LayerStyleSpec>,
-        active_idx: usize,
-        compare: TimelineCompareMode,
-        max_cloud_cover: Option<f32>,
-        diff_colormap: ColormapId,
-        diff_invert_colormap: bool,
-        diff_stretch_min: f64,
-        diff_stretch_max: f64,
-    },
 }
 
 /// Tagged kind of a remote overlay layer reported by [`OverlayIoEvent`].

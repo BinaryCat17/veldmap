@@ -44,18 +44,6 @@ impl CompositeShaderMode {
     }
 }
 
-const _: () = {
-    assert!(
-        CompositeShaderMode::NormalizedDiff.as_u32()
-            == BandMathFormula::NormalizedDiff.shader_mode()
-    );
-    assert!(CompositeShaderMode::Difference.as_u32() == BandMathFormula::Difference.shader_mode());
-    assert!(CompositeShaderMode::Ratio.as_u32() == BandMathFormula::Ratio.shader_mode());
-    assert!(
-        CompositeShaderMode::RgbComposite.as_u32() == BandMathFormula::RgbComposite.shader_mode()
-    );
-};
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct CameraUniform {

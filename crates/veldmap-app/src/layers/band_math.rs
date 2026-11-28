@@ -3,10 +3,14 @@
 //! GPU scratch/composite rendering and zoom-invariant CPU cursor readouts so
 //! physical-space formulas never diverge.
 
+use veldmap_core::geo::CullFrustum;
+use veldmap_core::tile::StreamKey;
+
 use crate::band_math::{BandMathFormula, clamp_rgb_gamma};
 use crate::colormap::{ColormapId, DEFAULT_SCL_MASK_BITS};
+use crate::render::ScratchDemand;
 
-use super::asset::RasterAsset;
+use super::asset::{LayerStream, RasterAsset};
 use super::style::{ensure_non_degenerate_max, normalize_stretch_range};
 
 /// Upper exclusive bound on discrete `SCL` class IDs representable in the
@@ -345,13 +349,13 @@ impl BandMathStyle {
     /// Return whether `scl_class` is currently masked out by this layer's `SCL`
     /// configuration.
     #[cfg(test)]
-    pub(crate) const fn is_scl_masked(&self, scl_class: u16) -> bool {
+    const fn is_scl_masked(&self, scl_class: u16) -> bool {
         is_scl_class_masked(self.scl_mask_enabled, self.scl_mask_bits, scl_class)
     }
 }
 
 /// Evaluate whether `scl_class` is masked out under `enabled` + `mask_bits`.
-pub(crate) const fn is_scl_class_masked(enabled: bool, mask_bits: u32, scl_class: u16) -> bool {
+pub(super) const fn is_scl_class_masked(enabled: bool, mask_bits: u32, scl_class: u16) -> bool {
     enabled && (scl_class as u32) < MAX_SCL_MASK_CLASSES && ((mask_bits & (1u32 << scl_class)) != 0)
 }
 
@@ -389,6 +393,52 @@ impl BandMathLayerData {
 
     pub(super) fn assets_mut(&mut self) -> impl Iterator<Item = &mut RasterAsset> {
         self.bands.iter_mut().chain(self.scl.iter_mut())
+    }
+
+    pub(super) fn active_stream_count(&self) -> usize {
+        self.bands.len() + usize::from(self.scl.is_some() && self.style.scl_mask_enabled)
+    }
+
+    pub(super) fn push_active_streams<'a>(&'a self, out: &mut Vec<&'a LayerStream>) {
+        for b in &self.bands {
+            out.push(b.stream());
+        }
+        if self.style.scl_mask_enabled
+            && let Some(scl) = &self.scl
+        {
+            out.push(scl.stream());
+        }
+    }
+
+    pub(super) fn scratch_requirements(&self) -> ScratchDemand {
+        ScratchDemand {
+            float_bands: self.bands.len().min(4),
+            needs_u8_mask: self.scl.is_some() && self.style.scl_mask_enabled,
+            rgba_targets: 0,
+        }
+    }
+
+    pub(super) fn intersects_frustum(&mut self, frustum: &CullFrustum) -> bool {
+        self.bands
+            .iter_mut()
+            .any(|b| b.geo_mut().intersects_frustum(frustum))
+            || (self.style.scl_mask_enabled
+                && self
+                    .scl
+                    .as_mut()
+                    .is_some_and(|s| s.geo_mut().intersects_frustum(frustum)))
+    }
+
+    pub(super) fn clear_wanted(&mut self) {
+        for asset in self.assets_mut() {
+            asset.clear_wanted();
+        }
+    }
+
+    pub(super) fn disable_scl_wanted(&mut self) -> Option<StreamKey> {
+        let scl = self.scl.as_mut()?;
+        scl.clear_wanted();
+        Some(scl.meta().stream_key())
     }
 }
 

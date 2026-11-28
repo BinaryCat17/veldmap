@@ -19,7 +19,9 @@ mod scheduler;
 mod singleflight;
 mod source;
 
-pub use binding::{frame_from_description, frame_from_description_with_override};
+#[cfg(any(test, feature = "test-support"))]
+pub use binding::frame_from_description;
+pub use binding::frame_from_description_with_override;
 pub use cascade::TileEmit;
 pub use chunk_cache::SharedChunkCache;
 pub use metadata::{

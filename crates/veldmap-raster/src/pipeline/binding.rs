@@ -12,6 +12,7 @@ use super::metadata::{GeoPlacement, PlacementCrs, RasterDescription};
 ///
 /// Prefers a dense tie-point lattice (`> 4` ties), then an explicit custom CRS
 /// or EPSG placement (`GeoPlacement`), then a 4-corner geographic tie-point grid.
+#[cfg(any(test, feature = "test-support"))]
 pub fn frame_from_description(desc: &RasterDescription) -> Result<Frame, RasterError> {
     frame_from_description_with_override(desc, None)
 }

@@ -69,7 +69,7 @@ fn resolve_cog_auth_enforces_origin_presigned_and_result_coupling() {
 
     let mut session = test_session();
     // Public search result must NEVER attach custom credentials.
-    session.set_result_auth_context_for_test(false, None);
+    session.set_result_auth_context_for_test(false, None, veldmap_net::StacAuth::None);
     let (u, h) = session.resolve_cog_auth(
         "https://sentinel-cogs.s3.amazonaws.com/a.tif",
         StacCogAuthMode::FromSearchResult,
@@ -79,7 +79,11 @@ fn resolve_cog_auth_enforces_origin_presigned_and_result_coupling() {
     assert!(h.is_empty());
 
     // Custom search result: same-origin gets Bearer header, cross-origin does not.
-    session.set_result_auth_context_for_test(true, Some("https://stac.private.example/v1"));
+    session.set_result_auth_context_for_test(
+        true,
+        Some("https://stac.private.example/v1"),
+        stac_settings.profiles[0].to_stac_auth(),
+    );
     let (_, same_hdrs) = session.resolve_cog_auth(
         "https://stac.private.example/assets/a.tif",
         StacCogAuthMode::FromSearchResult,
@@ -96,6 +100,11 @@ fn resolve_cog_auth_enforces_origin_presigned_and_result_coupling() {
     // Already-presigned URL never gets dual auth or double SAS.
     stac_settings.profiles[0].auth_kind = StacAuthKind::SasQuery;
     stac_settings.profiles[0].auth_secret = "sv=2024&sig=custom".to_owned();
+    session.set_result_auth_context_for_test(
+        true,
+        Some("https://stac.private.example/v1"),
+        stac_settings.profiles[0].to_stac_auth(),
+    );
     let presigned = "https://blob.example/a.tif?X-Amz-Signature=existing";
     let (u2, h2) =
         session.resolve_cog_auth(presigned, StacCogAuthMode::DirectCustom, &stac_settings);
@@ -110,6 +119,23 @@ fn resolve_cog_auth_enforces_origin_presigned_and_result_coupling() {
     );
     assert_eq!(u3, "https://blob.example/a.tif?sv=2024&sig=custom");
     assert!(h3.is_empty());
+
+    // build_cog_request and build_recipe_request attach refresh_policy when
+    // STAC item href + asset key are present.
+    let cog_req = session.build_cog_request(
+        StacCogStreamSpec {
+            url: RedactedUrl::new("https://blob.example/a.tif"),
+            title: "Scene A".to_owned(),
+            auth_mode: StacCogAuthMode::FromSearchResult,
+            external_bands: Vec::new(),
+            is_scl: false,
+            stac_item_href: Some("https://stac.private.example/items/a".to_owned()),
+            asset_key: Some("visual".to_owned()),
+        },
+        &stac_settings,
+    );
+    assert!(cog_req.refresh_policy.is_some());
+    assert_eq!(cog_req.url, "https://blob.example/a.tif?sv=2024&sig=custom");
 }
 
 #[test]

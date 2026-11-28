@@ -169,7 +169,7 @@ fn find_recipe(view: &StacItemView, preset: BandMathPreset) -> Option<&StacRecip
     view.recipes.iter().find(|r| r.preset == preset)
 }
 
-fn to_remote_band_spec(
+pub(super) fn to_remote_band_spec(
     asset: &StacRecipeAssetView,
     auth_mode: StacCogAuthMode,
     stac_settings: &StacSettings,

@@ -247,17 +247,18 @@ impl BasemapManager {
         self.polar_rim.next_flush_delay(Instant::now())
     }
 
-    /// Return whether `key` is a currently reachable `PolarCap` revision
-    /// (base `decode_rev == 0`, active `polar_revs`, or warm `polar_fallback_revs`).
-    pub(crate) fn is_retained_polar_rev(&self, key: &TileKey) -> bool {
+    /// Return whether `key` is a superseded harmonic `PolarCap` tile
+    /// (`decode_rev > 0` matching neither active `polar_revs` nor warm
+    /// `polar_fallback_revs`).
+    pub(crate) fn is_stale_polar_key(&self, key: &TileKey) -> bool {
         let TileScheme::PolarCap { north } = key.scheme else {
-            return true;
+            return false;
         };
         if key.decode_rev == 0 {
-            return true;
+            return false;
         }
         let idx = usize::from(!north);
-        key.decode_rev == self.polar_revs[idx] || key.decode_rev == self.polar_fallback_revs[idx]
+        key.decode_rev != self.polar_revs[idx] && key.decode_rev != self.polar_fallback_revs[idx]
     }
 
     /// Active planetary [`QuadtreeConfig`] matched to the selected basemap.

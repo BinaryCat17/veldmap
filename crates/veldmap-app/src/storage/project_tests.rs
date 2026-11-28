@@ -163,12 +163,12 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
     }
     match &loaded.open_layers[1] {
         SavedLayerEntry::RemoteCog(e) => {
-            assert_eq!(e.url, "https://sentinel-cogs.example.org/B04.tif");
+            assert_eq!(e.url(), "https://sentinel-cogs.example.org/B04.tif");
             assert_eq!(
-                e.stac_item_href.as_deref(),
+                e.stac_item_href(),
                 Some("https://stac.example.org/items/s2")
             );
-            assert_eq!(e.asset_key.as_deref(), Some("red"));
+            assert_eq!(e.asset_key(), Some("red"));
             assert_eq!(e.auth_mode(), StacCogAuthMode::FromSearchResult);
         }
         other => panic!("expected RemoteCog, got {other:?}"),

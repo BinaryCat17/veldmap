@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 
 use crate::export::CartographicOverlaySpec;
-use crate::layers::{CrsOverride, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest};
+use crate::layers::{CrsOverride, TimelineOpenRequest};
 use crate::stac::AuthTrust;
 use crate::storage::project::is_project_path;
 use crate::ui::workbench::WorkbenchTab;
@@ -32,11 +32,7 @@ impl VeldmapApp {
         }
         self.panels.layers.clear_error();
         if let Some(proj_path) = paths.iter().find(|p| is_project_path(p)).cloned() {
-            if let Err(err) = self.dialogs.spawn_load_project_path(proj_path.clone()) {
-                let reason = match err {
-                    DialogSpawnError::Busy => "another project load is in progress",
-                    DialogSpawnError::SpawnFailed => "failed to spawn background project loader",
-                };
+            if let Err(reason) = self.dialogs.spawn_load_project_path(proj_path.clone()) {
                 self.panels.layers.push_error(format!(
                     "Failed to load project '{}': {reason}",
                     proj_path.display()
@@ -127,21 +123,7 @@ impl VeldmapApp {
                 }
                 FileDialogEvent::TimelineFolderScanned { dir, result } => match result {
                     Ok(files) => {
-                        let title = format!("{} Timeline", crate::display_name_from_path(&dir));
-                        let epochs = files
-                            .into_iter()
-                            .map(|f| TimelineEpochSpec {
-                                label: crate::display_name_from_path(&f.path),
-                                date_label: f.date_label,
-                                sort_key: f.sort_key,
-                                cloud_cover: None,
-                                source: TimelineEpochSourceSpec::LocalSingle {
-                                    path: f.path,
-                                    crs_override: None,
-                                },
-                            })
-                            .collect();
-                        let req = TimelineOpenRequest::new_default(title, epochs);
+                        let req = TimelineOpenRequest::from_scanned_folder(&dir, files);
                         match self.scene.open_timeline(req) {
                             Ok(_) => {
                                 self.panels.layers.clear_error();
@@ -201,7 +183,6 @@ impl VeldmapApp {
                     }
                 }
                 FileDialogEvent::PngExportPathPicked(path) => {
-                    let opts = self.png_export.options().clone();
                     let ppp = ctx.pixels_per_point();
                     let height_pt = self.viewport.viewport_rect().map_or(
                         self.viewport.viewport_height_px() / f64::from(ppp.max(0.5)),
@@ -209,20 +190,13 @@ impl VeldmapApp {
                     );
                     let m_per_pt = self.camera.metres_per_pixel(height_pt);
                     let colorbar = self.scene.overlays().topmost_colorbar_info();
-                    let caption = opts
-                        .include_caption
-                        .then(|| opts.caption_text.trim().to_owned())
-                        .filter(|s| !s.is_empty());
-                    let spec = CartographicOverlaySpec {
-                        pixels_per_point: ppp,
+                    let spec = CartographicOverlaySpec::from_options(
+                        self.png_export.options(),
+                        ppp,
                         m_per_pt,
-                        heading_deg: self.camera.heading_deg(),
-                        include_scale_bar: opts.include_scale_bar,
-                        include_north_arrow: opts.include_north_arrow,
-                        include_colorbar: opts.include_colorbar,
+                        self.camera.heading_deg(),
                         colorbar,
-                        caption,
-                    };
+                    );
                     self.png_export.begin_capture(path, spec);
                 }
             }

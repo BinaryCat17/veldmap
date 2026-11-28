@@ -49,6 +49,19 @@ impl ColormapId {
     }
 }
 
+/// Viewport HUD and PNG-export colorbar snapshot for the topmost visible
+/// scientific layer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ColorbarInfo {
+    pub(crate) title: String,
+    pub(crate) units: Option<String>,
+    pub(crate) min: f64,
+    pub(crate) max: f64,
+    pub(crate) log10_db: bool,
+    pub(crate) colormap: ColormapId,
+    pub(crate) invert_colormap: bool,
+}
+
 /// Discrete categorical palette presets for `R8Uint` / `R16Uint` layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CategoricalPaletteId {

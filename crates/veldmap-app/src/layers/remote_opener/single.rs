@@ -12,7 +12,7 @@ use veldmap_net::{
     is_valid_http_endpoint, same_http_origin, sanitize_url_for_display,
     sanitize_url_for_persistence, url_has_presigned_query,
 };
-use veldmap_raster::{DecodeJob, DecodeJobKey, ExternalBandMeta, RasterSource};
+use veldmap_raster::{DecodeJob, DecodeJobKey, DecodePoolHandle, ExternalBandMeta, RasterSource};
 
 use super::super::asset::{RemoteAssetMeta, StacCogAuthMode};
 use super::super::opener::{open_local_raster, open_remote_cog_source};
@@ -21,9 +21,9 @@ use super::super::{CrsOverride, StacItemRefreshPolicy};
 
 type OpenCallback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 
-/// RAII drop guard guaranteeing every spawned remote COG or local band-math
-/// asset open settles its callback even if the async task panics or the
-/// `remote_pool` queue evicts the `DecodeJob`, preventing multi-asset
+/// RAII drop guard guaranteeing every spawned remote COG or local band-math /
+/// timeline asset open settles its callback even if the async task panics or
+/// the target decode pool evicts the `DecodeJob`, preventing multi-asset
 /// `BandSetCollector` hangs.
 struct OpenCallbackGuard<T> {
     done: Arc<Mutex<Option<OpenCallback<T>>>>,
@@ -31,23 +31,16 @@ struct OpenCallbackGuard<T> {
     interrupted_msg: &'static str,
 }
 
-impl<T: 'static> OpenCallbackGuard<T> {
-    fn new_pair<F>(
-        on_done: F,
-        cancel: &CancelToken,
-        interrupted_msg: &'static str,
-    ) -> (Self, Arc<Mutex<Option<OpenCallback<T>>>>)
+impl<T: Send + 'static> OpenCallbackGuard<T> {
+    fn new<F>(on_done: F, cancel: &CancelToken, interrupted_msg: &'static str) -> Self
     where
         F: FnOnce(Result<T, String>) + Send + 'static,
     {
-        let done: Arc<Mutex<Option<OpenCallback<T>>>> =
-            Arc::new(Mutex::new(Some(Box::new(on_done))));
-        let guard = Self {
-            done: Arc::clone(&done),
+        Self {
+            done: Arc::new(Mutex::new(Some(Box::new(on_done)))),
             cancel: cancel.clone(),
             interrupted_msg,
-        };
-        (guard, done)
+        }
     }
 
     fn resolve(self, res: Result<T, String>) {
@@ -57,6 +50,37 @@ impl<T: 'static> OpenCallbackGuard<T> {
         {
             cb(res);
         }
+    }
+
+    fn submit_job<W>(
+        self,
+        rt: &OverlayRuntime,
+        pool: &DecodePoolHandle,
+        open_id: u64,
+        busy_msg: &'static str,
+        work: W,
+    ) where
+        W: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let done = Arc::clone(&self.done);
+        let cancel = self.cancel.clone();
+        let reject_cancel = self.cancel.clone();
+        let job = DecodeJob {
+            key: DecodeJobKey::Open(open_id),
+            queued_bytes: 64 * 1024,
+            cancel,
+            work: Box::new(move || {
+                self.resolve(work());
+            }),
+        };
+        let _ = rt.try_submit_guarded(pool, job, false, move || {
+            let cb = lock_unpoisoned(&done).take();
+            if !reject_cancel.is_cancelled()
+                && let Some(cb) = cb
+            {
+                cb(Err(busy_msg.to_owned()));
+            }
+        });
     }
 }
 
@@ -69,37 +93,6 @@ impl<T> Drop for OpenCallbackGuard<T> {
             cb(Err(self.interrupted_msg.to_owned()));
         }
     }
-}
-
-fn submit_guarded_open_job<T, W>(
-    rt: &OverlayRuntime,
-    open_id: u64,
-    cancel: CancelToken,
-    guard: OpenCallbackGuard<T>,
-    done: Arc<Mutex<Option<OpenCallback<T>>>>,
-    busy_msg: &'static str,
-    work: W,
-) where
-    T: Send + 'static,
-    W: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    let reject_cancel = cancel.clone();
-    let job = DecodeJob {
-        key: DecodeJobKey::Open(open_id),
-        queued_bytes: 64 * 1024,
-        cancel,
-        work: Box::new(move || {
-            guard.resolve(work());
-        }),
-    };
-    let _ = rt.try_submit_guarded(&rt.remote_pool, job, false, move || {
-        let cb = lock_unpoisoned(&done).take();
-        if !reject_cancel.is_cancelled()
-            && let Some(cb) = cb
-        {
-            cb(Err(busy_msg.to_owned()));
-        }
-    });
 }
 
 pub(super) struct RemoteAssetMetaInput {
@@ -302,8 +295,7 @@ where
         refresh,
         cancel,
     } = spec;
-    let (guard, done) =
-        OpenCallbackGuard::new_pair(on_done, &cancel, "remote COG open interrupted or evicted");
+    let guard = OpenCallbackGuard::new(on_done, &cancel, "remote COG open interrupted or evicted");
     let handle = net.handle().clone();
     handle.spawn(async move {
         let range_source =
@@ -327,12 +319,10 @@ where
 
         let job_rt = Arc::clone(&rt);
         let job_cancel = cancel.clone();
-        submit_guarded_open_job(
+        guard.submit_job(
             &rt,
+            &rt.remote_pool,
             open_id,
-            cancel,
-            guard,
-            done,
             "remote I/O pool is busy or shutting down",
             move || {
                 open_remote_cog_source(
@@ -348,6 +338,9 @@ where
     });
 }
 
+/// Spawn one local band-math / timeline asset open onto `fast_pool`
+/// (`rt.pool_for_source(false)`) so slow remote HTTP IFD reads on
+/// `veldmap-remote-io` can never stall purely local SSD opens.
 pub(super) fn spawn_local_band_open<F>(
     rt: Arc<OverlayRuntime>,
     open_id: u64,
@@ -358,20 +351,18 @@ pub(super) fn spawn_local_band_open<F>(
 ) where
     F: FnOnce(Result<(Arc<dyn RasterSource>, Frame), String>) + Send + 'static,
 {
-    let (guard, done) = OpenCallbackGuard::new_pair(
+    let guard = OpenCallbackGuard::new(
         on_done,
         &cancel,
         "local band asset open interrupted or evicted",
     );
     let job_rt = Arc::clone(&rt);
     let job_cancel = cancel.clone();
-    submit_guarded_open_job(
+    guard.submit_job(
         &rt,
+        rt.pool_for_source(false),
         open_id,
-        cancel,
-        guard,
-        done,
-        "remote/band I/O pool is busy or shutting down",
+        "fast decode pool is busy or shutting down",
         move || {
             open_local_raster(
                 &path,
@@ -384,4 +375,79 @@ pub(super) fn spawn_local_band_open<F>(
             .map_err(|e| e.message)
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use veldmap_net::StacAuth;
+
+    use super::*;
+
+    #[test]
+    fn validate_refreshed_asset_href_enforces_canonical_match_no_downgrade_and_header_fencing() {
+        let policy = StacItemRefreshPolicy {
+            item_auth: StacAuth::Bearer("tok".to_owned()),
+            asset_auth_origin: Some("https://stac.corp.example/v1".to_owned()),
+            asset_headers: vec![("Authorization".to_owned(), "Bearer tok".to_owned())],
+        };
+
+        // 1. Matching canonical URL with fresh presigned query strips Bearer headers!
+        let (u, h) = validate_refreshed_asset_href(
+            "https://stac.corp.example/assets/b04.tif",
+            "https://stac.corp.example/assets/b04.tif?X-Amz-Signature=fresh123",
+            &policy,
+        )
+        .expect("valid presigned refresh");
+        assert!(u.contains("fresh123"));
+        assert!(
+            h.is_empty(),
+            "must never attach Bearer header to presigned refreshed URL"
+        );
+
+        // 2. Matching canonical URL without presigned query on same origin retains headers.
+        let (_, h_same) = validate_refreshed_asset_href(
+            "https://stac.corp.example/assets/b04.tif",
+            "https://stac.corp.example/assets/b04.tif",
+            &policy,
+        )
+        .expect("valid same-origin refresh");
+        assert_eq!(h_same.len(), 1);
+
+        // 3. Matching canonical URL on off-origin storage strips headers.
+        let (_, h_off) = validate_refreshed_asset_href(
+            "https://s3.other.example/assets/b04.tif",
+            "https://s3.other.example/assets/b04.tif",
+            &policy,
+        )
+        .expect("valid off-origin refresh");
+        assert!(h_off.is_empty());
+
+        // 4. Hijacked host or path is rejected.
+        assert!(
+            validate_refreshed_asset_href(
+                "https://stac.corp.example/assets/b04.tif",
+                "https://attacker.example/assets/b04.tif?sig=evil",
+                &policy,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_refreshed_asset_href(
+                "https://stac.corp.example/assets/b04.tif",
+                "https://stac.corp.example/assets/other.tif?sig=ok",
+                &policy,
+            )
+            .is_err()
+        );
+
+        // 5. HTTPS-to-HTTP downgrade is rejected.
+        assert!(
+            validate_refreshed_asset_href(
+                "https://stac.corp.example/assets/b04.tif",
+                "http://stac.corp.example/assets/b04.tif?sig=ok",
+                &policy,
+            )
+            .is_err()
+        );
+    }
 }

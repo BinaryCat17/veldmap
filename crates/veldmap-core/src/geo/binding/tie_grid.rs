@@ -295,13 +295,25 @@ impl TieGrid {
         None
     }
 
-    /// Synthesize a validated [`TieGrid`] from a geographic pixel-space affine
-    /// transform (`lon = a[0]*i + a[1]*j + a[2]`, `lat = a[3]*i + a[4]*j + a[5]`).
-    pub(super) fn from_geographic_affine(
+    /// Sample a geographic pixel-space affine transform
+    /// (`lon = a[0]*i + a[1]*j + a[2]`, `lat = a[3]*i + a[4]*j + a[5]`) into
+    /// `(px, py, lat, lon)` tie points, subdividing any axis whose longitude
+    /// span exceeds `170°` so adjacent lattice samples stay `< 180°` apart and
+    /// snapping tiny IEEE-754 rounding noise within `1e-6°` of `±90°`/`±360°`.
+    ///
+    /// When `inset_px > 0.0` on an axis with `> 1` pixel, sampling is inset to
+    /// `[inset_px, dim - inset_px]` (e.g. `0.5` for `PixelIsPoint` / world
+    /// files); otherwise exact outer bounds `[0.0, dim]` are sampled (e.g.
+    /// `0.0` for `PixelIsArea`). When `clamp_singleton_axis` is true, 1-pixel
+    /// axes use widened corner tolerances and clamp sampled degrees to
+    /// `±90°`/`±360°`.
+    pub fn sample_geographic_affine_pixels(
         pixel_affine: [f64; 6],
         width: u32,
         height: u32,
-    ) -> Option<Self> {
+        inset_px: f64,
+        clamp_singleton_axis: bool,
+    ) -> Option<Vec<(f64, f64, f64, f64)>> {
         const EPS_DEG: f64 = 1e-6;
 
         let w = f64::from(width);
@@ -311,42 +323,47 @@ impl TieGrid {
             let lat = pixel_affine[3] * i + pixel_affine[4] * j + pixel_affine[5];
             (lat, lon)
         };
-        // Sample ties at outer pixel centers whenever an axis has `> 1` pixel so
-        // `PixelIsPoint` and world-file rasters whose outer pixel centers sit on
-        // `±90°` or `[0°, 360°]` stay exact (`0.0°` pixel-center error) while
-        // `TieGrid::geodetic` linearly extrapolates outer half-pixel edges (and
-        // clamps pole overshoot cleanly without compressing interior rows).
-        let (px0, px1) = if width > 1 { (0.5, w - 0.5) } else { (0.0, w) };
-        let (py0, py1) = if height > 1 { (0.5, h - 0.5) } else { (0.0, h) };
+        let (px0, px1) = if inset_px > 0.0 && width > 1 {
+            (inset_px, w - inset_px)
+        } else {
+            (0.0, w)
+        };
+        let (py0, py1) = if inset_px > 0.0 && height > 1 {
+            (inset_px, h - inset_px)
+        } else {
+            (0.0, h)
+        };
 
-        let corners = [
-            eval(px0, py0),
-            eval(px1, py0),
-            eval(px0, py1),
-            eval(px1, py1),
-        ];
-        let lat_limit = if height > 1 {
-            90.0 + EPS_DEG
-        } else {
-            90.0 + ((pixel_affine[3].abs() + pixel_affine[4].abs()) * 0.501).clamp(EPS_DEG, 2.0)
-        };
-        let lon_limit = if width > 1 {
-            360.0 + EPS_DEG
-        } else {
-            360.0 + ((pixel_affine[0].abs() + pixel_affine[1].abs()) * 0.501).clamp(EPS_DEG, 2.0)
-        };
-        if !corners.iter().all(|(lat, lon)| {
-            lat.is_finite() && lon.is_finite() && lat.abs() <= lat_limit && lon.abs() <= lon_limit
-        }) {
-            return None;
+        if clamp_singleton_axis {
+            let corners = [
+                eval(px0, py0),
+                eval(px1, py0),
+                eval(px0, py1),
+                eval(px1, py1),
+            ];
+            let lat_limit = if height > 1 {
+                90.0 + EPS_DEG
+            } else {
+                90.0 + ((pixel_affine[3].abs() + pixel_affine[4].abs()) * 0.501).clamp(EPS_DEG, 2.0)
+            };
+            let lon_limit = if width > 1 {
+                360.0 + EPS_DEG
+            } else {
+                360.0
+                    + ((pixel_affine[0].abs() + pixel_affine[1].abs()) * 0.501).clamp(EPS_DEG, 2.0)
+            };
+            if !corners.iter().all(|(lat, lon)| {
+                lat.is_finite()
+                    && lon.is_finite()
+                    && lat.abs() <= lat_limit
+                    && lon.abs() <= lon_limit
+            }) {
+                return None;
+            }
         }
 
-        let dlon_x = (corners[1].1 - corners[0].1)
-            .abs()
-            .max((corners[3].1 - corners[2].1).abs());
-        let dlon_y = (corners[2].1 - corners[0].1)
-            .abs()
-            .max((corners[3].1 - corners[1].1).abs());
+        let dlon_x = (pixel_affine[0] * (px1 - px0)).abs();
+        let dlon_y = (pixel_affine[1] * (py1 - py0)).abs();
         if !dlon_x.is_finite() || !dlon_y.is_finite() || dlon_x > 720.0 || dlon_y > 720.0 {
             return None;
         }
@@ -361,35 +378,61 @@ impl TieGrid {
         } else {
             1
         };
-        let mut ties = Vec::with_capacity((cols + 1) * (rows + 1));
+        let mut samples = Vec::with_capacity((cols + 1) * (rows + 1));
         for r in 0..=rows {
             let py = if r == rows {
                 py1
             } else {
                 py0 + (py1 - py0) * (r as f64 / rows as f64)
             };
-            let fy = py / h;
             for c in 0..=cols {
                 let px = if c == cols {
                     px1
                 } else {
                     px0 + (px1 - px0) * (c as f64 / cols as f64)
                 };
-                let fx = px / w;
                 let (raw_lat, raw_lon) = eval(px, py);
-                let lat = if height > 1 {
+                let lat = if !clamp_singleton_axis || height > 1 {
                     snap_deg_bound(raw_lat, 90.0)
                 } else {
                     raw_lat.clamp(-90.0, 90.0)
                 };
-                let lon = if width > 1 {
+                let lon = if !clamp_singleton_axis || width > 1 {
                     snap_deg_bound(raw_lon, 360.0)
                 } else {
                     raw_lon.clamp(-360.0, 360.0)
                 };
-                ties.push(Tie { fx, fy, lat, lon });
+                samples.push((px, py, lat, lon));
             }
         }
+        Some(samples)
+    }
+
+    /// Synthesize a validated [`TieGrid`] from a geographic pixel-space affine
+    /// transform (`lon = a[0]*i + a[1]*j + a[2]`, `lat = a[3]*i + a[4]*j + a[5]`).
+    pub(super) fn from_geographic_affine(
+        pixel_affine: [f64; 6],
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        // Sample ties at outer pixel centers whenever an axis has `> 1` pixel so
+        // `PixelIsPoint` and world-file rasters whose outer pixel centers sit on
+        // `±90°` or `[0°, 360°]` stay exact (`0.0°` pixel-center error) while
+        // `TieGrid::geodetic` linearly extrapolates outer half-pixel edges (and
+        // clamps pole overshoot cleanly without compressing interior rows).
+        let samples =
+            Self::sample_geographic_affine_pixels(pixel_affine, width, height, 0.5, true)?;
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let ties: Vec<Tie> = samples
+            .into_iter()
+            .map(|(px, py, lat, lon)| Tie {
+                fx: px / w,
+                fy: py / h,
+                lat,
+                lon,
+            })
+            .collect();
         Self::new(&ties)
     }
 }

@@ -32,8 +32,9 @@ const EQUAL_LEVEL_DIFF_EPS: f32 = 1e-4;
 
 struct PolarRimSide {
     /// Per-longitude-bin `(linear_rgb, level_tag)` where `level_tag == 0` means
-    /// unpopulated and `level_tag == (z + 1).min(MAX_RIM_LEVEL_TAG)` records
-    /// the finest live zoom level observed for that bin.
+    /// unpopulated, `1..=11` tracks coarser live zoom levels (`z + 1`),
+    /// `SUB_BIN_LEVEL_TAG` (`12`) marks sub-bin `z >= 12` updates, and
+    /// `FULL_BIN_Z11_TAG` (`13`) marks an exact full-bin `z = 11` sample.
     bins: Vec<([f32; 3], u8)>,
     dirty: bool,
     /// Currently active revision (`0` when unpopulated).

@@ -6,14 +6,6 @@
 // Emits runtime quiet-NaN per invalid channel so one band's nodata never
 // discards sibling bands written in the same MRT pass.
 
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
-    grid_step_deg: f32,
-    grid_width_px: f32,
-    polar_r_cap: f32,
-    _pad0: f32,
-};
-
 struct ScratchMrtPatchUniform {
     offset_eye: vec3<f32>,
     nan_bits: u32,

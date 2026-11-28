@@ -10,7 +10,12 @@ use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use super::SettingsWindowState;
 
-fn show_gibs_section(ui: &mut egui::Ui, state: &mut SettingsWindowState) {
+pub(super) struct BasemapTabValidation {
+    pub(super) date_valid: bool,
+    pub(super) custom_valid: bool,
+}
+
+fn show_gibs_section(ui: &mut egui::Ui, state: &mut SettingsWindowState) -> bool {
     ui.heading("NASA GIBS Daily Imagery");
     ui.horizontal(|ui| {
         ui.label("VIIRS Date (UTC YYYY-MM-DD):");
@@ -20,20 +25,22 @@ fn show_gibs_section(ui: &mut egui::Ui, state: &mut SettingsWindowState) {
                 .hint_text("2024-07-01"),
         );
     });
-    if !validate_gibs_date(&state.draft.gibs_date) {
+    let date_valid = validate_gibs_date(&state.draft.gibs_date);
+    if !date_valid {
         ui.label(
             egui::RichText::new("Enter a valid YYYY-MM-DD date (e.g. 2024-07-01).")
                 .color(WARN_TEXT_COLOR)
                 .small(),
         );
     }
+    date_valid
 }
 
 fn show_custom_xyz_section(
     ui: &mut egui::Ui,
     settings: &AppSettings,
     state: &mut SettingsWindowState,
-) {
+) -> bool {
     ui.heading("Custom XYZ / TMS Tile Source");
     if state.draft.active_basemap == BasemapSelection::CustomXyz
         && settings.active_basemap != BasemapSelection::CustomXyz
@@ -94,12 +101,16 @@ fn show_custom_xyz_section(
         "TMS Y-axis flip (invert {y} from south-up)",
     );
 
-    let custom_err = state.custom_validation().err().map(str::to_owned);
-    if let Some(err) = &custom_err
-        && (state.draft.active_basemap == BasemapSelection::CustomXyz
-            || !state.draft.custom_xyz.url_template.trim().is_empty())
-    {
-        ui.label(egui::RichText::new(err).color(ERROR_TEXT_COLOR).small());
+    let show_custom_err = state.draft.active_basemap == BasemapSelection::CustomXyz
+        || !state.draft.custom_xyz.url_template.trim().is_empty();
+    match state.custom_validation() {
+        Ok(()) => true,
+        Err(err) => {
+            if show_custom_err {
+                ui.label(egui::RichText::new(err).color(ERROR_TEXT_COLOR).small());
+            }
+            false
+        }
     }
 }
 
@@ -107,8 +118,12 @@ pub(super) fn show_basemap_tab(
     ui: &mut egui::Ui,
     settings: &AppSettings,
     state: &mut SettingsWindowState,
-) {
-    show_gibs_section(ui, state);
+) -> BasemapTabValidation {
+    let date_valid = show_gibs_section(ui, state);
     ui.separator();
-    show_custom_xyz_section(ui, settings, state);
+    let custom_valid = show_custom_xyz_section(ui, settings, state);
+    BasemapTabValidation {
+        date_valid,
+        custom_valid,
+    }
 }

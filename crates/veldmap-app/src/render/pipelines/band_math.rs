@@ -17,13 +17,17 @@ use super::{
 
 /// Owned Band Math & dual-epoch temporal scratch-clear, single-band/MRT float
 /// scratch, `R8Uint` mask scratch, non-overlapping Epoch A scalar reduce,
-/// `Rgba8UnormSrgb` scratch bake, and fullscreen composite pipelines.
+/// `Rgba8UnormSrgb` scratch bake, direct-display scratch, and fullscreen
+/// composite pipelines.
 pub(in crate::render) struct BandMathPipelines {
     pub(in crate::render) clear_layout: wgpu::BindGroupLayout,
     pub(in crate::render) clear: [wgpu::RenderPipeline; 4],
     pub(in crate::render) band_single: wgpu::RenderPipeline,
     pub(in crate::render) band_mrt: [wgpu::RenderPipeline; 3], // 2, 3, 4 attachments
     pub(in crate::render) mask_u8: wgpu::RenderPipeline,
+    /// `blend: None` Display pipeline targeting `Rgba8UnormSrgb` scratch slots
+    /// for 0%-bleed-through dual-epoch Display RGB cross-fade.
+    pub(in crate::render) display_scratch: wgpu::RenderPipeline,
     pub(in crate::render) reduce_scratch_layout: wgpu::BindGroupLayout,
     pub(in crate::render) reduce: wgpu::RenderPipeline,
     pub(in crate::render) composite_scratch_layout: wgpu::BindGroupLayout,
@@ -319,6 +323,7 @@ pub(super) fn create_band_math_pipelines(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
     tile_bind_groups: &TileBindGroupCache,
+    display_scratch: wgpu::RenderPipeline,
 ) -> BandMathPipelines {
     let r32f_target = color_target(wgpu::TextureFormat::R32Float, None);
     let (clear_layout, clear) = create_nan_clear_pipelines(device, &r32f_target);
@@ -335,6 +340,7 @@ pub(super) fn create_band_math_pipelines(
         band_single,
         band_mrt,
         mask_u8,
+        display_scratch,
         reduce_scratch_layout,
         reduce,
         composite_scratch_layout,

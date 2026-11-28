@@ -160,15 +160,12 @@ fn session_custom_tm_omitted_datum_defaults_to_wgs84() {
 #[test]
 fn session_normalize_rejects_out_of_range_poses_and_nan_opacity() {
     let mut session = AppSession::default();
+    let mut nan_layer = SavedLocalRasterEntry::default();
+    nan_layer.path = PathBuf::from("/tmp/a.tif");
+    nan_layer.opacity = f32::NAN;
     session
         .open_layers
-        .push(SavedLayerEntry::LocalRaster(SavedLocalRasterEntry {
-            path: PathBuf::from("/tmp/a.tif"),
-            visible: true,
-            opacity: f32::NAN,
-            crs_override: None,
-            style: None,
-        }));
+        .push(SavedLayerEntry::LocalRaster(nan_layer));
     session.bookmarks.push(CameraBookmark {
         name: "Invalid Lat".to_string(),
         pose: SavedCameraPose {
@@ -344,17 +341,111 @@ fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
         other => panic!("expected LocalSingle, got {other:?}"),
     }
     match &tl.epochs[1].source {
-        SavedTimelineEpochSource::RemoteSingle {
-            url,
-            stac_item_href,
-            ..
-        } => {
-            assert_eq!(url, "https://cdn.example/b.tif");
+        SavedTimelineEpochSource::RemoteSingle { remote, .. } => {
+            assert_eq!(remote.url(), "https://cdn.example/b.tif");
             assert_eq!(
-                stac_item_href.as_deref(),
+                remote.stac_item_href(),
                 Some("https://stac.example/items/i1")
             );
         }
         other => panic!("expected RemoteSingle, got {other:?}"),
+    }
+}
+
+#[test]
+fn flattened_remote_asset_serde_tolerates_omitted_fields_and_unknown_auth_mode() {
+    let tmp = TestTempDir::new("veldmap-remote-flatten");
+    let paths = StoragePaths::with_root(tmp.path());
+    std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 2,
+          "open_layers": [
+            {
+              "kind": "remote_cog",
+              "url": "https://cdn.example/s2.tif?sig=drop",
+              "title": "Minimal Remote",
+              "auth_mode": "future_oauth2"
+            },
+            {
+              "kind": "band_math",
+              "title": "Remote NDVI",
+              "bands": [
+                {
+                  "source": "remote",
+                  "label": "B08",
+                  "url": "https://cdn.example/b08.tif",
+                  "auth_mode": "direct_custom"
+                },
+                {
+                  "source": "remote",
+                  "label": "B04",
+                  "url": "https://cdn.example/b04.tif"
+                }
+              ],
+              "style": {
+                "preset": "ndvi",
+                "formula": "normalized_diff"
+              }
+            },
+            {
+              "kind": "timeline",
+              "title": "Remote Stack",
+              "epochs": [
+                {
+                  "label": "2024-06-01",
+                  "date_label": "2024-06-01",
+                  "source": {
+                    "source": "remote_single",
+                    "url": "https://cdn.example/2024-06-01.tif",
+                    "auth_mode": "from_search_result"
+                  }
+                }
+              ]
+            }
+          ]
+        }"#,
+    )
+    .expect("write session");
+
+    let loaded = AppSession::load_or_default(&paths);
+    assert_eq!(loaded.open_layers.len(), 3);
+    match &loaded.open_layers[0] {
+        SavedLayerEntry::RemoteCog(e) => {
+            assert_eq!(e.url(), "https://cdn.example/s2.tif");
+            assert_eq!(e.auth_mode(), crate::layers::StacCogAuthMode::None);
+            assert!(e.remote.external_band_metas().is_empty());
+        }
+        other => panic!("expected RemoteCog, got {other:?}"),
+    }
+    match &loaded.open_layers[1] {
+        SavedLayerEntry::BandMath(e) => {
+            assert_eq!(e.bands.len(), 2);
+            match &e.bands[0] {
+                SavedBandAssetSource::Remote { remote, .. } => {
+                    assert_eq!(remote.url(), "https://cdn.example/b08.tif");
+                    assert_eq!(
+                        remote.auth_mode(),
+                        crate::layers::StacCogAuthMode::DirectCustom
+                    );
+                }
+                other => panic!("expected Remote band, got {other:?}"),
+            }
+        }
+        other => panic!("expected BandMath, got {other:?}"),
+    }
+    match &loaded.open_layers[2] {
+        SavedLayerEntry::Timeline(tl) => match &tl.epochs[0].source {
+            SavedTimelineEpochSource::RemoteSingle { remote, .. } => {
+                assert_eq!(remote.url(), "https://cdn.example/2024-06-01.tif");
+                assert_eq!(
+                    remote.auth_mode(),
+                    crate::layers::StacCogAuthMode::FromSearchResult
+                );
+            }
+            other => panic!("expected RemoteSingle, got {other:?}"),
+        },
+        other => panic!("expected Timeline, got {other:?}"),
     }
 }

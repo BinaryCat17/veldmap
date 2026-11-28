@@ -88,10 +88,10 @@ fn sub_rect_in_ancestor_maps_both_planetary_and_raster_pyramid_tiles() {
 }
 
 #[test]
-fn band_key_from_name_and_source_id_are_deterministic() {
-    assert_eq!(BandKey::from_name("B08"), BandKey::from_name("B08"));
-    assert_ne!(BandKey::from_name("B08"), BandKey::from_name("B04"));
-    assert_ne!(BandKey::from_name("SCL"), BandKey::Display);
+fn band_key_and_source_id_are_deterministic() {
+    assert_eq!(BandKey::Index(7), BandKey::Index(7));
+    assert_ne!(BandKey::Index(7), BandKey::Index(3));
+    assert_ne!(BandKey::Index(0), BandKey::Display);
 
     let s1 = SourceId::from_stable_key("eox-s2cloudless-2023-3857");
     let s2 = SourceId::from_stable_key("nasa-gibs-bluemarble-l8");

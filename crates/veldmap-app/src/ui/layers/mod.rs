@@ -11,6 +11,7 @@ mod histogram;
 mod raster_card;
 mod style_controls;
 mod timeline_card;
+mod timeline_compare;
 mod vector_card;
 
 use std::path::PathBuf;

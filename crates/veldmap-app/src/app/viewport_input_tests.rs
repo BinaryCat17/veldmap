@@ -1,3 +1,4 @@
+use super::super::viewport_geo::minimal_circular_bbox;
 use super::*;
 
 #[test]

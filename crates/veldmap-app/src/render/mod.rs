@@ -23,6 +23,7 @@ mod mesh_cache;
 mod overlay;
 mod palette_cache;
 mod pipelines;
+mod readback;
 mod scissor;
 mod scratch;
 mod snapshot;
@@ -37,18 +38,19 @@ pub use crate::band_math::BandMathFormula;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::colormap::{CategoricalPaletteId, ColormapId};
 pub use bind_groups::TileBindGroupCache;
-pub use globe::{GlobeRenderer, OffscreenReadback};
+pub use globe::GlobeRenderer;
+pub use readback::OffscreenReadback;
 #[cfg(any(test, feature = "test-support"))]
 pub use scissor::compute_band_math_scissor_rect;
 pub(crate) use scratch::{ScratchDemand, estimate_viewport_target_vram_bytes};
-#[cfg(any(test, feature = "test-support"))]
-pub use snapshot::DrawTile;
 pub use snapshot::{
-    DrawBandEpoch, DrawBandMathLayer, DrawDisplayEpoch, DrawOverlayContent, DrawOverlayLayer,
-    DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand, DrawScratchMask, DrawSnapshot,
-    DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, DrawVectorId,
-    DrawVectorLayer, OverlayMeshKey, SnapshotBuildParams, TileCarrierPolicy,
+    DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
+    DrawOverlayTrack, DrawScratchBand, DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer,
+    DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, DrawVectorId, DrawVectorLayer,
+    OverlayMeshKey, SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use snapshot::{DrawDisplayEpoch, DrawTile};
 pub use swipe::{SwipeRenderState, snap_split_x};
 pub(crate) use swipe::{SwipeSide, swipe_excluded_side_at_divider};
 #[cfg(any(test, feature = "test-support"))]
@@ -83,47 +85,97 @@ pub fn clamp_to_primary_backends(backends: wgpu::Backends) -> wgpu::Backends {
 }
 
 /// Embedded WGSL source for the quadtree globe body and procedural graticule.
-pub const GLOBE_WGSL: &str = include_str!("../shaders/globe.wgsl");
+pub const GLOBE_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/globe.wgsl"),
+);
 /// Embedded WGSL source for depth-less post-body display raster overlay warp meshes.
-pub const OVERLAY_WGSL: &str = include_str!("../shaders/overlay.wgsl");
+pub const OVERLAY_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/overlay.wgsl"),
+);
 /// Embedded WGSL source for depth-less post-body scientific (`R32Float`) raster overlays.
 pub const OVERLAY_SCIENTIFIC_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/palette_common.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
     include_str!("../shaders/overlay_scientific.wgsl"),
 );
 /// Embedded WGSL source for depth-less post-body categorical (`R8Uint`/`R16Uint`) raster overlays.
-pub const OVERLAY_CATEGORICAL_WGSL: &str = include_str!("../shaders/overlay_categorical.wgsl");
+pub const OVERLAY_CATEGORICAL_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/palette_common.wgsl"),
+    "\n",
+    include_str!("../shaders/overlay_categorical.wgsl"),
+);
 /// Embedded WGSL source for fullscreen quiet-NaN scratch target initialization.
-pub const SCRATCH_NAN_FILL_WGSL: &str = include_str!("../shaders/scratch_nan_fill.wgsl");
+pub const SCRATCH_NAN_FILL_WGSL: &str = concat!(
+    include_str!("../shaders/fullscreen_pos_vs.wgsl"),
+    "\n",
+    include_str!("../shaders/scratch_nan_fill.wgsl"),
+);
 /// Embedded WGSL source for single-band `R32Float` Band Math scratch rasterization.
 pub const BAND_MATH_SCRATCH_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
     include_str!("../shaders/band_math_scratch.wgsl"),
 );
 /// Embedded WGSL source for 2..=4 attachment MRT `R32Float` Band Math scratch rasterization.
 pub const BAND_MATH_SCRATCH_MRT_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
     include_str!("../shaders/band_math_scratch_mrt.wgsl"),
 );
 /// Embedded WGSL source for nearest-neighbor `R8Uint` `SCL` mask scratch rasterization.
-pub const BAND_MATH_MASK_WGSL: &str = include_str!("../shaders/band_math_mask.wgsl");
+pub const BAND_MATH_MASK_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/band_math_mask.wgsl"),
+);
 /// Embedded WGSL source for Epoch A scalar reduction in dual-epoch temporal diffing.
 pub const BAND_MATH_REDUCE_WGSL: &str = concat!(
+    include_str!("../shaders/fullscreen_pos_vs.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
     include_str!("../shaders/band_math_common.wgsl"),
     "\n",
     include_str!("../shaders/band_math_reduce.wgsl"),
 );
 /// Embedded WGSL source for fullscreen screen-space Band Math + `SCL` mask + colormap compositing.
 pub const BAND_MATH_COMPOSITE_WGSL: &str = concat!(
+    include_str!("../shaders/fullscreen_pos_vs.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
+    include_str!("../shaders/palette_common.wgsl"),
+    "\n",
     include_str!("../shaders/band_math_common.wgsl"),
     "\n",
     include_str!("../shaders/band_math_composite.wgsl"),
 );
 /// Embedded WGSL source for depth-less post-body draped vector geometry.
-pub const VECTOR_WGSL: &str = include_str!("../shaders/vector.wgsl");
+pub const VECTOR_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/vector.wgsl"),
+);
 /// Embedded WGSL source for 1:1 nearest-neighbor offscreen compositing.
 pub const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
 

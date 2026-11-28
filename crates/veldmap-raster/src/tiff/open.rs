@@ -222,6 +222,7 @@ fn scan_overviews(
 impl TiffSource {
     /// Open and describe a GeoTIFF/BigTIFF/COG from `byte_source` using
     /// `fingerprint`, `budget`, and `cancel` without reading base-level pixels.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(
         byte_source: Arc<dyn ByteSource>,
         fingerprint: SourceFingerprint,

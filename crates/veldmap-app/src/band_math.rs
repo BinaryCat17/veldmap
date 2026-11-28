@@ -63,16 +63,6 @@ impl BandMathFormula {
         }
     }
 
-    /// Numeric shader mode ID matching `band_math_composite.wgsl`.
-    pub(crate) const fn shader_mode(self) -> u32 {
-        match self {
-            Self::NormalizedDiff => 0,
-            Self::Difference => 1,
-            Self::Ratio => 2,
-            Self::RgbComposite => 3,
-        }
-    }
-
     /// Return whether this formula produces a 1-channel scalar output styled
     /// via colormap LUT (as opposed to a 3-channel RGB composite).
     pub(crate) const fn is_scalar(self) -> bool {

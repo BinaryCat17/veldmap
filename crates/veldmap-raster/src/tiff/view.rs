@@ -100,11 +100,6 @@ pub(super) fn resolve_band_index(ifd: &CachedIfd, band: BandKey) -> Result<usize
     let idx = match band {
         BandKey::Display => 0usize,
         BandKey::Index(i) => usize::from(i),
-        BandKey::NamedHash(_) => {
-            return Err(RasterError::Decode(
-                "named band hash is not supported by TiffSource".to_owned(),
-            ));
-        }
     };
     if idx >= usize::from(ifd.samples_per_pixel) {
         return Err(RasterError::Decode(format!(

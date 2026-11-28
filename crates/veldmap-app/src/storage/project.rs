@@ -89,7 +89,7 @@ fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
 /// Express `target` relative to `base_dir` when both are absolute paths on the
 /// exact same root/drive/UNC prefix, falling back to the cleaned absolute
 /// `target` across different drives or when `base_dir` is relative.
-pub(crate) fn make_path_relative_if_same_root(base_dir: &Path, target: &Path) -> PathBuf {
+fn make_path_relative_if_same_root(base_dir: &Path, target: &Path) -> PathBuf {
     if !base_dir.is_absolute() || !target.is_absolute() {
         return target.to_path_buf();
     }
@@ -145,7 +145,7 @@ pub(crate) fn make_path_relative_if_same_root(base_dir: &Path, target: &Path) ->
 /// Resolve a `stored` path from a `.veldmap.json` file against `base_dir`
 /// (returning absolute paths cleaned as-is, and joining relative paths onto
 /// `base_dir`).
-pub(crate) fn resolve_project_path(base_dir: &Path, stored: &Path) -> PathBuf {
+fn resolve_project_path(base_dir: &Path, stored: &Path) -> PathBuf {
     if stored.as_os_str().is_empty() || stored.is_absolute() {
         return stored.to_path_buf();
     }

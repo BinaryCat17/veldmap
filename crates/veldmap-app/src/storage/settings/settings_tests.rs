@@ -1,3 +1,4 @@
+use veldmap_net::StacAuth;
 use veldmap_storage::test_support::TestTempDir;
 
 use super::*;

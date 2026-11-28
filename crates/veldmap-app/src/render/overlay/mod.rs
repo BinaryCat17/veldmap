@@ -1,8 +1,9 @@
 //! Depth-less post-body warp-mesh overlay renderer supporting direct `Display`
 //! (`Rgba8UnormSrgb`), `Scientific` (`R32Float` 8-tap nodata-trilinear + live
-//! linear/dB stretch + colormap), `Categorical` (`R8Uint`/`R16Uint`), and
+//! linear/dB stretch + colormap), `Categorical` (`R8Uint`/`R16Uint`),
 //! multi-asset screen-space `BandMath` (`1..=4` `R32Float` scratch passes with
-//! MRT fast path + optional `R8Uint` `SCL` mask + fullscreen composite).
+//! MRT fast path + optional `R8Uint` `SCL` mask + fullscreen composite), and
+//! dual-epoch `TemporalDiff` / 0%-bleed-through `TemporalCrossFade` layers.
 
 mod band_math;
 mod mesh;
@@ -22,7 +23,7 @@ use super::palette_cache::PaletteCache;
 use super::pipelines::OverlayPipelines;
 use super::snapshot::{
     DrawOverlayContent, DrawOverlayLayer, DrawOverlayTrack, DrawSnapshot,
-    DrawTemporalCrossFadeSource, WarpPatchSetRef,
+    DrawTemporalCrossFadeSource, OverlayMeshKey, WarpPatchSetRef,
 };
 use super::swipe::ResolvedSwipe;
 use super::uniforms::{
@@ -180,6 +181,32 @@ impl PreparedTrackParams {
     }
 }
 
+/// Typed per-layer MRT decision evaluated once in
+/// [`OverlayRenderer::prepare_resources`] and reused in
+/// [`OverlayRenderer::push_uniforms`].
+#[derive(Clone, Copy, Debug)]
+enum LayerMrtPlan {
+    None,
+    Single(bool),
+    Pair(bool, bool),
+}
+
+impl LayerMrtPlan {
+    const fn single(self) -> Option<bool> {
+        match self {
+            Self::Single(mrt) => Some(mrt),
+            Self::None | Self::Pair(..) => None,
+        }
+    }
+
+    const fn pair(self) -> Option<(bool, bool)> {
+        match self {
+            Self::Pair(a, b) => Some((a, b)),
+            Self::None | Self::Single(_) => None,
+        }
+    }
+}
+
 /// Prepared per-layer GPU uniform offsets & scissor bounds built once in
 /// [`OverlayRenderer::push_uniforms`] and consumed during segmented Pass-2
 /// recording.
@@ -196,9 +223,9 @@ enum PreparedLayerDraw {
 pub(super) struct OverlayRenderer {
     meshes: OverlayMeshPool,
     palettes: PaletteCache,
-    /// Per-layer cached `(mrt_a, mrt_b)` flags evaluated once in
-    /// [`Self::prepare_resources`] and reused in [`Self::push_uniforms`].
-    layer_mrt_flags: Vec<(bool, bool)>,
+    /// Reusable per-frame mesh key scratch buffer (avoids per-frame allocation).
+    live_keys: Vec<OverlayMeshKey>,
+    layer_mrt_plans: Vec<LayerMrtPlan>,
     prepared_layers: Vec<PreparedLayerDraw>,
 }
 
@@ -207,7 +234,8 @@ impl OverlayRenderer {
         Self {
             meshes: OverlayMeshPool::new(),
             palettes: PaletteCache::new(device, palette_layout),
-            layer_mrt_flags: Vec::new(),
+            live_keys: Vec::new(),
+            layer_mrt_plans: Vec::new(),
             prepared_layers: Vec::new(),
         }
     }
@@ -264,39 +292,45 @@ impl OverlayRenderer {
         snapshot: &DrawSnapshot,
     ) {
         self.palettes.sweep_stale();
-        self.layer_mrt_flags.clear();
+        self.layer_mrt_plans.clear();
+        self.live_keys.clear();
 
         if snapshot.overlays.is_empty() {
             self.meshes.relax_to_default();
             return;
         }
 
-        self.layer_mrt_flags.reserve(snapshot.overlays.len());
+        self.layer_mrt_plans.reserve(snapshot.overlays.len());
         let mut needed_bytes = 0usize;
-        let mut live_keys = Vec::new();
         for layer in &snapshot.overlays {
             match &layer.content {
                 DrawOverlayContent::Direct { .. } => {
-                    self.layer_mrt_flags.push((false, false));
+                    self.layer_mrt_plans.push(LayerMrtPlan::None);
                     if let Some(set) = layer.content.direct_warp_patch_set() {
-                        OverlayMeshPool::account_patch_set(set, &mut needed_bytes, &mut live_keys);
+                        OverlayMeshPool::account_patch_set(
+                            set,
+                            &mut needed_bytes,
+                            &mut self.live_keys,
+                        );
                     }
                 }
                 DrawOverlayContent::BandMath(bm) => {
                     let mrt = bm.can_use_mrt();
-                    self.layer_mrt_flags.push((mrt, false));
+                    self.layer_mrt_plans.push(LayerMrtPlan::Single(mrt));
                     for set in bm.active_warp_patch_sets(mrt) {
-                        OverlayMeshPool::account_patch_set(set, &mut needed_bytes, &mut live_keys);
+                        OverlayMeshPool::account_patch_set(
+                            set,
+                            &mut needed_bytes,
+                            &mut self.live_keys,
+                        );
                     }
                 }
                 DrawOverlayContent::TemporalDiff(diff) => {
+                    let ready = diff.is_ready();
                     let n = diff.required_input_bands();
-                    let ready = diff.is_valid_scalar()
-                        && diff.epoch_a.bands.len() >= n
-                        && diff.epoch_b.bands.len() >= n;
                     let mrt_a = ready && diff.epoch_a.can_use_mrt_for(n);
                     let mrt_b = ready && diff.epoch_b.can_use_mrt_for(n);
-                    self.layer_mrt_flags.push((mrt_a, mrt_b));
+                    self.layer_mrt_plans.push(LayerMrtPlan::Pair(mrt_a, mrt_b));
                     if ready {
                         for set in diff
                             .epoch_a
@@ -310,7 +344,7 @@ impl OverlayRenderer {
                             OverlayMeshPool::account_patch_set(
                                 set,
                                 &mut needed_bytes,
-                                &mut live_keys,
+                                &mut self.live_keys,
                             );
                         }
                     }
@@ -322,11 +356,11 @@ impl OverlayRenderer {
                         epoch_b,
                         ..
                     } => {
-                        let a_ready = epoch_a.bands.len() >= 3;
-                        let b_ready = epoch_b.bands.len() >= 3;
+                        let a_ready = epoch_a.has_bands(3);
+                        let b_ready = epoch_b.has_bands(3);
                         let mrt_a = a_ready && epoch_a.can_use_mrt_for(3);
                         let mrt_b = b_ready && epoch_b.can_use_mrt_for(3);
-                        self.layer_mrt_flags.push((mrt_a, mrt_b));
+                        self.layer_mrt_plans.push(LayerMrtPlan::Pair(mrt_a, mrt_b));
                         let sets_a = a_ready
                             .then(|| {
                                 epoch_a.active_warp_patch_sets_for(3, mrt_a, *scl_mask_enabled)
@@ -343,27 +377,27 @@ impl OverlayRenderer {
                             OverlayMeshPool::account_patch_set(
                                 set,
                                 &mut needed_bytes,
-                                &mut live_keys,
+                                &mut self.live_keys,
                             );
                         }
                     }
                     DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
-                        self.layer_mrt_flags.push((false, false));
+                        self.layer_mrt_plans.push(LayerMrtPlan::None);
                         OverlayMeshPool::account_patch_set(
-                            epoch_a.warp_patch_set(),
+                            epoch_a.as_ref(),
                             &mut needed_bytes,
-                            &mut live_keys,
+                            &mut self.live_keys,
                         );
                         OverlayMeshPool::account_patch_set(
-                            epoch_b.warp_patch_set(),
+                            epoch_b.as_ref(),
                             &mut needed_bytes,
-                            &mut live_keys,
+                            &mut self.live_keys,
                         );
                     }
                 },
             }
         }
-        self.meshes.begin_frame(needed_bytes, live_keys.iter());
+        self.meshes.begin_frame(needed_bytes, self.live_keys.iter());
 
         for (layer_idx, layer) in snapshot.overlays.iter().enumerate() {
             match &layer.content {
@@ -376,12 +410,12 @@ impl OverlayRenderer {
                 DrawOverlayContent::BandMath(bm) => {
                     self.palettes
                         .ensure_colormap(device, palette_layout, bm.colormap);
-                    let mrt = self.layer_mrt_flags[layer_idx].0;
+                    let mrt = self.layer_mrt_plans[layer_idx].single().unwrap_or(false);
                     self.ensure_band_epoch_resources(
                         device,
                         bind_groups,
                         bm.active_bands(),
-                        bm.scl.as_ref(),
+                        bm.epoch.scl.as_ref(),
                         bm.scl_mask_enabled,
                         mrt,
                     );
@@ -389,12 +423,11 @@ impl OverlayRenderer {
                 DrawOverlayContent::TemporalDiff(diff) => {
                     self.palettes
                         .ensure_colormap(device, palette_layout, diff.colormap);
-                    let n = diff.required_input_bands();
-                    if diff.is_valid_scalar()
-                        && diff.epoch_a.bands.len() >= n
-                        && diff.epoch_b.bands.len() >= n
-                    {
-                        let (mrt_a, mrt_b) = self.layer_mrt_flags[layer_idx];
+                    if diff.is_ready() {
+                        let n = diff.required_input_bands();
+                        let (mrt_a, mrt_b) = self.layer_mrt_plans[layer_idx]
+                            .pair()
+                            .unwrap_or((false, false));
                         self.ensure_band_epoch_resources(
                             device,
                             bind_groups,
@@ -420,8 +453,10 @@ impl OverlayRenderer {
                         epoch_b,
                         ..
                     } => {
-                        let (mrt_a, mrt_b) = self.layer_mrt_flags[layer_idx];
-                        if epoch_a.bands.len() >= 3 {
+                        let (mrt_a, mrt_b) = self.layer_mrt_plans[layer_idx]
+                            .pair()
+                            .unwrap_or((false, false));
+                        if epoch_a.has_bands(3) {
                             self.ensure_band_epoch_resources(
                                 device,
                                 bind_groups,
@@ -431,7 +466,7 @@ impl OverlayRenderer {
                                 mrt_a,
                             );
                         }
-                        if epoch_b.bands.len() >= 3 {
+                        if epoch_b.has_bands(3) {
                             self.ensure_band_epoch_resources(
                                 device,
                                 bind_groups,
@@ -443,16 +478,8 @@ impl OverlayRenderer {
                         }
                     }
                     DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
-                        self.ensure_patch_set_resources(
-                            device,
-                            bind_groups,
-                            epoch_a.warp_patch_set(),
-                        );
-                        self.ensure_patch_set_resources(
-                            device,
-                            bind_groups,
-                            epoch_b.warp_patch_set(),
-                        );
+                        self.ensure_patch_set_resources(device, bind_groups, epoch_a.as_ref());
+                        self.ensure_patch_set_resources(device, bind_groups, epoch_b.as_ref());
                     }
                 },
             }
@@ -485,7 +512,7 @@ impl OverlayRenderer {
         for (layer_idx, layer) in snapshot.overlays.iter().enumerate() {
             let opacity = clamp_opacity(layer.opacity);
             match &layer.content {
-                DrawOverlayContent::Direct { track, patches, .. } => {
+                DrawOverlayContent::Direct { track, warp } => {
                     if opacity <= 0.001 {
                         self.prepared_layers.push(PreparedLayerDraw::Direct {
                             patch_offsets: Vec::new(),
@@ -493,8 +520,8 @@ impl OverlayRenderer {
                         continue;
                     }
                     let params = PreparedTrackParams::from_track(track);
-                    let mut patch_offsets = Vec::with_capacity(patches.len());
-                    for patch in patches {
+                    let mut patch_offsets = Vec::with_capacity(warp.patches.len());
+                    for patch in &warp.patches {
                         let offset = self.meshes.peek(&patch.mesh_key).map(|mesh| {
                             let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
                             match params {
@@ -544,9 +571,10 @@ impl OverlayRenderer {
                 }
                 DrawOverlayContent::BandMath(bm) => {
                     let use_mrt = self
-                        .layer_mrt_flags
+                        .layer_mrt_plans
                         .get(layer_idx)
-                        .map_or_else(|| bm.can_use_mrt(), |f| f.0);
+                        .and_then(|p| p.single())
+                        .unwrap_or_else(|| bm.can_use_mrt());
                     let prepared = push_band_math_uniforms(
                         &uniform_ctx,
                         arena,
@@ -562,9 +590,9 @@ impl OverlayRenderer {
                 DrawOverlayContent::TemporalDiff(diff) => {
                     let n = diff.required_input_bands();
                     let mrt = self
-                        .layer_mrt_flags
+                        .layer_mrt_plans
                         .get(layer_idx)
-                        .copied()
+                        .and_then(|p| p.pair())
                         .unwrap_or_else(|| {
                             (
                                 diff.epoch_a.can_use_mrt_for(n),
@@ -585,9 +613,9 @@ impl OverlayRenderer {
                 }
                 DrawOverlayContent::TemporalCrossFade(cf) => {
                     let mrt = self
-                        .layer_mrt_flags
+                        .layer_mrt_plans
                         .get(layer_idx)
-                        .copied()
+                        .and_then(|p| p.pair())
                         .unwrap_or_else(|| match &cf.source {
                             DrawTemporalCrossFadeSource::BandMathRgb {
                                 epoch_a, epoch_b, ..
@@ -621,7 +649,7 @@ impl OverlayRenderer {
         arena: &'a DynamicUniformArena,
         bind_groups: &'a TileBindGroupCache,
     ) {
-        let DrawOverlayContent::Direct { track, patches, .. } = &layer.content else {
+        let DrawOverlayContent::Direct { track, warp } = &layer.content else {
             return;
         };
         let Some(PreparedLayerDraw::Direct { patch_offsets }) = self.prepared_layers.get(layer_idx)
@@ -637,7 +665,7 @@ impl OverlayRenderer {
         let mut last_index_key: Option<(u32, bool)> = None;
         let mut last_tex_id: Option<u64> = None;
 
-        for (patch, &dyn_offset) in patches.iter().zip(patch_offsets.iter()) {
+        for (patch, &dyn_offset) in warp.patches.iter().zip(patch_offsets.iter()) {
             let Some(dyn_offset) = dyn_offset else {
                 continue;
             };

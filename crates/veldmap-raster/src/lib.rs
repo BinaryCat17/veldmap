@@ -46,6 +46,7 @@ mod sidecar;
 mod tiff;
 mod tile_codec;
 
+#[cfg(any(test, feature = "test-support"))]
 pub use adapters::{JpegSource, PngSource};
 pub use basemap::{
     BundledBasemap, BundledBasemapConfig, POLAR_RIM_BINS, PolarRimPyramid,
@@ -58,24 +59,26 @@ pub use mipmap::generate_tile_mipmaps;
 pub use open::{
     OpenRasterOptions, OpenedRaster, SidecarReader, open_raster, open_raster_with_options,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use pipeline::MAX_SOURCE_SIDE;
 pub use pipeline::{
     AdmittedPass, AdmittedTile, BandInfo, BandSample, BandStats, ByteRange,
     DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC,
     DecodeContext, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS, LevelPlan, PlacementCrs,
     PyramidMeta, RasterDescription, RasterSource, SampleType, ServeMode, SharedChunkCache,
-    TileEmit, TileFailureOutcome, TileScheduler, coalesce_byte_ranges, frame_from_description,
+    TileEmit, TileFailureOutcome, TileScheduler, coalesce_byte_ranges,
     frame_from_description_with_override, stream_spec_for_band,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use pipeline::{MAX_SOURCE_SIDE, frame_from_description};
 pub use pool::{
     DecodeJob, DecodeJobKey, DecodePool, DecodePoolConfig, DecodePoolHandle, SubmitError,
     TwoLaneDecodePool, TwoLaneDecodePoolConfig,
 };
-pub use sidecar::{SidecarGeoref, parse_prj_text, parse_world_file};
+pub use sidecar::SidecarGeoref;
 #[cfg(any(test, feature = "test-support"))]
-pub use tiff::{MAX_IFDS, has_tiff_magic};
-pub use tiff::{TiffSource, read_tiff_datetime};
+pub use sidecar::{parse_prj_text, parse_world_file};
+pub use tiff::read_tiff_datetime;
+#[cfg(any(test, feature = "test-support"))]
+pub use tiff::{MAX_IFDS, TiffSource, has_tiff_magic};
 pub use tile_codec::{
     MAX_CACHED_TILE_DECODED_BYTES, decode_lz4_raw_tile, decode_qoi_rgba8, encode_lz4_raw_tile,
     encode_qoi_rgba8,

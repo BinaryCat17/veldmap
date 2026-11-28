@@ -6,7 +6,7 @@ use eframe::egui;
 use crate::colormap::{DEFAULT_SCL_MASK_BITS, SENTINEL2_SCL_NAMES};
 use crate::format;
 use crate::layers::{BandMathEdit, BandMathSummary, LayerId, OverlayEdit};
-use crate::ui::widgets::{DragCommit, track_drag_commit};
+use crate::ui::widgets::{DragCommit, track_response_drag_commit};
 
 use super::LayerUiAction;
 use super::style_controls::{MinMaxEvent, show_colormap_picker, show_min_max_drag};
@@ -152,7 +152,6 @@ pub(super) fn show_band_math_controls_with_options(
                 ));
             }
         }
-        let gamma_id = ui.scope_id().with(("bm_gamma_drag", layer_id));
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Gamma").small());
             let r_g = ui.add(
@@ -160,13 +159,7 @@ pub(super) fn show_band_math_controls_with_options(
                     .fixed_decimals(2)
                     .show_value(true),
             );
-            match track_drag_commit(
-                ui,
-                gamma_id,
-                r_g.changed(),
-                r_g.dragged(),
-                r_g.drag_stopped(),
-            ) {
+            match track_response_drag_commit(ui, ("bm_gamma_drag", layer_id), &r_g) {
                 DragCommit::None => {}
                 state @ (DragCommit::Preview | DragCommit::Commit) => {
                     let commit = matches!(state, DragCommit::Commit);

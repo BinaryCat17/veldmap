@@ -188,16 +188,16 @@ pub fn read_json_limited<T: DeserializeOwned>(
     path: &Path,
     max_bytes: u64,
 ) -> Result<T, StorageError> {
-    let text = crate::read_regular_file_utf8_limited(path, max_bytes)?;
-    Ok(serde_json::from_str(&text)?)
+    let bytes = crate::file_source::read_regular_file_bytes_limited(path, max_bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn read_json_or_default_limited<T: DeserializeOwned + Default>(
     path: &Path,
     max_bytes: u64,
 ) -> Result<T, StorageError> {
-    match crate::file_source::read_regular_file_bytes_limited(path, max_bytes) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+    match read_json_limited(path, max_bytes) {
+        Ok(value) => Ok(value),
         Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             Ok(T::default())
         }
