@@ -404,3 +404,172 @@ fn wkt_export_handles_all_geometry_types_empty_non_finite_and_negative_zero() {
     assert!(!holed_wkt.contains("()"));
     assert_eq!(holed_wkt.matches("), (").count(), 1);
 }
+
+#[test]
+fn rfc7946_feature_id_numeric_properties_id_and_collision_free_resolution() {
+    let raw = r#"{
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "parcel-alpha",
+                "properties": {"name": "Alpha Field"},
+                "geometry": {"type": "Point", "coordinates": [39.7, 47.2]}
+            },
+            {
+                "type": "Feature",
+                "id": 1042,
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [39.8, 47.2]}
+            },
+            {
+                "type": "Feature",
+                "properties": {"id": 99},
+                "geometry": {"type": "Point", "coordinates": [39.9, 47.2]}
+            },
+            {
+                "type": "Feature",
+                "properties": {"name": "Unnamed"},
+                "geometry": {"type": "Point", "coordinates": [40.0, 47.2]}
+            },
+            {
+                "type": "Feature",
+                "id": "parcel-alpha",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [40.1, 47.2]}
+            },
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {"type": "Point", "coordinates": [40.2, 47.2]}
+            }
+        ]
+    }"#;
+
+    let col = parse_geojson(raw).expect("valid RFC 7946 FeatureCollection");
+    assert_eq!(col.features.len(), 6);
+    assert_eq!(col.features[0].id.as_deref(), Some("parcel-alpha"));
+    assert_eq!(col.features[0].name.as_deref(), Some("Alpha Field"));
+    assert_eq!(col.features[1].id.as_deref(), Some("1042"));
+    assert_eq!(col.features[2].id, None);
+    assert_eq!(col.features[2].property_id().as_deref(), Some("99"));
+    assert_eq!(col.features[2].name.as_deref(), Some("99"));
+
+    let resolved = resolve_feature_ids(&col.features);
+    assert_eq!(
+        resolved,
+        vec![
+            "parcel-alpha",
+            "1042",
+            "99",
+            "Unnamed",
+            "parcel-alpha#2",
+            "feature_5",
+        ]
+    );
+
+    // Export preserves RFC 7946 top-level `id`.
+    let exported = export_geojson_feature_collection(&col);
+    assert!(exported.contains("\"id\": \"parcel-alpha\""));
+    assert!(exported.contains("\"id\": \"1042\""));
+    let reparsed = parse_geojson(&exported).expect("reparse exported");
+    assert_eq!(reparsed.features[0].id.as_deref(), Some("parcel-alpha"));
+    assert_eq!(reparsed.features[1].id.as_deref(), Some("1042"));
+}
+
+#[test]
+fn frame_pixel_affine_composition_and_polygon_area_hole_subtraction() {
+    use crate::geo::{
+        Datum, Frame, HelmertConvention, KRASOVSKY, Projection, System, polygon_area_m2,
+    };
+
+    // Identical Pulkovo 1942 datum in CoordinateFrame vs PositionVector must compare equal in `same_crs`.
+    let d_cf = Datum {
+        ellipsoid: KRASOVSKY,
+        shift_m: [23.57, -140.95, -79.8],
+        rotate_sec: [0.0, -0.35, -0.79],
+        scale_ppm: -0.22,
+        convention: HelmertConvention::CoordinateFrame,
+    };
+    let d_pv = Datum::from_towgs84(KRASOVSKY, d_cf.to_towgs84());
+    let p_a = Projection::transverse_named(
+        System {
+            datum: d_cf,
+            central_meridian_deg: 39.0,
+            origin_lat_deg: 0.0,
+            scale: 1.0,
+            false_easting_m: 500_000.0,
+            false_northing_m: 0.0,
+            unit_to_metres: 1.0,
+        },
+        "Label A",
+    );
+    let p_b = Projection::transverse_named(
+        System {
+            datum: d_pv,
+            central_meridian_deg: 39.0,
+            origin_lat_deg: 0.0,
+            scale: 1.0,
+            false_easting_m: 500_000.0,
+            false_northing_m: 0.0,
+            unit_to_metres: 1.0,
+        },
+        "Label B",
+    );
+    assert!(p_a.same_crs(&p_b));
+
+    // Mixed-GSD 10 m -> 20 m UTM frames share CRS: pixel (10.5, 20.5) on 10 m -> (5.25, 10.25) on 20 m.
+    let utm = Projection::from_epsg(32637).expect("UTM 37N");
+    let f10 = Frame::from_pixel_affine(
+        utm.clone(),
+        [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0],
+        100,
+        100,
+    )
+    .expect("10 m frame");
+    let f20 =
+        Frame::from_pixel_affine(utm, [20.0, 0.0, 500_000.0, 0.0, -20.0, 5_250_000.0], 50, 50)
+            .expect("20 m frame");
+    let m = f10
+        .pixel_affine_to(100, 100, &f20, 50, 50)
+        .expect("shared CRS affine");
+    let tx = m[0] * 10.5 + m[1] * 20.5 + m[2];
+    let ty = m[3] * 10.5 + m[4] * 20.5 + m[5];
+    assert!((tx - 5.25).abs() < 1e-12);
+    assert!((ty - 10.25).abs() < 1e-12);
+
+    // Unclamped fraction succeeds outside [0, 1]^2.
+    let (lat_out, lon_out) = f10.geodetic(-0.5, 1.5);
+    let (fx_out, fy_out) = f10
+        .fraction_at_unclamped(lat_out, lon_out)
+        .expect("unclamped inverse");
+    assert!((fx_out - (-0.5)).abs() < 1e-6);
+    assert!((fy_out - 1.5).abs() < 1e-6);
+
+    // Hole subtraction in polygon_area_m2.
+    let poly_no_hole = Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(0.0, 0.0),
+                GeoPoint::new(0.0, 1.0),
+                GeoPoint::new(1.0, 1.0),
+                GeoPoint::new(1.0, 0.0),
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let poly_with_hole = Polygon {
+        exterior: poly_no_hole.exterior.clone(),
+        holes: vec![Ring {
+            points: vec![
+                GeoPoint::new(0.25, 0.25),
+                GeoPoint::new(0.25, 0.75),
+                GeoPoint::new(0.75, 0.75),
+                GeoPoint::new(0.75, 0.25),
+            ],
+        }],
+    };
+    let full = polygon_area_m2(&poly_no_hole);
+    let net = polygon_area_m2(&poly_with_hole);
+    assert!((net - full * 0.75).abs() / full < 1e-3);
+}

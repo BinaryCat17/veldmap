@@ -51,9 +51,7 @@ pub use fetcher::{
     LiveTilePipeline, NetworkStatus, TileBlobStore, TileDecodeExecutor,
 };
 pub use http::is_valid_custom_header_name;
-#[cfg(any(test, feature = "test-support"))]
-pub use range::RANGE_BLOCK_SIZE;
-pub use range::{HttpRangeConfig, HttpRangeSource, PrefetchPin, RangeOpenError};
+pub use range::{HttpRangeConfig, HttpRangeSource, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError};
 pub use redact::sanitize_url_for_display;
 pub use stac::{
     MAX_STAC_PAGINATED_ITEMS, StacAsset, StacAuth, StacCatalogConfig, StacClient, StacError,

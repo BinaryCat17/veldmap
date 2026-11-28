@@ -18,6 +18,7 @@ pub(crate) enum MeasureAction {
     Close,
     ExportGeoJson,
     UseAsStacAoi,
+    UseAsZonalAoi,
 }
 
 /// Transient UI state for the Geodesic Measure window (export status notice).
@@ -126,13 +127,26 @@ pub(crate) fn show_measure_window(
             });
             if mode == MeasureMode::Area && point_count >= 3 {
                 ui.add_space(4.0);
-                if ui
-                    .button("Use as STAC AOI")
-                    .on_hover_text("Promote this measured polygon into the Cloud / STAC search AOI")
-                    .clicked()
-                {
-                    action = Some(MeasureAction::UseAsStacAoi);
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Use as STAC AOI")
+                        .on_hover_text(
+                            "Promote this measured polygon into the Cloud / STAC search AOI",
+                        )
+                        .clicked()
+                    {
+                        action = Some(MeasureAction::UseAsStacAoi);
+                    }
+                    if ui
+                        .button("Use as Zonal AOI")
+                        .on_hover_text(
+                            "Save this polygon as an AOI layer and open Analytics Zonal Stats",
+                        )
+                        .clicked()
+                    {
+                        action = Some(MeasureAction::UseAsZonalAoi);
+                    }
+                });
             }
 
             if let Some(note) = &state.notice {

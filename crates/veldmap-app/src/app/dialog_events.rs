@@ -115,6 +115,17 @@ impl VeldmapApp {
         }
     }
 
+    pub(super) fn trigger_save_csv_dialog(
+        &mut self,
+        default_name: &str,
+        payload: String,
+        frame: &eframe::Frame,
+    ) {
+        if let Err(err) = self.dialogs.spawn_save_csv(default_name, payload, frame) {
+            self.set_status_notice(err.notice(DialogKind::Save).to_owned());
+        }
+    }
+
     pub(super) fn drain_file_dialog_events(&mut self, ctx: &egui::Context) -> bool {
         let events = self.dialogs.poll();
         if events.is_empty() {
@@ -153,6 +164,17 @@ impl VeldmapApp {
                         self.panels
                             .measure
                             .set_notice(format!("Export failed: {err}"));
+                    }
+                },
+                FileDialogEvent::CsvSaved { path, result } => match result {
+                    Ok(()) => {
+                        self.set_status_notice(format!(
+                            "Exported CSV {}",
+                            crate::display_name_from_path(&path)
+                        ));
+                    }
+                    Err(err) => {
+                        self.set_status_notice(format!("CSV export failed: {err}"));
                     }
                 },
                 FileDialogEvent::ProjectSaved { path, result } => match result {

@@ -19,6 +19,7 @@ mod ifd;
 mod open;
 mod probe;
 mod raw_decode;
+mod region;
 mod stretch;
 mod tag_ids;
 mod view;
@@ -33,15 +34,17 @@ use veldmap_core::tile::{
 
 use crate::RasterError;
 use crate::pipeline::{
-    BandSample, BandStats, ByteRange, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
-    DISPLAY_STREAM_SPEC, DecodeContext, DirectRead, DisplayMapping, Grid, PyramidMeta,
-    RasterDescription, RasterSource, SampleType, TileEmit, build_chunked_level_table,
-    coalesce_byte_ranges, direct, pass, plan_direct, stream_spec_for_band,
+    BandSample, BandStats, ByteRange, ChunkCachePolicy, DEFAULT_COALESCE_GAP_BYTES,
+    DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC, DecodeContext, DirectRead,
+    DisplayMapping, Grid, PixelRect, PyramidMeta, RasterDescription, RasterSource, RegionChunk,
+    RegionChunkPlan, SampleType, TileEmit, build_chunked_level_table, coalesce_byte_ranges, direct,
+    pass, plan_direct, stream_spec_for_band,
 };
 
 use chunk_reader::{ChunkReadMode, TiffChunkReader};
 use ifd::{CachedIfd, Photometric};
 use probe::{sample_display_rgba, sample_indexed_band};
+use region::{plan_tiff_region_chunks, read_tiff_region_chunk};
 use stretch::{BandStatsCache, StretchCache, StretchRequest, pick_sample_chunks};
 use view::{
     RawTiffAccess, TiffSourceView, find_ifd, needs_display_stretch, planes_for_stream,
@@ -478,6 +481,39 @@ impl RasterSource for TiffSource {
 
     fn color_map(&self) -> Option<Arc<[[u8; 4]]>> {
         self.base_ifd().color_map.clone()
+    }
+
+    fn plan_region_chunks(
+        &self,
+        band: BandKey,
+        format: PixelFormat,
+        rect: PixelRect,
+    ) -> Result<Vec<RegionChunkPlan>, RasterError> {
+        let spec = stream_spec_for_band(band, format);
+        self.validate_stream_spec(spec)?;
+        plan_tiff_region_chunks(self.source_view(), band, format, rect)
+    }
+
+    fn read_region_chunk(
+        &self,
+        band: BandKey,
+        format: PixelFormat,
+        chunk_index: u32,
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<RegionChunk, RasterError> {
+        let spec = stream_spec_for_band(band, format);
+        self.validate_stream_spec(spec)?;
+        let band_idx = resolve_band_index(self.base_ifd(), band)?;
+        read_tiff_region_chunk(
+            self.source_view(),
+            spec,
+            band_idx,
+            self.band_scale_offset(band),
+            chunk_index,
+            cache_policy,
+            ctx,
+        )
     }
 }
 

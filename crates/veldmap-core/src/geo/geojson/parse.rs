@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::model::{
     GeoJsonError, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, MAX_GEOJSON_BYTES,
-    extract_feature_name,
+    extract_feature_name, json_value_as_id_string,
 };
 use crate::geo::shapes::{GeoPoint, Polygon, Ring, dedup_geo_ring};
 
@@ -106,7 +106,7 @@ fn parse_root_value(
             Ok(())
         }
         "Feature" => parse_feature_object(val, out, vertex_count),
-        _ => parse_geometry_value(val, None, out, vertex_count),
+        _ => parse_geometry_value(val, None, None, out, vertex_count),
     }
 }
 
@@ -121,6 +121,7 @@ fn parse_feature_object(
             "expected 'Feature' inside FeatureCollection, found '{kind}'"
         )));
     }
+    let feature_id = obj.get("id").and_then(json_value_as_id_string);
     let props = obj
         .get("properties")
         .and_then(Value::as_object)
@@ -132,11 +133,12 @@ fn parse_feature_object(
     if geom.is_null() {
         return Ok(());
     }
-    parse_geometry_value(geom, Some(&props), out, vertex_count)
+    parse_geometry_value(geom, feature_id.as_deref(), Some(&props), out, vertex_count)
 }
 
 fn parse_geometry_value(
     val: &Value,
+    inherited_id: Option<&str>,
     inherited_props: Option<&Map<String, Value>>,
     out: &mut Vec<GeoJsonFeature>,
     vertex_count: &mut usize,
@@ -151,6 +153,7 @@ fn parse_geometry_value(
         let properties = inherited_props.cloned().unwrap_or_default();
         let name = extract_feature_name(&properties);
         out.push(GeoJsonFeature {
+            id: inherited_id.map(str::to_owned),
             name,
             properties,
             geometry,

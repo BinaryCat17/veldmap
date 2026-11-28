@@ -90,6 +90,14 @@ pub(super) fn show_vector_card(
                 {
                     actions.push(LayerUiAction::UseVectorAsStacAoi(layer.id));
                 }
+                if layer.has_polygons
+                    && ui
+                        .small_button("Zonal Stats")
+                        .on_hover_text("Open Analytics zonal statistics for this polygon AOI")
+                        .clicked()
+                {
+                    actions.push(LayerUiAction::AnalyzeVectorAoi(layer.id));
+                }
                 if ui.small_button("Remove").clicked() {
                     actions.push(LayerUiAction::edit_vector(layer.id, VectorEdit::Remove));
                 }

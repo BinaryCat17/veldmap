@@ -452,6 +452,12 @@ impl HttpRangeSource {
         self.inner.meta.fingerprint
     }
 
+    /// Maximum cumulative byte budget for pinned HTTP Range prefetches on the
+    /// shared [`NetContext`] backing this source (`>= RANGE_BLOCK_SIZE`).
+    pub fn prefetch_budget_cap_bytes(&self) -> usize {
+        self.inner.prefetch_budget().cap_bytes()
+    }
+
     /// Total HTTP GET requests issued by this source (including open probe).
     #[cfg(any(test, feature = "test-support"))]
     pub fn http_requests(&self) -> u64 {

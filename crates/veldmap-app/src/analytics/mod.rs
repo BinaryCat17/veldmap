@@ -1,0 +1,448 @@
+//! Multi-polygon AOI zonal statistics, 1D pixel time-series, linked globe
+//! polygon/pixel highlighting, and RFC 4180 CSV export (`veldmap-app::analytics`).
+//!
+//! Runs analytical raster scans on a dedicated off-UI-thread
+//! [`SingleThreadWorker`] with immediate [`CancelToken`] cancellation, live
+//! [`Wakeup`]-driven progress updates, and deterministic shutdown joining in
+//! `VeldmapApp::drop`.
+
+mod csv;
+mod engine;
+mod polygon_raster;
+mod stats;
+mod types;
+
+use std::sync::Arc;
+
+use veldmap_core::geo::{
+    DEFAULT_VECTOR_MAX_CHORD_DEG, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
+    GeoPoint, VectorMesh,
+};
+use veldmap_core::sync::{CancelToken, Wakeup};
+
+use crate::layers::eval::AnalyticsLayerTarget;
+use crate::render::{DrawVectorId, DrawVectorLayer};
+use crate::worker::SingleThreadWorker;
+
+pub(crate) use csv::export_analytics_csv;
+#[cfg(test)]
+pub(crate) use csv::{export_pixel_series_csv, export_zonal_series_csv};
+#[cfg(test)]
+pub(crate) use engine::{run_pixel_series_job, run_zonal_series_job};
+pub(crate) use polygon_raster::{extract_aoi_polygons, point_in_geo_geometry};
+pub(crate) use types::{
+    AnalyticsAoiOption, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
+    PixelSeriesResult, WeightMode, ZonalSeriesResult,
+};
+
+const ANALYTICS_HIGHLIGHT_FILL: [f32; 4] = [0.18, 0.85, 0.98, 0.28];
+const ANALYTICS_HIGHLIGHT_LINE: [f32; 4] = [0.25, 0.95, 1.0, 0.98];
+
+enum AnalyticsCmd {
+    PixelSeries {
+        job_id: u64,
+        target: Box<AnalyticsLayerTarget>,
+        point: GeoPoint,
+        cancel: CancelToken,
+    },
+    ZonalSeries {
+        job_id: u64,
+        target: Box<AnalyticsLayerTarget>,
+        aoi_name: String,
+        collection: Arc<GeoJsonFeatureCollection>,
+        weighting: WeightMode,
+        cancel: CancelToken,
+    },
+}
+
+enum AnalyticsEvent {
+    Progress {
+        job_id: u64,
+        progress: AnalyticsProgress,
+    },
+    Finished {
+        job_id: u64,
+        outcome: Result<AnalyticsResult, String>,
+    },
+}
+
+/// Controller managing the dedicated analytics worker thread, cancellation,
+/// live progress, cached results, and linked chart↔globe highlight geometry.
+pub(crate) struct AnalyticsController {
+    worker: SingleThreadWorker<AnalyticsCmd, AnalyticsEvent>,
+    shutdown: CancelToken,
+    active_cancel: CancelToken,
+    next_job_id: u64,
+    active_job_id: Option<u64>,
+    progress: Option<AnalyticsProgress>,
+    result: Option<AnalyticsResult>,
+    last_error: Option<String>,
+    selected_polygon_idx: Option<usize>,
+    hovered_polygon_idx: Option<usize>,
+    picked_point: Option<GeoPoint>,
+    highlight_draw: Option<DrawVectorLayer>,
+    highlight_rev: u64,
+}
+
+impl AnalyticsController {
+    pub(crate) fn new(wakeup: Wakeup, shutdown: CancelToken) -> Self {
+        let active_cancel = shutdown.child_token();
+        let worker = SingleThreadWorker::spawn("veldmap-analytics", move |rx, tx| {
+            while let Ok(cmd) = rx.recv() {
+                let wake_prog = Arc::clone(&wakeup);
+                let wake_done = Arc::clone(&wakeup);
+                match cmd {
+                    AnalyticsCmd::PixelSeries {
+                        job_id,
+                        target,
+                        point,
+                        cancel,
+                    } => {
+                        let res =
+                            engine::run_pixel_series_job(&target, point, &cancel, |progress| {
+                                let _ = tx.send(AnalyticsEvent::Progress { job_id, progress });
+                                (wake_prog)();
+                            })
+                            .map(AnalyticsResult::Pixel);
+                        let _ = tx.send(AnalyticsEvent::Finished {
+                            job_id,
+                            outcome: res,
+                        });
+                        (wake_done)();
+                    }
+                    AnalyticsCmd::ZonalSeries {
+                        job_id,
+                        target,
+                        aoi_name,
+                        collection,
+                        weighting,
+                        cancel,
+                    } => {
+                        let res = engine::run_zonal_series_job(
+                            &target,
+                            &aoi_name,
+                            &collection,
+                            weighting,
+                            &cancel,
+                            |progress| {
+                                let _ = tx.send(AnalyticsEvent::Progress { job_id, progress });
+                                (wake_prog)();
+                            },
+                        )
+                        .map(AnalyticsResult::Zonal);
+                        let _ = tx.send(AnalyticsEvent::Finished {
+                            job_id,
+                            outcome: res,
+                        });
+                        (wake_done)();
+                    }
+                }
+            }
+        });
+        Self {
+            worker,
+            shutdown,
+            active_cancel,
+            next_job_id: 1,
+            active_job_id: None,
+            progress: None,
+            result: None,
+            last_error: None,
+            selected_polygon_idx: None,
+            hovered_polygon_idx: None,
+            picked_point: None,
+            highlight_draw: None,
+            highlight_rev: 1,
+        }
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.active_job_id.is_some()
+    }
+
+    pub(crate) fn progress(&self) -> Option<&AnalyticsProgress> {
+        self.progress.as_ref()
+    }
+
+    pub(crate) fn result(&self) -> Option<&AnalyticsResult> {
+        self.result.as_ref()
+    }
+
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub(crate) fn selected_polygon_idx(&self) -> Option<usize> {
+        self.selected_polygon_idx
+    }
+
+    pub(crate) fn hovered_polygon_idx(&self) -> Option<usize> {
+        self.hovered_polygon_idx
+    }
+
+    pub(crate) fn picked_point(&self) -> Option<GeoPoint> {
+        self.picked_point
+    }
+
+    pub(crate) fn draw_highlight_layer(&self) -> Option<&DrawVectorLayer> {
+        self.highlight_draw.as_ref()
+    }
+
+    pub(crate) const fn highlight_rev(&self) -> u64 {
+        self.highlight_rev
+    }
+
+    /// Cancel any in-flight analytics scan immediately.
+    pub(crate) fn cancel_active(&mut self) {
+        self.active_cancel.cancel();
+        self.active_cancel = self.shutdown.child_token();
+        self.active_job_id = None;
+        self.progress = None;
+    }
+
+    /// Clear results, selection, and globe highlight (e.g. on workspace reset).
+    pub(crate) fn clear(&mut self) -> bool {
+        self.cancel_active();
+        let had_highlight = self.highlight_draw.is_some();
+        self.result = None;
+        self.last_error = None;
+        self.selected_polygon_idx = None;
+        self.hovered_polygon_idx = None;
+        self.picked_point = None;
+        self.highlight_draw = None;
+        had_highlight
+    }
+
+    /// Queue a 1D pixel time-series scan at `point`.
+    pub(crate) fn start_pixel_series(&mut self, target: AnalyticsLayerTarget, point: GeoPoint) {
+        self.cancel_active();
+        let job_id = self.next_job_id;
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        let cancel = self.active_cancel.clone();
+        self.active_job_id = Some(job_id);
+        self.last_error = None;
+        self.picked_point = Some(point);
+        self.selected_polygon_idx = None;
+        self.hovered_polygon_idx = None;
+        self.progress = Some(AnalyticsProgress {
+            completed_epochs: 0,
+            total_epochs: 1,
+            completed_chunks: 0,
+            total_chunks: 1,
+            current_label: target.layer_name.clone(),
+        });
+        self.rebuild_highlight_geometry();
+        if !self.worker.send(AnalyticsCmd::PixelSeries {
+            job_id,
+            target: Box::new(target),
+            point,
+            cancel,
+        }) {
+            self.active_job_id = None;
+            self.progress = None;
+            self.last_error = Some("Analytics worker is unavailable".to_owned());
+        }
+    }
+
+    /// Queue a multi-polygon AOI zonal statistics / temporal series scan.
+    pub(crate) fn start_zonal_series(
+        &mut self,
+        target: AnalyticsLayerTarget,
+        aoi_name: String,
+        collection: Arc<GeoJsonFeatureCollection>,
+        weighting: WeightMode,
+    ) {
+        self.cancel_active();
+        let job_id = self.next_job_id;
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        let cancel = self.active_cancel.clone();
+        self.active_job_id = Some(job_id);
+        self.last_error = None;
+        self.picked_point = None;
+        self.selected_polygon_idx = None;
+        self.hovered_polygon_idx = None;
+        self.progress = Some(AnalyticsProgress {
+            completed_epochs: 0,
+            total_epochs: 1,
+            completed_chunks: 0,
+            total_chunks: 1,
+            current_label: target.layer_name.clone(),
+        });
+        self.rebuild_highlight_geometry();
+        if !self.worker.send(AnalyticsCmd::ZonalSeries {
+            job_id,
+            target: Box::new(target),
+            aoi_name,
+            collection,
+            weighting,
+            cancel,
+        }) {
+            self.active_job_id = None;
+            self.progress = None;
+            self.last_error = Some("Analytics worker is unavailable".to_owned());
+        }
+    }
+
+    /// Drain worker events without blocking. Returns `true` if visible state
+    /// or globe highlight changed.
+    pub(crate) fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(ev) = self.worker.try_recv() {
+            match ev {
+                AnalyticsEvent::Progress { job_id, progress } => {
+                    if self.active_job_id == Some(job_id) {
+                        self.progress = Some(progress);
+                        changed = true;
+                    }
+                }
+                AnalyticsEvent::Finished { job_id, outcome } => {
+                    if self.active_job_id != Some(job_id) {
+                        continue;
+                    }
+                    self.active_job_id = None;
+                    self.progress = None;
+                    match outcome {
+                        Ok(res) => {
+                            self.result = Some(res);
+                            self.last_error = None;
+                            self.rebuild_highlight_geometry();
+                        }
+                        Err(err) if err == "cancelled" => {}
+                        Err(err) => {
+                            self.last_error = Some(err);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Update hovered polygon highlight from the Analytics chart/table. Returns
+    /// `true` if globe vector highlight changed.
+    pub(crate) fn set_hovered_polygon(&mut self, idx: Option<usize>) -> bool {
+        if self.hovered_polygon_idx == idx {
+            return false;
+        }
+        self.hovered_polygon_idx = idx;
+        self.rebuild_highlight_geometry();
+        true
+    }
+
+    /// Update selected polygon highlight from the Analytics chart/table or a
+    /// globe click. Returns `true` if globe vector highlight changed.
+    pub(crate) fn set_selected_polygon(&mut self, idx: Option<usize>) -> bool {
+        if self.selected_polygon_idx == idx {
+            return false;
+        }
+        self.selected_polygon_idx = idx;
+        self.rebuild_highlight_geometry();
+        true
+    }
+
+    /// Hit-test the currently loaded zonal result's polygons at `pt`, selecting
+    /// the matching parcel for linked globe↔chart highlighting.
+    pub(crate) fn try_select_zonal_polygon_at(&mut self, pt: GeoPoint) -> bool {
+        let matched = match &self.result {
+            Some(AnalyticsResult::Zonal(zonal)) => zonal
+                .polygons
+                .iter()
+                .find(|p| point_in_geo_geometry(&p.geometry, pt))
+                .map(|p| p.polygon_index),
+            _ => None,
+        };
+        if let Some(idx) = matched {
+            return self.set_selected_polygon(Some(idx));
+        }
+        false
+    }
+
+    /// Serialize the current result to RFC 4180 CSV (`None` if no result).
+    pub(crate) fn export_csv(&self) -> Option<(String, String)> {
+        let res = self.result.as_ref()?;
+        let default_name = match res {
+            AnalyticsResult::Pixel(px) => {
+                format!(
+                    "{}_pixel_timeseries.csv",
+                    sanitize_filename_stem(&px.layer_name)
+                )
+            }
+            AnalyticsResult::Zonal(z) => {
+                format!("{}_zonal_stats.csv", sanitize_filename_stem(&z.layer_name))
+            }
+        };
+        Some((default_name, export_analytics_csv(res)))
+    }
+
+    fn rebuild_highlight_geometry(&mut self) {
+        let geom = if let Some(AnalyticsResult::Zonal(zonal)) = &self.result {
+            let target_idx = self.hovered_polygon_idx.or(self.selected_polygon_idx);
+            target_idx
+                .and_then(|i| zonal.polygons.get(i))
+                .map(|p| p.geometry.clone())
+        } else {
+            self.picked_point.map(GeoJsonGeometry::Point)
+        };
+
+        let Some(geometry) = geom else {
+            self.highlight_draw = None;
+            return;
+        };
+
+        let col = GeoJsonFeatureCollection {
+            features: vec![GeoJsonFeature::new(None, geometry)],
+        };
+        let mesh = VectorMesh::from_collection(&col, DEFAULT_VECTOR_MAX_CHORD_DEG);
+        if mesh.is_empty() {
+            self.highlight_draw = None;
+            return;
+        }
+        self.highlight_rev = self.highlight_rev.saturating_add(1);
+        self.highlight_draw = Some(DrawVectorLayer {
+            id: DrawVectorId::AnalyticsHighlight,
+            rev: self.highlight_rev,
+            opacity: 1.0,
+            fill_color: ANALYTICS_HIGHLIGHT_FILL,
+            line_color: ANALYTICS_HIGHLIGHT_LINE,
+            stroke_width_px: 2.6,
+            hatch_spacing_px: 0.0,
+            mesh: Arc::new(mesh),
+        });
+    }
+
+    /// Phase 1 shutdown: cancel any active scan and close the command channel.
+    pub(crate) fn begin_shutdown(&mut self) {
+        self.active_cancel.cancel();
+        self.worker.close_channel();
+    }
+
+    /// Phase 3 shutdown: deterministically join the analytics worker thread
+    /// before `NetContext` (`tokio::Runtime`) and SQLite teardown.
+    pub(crate) fn join(&mut self) {
+        self.worker.join();
+    }
+}
+
+fn sanitize_filename_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "veldmap_analytics".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+#[cfg(test)]
+#[path = "analytics_tests.rs"]
+mod tests;

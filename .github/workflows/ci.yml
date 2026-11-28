@@ -190,7 +190,7 @@ jobs:
               r"BasemapManager|StacSession|MeasureSession|SceneState|GlobeRenderer|"
               r"AppStorage|DiskCacheWorker|LayerStack|OverlayRuntime|RemoteOpenTracker|"
               r"CursorProber|TileWriteWorker|SingleThreadWorker|VeldmapApp|SwipeState|"
-              r"PngExportController|SessionRestoreTracker|DialogHost|GlobePaintCallback|"
+              r"PngExportController|AnalyticsController|SessionRestoreTracker|DialogHost|GlobePaintCallback|"
               r"NetContext|TileDiskCache|TwoLaneDecodePool|StacClient)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|worker)\b|"
               r"\bstd::(fs|net|process|thread)\b"
@@ -201,7 +201,7 @@ jobs:
                   errors.append(f"{rs_path}: forbidden ui/ reference `{match.group(0)}`")
 
           layers_forbidden = re.compile(
-              r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|measure|format)\b"
+              r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|analytics|measure|format)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/layers").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
@@ -210,7 +210,7 @@ jobs:
 
           render_forbidden = re.compile(
               r"\b(egui|eframe|rfd|veldmap_net|veldmap_raster|veldmap_storage)\b|"
-              r"\bcrate::(layers|stac|basemap|vectors|app|ui|storage|scene|worker|measure|export|format)\b"
+              r"\bcrate::(layers|stac|basemap|vectors|app|ui|storage|scene|worker|measure|export|analytics|format)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/render").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))

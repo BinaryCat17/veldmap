@@ -19,6 +19,7 @@ use veldmap_net::{NetConfig, NetContext};
 use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 use veldmap_storage::TileDiskCache;
 
+use crate::analytics::{AnalyticsController, WeightMode};
 use crate::basemap::{BasemapManager, BasemapManagerDeps};
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadChannelClosed};
 use crate::layers::{
@@ -58,6 +59,7 @@ pub(crate) struct SceneState {
     vectors: VectorManager,
     measure: MeasureSession,
     stac: StacSession,
+    analytics: AnalyticsController,
     cached_snapshot: Option<CachedFrameSnapshot>,
     scene_generation: u64,
     active_frame: Option<FrameState>,
@@ -106,6 +108,7 @@ impl SceneState {
         });
         let vectors = VectorManager::new(Arc::clone(&wakeup), decode_shutdown.clone());
         let stac = StacSession::new(net.clone(), Arc::clone(&wakeup), decode_shutdown.clone());
+        let analytics = AnalyticsController::new(Arc::clone(&wakeup), decode_shutdown.clone());
         let overlays = OverlayManager::new(OverlayManagerDeps {
             budget: *budget,
             disk_cache,
@@ -131,6 +134,7 @@ impl SceneState {
             vectors,
             measure: MeasureSession::default(),
             stac,
+            analytics,
             cached_snapshot: None,
             scene_generation: 1,
             active_frame: None,
@@ -203,6 +207,72 @@ impl SceneState {
     /// Read-only access to the STAC catalog & AOI controller.
     pub(crate) fn stac(&self) -> &StacSession {
         &self.stac
+    }
+
+    /// Read-only access to the off-UI-thread Analytics controller.
+    pub(crate) fn analytics(&self) -> &AnalyticsController {
+        &self.analytics
+    }
+
+    /// Mutate the Analytics controller and mark the scene dirty whenever its
+    /// globe highlight geometry revision advances.
+    pub(crate) fn mutate_analytics<R>(
+        &mut self,
+        f: impl FnOnce(&mut AnalyticsController) -> R,
+    ) -> R {
+        let rev_before = self.analytics.highlight_rev();
+        let had_before = self.analytics.draw_highlight_layer().is_some();
+        let out = f(&mut self.analytics);
+        let rev_after = self.analytics.highlight_rev();
+        let had_after = self.analytics.draw_highlight_layer().is_some();
+        self.mark_dirty_if(rev_after != rev_before || had_before != had_after);
+        out
+    }
+
+    /// Start an off-UI-thread 1D single-pixel time-series / inspection scan on
+    /// `layer_id` at `point`.
+    pub(crate) fn start_pixel_analytics(
+        &mut self,
+        layer_id: LayerId,
+        point: veldmap_core::geo::GeoPoint,
+    ) -> Result<(), String> {
+        let target = self.overlays.snapshot_analytics_target(layer_id)?;
+        self.mutate_analytics(|a| a.start_pixel_series(target, point));
+        Ok(())
+    }
+
+    /// Start an off-UI-thread multi-polygon AOI zonal statistics / time-series
+    /// scan on `layer_id` over polygon vector layer `vector_id`.
+    pub(crate) fn start_zonal_analytics(
+        &mut self,
+        layer_id: LayerId,
+        vector_id: VectorLayerId,
+        weighting: WeightMode,
+    ) -> Result<(), String> {
+        let target = self.overlays.snapshot_analytics_target(layer_id)?;
+        let aoi_name = self
+            .vectors
+            .layer_name(vector_id)
+            .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?
+            .to_owned();
+        let collection = self
+            .vectors
+            .collection(vector_id)
+            .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?;
+        self.mutate_analytics(|a| a.start_zonal_series(target, aoi_name, collection, weighting));
+        Ok(())
+    }
+
+    /// Promote a drawn polygon geometry into a retained in-memory vector AOI
+    /// layer and mark the scene dirty.
+    pub(crate) fn add_drawn_polygon_aoi(
+        &mut self,
+        name: String,
+        geometry: veldmap_core::geo::GeoJsonGeometry,
+    ) -> (VectorLayerId, Option<veldmap_core::geo::FootprintBounds>) {
+        let res = self.vectors.add_in_memory_polygon(name, geometry);
+        self.mark_dirty();
+        res
     }
 
     /// Mutate the STAC catalog & AOI controller and mark the scene dirty
@@ -368,7 +438,8 @@ impl SceneState {
         let overlay_mutation = self.overlays.clear_all();
         let mut changed = self.apply_overlay_mutation(overlay_mutation);
         let vec_changed = self.vectors.clear();
-        if vec_changed {
+        let analytics_changed = self.analytics.clear();
+        if vec_changed || analytics_changed {
             self.mark_dirty();
             changed = true;
         }
@@ -440,10 +511,19 @@ impl SceneState {
             self.mark_dirty();
         }
 
+        let analytics_rev_before = self.analytics.highlight_rev();
+        let analytics_had_before = self.analytics.draw_highlight_layer().is_some();
+        let analytics_changed = self.analytics.poll();
+        if self.analytics.highlight_rev() != analytics_rev_before
+            || self.analytics.draw_highlight_layer().is_some() != analytics_had_before
+        {
+            self.mark_dirty();
+        }
+
         let mut events = Vec::with_capacity(raster_events.len() + vector_events.len());
         events.extend(raster_events.into_iter().map(SceneIoEvent::Raster));
         events.extend(vector_events.into_iter().map(SceneIoEvent::Vector));
-        (events, stac_changed)
+        (events, stac_changed || analytics_changed)
     }
 
     pub(crate) fn set_overlay_stream(
@@ -493,6 +573,7 @@ impl SceneState {
     pub(crate) fn begin_shutdown(&mut self) {
         self.overlays.begin_shutdown();
         self.vectors.begin_shutdown();
+        self.analytics.begin_shutdown();
         self.basemap.begin_shutdown();
         self.stac.cancel();
         self.decode_shutdown.cancel();
@@ -507,10 +588,12 @@ impl SceneState {
         self.pending_uploads.close();
     }
 
-    /// Phase 3 of deterministic shutdown: join the shared CPU decode pool,
-    /// remote I/O pool, local I/O + tile-write workers, and basemap pipeline
-    /// BEFORE shutting down the shared `NetContext` `tokio::Runtime`.
+    /// Phase 3 of deterministic shutdown: join the analytics worker, shared
+    /// CPU decode pool, remote I/O pool, local I/O + tile-write workers, and
+    /// basemap pipeline BEFORE shutting down the shared `NetContext`
+    /// `tokio::Runtime`.
     pub(crate) fn finish_shutdown(&mut self) {
+        self.analytics.join();
         if let Some(pool) = self.decode_pool.take() {
             pool.shutdown();
         }

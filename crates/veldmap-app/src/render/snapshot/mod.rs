@@ -67,6 +67,7 @@ pub enum DrawVectorId {
     StacAoi,
     StacFootprints,
     StacHighlight,
+    AnalyticsHighlight,
 }
 
 /// Draped GeoJSON / measurement vector layer drawn in Pass 2 above raster

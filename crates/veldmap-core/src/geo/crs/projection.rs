@@ -258,6 +258,32 @@ impl Projection {
         }
     }
 
+    /// Return whether `self` and `other` represent the same projected CRS
+    /// mathematically (ignoring cosmetic display labels and normalizing
+    /// Helmert rotation sign conventions and linear unit defaults).
+    ///
+    /// Conservative on cross-variant equivalence (`Transverse` vs. `Proj4`),
+    /// returning `false` so callers safely fall back to geodetic reprojection.
+    pub fn same_crs(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::WebMercator, Self::WebMercator) => true,
+            (Self::Transverse { system: a, .. }, Self::Transverse { system: b, .. }) => {
+                a.datum.ellipsoid == b.datum.ellipsoid
+                    && a.datum.to_towgs84() == b.datum.to_towgs84()
+                    && a.central_meridian_deg == b.central_meridian_deg
+                    && a.origin_lat_deg == b.origin_lat_deg
+                    && a.scale == b.scale
+                    && a.false_easting_m == b.false_easting_m
+                    && a.false_northing_m == b.false_northing_m
+                    && a.safe_unit_to_metres() == b.safe_unit_to_metres()
+            }
+            (Self::Proj4(a), Self::Proj4(b)) => {
+                Arc::ptr_eq(a, b) || a.proj_string() == b.proj_string()
+            }
+            _ => false,
+        }
+    }
+
     /// Concise human-readable CRS label.
     pub fn label(&self) -> String {
         match self {

@@ -38,6 +38,7 @@ pub(crate) enum ToolbarAction {
     ShowUnavailableSessionLayers,
     ToggleMeasureTool,
     ToggleSwipeTool,
+    ToggleAnalyticsPanel,
     SaveBookmark(String),
     GoToBookmark(CameraBookmark),
     DeleteBookmark(usize),
@@ -61,6 +62,7 @@ pub(crate) struct ToolbarInputs<'a> {
     pub(crate) cloud_open: bool,
     pub(crate) measure_active: bool,
     pub(crate) swipe_active: bool,
+    pub(crate) analytics_open: bool,
     pub(crate) recent_files: &'a [PathBuf],
     pub(crate) bookmarks: &'a [CameraBookmark],
 }
@@ -306,6 +308,14 @@ pub(crate) fn show_top_toolbar(
                 .clicked()
             {
                 actions.push(ToolbarAction::ToggleSwipeTool);
+            }
+
+            if ui
+                .selectable_label(inputs.analytics_open, "Analytics")
+                .on_hover_text("1D pixel time-series, multi-polygon AOI zonal statistics, and CSV export")
+                .clicked()
+            {
+                actions.push(ToolbarAction::ToggleAnalyticsPanel);
             }
 
             show_bookmarks_menu(ui, inputs.bookmarks, state, &mut actions);

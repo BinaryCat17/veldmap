@@ -9,6 +9,7 @@ use eframe::egui_wgpu;
 
 use crate::format;
 use crate::ui;
+use crate::ui::analytics::{AnalyticsPanelInputs, show_analytics_panel};
 use crate::ui::crs_picker::show_crs_picker_window;
 use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
 use crate::ui::hud;
@@ -44,6 +45,7 @@ impl VeldmapApp {
                     && self.panels.workbench_tab == WorkbenchTab::CloudStac,
                 measure_active: self.scene.measure().is_active(),
                 swipe_active: self.swipe.is_active(),
+                analytics_open: self.panels.analytics.open,
                 recent_files: &self.storage.session().recent_files,
                 bookmarks: &self.storage.session().bookmarks,
             },
@@ -165,6 +167,39 @@ impl VeldmapApp {
         needs_repaint
     }
 
+    pub(super) fn show_analytics_if_open(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &eframe::Frame,
+    ) -> bool {
+        if !self.panels.analytics.open {
+            return false;
+        }
+        let layers = self.scene.overlays().layer_list_entries();
+        let aois = self.scene.vectors().polygon_aoi_options();
+        let picked_point = self
+            .scene
+            .analytics()
+            .picked_point()
+            .map(|p| (p.lat, p.lon));
+        let actions = show_analytics_panel(
+            ui,
+            AnalyticsPanelInputs {
+                layers: &layers,
+                aois: &aois,
+                running: self.scene.analytics().is_running(),
+                progress: self.scene.analytics().progress(),
+                result: self.scene.analytics().result(),
+                last_error: self.scene.analytics().last_error(),
+                picked_point,
+                selected_polygon: self.scene.analytics().selected_polygon_idx(),
+                hovered_polygon: self.scene.analytics().hovered_polygon_idx(),
+            },
+            &mut self.panels.analytics,
+        );
+        self.apply_analytics_actions(actions, frame)
+    }
+
     fn handle_viewport_collapsed(&mut self, frame: &eframe::Frame) -> bool {
         let was_positive = self.viewport.viewport_rect().is_some();
         self.scene.on_viewport_collapsed();
@@ -256,7 +291,7 @@ impl VeldmapApp {
                             swipe_divider_x,
                         },
                     ) {
-                        self.apply_viewport_event(ev);
+                        viewport_needs_repaint |= self.apply_viewport_event(ev);
                     }
 
                     let m_per_pt = self.camera.metres_per_pixel(height_pt);
@@ -356,7 +391,9 @@ impl VeldmapApp {
             .handle_keyboard_navigation(ctx, &mut self.camera, dt_s);
 
         if !ctx.egui_wants_keyboard_input() {
-            if (self.panels.draw_aoi_active || self.swipe.is_active())
+            if (self.panels.draw_aoi_active
+                || self.swipe.is_active()
+                || self.scene.measure().is_active())
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
                 self.set_viewport_tool(ViewportToolMode::Navigate, None);

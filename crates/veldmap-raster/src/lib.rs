@@ -60,12 +60,13 @@ pub use open::{
     OpenRasterOptions, OpenedRaster, SidecarReader, open_raster, open_raster_with_options,
 };
 pub use pipeline::{
-    AdmittedPass, AdmittedTile, BandInfo, BandSample, BandStats, ByteRange,
+    AdmittedPass, AdmittedTile, BandInfo, BandSample, BandStats, ByteRange, ChunkCachePolicy,
     DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC,
-    DecodeContext, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS, LevelPlan, PlacementCrs,
-    PyramidMeta, RasterDescription, RasterSource, SampleType, ServeMode, SharedChunkCache,
-    TileEmit, TileFailureOutcome, TileScheduler, coalesce_byte_ranges,
-    frame_from_description_with_override, stream_spec_for_band,
+    DecodeContext, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS, LevelPlan, PixelRect,
+    PlacementCrs, PyramidMeta, RasterDescription, RasterSource, RegionChunk, RegionChunkPlan,
+    RegionChunkValues, SampleType, ServeMode, SharedChunkCache, TileEmit, TileFailureOutcome,
+    TileScheduler, aligned_block_footprint_bytes, batch_region_chunk_plans, coalesce_byte_ranges,
+    collect_batch_byte_ranges, frame_from_description_with_override, stream_spec_for_band,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use pipeline::{MAX_SOURCE_SIDE, frame_from_description};

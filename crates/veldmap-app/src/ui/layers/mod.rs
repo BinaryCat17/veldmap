@@ -77,6 +77,8 @@ pub(crate) enum LayerUiAction {
         persist: EditPersist,
     },
     UseVectorAsStacAoi(VectorLayerId),
+    AnalyzeVectorAoi(VectorLayerId),
+    DrawPolygonAoi,
     CreateBandMath(LocalBandMathSpec),
 }
 
@@ -199,6 +201,13 @@ fn show_panel_header(
                 .clicked()
             {
                 actions.push(LayerUiAction::OpenFileDialog);
+            }
+            if ui
+                .small_button("+ AOI")
+                .on_hover_text("Draw a polygon AOI on the globe using the Measure Area tool")
+                .clicked()
+            {
+                actions.push(LayerUiAction::DrawPolygonAoi);
             }
             if has_raster_sources
                 && ui

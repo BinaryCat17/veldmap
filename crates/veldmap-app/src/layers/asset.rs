@@ -210,6 +210,9 @@ pub(super) struct RemoteAssetMeta {
     pub(super) is_scl: bool,
     pub(super) stac_item_href: Option<String>,
     pub(super) asset_key: Option<String>,
+    /// In-memory-only STAC item refresh policy retained for mid-scan `401`/`403`
+    /// refresh on already-open remote layers; never persisted to disk.
+    pub(super) refresh_policy: Option<super::StacItemRefreshPolicy>,
 }
 
 impl RemoteAssetMeta {
@@ -221,6 +224,22 @@ impl RemoteAssetMeta {
             stac_item_href: self.stac_item_href.clone(),
             asset_key: self.asset_key.clone(),
         }
+    }
+
+    /// Build a [`super::RemoteCogSourceSpec`] carrying the retained in-memory
+    /// refresh policy so analytics can perform 1-retry `401`/`403` refresh on
+    /// already-open remote layers.
+    pub(super) fn to_refresh_remote_spec(&self) -> Option<super::RemoteCogSourceSpec> {
+        let refresh_policy = self.refresh_policy.clone()?;
+        Some(super::RemoteCogSourceSpec {
+            url: self.canonical_url.clone(),
+            auth_mode: self.auth_mode,
+            extra_headers: Vec::new(),
+            external_bands: self.external_bands.clone(),
+            stac_item_href: self.stac_item_href.clone(),
+            asset_key: self.asset_key.clone(),
+            refresh_policy: Some(refresh_policy),
+        })
     }
 }
 
@@ -336,6 +355,13 @@ impl RasterAsset {
     pub(super) fn remote_range(&self) -> Option<&HttpRangeSource> {
         match &self.origin {
             LayerOrigin::Remote { range, .. } => Some(range),
+            LayerOrigin::Local { .. } => None,
+        }
+    }
+
+    pub(super) fn remote_meta(&self) -> Option<&RemoteAssetMeta> {
+        match &self.origin {
+            LayerOrigin::Remote { meta, .. } => Some(meta),
             LayerOrigin::Local { .. } => None,
         }
     }

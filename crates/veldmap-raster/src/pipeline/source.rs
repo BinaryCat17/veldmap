@@ -13,6 +13,7 @@ use super::DecodeContext;
 use super::cascade::TileEmit;
 use super::metadata::{BandSample, BandStats, RasterDescription};
 use super::plan::{DISPLAY_STREAM_SPEC, PyramidMeta};
+use super::region::{ChunkCachePolicy, PixelRect, RegionChunk, RegionChunkPlan};
 
 /// Default maximum gap (`64 KiB`) bridged when coalescing remote byte ranges.
 pub const DEFAULT_COALESCE_GAP_BYTES: u64 = 64 * 1024;
@@ -181,5 +182,36 @@ pub trait RasterSource: Send + Sync {
     /// Optional embedded palette RGBA LUT (e.g., TIFF `ColorMap` tag 320).
     fn color_map(&self) -> Option<std::sync::Arc<[[u8; 4]]>> {
         None
+    }
+
+    /// Plan all base-IFD chunks intersecting `rect` for `(band, format)`, along
+    /// with validated byte ranges for remote COG batch prefetching.
+    fn plan_region_chunks(
+        &self,
+        band: BandKey,
+        format: PixelFormat,
+        rect: PixelRect,
+    ) -> Result<Vec<RegionChunkPlan>, RasterError> {
+        let _ = (band, format, rect);
+        Err(RasterError::Decode(
+            "chunked region reading is not supported by this raster format".to_owned(),
+        ))
+    }
+
+    /// Decode a single base-IFD chunk `chunk_index` for `(band, format)` into
+    /// physical `f64` scalar values or raw `u16` categorical classes, obeying
+    /// `cache_policy` and `ctx.budget_tracker` / `ctx.cancel`.
+    fn read_region_chunk(
+        &self,
+        band: BandKey,
+        format: PixelFormat,
+        chunk_index: u32,
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<RegionChunk, RasterError> {
+        let _ = (band, format, chunk_index, cache_policy, ctx);
+        Err(RasterError::Decode(
+            "chunked region reading is not supported by this raster format".to_owned(),
+        ))
     }
 }

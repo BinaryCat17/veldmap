@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    DEFAULT_VECTOR_MAX_CHORD_DEG, FootprintBounds, GeoJsonFeatureCollection, GeoJsonGeometry,
-    MAX_GEOJSON_BYTES, VectorMesh, parse_geojson,
+    DEFAULT_VECTOR_MAX_CHORD_DEG, FootprintBounds, GeoJsonFeature, GeoJsonFeatureCollection,
+    GeoJsonGeometry, MAX_GEOJSON_BYTES, VectorMesh, parse_geojson,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_storage::read_regular_file_utf8_limited;
 
+use crate::analytics::{AnalyticsAoiOption, extract_aoi_polygons};
 use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::worker::SingleThreadWorker;
 use crate::{clamp_opacity, display_name_from_path};
@@ -19,6 +20,16 @@ use crate::{clamp_opacity, display_name_from_path};
 /// Unique identifier for a loaded read-only GeoJSON vector layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VectorLayerId(u64);
+
+impl VectorLayerId {
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
 
 /// Typed infallible edit operation applied to a single GeoJSON vector layer
 /// via [`VectorManager::edit`].
@@ -384,12 +395,15 @@ impl VectorLayerStack {
     }
 
     fn saved_entries_iter(&self) -> impl Iterator<Item = VectorPersistEntry<'_>> {
-        self.layers.iter().map(|l| VectorPersistEntry {
-            path: &l.path,
-            visible: l.visible,
-            opacity: l.opacity,
-            outline_only: l.outline_only,
-        })
+        self.layers
+            .iter()
+            .filter(|l| !l.path.as_os_str().is_empty())
+            .map(|l| VectorPersistEntry {
+                path: &l.path,
+                visible: l.visible,
+                opacity: l.opacity,
+                outline_only: l.outline_only,
+            })
     }
 
     fn layer_name(&self, id: VectorLayerId) -> Option<&str> {
@@ -399,18 +413,85 @@ impl VectorLayerStack {
             .map(|l| l.name.as_str())
     }
 
-    fn first_polygon_geometry(&self, id: VectorLayerId) -> Option<GeoJsonGeometry> {
-        let layer = self.layers.iter().find(|l| l.id == id)?;
-        layer
-            .collection
-            .features
+    fn collection(&self, id: VectorLayerId) -> Option<Arc<GeoJsonFeatureCollection>> {
+        self.layers
             .iter()
-            .find_map(|f| match &f.geometry {
-                GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_) => {
-                    Some(f.geometry.clone())
-                }
-                _ => None,
+            .find(|l| l.id == id)
+            .map(|l| Arc::clone(&l.collection))
+    }
+
+    fn polygon_aoi_options(&self) -> Vec<AnalyticsAoiOption> {
+        self.layers
+            .iter()
+            .filter(|l| l.has_polygons)
+            .map(|l| AnalyticsAoiOption {
+                vector_layer_id: l.id.raw(),
+                name: l.name.clone(),
+                polygon_count: extract_aoi_polygons(&l.collection).len(),
             })
+            .filter(|opt| opt.polygon_count > 0)
+            .collect()
+    }
+
+    /// Combine all `Polygon` and `MultiPolygon` features in `id` into a single
+    /// RFC 7946 `Polygon` (when 1 polygon) or `MultiPolygon` (when `> 1`
+    /// polygons), returning `(geometry, total_polygon_count)` so multi-feature
+    /// GeoJSON AOIs never silently drop polygons after feature #0.
+    fn combined_polygon_geometry(&self, id: VectorLayerId) -> Option<(GeoJsonGeometry, usize)> {
+        let layer = self.layers.iter().find(|l| l.id == id)?;
+        let mut polys = Vec::new();
+        for f in &layer.collection.features {
+            match &f.geometry {
+                GeoJsonGeometry::Polygon(p) => polys.push(p.clone()),
+                GeoJsonGeometry::MultiPolygon(ps) => polys.extend(ps.iter().cloned()),
+                _ => {}
+            }
+        }
+        let count = polys.len();
+        match count {
+            0 => None,
+            1 => Some((GeoJsonGeometry::Polygon(polys.remove(0)), 1)),
+            _ => Some((GeoJsonGeometry::MultiPolygon(polys), count)),
+        }
+    }
+
+    /// Insert an in-memory drawn polygon AOI layer (e.g. from `"Draw Polygon AOI"`)
+    /// so it immediately works with Zonal Stats, STAC AOI, and linked highlights.
+    fn push_in_memory_polygon(
+        &mut self,
+        name: String,
+        geometry: GeoJsonGeometry,
+    ) -> (VectorLayerId, Option<FootprintBounds>) {
+        let id = VectorLayerId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        let palette_idx = id.0.saturating_sub(1) as usize % VECTOR_PALETTE.len();
+        let (fill_color, line_color, color_rgb) = VECTOR_PALETTE[palette_idx];
+        let feature =
+            GeoJsonFeature::new(Some(name.clone()), geometry).with_id(format!("aoi_{}", id.0));
+        let collection = Arc::new(GeoJsonFeatureCollection {
+            features: vec![feature],
+        });
+        let mesh = Arc::new(VectorMesh::from_collection(
+            &collection,
+            DEFAULT_VECTOR_MAX_CHORD_DEG,
+        ));
+        let bounds = mesh.bounds;
+        self.layers.push(VectorLayer {
+            id,
+            name,
+            path: PathBuf::new(),
+            visible: true,
+            opacity: 1.0,
+            outline_only: false,
+            fill_color,
+            line_color,
+            color_rgb,
+            feature_count: 1,
+            has_polygons: true,
+            collection,
+            mesh,
+        });
+        (id, bounds)
     }
 }
 
@@ -536,10 +617,34 @@ impl VectorManager {
         self.stack.layer_name(id)
     }
 
-    /// Return the first polygon or multipolygon geometry in `id` suitable for
-    /// STAC AOI intersection queries (or `None` if `id` contains no polygons).
-    pub(crate) fn first_polygon_geometry(&self, id: VectorLayerId) -> Option<GeoJsonGeometry> {
-        self.stack.first_polygon_geometry(id)
+    /// Return the retained [`GeoJsonFeatureCollection`] for `id` (for
+    /// multi-polygon AOI zonal statistics).
+    pub(crate) fn collection(&self, id: VectorLayerId) -> Option<Arc<GeoJsonFeatureCollection>> {
+        self.stack.collection(id)
+    }
+
+    /// Return presentation-safe selectable polygon AOI options for Analytics.
+    pub(crate) fn polygon_aoi_options(&self) -> Vec<AnalyticsAoiOption> {
+        self.stack.polygon_aoi_options()
+    }
+
+    /// Union all `Polygon` and `MultiPolygon` features in `id` into a single
+    /// RFC 7946 `Polygon` or `MultiPolygon` for STAC AOI queries, returning
+    /// `(geometry, total_polygon_count)`.
+    pub(crate) fn combined_polygon_geometry(
+        &self,
+        id: VectorLayerId,
+    ) -> Option<(GeoJsonGeometry, usize)> {
+        self.stack.combined_polygon_geometry(id)
+    }
+
+    /// Insert an in-memory drawn polygon AOI as a retained vector layer.
+    pub(crate) fn add_in_memory_polygon(
+        &mut self,
+        name: String,
+        geometry: GeoJsonGeometry,
+    ) -> (VectorLayerId, Option<FootprintBounds>) {
+        self.stack.push_in_memory_polygon(name, geometry)
     }
 
     /// Phase 1 shutdown: close the background worker command channel.
@@ -638,5 +743,72 @@ mod tests {
         assert!(!stack.remove(first_id));
         assert_eq!(stack.len(), VECTOR_PALETTE.len());
         assert_eq!(stack.summaries()[0].id, second_id);
+    }
+
+    #[test]
+    fn combined_polygon_geometry_unions_multi_feature_geojson_and_skips_in_memory_persist() {
+        use veldmap_core::geo::{Polygon, Ring};
+
+        let make_poly = |lat0: f64, lon0: f64| Polygon {
+            exterior: Ring {
+                points: vec![
+                    GeoPoint::new(lat0, lon0),
+                    GeoPoint::new(lat0, lon0 + 0.1),
+                    GeoPoint::new(lat0 + 0.1, lon0 + 0.1),
+                    GeoPoint::new(lat0 + 0.1, lon0),
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let p1 = make_poly(47.0, 39.0);
+        let p2 = make_poly(47.2, 39.2);
+        let p3 = make_poly(47.4, 39.4);
+        let p4 = make_poly(47.6, 39.6);
+        let fc = Arc::new(GeoJsonFeatureCollection {
+            features: vec![
+                GeoJsonFeature::new(
+                    Some("pt".into()),
+                    GeoJsonGeometry::Point(GeoPoint::new(0.0, 0.0)),
+                ),
+                GeoJsonFeature::new(Some("f1".into()), GeoJsonGeometry::Polygon(p1.clone())),
+                GeoJsonFeature::new(
+                    Some("f2".into()),
+                    GeoJsonGeometry::MultiPolygon(vec![p2, p3]),
+                ),
+                GeoJsonFeature::new(Some("f3".into()), GeoJsonGeometry::Polygon(p4)),
+            ],
+        });
+        let loaded = LoadedVectorData {
+            path: PathBuf::from("/tmp/parcels.geojson"),
+            feature_count: 4,
+            mesh: Arc::new(VectorMesh::from_collection(
+                &fc,
+                DEFAULT_VECTOR_MAX_CHORD_DEG,
+            )),
+            collection: fc,
+            has_polygons: true,
+        };
+        let mut stack = VectorLayerStack::default();
+        let (id, _) = stack.push_loaded(loaded, true, 1.0, false);
+
+        let (combined, count) = stack
+            .combined_polygon_geometry(id)
+            .expect("combined multipolygon");
+        assert_eq!(count, 4);
+        match combined {
+            GeoJsonGeometry::MultiPolygon(polys) => assert_eq!(polys.len(), 4),
+            other => panic!("expected MultiPolygon, got {other:?}"),
+        }
+
+        // In-memory drawn polygon is visible for analytics & STAC AOI, but never
+        // persisted as a blank path in session.json.
+        let (drawn_id, _) =
+            stack.push_in_memory_polygon("Drawn AOI #1".to_owned(), GeoJsonGeometry::Polygon(p1));
+        assert_eq!(stack.polygon_aoi_options().len(), 2);
+        assert_eq!(
+            stack.combined_polygon_geometry(drawn_id).map(|(_, c)| c),
+            Some(1)
+        );
+        assert_eq!(stack.saved_entries_iter().count(), 1);
     }
 }

@@ -21,11 +21,17 @@ pub fn export_geojson_feature_collection(collection: &GeoJsonFeatureCollection) 
             {
                 props.insert("name".to_string(), Value::String(name.clone()));
             }
-            json!({
-                "type": "Feature",
-                "properties": Value::Object(props),
-                "geometry": geojson_geometry_to_value(&f.geometry),
-            })
+            let mut feature_obj = serde_json::Map::new();
+            feature_obj.insert("type".to_string(), Value::String("Feature".to_string()));
+            if let Some(id) = &f.id {
+                feature_obj.insert("id".to_string(), Value::String(id.clone()));
+            }
+            feature_obj.insert("properties".to_string(), Value::Object(props));
+            feature_obj.insert(
+                "geometry".to_string(),
+                geojson_geometry_to_value(&f.geometry),
+            );
+            Value::Object(feature_obj)
         })
         .collect();
     let doc = json!({

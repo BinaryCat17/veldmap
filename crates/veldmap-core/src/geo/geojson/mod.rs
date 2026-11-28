@@ -17,6 +17,7 @@ pub use export::{
 pub use mesh::{DEFAULT_VECTOR_MAX_CHORD_DEG, VectorCluster, VectorMesh, VectorVertex};
 pub use model::{
     GeoJsonError, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, MAX_GEOJSON_BYTES,
+    resolve_feature_ids,
 };
 pub use parse::{parse_geojson, parse_geojson_geometry_value};
 

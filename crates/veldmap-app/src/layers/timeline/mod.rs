@@ -228,6 +228,14 @@ impl TimelineLayerData {
         self.band_math_style.as_ref()
     }
 
+    pub(super) fn single_style(&self) -> Option<&LayerStyleSpec> {
+        self.single_style.as_ref()
+    }
+
+    pub(super) fn analytics_filtered_indices(&self) -> Vec<usize> {
+        self.filtered_indices()
+    }
+
     pub(super) fn epoch(&self, idx: usize) -> Option<&TimelineEpoch> {
         self.epochs.get(idx)
     }

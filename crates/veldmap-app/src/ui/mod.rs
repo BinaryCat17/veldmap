@@ -3,6 +3,7 @@
 //! geodesic measurement panel, status bar, and floating GIS HUD widgets
 //! (including split-screen swipe controls).
 
+pub(crate) mod analytics;
 pub(crate) mod basemap;
 pub(crate) mod crs_picker;
 pub(crate) mod export_png;

@@ -34,6 +34,10 @@ pub(super) enum FileDialogEvent {
         path: PathBuf,
         result: Result<(), String>,
     },
+    CsvSaved {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
     ProjectSaved {
         path: PathBuf,
         result: Result<(), String>,
@@ -78,15 +82,24 @@ fn normalize_project_save_path(path: PathBuf) -> PathBuf {
 /// Append `.png` to a user-picked PNG save path unless it already ends with
 /// `.png`, preserving dotted stems such as `sentinel2.2026.11.27`.
 fn normalize_png_save_path(path: PathBuf) -> PathBuf {
+    normalize_extension_save_path(path, "png")
+}
+
+fn normalize_csv_save_path(path: PathBuf) -> PathBuf {
+    normalize_extension_save_path(path, "csv")
+}
+
+fn normalize_extension_save_path(path: PathBuf, ext: &str) -> PathBuf {
     if path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
     {
         return path;
     }
     let mut os = path.into_os_string();
-    os.push(".png");
+    os.push(".");
+    os.push(ext);
     PathBuf::from(os)
 }
 
@@ -302,6 +315,32 @@ impl DialogHost {
                     veldmap_storage::write_atomic_durable(&path, geojson_payload.as_bytes())
                         .map_err(|e| format!("failed to write '{}': {e}", path.display()));
                 Some(FileDialogEvent::GeoJsonSaved { path, result })
+            }
+        })
+    }
+
+    /// Spawn a non-blocking native save dialog for RFC 4180 CSV analytics
+    /// export, capturing `csv_payload` at click time and writing durably off
+    /// the UI thread.
+    pub(super) fn spawn_save_csv(
+        &self,
+        default_name: &str,
+        csv_payload: String,
+        frame: &eframe::Frame,
+    ) -> Result<(), DialogSpawnError> {
+        self.run_exclusive_dialog("veldmap-save-csv", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Export Analytics as RFC 4180 CSV")
+                .set_file_name(default_name)
+                .add_filter("CSV (*.csv)", &["csv"])
+                .save_file();
+            async move {
+                let handle = fut.await?;
+                let path = normalize_csv_save_path(PathBuf::from(handle));
+                let result = veldmap_storage::write_atomic_durable(&path, csv_payload.as_bytes())
+                    .map_err(|e| format!("failed to write '{}': {e}", path.display()));
+                Some(FileDialogEvent::CsvSaved { path, result })
             }
         })
     }

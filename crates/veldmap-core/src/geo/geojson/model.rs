@@ -52,6 +52,9 @@ impl GeoJsonGeometry {
 /// A single parsed GeoJSON feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeoJsonFeature {
+    /// Optional RFC 7946 top-level `Feature.id` (normalized from JSON string
+    /// or number to a trimmed string).
+    pub id: Option<String>,
     pub name: Option<String>,
     pub(super) properties: Map<String, Value>,
     pub geometry: GeoJsonGeometry,
@@ -61,10 +64,19 @@ impl GeoJsonFeature {
     /// Construct a feature with an optional name, empty properties, and `geometry`.
     pub fn new(name: Option<String>, geometry: GeoJsonGeometry) -> Self {
         Self {
+            id: None,
             name,
             properties: Map::new(),
             geometry,
         }
+    }
+
+    /// Attach an RFC 7946 top-level feature identifier (chainable).
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        let trimmed = id.into();
+        let trimmed = trimmed.trim();
+        self.id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
     }
 
     /// Insert a string property on this feature (chainable).
@@ -80,6 +92,78 @@ impl GeoJsonFeature {
         self.properties.insert(key.into(), Value::from(value));
         self
     }
+
+    /// Extract a stringified identifier from `properties.id` / `properties.ID`
+    /// / `properties.Id` (accepting both strings and finite numbers).
+    pub fn property_id(&self) -> Option<String> {
+        extract_property_id(&self.properties)
+    }
+
+    /// Resolve a deterministic base identifier for this feature:
+    /// RFC 7946 top-level `Feature.id` → `properties.id` (string or numeric) →
+    /// `name` → `feature_{index}`.
+    pub fn resolved_id(&self, index: usize) -> String {
+        if let Some(id) = self.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return id.to_string();
+        }
+        if let Some(prop_id) = self.property_id() {
+            return prop_id;
+        }
+        if let Some(name) = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_string();
+        }
+        format!("feature_{index}")
+    }
+}
+
+/// Resolve deterministic, collision-free identifiers for every feature in
+/// `features`.
+///
+/// Precedence per feature: RFC 7946 top-level `Feature.id` → `properties.id`
+/// (string or numeric) → `feature.name` → `feature_{index}`. When multiple
+/// features share the same base identifier, subsequent occurrences receive a
+/// deterministic `#<n>` suffix (avoiding collisions with any existing IDs).
+pub fn resolve_feature_ids(features: &[GeoJsonFeature]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+
+    let raw: Vec<String> = features
+        .iter()
+        .enumerate()
+        .map(|(i, f)| f.resolved_id(i))
+        .collect();
+    let mut totals: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    for id in &raw {
+        *totals.entry(id.clone()).or_insert(0) += 1;
+    }
+    let mut used: HashSet<String> = HashSet::with_capacity(raw.len());
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for base in raw {
+        if totals.get(base.as_str()).copied().unwrap_or(0) <= 1 && !used.contains(&base) {
+            used.insert(base.clone());
+            out.push(base);
+            continue;
+        }
+        let occ = seen.entry(base.clone()).or_insert(0);
+        *occ += 1;
+        let mut candidate = if *occ == 1 && !used.contains(&base) {
+            base.clone()
+        } else {
+            format!("{base}#{occ}")
+        };
+        while used.contains(&candidate) {
+            *occ += 1;
+            candidate = format!("{base}#{occ}");
+        }
+        used.insert(candidate.clone());
+        out.push(candidate);
+    }
+    out
 }
 
 /// Parsed collection of GeoJSON features.
@@ -168,8 +252,28 @@ fn for_each_geometry_point(geom: &GeoJsonGeometry, mut visit: impl FnMut(GeoPoin
     }
 }
 
+pub(super) fn json_value_as_id_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+pub(super) fn extract_property_id(props: &Map<String, Value>) -> Option<String> {
+    for key in ["id", "ID", "Id"] {
+        if let Some(id) = props.get(key).and_then(json_value_as_id_string) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 pub(super) fn extract_feature_name(props: &Map<String, Value>) -> Option<String> {
-    for key in ["name", "NAME", "Name", "title", "id", "label"] {
+    for key in ["name", "NAME", "Name", "title", "label"] {
         if let Some(s) = props.get(key).and_then(Value::as_str) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -177,5 +281,5 @@ pub(super) fn extract_feature_name(props: &Map<String, Value>) -> Option<String>
             }
         }
     }
-    None
+    extract_property_id(props)
 }

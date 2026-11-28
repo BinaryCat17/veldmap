@@ -51,6 +51,7 @@ pub(super) enum ViewportToolMode {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ViewportEvent {
     MeasurePoint(GeoPoint),
+    MapClick(GeoPoint),
     AoiBox { bbox: [f64; 4], finished: bool },
     AoiBoxCancelled,
     SwipeSplitT { split_t: f32, finished: bool },
@@ -522,14 +523,29 @@ impl ViewportInteraction {
             return captured_event;
         }
 
-        if input.tool_mode == ViewportToolMode::Measure
-            && input.response.clicked_by(egui::PointerButton::Primary)
+        if input.response.clicked_by(egui::PointerButton::Primary)
             && !shift_held
             && let Some(pos) = input.response.interact_pointer_pos()
             && !self.is_over_hud(pos)
             && let Some((lat, lon)) = self.probe_screen_pos(camera, input.rect, pos)
         {
-            return Some(ViewportEvent::MeasurePoint(GeoPoint::new(lat, lon)));
+            match input.tool_mode {
+                ViewportToolMode::Measure => {
+                    return Some(ViewportEvent::MeasurePoint(GeoPoint::new(lat, lon)));
+                }
+                ViewportToolMode::Navigate => {
+                    return Some(ViewportEvent::MapClick(GeoPoint::new(lat, lon)));
+                }
+                ViewportToolMode::Swipe => {
+                    let over_divider = input
+                        .swipe_divider_x
+                        .is_some_and(|div_x| (pos.x - div_x).abs() <= SWIPE_HIT_HALF_PT);
+                    if !over_divider {
+                        return Some(ViewportEvent::MapClick(GeoPoint::new(lat, lon)));
+                    }
+                }
+                ViewportToolMode::DrawAoiBox => {}
+            }
         }
         None
     }

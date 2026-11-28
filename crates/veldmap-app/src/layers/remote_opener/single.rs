@@ -95,18 +95,19 @@ impl<T> Drop for OpenCallbackGuard<T> {
     }
 }
 
-pub(super) struct RemoteAssetMetaInput {
-    pub(super) url: String,
-    pub(super) auth_mode: StacCogAuthMode,
-    pub(super) external_bands: Vec<ExternalBandMeta>,
-    pub(super) is_scl: bool,
-    pub(super) stac_item_href: Option<String>,
-    pub(super) asset_key: Option<String>,
+pub(in crate::layers) struct RemoteAssetMetaInput {
+    pub(in crate::layers) url: String,
+    pub(in crate::layers) auth_mode: StacCogAuthMode,
+    pub(in crate::layers) external_bands: Vec<ExternalBandMeta>,
+    pub(in crate::layers) is_scl: bool,
+    pub(in crate::layers) stac_item_href: Option<String>,
+    pub(in crate::layers) asset_key: Option<String>,
+    pub(in crate::layers) refresh_policy: Option<StacItemRefreshPolicy>,
 }
 
 /// Trim, validate, and sanitize a remote COG URL once, returning
 /// `(trimmed_url, RemoteAssetMeta)`.
-pub(super) fn build_remote_asset_meta(
+pub(in crate::layers) fn build_remote_asset_meta(
     input: RemoteAssetMetaInput,
     error_prefix: Option<&str>,
 ) -> Result<(String, RemoteAssetMeta), String> {
@@ -134,6 +135,7 @@ pub(super) fn build_remote_asset_meta(
             .as_deref()
             .and_then(sanitize_url_for_persistence),
         asset_key: input.asset_key,
+        refresh_policy: input.refresh_policy,
     };
     Ok((trimmed, meta))
 }
@@ -147,7 +149,7 @@ pub(super) fn build_remote_asset_meta(
 /// - exact sanitized canonical URL match against `expected_canonical_url`
 ///   (anti-hijack guard),
 /// - zero `Bearer`/`ApiKey` headers on presigned-query or off-origin storage URLs.
-pub(super) fn validate_refreshed_asset_href(
+pub(in crate::layers) fn validate_refreshed_asset_href(
     expected_canonical_url: &str,
     refreshed_href: &str,
     policy: &StacItemRefreshPolicy,
@@ -179,13 +181,13 @@ pub(super) fn validate_refreshed_asset_href(
     Ok((trimmed.to_owned(), headers))
 }
 
-pub(super) struct RemoteRefreshContext {
-    pub(super) epoch: u64,
-    pub(super) stac_item_href: String,
-    pub(super) asset_key: String,
-    pub(super) expected_canonical_url: String,
-    pub(super) policy: StacItemRefreshPolicy,
-    pub(super) flight_cache: StacItemFlightCache,
+pub(in crate::layers) struct RemoteRefreshContext {
+    pub(in crate::layers) epoch: u64,
+    pub(in crate::layers) stac_item_href: String,
+    pub(in crate::layers) asset_key: String,
+    pub(in crate::layers) expected_canonical_url: String,
+    pub(in crate::layers) policy: StacItemRefreshPolicy,
+    pub(in crate::layers) flight_cache: StacItemFlightCache,
 }
 
 pub(super) struct RemoteAssetOpenSpec {
@@ -199,7 +201,7 @@ pub(super) struct RemoteAssetOpenSpec {
     pub(super) cancel: CancelToken,
 }
 
-async fn open_range_with_optional_refresh(
+pub(in crate::layers) async fn open_range_with_optional_refresh(
     net: &Arc<NetContext>,
     url: &str,
     extra_headers: Vec<(String, String)>,

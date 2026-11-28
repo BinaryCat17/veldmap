@@ -184,8 +184,24 @@ pub(in crate::layers) struct TimelineEpoch {
 }
 
 impl TimelineEpoch {
+    pub(in crate::layers) fn label(&self) -> &str {
+        &self.label
+    }
+
     pub(in crate::layers) fn date_label(&self) -> &str {
         &self.date_label
+    }
+
+    pub(in crate::layers) fn sort_key(&self) -> &str {
+        &self.sort_key
+    }
+
+    pub(in crate::layers) const fn cloud_cover(&self) -> Option<f32> {
+        self.cloud_cover
+    }
+
+    pub(in crate::layers) fn source(&self) -> &TimelineEpochSourceSpec {
+        &self.source
     }
 
     pub(in crate::layers) fn ready_content(&self) -> Option<&TimelineEpochContent> {

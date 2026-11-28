@@ -4,12 +4,14 @@
 
 use eframe::egui;
 
+use crate::analytics::AnalyticsMode;
 use crate::format;
 use crate::layers::{LayerId, OverlayEdit};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
+use crate::ui::analytics::AnalyticsUiAction;
 use crate::ui::basemap::BasemapUiAction;
 use crate::ui::crs_picker::CrsPickerAction;
 use crate::ui::hud::SwipeHudAction;
@@ -119,6 +121,16 @@ impl VeldmapApp {
                     self.open_workbench_tab(WorkbenchTab::CloudStac);
                     needs_repaint = true;
                 }
+                LayerUiAction::AnalyzeVectorAoi(id) => {
+                    self.panels.analytics.open = true;
+                    self.panels.analytics.mode = AnalyticsMode::ZonalAoi;
+                    self.panels.analytics.selected_vector_id = Some(id.raw());
+                    needs_repaint = true;
+                }
+                LayerUiAction::DrawPolygonAoi => {
+                    self.set_measure_mode(MeasureMode::Area);
+                    needs_repaint = true;
+                }
                 LayerUiAction::CreateBandMath(spec) => {
                     match self.scene.create_band_math_from_loaded(spec) {
                         Ok((_id, bounds)) => {
@@ -143,15 +155,25 @@ impl VeldmapApp {
     }
 
     fn use_vector_as_stac_aoi(&mut self, id: VectorLayerId) {
-        if let Some(geom) = self.scene.vectors().first_polygon_geometry(id) {
-            let label = self
+        if let Some((geom, poly_count)) = self.scene.vectors().combined_polygon_geometry(id) {
+            let base_label = self
                 .scene
                 .vectors()
                 .layer_name(id)
                 .map_or_else(|| "GeoJSON AOI".to_owned(), str::to_owned);
+            let label = if poly_count > 1 {
+                format!("{base_label} ({poly_count} polygons)")
+            } else {
+                base_label.clone()
+            };
             self.deactivate_draw_aoi();
             self.panels.stac.clear_copy_notice();
             self.scene.mutate_stac(|s| s.set_aoi_geometry(geom, label));
+            if poly_count > 1 {
+                self.set_status_notice(format!(
+                    "STAC AOI set from '{base_label}' ({poly_count} polygons combined)."
+                ));
+            }
         }
     }
 
@@ -442,6 +464,10 @@ impl VeldmapApp {
                     self.toggle_swipe_tool();
                     needs_repaint = true;
                 }
+                ToolbarAction::ToggleAnalyticsPanel => {
+                    self.panels.analytics.open = !self.panels.analytics.open;
+                    needs_repaint = true;
+                }
                 ToolbarAction::SaveBookmark(raw_name) => {
                     let pose = SavedCameraPose::from_camera(&self.camera);
                     let name = if raw_name.is_empty() {
@@ -530,14 +556,112 @@ impl VeldmapApp {
                 }
                 true
             }
+            MeasureAction::UseAsZonalAoi => {
+                if let Some(poly) = self.scene.measure().polygon_geometry() {
+                    self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                    let name = format!("Drawn AOI #{}", self.scene.vectors().len() + 1);
+                    let (vec_id, _) = self.scene.add_drawn_polygon_aoi(name.clone(), poly);
+                    self.panels.analytics.open = true;
+                    self.panels.analytics.mode = AnalyticsMode::ZonalAoi;
+                    self.panels.analytics.selected_vector_id = Some(vec_id.raw());
+                    self.set_status_notice(format!("Saved '{name}' for Zonal Stats."));
+                }
+                true
+            }
         }
     }
 
-    pub(super) fn apply_viewport_event(&mut self, ev: ViewportEvent) {
+    pub(super) fn apply_analytics_actions(
+        &mut self,
+        actions: Vec<AnalyticsUiAction>,
+        frame: &eframe::Frame,
+    ) -> bool {
+        let mut needs_repaint = false;
+        for action in actions {
+            match action {
+                AnalyticsUiAction::Close => {
+                    self.panels.analytics.open = false;
+                    needs_repaint = true;
+                }
+                AnalyticsUiAction::RunZonal {
+                    layer_id,
+                    vector_layer_id,
+                    weighting,
+                } => {
+                    if let Err(err) = self.scene.start_zonal_analytics(
+                        layer_id,
+                        VectorLayerId::from_raw(vector_layer_id),
+                        weighting,
+                    ) {
+                        self.set_status_notice(err);
+                    }
+                    needs_repaint = true;
+                }
+                AnalyticsUiAction::RunPixel { layer_id } => {
+                    if let Some(pt) = self.scene.analytics().picked_point()
+                        && let Err(err) = self.scene.start_pixel_analytics(layer_id, pt)
+                    {
+                        self.set_status_notice(err);
+                    }
+                    needs_repaint = true;
+                }
+                AnalyticsUiAction::Cancel => {
+                    self.scene.mutate_analytics(|a| a.cancel_active());
+                    needs_repaint = true;
+                }
+                AnalyticsUiAction::DrawPolygonAoi => {
+                    self.set_measure_mode(MeasureMode::Area);
+                    self.set_status_notice(
+                        "Click vertices on the globe, then click 'Use as Zonal AOI'.".to_owned(),
+                    );
+                    needs_repaint = true;
+                }
+                AnalyticsUiAction::ExportCsv => {
+                    if let Some((default_name, payload)) = self.scene.analytics().export_csv() {
+                        self.trigger_save_csv_dialog(&default_name, payload, frame);
+                    }
+                    needs_repaint = true;
+                }
+                AnalyticsUiAction::HoverPolygon(idx) => {
+                    needs_repaint |= self.scene.mutate_analytics(|a| a.set_hovered_polygon(idx));
+                }
+                AnalyticsUiAction::SelectPolygon(idx) => {
+                    needs_repaint |= self.scene.mutate_analytics(|a| a.set_selected_polygon(idx));
+                }
+            }
+        }
+        needs_repaint
+    }
+
+    pub(super) fn apply_viewport_event(&mut self, ev: ViewportEvent) -> bool {
         match ev {
             ViewportEvent::MeasurePoint(clicked_pt) => {
                 self.scene.mutate_measure(|m| m.add_point(clicked_pt));
                 self.panels.measure.clear_notice();
+                true
+            }
+            ViewportEvent::MapClick(clicked_pt) => {
+                if !self.panels.analytics.open {
+                    return false;
+                }
+                match self.panels.analytics.mode {
+                    AnalyticsMode::PixelSeries => {
+                        let layers = self.scene.overlays().layer_list_entries();
+                        let aois = self.scene.vectors().polygon_aoi_options();
+                        self.panels.analytics.reconcile(&layers, &aois);
+                        if let Some(layer_id) = self.panels.analytics.selected_layer {
+                            if let Err(err) = self.scene.start_pixel_analytics(layer_id, clicked_pt)
+                            {
+                                self.set_status_notice(err);
+                            }
+                            return true;
+                        }
+                        false
+                    }
+                    AnalyticsMode::ZonalAoi => self
+                        .scene
+                        .mutate_analytics(|a| a.try_select_zonal_polygon_at(clicked_pt)),
+                }
             }
             ViewportEvent::AoiBox { bbox, finished } => {
                 if finished {
@@ -547,9 +671,11 @@ impl VeldmapApp {
                 } else {
                     self.scene.mutate_stac(|s| s.set_aoi_preview_bbox(bbox));
                 }
+                true
             }
             ViewportEvent::AoiBoxCancelled => {
                 self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                true
             }
             ViewportEvent::SwipeSplitT { split_t, finished } => {
                 self.restore_tracker.clear_pending_swipe();
@@ -557,6 +683,7 @@ impl VeldmapApp {
                 if finished {
                     self.persist_session_snapshot(false, &[]);
                 }
+                true
             }
         }
     }

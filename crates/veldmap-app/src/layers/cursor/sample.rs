@@ -15,6 +15,9 @@ use super::super::band_math::{
     BandChannelSample, BandMathLayerData, BandMathReadout, is_scl_class_masked,
     scl_cpu_maskable_nodata_class,
 };
+use super::super::eval::{
+    EvalPixelOutcome, SclMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
+};
 use super::super::runtime::OverlayRuntime;
 use super::super::style::LayerStyle;
 use super::super::timeline::TimelineEpochContent;
@@ -270,34 +273,31 @@ fn eval_diff_epoch_scalar(
         }
         vals.push(sample.value());
     }
-    let (masked, mask_unavailable) = if spec.scl_mask_enabled {
+    let (scl_class, scl_unavailable) = if spec.scl_mask_enabled {
         let SampleStep::Ok(scl_res) = sample_scl_mask(spec.scl.as_ref(), &ctx) else {
             return EpochScalarEval::Cancelled;
         };
-        let masked = scl_res
-            .class
-            .is_some_and(|c| is_scl_class_masked(true, spec.scl_mask_bits, c));
-        (masked, scl_res.unavailable)
+        (scl_res.class, scl_res.unavailable)
     } else {
-        (false, false)
+        (None, false)
     };
-    if masked {
-        return EpochScalarEval::Sample(DiffEpochSample::Masked);
-    }
-    if has_unavailable || mask_unavailable {
-        return EpochScalarEval::Sample(DiffEpochSample::Unavailable);
-    }
-    let value = match spec.formula {
-        None => vals.first().copied().flatten(),
-        Some(formula) if vals.len() >= 2 => match (vals[0], vals[1]) {
-            (Some(v0), Some(v1)) => formula.evaluate_scalar(v0, v1),
-            _ => None,
-        },
-        Some(_) => None,
+    let scl_mask = SclMaskConfig {
+        enabled: spec.scl_mask_enabled,
+        mask_bits: spec.scl_mask_bits,
     };
-    EpochScalarEval::Sample(match value {
-        Some(v) => DiffEpochSample::Value(v),
-        None => DiffEpochSample::Nodata,
+    let outcome = eval_scalar_from_samples(
+        spec.formula,
+        &vals,
+        has_unavailable,
+        scl_class,
+        scl_unavailable,
+        scl_mask,
+    );
+    EpochScalarEval::Sample(match outcome {
+        EvalPixelOutcome::Value(v) => DiffEpochSample::Value(v),
+        EvalPixelOutcome::SclMasked(_) => DiffEpochSample::Masked,
+        EvalPixelOutcome::Unavailable => DiffEpochSample::Unavailable,
+        EvalPixelOutcome::Nodata => DiffEpochSample::Nodata,
     })
 }
 
@@ -325,11 +325,14 @@ fn sample_temporal_diff_pixel(
         probe_guard.resolve(CursorReadoutValue::Unavailable);
         return;
     }
-    let delta = match (sample_a, sample_b) {
-        (DiffEpochSample::Value(a), DiffEpochSample::Value(b)) => {
-            let d = b - a;
-            d.is_finite().then_some(d)
-        }
+    let to_outcome = |s: DiffEpochSample| match s {
+        DiffEpochSample::Value(v) => EvalPixelOutcome::Value(v),
+        DiffEpochSample::Masked => EvalPixelOutcome::SclMasked(None),
+        DiffEpochSample::Nodata => EvalPixelOutcome::Nodata,
+        DiffEpochSample::Unavailable => EvalPixelOutcome::Unavailable,
+    };
+    let delta = match eval_temporal_delta(to_outcome(sample_a), to_outcome(sample_b)) {
+        EvalPixelOutcome::Value(d) => Some(d),
         _ => None,
     };
     probe_guard.resolve(CursorReadoutValue::TemporalDiff(TemporalDiffReadout {

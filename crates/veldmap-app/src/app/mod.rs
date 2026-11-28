@@ -39,6 +39,7 @@ use crate::storage::session::{
     SavedCameraPose, SavedLayerEntry, SavedSwipeState, SavedVectorEntry,
 };
 use crate::storage::settings::AppSettings;
+use crate::ui::analytics::AnalyticsPanelState;
 use crate::ui::crs_picker::CrsPickerState;
 use crate::ui::hud;
 use crate::ui::layers::LayersPanelState;
@@ -121,6 +122,7 @@ struct UiPanels {
     crs_picker: CrsPickerState,
     measure: MeasureUiState,
     toolbar: ToolbarState,
+    analytics: AnalyticsPanelState,
 }
 
 impl UiPanels {
@@ -135,6 +137,7 @@ impl UiPanels {
             crs_picker: CrsPickerState::default(),
             measure: MeasureUiState::default(),
             toolbar: ToolbarState::default(),
+            analytics: AnalyticsPanelState::default(),
         }
     }
 }
@@ -406,6 +409,7 @@ impl eframe::App for VeldmapApp {
         );
 
         needs_repaint |= self.show_workbench_if_open(&ctx, ui, frame);
+        needs_repaint |= self.show_analytics_if_open(ui, frame);
 
         let (viewport_rect, viewport_repaint) = self.show_globe_viewport(&ctx, ui, frame);
         needs_repaint |= viewport_repaint;

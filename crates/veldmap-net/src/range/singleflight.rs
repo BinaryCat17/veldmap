@@ -47,9 +47,12 @@ impl SharedRangeError {
                     format!("HTTP Range not supported: {msg}"),
                 ))
             }
-            Self::Transport(RangeTransportError::HttpStatus { code, detail }) => IoError::Io(
-                io::Error::other(format!("HTTP {code} reading remote range: {detail}")),
-            ),
+            Self::Transport(RangeTransportError::HttpStatus { code, detail }) => {
+                IoError::HttpStatus {
+                    code,
+                    message: detail,
+                }
+            }
             Self::Transport(RangeTransportError::InvalidResponse(msg)) => {
                 IoError::Io(io::Error::new(io::ErrorKind::InvalidData, msg))
             }

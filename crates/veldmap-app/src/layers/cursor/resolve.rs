@@ -8,6 +8,7 @@ use crate::colormap::CategoricalPaletteId;
 use super::super::LayerId;
 use super::super::asset::{RasterAsset, has_affine_scaling};
 use super::super::band_math::BandMathLayerData;
+pub(super) use super::super::eval::asset_pixel_at;
 use super::super::layer::{LayerKind, OverlayLayer};
 use super::super::stack::LayerStack;
 use super::super::style::LayerStyle;
@@ -48,20 +49,6 @@ pub(super) struct ResolvedProbe<'a> {
     pub(super) is_remote: bool,
     pub(super) target: ProbeTarget,
     pub(super) kind: ResolvedProbeTarget<'a>,
-}
-
-pub(super) fn asset_pixel_at(
-    asset: &RasterAsset,
-    lat_deg: f64,
-    lon_deg: f64,
-) -> Option<(u32, u32)> {
-    let (fx, fy) = asset.geo().frame().fraction_at(lat_deg, lon_deg)?;
-    let desc = asset.source().description();
-    let px = ((fx * f64::from(desc.width)).floor() as i64)
-        .clamp(0, i64::from(desc.width.saturating_sub(1))) as u32;
-    let py = ((fy * f64::from(desc.height)).floor() as i64)
-        .clamp(0, i64::from(desc.height.saturating_sub(1))) as u32;
-    Some((px, py))
 }
 
 pub(super) fn content_is_remote(content: &TimelineEpochContent) -> bool {

@@ -8,13 +8,13 @@ Build VeldMap as a fast, purely native Rust desktop **Analytical Earth-Observati
 
 A simplified browser/mobile companion is intentionally deferred to a separate project later (enabled by keeping `veldmap-core` permanently UI/GPU/network-free).
 
-> **Document lifecycle:** `plan.md` is the vertical-slice roadmap and exit-criteria tracker (update `Next Step` as each slice closes). Upcoming slices (`5B-2b`–`5B-1b`, `4B-1`–`3B-2`) are **working design hypotheses**—revise them freely as real code and benchmarks prove better designs. Settled "why not X" decisions and hard cross-slice invariants live in [docs/decisions.md](docs/decisions.md) once implemented; module details live in Rust `//!` docstrings (`cargo doc --document-private-items`).
+> **Document lifecycle:** `plan.md` is the vertical-slice roadmap and exit-criteria tracker (update `Next Step` as each slice closes). Upcoming slices (`5B-2c`–`5B-1b`, `4B-1`–`3B-2`) are **working design hypotheses**—revise them freely as real code and benchmarks prove better designs. Settled "why not X" decisions and hard cross-slice invariants live in [docs/decisions.md](docs/decisions.md) once implemented; module details live in Rust `//!` docstrings (`cargo doc --document-private-items`).
 
 ---
 
 ## Working Cross-Slice Principles
 
-Implemented decisions and hard cross-slice invariants are maintained in [docs/decisions.md](docs/decisions.md) (§1–§14). Working principles for upcoming slices:
+Implemented decisions and hard cross-slice invariants are maintained in [docs/decisions.md](docs/decisions.md) (§1–§15). Working principles for upcoming slices:
 
 1. **Natural workspace crate boundaries (CI-enforced):**
    - Keep `veldmap-core` a permanently pure leaf (`geo`, `tile` keys/LRU, std-only `sync`/`io` traits/`MemoryBudget`, `#![forbid(unsafe_code)]`, zero OS probing or `tokio`/`reqwest`/`image`/`tiff`/`rusqlite`/`egui`/`wgpu`/`rfd`/`directories`; `serde_json` stays confined to `veldmap-core` GeoJSON interop / `veldmap-net` / `veldmap-storage` and out of `veldmap-app`).
@@ -40,7 +40,7 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 
 ## Completed Foundation `[x]`
 
-*(Settled rationale and cross-slice invariants live in [docs/decisions.md](docs/decisions.md) §1–§14.)*
+*(Settled rationale and cross-slice invariants live in [docs/decisions.md](docs/decisions.md) §1–§15.)*
 
 | Milestone / Slice | Scope Delivered | Decisions |
 |---|---|---|
@@ -55,33 +55,19 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 | **v0.5 — Slice 5A-1** `[x]` | Tagged `LayerKind::{SingleRaster, BandMath}` + `RasterAsset`, presentation-only `ui/` over STAC view DTOs, lazy shared quiet-`NaN`-filled `R32Float` + `R8Uint` `SCL` scratch pool (`ScratchDemand`) with co-grid MRT & clamped scissor bounds, floored dynamic target VRAM accounting (`64 MiB` floor), per-band GDAL/STAC 1.0 & 1.1 `(scale, offset, nodata, unit)` propagation, 1-click STAC Scene Recipes + local Band Math builder, `RdYlGn`/`BrBG` colormaps, zoom-invariant `BandMath` CPU cursor readouts | §12 |
 | **v0.5 — Slice 5A-2** `[x]` | Split-screen swipe curtain (`SwipeRenderState` outside `DrawSnapshot`, physical `split_x` in `LastRenderKey`, pre-scratch `BandMath` scissor intersection, swipe-aware cursor readout), tagged v2 `session.json` & portable `.veldmap.json` project files (relative paths, sanitized URLs, same-origin imported-project credential boundary, offline-resilient slot-preserving `SessionRestoreTracker`), pure-Rust WGS84 → MGRS formatter & DD/DMS/MGRS copy, single-line fixed-height status bar, vector `"Outline only"`, Measure-to-STAC-AOI, rolling 90d UTC STAC defaults, `NBR`/`NDSI` 1-click STAC recipes, clean-frame `COPY_SRC` non-blocking cartographic PNG export via `veldmap-raster`, workspace bumped to `0.5.0` | §13 |
 | **v1.0 — Pre-5B & Slice 5B-2a** `[x]` | Pre-5B capability refactor (`LayerSummaryKind`, nested `OverlayEdit`, tagged `RemoteLayerKind`, `OverlayLayer::contribute_appetite`, `compute_patch_sets_scissor_rect`, split `storage/layers.rs`), STAC `sortby` & bounded `GET`/`POST`+`merge` `links[rel="next"]` pagination (500 cap), named Custom STAC profiles + `30d`/`90d`/`1y` presets + collection override, origin-fenced singleflight `401`/`403` `stac_item_href` restore refresh, `LayerKind::Timeline` (STAC MGRS-tile L2A grouping, local dated-folder `ISO -> TIFF Tag 306 -> lexicographic` scan, bounded LRU open epochs, cloud filter, adjacent-date prefetch-wanted protection, zero-purge scrub, dual-epoch CPU cursor readout & tagged persistence), and unified offscreen dual-epoch GPU scalar diff (`band_math_reduce.wgsl`, `N = 1..=3` shader capacity, `N = 1..=2` active scalar formulas) + 0%-bleed-through RGB cross-fade (`rgba_targets: 0..=2` on `@group(3)`) within `downlevel_defaults()` | §14 |
+| **v1.0 — Slice 5B-2b** `[x]` | Shared CPU evaluation seam (`layers::eval` powering both `CursorProber` & analytics), `RasterSource` chunk/tile region reader (`ChunkCachePolicy::{ReadOnly, ReadWrite}`, native-`f64` bypass for `U32`/`I32`/`F64`, `chunk_working_bytes` budgeting), `<= cap / 2` single-pin remote COG chunk batching + structured `IoError::HttpStatus` 1-retry mid-scan `401`/`403` refresh, workspace-epoch off-UI `Timeline` epoch streaming without GPU LRU thrash, RFC 7946 `Feature.id` + combined multi-polygon STAC AOI + `"Draw Polygon AOI"` / `"Use as Zonal AOI"`, canonical `bands[0]` pixel-center scanline rasterizer (holes + direct same-CRS pixel-to-pixel affines), bounded weighted West-Welford + deterministic A-Res reservoir quantiles (`MAX_AOI_PIXELS_PER_EPOCH` guardrail), presentation-only `egui::Painter` 1D time-series & box-and-whisker charts with linked globe highlight, progress/cancel/partial-failure resilience, and RFC 4180 CRLF CSV export | §15 |
 
 ---
 
 ## Upcoming Vertical Slices (`v1.0` → `v1.1`)
 
-> **Execution order:** Slices are grouped into shippable milestones (`v1.0` → `v1.1`). Slice IDs (`5B-2a/b/c`, `5B-1a/b`, `4B-1`, `3C-1`, `6`, `3B-2`) are retained from original roadmap tracks for git-history continuity.
+> **Execution order:** Slices are grouped into shippable milestones (`v1.0` → `v1.1`). Slice IDs (`5B-2c`, `5B-1a/b`, `4B-1`, `3C-1`, `6`, `3B-2`) are retained from original roadmap tracks for git-history continuity.
 >
 > In **v1.0**, the EO analytical loop (`5B-2a` → `5B-2b` → `5B-2c`) executes ahead of terrain relief (`5B-1a` → `5B-1b`) so `Discover → Band Math → Temporal Diff → Zonal Stats/Time-Series → CSV & Float32 GeoTIFF Export` ships first, `5B-2a` introduces the shared `Rgba8UnormSrgb` scratch target slot(s) reused by `5B-1b`, and `5B-1a`/`5B-1b` terrain layers immediately plug into Click-to-Inspect, AOI zonal stats, and GeoTIFF export without rework. (`5B-1a` remains independent if needed earlier.)
 
 ---
 
 ### Milestone v1.0 — Multi-Temporal EO Analytics, Export & Analytical Terrain Relief
-
-#### Slice 5B-2b — Multi-Polygon AOI Zonal Statistics, 1D Time-Series & CSV Export `[ ]`
-- [ ] **Shared CPU layer-evaluation seam & off-UI-thread chunk/tile region reader (`veldmap-raster` / `veldmap-app`):**
-  - Extract a shared CPU raster/Band-Math/`SCL` evaluation core (e.g., `veldmap-app::layers::eval`) and place analytics orchestration in a dedicated `veldmap-app::analytics` module so `CursorProber`, `5B-2b` zonal stats/time-series, `5B-2c` Click-to-Inspect, and `5B-2c` GeoTIFF export share one canonical formula, `SCL`, and reference-grid implementation without duplicating `LayerKind`/`TimelineEpochContent` dispatch.
-  - Add a chunk/tile-iterating region reader on `RasterSource` running off the UI thread, reusing `SharedChunkCache` / `DecodeBudgetTracker` (reserving `chunk_working_bytes` on stripped local TIFFs and checking `CancelToken` between chunks) and **chunk-batching** remote COG range prefetches safely within `PrefetchBudget` (`<= cap / 2` per batch, avoiding oversized-batch `InvalidInput` rejections).
-  - Stream unopened `LayerKind::Timeline` epochs sequentially/bounded off the UI thread without thrashing the interactive 6-epoch GPU LRU: clone the shared `StacItemFlightCache` using the **workspace** `scope_epoch` (never an incrementing per-date epoch that would evict concurrent interactive opens) and drop/release per-epoch `HttpRangeSource` heads once scanned.
-  - Document `f32` `SharedChunkCache` vs. native-`f64` reads for `U32`/`I32`/`F64` rasters; use `bands[0]`'s `Frame`/pixel grid as the canonical reference grid for mixed-GSD `BandMath`/`SCL`, projecting polygon rings (subtracting interior holes) into `bands[0]` pixel space and composing direct pixel-to-pixel affines when secondary bands share `Projection` (avoiding per-pixel iterative CRS reprojection).
-- [ ] **Multi-polygon AOI zonal statistics, 1D time-series & RFC 4180 CSV export:**
-  - Parse RFC 7946 top-level `Feature.id` and numeric `properties.id` in `veldmap-core::geo::geojson` (with deterministic feature-index fallback for missing/duplicate IDs), wire multi-feature GeoJSON polygon AOIs in `VectorManager`, add a direct `"Draw Polygon AOI"` entry point (reusing the Measure polygon tool), and fix `"STAC AOI"` import from multi-polygon GeoJSON layers (unioning polygons into a `MultiPolygon` or clearly reporting multi-feature bounds instead of silently using polygon #0).
-  - Introduce a unified map-click inspect/selection hook (reused and enriched by `5B-2c` Click-to-Inspect) driving single-pixel 1D time-series and per-polygon AOI zonal stats (pixel-center-in-polygon with hole subtraction, documented unweighted vs. `cos(lat)` geographic weighting, bounded memory / pixel guardrail or streaming quantile sketch for median & percentiles so full-scene AOIs cannot OOM, skipping `SCL`-masked pixels/dates) rendered with custom `egui::Painter` charts (avoiding pinning `egui` upgrades to lagging `egui_plot`) and linked chart↔globe polygon highlight.
-  - Provide live progress feedback, `CancelToken` cancellation, partial-failure resilience on multi-epoch remote scans (1 refresh retry / flagged failed epoch rows rather than discarding successful dates), deterministic worker shutdown join in `VeldmapApp::drop`, and **RFC 4180 CSV** export with ISO-8601 UTC timestamps, explicit units, documented `SCL`-masked row convention, and audit columns (`valid_px`, `scl_masked_px`, `nodata_px`, `area_m2`, formula/band/CRS provenance).
-- [ ] **Docs:** Update `docs/decisions.md` and `docs/limitations.md`.
-- **Exit criteria:**
-  - *Automated CI:* Zoom-invariant single-pixel and multi-polygon AOI zonal stats/time-series tests (including holes, mixed-GSD `BandMath` + `SCL` masking, batched remote `PrefetchBudget`, cancellation, and partial-failure epoch handling), RFC 7946 `Feature.id` + multi-polygon STAC AOI import tests, and RFC 4180 CSV export tests pass.
-  - *Manual QA:* Parcel-level multi-polygon zonal stats, 1D temporal charts, progress/cancel UX, and CSV export work smoothly across local rasters and streamed STAC timelines.
 
 #### Slice 5B-2c — Analytical UX Essentials & Float32 GeoTIFF Export `[ ]`
 - [ ] **Pragmatic v1.0 analytical UX essentials (zero QGIS bloat):**
@@ -198,5 +184,5 @@ Audited safety, correctness, and architecture hazards preserved from retired `ol
 
 ## Next Step
 
-- **Current state:** Milestones **v0.2** (`1`–`3A-2`), **v0.5** (`3B`, `4A`, `5A-1`, `5A-2`), and **v1.0 Pre-5B + Slice 5B-2a** (STAC pagination/profiles/refresh, multi-temporal `Timeline` layer, and dual-epoch GPU scalar diff & RGB cross-fade) are complete (see **Completed Foundation** above and [docs/decisions.md](docs/decisions.md) §1–§14).
-- **Immediate task:** Start **Slice 5B-2b** (Off-UI-thread chunk/tile region reader, multi-polygon AOI zonal statistics, 1D pixel & parcel time-series charts via custom `egui::Painter`, and RFC 4180 CSV export).
+- **Current state:** Milestones **v0.2** (`1`–`3A-2`), **v0.5** (`3B`, `4A`, `5A-1`, `5A-2`), and **v1.0 Pre-5B + Slices 5B-2a & 5B-2b** (STAC pagination/profiles/refresh, multi-temporal `Timeline` layer, dual-epoch GPU scalar diff & RGB cross-fade, shared `layers::eval` seam, off-UI chunk/tile region reader, multi-polygon AOI zonal statistics, 1D pixel & parcel time-series charts, and RFC 4180 CSV export) are complete (see **Completed Foundation** above and [docs/decisions.md](docs/decisions.md) §1–§15).
+- **Immediate task:** Start **Slice 5B-2c** (Per-channel R/G/B stretch, decode-time user NoData/black-collar override, multi-layer Click-to-Inspect with remote single-chunk `f64` probe, DejaVu PNG export captions, and native striped Float32 GeoTIFF export).

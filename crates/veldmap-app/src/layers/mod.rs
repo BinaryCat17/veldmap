@@ -9,6 +9,7 @@ mod band_math;
 mod crs_override;
 mod cursor;
 mod disk_cache;
+pub(crate) mod eval;
 mod frame;
 mod io_worker;
 mod jobs;

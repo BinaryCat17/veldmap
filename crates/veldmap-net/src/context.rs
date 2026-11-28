@@ -173,6 +173,12 @@ impl NetContext {
         Arc::clone(&self.prefetch_budget)
     }
 
+    /// Maximum cumulative byte budget for pinned remote HTTP Range prefetches
+    /// across this [`NetContext`] (`>= RANGE_BLOCK_SIZE`).
+    pub fn prefetch_budget_cap_bytes(&self) -> usize {
+        self.prefetch_budget.cap_bytes()
+    }
+
     /// Allocate a process-unique instance ID for isolating weak/missing-ETag
     /// sources inside the shared [`RangeBlockPool`].
     pub(crate) fn alloc_source_instance_id(&self) -> u64 {

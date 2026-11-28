@@ -163,6 +163,26 @@ impl OverlayManager {
         self.stack.extend_wanted_tile_sets(out);
     }
 
+    /// Snapshot an immutable, `Send + 'static` analytical evaluation plan for
+    /// `layer_id` (capturing `workspace_epoch` and the shared
+    /// `StacItemFlightCache` so off-UI-thread scans never mutate `LayerStack`
+    /// or evict concurrent interactive opens).
+    pub(crate) fn snapshot_analytics_target(
+        &self,
+        layer_id: LayerId,
+    ) -> Result<super::eval::AnalyticsLayerTarget, String> {
+        let layer = self
+            .stack
+            .get(layer_id)
+            .ok_or_else(|| "Selected raster layer is no longer loaded".to_owned())?;
+        super::eval::snapshot_layer_for_analytics(
+            layer,
+            self.workspace_epoch,
+            self.remote_opener.item_flight_cache(),
+            Arc::clone(&self.runtime),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn total_appetite_weight_bytes(&self) -> u64 {
         self.stack.total_appetite_weight_bytes()

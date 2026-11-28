@@ -199,3 +199,212 @@ pub fn write_scl_u8_geotiff(
     write_utm37n_geotags(&mut dir)?;
     dir.finish().map_err(tiff_io_err)
 }
+
+fn write_utm37n_geotags_scaled<W: io::Write + io::Seek, K: ::tiff::encoder::TiffKind>(
+    dir: &mut ::tiff::encoder::DirectoryEncoder<'_, W, K>,
+    pixel_scale_m: f64,
+) -> io::Result<()> {
+    let geokeys: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 32637];
+    dir.write_tag(Tag::GeoKeyDirectoryTag, &geokeys[..])
+        .map_err(tiff_io_err)?;
+    dir.write_tag(
+        Tag::ModelPixelScaleTag,
+        &[pixel_scale_m, pixel_scale_m, 0.0][..],
+    )
+    .map_err(tiff_io_err)?;
+    dir.write_tag(
+        Tag::ModelTiepointTag,
+        &[0.0_f64, 0.0, 0.0, 500_000.0, 5_250_000.0, 0.0][..],
+    )
+    .map_err(tiff_io_err)
+}
+
+/// Write a single-band tiled `F32` GeoTIFF (`width x height`, `tile x tile`
+/// tiles, `EPSG:32637`, `pixel_scale_m` m/px anchored at `(500_000, 5_250_000)`)
+/// with per-pixel values produced by `pixel_fn(x, y)` and optional `GDAL_NODATA`
+/// and `GDAL_METADATA` `(scale, offset, units)`.
+#[expect(clippy::too_many_arguments, reason = "synthetic test fixture builder")]
+pub fn write_tiled_f32_geotiff(
+    path: &Path,
+    width: u32,
+    height: u32,
+    tile: u32,
+    pixel_scale_m: f64,
+    nodata: Option<f32>,
+    scale_offset: Option<(f64, f64, &str)>,
+    mut pixel_fn: impl FnMut(u32, u32) -> f32,
+) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    let mut enc = TiffEncoder::new(&mut file).map_err(tiff_io_err)?;
+    let mut dir = enc.image_directory().map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageWidth, width).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageLength, height)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::BitsPerSample, 32u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::SampleFormat, 3u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::Compression, 1u16).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::PhotometricInterpretation, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::SamplesPerPixel, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::PlanarConfiguration, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileWidth, tile).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileLength, tile).map_err(tiff_io_err)?;
+
+    let cols = width.div_ceil(tile);
+    let rows = height.div_ceil(tile);
+    let mut offsets = Vec::with_capacity((cols * rows) as usize);
+    let mut counts = Vec::with_capacity((cols * rows) as usize);
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let mut buf = Vec::with_capacity((tile as usize) * (tile as usize) * 4);
+            for ly in 0..tile {
+                let py = ty * tile + ly;
+                for lx in 0..tile {
+                    let px = tx * tile + lx;
+                    let v = if px < width && py < height {
+                        pixel_fn(px, py)
+                    } else {
+                        nodata.unwrap_or(f32::NAN)
+                    };
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let off = dir.write_data(&buf[..]).map_err(tiff_io_err)?;
+            offsets.push(off as u32);
+            counts.push(buf.len() as u32);
+        }
+    }
+    dir.write_tag(Tag::TileOffsets, &offsets[..])
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileByteCounts, &counts[..])
+        .map_err(tiff_io_err)?;
+    write_utm37n_geotags_scaled(&mut dir, pixel_scale_m)?;
+    if let Some(nd) = nodata {
+        let s = format!("{nd}");
+        dir.write_tag(Tag::Unknown(42113), s.as_str())
+            .map_err(tiff_io_err)?;
+    }
+    if let Some((scale, offset, unit)) = scale_offset {
+        let xml = format!(
+            "<GDALMetadata><Item name=\"SCALE\">{scale}</Item><Item name=\"OFFSET\">{offset}</Item><Item name=\"UNITTYPE\">{unit}</Item></GDALMetadata>"
+        );
+        dir.write_tag(Tag::Unknown(42112), xml.as_str())
+            .map_err(tiff_io_err)?;
+    }
+    dir.finish().map_err(tiff_io_err)
+}
+
+/// Write a single-band stripped `U32` GeoTIFF (`EPSG:32637`, `10 m/px`) for
+/// testing native `f64` precision (`> 2^24`) and stripped `DecodeBudgetTracker`
+/// / `CancelToken` region reading.
+pub fn write_stripped_u32_geotiff(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rows_per_strip: u32,
+    mut pixel_fn: impl FnMut(u32, u32) -> u32,
+) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    let mut enc = TiffEncoder::new(&mut file).map_err(tiff_io_err)?;
+    let mut dir = enc.image_directory().map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageWidth, width).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageLength, height)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::BitsPerSample, 32u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::SampleFormat, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::Compression, 1u16).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::PhotometricInterpretation, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::SamplesPerPixel, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::RowsPerStrip, rows_per_strip)
+        .map_err(tiff_io_err)?;
+
+    let strips = height.div_ceil(rows_per_strip);
+    let mut offsets = Vec::with_capacity(strips as usize);
+    let mut counts = Vec::with_capacity(strips as usize);
+    for s in 0..strips {
+        let y0 = s * rows_per_strip;
+        let y1 = (y0 + rows_per_strip).min(height);
+        let mut buf = Vec::with_capacity(((y1 - y0) * width * 4) as usize);
+        for py in y0..y1 {
+            for px in 0..width {
+                buf.extend_from_slice(&pixel_fn(px, py).to_le_bytes());
+            }
+        }
+        let off = dir.write_data(&buf[..]).map_err(tiff_io_err)?;
+        offsets.push(off as u32);
+        counts.push(buf.len() as u32);
+    }
+    dir.write_tag(Tag::StripOffsets, &offsets[..])
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::StripByteCounts, &counts[..])
+        .map_err(tiff_io_err)?;
+    write_utm37n_geotags(&mut dir)?;
+    dir.finish().map_err(tiff_io_err)
+}
+
+/// Write a single-band tiled `U8` `SCL` GeoTIFF with custom `pixel_scale_m`
+/// and explicit `GDAL_NODATA = 0` (matching ESA Sentinel-2 L2A COGs).
+pub fn write_tiled_scl_u8_geotiff(
+    path: &Path,
+    width: u32,
+    height: u32,
+    tile: u32,
+    pixel_scale_m: f64,
+    mut pixel_fn: impl FnMut(u32, u32) -> u8,
+) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    let mut enc = TiffEncoder::new(&mut file).map_err(tiff_io_err)?;
+    let mut dir = enc.image_directory().map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageWidth, width).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageLength, height)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::BitsPerSample, 8u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::Compression, 1u16).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::PhotometricInterpretation, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::SamplesPerPixel, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileWidth, tile).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileLength, tile).map_err(tiff_io_err)?;
+
+    let cols = width.div_ceil(tile);
+    let rows = height.div_ceil(tile);
+    let mut offsets = Vec::with_capacity((cols * rows) as usize);
+    let mut counts = Vec::with_capacity((cols * rows) as usize);
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let mut buf = Vec::with_capacity((tile as usize) * (tile as usize));
+            for ly in 0..tile {
+                let py = ty * tile + ly;
+                for lx in 0..tile {
+                    let px = tx * tile + lx;
+                    buf.push(if px < width && py < height {
+                        pixel_fn(px, py)
+                    } else {
+                        0
+                    });
+                }
+            }
+            let off = dir.write_data(&buf[..]).map_err(tiff_io_err)?;
+            offsets.push(off as u32);
+            counts.push(buf.len() as u32);
+        }
+    }
+    dir.write_tag(Tag::TileOffsets, &offsets[..])
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileByteCounts, &counts[..])
+        .map_err(tiff_io_err)?;
+    write_utm37n_geotags_scaled(&mut dir, pixel_scale_m)?;
+    dir.write_tag(Tag::Unknown(42113), "0")
+        .map_err(tiff_io_err)?;
+    dir.finish().map_err(tiff_io_err)
+}

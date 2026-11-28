@@ -127,6 +127,11 @@ impl Proj4Projection {
         &self.label
     }
 
+    /// Raw trimmed PROJ.4 parameter string used to construct this projection.
+    pub(in crate::geo) fn proj_string(&self) -> &str {
+        &self.proj_string
+    }
+
     /// Scale factor from this projection's linear units to metres (`1.0` for
     /// metres or geographic).
     pub(in crate::geo) fn unit_to_metres(&self) -> f64 {

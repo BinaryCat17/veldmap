@@ -232,6 +232,9 @@ impl SceneState {
         snapshot_inner.overlays = overlay_layers;
         let mut draw_vectors = self.vectors.draw_layers();
         self.stac.push_draw_layers(&mut draw_vectors);
+        if let Some(analytics_hl) = self.analytics.draw_highlight_layer() {
+            draw_vectors.push(analytics_hl.clone());
+        }
         if let Some(measure_layer) = self.measure.draw_layer() {
             draw_vectors.push(measure_layer);
         }

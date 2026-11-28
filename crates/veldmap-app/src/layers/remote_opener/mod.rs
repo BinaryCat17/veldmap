@@ -33,10 +33,11 @@ use self::band_set::{
     BandSetCollector, BandSetOpenSpec, BandSetOutcome, ValidatedBandAsset, ValidatedBandSet,
     validate_band_set_inputs,
 };
-use self::single::{
-    RemoteAssetMetaInput, RemoteAssetOpenSpec, RemoteRefreshContext, build_remote_asset_meta,
-    spawn_local_band_open, spawn_remote_asset_open,
+pub(super) use self::single::{
+    RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
+    open_range_with_optional_refresh, validate_refreshed_asset_href,
 };
+use self::single::{RemoteAssetOpenSpec, spawn_local_band_open, spawn_remote_asset_open};
 
 /// Origin payload for one opened constituent Band Math asset (local file or
 /// remote COG).
@@ -146,6 +147,10 @@ impl RemoteOpenTracker {
         self.next_open_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(super) fn item_flight_cache(&self) -> StacItemFlightCache {
+        self.item_flight_cache.clone()
+    }
+
     fn build_refresh_ctx(
         &self,
         epoch: u64,
@@ -202,6 +207,7 @@ impl RemoteOpenTracker {
                 is_scl,
                 stac_item_href,
                 asset_key,
+                refresh_policy: refresh_policy.clone(),
             },
             None,
         )?;
@@ -332,6 +338,7 @@ impl RemoteOpenTracker {
                 band_index,
             } => {
                 let refresh = self.build_refresh_ctx(workspace_epoch, &meta, refresh_policy);
+                let meta = *meta;
                 spawn_remote_asset_open(
                     RemoteAssetOpenSpec {
                         net,

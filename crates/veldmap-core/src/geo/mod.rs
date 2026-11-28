@@ -27,14 +27,16 @@ pub use crs::{
 };
 pub use cull::{Ball, CullFrustum};
 pub use footprint::FootprintBounds;
-pub use geodesic::{GeodesicPolygonMeasurement, polyline_length_m, ring_perimeter_and_area};
+pub use geodesic::{
+    GeodesicPolygonMeasurement, polygon_area_m2, polyline_length_m, ring_perimeter_and_area,
+};
 pub(crate) use geodesy::EQUATORIAL_CIRCUMFERENCE_M;
 pub use geodesy::{Ellipsoid, Geodetic, SEMI_MAJOR_M, WGS84};
 pub use geojson::{
     DEFAULT_VECTOR_MAX_CHORD_DEG, GeoJsonError, GeoJsonFeature, GeoJsonFeatureCollection,
     GeoJsonGeometry, MAX_GEOJSON_BYTES, VectorCluster, VectorMesh, VectorVertex,
     export_geojson_feature_collection, export_geojson_geometry, export_wkt_geometry,
-    geojson_geometry_to_value, parse_geojson, parse_geojson_geometry_value,
+    geojson_geometry_to_value, parse_geojson, parse_geojson_geometry_value, resolve_feature_ids,
 };
 pub use mgrs::format_wgs84_to_mgrs;
 pub use shapes::{GeoPoint, Polygon, Ring};

@@ -265,6 +265,86 @@ impl Frame {
         }
     }
 
+    /// Return `true` when this frame uses a map projection (`Projected`) rather
+    /// than a geographic/curvilinear tie-point lattice (`Grid`).
+    pub const fn is_projected(&self) -> bool {
+        matches!(self.kind, FrameKind::Projected { .. })
+    }
+
+    /// Compose a direct fraction-to-fraction affine `[a0, a1, a2, a3, a4, a5]`
+    /// mapping `(fx, fy)` in `self` directly into `(tfx, tfy)` in `target`
+    /// when both frames share the same projected CRS ([`Projection::same_crs`])
+    /// and `target`'s affine is invertible.
+    ///
+    /// Returns `None` when either frame is a `TieGrid`, their CRSs differ, or
+    /// `target`'s affine is singular—signaling callers to fall back to
+    /// `self.geodetic(fx, fy)` → `target.fraction_at(lat, lon)`.
+    pub fn fraction_affine_to(&self, target: &Self) -> Option<[f64; 6]> {
+        let (
+            FrameKind::Projected {
+                system: src_sys,
+                affine: s,
+            },
+            FrameKind::Projected {
+                system: dst_sys,
+                affine: t,
+            },
+        ) = (&self.kind, &target.kind)
+        else {
+            return None;
+        };
+        if !src_sys.same_crs(dst_sys) {
+            return None;
+        }
+        let det = t[0] * t[4] - t[1] * t[3];
+        if !det.is_finite() || det.abs() < 1e-18 {
+            return None;
+        }
+        let dx0 = s[2] - t[2];
+        let dy0 = s[5] - t[5];
+        let m = [
+            (t[4] * s[0] - t[1] * s[3]) / det,
+            (t[4] * s[1] - t[1] * s[4]) / det,
+            (t[4] * dx0 - t[1] * dy0) / det,
+            (t[0] * s[3] - t[3] * s[0]) / det,
+            (t[0] * s[4] - t[3] * s[1]) / det,
+            (t[0] * dy0 - t[3] * dx0) / det,
+        ];
+        m.iter().all(|v| v.is_finite()).then_some(m)
+    }
+
+    /// Compose a direct pixel-to-pixel affine `[a0, a1, a2, a3, a4, a5]`
+    /// mapping source pixel coordinates `(sx, sy)` (e.g. pixel center
+    /// `(px + 0.5, py + 0.5)`) on a `src_w × src_h` grid directly into target
+    /// pixel coordinates `(tx, ty)` on a `dst_w × dst_h` grid when both frames
+    /// share the same projected CRS.
+    pub fn pixel_affine_to(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        target: &Self,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<[f64; 6]> {
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let f = self.fraction_affine_to(target)?;
+        let sw = f64::from(src_w);
+        let sh = f64::from(src_h);
+        let dw = f64::from(dst_w);
+        let dh = f64::from(dst_h);
+        let m = [
+            f[0] * dw / sw,
+            f[1] * dw / sh,
+            f[2] * dw,
+            f[3] * dh / sw,
+            f[4] * dh / sh,
+            f[5] * dh,
+        ];
+        m.iter().all(|v| v.is_finite()).then_some(m)
+    }
+
     /// Construct a 2x2 geographic tie-grid frame from `(UL, UR, LR, LL)`
     /// corners, preserving 360-degree global spans and matching forward/inverse
     /// bilinear interpolation.
@@ -360,6 +440,82 @@ impl Frame {
                     return None;
                 }
                 grid.fraction_at(src_lat, src_lon)
+            }
+        }
+    }
+
+    /// Invert WGS84 `(lat_deg, lon_deg)` into unclamped normalized raster
+    /// fractions `(fx, fy)` (which may lie outside `[0, 1]^2` for AOI vertices
+    /// extending beyond the raster boundary).
+    ///
+    /// For projected frames, this uses the exact inverse map projection and
+    /// affine (choosing the nearest antimeridian wrap branch for cylindrical
+    /// projections). For geographic axial tie-grids, this extrapolates linearly
+    /// from corner coordinates when outside `[0, 1]^2`.
+    pub fn fraction_at_unclamped(&self, lat_deg: f64, lon_deg: f64) -> Option<(f64, f64)> {
+        if !(lat_deg.is_finite() && lon_deg.is_finite()) {
+            return None;
+        }
+        match &self.kind {
+            FrameKind::Projected { system, affine } => {
+                let (x_base, y) = system.project_geodetic_strict(lat_deg, lon_deg)?;
+                let det = affine[0] * affine[4] - affine[1] * affine[3];
+                if !det.is_finite() || det.abs() < 1e-18 {
+                    return None;
+                }
+                let eval_xy = |x: f64| -> (f64, f64) {
+                    let dx = x - affine[2];
+                    let dy = y - affine[5];
+                    let fx = (dx * affine[4] - dy * affine[1]) / det;
+                    let fy = (affine[0] * dy - affine[3] * dx) / det;
+                    (fx, fy)
+                };
+                let mut best = eval_xy(x_base);
+                if let Some(period) = system.x_wrap_period_m() {
+                    let mut best_dist = (best.0 - 0.5).abs();
+                    for shift in [-period, period] {
+                        let cand = eval_xy(x_base + shift);
+                        let dist = (cand.0 - 0.5).abs();
+                        if dist < best_dist {
+                            best = cand;
+                            best_dist = dist;
+                        }
+                    }
+                }
+                (best.0.is_finite() && best.1.is_finite()).then_some(best)
+            }
+            FrameKind::Grid { grid, shift, .. } => {
+                let (src_lat, src_lon) = match shift {
+                    GeographicShift::Datum(datum) => datum.shift_from_wgs84(lat_deg, lon_deg),
+                    GeographicShift::Proj4(proj) => proj.geographic_from_wgs84(lat_deg, lon_deg),
+                };
+                if !(src_lat.is_finite() && src_lon.is_finite()) {
+                    return None;
+                }
+                if let Some(in_bounds) = grid.fraction_at(src_lat, src_lon) {
+                    return Some(in_bounds);
+                }
+                // Linear extrapolation from corner geodetic coordinates for
+                // geographic/affine grids when an AOI vertex sits outside the
+                // raster bounds.
+                let (lat00, lon00) = grid.geodetic(0.0, 0.0);
+                let (lat10, lon10) = grid.geodetic(1.0, 0.0);
+                let (lat01, lon01) = grid.geodetic(0.0, 1.0);
+                let a0 = lon10 - lon00;
+                let a1 = lon01 - lon00;
+                let a3 = lat10 - lat00;
+                let a4 = lat01 - lat00;
+                let det = a0 * a4 - a1 * a3;
+                if !det.is_finite() || det.abs() < 1e-18 {
+                    return None;
+                }
+                let center_lon = 0.5 * (lon00 + lon10) + 0.5 * a1;
+                let unwound_lon = geodesy::unwind(center_lon, src_lon);
+                let dx = unwound_lon - lon00;
+                let dy = src_lat - lat00;
+                let fx = (dx * a4 - dy * a1) / det;
+                let fy = (a0 * dy - a3 * dx) / det;
+                (fx.is_finite() && fy.is_finite()).then_some((fx, fy))
             }
         }
     }

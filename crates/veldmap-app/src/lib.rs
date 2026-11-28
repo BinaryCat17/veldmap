@@ -4,6 +4,8 @@
 //! and `naga` shader validation.
 //!
 //! ## Internal Modules
+//! - `analytics` — Off-UI-thread multi-polygon AOI zonal statistics, 1D pixel
+//!   time-series, bounded-memory quantiles, and RFC 4180 CSV export.
 //! - `app` — Top-level `eframe::App` shell, input/tool state, native `rfd`
 //!   dialogs, `egui_wgpu::CallbackResources` bridge, and session restoration.
 //! - `band_math` — Dependency-free Band Math formula contract and shared RGB
@@ -38,6 +40,7 @@
 
 use std::path::Path;
 
+mod analytics;
 mod app;
 mod band_math;
 mod basemap;

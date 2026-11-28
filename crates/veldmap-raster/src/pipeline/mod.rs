@@ -14,6 +14,7 @@ mod metadata;
 mod peak;
 mod plan;
 mod radiometry;
+mod region;
 mod resample;
 mod scheduler;
 mod singleflight;
@@ -31,6 +32,10 @@ pub use metadata::{
 #[cfg(any(test, feature = "test-support"))]
 pub use plan::MAX_SOURCE_SIDE;
 pub use plan::{DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, ServeMode, stream_spec_for_band};
+pub use region::{
+    ChunkCachePolicy, PixelRect, RegionChunk, RegionChunkPlan, RegionChunkValues,
+    aligned_block_footprint_bytes, batch_region_chunk_plans, collect_batch_byte_ranges,
+};
 pub use scheduler::{AdmittedPass, AdmittedTile, TileFailureOutcome, TileScheduler};
 pub use source::{
     ByteRange, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, RasterSource,

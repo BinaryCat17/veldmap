@@ -9,7 +9,7 @@ use geographiclib_rs::{
     Geodesic, GeodesicLine, InverseGeodesic, PolygonArea, Winding, geodesic_capability as caps,
 };
 
-use super::shapes::{GeoPoint, dedup_geo_ring};
+use super::shapes::{GeoPoint, Polygon, dedup_geo_ring};
 
 /// Result of Karney's inverse geodesic problem between two WGS84 points.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -104,6 +104,19 @@ pub fn ring_perimeter_and_area(ring: &[GeoPoint]) -> GeodesicPolygonMeasurement 
             0.0
         },
     }
+}
+
+/// Exact WGS84 ellipsoidal area in square metres of a [`Polygon`], subtracting
+/// the unsigned geodesic areas of all interior holes (clamped to `>= 0.0`).
+pub fn polygon_area_m2(polygon: &Polygon) -> f64 {
+    let exterior = ring_perimeter_and_area(&polygon.exterior.points).area_m2;
+    let holes: f64 = polygon
+        .holes
+        .iter()
+        .map(|h| ring_perimeter_and_area(&h.points).area_m2)
+        .sum();
+    let net = exterior - holes;
+    if net.is_finite() { net.max(0.0) } else { 0.0 }
 }
 
 /// Signed ellipsoidal area (m²) of a ring with counter-clockwise = positive

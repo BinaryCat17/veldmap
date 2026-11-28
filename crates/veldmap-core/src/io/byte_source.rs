@@ -27,6 +27,8 @@ pub enum IoError {
     },
     #[error("invalid I/O argument: {0}")]
     InvalidInput(String),
+    #[error("HTTP {code} reading remote source: {message}")]
+    HttpStatus { code: u16, message: String },
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -37,6 +39,15 @@ impl IoError {
         matches!(self, Self::Cancelled)
     }
 
+    /// Return the remote HTTP status code if this error originated from a
+    /// non-success HTTP response (e.g. `401` / `403` expired credentials).
+    pub const fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
     /// Convert into `std::io::Error` for `std::io::Read`/`Seek` adapters.
     ///
     /// Uses `ErrorKind::Other` (never `ErrorKind::Interrupted`) for
@@ -44,7 +55,7 @@ impl IoError {
     /// immediately instead of retrying in a loop.
     pub fn into_std_io(self) -> io::Error {
         match self {
-            Self::Cancelled => io::Error::other(self),
+            Self::Cancelled | Self::HttpStatus { .. } => io::Error::other(self),
             Self::UnexpectedEof { .. } => io::Error::new(io::ErrorKind::UnexpectedEof, self),
             Self::InvalidInput(_) => io::Error::new(io::ErrorKind::InvalidInput, self),
             Self::Io(err) => err,
