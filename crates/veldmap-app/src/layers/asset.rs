@@ -12,11 +12,11 @@ use veldmap_core::sync::lock_unpoisoned;
 use veldmap_core::tile::{
     NodataOverride, OverlayCullTree, RASTER_TILE_SIZE, SourceId, StreamKey, TileKey, TileStreamSpec,
 };
-use veldmap_net::HttpRangeSource;
 use veldmap_raster::{ExternalBandMeta, PyramidMeta, RasterSource};
 
 use crate::gpu_tiles::tile_stream_bytes;
 
+use super::prefetch::RemotePrefetcher;
 use super::{BandAssetPersistEntry, CrsOverride, RemoteAssetPersistInfo};
 
 /// Authentication policy for opening a remote Cloud-Optimized GeoTIFF.
@@ -244,7 +244,7 @@ impl RemoteAssetMeta {
 }
 
 /// Origin of a [`RasterAsset`]: either a local file on disk or a remote
-/// Cloud-Optimized GeoTIFF accessed via HTTP Range requests.
+/// asset backed by a unified [`RemotePrefetcher`].
 #[derive(Clone)]
 pub(super) enum LayerOrigin {
     Local {
@@ -252,12 +252,12 @@ pub(super) enum LayerOrigin {
     },
     Remote {
         meta: RemoteAssetMeta,
-        range: HttpRangeSource,
+        prefetcher: RemotePrefetcher,
     },
 }
 
 /// Cohesive raster asset bundling its backing [`RasterSource`], optional
-/// [`HttpRangeSource`], geodetic [`GeoBinding`], and active [`LayerStream`].
+/// [`RemotePrefetcher`], geodetic [`GeoBinding`], and active [`LayerStream`].
 pub(super) struct RasterAsset {
     label: String,
     origin: LayerOrigin,
@@ -360,9 +360,9 @@ impl RasterAsset {
         }
     }
 
-    pub(super) fn remote_range(&self) -> Option<&HttpRangeSource> {
+    pub(super) fn remote_prefetcher(&self) -> Option<&RemotePrefetcher> {
         match &self.origin {
-            LayerOrigin::Remote { range, .. } => Some(range),
+            LayerOrigin::Remote { prefetcher, .. } => Some(prefetcher),
             LayerOrigin::Local { .. } => None,
         }
     }

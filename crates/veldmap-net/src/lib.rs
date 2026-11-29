@@ -17,6 +17,8 @@
 //! - `fetcher` — Two-stage disk/HTTP live basemap scheduler and worker pool.
 //! - `http` — Custom header validation and redirect/transport safety policies.
 //! - `limiter` — Per-host concurrency permits and rate-limit cooldown tracking.
+//! - `object_store` — HTTP(S) [`HttpObjectStore`] implementing
+//!   [`veldmap_core::io::ObjectStore`] with refcounted RAM prefetch pins.
 //! - `range` — 1-RTT HTTP Range `ByteSource`, 64 KiB O(1) LRU block pool /
 //!   pinned-prefetch budget tracker, and singleflight coalesced prefetching.
 //! - `redact` — Credential, userinfo, and query-string display redaction.
@@ -34,6 +36,7 @@ mod context;
 mod fetcher;
 mod http;
 mod limiter;
+mod object_store;
 mod range;
 mod redact;
 mod stac;
@@ -51,6 +54,7 @@ pub use fetcher::{
     LiveTilePipeline, NetworkStatus, TileBlobStore, TileDecodeExecutor,
 };
 pub use http::is_valid_custom_header_name;
+pub use object_store::{HttpObjectStore, ObjectPrefetchPin};
 pub use range::{HttpRangeConfig, HttpRangeSource, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError};
 pub use redact::sanitize_url_for_display;
 pub use stac::{

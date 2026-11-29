@@ -56,13 +56,9 @@ fn build_band_asset(
         OpenedBandAssetOrigin::Local { path, crs_override } => {
             (LayerOrigin::Local { path }, crs_override)
         }
-        OpenedBandAssetOrigin::Remote { meta, range_source } => (
-            LayerOrigin::Remote {
-                meta,
-                range: range_source,
-            },
-            None,
-        ),
+        OpenedBandAssetOrigin::Remote { meta, prefetcher } => {
+            (LayerOrigin::Remote { meta, prefetcher }, None)
+        }
     };
     let geo = GeoBinding::new(
         opened.frame,
@@ -291,10 +287,10 @@ impl OverlayManager {
                     if payload.epoch != self.workspace_epoch {
                         continue;
                     }
-                    self.handle_opened_result(payload, &mut events, &mut mutation);
+                    self.handle_opened_result(*payload, &mut events, &mut mutation);
                 }
                 OverlayIoResult::Reloaded(payload) => {
-                    self.handle_reloaded_result(payload, &mut events, &mut mutation);
+                    self.handle_reloaded_result(*payload, &mut events, &mut mutation);
                 }
             }
         }
@@ -392,7 +388,7 @@ impl OverlayManager {
             ..
         } = payload;
         match outcome {
-            Ok((range_source, source, frame)) => {
+            Ok((prefetcher, source, frame)) => {
                 let id = LayerId(alloc_seq(&mut self.next_layer_id));
                 let relaid = alloc_seq(&mut self.next_relaid);
                 let display_url = meta.display_url.clone();
@@ -400,7 +396,7 @@ impl OverlayManager {
                     id,
                     title: title.clone(),
                     meta,
-                    range_source,
+                    prefetcher,
                     source,
                     frame,
                     options,

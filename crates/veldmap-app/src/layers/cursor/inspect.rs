@@ -9,17 +9,17 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use veldmap_core::geo::GeoPoint;
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, RASTER_TILE_SIZE};
-use veldmap_net::{PrefetchPin, RANGE_BLOCK_SIZE, StacItemFlightCache};
+use veldmap_net::StacItemFlightCache;
 use veldmap_raster::{
-    BandSample, ByteRange, ChunkCachePolicy, DEFAULT_COALESCE_MAX_SPAN_BYTES, DecodeContext,
-    DecodeJob, DecodeJobKey, PixelRect, RegionChunkValues, aligned_block_footprint_bytes,
-    coalesce_byte_ranges,
+    BandSample, ChunkCachePolicy, DecodeContext, DecodeJob, DecodeJobKey, PixelRect, PrefetchPlan,
+    RegionChunkValues,
 };
 
 use super::super::LayerId;
 use super::super::eval::{
     frame_pixel_at, open_dem_mosaic_geocell_url, refresh_remote_cog_blocking,
 };
+use super::super::prefetch::RemotePin;
 use super::super::runtime::OverlayRuntime;
 use super::super::stack::LayerStack;
 use super::resolve::resolve_all_layer_probes;
@@ -91,38 +91,29 @@ struct InspectRefreshEnv {
 }
 
 enum PrefetchOutcome {
-    Pinned(Option<PrefetchPin>),
+    Pinned(Option<RemotePin>),
     RefreshedRetry,
     Cancelled,
     Unavailable,
 }
 
-/// Coalesce `ranges` with `gap = 0` (avoiding budget inflation across gaps) and
-/// pin up to `max(cap / 2, RANGE_BLOCK_SIZE)` bytes on `veldmap-remote-io`,
-/// handling single-attempt STAC `401`/`403` refresh.
-fn prefetch_ranges_with_retry(
+/// Coalesce `plan` with `gap = 0` (avoiding budget inflation across gaps) and
+/// pin up to `safe_batch_cap_bytes()` on `veldmap-remote-io`, handling
+/// single-attempt STAC `401`/`403` refresh.
+fn prefetch_plan_with_retry(
     rt: &OverlayRuntime,
     env: &InspectRefreshEnv,
     input: &mut ProbeBandInput,
-    ranges: &mut Vec<ByteRange>,
+    plan: PrefetchPlan,
     refreshed_once: &mut bool,
     cancel: &CancelToken,
 ) -> PrefetchOutcome {
-    coalesce_byte_ranges(ranges, 0, DEFAULT_COALESCE_MAX_SPAN_BYTES);
-    let (Some(range_src), Some(net)) = (input.range.as_ref(), rt.net.as_ref()) else {
+    let (Some(prefetcher), Some(net)) = (input.prefetcher.as_ref(), rt.net()) else {
         return PrefetchOutcome::Pinned(None);
     };
-    let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.offset, r.len)).collect();
-    let footprint = aligned_block_footprint_bytes(ranges, RANGE_BLOCK_SIZE);
-    let safe_cap = (range_src.prefetch_budget_cap_bytes() / 2).max(RANGE_BLOCK_SIZE);
-    if pairs.is_empty() || footprint > safe_cap {
-        return PrefetchOutcome::Pinned(None);
-    }
-    match net
-        .handle()
-        .block_on(range_src.prefetch_ranges_async(&pairs, cancel))
-    {
-        Ok(pin) => PrefetchOutcome::Pinned(Some(pin)),
+    let safe_cap = prefetcher.safe_batch_cap_bytes();
+    match prefetcher.prefetch_blocking(&net, plan, 0, Some(safe_cap), cancel) {
+        Ok(pin) => PrefetchOutcome::Pinned(pin),
         Err(err) if err.is_cancelled() => PrefetchOutcome::Cancelled,
         Err(err)
             if matches!(err.http_status(), Some(401 | 403))
@@ -217,12 +208,11 @@ fn probe_remote_region_single_pixel(
             return ProbeStep::Ok(BandSample::Nodata);
         };
 
-        let mut ranges = plan.byte_ranges.clone();
-        let pin = match prefetch_ranges_with_retry(
+        let pin = match prefetch_plan_with_retry(
             rt,
             env,
             input,
-            &mut ranges,
+            plan.prefetch.clone(),
             &mut refreshed_once,
             ctx.cancel,
         ) {
@@ -353,15 +343,15 @@ impl ClickInspectSampler<'_> {
                 return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
             }
 
-            let mut ranges: Vec<ByteRange> = plans
-                .iter()
-                .flat_map(|p| p.byte_ranges.iter().copied())
-                .collect();
-            let pin = match prefetch_ranges_with_retry(
+            let mut combined_plan = PrefetchPlan::None;
+            for p in &plans {
+                combined_plan.extend(p.prefetch.clone());
+            }
+            let pin = match prefetch_plan_with_retry(
                 self.rt,
                 self.env,
                 input,
-                &mut ranges,
+                combined_plan,
                 &mut refreshed_once,
                 self.cancel,
             ) {
@@ -490,7 +480,7 @@ impl ProbeSampler for ClickInspectSampler<'_> {
             source: Arc::clone(&band_spec.source),
             spec: band_spec.spec,
             nodata_override: NodataOverride::Source,
-            range: band_spec.range,
+            prefetcher: band_spec.prefetcher,
             refresh_remote: None,
             pixel: Some((px, py)),
             scale_offset,
@@ -553,34 +543,28 @@ fn probe_remote_display_single_pixel(
         if ctx.cancel.is_cancelled() {
             return ProbeStep::Cancelled;
         }
-        let mut ranges =
+        let mut plan =
             match input
                 .source
-                .plan_pointwise_byte_ranges(input.spec, 0, &[(tx, ty)], &rt.budget)
+                .plan_pointwise_prefetch(input.spec, 0, &[(tx, ty)], &rt.budget)
             {
-                Ok(r) => r,
+                Ok(p) => p,
                 Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
                 Err(_) => return ProbeStep::Ok(BandSample::Unavailable),
             };
         if input.source.needs_display_stretch(input.nodata_override)
-            && let Ok(stretch_ranges) = input.source.plan_stretch_byte_ranges(input.nodata_override)
+            && let Ok(stretch_plan) = input.source.plan_stretch_prefetch(input.nodata_override)
         {
-            ranges.extend(stretch_ranges);
+            plan.extend(stretch_plan);
         }
 
-        let pin = match prefetch_ranges_with_retry(
-            rt,
-            env,
-            input,
-            &mut ranges,
-            &mut refreshed_once,
-            ctx.cancel,
-        ) {
-            PrefetchOutcome::Pinned(pin) => pin,
-            PrefetchOutcome::RefreshedRetry => continue,
-            PrefetchOutcome::Cancelled => return ProbeStep::Cancelled,
-            PrefetchOutcome::Unavailable => return ProbeStep::Ok(BandSample::Unavailable),
-        };
+        let pin =
+            match prefetch_plan_with_retry(rt, env, input, plan, &mut refreshed_once, ctx.cancel) {
+                PrefetchOutcome::Pinned(pin) => pin,
+                PrefetchOutcome::RefreshedRetry => continue,
+                PrefetchOutcome::Cancelled => return ProbeStep::Cancelled,
+                PrefetchOutcome::Unavailable => return ProbeStep::Ok(BandSample::Unavailable),
+            };
 
         let tile_res = input
             .source
@@ -629,13 +613,13 @@ fn try_refresh_inspect_band(
     let Some(remote) = input.refresh_remote.as_ref() else {
         return false;
     };
-    let Ok((range, source, _frame)) =
+    let Ok((prefetcher, source, _frame)) =
         refresh_remote_cog_blocking(rt, env.workspace_epoch, &env.flight_cache, remote, cancel)
     else {
         return false;
     };
     input.source = source;
-    input.range = Some(range);
+    input.prefetcher = Some(prefetcher);
     true
 }
 

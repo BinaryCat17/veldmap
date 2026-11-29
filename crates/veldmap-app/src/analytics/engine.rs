@@ -4,13 +4,13 @@
 //! layers.
 //!
 //! ## Safety & Memory Invariants
-//! - Never holds more than one `PrefetchPin` at a time and caps each remote
+//! - Never holds more than one `RemotePin` at a time and caps each remote
 //!   prefetch batch to `<= PrefetchBudget::cap_bytes() / 2`, preventing
 //!   `InvalidInput` rejections and `PrefetchBudget` deadlocks with live
 //!   viewport streaming.
 //! - Streams unopened `Timeline` epochs sequentially using the workspace
 //!   `scope_epoch` and cloned `StacItemFlightCache`, dropping each epoch's
-//!   `HttpRangeSource` heads immediately after scanning without mutating
+//!   remote prefetcher handles immediately after scanning without mutating
 //!   `LayerStack` or thrashing the interactive 6-epoch GPU LRU.
 //! - Retries HTTP `401`/`403` mid-scan range failures at most once per epoch
 //!   via origin-fenced STAC refresh, and records partial-failure rows rather
@@ -455,7 +455,7 @@ pub(crate) fn run_pixel_series_job(
 
                 let eval_res =
                     eval_pixel_on_spec(target, &mut spec, point.lat, point.lon, metric, &ctx);
-                // Drop `spec` (and any per-epoch `HttpRangeSource` heads) right away!
+                // Drop `spec` (and any per-epoch remote prefetcher handles) right away!
                 drop(spec);
 
                 match eval_res {
@@ -791,7 +791,7 @@ fn scan_zonal_single_band_into(
         return Ok(());
     }
 
-    let batch_cap = safe_remote_batch_cap_bytes(ref_band, target.net());
+    let batch_cap = safe_remote_batch_cap_bytes(ref_band, target.net().as_ref());
     let batches = partition_ref_batches(&plans, batch_cap, MAX_REF_BATCH_DECODED_BYTES);
 
     for range in batches {
@@ -992,7 +992,7 @@ fn scan_zonal_epoch(
     let effective_ref_decoded_cap =
         ((MAX_REF_BATCH_DECODED_BYTES as f64) / max_sec_ratio).max(65_536.0) as usize;
 
-    let batch_cap = safe_remote_batch_cap_bytes(ref_band, target.net());
+    let batch_cap = safe_remote_batch_cap_bytes(ref_band, target.net().as_ref());
     let batches = partition_ref_batches(&plans, batch_cap, effective_ref_decoded_cap);
 
     let mut ref_refreshed = false;
@@ -1054,7 +1054,7 @@ fn scan_zonal_epoch(
         };
 
         // 2. Decode strictly intersecting secondary band windows sequentially
-        //    (dropping each PrefetchPin before starting the next band).
+        //    (dropping each RemotePin before starting the next band).
         let mut sec_windows: Vec<Option<DecodedBandWindow>> = Vec::with_capacity(rest_bands.len());
         for (i, band) in rest_bands.iter_mut().enumerate() {
             let mapped_rects: Vec<PixelRect> = active_ref_rects
@@ -1535,7 +1535,7 @@ pub(crate) fn run_zonal_series_job(
                     &ctx,
                     &mut on_progress,
                 );
-                // Immediately release per-epoch `HttpRangeSource` heads & file handles.
+                // Immediately release per-epoch remote prefetcher handles & file handles.
                 drop(spec);
 
                 match scan_res {

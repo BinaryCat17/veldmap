@@ -21,7 +21,7 @@ use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::TileKey;
 
 use crate::basemap::LiveBasemapSpec;
-use crate::context::NetContext;
+use crate::context::{NetContext, NetworkGate};
 use crate::limiter::HostLimiters;
 
 use self::disk::DiskCacheGate;
@@ -53,6 +53,7 @@ const DEFAULT_TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 /// reverse; `HostLimiters` is a leaf lock).
 struct PipelineShared {
     shutdown: CancelToken,
+    network_gate: Arc<NetworkGate>,
     shutdown_signaled: AtomicBool,
     state: Mutex<PipelineState>,
     host_limiters: Arc<HostLimiters>,
@@ -113,6 +114,7 @@ impl LiveTilePipeline {
 
         let shared = Arc::new(PipelineShared {
             shutdown,
+            network_gate: net.network_gate(),
             shutdown_signaled: AtomicBool::new(false),
             state: Mutex::new(PipelineState::new(disk_cache.is_some())),
             host_limiters: net.host_limiters(),
@@ -197,9 +199,19 @@ impl LiveTilePipeline {
         self.shared.notify.notify_one();
     }
 
+    /// Wake the dispatcher after [`NetContext::set_offline`] changes so
+    /// switching back online immediately drains queued HTTP fetches.
+    pub fn on_network_mode_changed(&self) {
+        self.shared.notify.notify_one();
+    }
+
     /// Snapshot observable status counters for the GIS UI.
     pub fn status(&self) -> NetworkStatus {
-        lock_unpoisoned(&self.shared.state).status()
+        let mut status = lock_unpoisoned(&self.shared.state).status();
+        if self.shared.network_gate.is_offline() {
+            status.offline = true;
+        }
+        status
     }
 
     /// Trigger global and per-tile `CancelToken`s immediately (Phase 1 of

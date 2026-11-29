@@ -135,6 +135,26 @@ impl StacSession {
         }
     }
 
+    /// Attach a lazily constructed [`NetContext`] when transitioning from
+    /// startup runtime Offline Mode to Online Mode.
+    pub(crate) fn attach_net(&mut self, net: Arc<NetContext>) {
+        self.net = Some(net);
+    }
+
+    fn online_net(&self) -> Result<Arc<NetContext>, String> {
+        let Some(net) = self.net.clone() else {
+            return Err(
+                "Offline Mode is enabled. Switch online to search STAC catalogs.".to_owned(),
+            );
+        };
+        if net.is_offline() {
+            return Err(
+                "Offline Mode is enabled. Switch online to search STAC catalogs.".to_owned(),
+            );
+        }
+        Ok(net)
+    }
+
     fn bump_rev(&mut self) -> u64 {
         self.rev = self.rev.wrapping_add(1);
         self.rev
@@ -395,9 +415,7 @@ impl StacSession {
         request: &StacSearchRequest,
         stac_settings: &StacSettings,
     ) -> Result<(), String> {
-        let Some(net) = self.net.clone() else {
-            return Err("network subsystem is unavailable".to_owned());
-        };
+        let net = self.online_net()?;
         let catalog = request
             .preset
             .to_catalog_config(&request.collection_override, stac_settings)?;
@@ -420,9 +438,7 @@ impl StacSession {
         if self.active_items_and_views().0.len() >= MAX_STAC_PAGINATED_ITEMS {
             return Ok(());
         }
-        let Some(net) = self.net.clone() else {
-            return Err("network subsystem is unavailable".to_owned());
-        };
+        let net = self.online_net()?;
         let Some(active) = &mut self.active else {
             return Err("no active STAC search context to paginate".to_owned());
         };

@@ -59,6 +59,7 @@ impl OverlayManager {
         let workspace_epoch = self.workspace_epoch;
         let workspace_cancel = self.workspace_cancel.clone();
 
+        let offline = self.runtime.is_offline();
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
                 layer.cancel_async_loading();
@@ -66,9 +67,11 @@ impl OverlayManager {
             }
             if let LayerKind::DemMosaic(dm) = layer.kind_mut() {
                 deactivated_streams = dm.take_deactivated_streams();
-                to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
-                    alloc_seq(&mut self.next_async_open_seq)
-                });
+                if !offline {
+                    to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
+                        alloc_seq(&mut self.next_async_open_seq)
+                    });
+                }
             }
         }
 
@@ -135,7 +138,7 @@ impl OverlayManager {
                             coord.short_label(),
                             LayerOrigin::Remote {
                                 meta: opened.meta,
-                                range: opened.range_source,
+                                prefetcher: opened.prefetcher,
                             },
                             opened.source,
                             geo,
@@ -147,6 +150,7 @@ impl OverlayManager {
                 }
             }
             DemMosaicGeocellOutcome::NotFound => DemMosaicGeocellComplete::NotFound,
+            DemMosaicGeocellOutcome::Offline => DemMosaicGeocellComplete::Offline,
             DemMosaicGeocellOutcome::Failed(err) => DemMosaicGeocellComplete::Failed(err),
         };
 

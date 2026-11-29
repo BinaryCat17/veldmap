@@ -3,7 +3,7 @@
 //! cooldown limiters, the bounded 64 KiB HTTP Range LRU block pool, and the
 //! upfront pinned-prefetch memory permit tracker.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +14,80 @@ use crate::NetError;
 use crate::http::{HttpClientConfig, build_http_client, default_user_agent};
 use crate::limiter::HostLimiters;
 use crate::range::{PrefetchBudget, RangeBlockPool};
+
+/// Shared runtime online/offline network gate owned by [`NetContext`] and
+/// cloned as `Arc<NetworkGate>` into [`crate::LiveTilePipeline`],
+/// [`crate::HttpRangeSource`], [`crate::HttpObjectStore`], and
+/// [`crate::StacClient`] without extending `tokio::runtime::Runtime` lifetimes.
+///
+/// Flipping [`Self::set_offline`] to `true` sets the atomic offline flag and
+/// cancels the active `online_token` immediately, aborting all in-flight HTTP
+/// jobs while leaving disk-cache and RAM-cache reads unaffected. Flipping back
+/// to `false` installs a fresh child of `shutdown`.
+pub(crate) struct NetworkGate {
+    offline: AtomicBool,
+    shutdown: CancelToken,
+    online_token: Mutex<CancelToken>,
+}
+
+impl NetworkGate {
+    pub(crate) fn new(shutdown: CancelToken) -> Self {
+        let online_token = shutdown.child_token();
+        Self {
+            offline: AtomicBool::new(false),
+            shutdown,
+            online_token: Mutex::new(online_token),
+        }
+    }
+
+    pub(crate) fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+
+    /// Update the runtime offline gate, returning `true` if the state changed.
+    pub(crate) fn set_offline(&self, offline: bool) -> bool {
+        let to_cancel = {
+            let mut token_guard = lock_unpoisoned(&self.online_token);
+            let prev = self.offline.swap(offline, Ordering::AcqRel);
+            if prev == offline {
+                return false;
+            }
+            if offline {
+                Some(token_guard.clone())
+            } else {
+                *token_guard = self.shutdown.child_token();
+                None
+            }
+        };
+        if let Some(tok) = to_cancel {
+            tok.cancel();
+        }
+        true
+    }
+
+    /// Borrow a snapshot of the active online [`CancelToken`]. When offline or
+    /// shutting down, the returned token is already cancelled.
+    #[cfg(test)]
+    #[expect(
+        dead_code,
+        reason = "Retained for unit tests verifying cancelled snapshots"
+    )]
+    pub(crate) fn online_token(&self) -> CancelToken {
+        lock_unpoisoned(&self.online_token).clone()
+    }
+
+    /// Atomically snapshot the active online [`CancelToken`] iff currently
+    /// online, eliminating TOCTOU races between checking `is_offline()` and
+    /// cloning `online_token`.
+    pub(crate) fn snapshot_online_token(&self) -> Option<CancelToken> {
+        let token_guard = lock_unpoisoned(&self.online_token);
+        if self.offline.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(token_guard.clone())
+        }
+    }
+}
 
 /// Default maximum concurrent HTTP requests per remote host.
 const DEFAULT_MAX_CONCURRENT_PER_HOST: usize = 6;
@@ -66,6 +140,7 @@ pub struct NetContext {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
     shutdown: CancelToken,
+    network_gate: Arc<NetworkGate>,
     host_limiters: Arc<HostLimiters>,
     range_client: reqwest::Client,
     range_auth_client: reqwest::Client,
@@ -105,10 +180,14 @@ impl NetContext {
             .build()?;
         let handle = runtime.handle().clone();
 
+        let shutdown = CancelToken::new();
+        let network_gate = Arc::new(NetworkGate::new(shutdown.clone()));
+
         Ok(Self {
             runtime: Mutex::new(Some(runtime)),
             handle,
-            shutdown: CancelToken::new(),
+            shutdown,
+            network_gate,
             host_limiters: Arc::new(HostLimiters::new(config.max_concurrent_per_host)),
             range_client,
             range_auth_client,
@@ -118,6 +197,27 @@ impl NetContext {
             prefetch_budget: Arc::new(PrefetchBudget::new(config.remote_prefetch_bytes)),
             next_instance_id: AtomicU64::new(1),
         })
+    }
+
+    /// Return whether runtime Offline Mode is currently gating outgoing HTTP
+    /// requests on this [`NetContext`].
+    pub fn is_offline(&self) -> bool {
+        self.network_gate.is_offline()
+    }
+
+    /// Toggle runtime Offline Mode on this [`NetContext`].
+    ///
+    /// Transitioning Online → Offline flips the atomic network gate and
+    /// immediately cancels all in-flight HTTP requests while preserving warm
+    /// SQLite/RAM caches. Transitioning Offline → Online re-enables outgoing
+    /// HTTP requests cleanly. Returns `true` if the offline state changed.
+    pub fn set_offline(&self, offline: bool) -> bool {
+        self.network_gate.set_offline(offline)
+    }
+
+    /// Clone the shared runtime [`NetworkGate`].
+    pub(crate) fn network_gate(&self) -> Arc<NetworkGate> {
+        Arc::clone(&self.network_gate)
     }
 
     /// Borrow the Tokio runtime [`tokio::runtime::Handle`] for spawning async tasks.

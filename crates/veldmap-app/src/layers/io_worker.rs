@@ -61,8 +61,8 @@ pub(super) enum OverlayIoCmd {
 
 /// Results posted back from the overlay I/O worker to `OverlayManager`.
 pub(super) enum OverlayIoResult {
-    Opened(OpenedPayload),
-    Reloaded(ReloadedPayload),
+    Opened(Box<OpenedPayload>),
+    Reloaded(Box<ReloadedPayload>),
 }
 
 fn handle_io_cmd(cmd: OverlayIoCmd, runtime: &OverlayRuntime, res_tx: &Sender<OverlayIoResult>) {
@@ -89,14 +89,14 @@ fn handle_io_cmd(cmd: OverlayIoCmd, runtime: &OverlayRuntime, res_tx: &Sender<Ov
             if cancel.is_cancelled() {
                 return;
             }
-            let _ = res_tx.send(OverlayIoResult::Opened(OpenedPayload {
+            let _ = res_tx.send(OverlayIoResult::Opened(Box::new(OpenedPayload {
                 epoch,
                 path,
                 fly_to,
                 options,
                 restore_id,
                 outcome,
-            }));
+            })));
             (runtime.wakeup)();
         }
         OverlayIoCmd::Reload(ReloadRequest {
@@ -140,13 +140,13 @@ fn handle_io_cmd(cmd: OverlayIoCmd, runtime: &OverlayRuntime, res_tx: &Sender<Ov
                     let _ = disk.clear_source(&new_fp);
                 }
             }
-            let _ = res_tx.send(OverlayIoResult::Reloaded(ReloadedPayload {
+            let _ = res_tx.send(OverlayIoResult::Reloaded(Box::new(ReloadedPayload {
                 id,
                 reload_seq,
                 crs_override_epoch,
                 path,
                 outcome,
-            }));
+            })));
             (runtime.wakeup)();
         }
     }

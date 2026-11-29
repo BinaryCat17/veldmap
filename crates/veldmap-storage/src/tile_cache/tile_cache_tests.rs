@@ -558,3 +558,62 @@ fn entry_delete_is_aba_safe_and_batch_put_honors_cancel_headroom_and_cap() {
     );
     assert_eq!(cache.write_generation(), gen_before);
 }
+
+#[test]
+fn named_band_keys_round_trip_in_sqlite_without_colliding_with_index_or_display() {
+    let (_dir, cache) = open_temp_cache("named-band-keys", 64 * 1024);
+    let live = CancelToken::new();
+    let make = |band: BandKey| DiskTileKey {
+        source_key: "eopf-s2-scene".to_owned(),
+        band,
+        scheme: TileScheme::RasterPyramid { max_level: 3 },
+        format: PixelFormat::R32Float,
+        gutter: 0,
+        decode_rev: 0,
+        level: 0,
+        x: 1,
+        y: 2,
+    };
+
+    let k_display = make(BandKey::Display);
+    let k_idx0 = make(BandKey::Index(0));
+    let k_named_no2 = make(BandKey::named("nitrogendioxide_tropospheric_column"));
+    let k_named_b04 = make(BandKey::named("B04"));
+    // Explicitly test a hash with the high bit set (`hash as i64 < 0`) so
+    // two's-complement SQLite INTEGER encoding round-trips cleanly.
+    let k_named_high_bit = make(BandKey::Named(0xF00D_CAFE_DEAD_BEEF));
+
+    let pairs = [
+        (&k_display, b"display-payload".as_slice()),
+        (&k_idx0, b"index0-payload".as_slice()),
+        (&k_named_no2, b"no2-payload".as_slice()),
+        (&k_named_b04, b"b04-payload".as_slice()),
+        (&k_named_high_bit, b"high-bit-payload".as_slice()),
+    ];
+    for (k, payload) in pairs {
+        cache
+            .put_encoded_if_uncancelled(k, TileBlobEncoding::Lz4Raw, payload, &live)
+            .expect("put named/index/display key");
+    }
+
+    for (k, expected) in pairs {
+        let (_, enc, got) = cache
+            .get_encoded_entry(k, Some(TileBlobEncoding::Lz4Raw))
+            .expect("get entry")
+            .expect("entry present");
+        assert_eq!(enc, TileBlobEncoding::Lz4Raw);
+        assert_eq!(got.as_slice(), expected);
+    }
+
+    // Verify band_kind = 2 and exact signed i64 hash in SQLite `tile_meta`.
+    let conn = lock_unpoisoned(&cache.writer);
+    let (band_kind, band_id): (i64, i64) = conn
+        .query_row(
+            "SELECT band_kind, band_id FROM tile_meta WHERE band_kind = 2 AND band_id = ?1",
+            [0xF00D_CAFE_DEAD_BEEFu64 as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("high-bit named row");
+    assert_eq!(band_kind, 2);
+    assert_eq!(band_id, 0xF00D_CAFE_DEAD_BEEFu64 as i64);
+}

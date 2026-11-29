@@ -134,6 +134,9 @@ pub(in crate::layers) struct PendingGeocellLoad {
 pub(in crate::layers) enum DemMosaicGeocellComplete {
     Opened(Box<RasterAsset>),
     NotFound,
+    /// Aborted because Offline Mode is active; leave geocell unloaded without
+    /// poisoning `failed_geocells`.
+    Offline,
     Failed(String),
 }
 

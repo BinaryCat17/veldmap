@@ -29,6 +29,8 @@ pub const MAX_STAC_PAGINATED_ITEMS: usize = 500;
 pub enum StacError {
     #[error("STAC request cancelled")]
     Cancelled,
+    #[error("offline mode is enabled (network access disabled)")]
+    Offline,
     #[error("invalid STAC endpoint URL: {0}")]
     InvalidEndpoint(String),
     #[error("STAC link/redirect rejected: {0}")]

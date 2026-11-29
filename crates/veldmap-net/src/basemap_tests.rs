@@ -62,7 +62,17 @@ fn gibs_and_eox_specs_enforce_polar_cap_and_max_level_contracts() {
 
     let eox = LiveBasemapSpec::eox_sentinel2_cloudless();
     assert_eq!(eox.max_level(), 14);
-    assert!(eox.attribution().contains("CC BY 4.0"));
+    assert!(
+        eox.attribution()
+            .contains("Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH")
+    );
+    assert!(
+        eox.attribution()
+            .contains("Contains modified Copernicus Sentinel data 2023 & 2024")
+    );
+    assert!(eox.attribution().contains("CC BY-NC-SA 4.0"));
+    assert!(eox.attribution().contains("Non-Commercial"));
+    assert!(!eox.attribution().contains("CC BY 4.0"));
     assert!(
         eox.resolve_url(QuadTileId {
             scheme: PlanetaryScheme::WebMercator,

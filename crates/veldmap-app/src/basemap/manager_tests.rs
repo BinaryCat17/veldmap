@@ -48,6 +48,7 @@ impl BasemapTestHarness {
             disk_cache: storage.disk_cache(),
             net: Some(Arc::clone(&net)),
             net_init_error: None,
+            offline_mode: false,
             done_tx: tx.clone(),
             wakeup,
             decode_handle: decode_pool.fast_handle(),
@@ -80,6 +81,7 @@ impl BasemapTestHarness {
             disk_cache: None,
             net: Some(Arc::clone(&net)),
             net_init_error: None,
+            offline_mode: false,
             done_tx: tx.clone(),
             wakeup,
             decode_handle: decode_pool.fast_handle(),
@@ -193,8 +195,11 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
         active_basemap: BasemapSelection::EoxSentinel2Cloudless,
         bundled_provider,
         live_pipeline: None,
+        live_pipeline_factory: None,
         live_pipeline_error: Some("simulated TLS init failure".to_owned()),
+        offline_mode: false,
         active_live_spec: None,
+        pending_live_spec: None,
         config_error: None,
         observed_live_tile_bytes: 0,
         polar_rim,
@@ -511,4 +516,57 @@ fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev(
         h.manager.polar_revs[1], 2,
         "new live source must receive monotonic rev=2 instead of reusing rev=1"
     );
+}
+
+#[test]
+fn offline_startup_holds_pending_live_spec_and_attaches_net_without_evicting_warm_cache() {
+    let settings = settings_with_basemap(BasemapSelection::EoxSentinel2Cloudless);
+    let wakeup: Wakeup = Arc::new(|| {});
+    let mut pending = PendingUploads::new();
+    let tx = pending.sender().expect("sender");
+    let decode_shutdown = CancelToken::new();
+    let decode_pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&MemoryBudget::default()),
+        decode_shutdown.clone(),
+    );
+
+    let mut manager = BasemapManager::new(BasemapManagerDeps {
+        config: settings.basemap_config(),
+        disk_cache: None,
+        net: None,
+        net_init_error: None,
+        offline_mode: true,
+        done_tx: tx,
+        wakeup,
+        decode_handle: decode_pool.fast_handle(),
+        decode_shutdown: decode_shutdown.clone(),
+    });
+
+    assert_eq!(manager.active_source(), SourceId::BUNDLED_BASEMAP);
+    assert!(manager.status_snapshot().offline_mode);
+    assert!(manager.status_snapshot().live_pipeline_error.is_none());
+
+    // Attaching NetContext promotes the pending EOX live spec.
+    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net context"));
+    let outcome = manager.attach_net(Arc::clone(&net));
+    assert!(outcome.changed);
+    manager.set_offline_mode(false);
+    let live_src = manager.active_source();
+    assert_ne!(live_src, SourceId::BUNDLED_BASEMAP);
+    assert!(!manager.status_snapshot().offline_mode);
+
+    // Toggling Online -> Offline keeps the live pipeline and active source so
+    // warm disk/GPU caches remain servable.
+    net.set_offline(true);
+    manager.set_offline_mode(true);
+    assert!(manager.status_snapshot().offline_mode);
+    assert_eq!(manager.active_source(), live_src);
+
+    manager.begin_shutdown();
+    net.signal_shutdown();
+    decode_shutdown.cancel();
+    pending.close();
+    decode_pool.shutdown();
+    manager.finish_shutdown();
+    net.shutdown();
 }

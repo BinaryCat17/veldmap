@@ -18,12 +18,13 @@ use std::sync::{Arc, Mutex};
 
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
-use veldmap_net::{HttpRangeSource, StacItemFlightCache};
+use veldmap_net::StacItemFlightCache;
 use veldmap_raster::RasterSource;
 
 use crate::clamp_opacity;
 
 use super::asset::RemoteAssetMeta;
+use super::prefetch::RemotePrefetcher;
 use super::runtime::OverlayRuntime;
 use super::{
     BandMathPreset, BandMathStyleSpec, CrsOverride, LayerId, LayerInitOptions,
@@ -37,7 +38,7 @@ use self::band_set::{
 pub(super) use self::dem_mosaic::{DemMosaicGeocellOpenPayload, DemMosaicGeocellOutcome};
 pub(super) use self::single::{
     RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
-    fetch_refreshed_range_source, open_range_with_optional_refresh,
+    fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
 };
 use self::single::{RemoteAssetOpenSpec, spawn_local_band_open, spawn_remote_asset_open};
 
@@ -50,7 +51,7 @@ pub(super) enum OpenedBandAssetOrigin {
     },
     Remote {
         meta: RemoteAssetMeta,
-        range_source: HttpRangeSource,
+        prefetcher: RemotePrefetcher,
     },
 }
 
@@ -71,7 +72,7 @@ pub(super) struct RemoteSingleOpenPayload {
     pub(super) options: LayerInitOptions,
     pub(super) fly_to: bool,
     pub(super) restore_id: Option<u64>,
-    pub(super) outcome: Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String>,
+    pub(super) outcome: Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String>,
 }
 
 /// Completed payload of a multi-asset Band Math open.
@@ -98,7 +99,7 @@ pub(super) enum TimelineEpochOpenedData {
     },
     RemoteSingle {
         meta: RemoteAssetMeta,
-        range_source: HttpRangeSource,
+        prefetcher: RemotePrefetcher,
         source: Arc<dyn RasterSource>,
         frame: Frame,
     },
@@ -187,13 +188,13 @@ impl RemoteOpenTracker {
         on_done: F,
     ) -> Result<(), String>
     where
-        F: FnOnce(RemoteAssetMeta, Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String>)
-            + Send
+        F: FnOnce(
+                RemoteAssetMeta,
+                Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String>,
+            ) + Send
             + 'static,
     {
-        let Some(net) = runtime.net.clone() else {
-            return Err("network subsystem is unavailable".to_owned());
-        };
+        let net = runtime.online_net()?;
         let RemoteCogSourceSpec {
             url,
             auth_mode,
@@ -356,9 +357,9 @@ impl RemoteOpenTracker {
                     },
                     move |res| {
                         let mapped = res
-                            .map(|(range_source, source, frame)| OpenedBandAsset {
+                            .map(|(prefetcher, source, frame)| OpenedBandAsset {
                                 label: label.clone(),
-                                origin: OpenedBandAssetOrigin::Remote { meta, range_source },
+                                origin: OpenedBandAssetOrigin::Remote { meta, prefetcher },
                                 source,
                                 frame,
                                 band_index,

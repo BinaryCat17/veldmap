@@ -56,10 +56,20 @@ pub(crate) struct BasemapManagerDeps<'a> {
     pub(crate) disk_cache: Option<Arc<TileDiskCache>>,
     pub(crate) net: Option<Arc<NetContext>>,
     pub(crate) net_init_error: Option<String>,
+    pub(crate) offline_mode: bool,
     pub(crate) done_tx: UploadSender,
     pub(crate) wakeup: Wakeup,
     pub(crate) decode_handle: DecodePoolHandle,
     pub(crate) decode_shutdown: CancelToken,
+}
+
+/// Deferred dependencies retained when starting in runtime Offline Mode so
+/// [`BasemapManager::attach_net`] can spawn [`LiveTilePipeline`] lazily when
+/// switched online.
+struct LivePipelineFactory {
+    blob_store: Option<Arc<dyn TileBlobStore>>,
+    decode_executor: Arc<dyn TileDecodeExecutor>,
+    wakeup: Wakeup,
 }
 
 /// Coordinates offline bundled + live HTTP basemap streaming without owning
@@ -67,9 +77,12 @@ pub(crate) struct BasemapManagerDeps<'a> {
 /// queue state.
 pub(crate) struct BasemapManager {
     active_basemap: BasemapSelection,
+    offline_mode: bool,
     pub(super) bundled_provider: BundledBasemapProvider,
     live_pipeline: Option<LiveTilePipeline>,
+    live_pipeline_factory: Option<LivePipelineFactory>,
     live_pipeline_error: Option<String>,
+    pending_live_spec: Option<LiveBasemapSpec>,
     pub(super) active_live_spec: Option<LiveBasemapSpec>,
     config_error: Option<String>,
     pub(super) observed_live_tile_bytes: usize,
@@ -98,6 +111,7 @@ impl BasemapManager {
             disk_cache,
             net,
             net_init_error,
+            offline_mode,
             done_tx,
             wakeup,
             decode_handle,
@@ -121,7 +135,7 @@ impl BasemapManager {
         let blob_store: Option<Arc<dyn TileBlobStore>> =
             disk_cache.map(|cache| Arc::new(SqliteBlobStore(cache)) as Arc<dyn TileBlobStore>);
 
-        let (live_pipeline, live_pipeline_error) = match net {
+        let (live_pipeline, live_pipeline_factory, live_pipeline_error) = match net {
             Some(net_ctx) => (
                 Some(LiveTilePipeline::spawn_with_context(
                     net_ctx,
@@ -131,18 +145,31 @@ impl BasemapManager {
                     wakeup,
                 )),
                 None,
+                None,
             ),
             None => (
                 None,
-                Some(net_init_error.unwrap_or_else(|| "network context unavailable".to_owned())),
+                Some(LivePipelineFactory {
+                    blob_store,
+                    decode_executor,
+                    wakeup,
+                }),
+                if offline_mode {
+                    None
+                } else {
+                    Some(net_init_error.unwrap_or_else(|| "network context unavailable".to_owned()))
+                },
             ),
         };
 
         let mut manager = Self {
             active_basemap: config.active_basemap,
+            offline_mode,
             bundled_provider,
             live_pipeline,
+            live_pipeline_factory,
             live_pipeline_error,
+            pending_live_spec: None,
             active_live_spec: None,
             config_error: None,
             observed_live_tile_bytes: 0,
@@ -159,6 +186,70 @@ impl BasemapManager {
             manager.bundled_provider.seed_roots(scheme);
         }
         manager
+    }
+
+    /// Lazily attach a [`NetContext`] when transitioning from startup runtime
+    /// Offline Mode to Online Mode, spawning [`LiveTilePipeline`] and
+    /// activating any selected live basemap specification.
+    pub(crate) fn attach_net(&mut self, net: Arc<NetContext>) -> BasemapSyncOutcome {
+        let prev_source = self.active_source();
+        let prev_spec = self.active_live_spec.clone();
+        self.offline_mode = net.is_offline();
+
+        if self.live_pipeline.is_none()
+            && let Some(factory) = self.live_pipeline_factory.take()
+        {
+            let pipeline = LiveTilePipeline::spawn_with_context(
+                net,
+                FetcherConfig::default(),
+                factory.blob_store,
+                factory.decode_executor,
+                factory.wakeup,
+            );
+            self.live_pipeline_error = None;
+            let spec = self.pending_live_spec.clone();
+            let next_id = spec.as_ref().map(LiveBasemapSpec::source_id);
+            self.active_live_spec = spec.clone();
+            self.polar_rim.reset_for_source(next_id);
+            pipeline.set_active_spec(spec);
+            self.live_pipeline = Some(pipeline);
+        }
+
+        let next_source = self.active_source();
+        let mut evict_source = None;
+        let mut evict_polar_revs = false;
+        if prev_source != next_source {
+            if prev_source != SourceId::BUNDLED_BASEMAP {
+                evict_source = Some(prev_source);
+            }
+            evict_polar_revs = true;
+            self.bundled_provider.cancel_polar_revs();
+            self.observed_live_tile_bytes = 0;
+            self.polar_revs = [0, 0];
+            self.polar_fallback_revs = [0, 0];
+            self.wanted_live.clear();
+            self.wanted_bundled.clear();
+            if self.is_textured() {
+                self.bundled_provider
+                    .seed_roots(self.quadtree_config().scheme);
+            }
+        }
+
+        BasemapSyncOutcome {
+            changed: prev_source != next_source || prev_spec != self.active_live_spec,
+            evict_source,
+            evict_polar_revs,
+        }
+    }
+
+    /// Update runtime Offline Mode state and wake any attached
+    /// [`LiveTilePipeline`] so transitioning back online immediately resumes
+    /// queued HTTP tiles while going offline preserves warm SQLite disk reads.
+    pub(crate) fn set_offline_mode(&mut self, offline: bool) {
+        self.offline_mode = offline;
+        if let Some(pipeline) = &self.live_pipeline {
+            pipeline.on_network_mode_changed();
+        }
     }
 
     /// Whether the globe should render textured imagery (`false` for
@@ -303,6 +394,7 @@ impl BasemapManager {
                 .unwrap_or_default(),
             live_pipeline_error: self.live_pipeline_error.clone(),
             config_error: self.config_error.clone(),
+            offline_mode: self.offline_mode,
         }
     }
 
@@ -380,10 +472,11 @@ impl BasemapManager {
         match spec_from_config(config) {
             Ok(spec) => {
                 self.config_error = None;
+                self.pending_live_spec = spec.clone();
                 // Only activate a live spec when `live_pipeline` is actually
                 // running; otherwise cleanly fall back to full `z = 0..3`
                 // bundled Blue Marble while `live_pipeline_error` surfaces the
-                // `"Live unavailable"` toolbar badge.
+                // `"Live unavailable"` toolbar badge (or `"Offline"` in Offline Mode).
                 if let Some(pipeline) = &self.live_pipeline {
                     let prev_id = self
                         .active_live_spec
@@ -402,6 +495,7 @@ impl BasemapManager {
             }
             Err(err) => {
                 self.config_error = Some(err.to_string());
+                self.pending_live_spec = None;
                 self.active_live_spec = None;
                 self.polar_rim.reset_for_source(None);
                 if let Some(pipeline) = &self.live_pipeline {

@@ -61,6 +61,8 @@ impl PipelineState {
         &mut self,
         max_concurrent_disk: usize,
         shutdown: &CancelToken,
+        http_cancel: &CancelToken,
+        offline: bool,
         now: Instant,
         mut try_acquire_permit: impl FnMut(&str) -> Result<P, PermitDenied>,
     ) -> PlannedDispatch<P> {
@@ -76,17 +78,23 @@ impl PipelineState {
 
         let mut earliest_wakeup = None;
         let disk_tasks = self.plan_disk_tasks(&spec, max_concurrent_disk, shutdown);
-        let http_tasks = self.plan_http_tasks(
-            &spec,
-            shutdown,
-            &mut try_acquire_permit,
-            &mut earliest_wakeup,
-        );
+        let http_tasks = if offline {
+            Vec::new()
+        } else {
+            self.plan_http_tasks(
+                &spec,
+                http_cancel,
+                &mut try_acquire_permit,
+                &mut earliest_wakeup,
+            )
+        };
 
         let active_source = spec.source_id();
-        if let Some(backoff_at) = self.failures.earliest_wanted_backoff(now, |k| {
-            is_wanted_or_root(&self.last_wanted, k, active_source)
-        }) {
+        if !offline
+            && let Some(backoff_at) = self.failures.earliest_wanted_backoff(now, |k| {
+                is_wanted_or_root(&self.last_wanted, k, active_source)
+            })
+        {
             earliest_wakeup = min_instant(earliest_wakeup, backoff_at);
         }
 

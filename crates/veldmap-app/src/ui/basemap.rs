@@ -40,6 +40,15 @@ fn show_live_status_badge(
     if !current.is_live() {
         return;
     }
+    if status.offline_mode {
+        ui.label(
+            egui::RichText::new("Offline")
+                .color(WARN_TEXT_COLOR)
+                .small(),
+        )
+        .on_hover_text("Offline Mode is enabled; serving warm cached tiles and offline fallback");
+        return;
+    }
     let net = &status.stream;
     if let Some(init_err) = status.live_pipeline_error.as_deref() {
         ui.label(

@@ -9,34 +9,35 @@ use std::sync::Arc;
 
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
-use veldmap_net::{NetContext, PrefetchPin, RANGE_BLOCK_SIZE};
+use veldmap_net::NetContext;
 use veldmap_raster::{
     ChunkCachePolicy, DecodeContext, PixelRect, RegionChunk, RegionChunkPlan,
-    batch_region_chunk_plans, collect_batch_byte_ranges,
+    batch_region_chunk_plans, collect_batch_prefetch_plan,
 };
 
+use super::super::prefetch::{RemotePin, RemotePrefetcher};
 use super::{BandInputSpec, EvalRuntimeCtx, refresh_and_reopen_remote_band_ctx};
 
 /// Soft cap on decoded `bands[0]` `f64` bytes held in RAM for a single batch
 /// (`16 MiB` = 2M `f64` samples).
 pub(crate) const MAX_REF_BATCH_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default fallback prefetch batch cap when a source has no remote range handle.
+/// Default fallback prefetch batch cap when a source has no remote prefetcher.
 pub(crate) const DEFAULT_LOCAL_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Compute the safe per-batch remote prefetch cap (`<= PrefetchBudget / 2`,
-/// floored at one 64 KiB block).
+/// floored at one block alignment unit).
 pub(crate) fn safe_remote_batch_cap_bytes(
     band: &BandInputSpec,
     net: Option<&Arc<NetContext>>,
 ) -> usize {
     let cap = band
-        .range
+        .prefetcher
         .as_ref()
-        .map(|r| r.prefetch_budget_cap_bytes())
+        .map(RemotePrefetcher::budget_cap_bytes)
         .or_else(|| net.map(|n| n.prefetch_budget_cap_bytes()))
         .unwrap_or(DEFAULT_LOCAL_BATCH_BYTES);
-    (cap / 2).max(RANGE_BLOCK_SIZE)
+    (cap / 2).max(RemotePrefetcher::block_alignment_bytes())
 }
 
 /// Prefetch `plans[batch_range]` for a remote band on `NetContext`, performing
@@ -48,34 +49,26 @@ pub(crate) fn prefetch_band_batch_with_retry(
     batch_range: Range<usize>,
     refreshed_once: &mut bool,
     cancel: &CancelToken,
-) -> Result<Option<PrefetchPin>, String> {
+) -> Result<Option<RemotePin>, String> {
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let Some(range_src) = band.range.as_ref() else {
+    let Some(prefetcher) = band.prefetcher.as_ref() else {
         return Ok(None);
     };
     let Some(net) = eval_ctx.net() else {
-        return Err("network subsystem is unavailable".to_owned());
+        return Err("Offline Mode is enabled".to_owned());
     };
-    let byte_ranges = collect_batch_byte_ranges(plans, batch_range);
-    if byte_ranges.is_empty() {
+    let plan = collect_batch_prefetch_plan(plans, batch_range);
+    if plan.is_empty() {
         return Ok(None);
     }
     // If a single oversized chunk's aligned footprint exceeds the total
     // PrefetchBudget cap, skip pinning so `read_region_chunk` streams blocks
     // safely through `RangeBlockPool` instead of failing with `InvalidInput`.
-    if veldmap_raster::aligned_block_footprint_bytes(&byte_ranges, RANGE_BLOCK_SIZE)
-        > range_src.prefetch_budget_cap_bytes()
-    {
-        return Ok(None);
-    }
-    let pairs: Vec<(u64, u64)> = byte_ranges.iter().map(|r| (r.offset, r.len)).collect();
-    match net
-        .handle()
-        .block_on(range_src.prefetch_ranges_async(&pairs, cancel))
-    {
-        Ok(pin) => Ok(Some(pin)),
+    let cap = prefetcher.budget_cap_bytes();
+    match prefetcher.prefetch_blocking(&net, plan.clone(), 0, Some(cap), cancel) {
+        Ok(pin) => Ok(pin),
         Err(err) if err.is_cancelled() => Err("cancelled".to_owned()),
         Err(err)
             if matches!(err.http_status(), Some(401 | 403))
@@ -85,12 +78,12 @@ pub(crate) fn prefetch_band_batch_with_retry(
             *refreshed_once = true;
             let refreshed = refresh_and_reopen_remote_band_ctx(eval_ctx, band, cancel)?;
             *band = refreshed;
-            let Some(new_range) = band.range.as_ref() else {
+            let Some(new_prefetcher) = band.prefetcher.as_ref() else {
                 return Ok(None);
             };
-            net.handle()
-                .block_on(new_range.prefetch_ranges_async(&pairs, cancel))
-                .map(Some)
+            let new_cap = new_prefetcher.budget_cap_bytes();
+            new_prefetcher
+                .prefetch_blocking(&net, plan, 0, Some(new_cap), cancel)
                 .map_err(|e| {
                     if e.is_cancelled() {
                         "cancelled".to_owned()
@@ -270,7 +263,11 @@ pub(crate) fn partition_ref_batches(
     max_prefetch_bytes: usize,
     max_decoded_bytes: usize,
 ) -> Vec<Range<usize>> {
-    let prefetch_batches = batch_region_chunk_plans(plans, max_prefetch_bytes, RANGE_BLOCK_SIZE);
+    let prefetch_batches = batch_region_chunk_plans(
+        plans,
+        max_prefetch_bytes,
+        RemotePrefetcher::block_alignment_bytes(),
+    );
     let mut out = Vec::with_capacity(prefetch_batches.len());
     for range in prefetch_batches {
         let mut sub_start = range.start;
@@ -375,7 +372,7 @@ impl DecodedBandWindow {
 }
 
 /// Prefetch and decode all chunks in `band` covering `rects` (in `<= cap / 2`
-/// sub-batches, never holding two `PrefetchPin`s at once).
+/// sub-batches, never holding two `RemotePin`s at once).
 pub(crate) fn decode_band_rects_batched(
     eval_ctx: &EvalRuntimeCtx,
     band: &mut BandInputSpec,
@@ -405,8 +402,9 @@ pub(crate) fn decode_band_rects_batched(
     }
     plans.sort_unstable_by_key(|p| p.chunk_index);
 
-    let batch_cap = safe_remote_batch_cap_bytes(band, eval_ctx.net());
-    let batches = batch_region_chunk_plans(&plans, batch_cap, RANGE_BLOCK_SIZE);
+    let batch_cap = safe_remote_batch_cap_bytes(band, eval_ctx.net().as_ref());
+    let batches =
+        batch_region_chunk_plans(&plans, batch_cap, RemotePrefetcher::block_alignment_bytes());
     let mut chunks = Vec::with_capacity(plans.len());
     for range in batches {
         let _pin = prefetch_band_batch_with_retry(
@@ -617,8 +615,12 @@ impl SlidingBandCache {
             .collect();
         if !missing.is_empty() {
             missing.sort_unstable_by_key(|p| p.chunk_index);
-            let batch_cap = safe_remote_batch_cap_bytes(band, eval_ctx.net());
-            let batches = batch_region_chunk_plans(&missing, batch_cap, RANGE_BLOCK_SIZE);
+            let batch_cap = safe_remote_batch_cap_bytes(band, eval_ctx.net().as_ref());
+            let batches = batch_region_chunk_plans(
+                &missing,
+                batch_cap,
+                RemotePrefetcher::block_alignment_bytes(),
+            );
             for range in batches {
                 let _pin = prefetch_band_batch_with_retry(
                     eval_ctx,

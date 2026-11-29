@@ -11,7 +11,6 @@ use std::sync::Arc;
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3};
-use veldmap_net::HttpRangeSource;
 use veldmap_raster::{
     BandSample, ChunkCachePolicy, DecodeJob, DecodeJobKey, PixelRect, RasterSource,
     RegionChunkValues, SampleType,
@@ -29,6 +28,7 @@ use super::super::band_math::{
 use super::super::eval::{
     EvalPixelOutcome, SclMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
 };
+use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
 use super::super::timeline::TimelineEpochContent;
 use super::resolve::{
@@ -47,7 +47,7 @@ pub(super) struct ProbeBandInput {
     pub(super) source: Arc<dyn RasterSource>,
     pub(super) spec: TileStreamSpec,
     pub(super) nodata_override: NodataOverride,
-    pub(super) range: Option<HttpRangeSource>,
+    pub(super) prefetcher: Option<RemotePrefetcher>,
     pub(super) refresh_remote: Option<RemoteCogSourceSpec>,
     pub(super) pixel: Option<(u32, u32)>,
     pub(super) scale_offset: (f64, f64),
@@ -68,9 +68,9 @@ impl ProbeBandInput {
         let nodata_class_lt_32 = is_scl
             .then(|| scl_cpu_maskable_nodata_class(asset))
             .flatten();
-        let (range, refresh_remote) = if capture_remote_refresh {
+        let (prefetcher, refresh_remote) = if capture_remote_refresh {
             (
-                asset.remote_range().cloned(),
+                asset.remote_prefetcher().cloned(),
                 asset.remote_meta().and_then(|m| m.to_refresh_remote_spec()),
             )
         } else {
@@ -85,7 +85,7 @@ impl ProbeBandInput {
             } else {
                 asset.nodata_override()
             },
-            range,
+            prefetcher,
             refresh_remote,
             pixel,
             scale_offset: asset.band_scale_offset(),

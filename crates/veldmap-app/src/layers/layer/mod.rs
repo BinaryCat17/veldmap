@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
 use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileStreamSpec};
-use veldmap_net::HttpRangeSource;
 use veldmap_raster::{PyramidMeta, RasterSource, stream_spec_for_band};
 
 use crate::colormap::CategoricalPaletteId;
@@ -20,6 +19,7 @@ use crate::{clamp_opacity, display_name_from_path};
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathLayerData, BandMathStyle};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_LOAD_MPP};
+use super::prefetch::RemotePrefetcher;
 use super::style::{LayerStyle, LayerStyleSpec, TrackKind};
 #[cfg(test)]
 use super::timeline::TimelineEpochContent;
@@ -74,7 +74,7 @@ pub(super) struct RemoteLayerSpec {
     pub(super) id: LayerId,
     pub(super) title: String,
     pub(super) meta: RemoteAssetMeta,
-    pub(super) range_source: HttpRangeSource,
+    pub(super) prefetcher: RemotePrefetcher,
     pub(super) source: Arc<dyn RasterSource>,
     pub(super) frame: Frame,
     pub(super) options: LayerInitOptions,
@@ -249,7 +249,7 @@ impl OverlayLayer {
 
     /// Construct a remote Cloud-Optimized GeoTIFF overlay layer. Remote layers
     /// do not pin root tiles in `PendingUploads` (`pin_root = false`) and carry
-    /// their [`HttpRangeSource`] for asynchronous pinned prefetching.
+    /// their [`RemotePrefetcher`] for asynchronous pinned prefetching.
     pub(super) fn from_remote_source(spec: RemoteLayerSpec) -> Self {
         let name = if spec.title.trim().is_empty() {
             spec.meta.canonical_url.clone()
@@ -262,7 +262,7 @@ impl OverlayLayer {
             name,
             origin: LayerOrigin::Remote {
                 meta: spec.meta,
-                range: spec.range_source,
+                prefetcher: spec.prefetcher,
             },
             source: spec.source,
             frame: spec.frame,

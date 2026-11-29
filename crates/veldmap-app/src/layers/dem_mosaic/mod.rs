@@ -331,6 +331,9 @@ impl DemMosaicLayerData {
                 self.failed_geocells.remove(&coord);
                 self.record_negative_ocean(coord);
             }
+            DemMosaicGeocellComplete::Offline => {
+                self.failed_geocells.remove(&coord);
+            }
             DemMosaicGeocellComplete::Failed(err) => {
                 tracing::warn!(
                     geocell = %coord.short_label(),

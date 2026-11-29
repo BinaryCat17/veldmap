@@ -12,6 +12,7 @@
 //! - `file_source` — Safe positioned local `ByteSource` (`pread`/`seek_read`).
 //! - `fingerprint` — Sampled BLAKE3 fingerprinting and bounded stat cache.
 //! - `host` — Cross-OS physical RAM detection (`detect_memory_budget`).
+//! - `object_store` — Directory-rooted local [`LocalObjectStore`].
 //! - `paths` — Injectable OS-native `StoragePaths` directories.
 //! - `tile_cache` — Crash-safe vertically partitioned SQLite WAL LRU cache.
 
@@ -25,6 +26,7 @@ mod atomic;
 mod file_source;
 mod fingerprint;
 mod host;
+mod object_store;
 mod paths;
 mod tile_cache;
 
@@ -37,6 +39,7 @@ pub use fingerprint::LocalFingerprintCache;
 #[cfg(any(test, feature = "test-support"))]
 pub use fingerprint::fingerprint_byte_source;
 pub use host::detect_memory_budget;
+pub use object_store::LocalObjectStore;
 pub use paths::StoragePaths;
 pub use tile_cache::{DiskCacheStats, DiskTileEntry, DiskTileKey, TileBlobEncoding, TileDiskCache};
 

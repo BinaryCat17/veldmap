@@ -1705,12 +1705,14 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
     // Invariant 2: Appetite stays strictly 1 logical pyramid (not multiplied by open geocell count).
     assert_eq!(mgr.total_appetite_weight_bytes(), initial_appetite);
 
-    // Invariant 3: Every open geocell's HttpRangeSource released its initial head pin (0 bytes).
+    // Invariant 3: Every open geocell's RemotePrefetcher released its initial head pin (0 bytes).
     if let LayerKind::DemMosaic(dm) = mgr.stack.layers()[0].kind() {
         for (_coord, asset) in dm.open_assets_iter() {
-            let range = asset.remote_range().expect("remote geocell range");
+            let prefetcher = asset
+                .remote_prefetcher()
+                .expect("remote geocell prefetcher");
             assert_eq!(
-                range.pinned_head_bytes(),
+                prefetcher.pinned_head_bytes(),
                 0,
                 "initial head pin must be released immediately after IFD parse"
             );

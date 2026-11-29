@@ -59,6 +59,7 @@ pub(super) struct RangeFetchResponse {
 #[derive(Clone, Debug)]
 pub(super) enum RangeTransportError {
     Cancelled,
+    Offline,
     RangeNotSupported(String),
     PreconditionFailed(String),
     HttpStatus { code: u16, detail: String },
@@ -70,6 +71,7 @@ impl From<RangeTransportError> for RangeOpenError {
     fn from(err: RangeTransportError) -> Self {
         match err {
             RangeTransportError::Cancelled => Self::Cancelled,
+            RangeTransportError::Offline => Self::Offline,
             RangeTransportError::RangeNotSupported(msg) => Self::RangeNotSupported(msg),
             RangeTransportError::PreconditionFailed(msg) => Self::HttpStatus {
                 code: 412,

@@ -117,8 +117,26 @@ fn show_custom_xyz_section(
 pub(super) fn show_basemap_tab(
     ui: &mut egui::Ui,
     settings: &AppSettings,
+    offline_locked: bool,
     state: &mut SettingsWindowState,
 ) -> BasemapTabValidation {
+    ui.heading("Network & Offline Mode");
+    if offline_locked {
+        let mut locked_val = true;
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(&mut locked_val, "Offline Mode (air-gap locked)"),
+        )
+        .on_disabled_hover_text(
+            "Launched with --offline or VELDMAP_OFFLINE=1; networking is permanently disabled for this session.",
+        );
+    } else {
+        ui.checkbox(
+            &mut state.draft.offline_mode,
+            "Offline Mode (disable HTTP fetches, keep warm SQLite caches)",
+        );
+    }
+    ui.separator();
     let date_valid = show_gibs_section(ui, state);
     ui.separator();
     let custom_valid = show_custom_xyz_section(ui, settings, state);

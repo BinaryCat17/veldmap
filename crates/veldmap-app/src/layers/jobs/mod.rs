@@ -13,46 +13,27 @@ use std::sync::Arc;
 use veldmap_core::io::IoError;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::TileKey;
-use veldmap_net::{HttpRangeSource, PrefetchPin};
-use veldmap_raster::{
-    ByteRange, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, ServeMode,
-    coalesce_byte_ranges,
-};
+use veldmap_raster::{DEFAULT_COALESCE_GAP_BYTES, PrefetchPlan, ServeMode};
 
 use crate::gpu_tiles::{GpuTileCache, PendingUploads};
 
 use super::asset::RasterAsset;
+use super::prefetch::{RemotePin, RemotePrefetcher};
 use super::runtime::OverlayRuntime;
 
 use self::pass::{PassJobSpec, submit_pass_job};
 use self::pointwise::submit_pointwise_job;
 
-/// Coalesce remote COG chunk byte ranges into `(offset, len)` spans ready for
-/// `HttpRangeSource::prefetch_ranges_async`.
-fn coalesce_remote_ranges(mut ranges: Vec<ByteRange>) -> Vec<(u64, u64)> {
-    coalesce_byte_ranges(
-        &mut ranges,
-        DEFAULT_COALESCE_GAP_BYTES,
-        DEFAULT_COALESCE_MAX_SPAN_BYTES,
-    );
-    ranges.into_iter().map(|r| (r.offset, r.len)).collect()
-}
-
-/// Coalesce `ranges` and asynchronously prefetch/pin all needed byte blocks on
-/// `range_src`, returning `Ok(None)` when no byte ranges are needed.
-async fn prefetch_coalesced_ranges(
-    range_src: &HttpRangeSource,
-    ranges: Vec<ByteRange>,
+/// Coalesce `plan` and asynchronously prefetch/pin all needed remote blocks or
+/// objects on `prefetcher`, returning `Ok(None)` when `plan` is empty.
+async fn prefetch_remote_plan(
+    prefetcher: &RemotePrefetcher,
+    plan: PrefetchPlan,
     cancel: &CancelToken,
-) -> Result<Option<PrefetchPin>, IoError> {
-    let byte_pairs = coalesce_remote_ranges(ranges);
-    if byte_pairs.is_empty() {
-        return Ok(None);
-    }
-    range_src
-        .prefetch_ranges_async(&byte_pairs, cancel)
+) -> Result<Option<RemotePin>, IoError> {
+    prefetcher
+        .prefetch_async(plan, DEFAULT_COALESCE_GAP_BYTES, cancel)
         .await
-        .map(Some)
 }
 
 pub(super) fn schedule_asset_rungs(
@@ -91,7 +72,7 @@ pub(super) fn schedule_asset_rungs(
                     if !submit_pointwise_job(
                         tile,
                         asset.source(),
-                        asset.remote_range(),
+                        asset.remote_prefetcher(),
                         asset.fingerprint_hex(),
                         asset.nodata_override(),
                         runtime,

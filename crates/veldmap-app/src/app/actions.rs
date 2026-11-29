@@ -557,6 +557,37 @@ impl VeldmapApp {
                         .storage
                         .mutate_settings(|s| s.show_graticule = show_graticule);
                 }
+                ToolbarAction::SetOfflineMode(offline) => {
+                    if self.scene.is_offline_locked() {
+                        self.set_status_notice(
+                            "Offline Mode is locked by --offline / VELDMAP_OFFLINE.".to_owned(),
+                        );
+                        needs_repaint = true;
+                    } else {
+                        match self.scene.set_offline_mode(offline) {
+                            Ok(changed) => {
+                                needs_repaint |=
+                                    self.storage.mutate_settings(|s| s.offline_mode = offline);
+                                self.panels
+                                    .settings
+                                    .set_draft_offline_mode(self.storage.settings().offline_mode);
+                                if changed {
+                                    self.set_status_notice(if offline {
+                                        "Switched to Offline Mode (serving warm local caches)."
+                                            .to_owned()
+                                    } else {
+                                        "Switched Online.".to_owned()
+                                    });
+                                    needs_repaint = true;
+                                }
+                            }
+                            Err(err) => {
+                                self.set_status_notice(err);
+                                needs_repaint = true;
+                            }
+                        }
+                    }
+                }
                 ToolbarAction::Basemap(basemap_action) => {
                     needs_repaint |= self.apply_basemap_action(basemap_action);
                 }

@@ -60,6 +60,7 @@ pub(crate) struct BasemapStatusSnapshot {
     pub(crate) stream: LiveStreamStatus,
     pub(crate) live_pipeline_error: Option<String>,
     pub(crate) config_error: Option<String>,
+    pub(crate) offline_mode: bool,
 }
 
 /// Explicit outcome returned by [`BasemapManager::sync_settings`] so the

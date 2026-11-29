@@ -235,7 +235,7 @@ impl OverlayManager {
             ),
             TimelineEpochOpenedData::RemoteSingle {
                 meta,
-                range_source,
+                prefetcher,
                 source,
                 frame,
             } => {
@@ -243,10 +243,7 @@ impl OverlayManager {
                 Ok(
                     self.build_single_timeline_epoch_content(SingleRasterPartsInput {
                         name: epoch_label,
-                        origin: LayerOrigin::Remote {
-                            meta,
-                            range: range_source,
-                        },
+                        origin: LayerOrigin::Remote { meta, prefetcher },
                         source,
                         frame,
                         crs_override: None,

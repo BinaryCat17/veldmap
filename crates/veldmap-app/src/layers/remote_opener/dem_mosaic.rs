@@ -5,13 +5,14 @@
 use std::sync::Arc;
 
 use veldmap_core::geo::Frame;
-use veldmap_net::{HttpRangeConfig, HttpRangeSource, RangeOpenError};
+use veldmap_net::RangeOpenError;
 use veldmap_raster::{ExternalBandMeta, RasterSource};
 
 use super::super::LayerId;
 use super::super::asset::{RemoteAssetMeta, StacCogAuthMode};
 use super::super::dem_mosaic::{GeocellCoord, PendingGeocellLoad};
 use super::super::opener::open_remote_cog_source;
+use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
 use super::single::{OpenCallbackGuard, RemoteAssetMetaInput, build_remote_asset_meta};
 use super::{RemoteOpenResult, RemoteOpenTracker};
@@ -19,7 +20,7 @@ use super::{RemoteOpenResult, RemoteOpenTracker};
 /// Opened remote geocell payload boxed inside [`DemMosaicGeocellOutcome::Opened`].
 pub(in crate::layers) struct OpenedDemMosaicGeocell {
     pub(in crate::layers) meta: RemoteAssetMeta,
-    pub(in crate::layers) range_source: HttpRangeSource,
+    pub(in crate::layers) prefetcher: RemotePrefetcher,
     pub(in crate::layers) source: Arc<dyn RasterSource>,
     pub(in crate::layers) frame: Frame,
 }
@@ -29,6 +30,8 @@ pub(in crate::layers) enum DemMosaicGeocellOutcome {
     Opened(Box<OpenedDemMosaicGeocell>),
     /// Server returned HTTP `404 Not Found` (absent / open-ocean geocell).
     NotFound,
+    /// Aborted because Offline Mode is active.
+    Offline,
     Failed(String),
 }
 
@@ -52,9 +55,7 @@ impl RemoteOpenTracker {
         layer_id: LayerId,
         load: PendingGeocellLoad,
     ) -> Result<(), String> {
-        let Some(net) = runtime.net.clone() else {
-            return Err("network subsystem is unavailable".to_owned());
-        };
+        let net = runtime.online_net()?;
         let PendingGeocellLoad {
             coord,
             open_seq,
@@ -86,11 +87,10 @@ impl RemoteOpenTracker {
         let rt = Arc::clone(runtime);
         let handle = net.handle().clone();
 
-        let guard = OpenCallbackGuard::<Option<Box<OpenedDemMosaicGeocell>>>::new(
+        let guard = OpenCallbackGuard::<DemMosaicGeocellOutcome>::new(
             move |res| {
                 let outcome = match res {
-                    Ok(Some(opened)) => DemMosaicGeocellOutcome::Opened(opened),
-                    Ok(None) => DemMosaicGeocellOutcome::NotFound,
+                    Ok(outcome) => outcome,
                     Err(err) => DemMosaicGeocellOutcome::Failed(err),
                 };
                 let _ = tx.send(RemoteOpenResult::DemMosaicGeocell(
@@ -109,22 +109,29 @@ impl RemoteOpenTracker {
         );
 
         handle.spawn(async move {
-            let cfg = HttpRangeConfig::default();
-            let range_source =
-                match HttpRangeSource::open_async(Arc::clone(&net), &trimmed_url, cfg, &cancel)
-                    .await
-                {
-                    Ok(src) => src,
-                    Err(err) if err.is_cancelled() => return,
-                    Err(RangeOpenError::HttpStatus { code: 404, .. }) => {
-                        guard.resolve(Ok(None));
-                        return;
-                    }
-                    Err(err) => {
-                        guard.resolve(Err(err.to_string()));
-                        return;
-                    }
-                };
+            let prefetcher = match RemotePrefetcher::open_http_range_async(
+                &net,
+                &trimmed_url,
+                Vec::new(),
+                &cancel,
+            )
+            .await
+            {
+                Ok(src) => src,
+                Err(err) if err.is_cancelled() => return,
+                Err(RangeOpenError::Offline) => {
+                    guard.resolve(Ok(DemMosaicGeocellOutcome::Offline));
+                    return;
+                }
+                Err(RangeOpenError::HttpStatus { code: 404, .. }) => {
+                    guard.resolve(Ok(DemMosaicGeocellOutcome::NotFound));
+                    return;
+                }
+                Err(err) => {
+                    guard.resolve(Err(err.to_string()));
+                    return;
+                }
+            };
             if cancel.is_cancelled() {
                 return;
             }
@@ -138,15 +145,15 @@ impl RemoteOpenTracker {
                 "remote I/O pool is busy or shutting down",
                 move || {
                     open_remote_cog_source(
-                        range_source.clone(),
+                        &prefetcher,
                         &external_bands,
                         &job_rt.budget,
                         &job_cancel,
                     )
                     .map(|(source, frame)| {
-                        Some(Box::new(OpenedDemMosaicGeocell {
+                        DemMosaicGeocellOutcome::Opened(Box::new(OpenedDemMosaicGeocell {
                             meta,
-                            range_source,
+                            prefetcher,
                             source,
                             frame,
                         }))

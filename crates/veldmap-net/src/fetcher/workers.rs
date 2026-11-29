@@ -91,12 +91,19 @@ async fn submit_and_await_decode(
     if !ctx.decoder.submit(req) {
         if !cancel.is_cancelled() {
             schedule_decode_backpressure(guard, retry_disk);
+        } else if !retry_disk && !ctx.shared.shutdown.is_cancelled() {
+            guard.finish(|st, key, generation| st.requeue_offline_http(key, generation));
         }
         return None;
     }
 
     let outcome = tokio::select! {
-        _ = cancel.cancelled() => return None,
+        _ = cancel.cancelled() => {
+            if !retry_disk && !ctx.shared.shutdown.is_cancelled() {
+                guard.finish(|st, key, generation| st.requeue_offline_http(key, generation));
+            }
+            return None;
+        }
         res = rx.recv() => res,
     };
 
@@ -108,6 +115,8 @@ async fn submit_and_await_decode(
         Err(DecodeFailure::Aborted) => {
             if !cancel.is_cancelled() {
                 schedule_decode_backpressure(guard, retry_disk);
+            } else if !retry_disk && !ctx.shared.shutdown.is_cancelled() {
+                guard.finish(|st, key, generation| st.requeue_offline_http(key, generation));
             }
             None
         }
@@ -272,6 +281,14 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
     } = task;
 
     if cancel.is_cancelled() {
+        drop(permit_guard);
+        if !ctx.shared.shutdown.is_cancelled() {
+            // `requeue_offline_http` is generation- and wanted-checked: stale
+            // cancellations from `reconcile_wanted`/`set_active_spec` return
+            // `Stale` while Offline-cancelled wanted tiles requeue cleanly even
+            // across rapid Online -> Offline -> Online toggles.
+            guard.finish(|st, key, generation| st.requeue_offline_http(key, generation));
+        }
         return;
     }
 
@@ -292,6 +309,9 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
     drop(permit_guard);
 
     if cancel.is_cancelled() {
+        if !ctx.shared.shutdown.is_cancelled() {
+            guard.finish(|st, key, generation| st.requeue_offline_http(key, generation));
+        }
         return;
     }
 

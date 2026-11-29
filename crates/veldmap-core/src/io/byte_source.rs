@@ -14,11 +14,14 @@ use crate::sync::CancelToken;
 /// Default internal buffer size for [`BufferedByteReader`] (`64 KiB`).
 const DEFAULT_READER_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Errors returned by synchronous positioned [`ByteSource`] operations.
+/// Errors returned by synchronous positioned [`ByteSource`] and
+/// [`super::ObjectStore`] operations.
 #[derive(Debug, Error)]
 pub enum IoError {
     #[error("I/O operation cancelled")]
     Cancelled,
+    #[error("offline mode is enabled (network access disabled)")]
+    Offline,
     #[error("unexpected EOF reading {requested} bytes at offset {offset} (read {read} bytes)")]
     UnexpectedEof {
         offset: u64,
@@ -39,6 +42,12 @@ impl IoError {
         matches!(self, Self::Cancelled)
     }
 
+    /// Return whether this error occurred because Offline Mode blocked network
+    /// I/O.
+    pub const fn is_offline(&self) -> bool {
+        matches!(self, Self::Offline)
+    }
+
     /// Return the remote HTTP status code if this error originated from a
     /// non-success HTTP response (e.g. `401` / `403` expired credentials).
     pub const fn http_status(&self) -> Option<u16> {
@@ -56,6 +65,7 @@ impl IoError {
     pub fn into_std_io(self) -> io::Error {
         match self {
             Self::Cancelled | Self::HttpStatus { .. } => io::Error::other(self),
+            Self::Offline => io::Error::new(io::ErrorKind::NotConnected, self),
             Self::UnexpectedEof { .. } => io::Error::new(io::ErrorKind::UnexpectedEof, self),
             Self::InvalidInput(_) => io::Error::new(io::ErrorKind::InvalidInput, self),
             Self::Io(err) => err,

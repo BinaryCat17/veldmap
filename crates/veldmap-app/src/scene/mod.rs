@@ -8,6 +8,8 @@
 //! `scene_generation`.
 
 mod frame;
+#[cfg(test)]
+mod offline_tests;
 mod vram;
 
 use std::path::Path;
@@ -50,10 +52,49 @@ pub(crate) enum SceneIoEvent {
     GeoTiffExported(Result<GeoTiffExportOutcome, String>),
 }
 
+/// Startup/runtime network availability policy for [`SceneState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OfflinePolicy {
+    /// Normal online startup (`NetContext` initialized immediately).
+    #[default]
+    Online,
+    /// Runtime Offline Mode (`settings.offline_mode == true`): defers
+    /// `NetContext` construction until switched online via
+    /// [`SceneState::set_offline_mode`].
+    RuntimeOffline,
+    /// Startup air-gap lock (`--offline` CLI flag or `VELDMAP_OFFLINE=1`):
+    /// `NetContext::new` is never constructed and toggling online is
+    /// permanently forbidden for the lifetime of this process.
+    AirGapped,
+}
+
+impl OfflinePolicy {
+    pub(crate) const fn from_flags(offline_locked: bool, settings_offline: bool) -> Self {
+        if offline_locked {
+            Self::AirGapped
+        } else if settings_offline {
+            Self::RuntimeOffline
+        } else {
+            Self::Online
+        }
+    }
+
+    pub(crate) const fn is_offline(self) -> bool {
+        !matches!(self, Self::Online)
+    }
+
+    pub(crate) const fn is_locked(self) -> bool {
+        matches!(self, Self::AirGapped)
+    }
+}
+
 /// Coordinates tile caches, bounded GPU uploads, shared two-lane CPU decode
 /// threads, active basemap + raster/vector overlay scheduling, cursor probes,
 /// and cached frame snapshots.
 pub(crate) struct SceneState {
+    budget: MemoryBudget,
+    offline_locked: bool,
+    offline_mode: bool,
     gpu_tile_cache: GpuTileCache,
     vram_budget: VramBudgetState,
     pending_uploads: PendingUploads,
@@ -74,25 +115,38 @@ pub(crate) struct SceneState {
 }
 
 impl SceneState {
-    /// Initialize GPU/upload caches, the shared [`NetContext`], the shared
-    /// two-lane CPU decode pool, basemap streaming, local + remote raster
-    /// overlay management, STAC controller, analytics controller, and the
-    /// GeoJSON vector manager from startup `budget` and persisted `settings`.
+    /// Initialize GPU/upload caches, the shared [`NetContext`] (deferred or
+    /// omitted entirely under [`OfflinePolicy::RuntimeOffline`] /
+    /// [`OfflinePolicy::AirGapped`]), the shared two-lane CPU decode pool,
+    /// basemap streaming, local + remote raster overlay management, STAC
+    /// controller, analytics controller, and the GeoJSON vector manager from
+    /// startup `budget` and persisted `settings`.
     pub(crate) fn new(
         basemap_config: BasemapConfigView<'_>,
         gpu_tile_cache_override_bytes: Option<usize>,
         disk_cache: Option<Arc<TileDiskCache>>,
         wakeup: Wakeup,
         budget: &MemoryBudget,
+        offline_policy: OfflinePolicy,
     ) -> Result<Self, UploadChannelClosed> {
         let pending_uploads = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
         let done_tx = pending_uploads.sender().ok_or(UploadChannelClosed)?;
 
-        let (net, net_init_error) = match NetContext::new(NetConfig::from_budget(budget)) {
-            Ok(ctx) => (Some(Arc::new(ctx)), None),
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to initialize shared NetContext");
-                (None, Some(err.to_string()))
+        let offline_locked = offline_policy.is_locked();
+        let offline_mode = offline_policy.is_offline();
+
+        // Air-gap & runtime-offline startup invariant: `NetContext::new` is
+        // NEVER constructed when starting offline (zero Tokio runtime, sockets,
+        // or DNS threads).
+        let (net, net_init_error) = if offline_mode {
+            (None, None)
+        } else {
+            match NetContext::new(NetConfig::from_budget(budget)) {
+                Ok(ctx) => (Some(Arc::new(ctx)), None),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to initialize shared NetContext");
+                    (None, Some(err.to_string()))
+                }
             }
         };
 
@@ -109,6 +163,7 @@ impl SceneState {
             disk_cache: disk_cache.clone(),
             net: net.clone(),
             net_init_error,
+            offline_mode,
             done_tx: done_tx.clone(),
             wakeup: Arc::clone(&wakeup),
             decode_handle: decode_pool.fast_handle(),
@@ -133,6 +188,9 @@ impl SceneState {
         let vram_budget =
             VramBudgetState::new(budget.gpu_tile_cache_bytes, gpu_tile_cache_override_bytes);
         let scene = Self {
+            budget: *budget,
+            offline_locked,
+            offline_mode,
             gpu_tile_cache: GpuTileCache::new(vram_budget.total_budget_bytes()),
             vram_budget,
             pending_uploads,
@@ -153,6 +211,97 @@ impl SceneState {
         };
         scene.sync_pinned_root_streams();
         Ok(scene)
+    }
+
+    /// Return whether Offline Mode is currently active (either air-gap locked
+    /// or runtime toggled).
+    pub(crate) const fn is_offline(&self) -> bool {
+        self.offline_mode
+    }
+
+    /// Return whether this process is permanently air-gap locked offline via
+    /// `--offline` or `VELDMAP_OFFLINE=1`.
+    pub(crate) const fn is_offline_locked(&self) -> bool {
+        self.offline_locked
+    }
+
+    /// Return whether a [`NetContext`] has been constructed for this scene.
+    #[cfg(test)]
+    pub(crate) fn has_net_context(&self) -> bool {
+        self.net.is_some()
+    }
+
+    /// Toggle runtime Offline Mode.
+    ///
+    /// - Under [`OfflinePolicy::AirGapped`], switching online returns `Err`.
+    /// - Switching Online → Offline calls [`NetContext::set_offline`] with `true`,
+    ///   cancelling in-flight HTTP jobs while continuing to serve warm SQLite
+    ///   caches.
+    /// - Switching Offline → Online lazily constructs [`NetContext`] and calls
+    ///   `attach_net(Arc<NetContext>)` on `BasemapManager`, `OverlayManager`,
+    ///   and `StacSession` if it was deferred at startup, or flips the gate
+    ///   back online if already constructed.
+    pub(crate) fn set_offline_mode(&mut self, offline: bool) -> Result<bool, String> {
+        if self.offline_locked {
+            if offline {
+                return Ok(false);
+            }
+            return Err(
+                "Offline Mode is locked by --offline / VELDMAP_OFFLINE for this session."
+                    .to_owned(),
+            );
+        }
+        if self.offline_mode == offline {
+            return Ok(false);
+        }
+
+        if offline {
+            self.offline_mode = true;
+            if let Some(net) = &self.net {
+                net.set_offline(true);
+            }
+            self.basemap.set_offline_mode(true);
+            self.stac.cancel();
+            self.overlays.on_offline_mode_changed(true);
+            self.mark_dirty();
+            return Ok(true);
+        }
+
+        // Switching Offline -> Online.
+        let mut basemap_outcome = None;
+        if self.net.is_none() {
+            let ctx = NetContext::new(NetConfig::from_budget(&self.budget))
+                .map_err(|err| format!("Failed to initialize network context: {err}"))?;
+            let net = Arc::new(ctx);
+            self.net = Some(Arc::clone(&net));
+            basemap_outcome = Some(self.basemap.attach_net(Arc::clone(&net)));
+            self.overlays.attach_net(Arc::clone(&net));
+            self.stac.attach_net(net);
+        } else if let Some(net) = &self.net {
+            net.set_offline(false);
+        }
+
+        self.offline_mode = false;
+        self.basemap.set_offline_mode(false);
+        self.overlays.on_offline_mode_changed(false);
+
+        if let Some(outcome) = basemap_outcome {
+            if let Some(evict) = outcome.evict_source {
+                self.purge_source_caches(evict);
+            }
+            if outcome.evict_polar_revs {
+                self.purge_stale_polar_caches();
+            }
+            if outcome.changed {
+                self.mark_topology_changed();
+            } else {
+                self.mark_dirty();
+            }
+        } else {
+            self.mark_dirty();
+        }
+        self.reconcile_providers();
+        Ok(true)
     }
 
     fn pinned_root_streams(&self) -> Vec<StreamKey> {

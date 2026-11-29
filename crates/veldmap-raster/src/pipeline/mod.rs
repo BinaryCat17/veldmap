@@ -38,12 +38,13 @@ pub use plan::{
 };
 pub use region::{
     ChunkCachePolicy, PixelRect, RegionChunk, RegionChunkPlan, RegionChunkValues,
-    aligned_block_footprint_bytes, batch_region_chunk_plans, collect_batch_byte_ranges,
+    aligned_block_footprint_bytes, batch_region_chunk_plans, collect_batch_prefetch_plan,
+    prefetch_plan_footprint_bytes,
 };
 pub use scheduler::{AdmittedPass, AdmittedTile, TileFailureOutcome, TileScheduler};
 pub use source::{
-    ByteRange, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, RasterSource,
-    coalesce_byte_ranges,
+    ByteRange, DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, PrefetchPlan,
+    RasterSource, coalesce_byte_ranges,
 };
 
 pub(crate) use cascade::{Cascade, bleed_display_emit, bytes as cascade_bytes};

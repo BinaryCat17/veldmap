@@ -1,5 +1,5 @@
 use super::*;
-use crate::tile::{SourceFingerprint, make_key};
+use crate::tile::{SourceFingerprint, fnv1a_64, make_key};
 
 #[test]
 fn tile_scheme_parent_respects_level_direction_without_inverting() {
@@ -92,6 +92,21 @@ fn band_key_and_source_id_are_deterministic() {
     assert_eq!(BandKey::Index(7), BandKey::Index(7));
     assert_ne!(BandKey::Index(7), BandKey::Index(3));
     assert_ne!(BandKey::Index(0), BandKey::Display);
+
+    let named_no2 = BandKey::named("nitrogendioxide_tropospheric_column");
+    assert_eq!(
+        named_no2,
+        BandKey::Named(fnv1a_64(b"nitrogendioxide_tropospheric_column"))
+    );
+    assert_ne!(named_no2, BandKey::named("B04"));
+    assert_ne!(named_no2, BandKey::Display);
+    assert_ne!(named_no2, BandKey::Index(0));
+
+    let spec_a = TileStreamSpec::new(named_no2, PixelFormat::R32Float, 0, 1);
+    let spec_b = TileStreamSpec::new(named_no2, PixelFormat::R32Float, 0, 2);
+    let spec_c = TileStreamSpec::new(BandKey::named("B04"), PixelFormat::R32Float, 0, 1);
+    assert!(spec_a.same_stream(spec_b));
+    assert!(!spec_a.same_stream(spec_c));
 
     let s1 = SourceId::from_stable_key("eox-s2cloudless-2023-3857");
     let s2 = SourceId::from_stable_key("nasa-gibs-bluemarble-l8");

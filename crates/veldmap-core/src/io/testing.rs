@@ -1,11 +1,13 @@
 //! In-memory and read-amplification-instrumented [`ByteSource`] test doubles.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::{CancelToken, lock_unpoisoned};
 
 use super::byte_source::{ByteSource, IoError};
+use super::object_store::{ObjectStore, validate_object_key, validate_object_prefix};
 
 /// In-memory [`ByteSource`] backed by a shared byte slice.
 #[derive(Clone, Debug)]
@@ -142,5 +144,110 @@ impl ByteSource for CountingByteSource {
             lock_unpoisoned(&self.spans).push(ByteReadSpan { offset, len: n });
         }
         Ok(n)
+    }
+}
+
+/// In-memory [`ObjectStore`] test double backed by a sorted `BTreeMap`.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryObjectStore {
+    objects: BTreeMap<String, Arc<[u8]>>,
+    remote: bool,
+}
+
+impl MemoryObjectStore {
+    /// Create an empty in-memory object store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert an object under relative `key`.
+    pub fn insert(&mut self, key: impl Into<String>, bytes: impl Into<Vec<u8>>) {
+        self.objects.insert(key.into(), Arc::from(bytes.into()));
+    }
+
+    /// Mark whether this test store reports [`ObjectStore::is_remote`].
+    pub const fn with_remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
+        self
+    }
+}
+
+impl ObjectStore for MemoryObjectStore {
+    fn is_remote(&self) -> bool {
+        self.remote
+    }
+
+    fn get(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<Vec<u8>>, IoError> {
+        if cancel.is_cancelled() {
+            return Err(IoError::Cancelled);
+        }
+        let key = validate_object_key(key)?;
+        let Some(data) = self.objects.get(key) else {
+            return Ok(None);
+        };
+        if data.len() > max_bytes {
+            return Err(IoError::InvalidInput(format!(
+                "object '{key}' ({} B) exceeds limit {max_bytes} B",
+                data.len()
+            )));
+        }
+        Ok(Some(data.to_vec()))
+    }
+
+    fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<Vec<u8>>, IoError> {
+        if cancel.is_cancelled() {
+            return Err(IoError::Cancelled);
+        }
+        let key = validate_object_key(key)?;
+        let Some(data) = self.objects.get(key) else {
+            return Ok(None);
+        };
+        if len == 0 || offset >= data.len() as u64 {
+            return Ok(Some(Vec::new()));
+        }
+        let start = offset as usize;
+        let end = start.saturating_add(len).min(data.len());
+        Ok(Some(data[start..end].to_vec()))
+    }
+
+    fn list_prefix(&self, prefix: &str, cancel: &CancelToken) -> Result<Vec<String>, IoError> {
+        if cancel.is_cancelled() {
+            return Err(IoError::Cancelled);
+        }
+        let prefix = validate_object_prefix(prefix)?;
+        Ok(self
+            .objects
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
+    fn open_byte_source(
+        &self,
+        key: &str,
+        cancel: &CancelToken,
+    ) -> Result<Option<Arc<dyn ByteSource>>, IoError> {
+        if cancel.is_cancelled() {
+            return Err(IoError::Cancelled);
+        }
+        let key = validate_object_key(key)?;
+        let Some(data) = self.objects.get(key) else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(
+            MemoryByteSource::new(Arc::clone(data)).with_remote(self.remote),
+        )))
     }
 }

@@ -33,7 +33,7 @@ use veldmap_storage::detect_memory_budget;
 use crate::export::{GeoTiffExportBounds, GeoTiffExportPreview};
 use crate::gpu_tiles::UploadChannelClosed;
 use crate::layers::LayerId;
-use crate::scene::{SceneRepaintHint, SceneState};
+use crate::scene::{OfflinePolicy, SceneRepaintHint, SceneState};
 use crate::stac::AuthTrust;
 use crate::storage::AppStorage;
 use crate::storage::project::is_project_path;
@@ -197,11 +197,138 @@ impl Drop for VeldmapApp {
     }
 }
 
+/// Process startup options parsed before constructing [`VeldmapApp`] and
+/// the scene state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupOptions {
+    pub startup_files: Vec<PathBuf>,
+    /// True when launched with `--offline` or `VELDMAP_OFFLINE=1` (hard air-gap
+    /// lock: `NetContext::new` is never constructed).
+    pub offline_locked: bool,
+}
+
+/// Result of parsing process CLI arguments and `VELDMAP_OFFLINE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliOutcome {
+    /// Launch the GUI with the parsed [`StartupOptions`].
+    Run(StartupOptions),
+    /// Print message and exit cleanly with status 0 (`--help` / `--version`).
+    ExitWithMessage(String),
+}
+
+/// Interpret `VELDMAP_OFFLINE` environment variable values.
+fn parse_offline_env(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Parse CLI arguments and optional `VELDMAP_OFFLINE` environment variable into
+/// a [`CliOutcome`].
+pub fn parse_cli_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    offline_env: Option<&str>,
+) -> CliOutcome {
+    let mut startup_files = Vec::new();
+    let mut offline_locked = parse_offline_env(offline_env);
+    let mut positional_only = false;
+
+    for arg in args {
+        if !positional_only && let Some(flag) = arg.to_str() {
+            if flag == "--" {
+                positional_only = true;
+                continue;
+            }
+            if flag == "--offline" {
+                offline_locked = true;
+                continue;
+            }
+            if flag == "-h" || flag == "--help" {
+                return CliOutcome::ExitWithMessage(
+                    "Usage: veldmap [OPTIONS] [FILE_PATH...]\n\
+                     \n\
+                     Supported files: GeoTIFF/BigTIFF/COG, PNG/JPEG (with world-file/.prj sidecars), GeoJSON, .veldmap.json projects.\n\
+                     \n\
+                     Options:\n\
+                       --offline      Air-gap offline mode (never initializes networking; overrides settings)\n\
+                       -h, --help     Print this help message\n\
+                       -V, --version  Print version information\n\
+                       --             Treat remaining arguments as file paths"
+                        .to_owned(),
+                );
+            }
+            if flag == "-V" || flag == "--version" {
+                return CliOutcome::ExitWithMessage(format!(
+                    "{} {}",
+                    veldmap_core::APP_NAME,
+                    env!("CARGO_PKG_VERSION")
+                ));
+            }
+            // Skip unknown flags and macOS Finder launch arguments (`-psn_*`).
+            if flag.starts_with('-') {
+                tracing::warn!(flag, "Ignoring unrecognized CLI flag");
+                continue;
+            }
+        }
+        startup_files.push(PathBuf::from(arg));
+    }
+
+    CliOutcome::Run(StartupOptions {
+        startup_files,
+        offline_locked,
+    })
+}
+
+/// Reconcile `storage.settings().offline_mode` against the live scene's offline
+/// state when not air-gap locked, reverting persisted settings and the Settings
+/// modal draft back to `actual_offline` if `apply_offline_mode` returns
+/// `Err((err, actual_offline))`.
+fn reconcile_settings_offline_mode(
+    storage: &mut AppStorage,
+    settings_ui: &mut SettingsWindowState,
+    offline_locked: bool,
+    apply_offline_mode: impl FnOnce(bool) -> Result<bool, (String, bool)>,
+) -> (bool, Option<String>) {
+    if offline_locked {
+        return (false, None);
+    }
+    let desired_offline = storage.settings().offline_mode;
+    match apply_offline_mode(desired_offline) {
+        Ok(offline_changed) => (offline_changed, None),
+        Err((err, actual_offline)) => {
+            let _ = storage.mutate_settings(|s| s.offline_mode = actual_offline);
+            settings_ui.set_draft_offline_mode(actual_offline);
+            (true, Some(err))
+        }
+    }
+}
+
 impl VeldmapApp {
     pub fn new_with_startup_files(
         cc: &eframe::CreationContext<'_>,
         startup_files: Vec<PathBuf>,
     ) -> Result<Self, AppError> {
+        Self::new_with_startup_options(
+            cc,
+            StartupOptions {
+                startup_files,
+                offline_locked: false,
+            },
+        )
+    }
+
+    pub fn new_with_startup_options(
+        cc: &eframe::CreationContext<'_>,
+        startup: StartupOptions,
+    ) -> Result<Self, AppError> {
+        let StartupOptions {
+            startup_files,
+            offline_locked,
+        } = startup;
         // Install permissively licensed DejaVu Sans / Mono non-Latin fallback
         // fonts for Cyrillic, international file paths, and GIS symbols.
         cc.egui_ctx.set_fonts(build_font_definitions());
@@ -233,12 +360,14 @@ impl VeldmapApp {
         let dialogs = DialogHost::new(Arc::clone(&wakeup));
         let png_export = PngExportController::new(Arc::clone(&wakeup));
         let settings = storage.settings();
+        let offline_policy = OfflinePolicy::from_flags(offline_locked, settings.offline_mode);
         let scene = SceneState::new(
             settings.basemap_config(),
             settings.gpu_tile_cache_override_bytes(),
             storage.disk_cache(),
             wakeup,
             &budget,
+            offline_policy,
         )?;
         let panels = UiPanels::new(settings);
 
@@ -296,11 +425,26 @@ impl VeldmapApp {
     }
 
     pub(super) fn sync_scene_settings(&mut self) -> bool {
+        let offline_locked = self.scene.is_offline_locked();
+        let (mut changed, err_notice) = reconcile_settings_offline_mode(
+            &mut self.storage,
+            &mut self.panels.settings,
+            offline_locked,
+            |desired| {
+                self.scene
+                    .set_offline_mode(desired)
+                    .map_err(|err| (err, self.scene.is_offline()))
+            },
+        );
+        if let Some(err) = err_notice {
+            self.set_status_notice(err);
+        }
         let settings = self.storage.settings();
-        self.scene.sync_settings(
+        changed |= self.scene.sync_settings(
             settings.basemap_config(),
             settings.gpu_tile_cache_override_bytes(),
-        )
+        );
+        changed
     }
 
     pub(super) fn default_export_caption(&self) -> String {
@@ -444,5 +588,142 @@ impl eframe::App for VeldmapApp {
         }
 
         self.schedule_next_repaint(&ctx, camera_before, rect_before, needs_repaint, scene_hint);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{CliOutcome, parse_cli_args, parse_offline_env};
+
+    #[test]
+    fn parses_offline_cli_flag_and_env_var() {
+        assert!(parse_offline_env(Some("1")));
+        assert!(parse_offline_env(Some("TRUE")));
+        assert!(parse_offline_env(Some(" yes ")));
+        assert!(parse_offline_env(Some("on")));
+        assert!(!parse_offline_env(Some("0")));
+        assert!(!parse_offline_env(Some("false")));
+        assert!(!parse_offline_env(None));
+
+        let CliOutcome::Run(opts) = parse_cli_args(
+            [OsString::from("--offline"), OsString::from("scene.tif")],
+            None,
+        ) else {
+            panic!("expected Run");
+        };
+        assert!(opts.offline_locked);
+        assert_eq!(opts.startup_files, vec![PathBuf::from("scene.tif")]);
+
+        let CliOutcome::Run(env_opts) = parse_cli_args([OsString::from("a.tif")], Some("1")) else {
+            panic!("expected Run");
+        };
+        assert!(env_opts.offline_locked);
+        assert_eq!(env_opts.startup_files, vec![PathBuf::from("a.tif")]);
+
+        // After `--`, `--offline` is treated as a literal filename.
+        let CliOutcome::Run(pos_opts) =
+            parse_cli_args([OsString::from("--"), OsString::from("--offline")], None)
+        else {
+            panic!("expected Run");
+        };
+        assert!(!pos_opts.offline_locked);
+        assert_eq!(pos_opts.startup_files, vec![PathBuf::from("--offline")]);
+
+        let CliOutcome::ExitWithMessage(help) = parse_cli_args([OsString::from("--help")], None)
+        else {
+            panic!("expected ExitWithMessage for --help");
+        };
+        assert!(help.contains("--offline"));
+
+        let CliOutcome::ExitWithMessage(ver) = parse_cli_args([OsString::from("--version")], None)
+        else {
+            panic!("expected ExitWithMessage for --version");
+        };
+        assert!(ver.contains(veldmap_core::APP_NAME));
+    }
+
+    #[test]
+    fn reconcile_settings_offline_mode_reverts_persisted_settings_and_draft_on_error() {
+        use std::sync::Arc;
+        use veldmap_core::sync::Wakeup;
+        use veldmap_storage::StoragePaths;
+        use veldmap_storage::test_support::TestTempDir;
+
+        use super::reconcile_settings_offline_mode;
+        use crate::storage::AppStorage;
+        use crate::storage::settings::{AppSettings, AppSettingsDraft};
+        use crate::ui::settings::SettingsWindowState;
+
+        let dir = TestTempDir::new("reconcile-offline-revert");
+        let paths = StoragePaths::with_root(dir.path());
+        let mut initial = AppSettings::default();
+        initial.offline_mode = true;
+        initial
+            .save_for_test(&paths)
+            .expect("save initial settings");
+
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(wakeup, Some(paths.clone()));
+        let mut settings_ui = SettingsWindowState::new(storage.settings());
+        assert!(storage.settings().offline_mode);
+        assert!(settings_ui.draft_offline_mode());
+
+        // Simulate `SettingsAction::ApplyDraft` unchecking Offline Mode.
+        let mut draft = AppSettingsDraft::from_settings(storage.settings());
+        draft.offline_mode = false;
+        assert!(storage.mutate_settings(|s| draft.apply_into(s)));
+        settings_ui.sync_from_settings(storage.settings());
+        assert!(!storage.settings().offline_mode);
+        assert!(!settings_ui.draft_offline_mode());
+
+        // When `SceneState::set_offline_mode(false)` returns `Err` (e.g.
+        // `NetContext::new` failure), both persisted settings and the Settings
+        // modal draft must revert to `scene.is_offline()` (`true`).
+        let (changed, err_notice) =
+            reconcile_settings_offline_mode(&mut storage, &mut settings_ui, false, |desired| {
+                assert!(!desired);
+                Err((
+                    "Failed to initialize network context: simulated TLS init error".to_owned(),
+                    true,
+                ))
+            });
+        assert!(changed);
+        assert!(
+            err_notice
+                .as_deref()
+                .is_some_and(|m| m.contains("simulated TLS init error"))
+        );
+        assert!(
+            storage.settings().offline_mode,
+            "AppStorage settings must revert offline_mode back to true"
+        );
+        assert!(
+            settings_ui.draft_offline_mode(),
+            "SettingsWindowState draft must revert offline_mode back to true"
+        );
+
+        // When air-gap locked, `reconcile_settings_offline_mode` is a no-op
+        // that never calls `apply_offline_mode` or overwrites persisted prefs.
+        let (locked_changed, locked_err) =
+            reconcile_settings_offline_mode(&mut storage, &mut settings_ui, true, |_| {
+                panic!("apply_offline_mode must not run when air-gap locked")
+            });
+        assert!(!locked_changed);
+        assert!(locked_err.is_none());
+
+        // Flush background persistence worker and verify `settings.json` on
+        // disk holds the reverted `offline_mode = true`.
+        storage.begin_shutdown();
+        storage.finish_shutdown();
+        let mut reopened = AppStorage::open(Arc::new(|| {}), Some(paths));
+        assert!(
+            reopened.settings().offline_mode,
+            "persisted settings.json on disk must reflect reverted offline_mode=true"
+        );
+        reopened.begin_shutdown();
+        reopened.finish_shutdown();
     }
 }

@@ -113,6 +113,17 @@ pub enum BandKey {
     Display,
     /// Zero-based numeric band index in a multi-band raster.
     Index(u16),
+    /// Named band/variable key identified by deterministic 64-bit FNV-1a hash
+    /// (raw variable name `String`s are persisted separately in metadata/JSON).
+    Named(u64),
+}
+
+impl BandKey {
+    /// Derive a deterministic [`BandKey::Named`] from a band/variable name via
+    /// 64-bit FNV-1a ([`fnv1a_64`]).
+    pub const fn named(name: &str) -> Self {
+        Self::Named(fnv1a_64(name.as_bytes()))
+    }
 }
 
 /// Pixel storage format for GPU and CPU tile caches.
@@ -310,6 +321,7 @@ impl TileStreamSpec {
         let same_band = match (self.band, other.band) {
             (BandKey::Display, BandKey::Display) => true,
             (BandKey::Index(a), BandKey::Index(b)) => a == b,
+            (BandKey::Named(a), BandKey::Named(b)) => a == b,
             _ => false,
         };
         let same_format = matches!(

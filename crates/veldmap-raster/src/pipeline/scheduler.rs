@@ -60,6 +60,7 @@ pub enum TileFailureOutcome {
 enum FailureState {
     RetriedOnce,
     TransientPassSuppressed,
+    OfflineDeferred,
     Permanent,
 }
 
@@ -76,11 +77,25 @@ impl TileFailureMap {
         )
     }
 
+    fn is_pointwise_suppressed(&self, key: &TileKey) -> bool {
+        matches!(
+            self.states.get(key),
+            Some(
+                FailureState::Permanent
+                    | FailureState::TransientPassSuppressed
+                    | FailureState::OfflineDeferred
+            )
+        )
+    }
+
     fn is_suppressed(&self, key: &TileKey, is_pointwise: bool) -> bool {
         if is_pointwise {
-            self.is_terminal_failed(key)
+            self.is_pointwise_suppressed(key)
         } else {
-            matches!(self.states.get(key), Some(FailureState::Permanent))
+            matches!(
+                self.states.get(key),
+                Some(FailureState::Permanent | FailureState::OfflineDeferred)
+            )
         }
     }
 
@@ -90,7 +105,7 @@ impl TileFailureMap {
             return TileFailureOutcome::TerminalFailed;
         }
         match self.states.get(&key) {
-            None => {
+            None | Some(FailureState::OfflineDeferred) => {
                 self.states.insert(key, FailureState::RetriedOnce);
                 TileFailureOutcome::RetryEligible
             }
@@ -105,9 +120,22 @@ impl TileFailureMap {
         }
     }
 
+    fn record_offline(&mut self, key: TileKey) {
+        if !matches!(self.states.get(&key), Some(FailureState::Permanent)) {
+            self.states.insert(key, FailureState::OfflineDeferred);
+        }
+    }
+
+    fn clear_offline_deferred(&mut self) -> bool {
+        let before = self.states.len();
+        self.states
+            .retain(|_, state| *state != FailureState::OfflineDeferred);
+        self.states.len() != before
+    }
+
     fn record_pass_failure(&mut self, key: TileKey) {
         let next = match self.states.get(&key) {
-            None => FailureState::TransientPassSuppressed,
+            None | Some(FailureState::OfflineDeferred) => FailureState::TransientPassSuppressed,
             Some(
                 FailureState::RetriedOnce
                 | FailureState::TransientPassSuppressed
@@ -255,6 +283,18 @@ impl TileScheduler {
     /// re-requesting.
     pub fn is_terminal_failed(&self, key: &TileKey) -> bool {
         self.failures.is_terminal_failed(key)
+    }
+
+    /// Return whether `key` is suppressed from pointwise re-admission (either
+    /// terminally/pass-failed or deferred while Offline Mode is active).
+    pub fn is_pointwise_suppressed(&self, key: &TileKey) -> bool {
+        self.failures.is_pointwise_suppressed(key)
+    }
+
+    /// Clear all tiles deferred due to Offline Mode so transitioning back
+    /// Online immediately resumes scheduling without burning retry budgets.
+    pub fn clear_offline_deferred(&mut self) -> bool {
+        self.failures.clear_offline_deferred()
     }
 
     fn filter_candidates(
@@ -494,6 +534,21 @@ impl TileScheduler {
         true
     }
 
+    /// Mark an active pass `pass_id` for `key` as deferred due to Offline Mode
+    /// so undelivered tiles pause cleanly without burning failure retry budgets
+    /// and resume immediately on [`Self::clear_offline_deferred`].
+    pub fn finish_pass_offline(&mut self, key: StreamKey, pass_id: u64) -> bool {
+        let Some(pass) = self.take_active_pass(key, pass_id) else {
+            return false;
+        };
+        for tile in pass.tiles {
+            if self.remove_pass_in_flight(&tile, pass.pass_id) {
+                self.failures.record_offline(tile);
+            }
+        }
+        true
+    }
+
     /// Record that pointwise `(key, job_id)` was cancelled or evicted before
     /// producing an error, clearing its in-flight state without penalizing its
     /// failure retry budget.
@@ -570,6 +625,18 @@ impl TileScheduler {
             return None;
         }
         Some(self.failures.record_pointwise_failure(*key, terminal))
+    }
+
+    /// Record that pointwise `(key, job_id)` missed warm local caches while
+    /// Offline Mode was active, suppressing re-admission until
+    /// [`Self::clear_offline_deferred`] without consuming retry attempts or
+    /// promoting `key` to permanent failure.
+    pub fn on_pointwise_offline(&mut self, key: &TileKey, job_id: u64) -> bool {
+        if !self.cancel_in_flight(key, job_id) {
+            return false;
+        }
+        self.failures.record_offline(*key);
+        true
     }
 
     fn drain_in_flight_where(

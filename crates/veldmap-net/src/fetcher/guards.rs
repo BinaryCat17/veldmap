@@ -126,8 +126,10 @@ mod tests {
 
     #[test]
     fn stale_inflight_guard_never_removes_newer_generation() {
+        let shutdown = CancelToken::new();
         let shared = Arc::new(PipelineShared {
-            shutdown: CancelToken::new(),
+            network_gate: Arc::new(crate::context::NetworkGate::new(shutdown.clone())),
+            shutdown,
             shutdown_signaled: AtomicBool::new(false),
             state: Mutex::new(PipelineState::default()),
             host_limiters: Arc::new(HostLimiters::new(4)),

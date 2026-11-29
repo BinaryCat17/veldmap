@@ -45,7 +45,7 @@ pub(crate) enum BasemapSelection {
     NasaGibsBlueMarble,
     /// Live NASA GIBS VIIRS SNPP Corrected Reflectance True Color (`GoogleMapsCompatible_Level9`, dated).
     NasaGibsViirs,
-    /// Live EOX Sentinel-2 Cloudless (`WebMercator`, CC BY 4.0, `max_level = 14`).
+    /// Live EOX Sentinel-2 Cloudless (`WebMercator`, CC BY-NC-SA 4.0 Non-Commercial, `max_level = 14`).
     EoxSentinel2Cloudless,
     /// User-supplied Custom XYZ or TMS tile template.
     CustomXyz,
@@ -70,7 +70,7 @@ impl BasemapSelection {
             Self::BundledBlueMarble => "Offline Blue Marble",
             Self::NasaGibsBlueMarble => "NASA GIBS Blue Marble",
             Self::NasaGibsViirs => "NASA GIBS VIIRS True Color",
-            Self::EoxSentinel2Cloudless => "EOX Sentinel-2 Cloudless",
+            Self::EoxSentinel2Cloudless => "EOX Sentinel-2 Cloudless (Non-Commercial)",
             Self::CustomXyz => "Custom XYZ / TMS",
             Self::EllipsoidOnly => "Ellipsoid-only",
         }

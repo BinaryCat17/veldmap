@@ -58,6 +58,8 @@ impl VeldmapApp {
                 active_basemap: settings.active_basemap,
                 custom_xyz_configured: !settings.custom_xyz.url_template.trim().is_empty(),
                 show_graticule: settings.show_graticule,
+                offline_mode: self.scene.is_offline(),
+                offline_locked: self.scene.is_offline_locked(),
                 basemap_status: &basemap_status,
                 adapter_label: &self.adapter_label,
                 layer_count: self.scene.total_layer_count(),
@@ -88,6 +90,7 @@ impl VeldmapApp {
             ctx,
             self.storage.settings(),
             &disk_status,
+            self.scene.is_offline_locked(),
             &mut self.panels.settings,
         );
         let mut needs_repaint = false;

@@ -19,6 +19,8 @@ const DEFAULT_MAX_RETRIES: usize = 2;
 pub enum RangeOpenError {
     #[error("operation cancelled")]
     Cancelled,
+    #[error("offline mode is enabled (network access disabled)")]
+    Offline,
     #[error("invalid HTTP URL: {0}")]
     InvalidUrl(String),
     #[error("invalid HTTP header '{name}': {reason}")]

@@ -35,6 +35,7 @@ impl SharedRangeError {
     pub(super) fn into_io_error(self) -> IoError {
         match self {
             Self::Transport(RangeTransportError::Cancelled) => IoError::Cancelled,
+            Self::Transport(RangeTransportError::Offline) => IoError::Offline,
             Self::Transport(RangeTransportError::PreconditionFailed(msg)) => {
                 IoError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,

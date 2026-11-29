@@ -202,6 +202,7 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
     let mut session = AppSession::default();
     let style = LayerStyleSpec {
         band_index: Some(2),
+        band_name: None,
         track: Some(TrackKind::Scientific),
         stretch_preset: Some(StretchPreset::Log10Db),
         stretch_min: Some(-25.0),
@@ -717,4 +718,91 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
     assert_eq!(dm_fut.preset(), DemMosaicPreset::CopDemGlo30);
     assert_eq!(dm_fut.title, DemMosaicPreset::CopDemGlo30.default_title());
     assert!((dm_fut.opacity - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn named_band_style_persists_raw_variable_name_in_json_and_resolves_stream_spec() {
+    use veldmap_core::tile::{BandKey, PixelFormat};
+    use veldmap_raster::{BandInfo, RasterDescription, SampleType, stream_spec_for_band};
+
+    use crate::layers::{LayerStyleSpec, TrackKind};
+
+    let tmp = TestTempDir::new("veldmap-session-named-band");
+    let paths = StoragePaths::with_root(tmp.path());
+
+    let named_style = LayerStyleSpec {
+        band_index: None,
+        band_name: Some("  surface_reflectance_b08  ".to_owned()),
+        track: Some(TrackKind::Scientific),
+        ..LayerStyleSpec::default()
+    };
+
+    let mut session = AppSession::default();
+    session.open_layers.push(SavedLayerEntry::with_style(
+        PathBuf::from("/tmp/sentinel2.zarr"),
+        true,
+        1.0,
+        None,
+        Some(&named_style),
+    ));
+    session.save(&paths).expect("save named band session");
+
+    let raw = std::fs::read_to_string(paths.session_path()).expect("read session json");
+    assert!(
+        raw.contains(r#""band_name": "surface_reflectance_b08""#),
+        "session.json must persist trimmed raw variable name, got: {raw}"
+    );
+    let expected_hash = match BandKey::named("surface_reflectance_b08") {
+        BandKey::Named(h) => h.to_string(),
+        _ => unreachable!(),
+    };
+    assert!(
+        !raw.contains(&expected_hash),
+        "session.json must never persist the FNV-1a numeric hash"
+    );
+
+    let reloaded = AppSession::load_or_default(&paths);
+    let loaded_style = reloaded.open_layers[0].style().expect("loaded style");
+    assert_eq!(
+        loaded_style.band_name.as_deref(),
+        Some("surface_reflectance_b08")
+    );
+    assert_eq!(loaded_style.band_index, None);
+
+    let desc = RasterDescription {
+        width: 16,
+        height: 16,
+        bands: vec![BandInfo {
+            band_key: BandKey::named("surface_reflectance_b08"),
+            index: 0,
+            name: Some("surface_reflectance_b08".to_owned()),
+            units: Some("reflectance".to_owned()),
+            pixel_format: PixelFormat::R32Float,
+            sample_type: SampleType::F32,
+            scale: 1.0,
+            offset: 0.0,
+            has_embedded_scale_offset: false,
+            nodata: None,
+            channels: 1,
+            has_alpha: false,
+        }],
+        placement: None,
+        ties: Vec::new(),
+        levels: Vec::new(),
+        geographic_crs: None,
+        vertical_datum: None,
+        vertical_units: None,
+        vertical_units_explicit: false,
+        binding_trouble: None,
+    };
+    let resolved = loaded_style
+        .resolve_stream_spec(&desc)
+        .expect("resolve named band stream spec");
+    assert_eq!(
+        resolved,
+        stream_spec_for_band(
+            BandKey::named("surface_reflectance_b08"),
+            PixelFormat::R32Float
+        )
+    );
 }

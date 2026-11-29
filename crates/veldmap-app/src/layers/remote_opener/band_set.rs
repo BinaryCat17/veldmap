@@ -178,10 +178,7 @@ fn validate_band_math_asset(
                 },
             band_index,
         } => {
-            let net = runtime
-                .net
-                .clone()
-                .ok_or_else(|| "network subsystem is unavailable".to_owned())?;
+            let net = runtime.online_net()?;
             let prefix = format!("band '{label}'");
             let (trimmed, meta) = build_remote_asset_meta(
                 RemoteAssetMetaInput {

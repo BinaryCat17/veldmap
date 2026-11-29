@@ -410,21 +410,21 @@ fn remote_cog_opens_in_one_read_plans_ranges_and_keeps_hover_cache_only() {
         "remote hover must never trigger network reads on cache miss"
     );
 
-    // Sync byte-range planners return the exact tile span for pointwise and band stats.
+    // Sync prefetch planners return the exact tile span for pointwise and band stats.
     let sci_spec = stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
-    let ranges = cog_src
-        .plan_pointwise_byte_ranges(sci_spec, 0, &[(0, 0)], &harness.budget)
-        .expect("plan pointwise ranges");
-    assert_eq!(ranges.len(), 1);
-    assert_eq!(ranges[0].len, (64 * 64 * 8) as u64);
+    let plan = cog_src
+        .plan_pointwise_prefetch(sci_spec, 0, &[(0, 0)], &harness.budget)
+        .expect("plan pointwise prefetch");
+    assert_eq!(plan.byte_ranges().len(), 1);
+    assert_eq!(plan.byte_ranges()[0].len, (64 * 64 * 8) as u64);
 
-    let stats_ranges = cog_src
-        .plan_band_stats_byte_ranges(
+    let stats_plan = cog_src
+        .plan_band_stats_prefetch(
             BandKey::Index(0),
             veldmap_core::tile::NodataOverride::Source,
         )
-        .expect("plan stats ranges");
-    assert_eq!(stats_ranges.len(), 1);
+        .expect("plan stats prefetch");
+    assert_eq!(stats_plan.byte_ranges().len(), 1);
 
     // Decoding populates SharedChunkCache so cache-only hover hits with zero extra reads.
     let _tile = cog_src

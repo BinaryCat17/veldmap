@@ -7,18 +7,28 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{BandKey, NodataOverride, SourceId};
-use veldmap_net::{HttpRangeSource, NetContext};
+use veldmap_net::NetContext;
 use veldmap_raster::{BandStats, DecodeJob, DecodeJobKey, RasterError, RasterSource};
 
 use super::super::LayerId;
+use super::super::prefetch::{RemotePin, RemotePrefetcher};
 use super::super::runtime::OverlayRuntime;
 use super::super::stack::{LayerStack, OverlayLayer};
-use super::prefetch_coalesced_ranges;
+use super::prefetch_remote_plan;
 
 enum BandStatsOutcome {
     Ready(Arc<BandStats>),
     Empty,
+    /// Job was cancelled (e.g. offline gate tripped or cancel token triggered).
+    /// Resets `BandStatsState::Loading` back to `NotRequested` and marks the
+    /// scene dirty so a rapid Online -> Offline -> Online toggle immediately
+    /// reschedules without stalling until the next camera move.
     Cancelled,
+    /// Remote pool queue was full or closed (`try_submit_guarded` already armed
+    /// the submit backoff window on `Full`). Resets `Loading` back to
+    /// `NotRequested` without immediately bumping `changed` so retry waits for
+    /// the backoff deadline instead of spinning while saturated.
+    DeferredFull,
 }
 
 struct BandStatsMsg {
@@ -45,6 +55,7 @@ fn compute_band_stats_outcome(
         Ok(Some(stats)) => BandStatsOutcome::Ready(Arc::new(stats)),
         Ok(None) => BandStatsOutcome::Empty,
         Err(RasterError::Cancelled) => BandStatsOutcome::Cancelled,
+        Err(RasterError::Io(ref io_err)) if io_err.is_offline() => BandStatsOutcome::Cancelled,
         Err(_) if cancel.is_cancelled() => BandStatsOutcome::Cancelled,
         Err(_) => BandStatsOutcome::Empty,
     }
@@ -55,7 +66,7 @@ fn build_stats_decode_job(
     nodata_override: NodataOverride,
     rt: Arc<OverlayRuntime>,
     cancel: CancelToken,
-    pin: Option<veldmap_net::PrefetchPin>,
+    pin: Option<RemotePin>,
     guard: StatsCompletionGuard,
 ) -> DecodeJob {
     let source_id = guard.source_id;
@@ -135,7 +146,7 @@ struct StatsJobParams {
 
 fn spawn_remote_band_stats(
     params: StatsJobParams,
-    range_src: HttpRangeSource,
+    prefetcher: RemotePrefetcher,
     net: Arc<NetContext>,
 ) {
     let StatsJobParams {
@@ -157,22 +168,13 @@ fn spawn_remote_band_stats(
             guard.finish(BandStatsOutcome::Cancelled);
             return;
         }
-        let raw_ranges = match source.plan_band_stats_byte_ranges(band, nodata_override) {
-            Ok(raw) => raw,
-            Err(err) => {
-                tracing::warn!(
-                    source = ?source_id,
-                    ?band,
-                    error = %err,
-                    "Remote COG band-stats range planning failed"
-                );
-                guard.finish(BandStatsOutcome::Empty);
+        let plan = match source.plan_band_stats_prefetch(band, nodata_override) {
+            Ok(plan) => plan,
+            Err(RasterError::Cancelled) => {
+                guard.finish(BandStatsOutcome::Cancelled);
                 return;
             }
-        };
-        let pin = match prefetch_coalesced_ranges(&range_src, raw_ranges, &cancel).await {
-            Ok(pin) => pin,
-            Err(err) if err.is_cancelled() => {
+            Err(RasterError::Io(ref io_err)) if io_err.is_offline() => {
                 guard.finish(BandStatsOutcome::Cancelled);
                 return;
             }
@@ -181,7 +183,24 @@ fn spawn_remote_band_stats(
                     source = ?source_id,
                     ?band,
                     error = %err,
-                    "Remote COG band-stats range prefetch failed"
+                    "Remote raster band-stats prefetch planning failed"
+                );
+                guard.finish(BandStatsOutcome::Empty);
+                return;
+            }
+        };
+        let pin = match prefetch_remote_plan(&prefetcher, plan, &cancel).await {
+            Ok(pin) => pin,
+            Err(err) if err.is_cancelled() || err.is_offline() => {
+                guard.finish(BandStatsOutcome::Cancelled);
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    source = ?source_id,
+                    ?band,
+                    error = %err,
+                    "Remote raster band-stats prefetch failed"
                 );
                 guard.finish(BandStatsOutcome::Empty);
                 return;
@@ -193,8 +212,9 @@ fn spawn_remote_band_stats(
         }
 
         // Route remote band_stats strictly to `remote_pool` (never `fast_pool`).
-        // On rejection, send `Cancelled` rather than silently disarming so
-        // `BandStatsState` returns to `NotRequested` and retries cleanly.
+        // On rejection, send `DeferredFull` rather than silently disarming so
+        // `BandStatsState` returns to `NotRequested` and retries after the
+        // submit backoff window without spinning while saturated.
         let reject_tx = guard.tx.clone();
         let reject_wakeup = Arc::clone(&guard.wakeup);
         let job =
@@ -208,7 +228,7 @@ fn spawn_remote_band_stats(
                 source_id,
                 band,
                 decode_rev,
-                outcome: BandStatsOutcome::Cancelled,
+                outcome: BandStatsOutcome::DeferredFull,
             });
             (reject_wakeup)();
         });
@@ -277,10 +297,13 @@ impl BandStatsTracker {
         };
         let id = layer.id();
         let source = Arc::clone(asset.source());
+        if source.is_remote() && runtime.is_offline() {
+            return;
+        }
         let source_id = asset.source_id();
         let decode_rev = asset.meta().spec.decode_rev;
         let nodata_override = asset.nodata_override();
-        let remote_range = asset.remote_range().cloned();
+        let remote_prefetcher = asset.remote_prefetcher().cloned();
 
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.saturating_add(1);
@@ -318,9 +341,9 @@ impl BandStatsTracker {
         };
 
         if source.is_remote()
-            && let (Some(range_src), Some(net)) = (remote_range, runtime.net.clone())
+            && let (Some(prefetcher), Some(net)) = (remote_prefetcher, runtime.net())
         {
-            spawn_remote_band_stats(params, range_src, net);
+            spawn_remote_band_stats(params, prefetcher, net);
         } else if !submit_direct_band_stats(params) {
             layer.cancel_stats_job();
         }
@@ -356,6 +379,14 @@ impl BandStatsTracker {
                 BandStatsOutcome::Cancelled => {
                     if let Some(layer) = stack.get_mut(msg.layer_id)
                         && layer.has_single_source_rev(msg.source_id, msg.decode_rev)
+                        && layer.apply_band_stats_cancelled(msg.source_id, msg.band, msg.job_id)
+                    {
+                        changed = true;
+                    }
+                }
+                BandStatsOutcome::DeferredFull => {
+                    if let Some(layer) = stack.get_mut(msg.layer_id)
+                        && layer.has_single_source_rev(msg.source_id, msg.decode_rev)
                     {
                         let _ =
                             layer.apply_band_stats_cancelled(msg.source_id, msg.band, msg.job_id);
@@ -364,5 +395,354 @@ impl BandStatsTracker {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use veldmap_core::budget::MemoryBudget;
+    use veldmap_core::geo::{Frame, Projection};
+    use veldmap_core::sync::CancelToken;
+    use veldmap_core::tile::{BandKey, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec};
+    use veldmap_net::{NetConfig, NetContext};
+    use veldmap_raster::{
+        BandInfo, BandSample, BandStats, DecodeContext, DecodePool, DecodePoolConfig,
+        HISTOGRAM_BINS, LevelPlan, PyramidMeta, RasterDescription, RasterError, RasterSource,
+        SampleType, ServeMode, TileEmit, stream_spec_for_band,
+    };
+
+    use crate::gpu_tiles::PendingUploads;
+    use crate::layers::LayerInitOptions;
+    use crate::layers::runtime::OverlayRuntimeDeps;
+
+    use super::*;
+
+    struct StubRemoteScientificSource {
+        fp: SourceFingerprint,
+        src: SourceId,
+        desc: RasterDescription,
+    }
+
+    impl StubRemoteScientificSource {
+        fn new_arc() -> Arc<dyn RasterSource> {
+            let fp = SourceFingerprint::from_digest([0xAB; 32]);
+            let src = SourceId::from_stable_key("stub-remote-scientific-band-stats");
+            let desc = RasterDescription {
+                width: 256,
+                height: 256,
+                bands: vec![BandInfo {
+                    band_key: BandKey::Index(0),
+                    index: 0,
+                    name: Some("Band 1".to_owned()),
+                    units: None,
+                    pixel_format: PixelFormat::R32Float,
+                    sample_type: SampleType::F32,
+                    scale: 1.0,
+                    offset: 0.0,
+                    has_embedded_scale_offset: false,
+                    nodata: None,
+                    channels: 1,
+                    has_alpha: false,
+                }],
+                ties: Vec::new(),
+                placement: None,
+                geographic_crs: None,
+                vertical_datum: None,
+                vertical_units: None,
+                vertical_units_explicit: false,
+                binding_trouble: None,
+                levels: vec![LevelPlan {
+                    serve: ServeMode::Pointwise,
+                    estimated_peak_bytes: 1024,
+                    fits: true,
+                }],
+            };
+            Arc::new(Self { fp, src, desc })
+        }
+    }
+
+    impl RasterSource for StubRemoteScientificSource {
+        fn fingerprint(&self) -> SourceFingerprint {
+            self.fp
+        }
+
+        fn source_id(&self) -> SourceId {
+            self.src
+        }
+
+        fn description(&self) -> &RasterDescription {
+            &self.desc
+        }
+
+        fn is_remote(&self) -> bool {
+            true
+        }
+
+        fn default_stream_spec(&self) -> TileStreamSpec {
+            stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float)
+        }
+
+        fn pyramid_meta(&self, spec: TileStreamSpec) -> Result<PyramidMeta, RasterError> {
+            Ok(PyramidMeta {
+                source: self.src,
+                spec,
+                levels: self.desc.levels.clone(),
+            })
+        }
+
+        fn pass_peak_bytes(&self, _spec: TileStreamSpec) -> u64 {
+            1024
+        }
+
+        fn produce_pass(
+            &self,
+            _spec: TileStreamSpec,
+            _ctx: &DecodeContext<'_>,
+            _emit: TileEmit<'_>,
+        ) -> Result<(), RasterError> {
+            Ok(())
+        }
+
+        fn sample_band(
+            &self,
+            _spec: TileStreamSpec,
+            _px: u32,
+            _py: u32,
+            _ctx: &DecodeContext<'_>,
+        ) -> Result<BandSample, RasterError> {
+            Ok(BandSample::Unavailable)
+        }
+
+        fn band_stats(
+            &self,
+            _band: BandKey,
+            _ctx: &DecodeContext<'_>,
+        ) -> Result<Option<BandStats>, RasterError> {
+            Ok(Some(BandStats {
+                min: 10.0,
+                max: 200.0,
+                p2: 15.0,
+                p98: 195.0,
+                db_min: None,
+                db_max: None,
+                db_p2: None,
+                db_p98: None,
+                sample_count: 1024,
+                histogram: [0; HISTOGRAM_BINS],
+                db_histogram: [0; HISTOGRAM_BINS],
+            }))
+        }
+    }
+
+    fn test_scientific_layer(id: u64) -> (OverlayLayer, SourceId, u32) {
+        let source = StubRemoteScientificSource::new_arc();
+        let source_id = source.source_id();
+        let proj = Projection::from_epsg(32637).expect("UTM 37N");
+        let frame = Frame::from_pixel_affine(
+            proj,
+            [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_200_000.0],
+            256,
+            256,
+        )
+        .expect("valid frame");
+        let layer = OverlayLayer::from_source(
+            LayerId::from_raw_for_test(id),
+            PathBuf::from("/tmp/remote_sci.tif"),
+            source,
+            frame,
+            LayerInitOptions {
+                visible: true,
+                opacity: 1.0,
+                crs_override: None,
+                style: None,
+            },
+            id,
+        );
+        let decode_rev = layer
+            .single_asset()
+            .expect("single asset")
+            .meta()
+            .spec
+            .decode_rev;
+        (layer, source_id, decode_rev)
+    }
+
+    #[test]
+    fn cancelled_outcome_signals_change_for_rapid_toggle_reschedule_without_offline_spin() {
+        let (layer, source_id, decode_rev) = test_scientific_layer(1);
+        let layer_id = layer.id();
+        let mut stack = LayerStack::default();
+        stack.push(layer);
+
+        let mut tracker = BandStatsTracker::new();
+        let band = BandKey::Index(0);
+
+        // Simulate an in-flight remote job that was cancelled by a rapid
+        // Online -> Offline -> Online toggle whose Cancelled outcome arrives
+        // after `on_offline_mode_changed(false)` already ran.
+        stack
+            .get_mut(layer_id)
+            .expect("layer")
+            .begin_stats_job(1, CancelToken::new());
+        assert!(
+            stack
+                .get(layer_id)
+                .expect("layer")
+                .needs_band_stats()
+                .is_none()
+        );
+
+        tracker
+            .tx
+            .send(BandStatsMsg {
+                layer_id,
+                job_id: 1,
+                source_id,
+                band,
+                decode_rev,
+                outcome: BandStatsOutcome::Cancelled,
+            })
+            .expect("send cancelled");
+
+        assert!(
+            tracker.drain_into(&mut stack),
+            "Cancelled outcome resetting active Loading job must signal changed=true for reschedule"
+        );
+        assert_eq!(
+            stack.get(layer_id).expect("layer").needs_band_stats(),
+            Some(band),
+            "stats_state must reset to NotRequested"
+        );
+
+        // A stale/duplicate Cancelled message must NOT report changed=true.
+        tracker
+            .tx
+            .send(BandStatsMsg {
+                layer_id,
+                job_id: 1,
+                source_id,
+                band,
+                decode_rev,
+                outcome: BandStatsOutcome::Cancelled,
+            })
+            .expect("send stale cancelled");
+        assert!(
+            !tracker.drain_into(&mut stack),
+            "stale Cancelled outcome must not mark scene dirty"
+        );
+
+        // DeferredFull resets Loading -> NotRequested without setting changed=true
+        // immediately so queue-full retries wait for the backoff window.
+        stack
+            .get_mut(layer_id)
+            .expect("layer")
+            .begin_stats_job(2, CancelToken::new());
+        tracker
+            .tx
+            .send(BandStatsMsg {
+                layer_id,
+                job_id: 2,
+                source_id,
+                band,
+                decode_rev,
+                outcome: BandStatsOutcome::DeferredFull,
+            })
+            .expect("send deferred full");
+        assert!(
+            !tracker.drain_into(&mut stack),
+            "DeferredFull must wait for submit backoff instead of immediately marking dirty"
+        );
+        assert_eq!(
+            stack.get(layer_id).expect("layer").needs_band_stats(),
+            Some(band)
+        );
+
+        // Build runtime to verify:
+        // (1) while offline, `request_if_needed` does not resubmit (zero spin loop),
+        // (2) once online, `request_if_needed` submits and completes with Ready stats.
+        let budget = MemoryBudget::default();
+        let shutdown = CancelToken::new();
+        let pool_cfg = DecodePoolConfig {
+            worker_count: 1,
+            max_pending_jobs: 8,
+            max_pending_bytes: 1024 * 1024,
+        };
+        let fast_pool = DecodePool::spawn_named("test-stats-fast", pool_cfg, shutdown.clone());
+        let bulk_pool = DecodePool::spawn_named("test-stats-bulk", pool_cfg, shutdown.clone());
+        let remote_pool = DecodePool::spawn_named("test-stats-remote", pool_cfg, shutdown.clone());
+        let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+        let done_tx = pending.sender().expect("upload sender");
+        let wakeup: Wakeup = Arc::new(|| {});
+
+        let runtime = Arc::new(OverlayRuntime::new(OverlayRuntimeDeps {
+            budget,
+            disk_cache: None,
+            tile_writer: None,
+            net: None, // offline
+            fast_pool: fast_pool.handle(),
+            bulk_pool: bulk_pool.handle(),
+            remote_pool: remote_pool.handle(),
+            done_tx,
+            wakeup,
+            shutdown: shutdown.clone(),
+        }));
+        assert!(runtime.is_offline());
+
+        // Offline: request_if_needed skips remote source cleanly (no job, no spin).
+        tracker.request_if_needed(stack.get_mut(layer_id).expect("layer"), &runtime);
+        assert_eq!(
+            stack.get(layer_id).expect("layer").needs_band_stats(),
+            Some(band),
+            "offline remote request must stay NotRequested without spawning a job"
+        );
+        assert!(!tracker.drain_into(&mut stack));
+
+        // Online: attach NetContext, request_if_needed submits to remote_pool and succeeds.
+        let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
+        runtime.attach_net(Arc::clone(&net));
+        assert!(!runtime.is_offline());
+
+        tracker.request_if_needed(stack.get_mut(layer_id).expect("layer"), &runtime);
+        assert!(
+            stack
+                .get(layer_id)
+                .expect("layer")
+                .needs_band_stats()
+                .is_none(),
+            "online request must transition to Loading"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tracker.drain_into(&mut stack) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for rescheduled band_stats Ready completion"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stats = stack
+            .get(layer_id)
+            .expect("layer")
+            .style()
+            .scientific()
+            .stats()
+            .expect("band stats ready after reschedule");
+        assert_eq!(stats.min, 10.0);
+        assert_eq!(stats.max, 200.0);
+
+        shutdown.cancel();
+        pending.close();
+        drop(runtime);
+        remote_pool.shutdown();
+        bulk_pool.shutdown();
+        fast_pool.shutdown();
+        let Ok(net) = Arc::try_unwrap(net) else {
+            panic!("net should have no remaining references");
+        };
+        net.shutdown();
     }
 }

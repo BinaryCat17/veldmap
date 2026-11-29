@@ -37,9 +37,9 @@ use crate::RasterError;
 use crate::pipeline::{
     BandSample, BandStats, ByteRange, ChunkCachePolicy, DEFAULT_COALESCE_GAP_BYTES,
     DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC, DecodeContext, DirectRead,
-    DisplayMapping, Grid, PixelRect, PyramidMeta, RasterDescription, RasterSource, RegionChunk,
-    RegionChunkPlan, SampleType, TileEmit, coalesce_byte_ranges, direct, pass, plan_direct,
-    resolve_chunked_pyramid_plan, stream_spec_for_band,
+    DisplayMapping, Grid, PixelRect, PrefetchPlan, PyramidMeta, RasterDescription, RasterSource,
+    RegionChunk, RegionChunkPlan, SampleType, TileEmit, coalesce_byte_ranges, direct, pass,
+    plan_direct, resolve_chunked_pyramid_plan, stream_spec_for_band,
 };
 
 use chunk_reader::{ChunkReadMode, TiffChunkReader};
@@ -248,13 +248,13 @@ impl RasterSource for TiffSource {
         needs_display_stretch(self.base_ifd()) && !self.stretch.is_ready(nodata.cache_key())
     }
 
-    fn plan_pointwise_byte_ranges(
+    fn plan_pointwise_prefetch(
         &self,
         spec: TileStreamSpec,
         level: u8,
         wants: &[(u32, u32)],
         budget: &MemoryBudget,
-    ) -> Result<Vec<ByteRange>, RasterError> {
+    ) -> Result<PrefetchPlan, RasterError> {
         self.validate_stream_spec(spec)?;
         let plan = plan_direct(
             &self.grid,
@@ -268,40 +268,43 @@ impl RasterSource for TiffSource {
         let ifd = find_ifd(&self.ifds, plan.image())?;
         let planes = planes_for_stream(ifd, spec)?;
         let indices = plan.unique_chunk_indices();
-        self.collect_validated_spans(ifd, &planes, &indices)
+        Ok(PrefetchPlan::from_byte_ranges(
+            self.collect_validated_spans(ifd, &planes, &indices)?,
+        ))
     }
 
-    fn plan_stretch_byte_ranges(
-        &self,
-        nodata: NodataOverride,
-    ) -> Result<Vec<ByteRange>, RasterError> {
+    fn plan_stretch_prefetch(&self, nodata: NodataOverride) -> Result<PrefetchPlan, RasterError> {
         if self.stretch.is_ready(nodata.cache_key()) || !needs_display_stretch(self.base_ifd()) {
-            return Ok(Vec::new());
+            return Ok(PrefetchPlan::None);
         }
         let ifd = self.stats_ifd_ref();
         let picks = pick_sample_chunks(ifd.chunks_per_plane);
-        self.collect_validated_spans(ifd, stretch_planes(ifd), &picks)
+        Ok(PrefetchPlan::from_byte_ranges(
+            self.collect_validated_spans(ifd, stretch_planes(ifd), &picks)?,
+        ))
     }
 
-    fn plan_band_stats_byte_ranges(
+    fn plan_band_stats_prefetch(
         &self,
         band: BandKey,
         nodata: NodataOverride,
-    ) -> Result<Vec<ByteRange>, RasterError> {
+    ) -> Result<PrefetchPlan, RasterError> {
         let BandKey::Index(b) = band else {
-            return Ok(Vec::new());
+            return Ok(PrefetchPlan::None);
         };
         if self.band_stats.is_ready(b, nodata.cache_key()) {
-            return Ok(Vec::new());
+            return Ok(PrefetchPlan::None);
         }
         let ifd = self.stats_ifd_ref();
         let band_idx = usize::from(b);
         if band_idx >= usize::from(ifd.samples_per_pixel) {
-            return Ok(Vec::new());
+            return Ok(PrefetchPlan::None);
         }
         let picks = pick_sample_chunks(ifd.chunks_per_plane);
         let plane = ifd.band_plane(band_idx);
-        self.collect_validated_spans(ifd, &[plane], &picks)
+        Ok(PrefetchPlan::from_byte_ranges(
+            self.collect_validated_spans(ifd, &[plane], &picks)?,
+        ))
     }
 
     fn default_stream_spec(&self) -> TileStreamSpec {

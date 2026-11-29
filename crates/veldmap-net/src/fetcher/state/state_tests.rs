@@ -116,7 +116,8 @@ fn active_root_stays_pinned_across_reconcile_and_backoff_expiry() {
             retry_disk: true,
         },
     );
-    let planned = st.plan_dispatch(4, &CancelToken::new(), now, |_| Ok(()));
+    let cancel = CancelToken::new();
+    let planned = st.plan_dispatch(4, &cancel, &cancel, false, now, |_| Ok(()));
     assert!(planned.disk_tasks.is_empty());
     assert!(planned.http_tasks.is_empty());
     assert_eq!(planned.earliest_wakeup, Some(backoff_until));
@@ -243,7 +244,8 @@ fn reconcile_without_disk_cache_routes_eligible_keys_directly_to_http() {
     let now = Instant::now();
     st.reconcile_wanted(&wanted, &|_| false, now);
 
-    let planned = st.plan_dispatch(4, &CancelToken::new(), now, |_| {
+    let cancel = CancelToken::new();
+    let planned = st.plan_dispatch(4, &cancel, &cancel, false, now, |_| {
         Err::<(), _>(PermitDenied::Saturated)
     });
     assert!(planned.disk_tasks.is_empty());
@@ -280,7 +282,7 @@ fn plan_dispatch_carries_quad_id_and_defers_cooled_down_hosts() {
     let mut disk_st = PipelineState::new(true);
     disk_st.set_active_spec(Some(spec.clone()));
     disk_st.reconcile_wanted(&HashSet::from([k0, k1]), &|_| false, now);
-    let disk_batch = disk_st.plan_dispatch(1, &shutdown, now, |_| Ok(()));
+    let disk_batch = disk_st.plan_dispatch(1, &shutdown, &shutdown, true, now, |_| Ok(()));
     assert_eq!(disk_batch.disk_tasks.len(), 1);
     assert_eq!(disk_batch.disk_tasks[0].target.key, k0);
     assert_eq!(disk_batch.disk_tasks[0].target.id, id0);
@@ -291,9 +293,14 @@ fn plan_dispatch_carries_quad_id_and_defers_cooled_down_hosts() {
     let mut http_st = PipelineState::new(false);
     http_st.set_active_spec(Some(spec.clone()));
     http_st.reconcile_wanted(&HashSet::from([k1]), &|_| false, now);
+    // Offline mode suppresses HTTP dispatch while preserving pending HTTP queue.
+    let offline_batch = http_st.plan_dispatch(4, &shutdown, &shutdown, true, now, |_| Ok(()));
+    assert!(offline_batch.http_tasks.is_empty());
+    assert!(http_st.pending.contains_http(&k1));
+
     let cooldown_until = now + Duration::from_secs(10);
     let blocked_host = spec.host_for(id1).to_owned();
-    let deferred = http_st.plan_dispatch(4, &shutdown, now, |host| {
+    let deferred = http_st.plan_dispatch(4, &shutdown, &shutdown, false, now, |host| {
         if host == blocked_host {
             Err(PermitDenied::Cooldown(cooldown_until))
         } else {
@@ -306,7 +313,8 @@ fn plan_dispatch_carries_quad_id_and_defers_cooled_down_hosts() {
     assert!(http_st.pending.contains_http(&k1));
 
     // After cooldown expires, HTTP task is planned with exact QuadTileId and in_flight entry.
-    let http_batch = http_st.plan_dispatch(4, &shutdown, cooldown_until, |_| Ok(42u8));
+    let http_batch =
+        http_st.plan_dispatch(4, &shutdown, &shutdown, false, cooldown_until, |_| Ok(42u8));
     assert_eq!(http_batch.http_tasks.len(), 1);
     assert_eq!(http_batch.http_tasks[0].target.key, k1);
     assert_eq!(http_batch.http_tasks[0].target.id, id1);

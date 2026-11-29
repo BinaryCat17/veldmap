@@ -67,7 +67,7 @@ mod ui;
 mod vectors;
 mod worker;
 
-pub use app::{AppError, VeldmapApp};
+pub use app::{AppError, CliOutcome, StartupOptions, VeldmapApp, parse_cli_args};
 #[cfg(any(test, feature = "test-support"))]
 pub use basemap::policy as basemap_policy;
 #[cfg(any(test, feature = "test-support"))]

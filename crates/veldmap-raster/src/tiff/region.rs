@@ -12,8 +12,8 @@ use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
 
 use crate::RasterError;
 use crate::pipeline::{
-    ByteRange, ChunkCachePolicy, ChunkKey, Chunked as _, DecodeContext, PixelRect, RegionChunk,
-    RegionChunkPlan, RegionChunkValues, SampleType, chunk_working_bytes,
+    ByteRange, ChunkCachePolicy, ChunkKey, Chunked as _, DecodeContext, PixelRect, PrefetchPlan,
+    RegionChunk, RegionChunkPlan, RegionChunkValues, SampleType, chunk_working_bytes,
 };
 
 use super::chunk_convert::{convert_categorical_chunk_to_u16, for_each_band_sample_f64};
@@ -80,7 +80,7 @@ pub(super) fn plan_tiff_region_chunks(
             plans.push(RegionChunkPlan {
                 chunk_index,
                 rect: chunk_rect,
-                byte_ranges,
+                prefetch: PrefetchPlan::from_byte_ranges(byte_ranges),
             });
         }
     }

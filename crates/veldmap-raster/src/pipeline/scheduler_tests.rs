@@ -401,3 +401,70 @@ fn ladder_unfitting_levels_and_pass_only_recovery_respect_budget_fits() {
             .is_none()
     );
 }
+
+#[test]
+fn offline_deferred_pointwise_and_pass_suppress_without_permanent_failure_and_resume_on_clear() {
+    let root_cancel = CancelToken::new();
+    let mut sched = TileScheduler::new();
+
+    // Pointwise offline deferral: suppresses immediate re-admission while
+    // offline, never burns retry count or marks permanent, and resumes on clear.
+    let pw_meta = sample_meta(SourceId::new(41), 2, 2);
+    let k0 = pw_meta.tile_key(0, 0, 0);
+    let k_perm = pw_meta.tile_key(0, 1, 0);
+
+    // Permanently fail `k_perm` first to verify offline deferral/clear never
+    // resurrects genuinely permanent failures.
+    let perm_admit = sched.admit_pointwise(&pw_meta, 0, &[k_perm], |_| false, &root_cancel);
+    assert_eq!(perm_admit.len(), 1);
+    assert_eq!(
+        sched.on_pointwise_failed(&k_perm, perm_admit[0].job_id, true),
+        Some(TileFailureOutcome::TerminalFailed)
+    );
+    assert!(sched.is_terminal_failed(&k_perm));
+
+    // Repeated offline deferral cycles must never promote `k0` to Permanent.
+    for _ in 0..4 {
+        let admitted = sched.admit_pointwise(&pw_meta, 0, &[k0, k_perm], |_| false, &root_cancel);
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].key, k0);
+        assert!(sched.on_pointwise_offline(&k0, admitted[0].job_id));
+        assert!(
+            sched.is_pointwise_suppressed(&k0),
+            "offline-deferred tile must suppress busy-loop re-admission"
+        );
+        assert!(
+            !sched.is_terminal_failed(&k0),
+            "offline-deferred tile must not be marked terminally failed"
+        );
+        assert!(
+            sched
+                .admit_pointwise(&pw_meta, 0, &[k0], |_| false, &root_cancel)
+                .is_empty()
+        );
+        assert!(sched.clear_offline_deferred());
+        assert!(!sched.is_pointwise_suppressed(&k0));
+        assert!(
+            sched.is_terminal_failed(&k_perm),
+            "clear_offline_deferred must preserve real permanent failures"
+        );
+    }
+
+    // Pass offline deferral: pauses unarrived tiles cleanly and resumes on clear.
+    let pass_meta = sample_meta(SourceId::new(42), 0, 2);
+    let p_key = pass_meta.tile_key(1, 0, 0);
+    let p1 = sched
+        .admit_pass(&pass_meta, 1, &[p_key], |_| false, &root_cancel)
+        .expect("admit pass");
+    assert!(sched.finish_pass_offline(pass_meta.stream_key(), p1.pass_id));
+    assert!(
+        sched
+            .admit_pass(&pass_meta, 1, &[p_key], |_| false, &root_cancel)
+            .is_none()
+    );
+    assert!(sched.clear_offline_deferred());
+    let p2 = sched
+        .admit_pass(&pass_meta, 1, &[p_key], |_| false, &root_cancel)
+        .expect("pass resumes after clear_offline_deferred");
+    assert_eq!(p2.tiles, vec![p_key]);
+}

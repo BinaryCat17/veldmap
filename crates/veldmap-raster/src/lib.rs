@@ -12,6 +12,8 @@
 //! - `basemap` — Bundled NASA Blue Marble tiling, map-tile decoding, and
 //!   harmonic polar-rim synthesis.
 //! - `color` — sRGB/linear conversion helpers.
+//! - `container` — Extensible [`FormatRegistry`] and multi-file [`DatasetContainer`]
+//!   yielding semantic [`BandMeta`] descriptors.
 //! - `image_codec` — PNG/JPEG magic probes, hardened decoders, RGB8/RGBA8
 //!   conversion helpers, and bounded RGBA8 PNG encoding (`encode_png_rgba8`).
 //! - `mipmap` — CPU linear-light RGBA8 and NaN-skipping `R32Float` mipmaps.
@@ -37,6 +39,7 @@ use veldmap_core::tile::TileScheme;
 mod adapters;
 mod basemap;
 mod color;
+mod container;
 mod image_codec;
 mod mipmap;
 mod open;
@@ -52,6 +55,10 @@ pub use basemap::{
     BundledBasemap, BundledBasemapConfig, POLAR_RIM_BINS, PolarRimPyramid,
     decode_map_tile_with_mipmaps, extract_srgb_rim_row, render_harmonic_polar_cap_with_mipmaps,
 };
+pub use container::{
+    BandMeta, ByteFormatOpener, DatasetContainer, FormatRegistry, ObjectStoreBandEntry,
+    ObjectStoreContainer, SingleRasterContainer, StoreFormatOpener,
+};
 pub use image_codec::encode_png_rgba8;
 #[cfg(any(test, feature = "test-support"))]
 pub use image_codec::{has_jpeg_magic, has_png_magic};
@@ -63,10 +70,11 @@ pub use pipeline::{
     AdmittedPass, AdmittedTile, BandInfo, BandSample, BandStats, ByteRange, ChunkCachePolicy,
     DEFAULT_COALESCE_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC,
     DecodeContext, EmittedTile, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS, LevelPlan,
-    PixelRect, PlacementCrs, PyramidMeta, RasterDescription, RasterSource, RegionChunk,
-    RegionChunkPlan, RegionChunkValues, SampleType, ServeMode, SharedChunkCache, TileEmit,
-    TileFailureOutcome, TileScheduler, aligned_block_footprint_bytes, batch_region_chunk_plans,
-    coalesce_byte_ranges, collect_batch_byte_ranges, frame_from_description_with_override,
+    PixelRect, PlacementCrs, PrefetchPlan, PyramidMeta, RasterDescription, RasterSource,
+    RegionChunk, RegionChunkPlan, RegionChunkValues, SampleType, ServeMode, SharedChunkCache,
+    TileEmit, TileFailureOutcome, TileScheduler, aligned_block_footprint_bytes,
+    batch_region_chunk_plans, coalesce_byte_ranges, collect_batch_prefetch_plan,
+    frame_from_description_with_override, prefetch_plan_footprint_bytes,
     relief_stream_spec_for_band, stream_spec_for_band,
 };
 #[cfg(any(test, feature = "test-support"))]

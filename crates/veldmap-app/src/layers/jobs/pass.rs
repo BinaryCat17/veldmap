@@ -57,6 +57,16 @@ impl PassFlightGuard {
         }
     }
 
+    fn finish_offline(mut self) {
+        self.finished = true;
+        if self
+            .runtime
+            .finish_pass_offline(self.stream_key, self.pass_id)
+        {
+            self.runtime.request_reschedule();
+        }
+    }
+
     fn abort(mut self) {
         self.finished = true;
         self.cleanup_aborted();
@@ -225,6 +235,7 @@ fn run_pass_job(spec: PassJobSpec, guard: PassFlightGuard) {
     match run_source_pass(&spec, &already_hit) {
         Ok(()) => guard.finish(true),
         Err(err) if err.is_cancelled() => guard.abort(),
+        Err(RasterError::Io(ref io_err)) if io_err.is_offline() => guard.finish_offline(),
         Err(err) => {
             tracing::warn!(
                 source = ?spec.meta.source,

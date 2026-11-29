@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex};
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 use veldmap_net::{
-    HttpRangeConfig, HttpRangeSource, NetContext, RangeOpenError, StacClient, StacItemFlightCache,
-    is_valid_http_endpoint, same_http_origin, sanitize_url_for_display,
-    sanitize_url_for_persistence, url_has_presigned_query,
+    NetContext, RangeOpenError, StacClient, StacItemFlightCache, is_valid_http_endpoint,
+    same_http_origin, sanitize_url_for_display, sanitize_url_for_persistence,
+    url_has_presigned_query,
 };
 use veldmap_raster::{DecodeJob, DecodeJobKey, DecodePoolHandle, ExternalBandMeta, RasterSource};
 
 use super::super::asset::{RemoteAssetMeta, StacCogAuthMode};
 use super::super::opener::{open_local_raster, open_remote_cog_source};
+use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
 use super::super::{CrsOverride, StacItemRefreshPolicy};
 
@@ -141,7 +142,7 @@ pub(in crate::layers) fn build_remote_asset_meta(
 }
 
 /// Validate a refreshed STAC asset `href` against the persisted canonical URL
-/// and `policy` before retrying `HttpRangeSource::open_async`.
+/// and `policy` before retrying `RemotePrefetcher::open_http_range_async`.
 ///
 /// Enforces:
 /// - valid `http(s)://` URL,
@@ -202,12 +203,12 @@ pub(super) struct RemoteAssetOpenSpec {
 }
 
 /// Perform a single origin-fenced STAC item refresh and open a fresh
-/// [`HttpRangeSource`] for the refreshed asset href.
-pub(in crate::layers) async fn fetch_refreshed_range_source(
+/// [`RemotePrefetcher`] for the refreshed asset href.
+pub(in crate::layers) async fn fetch_refreshed_prefetcher(
     net: &Arc<NetContext>,
     ref_ctx: &RemoteRefreshContext,
     cancel: &CancelToken,
-) -> Result<HttpRangeSource, Result<RangeOpenError, String>> {
+) -> Result<RemotePrefetcher, Result<RangeOpenError, String>> {
     if cancel.is_cancelled() {
         return Err(Ok(RangeOpenError::Cancelled));
     }
@@ -248,31 +249,24 @@ pub(in crate::layers) async fn fetch_refreshed_range_source(
         Err(reason) => return Err(Err(format!("STAC item refresh rejected: {reason}"))),
     };
 
-    let retry_cfg = HttpRangeConfig {
-        extra_headers: refreshed_headers,
-        ..HttpRangeConfig::default()
-    };
-    HttpRangeSource::open_async(Arc::clone(net), &refreshed_url, retry_cfg, cancel)
+    RemotePrefetcher::open_http_range_async(net, &refreshed_url, refreshed_headers, cancel)
         .await
         .map_err(Ok)
 }
 
-pub(in crate::layers) async fn open_range_with_optional_refresh(
+pub(in crate::layers) async fn open_prefetcher_with_optional_refresh(
     net: &Arc<NetContext>,
     url: &str,
     extra_headers: Vec<(String, String)>,
     refresh: Option<RemoteRefreshContext>,
     cancel: &CancelToken,
-) -> Result<HttpRangeSource, Result<RangeOpenError, String>> {
-    let cfg = HttpRangeConfig {
-        extra_headers,
-        ..HttpRangeConfig::default()
-    };
-    let first_err = match HttpRangeSource::open_async(Arc::clone(net), url, cfg, cancel).await {
-        Ok(src) => return Ok(src),
-        Err(err) if err.is_cancelled() => return Err(Ok(err)),
-        Err(err) => err,
-    };
+) -> Result<RemotePrefetcher, Result<RangeOpenError, String>> {
+    let first_err =
+        match RemotePrefetcher::open_http_range_async(net, url, extra_headers, cancel).await {
+            Ok(src) => return Ok(src),
+            Err(err) if err.is_cancelled() => return Err(Ok(err)),
+            Err(err) => err,
+        };
 
     let is_auth_expired = matches!(
         first_err,
@@ -285,7 +279,7 @@ pub(in crate::layers) async fn open_range_with_optional_refresh(
         return Err(Ok(first_err));
     };
 
-    fetch_refreshed_range_source(net, &ref_ctx, cancel)
+    fetch_refreshed_prefetcher(net, &ref_ctx, cancel)
         .await
         .map_err(|err| match err {
             Ok(open_err) => Ok(open_err),
@@ -297,7 +291,7 @@ pub(in crate::layers) async fn open_range_with_optional_refresh(
 /// invoking `on_done` exactly once (unless `cancel` is already triggered).
 pub(super) fn spawn_remote_asset_open<F>(spec: RemoteAssetOpenSpec, on_done: F)
 where
-    F: FnOnce(Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String>) + Send + 'static,
+    F: FnOnce(Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String>) + Send + 'static,
 {
     let RemoteAssetOpenSpec {
         net,
@@ -312,21 +306,26 @@ where
     let guard = OpenCallbackGuard::new(on_done, &cancel, "remote COG open interrupted or evicted");
     let handle = net.handle().clone();
     handle.spawn(async move {
-        let range_source =
-            match open_range_with_optional_refresh(&net, &url, extra_headers, refresh, &cancel)
-                .await
-            {
-                Ok(src) => src,
-                Err(Ok(err)) if err.is_cancelled() => return,
-                Err(Ok(err)) => {
-                    guard.resolve(Err(err.to_string()));
-                    return;
-                }
-                Err(Err(msg)) => {
-                    guard.resolve(Err(msg));
-                    return;
-                }
-            };
+        let prefetcher = match open_prefetcher_with_optional_refresh(
+            &net,
+            &url,
+            extra_headers,
+            refresh,
+            &cancel,
+        )
+        .await
+        {
+            Ok(src) => src,
+            Err(Ok(err)) if err.is_cancelled() => return,
+            Err(Ok(err)) => {
+                guard.resolve(Err(err.to_string()));
+                return;
+            }
+            Err(Err(msg)) => {
+                guard.resolve(Err(msg));
+                return;
+            }
+        };
         if cancel.is_cancelled() {
             return;
         }
@@ -339,14 +338,9 @@ where
             open_id,
             "remote I/O pool is busy or shutting down",
             move || {
-                open_remote_cog_source(
-                    range_source.clone(),
-                    &external_bands,
-                    &job_rt.budget,
-                    &job_cancel,
-                )
-                .map(|(source, frame)| (range_source, source, frame))
-                .map_err(|e| e.message)
+                open_remote_cog_source(&prefetcher, &external_bands, &job_rt.budget, &job_cancel)
+                    .map(|(source, frame)| (prefetcher, source, frame))
+                    .map_err(|e| e.message)
             },
         );
     });

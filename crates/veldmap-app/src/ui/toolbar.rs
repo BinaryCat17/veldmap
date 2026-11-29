@@ -46,6 +46,7 @@ pub(crate) enum ToolbarAction {
     FocusLocation(ParsedLocation),
     Basemap(BasemapUiAction),
     SetGraticule(bool),
+    SetOfflineMode(bool),
 }
 
 /// Read-only inputs rendered by the top workstation toolbar.
@@ -54,6 +55,8 @@ pub(crate) struct ToolbarInputs<'a> {
     pub(crate) active_basemap: BasemapSelection,
     pub(crate) custom_xyz_configured: bool,
     pub(crate) show_graticule: bool,
+    pub(crate) offline_mode: bool,
+    pub(crate) offline_locked: bool,
     pub(crate) basemap_status: &'a BasemapStatusSnapshot,
     pub(crate) adapter_label: &'a str,
     pub(crate) layer_count: usize,
@@ -348,6 +351,25 @@ pub(crate) fn show_top_toolbar(
                 .into_iter()
                 .map(ToolbarAction::Basemap),
             );
+
+            ui.separator();
+            if inputs.offline_locked {
+                ui.add_enabled(
+                    false,
+                    egui::Button::selectable(true, "Offline (locked)"),
+                )
+                .on_disabled_hover_text(
+                    "Launched in air-gap offline mode (--offline / VELDMAP_OFFLINE=1); networking is disabled.",
+                );
+            } else if ui
+                .selectable_label(inputs.offline_mode, "Offline")
+                .on_hover_text(
+                    "Toggle Offline Mode (blocks outgoing HTTP fetches while serving warm SQLite caches)",
+                )
+                .clicked()
+            {
+                actions.push(ToolbarAction::SetOfflineMode(!inputs.offline_mode));
+            }
 
             ui.separator();
             let mut show_graticule = inputs.show_graticule;

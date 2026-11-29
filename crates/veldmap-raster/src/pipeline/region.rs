@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use super::source::{ByteRange, DEFAULT_COALESCE_MAX_SPAN_BYTES, coalesce_byte_ranges};
+use super::source::{ByteRange, DEFAULT_COALESCE_MAX_SPAN_BYTES, PrefetchPlan};
 
 /// Pixel-space rectangle `[x0, x0 + width) x [y0, y0 + height)` on the base
 /// (level-0) raster grid.
@@ -89,12 +89,12 @@ pub enum ChunkCachePolicy {
 }
 
 /// Planned base-IFD chunk intersecting a requested [`PixelRect`], together with
-/// its validated raw byte ranges for optional remote COG batch prefetching.
+/// its opaque [`PrefetchPlan`] for optional remote batch prefetching.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionChunkPlan {
     pub chunk_index: u32,
     pub rect: PixelRect,
-    pub byte_ranges: Vec<ByteRange>,
+    pub prefetch: PrefetchPlan,
 }
 
 /// Typed base-IFD sample payload returned by
@@ -186,7 +186,7 @@ fn insert_aligned_blocks(ranges: &[ByteRange], block_size: u64, blocks: &mut Has
 
 /// Conservative aligned-block byte footprint upper bound of `ranges` under a
 /// fixed `block_size` (e.g. `veldmap_net::RANGE_BLOCK_SIZE = 64 KiB`), bounding
-/// `HttpRangeSource::prefetch_ranges_async` budget accounting.
+/// remote prefetch budget accounting.
 pub fn aligned_block_footprint_bytes(ranges: &[ByteRange], block_size: usize) -> usize {
     let blk = (block_size as u64).max(1);
     let mut blocks = HashSet::new();
@@ -194,13 +194,32 @@ pub fn aligned_block_footprint_bytes(ranges: &[ByteRange], block_size: usize) ->
     blocks.len().saturating_mul(blk as usize)
 }
 
+/// Conservative aligned-block byte footprint upper bound of a [`PrefetchPlan`]
+/// under `block_size` (exact unique aligned blocks for [`PrefetchPlan::ByteRanges`],
+/// unique key count × `block_size` for [`PrefetchPlan::ObjectKeys`], and `0` for
+/// [`PrefetchPlan::None`]).
+pub fn prefetch_plan_footprint_bytes(plan: &PrefetchPlan, block_size: usize) -> usize {
+    match plan {
+        PrefetchPlan::None => 0,
+        PrefetchPlan::ByteRanges(ranges) => aligned_block_footprint_bytes(ranges, block_size),
+        PrefetchPlan::ObjectKeys(keys) => {
+            let unique: HashSet<&str> = keys
+                .iter()
+                .map(String::as_str)
+                .filter(|k| !k.is_empty())
+                .collect();
+            unique.len().saturating_mul(block_size.max(1))
+        }
+    }
+}
+
 /// Partition `plans` into contiguous batches whose combined unique aligned
 /// `block_size`-byte footprint stays `<= max_batch_bytes` (always advancing at
 /// least 1 chunk per batch so progress is guaranteed).
 ///
-/// Callers targeting remote COGs should pass `max_batch_bytes = cap / 2` (half
-/// of `NetContext::prefetch_budget_cap_bytes()`) so region scans never hit
-/// `PrefetchBudget` `InvalidInput` rejections or starve live viewport tiles.
+/// Callers targeting remote sources should pass `max_batch_bytes = cap / 2`
+/// (half of `NetContext::prefetch_budget_cap_bytes()`) so region scans never
+/// hit `PrefetchBudget` `InvalidInput` rejections or starve live viewport tiles.
 pub fn batch_region_chunk_plans(
     plans: &[RegionChunkPlan],
     max_batch_bytes: usize,
@@ -216,38 +235,72 @@ pub fn batch_region_chunk_plans(
     let mut start = 0usize;
     while start < plans.len() {
         let mut batch_blocks = HashSet::new();
-        insert_aligned_blocks(&plans[start].byte_ranges, blk, &mut batch_blocks);
+        let mut batch_keys: HashSet<&str> = HashSet::new();
+        match &plans[start].prefetch {
+            PrefetchPlan::None => {}
+            PrefetchPlan::ByteRanges(ranges) => {
+                insert_aligned_blocks(ranges, blk, &mut batch_blocks);
+            }
+            PrefetchPlan::ObjectKeys(keys) => {
+                for k in keys.iter().filter(|k| !k.is_empty()) {
+                    batch_keys.insert(k.as_str());
+                }
+            }
+        }
         let mut end = start + 1;
         while end < plans.len() {
-            let mut probe = Vec::new();
+            let mut probe_blocks = Vec::new();
+            let mut probe_keys: Vec<&str> = Vec::new();
             let mut exceeded = false;
-            for r in &plans[end].byte_ranges {
-                if r.len == 0 {
-                    continue;
+            match &plans[end].prefetch {
+                PrefetchPlan::None => {}
+                PrefetchPlan::ByteRanges(ranges) => {
+                    for r in ranges {
+                        if r.len == 0 {
+                            continue;
+                        }
+                        let first = r.offset / blk;
+                        let last = r.offset.saturating_add(r.len - 1) / blk;
+                        let span_blocks = last.saturating_sub(first).saturating_add(1);
+                        if span_blocks > max_blocks as u64 {
+                            exceeded = true;
+                            break;
+                        }
+                        for b in first..=last {
+                            if !batch_blocks.contains(&b) {
+                                probe_blocks.push(b);
+                            }
+                        }
+                    }
                 }
-                let first = r.offset / blk;
-                let last = r.offset.saturating_add(r.len - 1) / blk;
-                let span_blocks = last.saturating_sub(first).saturating_add(1);
-                if span_blocks > max_blocks as u64 {
-                    exceeded = true;
-                    break;
-                }
-                for b in first..=last {
-                    if !batch_blocks.contains(&b) {
-                        probe.push(b);
+                PrefetchPlan::ObjectKeys(keys) => {
+                    for k in keys.iter().filter(|k| !k.is_empty()) {
+                        if !batch_keys.contains(k.as_str()) {
+                            probe_keys.push(k.as_str());
+                        }
                     }
                 }
             }
             if exceeded {
                 break;
             }
-            probe.sort_unstable();
-            probe.dedup();
-            if batch_blocks.len().saturating_add(probe.len()) > max_blocks {
+            probe_blocks.sort_unstable();
+            probe_blocks.dedup();
+            probe_keys.sort_unstable();
+            probe_keys.dedup();
+            let next_units = batch_blocks
+                .len()
+                .saturating_add(batch_keys.len())
+                .saturating_add(probe_blocks.len())
+                .saturating_add(probe_keys.len());
+            if next_units > max_blocks {
                 break;
             }
-            for b in probe {
+            for b in probe_blocks {
                 batch_blocks.insert(b);
+            }
+            for k in probe_keys {
+                batch_keys.insert(k);
             }
             end += 1;
         }
@@ -257,20 +310,19 @@ pub fn batch_region_chunk_plans(
     batches
 }
 
-/// Collect and coalesce overlapping or strictly adjacent [`ByteRange`]s across
-/// `plans[batch_range]` (`gap = 0`) so the aligned block footprint matches
-/// [`batch_region_chunk_plans`] exactly and never pins intervening gap blocks
-/// past `PrefetchBudget` (HTTP fetch gap-bridging still happens inside
-/// `HttpRangeSource::prefetch_ranges_async`).
-pub fn collect_batch_byte_ranges(
+/// Collect and coalesce [`PrefetchPlan`] entries across `plans[batch_range]`
+/// (`gap = 0` for byte ranges, sorted/deduped for object keys) so the aligned
+/// footprint matches [`batch_region_chunk_plans`] without pinning intervening
+/// gap blocks past `PrefetchBudget`.
+pub fn collect_batch_prefetch_plan(
     plans: &[RegionChunkPlan],
     batch_range: Range<usize>,
-) -> Vec<ByteRange> {
-    let mut out = Vec::new();
+) -> PrefetchPlan {
+    let mut out = PrefetchPlan::None;
     for plan in &plans[batch_range] {
-        out.extend_from_slice(&plan.byte_ranges);
+        out.extend(plan.prefetch.clone());
     }
-    coalesce_byte_ranges(&mut out, 0, DEFAULT_COALESCE_MAX_SPAN_BYTES);
+    out.coalesce(0, DEFAULT_COALESCE_MAX_SPAN_BYTES);
     out
 }
 
@@ -285,26 +337,26 @@ mod tests {
             RegionChunkPlan {
                 chunk_index: 0,
                 rect: PixelRect::new(0, 0, 256, 256),
-                byte_ranges: vec![ByteRange {
+                prefetch: PrefetchPlan::ByteRanges(vec![ByteRange {
                     offset: 0,
                     len: 100 * 1024, // 2 blocks
-                }],
+                }]),
             },
             RegionChunkPlan {
                 chunk_index: 1,
                 rect: PixelRect::new(256, 0, 256, 256),
-                byte_ranges: vec![ByteRange {
+                prefetch: PrefetchPlan::ByteRanges(vec![ByteRange {
                     offset: 100 * 1024, // shares block 1, adds block 2 (total 3 blocks)
                     len: 60 * 1024,
-                }],
+                }]),
             },
             RegionChunkPlan {
                 chunk_index: 2,
                 rect: PixelRect::new(512, 0, 256, 256),
-                byte_ranges: vec![ByteRange {
+                prefetch: PrefetchPlan::ByteRanges(vec![ByteRange {
                     offset: 300 * 1024, // blocks 4..=6 (3 new blocks -> exceeds 4-block cap)
                     len: 140 * 1024,
-                }],
+                }]),
             },
         ];
 
@@ -315,5 +367,32 @@ mod tests {
         // Even if cap is smaller than a single chunk, batching still makes forward progress.
         let tiny_batches = batch_region_chunk_plans(&plans, blk, blk);
         assert_eq!(tiny_batches, vec![0..1, 1..2, 2..3]);
+
+        // ObjectKeys batching deduplicates shared keys and enforces cap.
+        let obj_plans = vec![
+            RegionChunkPlan {
+                chunk_index: 0,
+                rect: PixelRect::new(0, 0, 256, 256),
+                prefetch: PrefetchPlan::ObjectKeys(vec!["c/0/0".to_owned(), "c/0/1".to_owned()]),
+            },
+            RegionChunkPlan {
+                chunk_index: 1,
+                rect: PixelRect::new(256, 0, 256, 256),
+                prefetch: PrefetchPlan::ObjectKeys(vec!["c/0/1".to_owned()]),
+            },
+            RegionChunkPlan {
+                chunk_index: 2,
+                rect: PixelRect::new(512, 0, 256, 256),
+                prefetch: PrefetchPlan::ObjectKeys(vec!["c/0/2".to_owned()]),
+            },
+        ];
+        assert_eq!(
+            batch_region_chunk_plans(&obj_plans, 2 * blk, blk),
+            vec![0..2, 2..3]
+        );
+        assert_eq!(
+            collect_batch_prefetch_plan(&obj_plans, 0..2),
+            PrefetchPlan::ObjectKeys(vec!["c/0/0".to_owned(), "c/0/1".to_owned()])
+        );
     }
 }

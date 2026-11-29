@@ -713,18 +713,32 @@ impl LayerStyle {
             } else {
                 TrackKind::from_format(spec.format)
             };
-        let (band_index, track) = match (spec.band, track_kind) {
-            (_, TrackKind::Display) => (None, Some(track_kind)),
+        let (band_index, band_name, track) = match (spec.band, track_kind) {
+            (_, TrackKind::Display) => (None, None, Some(track_kind)),
             (
                 BandKey::Index(i),
                 TrackKind::Scientific | TrackKind::Categorical | TrackKind::Relief,
-            ) => (Some(i), Some(track_kind)),
-            _ => (None, None),
+            ) => (Some(i), None, Some(track_kind)),
+            (
+                BandKey::Named(_),
+                TrackKind::Scientific | TrackKind::Categorical | TrackKind::Relief,
+            ) => {
+                let name = source
+                    .description()
+                    .band_info(spec.band)
+                    .and_then(|info| info.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                (None, name, Some(track_kind))
+            }
+            _ => (None, None, None),
         };
         let relief = (track_kind == TrackKind::Relief || !self.relief.is_default_untouched())
             .then(|| self.relief.to_spec());
         Some(LayerStyleSpec {
             band_index,
+            band_name,
             track,
             stretch_preset: Some(self.scientific.preset),
             stretch_min: Some(self.scientific.min),
@@ -757,9 +771,14 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
         track: TrackKind::Display,
         spec: DISPLAY_STREAM_SPEC,
     });
-    let indexed_count = desc.indexed_bands().count();
+    let data_bands: Vec<&BandInfo> = desc
+        .bands
+        .iter()
+        .filter(|b| matches!(b.band_key, BandKey::Index(_) | BandKey::Named(_)))
+        .collect();
+    let band_count = data_bands.len();
     let has_vertical_meta = desc.vertical_datum.is_some() || desc.vertical_units.is_some();
-    for info in desc.indexed_bands() {
+    for info in data_bands {
         let base_label = format_band_label(info);
         opts.push(LayerBandOption {
             label: format!("{base_label} · Scientific (f32)"),
@@ -768,7 +787,7 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
             spec: stream_spec_for_band(info.band_key, PixelFormat::R32Float),
         });
         let allow_relief = info.pixel_format == PixelFormat::R32Float
-            && (indexed_count <= 2
+            && (band_count <= 2
                 || has_vertical_meta
                 || matches!(
                     info.sample_type,
@@ -800,8 +819,9 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
 }
 
 pub(super) fn format_band_label(info: &BandInfo) -> String {
-    match &info.name {
-        Some(name) if !name.is_empty() => format!("Band {} ({name})", info.index + 1),
+    match (&info.band_key, &info.name) {
+        (BandKey::Named(_), Some(name)) if !name.is_empty() => name.clone(),
+        (_, Some(name)) if !name.is_empty() => format!("Band {} ({name})", info.index + 1),
         _ => format!("Band {}", info.index + 1),
     }
 }
@@ -810,8 +830,12 @@ pub(super) fn format_band_label(info: &BandInfo) -> String {
 /// session restore/persistence and in-memory reload preservation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LayerStyleSpec {
-    /// Selected band index (`None` = Display composite).
+    /// Selected band index (`None` = Display composite or named variable).
     pub(crate) band_index: Option<u16>,
+    /// Selected named variable (`BandKey::Named`) persisted as its raw variable
+    /// name (never the FNV-1a hash) so session JSON stays human-readable and
+    /// hash-independent.
+    pub(crate) band_name: Option<String>,
     /// Selected track (`Display`, `Scientific`, `Categorical`, or `Relief`).
     pub(crate) track: Option<TrackKind>,
     pub(crate) stretch_preset: Option<StretchPreset>,
@@ -827,26 +851,36 @@ pub(crate) struct LayerStyleSpec {
 }
 
 impl LayerStyleSpec {
+    fn resolve_band(&self) -> BandKey {
+        if let Some(name) = self
+            .band_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            BandKey::named(name)
+        } else {
+            BandKey::Index(self.band_index.unwrap_or(0))
+        }
+    }
+
     /// Resolve a target [`TileStreamSpec`] against `desc`, if valid.
-    pub(super) fn resolve_stream_spec(&self, desc: &RasterDescription) -> Option<TileStreamSpec> {
+    pub(crate) fn resolve_stream_spec(&self, desc: &RasterDescription) -> Option<TileStreamSpec> {
         let track = self.track?;
         match track {
             TrackKind::Display => Some(DISPLAY_STREAM_SPEC),
             TrackKind::Scientific => {
-                let idx = self.band_index.unwrap_or(0);
-                let band = BandKey::Index(idx);
+                let band = self.resolve_band();
                 desc.band_info(band)?;
                 Some(stream_spec_for_band(band, PixelFormat::R32Float))
             }
             TrackKind::Relief => {
-                let idx = self.band_index.unwrap_or(0);
-                let band = BandKey::Index(idx);
+                let band = self.resolve_band();
                 desc.band_info(band)?;
                 Some(relief_stream_spec_for_band(band))
             }
             TrackKind::Categorical => {
-                let idx = self.band_index.unwrap_or(0);
-                let band = BandKey::Index(idx);
+                let band = self.resolve_band();
                 let info = desc.band_info(band)?;
                 let fmt = info.sample_type.categorical_pixel_format()?;
                 Some(stream_spec_for_band(band, fmt))

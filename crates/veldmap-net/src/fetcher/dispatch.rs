@@ -22,11 +22,16 @@ struct DispatchBatch {
 }
 
 fn plan_dispatch_batch(ctx: &PipelineContext, now: Instant) -> DispatchBatch {
+    let online_token = ctx.shared.network_gate.snapshot_online_token();
+    let offline = online_token.is_none();
+    let http_cancel = online_token.as_ref().unwrap_or(&ctx.shared.shutdown);
     let planned = {
         let mut st = lock_unpoisoned(&ctx.shared.state);
         st.plan_dispatch(
             MAX_CONCURRENT_DISK_LOOKUPS,
             &ctx.shared.shutdown,
+            http_cancel,
+            offline,
             now,
             |host| ctx.shared.host_limiters.try_acquire_permit(host, now),
         )

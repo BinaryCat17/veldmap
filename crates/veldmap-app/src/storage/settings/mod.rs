@@ -70,6 +70,7 @@ pub(crate) struct AppSettingsDraft {
     pub(crate) custom_xyz: CustomXyzSettings,
     pub(crate) disk_cache_max_mb: u64,
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
+    pub(crate) offline_mode: bool,
     pub(crate) stac: StacSettings,
 }
 
@@ -81,6 +82,7 @@ impl AppSettingsDraft {
             custom_xyz: settings.custom_xyz.clone(),
             disk_cache_max_mb: settings.disk_cache_max_mb,
             gpu_tile_cache_max_mb: settings.gpu_tile_cache_max_mb,
+            offline_mode: settings.offline_mode,
             stac: settings.stac.clone(),
         }
     }
@@ -105,6 +107,7 @@ impl AppSettingsDraft {
         }
         target.disk_cache_max_mb = self.disk_cache_max_mb;
         target.gpu_tile_cache_max_mb = self.gpu_tile_cache_max_mb;
+        target.offline_mode = self.offline_mode;
         if self.stac.validation_error().is_none() {
             let mut stac = self.stac.clone();
             stac.normalize();
@@ -126,6 +129,9 @@ pub(crate) struct AppSettings {
     /// Optional user GPU tile cache cap in MiB (`None` = host-RAM-scaled auto cap).
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
     pub(crate) show_graticule: bool,
+    /// Runtime Offline Mode preference (defers `NetContext` at startup or gates
+    /// outgoing HTTP while continuing to serve warm SQLite caches).
+    pub(crate) offline_mode: bool,
     pub(crate) stac: StacSettings,
 }
 
@@ -139,6 +145,7 @@ impl Default for AppSettings {
             disk_cache_max_mb: DEFAULT_DISK_CACHE_MAX_MB,
             gpu_tile_cache_max_mb: None,
             show_graticule: true,
+            offline_mode: false,
             stac: StacSettings::default(),
         }
     }

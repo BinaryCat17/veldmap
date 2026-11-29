@@ -36,6 +36,7 @@ use super::disk_cache::TileWriteWorker;
 use super::frame::{LayerFrameCtx, PrepareFrameCtx, finish_scheduled_layer, prepare_layer_wanted};
 use super::io_worker::{OverlayIoCmd, OverlayIoResult, spawn_overlay_io_worker};
 use super::jobs::BandStatsTracker;
+use super::layer::LayerKind;
 use super::remote_opener::RemoteOpenTracker;
 use super::runtime::{OverlayRuntime, OverlayRuntimeDeps};
 use super::stack::{LayerStack, OverlayLayer};
@@ -161,6 +162,52 @@ impl OverlayManager {
 
     pub(crate) fn extend_pinned_root_streams(&self, out: &mut Vec<StreamKey>) {
         self.stack.extend_pinned_root_streams(out);
+    }
+
+    /// Attach a lazily initialized [`NetContext`] when transitioning from
+    /// startup runtime Offline Mode to Online Mode.
+    pub(crate) fn attach_net(&self, net: Arc<NetContext>) {
+        self.runtime.attach_net(net);
+    }
+
+    /// Notify overlay scheduling when runtime Offline Mode changes (`offline = false`
+    /// clears offline-deferred tile states, retries deferred `DemMosaic`
+    /// geocells, remote `Timeline` epochs, and band-stats scans, and triggers
+    /// an immediate reschedule).
+    pub(crate) fn on_offline_mode_changed(&mut self, offline: bool) {
+        if !offline {
+            self.runtime.clear_offline_deferred();
+            let mut dem_ids = Vec::new();
+            let mut timeline_ids = Vec::new();
+            let mut stats_ids = Vec::new();
+            for layer in self.stack.layers_mut() {
+                let id = layer.id();
+                match layer.kind_mut() {
+                    LayerKind::DemMosaic(dm) => {
+                        let _ = dm.retry_failed();
+                        dem_ids.push(id);
+                    }
+                    LayerKind::Timeline(tl) if tl.is_remote() => {
+                        let _ = tl.retry_all_failed();
+                        timeline_ids.push(id);
+                    }
+                    _ => {}
+                }
+                if layer.needs_band_stats().is_some() {
+                    stats_ids.push(id);
+                }
+            }
+            for id in dem_ids {
+                self.sync_dem_mosaic_geocells(id);
+            }
+            for id in timeline_ids {
+                self.sync_timeline_epochs(id);
+            }
+            for id in stats_ids {
+                self.request_band_stats_if_needed(id);
+            }
+            self.runtime.request_reschedule();
+        }
     }
 
     pub(crate) fn extend_wanted_tile_sets<'a>(&'a self, out: &mut Vec<&'a HashSet<TileKey>>) {

@@ -54,7 +54,7 @@ const GIBS_BLUE_MARBLE_MAX_LEVEL: u8 = 8;
 const GIBS_VIIRS_URL_TEMPLATE: &str = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_SNPP_CorrectedReflectance_TrueColor/default/{time}/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg";
 const GIBS_VIIRS_MAX_LEVEL: u8 = 9;
 
-/// EOX Sentinel-2 Cloudless 2023 (`WebMercator`, CC BY 4.0, `max_level = 14`).
+/// EOX Sentinel-2 Cloudless 2023 (`WebMercator`, CC BY-NC-SA 4.0 Non-Commercial, `max_level = 14`).
 const EOX_S2_URL_TEMPLATE: &str =
     "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2023_3857/default/g/{z}/{y}/{x}.jpg";
 const EOX_S2_MAX_LEVEL: u8 = 14;
@@ -318,11 +318,11 @@ impl LiveBasemapSpec {
         ))
     }
 
-    /// EOX Sentinel-2 Cloudless 2023 (`WebMercator`, CC BY 4.0, `max_level = 14`).
+    /// EOX Sentinel-2 Cloudless 2023 (`WebMercator`, CC BY-NC-SA 4.0 Non-Commercial, `max_level = 14`).
     pub fn eox_sentinel2_cloudless() -> Self {
         Self::preset(
             "eox-s2cloudless-2023-3857".to_owned(),
-            "Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (CC BY 4.0, modified Copernicus Sentinel data)".to_owned(),
+            "Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2023 & 2024) — CC BY-NC-SA 4.0 (Non-Commercial)".to_owned(),
             EOX_S2_MAX_LEVEL,
             EOX_S2_URL_TEMPLATE.to_owned(),
         )

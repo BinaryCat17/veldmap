@@ -274,6 +274,19 @@ jobs:
                   for match in export_types_forbidden.finditer(stripped):
                       errors.append(f"{rs_path}: forbidden export/geotiff_types.rs reference `{match.group(0)}`")
 
+          remote_transport_forbidden = re.compile(
+              r"\b(HttpRangeSource|HttpRangeConfig|PrefetchPin|HttpObjectStore|ObjectPrefetchPin)\b"
+          )
+          prefetch_seam = pathlib.Path("crates/veldmap-app/src/layers/prefetch.rs")
+          for rs_path in sorted(pathlib.Path("crates/veldmap-app/src").rglob("*.rs")):
+              if rs_path == prefetch_seam:
+                  continue
+              stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
+              for match in remote_transport_forbidden.finditer(stripped):
+                  errors.append(
+                      f"{rs_path}: concrete remote transport `{match.group(0)}` leaked outside layers/prefetch.rs"
+                  )
+
           if errors:
               print("Architecture boundary check failed:", file=sys.stderr)
               for err in errors:

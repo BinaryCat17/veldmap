@@ -18,10 +18,7 @@ use std::sync::Arc;
 use veldmap_core::geo::{Frame, FrameExportGeoref};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, PixelFormat};
-use veldmap_net::{
-    HttpRangeConfig, HttpRangeSource, NetContext, RangeOpenError, StacItemFlightCache,
-    sanitize_url_for_persistence,
-};
+use veldmap_net::{NetContext, RangeOpenError, StacItemFlightCache, sanitize_url_for_persistence};
 use veldmap_raster::{DecodeContext, ExternalBandMeta, RasterSource};
 
 use crate::band_math::BandMathFormula;
@@ -33,9 +30,10 @@ use super::band_math::{
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicPreset, GeocellCoord};
 use super::layer::{LayerKind, OverlayLayer};
 use super::opener::{open_local_raster, open_remote_cog_source};
+use super::prefetch::RemotePrefetcher;
 use super::remote_opener::{
     RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
-    fetch_refreshed_range_source, open_range_with_optional_refresh,
+    fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
 };
 use super::runtime::OverlayRuntime;
 use super::timeline::{
@@ -219,7 +217,7 @@ pub(crate) struct BandInputSpec {
     pub(crate) spec: veldmap_core::tile::TileStreamSpec,
     /// Decode-time user NoData override applied when reading this band.
     pub(crate) nodata_override: veldmap_core::tile::NodataOverride,
-    pub(crate) range: Option<HttpRangeSource>,
+    pub(crate) prefetcher: Option<RemotePrefetcher>,
     pub(crate) nodata_class_lt_32: Option<u16>,
     pub(crate) units: Option<String>,
     /// Metres-per-vertical-unit scale factor for quantitative slope gradients
@@ -257,7 +255,7 @@ impl BandInputSpec {
     }
 
     pub(crate) fn is_remote(&self) -> bool {
-        self.range.is_some()
+        self.prefetcher.is_some()
     }
 
     pub(crate) fn pixel_at(&self, lat_deg: f64, lon_deg: f64) -> Option<(u32, u32)> {
@@ -291,7 +289,7 @@ impl BandInputSpec {
             frame: Arc::clone(asset.geo().frame()),
             spec,
             nodata_override,
-            range: asset.remote_range().cloned(),
+            prefetcher: asset.remote_prefetcher().cloned(),
             nodata_class_lt_32,
             units,
             vertical_to_metres,
@@ -386,10 +384,14 @@ impl ScalarEvalSpec {
         let desc = asset.source().description();
         let target_band = match spec.band {
             BandKey::Index(idx) => BandKey::Index(idx),
+            BandKey::Named(hash) => BandKey::Named(hash),
             BandKey::Display => desc
                 .bands
                 .iter()
-                .find_map(|b| matches!(b.band_key, BandKey::Index(_)).then_some(b.band_key))
+                .find_map(|b| {
+                    matches!(b.band_key, BandKey::Index(_) | BandKey::Named(_))
+                        .then_some(b.band_key)
+                })
                 .ok_or_else(|| {
                     format!(
                         "'{}' is a display-only image (PNG/JPEG); analytical statistics require a GeoTIFF/COG band or Band Math layer",
@@ -545,10 +547,10 @@ impl EvalRuntimeCtx {
         self.runtime.decode_context(cancel)
     }
 
-    /// Optional shared [`NetContext`] for async remote COG prefetching and STAC
+    /// Optional shared [`NetContext`] for async remote prefetching and STAC
     /// epoch streaming.
-    pub(crate) fn net(&self) -> Option<&Arc<NetContext>> {
-        self.runtime.net.as_ref()
+    pub(crate) fn net(&self) -> Option<Arc<NetContext>> {
+        self.runtime.net()
     }
 }
 
@@ -568,9 +570,9 @@ impl AnalyticsLayerTarget {
         self.ctx.decode_context(cancel)
     }
 
-    /// Optional shared [`NetContext`] for async remote COG prefetching and STAC
+    /// Optional shared [`NetContext`] for async remote prefetching and STAC
     /// epoch streaming.
-    pub(crate) fn net(&self) -> Option<&Arc<NetContext>> {
+    pub(crate) fn net(&self) -> Option<Arc<NetContext>> {
         self.ctx.net()
     }
 }
@@ -883,13 +885,11 @@ fn open_remote_cog_blocking(
     remote: &RemoteCogSourceSpec,
     is_scl: bool,
     cancel: &CancelToken,
-) -> Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String> {
+) -> Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String> {
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let Some(net) = rt.net.clone() else {
-        return Err("network subsystem is unavailable".to_owned());
-    };
+    let net = rt.online_net()?;
     let (trimmed_url, meta) = build_remote_asset_meta(
         RemoteAssetMetaInput {
             url: remote.url.clone(),
@@ -918,9 +918,9 @@ fn open_remote_cog_blocking(
         _ => None,
     };
     let extra_headers = remote.extra_headers.clone();
-    let range_source = net
+    let prefetcher = net
         .handle()
-        .block_on(open_range_with_optional_refresh(
+        .block_on(open_prefetcher_with_optional_refresh(
             &net,
             &trimmed_url,
             extra_headers,
@@ -937,32 +937,29 @@ fn open_remote_cog_blocking(
                 Err(msg) => msg,
             }
         })?;
-    let (source, frame) = open_remote_cog_source(
-        range_source.clone(),
-        &remote.external_bands,
-        &rt.budget,
-        cancel,
-    )
-    .map_err(|e| {
-        if cancel.is_cancelled() {
-            "cancelled".to_owned()
-        } else {
-            e.message
-        }
-    })?;
-    Ok((range_source, source, frame))
+    let (source, frame) =
+        open_remote_cog_source(&prefetcher, &remote.external_bands, &rt.budget, cancel).map_err(
+            |e| {
+                if cancel.is_cancelled() {
+                    "cancelled".to_owned()
+                } else {
+                    e.message
+                }
+            },
+        )?;
+    Ok((prefetcher, source, frame))
 }
 
 /// Perform a single-attempt STAC `stac_item_href` refresh and reopen for one
 /// remote COG descriptor off the Tokio runtime, returning the fresh
-/// `(HttpRangeSource, Arc<dyn RasterSource>, Frame)`.
+/// `(RemotePrefetcher, Arc<dyn RasterSource>, Frame)`.
 pub(super) fn refresh_remote_cog_blocking(
     rt: &OverlayRuntime,
     workspace_epoch: u64,
     flight_cache: &StacItemFlightCache,
     remote: &RemoteCogSourceSpec,
     cancel: &CancelToken,
-) -> Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String> {
+) -> Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String> {
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
@@ -982,9 +979,7 @@ pub(super) fn refresh_remote_cog_blocking(
     let Some(expected_canonical) = sanitize_url_for_persistence(&remote.url) else {
         return Err("remote asset URL cannot be canonicalized".to_owned());
     };
-    let Some(net) = rt.net.clone() else {
-        return Err("network subsystem is unavailable".to_owned());
-    };
+    let net = rt.online_net()?;
 
     let ref_ctx = RemoteRefreshContext {
         epoch: workspace_epoch,
@@ -994,9 +989,9 @@ pub(super) fn refresh_remote_cog_blocking(
         policy: policy.clone(),
         flight_cache: flight_cache.clone(),
     };
-    let range_source = net
+    let prefetcher = net
         .handle()
-        .block_on(fetch_refreshed_range_source(&net, &ref_ctx, cancel))
+        .block_on(fetch_refreshed_prefetcher(&net, &ref_ctx, cancel))
         .map_err(|res| {
             if cancel.is_cancelled() {
                 return "cancelled".to_owned();
@@ -1007,20 +1002,17 @@ pub(super) fn refresh_remote_cog_blocking(
                 Err(msg) => msg,
             }
         })?;
-    let (source, frame) = open_remote_cog_source(
-        range_source.clone(),
-        &remote.external_bands,
-        &rt.budget,
-        cancel,
-    )
-    .map_err(|e| {
-        if cancel.is_cancelled() {
-            "cancelled".to_owned()
-        } else {
-            e.message
-        }
-    })?;
-    Ok((range_source, source, frame))
+    let (source, frame) =
+        open_remote_cog_source(&prefetcher, &remote.external_bands, &rt.budget, cancel).map_err(
+            |e| {
+                if cancel.is_cancelled() {
+                    "cancelled".to_owned()
+                } else {
+                    e.message
+                }
+            },
+        )?;
+    Ok((prefetcher, source, frame))
 }
 
 /// Perform a single-attempt STAC `stac_item_href` refresh and reopen for an
@@ -1033,7 +1025,7 @@ pub(crate) fn refresh_and_reopen_remote_band_ctx(
     let Some(remote) = input.refresh_remote.as_ref() else {
         return Err("remote asset has no STAC refresh metadata".to_owned());
     };
-    let (range_source, source, frame) = refresh_remote_cog_blocking(
+    let (prefetcher, source, frame) = refresh_remote_cog_blocking(
         &eval_ctx.runtime,
         eval_ctx.workspace_epoch,
         &eval_ctx.flight_cache,
@@ -1044,7 +1036,7 @@ pub(crate) fn refresh_and_reopen_remote_band_ctx(
     let mut refreshed = input.clone();
     refreshed.source = source;
     refreshed.frame = Arc::new(frame);
-    refreshed.range = Some(range_source);
+    refreshed.prefetcher = Some(prefetcher);
     Ok(refreshed)
 }
 
@@ -1057,7 +1049,7 @@ pub(crate) fn refresh_and_reopen_remote_band_ctx(
 /// during zonal statistics scans.
 ///
 /// Callers should drop the returned [`ScalarEvalSpec`] immediately after
-/// scanning the epoch so per-epoch `HttpRangeSource` heads and handles are
+/// scanning the epoch so per-epoch [`RemotePrefetcher`] handles are
 /// released promptly.
 #[expect(
     clippy::too_many_arguments,
@@ -1203,7 +1195,7 @@ fn build_single_epoch_eval_spec(
     label: &str,
     source: Arc<dyn RasterSource>,
     frame: Frame,
-    range: Option<HttpRangeSource>,
+    prefetcher: Option<RemotePrefetcher>,
     refresh_remote: Option<RemoteCogSourceSpec>,
     preferred_band_index: Option<u16>,
     nodata_override: veldmap_core::tile::NodataOverride,
@@ -1235,7 +1227,7 @@ fn build_single_epoch_eval_spec(
             frame: Arc::new(frame),
             spec,
             nodata_override,
-            range,
+            prefetcher,
             nodata_class_lt_32: None,
             units,
             vertical_to_metres,
@@ -1253,7 +1245,7 @@ fn open_band_asset_for_eval(
     is_scl: bool,
     cancel: &CancelToken,
 ) -> Result<BandInputSpec, String> {
-    let (source, frame, range, band_index, refresh_remote) = match spec {
+    let (source, frame, prefetcher, band_index, refresh_remote) = match spec {
         BandMathAssetOpenSpec::Local {
             label,
             path,
@@ -1276,13 +1268,13 @@ fn open_band_asset_for_eval(
             remote,
             band_index,
         } => {
-            let (range, source, frame) =
+            let (prefetcher, source, frame) =
                 open_remote_cog_blocking(rt, workspace_epoch, flight_cache, remote, is_scl, cancel)
                     .map_err(|e| format!("{label}: {e}"))?;
             (
                 source,
                 frame,
-                Some(range),
+                Some(prefetcher),
                 *band_index,
                 Some(remote.clone()),
             )
@@ -1310,7 +1302,7 @@ fn open_band_asset_for_eval(
         frame: Arc::new(frame),
         spec: stream_spec,
         nodata_override: veldmap_core::tile::NodataOverride::Source,
-        range,
+        prefetcher,
         nodata_class_lt_32,
         units,
         vertical_to_metres,
@@ -1330,15 +1322,9 @@ pub(in crate::layers) fn open_dem_mosaic_geocell_url(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let Some(net) = rt.net.clone() else {
-        return Err("network subsystem is unavailable".to_owned());
-    };
-    let range_source = match net.handle().block_on(HttpRangeSource::open_async(
-        Arc::clone(&net),
-        url,
-        HttpRangeConfig::default(),
-        cancel,
-    )) {
+    let net = rt.online_net()?;
+    let prefetcher = match RemotePrefetcher::open_http_range_blocking(&net, url, Vec::new(), cancel)
+    {
         Ok(src) => src,
         Err(err) if err.is_cancelled() || cancel.is_cancelled() => {
             return Err("cancelled".to_owned());
@@ -1355,16 +1341,14 @@ pub(in crate::layers) fn open_dem_mosaic_geocell_url(
         nodata: None,
         unit: Some("m".to_owned()),
     }];
-    let (source, frame) =
-        open_remote_cog_source(range_source.clone(), &external_bands, &rt.budget, cancel).map_err(
-            |e| {
-                if cancel.is_cancelled() {
-                    "cancelled".to_owned()
-                } else {
-                    e.message
-                }
-            },
-        )?;
+    let (source, frame) = open_remote_cog_source(&prefetcher, &external_bands, &rt.budget, cancel)
+        .map_err(|e| {
+            if cancel.is_cancelled() {
+                "cancelled".to_owned()
+            } else {
+                e.message
+            }
+        })?;
 
     let band = BandKey::Index(0);
     let desc = source.description();
@@ -1377,7 +1361,7 @@ pub(in crate::layers) fn open_dem_mosaic_geocell_url(
         frame: Arc::new(frame),
         spec: stream_spec,
         nodata_override: veldmap_core::tile::NodataOverride::Source,
-        range: Some(range_source),
+        prefetcher: Some(prefetcher),
         nodata_class_lt_32: None,
         units,
         vertical_to_metres,

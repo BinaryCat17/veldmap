@@ -14,7 +14,6 @@ use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::Frame;
 use veldmap_core::io::ByteSource;
 use veldmap_core::sync::CancelToken;
-use veldmap_net::HttpRangeSource;
 use veldmap_raster::{
     ExternalBandMeta, OpenRasterOptions, OpenedRaster, RasterDescription, RasterError,
     RasterSource, frame_from_description_with_override, open_raster, open_raster_with_options,
@@ -22,6 +21,7 @@ use veldmap_raster::{
 use veldmap_storage::{LocalFingerprintCache, StorageError, read_regular_file_utf8_limited};
 
 use super::CrsOverride;
+use super::prefetch::RemotePrefetcher;
 
 /// Structured open failure distinguishing missing/invalid georeferencing (where
 /// offering `"Assign CRS…"` in the UI makes sense) from I/O or format errors.
@@ -158,17 +158,25 @@ pub(super) fn open_local_raster(
 }
 
 /// Open a remote Cloud-Optimized GeoTIFF over an already-probed
-/// [`HttpRangeSource`], applying optional STAC `raster:bands` per-band
+/// [`RemotePrefetcher`], applying optional STAC `raster:bands` per-band
 /// `(scale, offset, nodata, unit)` metadata when the TIFF header lacks embedded
 /// tags.
 pub(super) fn open_remote_cog_source(
-    range_source: HttpRangeSource,
+    prefetcher: &RemotePrefetcher,
     external_bands: &[ExternalBandMeta],
     budget: &MemoryBudget,
     cancel: &CancelToken,
 ) -> Result<(Arc<dyn RasterSource>, Frame), OpenRasterError> {
-    let fingerprint = range_source.fingerprint();
-    let byte_source: Arc<dyn ByteSource> = Arc::new(range_source.clone());
+    let fingerprint = prefetcher.fingerprint().ok_or_else(|| {
+        OpenRasterError::other(
+            "remote transport does not expose a byte-stream fingerprint".to_owned(),
+        )
+    })?;
+    let byte_source = prefetcher.as_byte_source().ok_or_else(|| {
+        OpenRasterError::other(
+            "remote transport does not expose a positioned ByteSource".to_owned(),
+        )
+    })?;
     let OpenedRaster { source, .. } = open_raster_with_options(
         byte_source,
         fingerprint,
@@ -193,6 +201,6 @@ pub(super) fn open_remote_cog_source(
     // Migrate complete 64 KiB head blocks (plus any exact EOF final block)
     // into `RangeBlockPool` and drop the per-source head pin strictly after
     // open completes and before any concurrent tile prefetch begins.
-    range_source.release_head_pin();
+    prefetcher.release_head_pin();
     Ok((source, frame))
 }

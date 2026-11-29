@@ -88,6 +88,17 @@ impl SettingsWindowState {
         self.draft.active_basemap = selection;
     }
 
+    /// Update only the draft's `offline_mode` toggle (preserving unsaved edits
+    /// in an open Settings window).
+    pub(crate) fn set_draft_offline_mode(&mut self, offline: bool) {
+        self.draft.offline_mode = offline;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_offline_mode(&self) -> bool {
+        self.draft.offline_mode
+    }
+
     /// Synchronize the Settings draft from persisted [`AppSettings`] and clear
     /// cached URL validation.
     pub(crate) fn sync_from_settings(&mut self, settings: &AppSettings) {
@@ -120,6 +131,7 @@ pub(crate) fn show_settings_window(
     ctx: &egui::Context,
     settings: &AppSettings,
     disk_status: &DiskCacheStatus,
+    offline_locked: bool,
     state: &mut SettingsWindowState,
 ) -> Vec<SettingsAction> {
     if !state.open {
@@ -147,7 +159,7 @@ pub(crate) fn show_settings_window(
 
             let (date_valid, custom_valid, stac_valid) = match state.active_tab {
                 SettingsTab::Basemap => {
-                    let v = show_basemap_tab(ui, settings, state);
+                    let v = show_basemap_tab(ui, settings, offline_locked, state);
                     (
                         v.date_valid,
                         v.custom_valid,

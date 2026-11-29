@@ -204,7 +204,7 @@ pub(crate) fn show_north_compass(
 }
 
 /// Paint a compact, high-contrast attribution pill in the bottom-right corner
-/// of the globe viewport so NASA GIBS and EOX CC BY 4.0 credits remain visible
+/// of the globe viewport so NASA GIBS and EOX CC BY-NC-SA 4.0 credits remain visible
 /// without overlapping the bottom-left metric scale bar at narrow widths.
 /// Returns its painted bounding rectangle if visible.
 pub(crate) fn paint_attribution_badge(

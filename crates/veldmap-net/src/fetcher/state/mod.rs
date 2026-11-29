@@ -331,6 +331,25 @@ impl PipelineState {
         Transition::APPLIED_SILENT
     }
 
+    pub(in crate::fetcher) fn requeue_offline_http(
+        &mut self,
+        key: TileKey,
+        generation: u64,
+    ) -> Transition {
+        if !self.finish_in_flight(&key, generation) {
+            return Transition::Stale;
+        }
+        let Some(spec) = self.active_spec.as_ref() else {
+            return Transition::APPLIED_SILENT;
+        };
+        if is_wanted_or_root(&self.last_wanted, &key, spec.source_id())
+            && !self.failures.is_suppressed(&key)
+        {
+            self.pending.insert_http(key);
+        }
+        Transition::APPLIED_SILENT
+    }
+
     pub(in crate::fetcher) fn release_disk_slot(&mut self) {
         self.disk_in_flight = self.disk_in_flight.saturating_sub(1);
     }

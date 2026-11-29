@@ -55,6 +55,7 @@ fn encode_band(band: BandKey) -> (i64, i64) {
     match band {
         BandKey::Display => (0, 0),
         BandKey::Index(idx) => (1, i64::from(idx)),
+        BandKey::Named(hash) => (2, hash as i64),
     }
 }
 

@@ -74,10 +74,10 @@ impl RemoteOpenTracker {
                     is_scl,
                     cancel,
                     move |meta, res| {
-                        send_epoch(res.map(|(range_source, source, frame)| {
+                        send_epoch(res.map(|(prefetcher, source, frame)| {
                             TimelineEpochOpenedData::RemoteSingle {
                                 meta,
-                                range_source,
+                                prefetcher,
                                 source,
                                 frame,
                             }

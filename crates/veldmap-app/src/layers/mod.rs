@@ -19,6 +19,7 @@ mod layer;
 mod manager;
 mod opener;
 mod persist;
+mod prefetch;
 mod remote_opener;
 mod runtime;
 mod stack;

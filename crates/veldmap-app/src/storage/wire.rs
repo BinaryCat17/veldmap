@@ -270,6 +270,8 @@ impl From<&SavedReliefStyle> for ReliefStyleSpec {
 #[serde(default)]
 pub(super) struct SavedLayerStyle {
     band_index: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    band_name: Option<String>,
     #[serde(deserialize_with = "deserialize_lossy_opt")]
     track: Option<WireTrackKind>,
     #[serde(deserialize_with = "deserialize_lossy_opt")]
@@ -295,6 +297,11 @@ pub(super) struct SavedLayerStyle {
 
 impl SavedLayerStyle {
     pub(super) fn sanitize(&mut self) {
+        self.band_name = self
+            .band_name
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self.stretch_min = self.stretch_min.filter(|v| v.is_finite());
         self.stretch_max = self.stretch_max.filter(|v| v.is_finite());
         if let Some(relief) = &mut self.relief {
@@ -313,6 +320,7 @@ impl From<&LayerStyleSpec> for SavedLayerStyle {
     fn from(spec: &LayerStyleSpec) -> Self {
         Self {
             band_index: spec.band_index,
+            band_name: spec.band_name.clone(),
             track: spec.track.map(WireTrackKind::from),
             stretch_preset: spec.stretch_preset.map(WireStretchPreset::from),
             stretch_min: spec.stretch_min,
@@ -331,6 +339,7 @@ impl From<&SavedLayerStyle> for LayerStyleSpec {
     fn from(saved: &SavedLayerStyle) -> Self {
         Self {
             band_index: saved.band_index,
+            band_name: saved.band_name.clone(),
             track: saved.track.map(TrackKind::from),
             stretch_preset: saved.stretch_preset.map(StretchPreset::from),
             stretch_min: saved.stretch_min,

@@ -185,6 +185,19 @@ pub(crate) struct PrefetchBudgetLease {
     bytes: usize,
 }
 
+impl PrefetchBudgetLease {
+    /// Split `bytes` (clamped to `self.bytes`) out into an independent child
+    /// lease without releasing or re-acquiring from [`PrefetchBudget`].
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        let take = bytes.min(self.bytes);
+        self.bytes -= take;
+        Self {
+            budget: Arc::clone(&self.budget),
+            bytes: take,
+        }
+    }
+}
+
 impl Drop for PrefetchBudgetLease {
     fn drop(&mut self) {
         if self.bytes == 0 {

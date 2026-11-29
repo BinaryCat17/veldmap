@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{DecodedTile, NodataOverride, PixelFormat, RASTER_TILE_SIZE, TileKey};
-use veldmap_net::{HttpRangeSource, NetContext, PrefetchPin};
+use veldmap_net::NetContext;
 use veldmap_raster::{
-    AdmittedTile, ByteRange, DecodeJob, DecodeJobKey, RasterError, RasterSource,
+    AdmittedTile, DecodeJob, DecodeJobKey, PrefetchPlan, RasterError, RasterSource,
     TileFailureOutcome, generate_tile_mipmaps,
 };
 use veldmap_storage::DiskTileKey;
@@ -14,8 +14,9 @@ use veldmap_storage::DiskTileKey;
 use crate::gpu_tiles::tile_stream_bytes;
 
 use super::super::disk_cache::load_cached_tile;
+use super::super::prefetch::{RemotePin, RemotePrefetcher};
 use super::super::runtime::OverlayRuntime;
-use super::prefetch_coalesced_ranges;
+use super::prefetch_remote_plan;
 
 /// RAII guard guaranteeing a pointwise tile never remains stuck in-flight in
 /// [`veldmap_raster::TileScheduler`] if its `DecodeJob` is evicted from
@@ -55,6 +56,16 @@ impl PointwiseFlightGuard {
             outcome,
             Some(TileFailureOutcome::RetryEligible | TileFailureOutcome::TerminalFailed)
         ) {
+            self.runtime.request_reschedule();
+        }
+    }
+
+    fn mark_offline(mut self) {
+        self.completed = true;
+        // Suppress re-admission while offline without burning retry budgets,
+        // and reschedule once so finer rungs with warm SQLite cache hits can
+        // still be checked.
+        if self.runtime.on_pointwise_offline(&self.key, self.job_id) {
             self.runtime.request_reschedule();
         }
     }
@@ -113,7 +124,7 @@ struct PointwiseRunArgs<'a> {
     nodata_override: NodataOverride,
     cancel: &'a CancelToken,
     check_disk: bool,
-    pin: Option<PrefetchPin>,
+    pin: Option<RemotePin>,
     guard: PointwiseFlightGuard,
 }
 
@@ -185,6 +196,9 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
         Err(err) if err.is_cancelled() => {
             guard.mark_cancelled();
         }
+        Err(RasterError::Io(ref io_err)) if io_err.is_offline() => {
+            guard.mark_offline();
+        }
         Err(err) => {
             tracing::warn!(
                 source = ?tile_key.source,
@@ -199,23 +213,23 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
     }
 }
 
-fn plan_remote_tile_ranges(
+fn plan_remote_tile_prefetch(
     rt: &OverlayRuntime,
     source: &dyn RasterSource,
     tile_key: TileKey,
     nodata_override: NodataOverride,
-) -> Result<Vec<ByteRange>, RasterError> {
+) -> Result<PrefetchPlan, RasterError> {
     let spec = tile_key.stream_spec();
-    let mut ranges = source.plan_pointwise_byte_ranges(
+    let mut plan = source.plan_pointwise_prefetch(
         spec,
         tile_key.level,
         &[(tile_key.x, tile_key.y)],
         &rt.budget,
     )?;
     if spec.format == PixelFormat::Rgba8UnormSrgb && source.needs_display_stretch(nodata_override) {
-        ranges.extend(source.plan_stretch_byte_ranges(nodata_override)?);
+        plan.extend(source.plan_stretch_prefetch(nodata_override)?);
     }
-    Ok(ranges)
+    Ok(plan)
 }
 
 fn spawn_remote_pointwise_job(
@@ -223,7 +237,7 @@ fn spawn_remote_pointwise_job(
     source: Arc<dyn RasterSource>,
     fp: String,
     nodata_override: NodataOverride,
-    range_src: HttpRangeSource,
+    prefetcher: RemotePrefetcher,
     net: Arc<NetContext>,
     runtime: &Arc<OverlayRuntime>,
 ) -> bool {
@@ -265,31 +279,16 @@ fn spawn_remote_pointwise_job(
             return;
         }
 
-        // 2. Plan and asynchronously prefetch/pin all needed byte ranges.
-        let raw_ranges =
-            match plan_remote_tile_ranges(&rt, source.as_ref(), tile_key, nodata_override) {
-                Ok(ranges) => ranges,
-                Err(err) if err.is_cancelled() => {
-                    guard.mark_cancelled();
-                    return;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        source = ?tile_key.source,
-                        level = tile_key.level,
-                        x = tile_key.x,
-                        y = tile_key.y,
-                        error = %err,
-                        "Remote COG range planning failed"
-                    );
-                    guard.mark_failed(err.is_terminal());
-                    return;
-                }
-            };
-        let pin = match prefetch_coalesced_ranges(&range_src, raw_ranges, &cancel).await {
-            Ok(pin) => pin,
+        // 2. Plan and asynchronously prefetch/pin all needed remote blocks/objects.
+        let plan = match plan_remote_tile_prefetch(&rt, source.as_ref(), tile_key, nodata_override)
+        {
+            Ok(plan) => plan,
             Err(err) if err.is_cancelled() => {
                 guard.mark_cancelled();
+                return;
+            }
+            Err(RasterError::Io(ref io_err)) if io_err.is_offline() => {
+                guard.mark_offline();
                 return;
             }
             Err(err) => {
@@ -299,7 +298,30 @@ fn spawn_remote_pointwise_job(
                     x = tile_key.x,
                     y = tile_key.y,
                     error = %err,
-                    "Remote COG range prefetch failed"
+                    "Remote raster prefetch planning failed"
+                );
+                guard.mark_failed(err.is_terminal());
+                return;
+            }
+        };
+        let pin = match prefetch_remote_plan(&prefetcher, plan, &cancel).await {
+            Ok(pin) => pin,
+            Err(err) if err.is_cancelled() => {
+                guard.mark_cancelled();
+                return;
+            }
+            Err(err) if err.is_offline() => {
+                guard.mark_offline();
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    source = ?tile_key.source,
+                    level = tile_key.level,
+                    x = tile_key.x,
+                    y = tile_key.y,
+                    error = %err,
+                    "Remote raster prefetch failed"
                 );
                 let terminal = matches!(err, veldmap_core::io::IoError::InvalidInput(_));
                 guard.mark_failed(terminal);
@@ -312,7 +334,7 @@ fn spawn_remote_pointwise_job(
             return;
         }
 
-        // 3. Submit pure CPU decode (holding `PrefetchPin` so zero HTTP I/O
+        // 3. Submit pure CPU decode (holding `RemotePin` so zero HTTP I/O
         //    occurs on `fast_pool`) with rejection cleanup.
         let job_rt = Arc::clone(&rt);
         let job_cancel = cancel.clone();
@@ -382,18 +404,18 @@ fn submit_direct_pointwise_job(
 
 /// Submit a single pointwise overlay decode job.
 ///
-/// Local rasters submit directly to `fast_pool`. Remote COGs acquire a bounded
-/// prefetch slot and spawn an async prefetch task on `NetContext` that checks
-/// SQLite, plans + coalesces + pins required HTTP byte ranges into a
-/// [`PrefetchPin`], and then submits the pure-CPU decode (capturing
-/// `PrefetchPin`) onto `fast_pool`.
+/// Local rasters submit directly to `fast_pool`. Remote rasters acquire a
+/// bounded prefetch slot and spawn an async prefetch task on `NetContext` that
+/// checks SQLite, plans + coalesces + pins required remote data into a
+/// [`RemotePin`], and then submits the pure-CPU decode (capturing
+/// `RemotePin`) onto `fast_pool`.
 ///
 /// Returns `false` if the lane or remote prefetch window is saturated/closed so
 /// the caller stops submitting this rung and backs off cleanly without spinning.
 pub(super) fn submit_pointwise_job(
     admitted: AdmittedTile,
     source: &Arc<dyn RasterSource>,
-    remote_range: Option<&HttpRangeSource>,
+    remote_prefetcher: Option<&RemotePrefetcher>,
     fingerprint_hex: &str,
     nodata_override: NodataOverride,
     runtime: &Arc<OverlayRuntime>,
@@ -401,14 +423,14 @@ pub(super) fn submit_pointwise_job(
     let source = Arc::clone(source);
     let fp = fingerprint_hex.to_owned();
     if source.is_remote()
-        && let (Some(range_src), Some(net)) = (remote_range.cloned(), runtime.net.clone())
+        && let (Some(prefetcher), Some(net)) = (remote_prefetcher.cloned(), runtime.net())
     {
         spawn_remote_pointwise_job(
             admitted,
             source,
             fp,
             nodata_override,
-            range_src,
+            prefetcher,
             net,
             runtime,
         )

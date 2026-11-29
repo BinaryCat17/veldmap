@@ -75,7 +75,7 @@ pub(super) struct OverlayRuntime {
     next_write_gen: AtomicU64,
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
     pub(super) tile_writer: Option<TileWriteHandle>,
-    pub(super) net: Option<Arc<NetContext>>,
+    net: Mutex<Option<Arc<NetContext>>>,
     pub(super) fast_pool: DecodePoolHandle,
     pub(super) bulk_pool: DecodePoolHandle,
     pub(super) remote_pool: DecodePoolHandle,
@@ -112,7 +112,7 @@ impl OverlayRuntime {
             next_write_gen: AtomicU64::new(1),
             disk_cache,
             tile_writer,
-            net,
+            net: Mutex::new(net),
             fast_pool,
             bulk_pool,
             remote_pool,
@@ -124,6 +124,35 @@ impl OverlayRuntime {
             remote_prefetch_in_flight: AtomicUsize::new(0),
             remote_prefetch_saturated: AtomicBool::new(false),
         }
+    }
+
+    /// Clone the currently attached [`NetContext`], if initialized.
+    pub(super) fn net(&self) -> Option<Arc<NetContext>> {
+        lock_unpoisoned(&self.net).clone()
+    }
+
+    /// Attach a lazily constructed [`NetContext`] (when transitioning from
+    /// startup runtime Offline Mode to Online Mode) and trigger a reschedule.
+    pub(super) fn attach_net(&self, net: Arc<NetContext>) {
+        *lock_unpoisoned(&self.net) = Some(net);
+        self.request_reschedule();
+    }
+
+    /// Return `true` when Offline Mode is active or no [`NetContext`] is attached.
+    pub(super) fn is_offline(&self) -> bool {
+        self.net().is_none_or(|net| net.is_offline())
+    }
+
+    /// Return the current online [`NetContext`], or a descriptive user-facing
+    /// error when offline mode is active or networking is unavailable.
+    pub(super) fn online_net(&self) -> Result<Arc<NetContext>, String> {
+        let Some(net) = self.net() else {
+            return Err("Offline Mode is enabled".to_owned());
+        };
+        if net.is_offline() {
+            return Err("Offline Mode is enabled".to_owned());
+        }
+        Ok(net)
     }
 
     /// Return the current source-scoped `(write_gen, cancel_token)` pair for
@@ -308,7 +337,7 @@ impl OverlayRuntime {
         );
         let unfinished = candidates
             .iter()
-            .any(|k| !gpu_cache.contains(k) && !sched.is_terminal_failed(k));
+            .any(|k| !gpu_cache.contains(k) && !sched.is_pointwise_suppressed(k));
         (admitted, unfinished)
     }
 
@@ -357,6 +386,19 @@ impl OverlayRuntime {
         lock_unpoisoned(&self.scheduler).on_pointwise_failed(key, job_id, terminal)
     }
 
+    pub(super) fn on_pointwise_offline(&self, key: &TileKey, job_id: u64) -> bool {
+        let mut sched = lock_unpoisoned(&self.scheduler);
+        if self.is_offline() {
+            sched.on_pointwise_offline(key, job_id)
+        } else {
+            // Linearize against rapid Online -> Offline -> Online toggles: if
+            // the scene is already back online (so `clear_offline_deferred()`
+            // may have already run), drop in-flight without poisoning
+            // `OfflineDeferred` so scheduling retries immediately.
+            sched.cancel_in_flight(key, job_id)
+        }
+    }
+
     pub(super) fn cancel_pointwise_in_flight(&self, key: &TileKey, job_id: u64) -> bool {
         lock_unpoisoned(&self.scheduler).cancel_in_flight(key, job_id)
     }
@@ -367,6 +409,28 @@ impl OverlayRuntime {
 
     pub(super) fn finish_pass(&self, stream_key: StreamKey, pass_id: u64, succeeded: bool) -> bool {
         lock_unpoisoned(&self.scheduler).finish_pass(stream_key, pass_id, succeeded)
+    }
+
+    pub(super) fn finish_pass_offline(&self, stream_key: StreamKey, pass_id: u64) -> bool {
+        let cancelled_tok = {
+            let mut sched = lock_unpoisoned(&self.scheduler);
+            if self.is_offline() {
+                return sched.finish_pass_offline(stream_key, pass_id);
+            }
+            // Already back online after a rapid Online -> Offline -> Online
+            // toggle: abort without marking tiles `OfflineDeferred`.
+            sched.abort_pass(stream_key, pass_id)
+        };
+        if let Some(tok) = cancelled_tok {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn clear_offline_deferred(&self) -> bool {
+        lock_unpoisoned(&self.scheduler).clear_offline_deferred()
     }
 
     /// Abort an active sequential pass in the scheduler and cancel its token
@@ -472,5 +536,125 @@ impl OverlayRuntime {
     pub(super) fn purge_source_runtime(&self, source_id: SourceId) {
         self.cancel_sources([source_id]);
         self.chunk_cache.invalidate_source(source_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use veldmap_core::budget::MemoryBudget;
+    use veldmap_core::sync::{CancelToken, Wakeup};
+    use veldmap_core::tile::{BandKey, PixelFormat, SourceId};
+    use veldmap_net::{NetConfig, NetContext};
+    use veldmap_raster::{
+        DecodePool, DecodePoolConfig, LevelPlan, PyramidMeta, ServeMode, stream_spec_for_band,
+    };
+
+    use crate::gpu_tiles::{GpuTileCache, PendingUploads};
+
+    use super::{OverlayRuntime, OverlayRuntimeDeps};
+
+    #[test]
+    fn late_offline_completion_after_returning_online_never_poisons_offline_deferred() {
+        let budget = MemoryBudget::default();
+        let shutdown = CancelToken::new();
+        let pool_cfg = DecodePoolConfig {
+            worker_count: 1,
+            max_pending_jobs: 8,
+            max_pending_bytes: 1024 * 1024,
+        };
+        let fast_pool = DecodePool::spawn_named("test-rt-fast", pool_cfg, shutdown.clone());
+        let bulk_pool = DecodePool::spawn_named("test-rt-bulk", pool_cfg, shutdown.clone());
+        let remote_pool = DecodePool::spawn_named("test-rt-remote", pool_cfg, shutdown.clone());
+        let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+        let done_tx = pending.sender().expect("upload sender");
+        let wakeup: Wakeup = Arc::new(|| {});
+        let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
+
+        let runtime = OverlayRuntime::new(OverlayRuntimeDeps {
+            budget,
+            disk_cache: None,
+            tile_writer: None,
+            net: Some(Arc::clone(&net)),
+            fast_pool: fast_pool.handle(),
+            bulk_pool: bulk_pool.handle(),
+            remote_pool: remote_pool.handle(),
+            done_tx,
+            wakeup,
+            shutdown: shutdown.clone(),
+        });
+
+        let src = SourceId::from_stable_key("rapid-toggle-runtime-test");
+        let spec = stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
+        let pointwise_meta = PyramidMeta {
+            source: src,
+            spec,
+            levels: vec![LevelPlan {
+                serve: ServeMode::Pointwise,
+                estimated_peak_bytes: 1024,
+                fits: true,
+            }],
+        };
+        let gpu_cache = GpuTileCache::new(1024 * 1024);
+        let tile_key = pointwise_meta.tile_key(0, 0, 0);
+
+        // 1. Admit pointwise tile while online.
+        let (admitted, _) =
+            runtime.admit_pointwise_rung(&pointwise_meta, 0, &[tile_key], &gpu_cache, &pending);
+        assert_eq!(admitted.len(), 1);
+        let job_id = admitted[0].job_id;
+
+        // 2. Rapid Online -> Offline -> Online toggle where `clear_offline_deferred()`
+        //    runs BEFORE the in-flight worker reports `on_pointwise_offline`.
+        assert!(net.set_offline(true));
+        assert!(net.set_offline(false));
+        let _ = runtime.clear_offline_deferred();
+
+        assert!(runtime.on_pointwise_offline(&tile_key, job_id));
+
+        // Tile must NOT be stuck in `OfflineDeferred` — re-admission succeeds immediately!
+        let (re_admitted, _) =
+            runtime.admit_pointwise_rung(&pointwise_meta, 0, &[tile_key], &gpu_cache, &pending);
+        assert_eq!(
+            re_admitted.len(),
+            1,
+            "late on_pointwise_offline after returning online must not poison OfflineDeferred"
+        );
+
+        // 3. Same guarantee for sequential `Pass`: late `finish_pass_offline`
+        //    while online must abort without marking tiles `OfflineDeferred`.
+        let pass_src = SourceId::from_stable_key("rapid-toggle-pass-test");
+        let pass_meta = PyramidMeta {
+            source: pass_src,
+            spec,
+            levels: vec![LevelPlan {
+                serve: ServeMode::Pass { from: 0 },
+                estimated_peak_bytes: 1024,
+                fits: true,
+            }],
+        };
+        let pass_tile = pass_meta.tile_key(0, 0, 0);
+        let (pass_admitted, _) =
+            runtime.admit_pass_rung(&pass_meta, 0, 0, &[pass_tile], &gpu_cache, &pending);
+        let pass = pass_admitted.expect("pass admitted");
+        assert!(runtime.finish_pass_offline(pass.key, pass.pass_id));
+        let (pass_re_admitted, _) =
+            runtime.admit_pass_rung(&pass_meta, 0, 0, &[pass_tile], &gpu_cache, &pending);
+        assert!(
+            pass_re_admitted.is_some(),
+            "late finish_pass_offline after returning online must not poison OfflineDeferred"
+        );
+
+        shutdown.cancel();
+        pending.close();
+        drop(runtime);
+        remote_pool.shutdown();
+        bulk_pool.shutdown();
+        fast_pool.shutdown();
+        let Ok(net) = Arc::try_unwrap(net) else {
+            panic!("net should have no remaining references");
+        };
+        net.shutdown();
     }
 }

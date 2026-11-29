@@ -5,7 +5,7 @@
 use eframe::egui;
 use eframe::egui_wgpu;
 use tracing_subscriber::EnvFilter;
-use veldmap_app::{VeldmapApp, clamp_to_primary_backends};
+use veldmap_app::{CliOutcome, VeldmapApp, clamp_to_primary_backends, parse_cli_args};
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -19,39 +19,14 @@ fn init_tracing() {
 fn main() -> eframe::Result<()> {
     init_tracing();
 
-    let mut startup_files = Vec::new();
-    let mut positional_only = false;
-    for arg in std::env::args_os().skip(1) {
-        if !positional_only && let Some(flag) = arg.to_str() {
-            if flag == "--" {
-                positional_only = true;
-                continue;
-            }
-            if flag == "-h" || flag == "--help" {
-                println!(
-                    "Usage: veldmap [OPTIONS] [FILE_PATH...]\n\
-                     \n\
-                     Supported files: GeoTIFF/BigTIFF/COG, PNG/JPEG (with world-file/.prj sidecars), GeoJSON, .veldmap.json projects.\n\
-                     \n\
-                     Options:\n\
-                       -h, --help     Print this help message\n\
-                       -V, --version  Print version information\n\
-                       --             Treat remaining arguments as file paths"
-                );
-                return Ok(());
-            }
-            if flag == "-V" || flag == "--version" {
-                println!("{} {}", veldmap_core::APP_NAME, env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            // Skip unknown flags and macOS Finder launch arguments (`-psn_*`).
-            if flag.starts_with('-') {
-                tracing::warn!(flag, "Ignoring unrecognized CLI flag");
-                continue;
-            }
+    let offline_env = std::env::var("VELDMAP_OFFLINE").ok();
+    let startup = match parse_cli_args(std::env::args_os().skip(1), offline_env.as_deref()) {
+        CliOutcome::Run(opts) => opts,
+        CliOutcome::ExitWithMessage(msg) => {
+            println!("{msg}");
+            return Ok(());
         }
-        startup_files.push(std::path::PathBuf::from(arg));
-    }
+    };
 
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -67,6 +42,7 @@ fn main() -> eframe::Result<()> {
         tracing::info!(
             backends = ?setup.instance_descriptor.backends,
             power_preference = ?setup.power_preference,
+            offline_locked = startup.offline_locked,
             "Starting VeldMap"
         );
     }
@@ -74,11 +50,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         veldmap_core::APP_NAME,
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(VeldmapApp::new_with_startup_files(
-                cc,
-                startup_files,
-            )?))
-        }),
+        Box::new(move |cc| Ok(Box::new(VeldmapApp::new_with_startup_options(cc, startup)?))),
     )
 }

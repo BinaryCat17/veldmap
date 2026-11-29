@@ -292,3 +292,39 @@ fn stac_settings_forward_compat_legacy_migration_validation_and_secret_scrub() {
         "switching SasQuery -> ApiKey must scrub secret"
     );
 }
+
+#[test]
+fn offline_mode_setting_round_trips_defaults_false_and_eox_label_marks_non_commercial() {
+    let dir = TestTempDir::new("settings-offline-eox");
+    let paths = StoragePaths::with_root(dir.path());
+    let settings_path = paths.settings_path();
+    std::fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
+
+    // Legacy settings.json without `offline_mode` defaults to false.
+    std::fs::write(
+        &settings_path,
+        r#"{"active_basemap":"eox_sentinel2_cloudless"}"#,
+    )
+    .expect("write legacy");
+    let legacy = AppSettings::load_or_default(&paths);
+    assert!(!legacy.offline_mode);
+
+    // Enabling offline_mode via AppSettingsDraft persists cleanly across save/load.
+    let mut settings = legacy;
+    let mut draft = AppSettingsDraft::from_settings(&settings);
+    draft.offline_mode = true;
+    draft.apply_into(&mut settings);
+    assert!(settings.offline_mode);
+    settings.save(&paths).expect("save offline_mode");
+    let reloaded = AppSettings::load_or_default(&paths);
+    assert!(reloaded.offline_mode);
+
+    // EOX Sentinel-2 Cloudless UI label must explicitly indicate Non-Commercial terms.
+    assert!(
+        BasemapSelection::EoxSentinel2Cloudless
+            .label()
+            .contains("Non-Commercial"),
+        "expected EOX label to clearly note Non-Commercial license, got: {}",
+        BasemapSelection::EoxSentinel2Cloudless.label()
+    );
+}

@@ -8,7 +8,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::Value;
 use veldmap_core::sync::CancelToken;
 
-use crate::context::NetContext;
+use crate::context::{NetContext, NetworkGate};
 use crate::http::{BodyReadError, link_cancel_token, parse_custom_headers, read_body_capped};
 use crate::limiter::{HostLimiters, record_rate_limit_cooldown};
 use crate::redact::{EncodedSecret, redact_text_many, sanitize_url_for_display};
@@ -189,6 +189,7 @@ pub struct StacClient {
     api_auth_client: reqwest::Client,
     host_limiters: Arc<HostLimiters>,
     shutdown: CancelToken,
+    network_gate: Arc<NetworkGate>,
 }
 
 impl StacClient {
@@ -198,6 +199,7 @@ impl StacClient {
             api_auth_client: net.api_auth_client().clone(),
             host_limiters: net.host_limiters(),
             shutdown: net.shutdown_token().clone(),
+            network_gate: net.network_gate(),
         }
     }
 
@@ -281,15 +283,41 @@ impl StacClient {
         cancel: &CancelToken,
         prepare: impl FnOnce() -> Result<(PreparedStacRequest, Method, Option<Vec<u8>>), StacError>,
     ) -> Result<(Value, String), StacError> {
-        let (linked_cancel, _cancel_guard) = link_cancel_token(&self.shutdown, cancel);
-        if linked_cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(StacError::Cancelled);
+        }
+        let Some(online_token) = self.network_gate.snapshot_online_token() else {
+            return Err(StacError::Offline);
+        };
+        let (linked_cancel, _cancel_guard) = link_cancel_token(&online_token, cancel);
+        if linked_cancel.is_cancelled() {
+            return Err(
+                if (online_token.is_cancelled() || self.network_gate.is_offline())
+                    && !cancel.is_cancelled()
+                    && !self.shutdown.is_cancelled()
+                {
+                    StacError::Offline
+                } else {
+                    StacError::Cancelled
+                },
+            );
         }
 
         let (prepared, method, body_bytes) = prepare()?;
-        let (raw, final_url) = self
+        let (raw, final_url) = match self
             .execute_stac_http(&prepared, method, body_bytes, &linked_cancel)
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(StacError::Cancelled)
+                if (online_token.is_cancelled() || self.network_gate.is_offline())
+                    && !cancel.is_cancelled()
+                    && !self.shutdown.is_cancelled() =>
+            {
+                return Err(StacError::Offline);
+            }
+            Err(err) => return Err(err),
+        };
 
         let value: Value = serde_json::from_slice(&raw)
             .map_err(|e| StacError::InvalidJson(prepared.redact(&e.to_string())))?;

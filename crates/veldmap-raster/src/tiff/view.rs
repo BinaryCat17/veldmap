@@ -103,6 +103,12 @@ pub(super) fn resolve_band_index(ifd: &CachedIfd, band: BandKey) -> Result<usize
     let idx = match band {
         BandKey::Display => 0usize,
         BandKey::Index(i) => usize::from(i),
+        BandKey::Named(_) => {
+            return Err(RasterError::Decode(
+                "TIFF sources address bands by BandKey::Index or BandKey::Display, not BandKey::Named"
+                    .to_owned(),
+            ));
+        }
     };
     if idx >= usize::from(ifd.samples_per_pixel) {
         return Err(RasterError::Decode(format!(

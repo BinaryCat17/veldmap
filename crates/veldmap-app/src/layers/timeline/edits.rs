@@ -254,6 +254,19 @@ impl TimelineLayerData {
         }
     }
 
+    /// Reset all failed epochs back to `Unloaded` (used when returning online
+    /// after Offline Mode failed or deferred remote epoch opens).
+    pub(in crate::layers) fn retry_all_failed(&mut self) -> bool {
+        let mut retried = false;
+        for epoch in &mut self.epochs {
+            if matches!(epoch.state, TimelineEpochState::Failed(_)) {
+                epoch.state = TimelineEpochState::Unloaded;
+                retried = true;
+            }
+        }
+        retried
+    }
+
     /// Apply a single-raster style mutation across all currently-ready `Single`
     /// epochs and sync `self.single_style` so newly opened epochs and saved
     /// sessions inherit the edit. Returns `(changed, superseded_streams)` where

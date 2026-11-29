@@ -12,7 +12,7 @@ use veldmap_core::io::{ByteSource, IoError};
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 use veldmap_core::tile::SourceFingerprint;
 
-use crate::context::NetContext;
+use crate::context::{NetContext, NetworkGate};
 use crate::http::{link_cancel_token, parse_custom_headers};
 use crate::limiter::HostLimiters;
 use crate::redact::{EncodedSecret, sanitize_url_for_display};
@@ -24,7 +24,7 @@ use super::protocol::fingerprint_remote_source;
 use super::singleflight::{
     BlockFlight, LeaderCleanupGuard, SharedRangeError, SingleflightTable, WaiterGuard,
 };
-use super::transport::{RangeFetchMode, RangeFetchRequest, fetch_range_http};
+use super::transport::{RangeFetchMode, RangeFetchRequest, RangeTransportError, fetch_range_http};
 
 /// Maximum blocks coalesced into one HTTP Range GET (`64 * 64 KiB = 4 MiB`).
 const MAX_COALESCED_SPAN_BLOCKS: u64 = 64;
@@ -87,6 +87,7 @@ struct RangeMeta {
 pub(super) struct RangeInner {
     handle: tokio::runtime::Handle,
     shutdown: CancelToken,
+    network_gate: Arc<NetworkGate>,
     client: reqwest::Client,
     host_limiters: Arc<HostLimiters>,
     range_pool: Arc<RangeBlockPool>,
@@ -258,6 +259,7 @@ impl RangeInner {
         start_block: u64,
         end_block: u64,
         cancel: &CancelToken,
+        online_token: &CancelToken,
     ) -> Result<HashMap<u64, Arc<[u8]>>, SharedRangeError> {
         let byte_start = start_block.saturating_mul(RANGE_BLOCK_SIZE as u64);
         let byte_end_excl = end_block
@@ -286,7 +288,16 @@ impl RangeInner {
             #[cfg(any(test, feature = "test-support"))]
             request_counter: &self.http_requests,
         };
-        let resp = fetch_range_http(&req_cfg, cancel).await?;
+        let resp = match fetch_range_http(&req_cfg, cancel).await {
+            Ok(resp) => resp,
+            Err(RangeTransportError::Cancelled)
+                if (online_token.is_cancelled() || self.network_gate.is_offline())
+                    && !self.shutdown.is_cancelled() =>
+            {
+                return Err(SharedRangeError::Transport(RangeTransportError::Offline));
+            }
+            Err(err) => return Err(SharedRangeError::Transport(err)),
+        };
         let body = resp.body;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -317,11 +328,14 @@ impl RangeInner {
         if missing_blocks.is_empty() {
             return Ok(HashMap::new());
         }
+        let Some(online_token) = self.network_gate.snapshot_online_token() else {
+            return Err(IoError::Offline);
+        };
         let plan = self.singleflight.claim_spans(
             missing_blocks,
             max_gap_blocks,
             MAX_COALESCED_SPAN_BLOCKS,
-            &self.shutdown,
+            &online_token,
         );
 
         let mut flights_to_wait: Vec<(Arc<BlockFlight>, WaiterGuard)> = plan.joined;
@@ -332,9 +346,15 @@ impl RangeInner {
             let inner = Arc::clone(self);
             let flight = Arc::clone(&span.flight);
             let leader_guard: LeaderCleanupGuard = span.leader_guard;
+            let span_online_token = online_token.clone();
             self.handle.spawn(async move {
                 let outcome = inner
-                    .fetch_block_span_http(start_block, end_block, flight.cancel_token())
+                    .fetch_block_span_http(
+                        start_block,
+                        end_block,
+                        flight.cancel_token(),
+                        &span_online_token,
+                    )
                     .await
                     .map(Arc::new);
                 leader_guard.finish(outcome);
@@ -385,9 +405,24 @@ impl HttpRangeSource {
         config: HttpRangeConfig,
         cancel: &CancelToken,
     ) -> Result<Self, RangeOpenError> {
-        let (linked_cancel, _cancel_guard) = link_cancel_token(net.shutdown_token(), cancel);
-        if linked_cancel.is_cancelled() {
+        if cancel.is_cancelled() || net.shutdown_token().is_cancelled() {
             return Err(RangeOpenError::Cancelled);
+        }
+        let Some(online_token) = net.network_gate().snapshot_online_token() else {
+            return Err(RangeOpenError::Offline);
+        };
+        let (linked_cancel, _cancel_guard) = link_cancel_token(&online_token, cancel);
+        if linked_cancel.is_cancelled() {
+            return Err(
+                if (online_token.is_cancelled() || net.is_offline())
+                    && !cancel.is_cancelled()
+                    && !net.shutdown_token().is_cancelled()
+                {
+                    RangeOpenError::Offline
+                } else {
+                    RangeOpenError::Cancelled
+                },
+            );
         }
         let trimmed_url = url.trim();
         let canonical = crate::url::sanitize_url_for_persistence(trimmed_url)
@@ -417,7 +452,17 @@ impl HttpRangeSource {
             #[cfg(any(test, feature = "test-support"))]
             request_counter: &http_requests,
         };
-        let resp = fetch_range_http(&req_cfg, &linked_cancel).await?;
+        let resp = match fetch_range_http(&req_cfg, &linked_cancel).await {
+            Ok(resp) => resp,
+            Err(RangeTransportError::Cancelled)
+                if (online_token.is_cancelled() || net.is_offline())
+                    && !cancel.is_cancelled()
+                    && !net.shutdown_token().is_cancelled() =>
+            {
+                return Err(RangeOpenError::Offline);
+            }
+            Err(err) => return Err(RangeOpenError::from(err)),
+        };
 
         let fingerprint = fingerprint_remote_source(
             &canonical,
@@ -450,6 +495,7 @@ impl HttpRangeSource {
         let inner = Arc::new(RangeInner {
             handle: net.handle().clone(),
             shutdown: net.shutdown_token().clone(),
+            network_gate: net.network_gate(),
             client,
             host_limiters,
             range_pool: net.range_pool(),
