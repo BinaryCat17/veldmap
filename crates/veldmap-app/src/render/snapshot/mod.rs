@@ -19,7 +19,7 @@ pub use overlay::{
     DrawBandEpoch, DrawBandMathLayer, DrawDisplayEpoch, DrawOverlayContent, DrawOverlayLayer,
     DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand, DrawScratchMask,
     DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, OverlayMeshKey,
-    WarpPatchSet,
+    OverlayVertexLayout, WarpPatchSet,
 };
 
 /// Strategy resolving the finest cached GPU carrier tile and composed UV

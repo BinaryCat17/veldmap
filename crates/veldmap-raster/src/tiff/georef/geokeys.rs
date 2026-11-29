@@ -36,6 +36,10 @@ pub(super) const GEOKEY_PROJ_CENTER_NORTHING: u16 = 3091;
 pub(in crate::tiff) const GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN: u16 = 3092;
 pub(super) const GEOKEY_PROJ_SCALE_AT_CENTER: u16 = 3093;
 pub(super) const GEOKEY_PROJ_STRAIGHT_VERT_POLE_LONG: u16 = 3095;
+pub(super) const GEOKEY_VERTICAL_CS_TYPE: u16 = 4096;
+pub(super) const GEOKEY_VERTICAL_CITATION: u16 = 4097;
+pub(super) const GEOKEY_VERTICAL_DATUM: u16 = 4098;
+pub(super) const GEOKEY_VERTICAL_UNITS: u16 = 4099;
 
 pub(in crate::tiff) const CT_TRANSVERSE_MERCATOR: u16 = 1;
 pub(super) const CT_MERCATOR: u16 = 7;

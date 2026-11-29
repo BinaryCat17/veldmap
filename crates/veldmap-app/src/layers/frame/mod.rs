@@ -17,7 +17,8 @@ use veldmap_core::tile::{
 use crate::gpu_tiles::{GpuTileCache, PendingUploads};
 use crate::render::{
     DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
-    DrawOverlayTrack, DrawScratchBand, DrawScratchMask, OverlayMeshKey, WarpPatchSet,
+    DrawOverlayTrack, DrawScratchBand, DrawScratchMask, OverlayMeshKey, OverlayVertexLayout,
+    WarpPatchSet,
 };
 
 use super::asset::RasterAsset;
@@ -33,6 +34,22 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
     let spec = asset.meta().spec;
     match spec.format {
         PixelFormat::Rgba8UnormSrgb => DrawOverlayTrack::Display,
+        PixelFormat::R32Float if style.is_relief() => {
+            let (scale, offset) = asset.band_scale_offset();
+            let relief = style.relief();
+            DrawOverlayTrack::Relief {
+                scale: scale as f32,
+                offset: offset as f32,
+                mode: relief.mode(),
+                blend_mode: relief.blend_mode(),
+                sun_azimuth_deg: relief.sun_azimuth_deg(),
+                sun_altitude_deg: relief.sun_altitude_deg(),
+                z_factor: relief.z_factor(),
+                slope_max_deg: relief.slope_max_deg(),
+                colormap: relief.colormap(),
+                invert_colormap: relief.invert_colormap(),
+            }
+        }
         PixelFormat::R32Float => {
             let (scale, offset) = asset.band_scale_offset();
             let sci = style.scientific();
@@ -273,15 +290,21 @@ pub(super) fn build_direct_draw_layer(
     opacity: f32,
     asset: &RasterAsset,
     style: &LayerStyle,
-    warp: WarpPatchSet,
+    mut warp: WarpPatchSet,
 ) -> Option<DrawOverlayLayer> {
-    (!warp.is_empty()).then(|| DrawOverlayLayer {
+    if warp.is_empty() {
+        return None;
+    }
+    let track = build_draw_track(asset, style);
+    if matches!(track, DrawOverlayTrack::Relief { .. }) {
+        for patch in &mut warp.patches {
+            patch.mesh_key.layout = OverlayVertexLayout::Relief;
+        }
+    }
+    Some(DrawOverlayLayer {
         layer_id,
         opacity,
-        content: DrawOverlayContent::Direct {
-            track: build_draw_track(asset, style),
-            warp,
-        },
+        content: DrawOverlayContent::Direct { track, warp },
     })
 }
 
@@ -444,9 +467,11 @@ fn build_draw_patches(
                 level: target_level,
                 x,
                 y,
+                layout: OverlayVertexLayout::Standard,
             },
             cell_rect,
             uv_rect,
+            carrier_level: carrier_key.level,
             texture: gpu_tile,
         });
     }

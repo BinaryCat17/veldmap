@@ -37,6 +37,8 @@ mod viewport;
 pub use crate::band_math::BandMathFormula;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::colormap::{CategoricalPaletteId, ColormapId};
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::terrain::{ReliefBlendMode, ReliefMode};
 pub use bind_groups::TileBindGroupCache;
 pub use globe::GlobeRenderer;
 pub use readback::OffscreenReadback;
@@ -47,7 +49,7 @@ pub use snapshot::{
     DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
     DrawOverlayTrack, DrawScratchBand, DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer,
     DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, DrawVectorId, DrawVectorLayer,
-    OverlayMeshKey, SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
+    OverlayMeshKey, OverlayVertexLayout, SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot::{DrawDisplayEpoch, DrawTile};
@@ -123,6 +125,19 @@ pub const OVERLAY_CATEGORICAL_WGSL: &str = concat!(
     include_str!("../shaders/overlay_categorical.wgsl"),
     "\n",
     include_str!("../shaders/warp_vertex_common.wgsl"),
+);
+/// Embedded WGSL source for depth-less post-body analytical terrain relief
+/// (`R32Float`, 56 B contravariant-tangent warp meshes).
+pub const OVERLAY_RELIEF_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/palette_common.wgsl"),
+    "\n",
+    include_str!("../shaders/float_common.wgsl"),
+    "\n",
+    include_str!("../shaders/r32f_common.wgsl"),
+    "\n",
+    include_str!("../shaders/overlay_relief.wgsl"),
 );
 /// Embedded WGSL source for fullscreen quiet-NaN scratch target initialization.
 pub const SCRATCH_NAN_FILL_WGSL: &str = concat!(

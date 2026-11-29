@@ -10,7 +10,8 @@ use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TE
 use super::LayerUiAction;
 use super::band_math_card::show_band_math_controls;
 use super::style_controls::{
-    show_categorical_controls, show_nodata_override_controls, show_scientific_controls,
+    show_categorical_controls, show_nodata_override_controls, show_relief_controls,
+    show_scientific_controls,
 };
 use super::timeline_card::show_timeline_controls;
 
@@ -50,10 +51,13 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
     match &layer.kind {
         LayerSummaryKind::SingleRaster(single) => {
             if single.band_options.len() > 1 {
+                let is_selected = |opt: &crate::layers::LayerBandOption| {
+                    opt.track == single.active_track && opt.spec.band == single.active_spec.band
+                };
                 let current_label = single
                     .band_options
                     .iter()
-                    .find(|opt| opt.spec.same_stream(single.active_spec))
+                    .find(|opt| is_selected(opt))
                     .map_or("Display (RGB)", |opt| opt.label.as_str());
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Band").small());
@@ -62,7 +66,7 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                         .width(172.0)
                         .show_ui(ui, |ui| {
                             for opt in &single.band_options {
-                                let selected = opt.spec.same_stream(single.active_spec);
+                                let selected = is_selected(opt);
                                 if ui.selectable_label(selected, &opt.label).clicked() && !selected
                                 {
                                     actions.push(LayerUiAction::SetStream(layer.id, opt.spec));
@@ -74,6 +78,8 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
 
             if let Some(ref sci) = single.scientific {
                 show_scientific_controls(ui, layer.id, sci, actions);
+            } else if let Some(ref relief) = single.relief {
+                show_relief_controls(ui, layer.id, relief, actions);
             } else if let Some(cat) = single.categorical {
                 show_categorical_controls(ui, layer.id, cat, actions);
             }
@@ -83,7 +89,9 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                 layer.id,
                 single.nodata_override,
                 single.source_nodata,
-                single.scientific.is_none() && single.categorical.is_none(),
+                single.scientific.is_none()
+                    && single.relief.is_none()
+                    && single.categorical.is_none(),
                 actions,
                 OverlayEdit::SingleRaster,
             );
@@ -111,14 +119,18 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
             };
             ui.small(crs_tag);
             ui.small(format!("Radiometry: {}", layer.sample_info));
-            if let LayerSummaryKind::SingleRaster(single) = &layer.kind
-                && let Some(ref sci) = single.scientific
-            {
-                if let Some(ref units) = sci.units {
-                    ui.small(format!("Units: {units}"));
-                }
-                if sci.has_affine_scaling() {
-                    ui.small(format!("Scale: {} · Offset: {}", sci.scale, sci.offset));
+            if let LayerSummaryKind::SingleRaster(single) = &layer.kind {
+                if let Some(ref sci) = single.scientific {
+                    if let Some(ref units) = sci.units {
+                        ui.small(format!("Units: {units}"));
+                    }
+                    if sci.has_affine_scaling() {
+                        ui.small(format!("Scale: {} · Offset: {}", sci.scale, sci.offset));
+                    }
+                } else if let Some(ref relief) = single.relief
+                    && let Some(ref label) = relief.vertical_label
+                {
+                    ui.small(format!("Vertical: {label}"));
                 }
             }
             if let Some(ref url) = layer.remote_url {

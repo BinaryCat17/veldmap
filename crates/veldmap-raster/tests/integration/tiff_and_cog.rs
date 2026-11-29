@@ -156,16 +156,12 @@ fn direct_overview_matches_sequential_pass_on_halved_cog() {
         .expect("direct overview tile");
 
     let mut pass_lvl1 = None;
-    src.produce_pass(
-        DISPLAY_STREAM_SPEC,
-        &ctx,
-        &mut |lvl, tx, ty, _w, _h, rgba| {
-            if (lvl, tx, ty) == (1, 0, 0) {
-                pass_lvl1 = Some(rgba);
-            }
-            Ok(())
-        },
-    )
+    src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |tile| {
+        if (tile.level, tile.x, tile.y) == (1, 0, 0) {
+            pass_lvl1 = Some(tile.bytes);
+        }
+        Ok(())
+    })
     .expect("sequential pass");
     assert_eq!(
         direct_tile.data(),
@@ -194,9 +190,9 @@ fn stripped_tiff_pass_emits_all_levels_in_single_read() {
     let ctx = harness.ctx();
     let mut emitted = Vec::new();
     s_src
-        .produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |lvl, tx, ty, w, h, rgba| {
-            assert_eq!(rgba.len(), (w * h * 4) as usize);
-            emitted.push((lvl, tx, ty));
+        .produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |tile| {
+            assert_eq!(tile.bytes.len(), (tile.width * tile.height * 4) as usize);
+            emitted.push((tile.level, tile.x, tile.y));
             Ok(())
         })
         .expect("stripped pass");
@@ -221,9 +217,9 @@ fn npot_direct_level1_matches_sequential_pass() {
         .expect("direct NPOT lvl 1");
     let mut npot_pass = None;
     npot_src
-        .produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |lvl, tx, ty, w, h, rgba| {
-            if (lvl, tx, ty) == (1, 0, 0) {
-                npot_pass = Some((w, h, rgba));
+        .produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |tile| {
+            if (tile.level, tile.x, tile.y) == (1, 0, 0) {
+                npot_pass = Some((tile.width, tile.height, tile.bytes));
             }
             Ok(())
         })
@@ -447,9 +443,201 @@ fn remote_cog_opens_in_one_read_plans_ranges_and_keeps_hover_cache_only() {
     assert_eq!(cog_remote.read_calls(), reads_after_decode);
 
     // Remote produce_pass is rejected as terminal.
-    let mut noop = |_l: u8, _x: u32, _y: u32, _w: u32, _h: u32, _b: Vec<u8>| Ok(());
+    let mut noop = |_tile: veldmap_raster::EmittedTile| Ok(());
     let pass_err = cog_src
         .produce_pass(sci_spec, &ctx, &mut noop)
         .expect_err("remote pass forbidden");
     assert!(matches!(pass_err, RasterError::RemotePassUnsupported(_)));
+}
+
+#[test]
+fn gutter1_float32_dem_preserves_continuity_chunk_sharing_floor_overview_and_pass_parity() {
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use tiff::encoder::TiffEncoder;
+    use veldmap_raster::{
+        Float32GeoTiffSpec, Float32GeoTiffWriter, GeoTiffCompression, relief_stream_spec_for_band,
+    };
+
+    // 1) Stripped 700x600 Float32 DEM via Float32GeoTiffWriter: compare Pass vs Pointwise at gutter=1.
+    let (w, h) = (700u32, 600u32);
+    let rps = 64u32;
+    let mut stripped_buf = Vec::new();
+    {
+        let mut writer = Float32GeoTiffWriter::new(
+            Cursor::new(&mut stripped_buf),
+            Float32GeoTiffSpec {
+                width: w,
+                height: h,
+                rows_per_strip: rps,
+                compression: GeoTiffCompression::None,
+                use_predictor3: false,
+                raster_type: veldmap_raster::GeoTiffRasterType::PixelIsArea,
+                pixel_affine: [0.001, 0.0, 10.0, 0.0, -0.001, 50.0],
+                crs: veldmap_core::geo::ExportCrs::GeographicEpsg {
+                    code: 4326,
+                    label: "EPSG:4326".to_owned(),
+                },
+                nodata: Some(f32::NAN),
+                units: Some("m".to_owned()),
+                description: Some("synthetic DEM".to_owned()),
+            },
+        )
+        .expect("create DEM writer");
+        let mut y = 0u32;
+        while y < h {
+            let rows = (h - y).min(rps);
+            let mut strip = Vec::with_capacity((w as usize) * (rows as usize));
+            for dy in 0..rows {
+                for x in 0..w {
+                    strip.push(((y + dy) as f32) * 100.0 + (x as f32) * 0.5);
+                }
+            }
+            writer.write_strip(&strip).expect("write strip");
+            y += rows;
+        }
+        writer.finish().expect("finish DEM");
+    }
+
+    let harness = DecodeHarness::new();
+    let ctx = harness.ctx();
+    let stripped_src =
+        open_mem_tiff(stripped_buf, &harness.budget, &harness.cancel).expect("open DEM");
+    let relief_spec = relief_stream_spec_for_band(BandKey::Index(0));
+    let meta = stripped_src.pyramid_meta(relief_spec).expect("relief meta");
+    assert_eq!(meta.spec.gutter, 1);
+
+    let mut pass_tiles = HashMap::new();
+    stripped_src
+        .produce_pass(relief_spec, &ctx, &mut |tile| {
+            pass_tiles.insert((tile.level, tile.x, tile.y), tile);
+            Ok(())
+        })
+        .expect("gutter=1 pass");
+    assert_eq!(pass_tiles.len(), 5);
+
+    for (&(lvl, tx, ty), pass_tile) in &pass_tiles {
+        let direct_tile = stripped_src
+            .decode_pointwise_tile(relief_spec, lvl, tx, ty, &ctx)
+            .expect("gutter=1 direct");
+        assert_eq!(direct_tile.gutter(), 1);
+        assert_eq!(direct_tile.mip_level_count(), 1);
+        assert_eq!(direct_tile.width(), pass_tile.width);
+        assert_eq!(direct_tile.height(), pass_tile.height);
+        assert_eq!(direct_tile.valid_w(), pass_tile.valid_w);
+        assert_eq!(direct_tile.valid_h(), pass_tile.valid_h);
+        // Bit-identical interior & halo values (NaNs at matching positions).
+        let a: Vec<f32> = direct_tile
+            .data()
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let b: Vec<f32> = pass_tile
+            .bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(a.len(), b.len());
+        for (i, (&va, &vb)) in a.iter().zip(&b).enumerate() {
+            if va.is_nan() {
+                assert!(vb.is_nan(), "NaN mismatch at ({lvl},{tx},{ty})[{i}]");
+            } else {
+                assert!(
+                    (va - vb).abs() < 1e-4,
+                    "value mismatch at ({lvl},{tx},{ty})[{i}]: {va} vs {vb}"
+                );
+            }
+        }
+    }
+
+    // 2) Tiled 1026x1026 Float32 DEM with GDAL `floor` 512x512 overview:
+    //    verify shared ChunkKey reuse between gutter=0 and gutter=1, and OOB NaN halo on floor overview.
+    let mut tiled_bytes = Vec::new();
+    {
+        let mut enc = TiffEncoder::new(Cursor::new(&mut tiled_bytes)).expect("encoder");
+        // Base IFD: 1026x1026
+        let base_data: Vec<f32> = (0..(1026 * 1026))
+            .map(|i| 100.0 + (i % 1026) as f32)
+            .collect();
+        let img = enc
+            .new_image::<tiff::encoder::colortype::Gray32Float>(1026, 1026)
+            .expect("base image");
+        img.write_data(&base_data).expect("write base");
+
+        // Overview IFD (NewSubfileType = 1): GDAL floor 512x512 (while level_size(1026, 1) = 513!).
+        let ovr_data = vec![250.0_f32; 512 * 512];
+        let mut ovr = enc
+            .new_image::<tiff::encoder::colortype::Gray32Float>(512, 512)
+            .expect("ovr image");
+        ovr.encoder()
+            .write_tag(tiff::tags::Tag::NewSubfileType, 1u32)
+            .expect("subfile");
+        ovr.write_data(&ovr_data).expect("write ovr");
+    }
+
+    let counting = Arc::new(CountingByteSource::new(Arc::new(
+        MemoryByteSource::from_vec(tiled_bytes),
+    )));
+    let fp = SourceFingerprint::from_digest([0x5B; 32]);
+    let dem_src = TiffSource::open(
+        Arc::clone(&counting) as Arc<dyn ByteSource>,
+        fp,
+        &harness.budget,
+        &harness.cancel,
+    )
+    .expect("open floor-overview DEM");
+    assert_eq!(dem_src.overview_count(), 1);
+    counting.reset();
+
+    // Decode level 1 (513x513 valid -> 515x515 with gutter=1) backed by GDAL floor 512x512 overview.
+    let floor_tile = dem_src
+        .decode_pointwise_tile(relief_spec, 1, 0, 0, &ctx)
+        .expect("floor overview gutter=1 tile");
+    assert_eq!(
+        (
+            floor_tile.width(),
+            floor_tile.height(),
+            floor_tile.valid_w(),
+            floor_tile.valid_h(),
+            floor_tile.gutter()
+        ),
+        (514, 514, 512, 512, 1)
+    );
+    let read_tile = |t: &veldmap_core::tile::DecodedTile, dx: u32, dy: u32| -> f32 {
+        let idx = ((dy as usize) * (t.width() as usize) + (dx as usize)) * 4;
+        let d = t.data();
+        f32::from_ne_bytes([d[idx], d[idx + 1], d[idx + 2], d[idx + 3]])
+    };
+    // Outer left/top halo must be NaN; right/bottom interior halo at tx=0/ty=0 is finite (pixel 512 of 513).
+    assert!(read_tile(&floor_tile, 0, 10).is_nan());
+    assert!(read_tile(&floor_tile, 10, 0).is_nan());
+    assert!((read_tile(&floor_tile, 513, 10) - 250.0).abs() < 1e-3);
+
+    // Tile (1, 0) at level 1 has valid_w = 1 (the 513th pixel); its valid pixel must be finite (250.0)
+    // while its right out-of-bounds halo texel MUST be NaN (never normalized from overview slivers!).
+    let edge_tile = dem_src
+        .decode_pointwise_tile(relief_spec, 1, 1, 0, &ctx)
+        .expect("floor overview right-edge tile");
+    assert_eq!(
+        (edge_tile.width(), edge_tile.valid_w(), edge_tile.gutter()),
+        (3, 1, 1)
+    );
+    assert!((read_tile(&edge_tile, 0, 10) - 250.0).abs() < 1e-3);
+    assert!((read_tile(&edge_tile, 1, 10) - 250.0).abs() < 1e-3);
+    assert!(
+        read_tile(&edge_tile, 2, 10).is_nan(),
+        "OOB right halo on GDAL floor overview must be NaN"
+    );
+
+    // Chunk cache sharing: decoding the same tile with gutter=0 must incur zero extra ByteSource reads.
+    let reads_after_relief = counting.snapshot().read_calls;
+    let sci_spec = stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
+    let _sci_tile = dem_src
+        .decode_pointwise_tile(sci_spec, 1, 0, 0, &ctx)
+        .expect("scientific tile hits shared chunk cache");
+    assert_eq!(
+        counting.snapshot().read_calls,
+        reads_after_relief,
+        "gutter=0 and gutter=1 streams must share cached raw chunks"
+    );
 }

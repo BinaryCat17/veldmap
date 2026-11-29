@@ -189,6 +189,31 @@ pub(crate) fn format_cursor_readout(
                 None => format!("{}: nodata", td.formula_label),
             }
         }
+        CursorReadoutValue::Terrain {
+            elevation,
+            slope_deg,
+            aspect_deg,
+            vertical_label,
+        } => {
+            let vunit = format_unit_suffix(vertical_label.as_deref().or(readout.units.as_deref()));
+            let elev_str = format!("{}{vunit}", format::format_scalar(*elevation));
+            let slope_str = slope_deg
+                .map(|s| format!(" · Slope {s:.1}°"))
+                .unwrap_or_default();
+            let aspect_str = match (slope_deg, aspect_deg) {
+                (_, Some(a)) => format!(
+                    " · Aspect {a:.0}° ({})",
+                    veldmap_core::tile::aspect_compass_label(*a)
+                ),
+                (Some(_), None) => " · Flat".to_owned(),
+                (None, None) => String::new(),
+            };
+            hover_extra = Some(format!(
+                "Elevation: {elev_str}{slope_str}{aspect_str} @ ({},{})",
+                readout.pixel.0, readout.pixel.1
+            ));
+            format!("Elev: {elev_str}{slope_str}{aspect_str}")
+        }
         CursorReadoutValue::Pending => format!("… @ ({},{})", readout.pixel.0, readout.pixel.1),
         CursorReadoutValue::Nodata => format!("nodata @ ({},{})", readout.pixel.0, readout.pixel.1),
         CursorReadoutValue::Unavailable => {

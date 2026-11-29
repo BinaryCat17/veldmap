@@ -60,6 +60,8 @@ struct BaseMetadata {
     ties: Vec<GeoTie>,
     placement: Option<GeoPlacement>,
     geographic_crs: Option<CrsSpec>,
+    vertical_datum: Option<String>,
+    vertical_units: Option<String>,
     binding_trouble: Option<String>,
 }
 
@@ -89,6 +91,8 @@ fn read_base_metadata_and_georef(
         placement,
         embedded_affine,
         geographic_crs,
+        vertical_datum,
+        vertical_units,
         trouble,
     } = parse_georef(&raw_geotiff_tags, base_ifd.width, base_ifd.height);
 
@@ -106,6 +110,8 @@ fn read_base_metadata_and_georef(
         ties,
         placement,
         geographic_crs,
+        vertical_datum,
+        vertical_units,
         binding_trouble,
     })
 }
@@ -122,6 +128,7 @@ fn plan_and_validate_levels(
         width,
         height,
         PixelFormat::Rgba8UnormSrgb,
+        0,
         budget,
         !is_remote,
     );
@@ -316,6 +323,8 @@ impl TiffSource {
             ties: meta.ties,
             placement: meta.placement,
             geographic_crs: meta.geographic_crs,
+            vertical_datum: meta.vertical_datum,
+            vertical_units: meta.vertical_units,
             binding_trouble: meta.binding_trouble,
             levels,
         };

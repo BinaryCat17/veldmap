@@ -5,6 +5,7 @@
 
 mod band_math;
 mod direct;
+mod relief;
 mod swipe;
 mod temporal;
 
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use veldmap_app::gpu_tiles::{GpuTile, GpuTileCache};
 use veldmap_app::render::{
     DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand,
-    OverlayMeshKey, WarpPatchSet,
+    OverlayMeshKey, OverlayVertexLayout, WarpPatchSet,
 };
 use veldmap_core::geo::{Frame, Projection};
 use veldmap_core::tile::{
@@ -46,9 +47,11 @@ pub(super) fn single_patch_layer(
                         level: 0,
                         x: 0,
                         y: 0,
+                        layout: OverlayVertexLayout::Standard,
                     },
                     cell_rect: [0.0, 0.0, 512.0, 512.0],
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    carrier_level: 0,
                     texture,
                 }],
             },
@@ -202,9 +205,11 @@ pub(super) fn scratch_band(
                     level: 0,
                     x: 0,
                     y: 0,
+                    layout: OverlayVertexLayout::Standard,
                 },
                 cell_rect: [0.0, 0.0, f64::from(img_w), f64::from(img_h)],
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
+                carrier_level: 0,
                 texture,
             }],
         },

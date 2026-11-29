@@ -60,6 +60,7 @@ pub mod render;
 mod scene;
 mod stac;
 mod storage;
+mod terrain;
 mod ui;
 mod vectors;
 mod worker;

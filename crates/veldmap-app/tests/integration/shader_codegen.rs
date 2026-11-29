@@ -9,8 +9,8 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use veldmap_app::render::{
     BAND_MATH_COMPOSITE_WGSL, BAND_MATH_MASK_WGSL, BAND_MATH_REDUCE_WGSL,
     BAND_MATH_SCRATCH_MRT_WGSL, BAND_MATH_SCRATCH_WGSL, COMPOSITE_WGSL, GLOBE_WGSL,
-    OVERLAY_CATEGORICAL_WGSL, OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, SCRATCH_NAN_FILL_WGSL,
-    UNIFORM_LAYOUT_SPECS, UniformLayoutSpec, VECTOR_WGSL,
+    OVERLAY_CATEGORICAL_WGSL, OVERLAY_RELIEF_WGSL, OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL,
+    SCRATCH_NAN_FILL_WGSL, UNIFORM_LAYOUT_SPECS, UniformLayoutSpec, VECTOR_WGSL,
 };
 
 fn parse_and_validate(name: &str, wgsl_source: &str) -> (naga::Module, naga::valid::ModuleInfo) {
@@ -121,6 +121,8 @@ fn all_wgsl_shaders_compile_and_match_rust_uniform_layouts() {
         validate_and_compile_all_backends("overlay_scientific.wgsl", OVERLAY_SCIENTIFIC_WGSL);
     let overlay_cat =
         validate_and_compile_all_backends("overlay_categorical.wgsl", OVERLAY_CATEGORICAL_WGSL);
+    let overlay_relief =
+        validate_and_compile_all_backends("overlay_relief.wgsl", OVERLAY_RELIEF_WGSL);
     let vector = validate_and_compile_all_backends("vector.wgsl", VECTOR_WGSL);
     let _composite = validate_and_compile_all_backends("composite.wgsl", COMPOSITE_WGSL);
     let scratch_clear =
@@ -145,6 +147,10 @@ fn all_wgsl_shaders_compile_and_match_rust_uniform_layouts() {
         (
             &overlay_cat,
             &["CameraUniform", "CategoricalPatchUniform", "PaletteUniform"],
+        ),
+        (
+            &overlay_relief,
+            &["CameraUniform", "ReliefPatchUniform", "PaletteUniform"],
         ),
         (&vector, &["CameraUniform", "VectorUniform"]),
         (&scratch_clear, &["ScratchClearUniform"]),

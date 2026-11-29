@@ -32,7 +32,8 @@ fn custom_source_key(source: SourceId, cmap: &Arc<[[u8; 4]]>) -> PaletteKey {
 fn palette_key(track: &DrawOverlayTrack) -> Option<PaletteKey> {
     match track {
         DrawOverlayTrack::Display => None,
-        DrawOverlayTrack::Scientific { colormap, .. } => Some(PaletteKey::Scientific(*colormap)),
+        DrawOverlayTrack::Scientific { colormap, .. }
+        | DrawOverlayTrack::Relief { colormap, .. } => Some(PaletteKey::Scientific(*colormap)),
         DrawOverlayTrack::Categorical {
             source,
             palette,
@@ -138,9 +139,8 @@ impl PaletteCache {
 
         let (lut, custom_weak) = match track {
             DrawOverlayTrack::Display => return,
-            DrawOverlayTrack::Scientific { colormap, .. } => {
-                (scientific_lut_linear(*colormap), None)
-            }
+            DrawOverlayTrack::Scientific { colormap, .. }
+            | DrawOverlayTrack::Relief { colormap, .. } => (scientific_lut_linear(*colormap), None),
             DrawOverlayTrack::Categorical {
                 palette,
                 custom_color_map,

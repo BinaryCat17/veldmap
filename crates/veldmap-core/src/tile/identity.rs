@@ -288,6 +288,11 @@ impl TileStreamSpec {
         }
     }
 
+    /// Return a copy of this spec with `gutter` replaced.
+    pub const fn with_gutter(self, gutter: u8) -> Self {
+        Self { gutter, ..self }
+    }
+
     /// Return a copy of this spec with `decode_rev` replaced.
     pub const fn with_decode_rev(self, decode_rev: u32) -> Self {
         Self { decode_rev, ..self }

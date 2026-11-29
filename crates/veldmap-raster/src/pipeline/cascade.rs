@@ -1,7 +1,8 @@
 //! Single-pass pyramid band cascade (`Cascade`): builds every coarser pyramid
 //! level from a top-to-bottom stream of base-level row bands with exact 2x2
-//! block alignment and predictable working memory (`bytes`) across
-//! `Rgba8UnormSrgb`, `R32Float`, `R8Uint`, and `R16Uint` tracks.
+//! block alignment, optional 1-texel overlap buffering (`gutter = 1` for
+//! `R32Float` DEM relief streams), and predictable working memory (`bytes`)
+//! across `Rgba8UnormSrgb`, `R32Float`, `R8Uint`, and `R16Uint` tracks.
 
 use veldmap_core::tile::{PixelFormat, RASTER_TILE_SIZE, grid_dim, tile_extent};
 
@@ -9,20 +10,58 @@ use crate::RasterError;
 
 use super::resample::{bleed_alpha, halve_f32, halve_rgba8, halve_uint_nearest};
 
-/// Callback invoked whenever a cascade tile `(level, tx, ty, w, h, bytes)`
-/// is completed.
-pub type TileEmit<'a> =
-    &'a mut dyn FnMut(u8, u32, u32, u32, u32, Vec<u8>) -> Result<(), RasterError>;
+/// Structured tile payload emitted by [`super::RasterSource::produce_pass`]
+/// and internal pyramid drivers.
+#[derive(Clone, Debug)]
+pub struct EmittedTile {
+    pub level: u8,
+    pub x: u32,
+    pub y: u32,
+    /// Total encoded tile width in texels (`valid_w + 2 * gutter`).
+    pub width: u32,
+    /// Total encoded tile height in texels (`valid_h + 2 * gutter`).
+    pub height: u32,
+    /// Valid interior width in texels (excluding border gutters).
+    pub valid_w: u32,
+    /// Valid interior height in texels (excluding border gutters).
+    pub valid_h: u32,
+    /// Border gutter width in texels (`0` for standard tiles, `1` for DEM
+    /// relief tiles).
+    pub gutter: u8,
+    /// Tightly packed row-major pixel bytes (`width * height * bpp`).
+    pub bytes: Vec<u8>,
+}
+
+impl EmittedTile {
+    /// Construct an unguttered tile (`width == valid_w`, `height == valid_h`,
+    /// `gutter == 0`).
+    pub fn unguttered(level: u8, x: u32, y: u32, width: u32, height: u32, bytes: Vec<u8>) -> Self {
+        Self {
+            level,
+            x,
+            y,
+            width,
+            height,
+            valid_w: width,
+            valid_h: height,
+            gutter: 0,
+            bytes,
+        }
+    }
+}
+
+/// Callback invoked whenever a cascade or pointwise tile is completed.
+pub type TileEmit<'a> = &'a mut dyn FnMut(EmittedTile) -> Result<(), RasterError>;
 
 /// Wrap a display-track [`TileEmit`] callback so every emitted RGBA8 tile runs
 /// [`bleed_alpha`] before delivery (kept composable outside [`Cascade`] so
 /// non-display scientific/categorical tracks never bleed alpha).
 pub(crate) fn bleed_display_emit<'a>(
     emit: TileEmit<'a>,
-) -> impl FnMut(u8, u32, u32, u32, u32, Vec<u8>) -> Result<(), RasterError> + 'a {
-    move |lvl, tx, ty, tw, th, mut rgba| {
-        bleed_alpha(&mut rgba, tw, th);
-        emit(lvl, tx, ty, tw, th, rgba)
+) -> impl FnMut(EmittedTile) -> Result<(), RasterError> + 'a {
+    move |mut tile| {
+        bleed_alpha(&mut tile.bytes, tile.width, tile.height);
+        emit(tile)
     }
 }
 
@@ -33,11 +72,20 @@ struct CascadeBand {
     top: u32,
     filled: u32,
     buf: Vec<u8>,
+    /// Saved last row of the previous flushed tile band for `gutter = 1`
+    /// top-halo continuity (`0` bytes when `gutter == 0`).
+    prev_row: Vec<u8>,
+    has_prev: bool,
 }
 
 impl CascadeBand {
-    fn new(level: u8, width: u32, height: u32, bpp: usize) -> Self {
+    fn new(level: u8, width: u32, height: u32, bpp: usize, gutter: u8) -> Self {
         let rows = height.min(RASTER_TILE_SIZE);
+        let prev_row = if gutter > 0 {
+            vec![0; (width as usize) * bpp]
+        } else {
+            Vec::new()
+        };
         Self {
             level,
             width,
@@ -45,6 +93,8 @@ impl CascadeBand {
             top: 0,
             filled: 0,
             buf: vec![0; (width as usize) * (rows as usize) * bpp],
+            prev_row,
+            has_prev: false,
         }
     }
 
@@ -54,19 +104,25 @@ impl CascadeBand {
 }
 
 /// Exact working memory in bytes required by [`Cascade`] for `(base_w, base_h)`
-/// in `format`.
-pub(crate) fn bytes(base_w: u32, base_h: u32, format: PixelFormat) -> u64 {
+/// in `format` with `gutter` (`0` or `1`).
+pub(crate) fn bytes(base_w: u32, base_h: u32, format: PixelFormat, gutter: u8) -> u64 {
     let bpp = format.bytes_per_pixel() as u64;
-    bands_bytes(base_w, base_h, bpp).saturating_add(flush_bytes(base_w, base_h, bpp))
+    bands_bytes(base_w, base_h, bpp, gutter)
+        .saturating_add(flush_bytes(base_w, base_h, bpp, gutter))
 }
 
-fn bands_bytes(base_w: u32, base_h: u32, bpp: u64) -> u64 {
+fn bands_bytes(base_w: u32, base_h: u32, bpp: u64, gutter: u8) -> u64 {
+    let extra_row = u64::from(gutter > 0);
     levels(base_w, base_h)
-        .map(|(w, h, _)| u64::from(w) * u64::from(h.min(RASTER_TILE_SIZE)) * bpp)
+        .map(|(w, h, _)| {
+            let rows = u64::from(h.min(RASTER_TILE_SIZE)).saturating_add(extra_row);
+            u64::from(w).saturating_mul(rows).saturating_mul(bpp)
+        })
         .sum()
 }
 
-fn flush_bytes(base_w: u32, base_h: u32, bpp: u64) -> u64 {
+fn flush_bytes(base_w: u32, base_h: u32, bpp: u64, gutter: u8) -> u64 {
+    let pad = 2 * u64::from(gutter);
     let halves: u64 = levels(base_w, base_h)
         .filter(|(_, _, is_apex)| !is_apex)
         .map(|(w, h, _)| {
@@ -76,7 +132,9 @@ fn flush_bytes(base_w: u32, base_h: u32, bpp: u64) -> u64 {
         .sum();
     let tile = levels(base_w, base_h)
         .map(|(w, h, _)| {
-            u64::from(w.min(RASTER_TILE_SIZE)) * u64::from(h.min(RASTER_TILE_SIZE)) * bpp
+            let tw = u64::from(w.min(RASTER_TILE_SIZE)).saturating_add(pad);
+            let th = u64::from(h.min(RASTER_TILE_SIZE)).saturating_add(pad);
+            tw.saturating_mul(th).saturating_mul(bpp)
         })
         .max()
         .unwrap_or(0);
@@ -99,24 +157,81 @@ fn levels(base_w: u32, base_h: u32) -> impl Iterator<Item = (u32, u32, bool)> {
     })
 }
 
+/// Append one `R32Float` row of length `tw + 2` (left halo + `tw` valid pixels
+/// + right halo) to `dst`, filling out-of-bounds halo texels with `f32::NAN`.
+fn push_f32_gutter1_row(
+    dst: &mut Vec<u8>,
+    src_row: Option<&[u8]>,
+    x_start: usize,
+    tw: usize,
+    full_w: usize,
+) {
+    const BPP: usize = 4;
+    let nan = f32::NAN.to_ne_bytes();
+    let Some(row) = src_row else {
+        for _ in 0..tw + 2 {
+            dst.extend_from_slice(&nan);
+        }
+        return;
+    };
+    if x_start > 0 {
+        let off = (x_start - 1) * BPP;
+        dst.extend_from_slice(&row[off..off + BPP]);
+    } else {
+        dst.extend_from_slice(&nan);
+    }
+    let body_off = x_start * BPP;
+    dst.extend_from_slice(&row[body_off..body_off + tw * BPP]);
+    let x_end = x_start + tw;
+    if x_end < full_w {
+        let off = x_end * BPP;
+        dst.extend_from_slice(&row[off..off + BPP]);
+    } else {
+        dst.extend_from_slice(&nan);
+    }
+}
+
 /// Top-to-bottom streaming typed pyramid builder.
 pub(crate) struct Cascade {
     format: PixelFormat,
+    gutter: u8,
     bands: Vec<CascadeBand>,
 }
 
 impl Cascade {
-    /// Allocate cascade bands for `format` from `base_level` up to the
-    /// single-tile apex.
-    pub(crate) fn new(base_level: u8, base_w: u32, base_h: u32, format: PixelFormat) -> Self {
+    /// Allocate cascade bands for `format` and `gutter` (`0` or `1` on
+    /// `R32Float`) from `base_level` up to the single-tile apex.
+    pub(crate) fn new(
+        base_level: u8,
+        base_w: u32,
+        base_h: u32,
+        format: PixelFormat,
+        gutter: u8,
+    ) -> Self {
+        let effective_gutter = if gutter == 1 && format == PixelFormat::R32Float {
+            1
+        } else {
+            debug_assert_eq!(gutter, 0, "Cascade only supports gutter=1 on R32Float");
+            0
+        };
         let bpp = format.bytes_per_pixel();
         let bands = levels(base_w, base_h)
             .enumerate()
             .map(|(idx, (w, h, _))| {
-                CascadeBand::new(base_level.saturating_add(idx as u8), w, h, bpp)
+                CascadeBand::new(
+                    base_level.saturating_add(idx as u8),
+                    w,
+                    h,
+                    bpp,
+                    effective_gutter,
+                )
             })
             .collect();
-        Self { format, bands }
+        Self {
+            format,
+            gutter: effective_gutter,
+            bands,
+        }
     }
 
     /// Feed `nrows` contiguous rows at `base_level`.
@@ -132,10 +247,10 @@ impl Cascade {
         self.feed(0, rows, nrows, emit)
     }
 
-    /// Flush all incomplete bottom-edge bands top-down.
+    /// Flush all incomplete or lookahead-deferred bottom-edge bands top-down.
     pub(crate) fn finish(mut self, emit: TileEmit<'_>) -> Result<(), RasterError> {
         for i in 0..self.bands.len() {
-            self.flush(i, emit)?;
+            self.flush(i, None, emit)?;
         }
         Ok(())
     }
@@ -149,9 +264,11 @@ impl Cascade {
     ) -> Result<(), RasterError> {
         let bpp = self.format.bytes_per_pixel();
         let width = self.bands[i].width as usize;
+        let row_bytes = width
+            .checked_mul(bpp)
+            .ok_or_else(|| RasterError::Decode("cascade row stride overflow".into()))?;
         let expected_len = (nrows as usize)
-            .checked_mul(width)
-            .and_then(|px| px.checked_mul(bpp))
+            .checked_mul(row_bytes)
             .ok_or_else(|| RasterError::Decode("cascade row slice size overflow".into()))?;
         if data.len() < expected_len {
             return Err(RasterError::Decode(format!(
@@ -162,6 +279,14 @@ impl Cascade {
         }
         let mut fed = 0u32;
         while fed < nrows {
+            // If the prior full band was deferred waiting for its 1-row bottom
+            // halo lookahead, flush it now using the next incoming row.
+            if self.gutter > 0 && self.bands[i].filled == self.bands[i].rows() {
+                let next_start = (fed as usize) * row_bytes;
+                let next_row = &data[next_start..next_start + row_bytes];
+                self.flush(i, Some(next_row), emit)?;
+            }
+
             let band = &mut self.bands[i];
             let take = (band.rows() - band.filled).min(nrows - fed);
             if take == 0 {
@@ -170,21 +295,29 @@ impl Cascade {
                     band.level, band.height
                 )));
             }
-            let src_start = (fed as usize) * width * bpp;
-            let copy_len = (take as usize) * width * bpp;
-            let dst_start = (band.filled as usize) * width * bpp;
+            let src_start = (fed as usize) * row_bytes;
+            let copy_len = (take as usize) * row_bytes;
+            let dst_start = (band.filled as usize) * row_bytes;
             band.buf[dst_start..dst_start + copy_len]
                 .copy_from_slice(&data[src_start..src_start + copy_len]);
             band.filled += take;
             fed += take;
-            if band.filled == band.rows() {
-                self.flush(i, emit)?;
+
+            let ready_to_flush = band.filled == band.rows()
+                && (self.gutter == 0 || band.top + band.filled >= band.height);
+            if ready_to_flush {
+                self.flush(i, None, emit)?;
             }
         }
         Ok(())
     }
 
-    fn flush(&mut self, i: usize, emit: TileEmit<'_>) -> Result<(), RasterError> {
+    fn flush(
+        &mut self,
+        i: usize,
+        next_row: Option<&[u8]>,
+        emit: TileEmit<'_>,
+    ) -> Result<(), RasterError> {
         let bpp = self.format.bytes_per_pixel();
         let (level, width, top, rows) = {
             let band = &self.bands[i];
@@ -195,20 +328,65 @@ impl Cascade {
         }
 
         let ty = top / RASTER_TILE_SIZE;
-        for tx in 0..grid_dim(width) {
-            let tw = tile_extent(tx, width);
-            let mut tile = Vec::with_capacity((tw as usize) * (rows as usize) * bpp);
-            let buf = &self.bands[i].buf;
-            for row in 0..rows as usize {
-                let from = (row * (width as usize) + (tx * RASTER_TILE_SIZE) as usize) * bpp;
-                tile.extend_from_slice(&buf[from..from + (tw as usize) * bpp]);
+        let width_usize = width as usize;
+        let row_bytes = width_usize * bpp;
+
+        if self.gutter == 0 {
+            for tx in 0..grid_dim(width) {
+                let tw = tile_extent(tx, width);
+                let mut tile = Vec::with_capacity((tw as usize) * (rows as usize) * bpp);
+                let buf = &self.bands[i].buf;
+                for row in 0..rows as usize {
+                    let from = (row * width_usize + (tx * RASTER_TILE_SIZE) as usize) * bpp;
+                    tile.extend_from_slice(&buf[from..from + (tw as usize) * bpp]);
+                }
+                emit(EmittedTile::unguttered(level, tx, ty, tw, rows, tile))?;
             }
-            emit(level, tx, ty, tw, rows, tile)?;
+        } else {
+            let g = u32::from(self.gutter);
+            for tx in 0..grid_dim(width) {
+                let tw = tile_extent(tx, width);
+                let out_w = tw + 2 * g;
+                let out_h = rows + 2 * g;
+                let x_start = (tx * RASTER_TILE_SIZE) as usize;
+                let tw_usize = tw as usize;
+                let mut tile = Vec::with_capacity((out_w as usize) * (out_h as usize) * bpp);
+                let band = &self.bands[i];
+
+                // Top halo row.
+                let prev_slice = band.has_prev.then_some(band.prev_row.as_slice());
+                push_f32_gutter1_row(&mut tile, prev_slice, x_start, tw_usize, width_usize);
+                // Interior rows.
+                for row in 0..rows as usize {
+                    let off = row * row_bytes;
+                    let src_row = &band.buf[off..off + row_bytes];
+                    push_f32_gutter1_row(&mut tile, Some(src_row), x_start, tw_usize, width_usize);
+                }
+                // Bottom halo row.
+                push_f32_gutter1_row(&mut tile, next_row, x_start, tw_usize, width_usize);
+
+                emit(EmittedTile {
+                    level,
+                    x: tx,
+                    y: ty,
+                    width: out_w,
+                    height: out_h,
+                    valid_w: tw,
+                    valid_h: rows,
+                    gutter: self.gutter,
+                    bytes: tile,
+                })?;
+            }
+            let last_off = ((rows - 1) as usize) * row_bytes;
+            let band = &mut self.bands[i];
+            band.prev_row
+                .copy_from_slice(&band.buf[last_off..last_off + row_bytes]);
+            band.has_prev = true;
         }
 
         let half = if i + 1 < self.bands.len() {
             let band = &self.bands[i];
-            let filled = &band.buf[..(width as usize) * (rows as usize) * bpp];
+            let filled = &band.buf[..width_usize * (rows as usize) * bpp];
             debug_assert_eq!(width.div_ceil(2), self.bands[i + 1].width);
             let halved = match self.format {
                 PixelFormat::Rgba8UnormSrgb => halve_rgba8(filled, width, rows),

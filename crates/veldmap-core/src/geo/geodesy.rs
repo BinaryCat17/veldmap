@@ -80,6 +80,35 @@ impl Ellipsoid {
         (ecef, normal)
     }
 
+    /// Compute the exact WGS84 surface metric tangent vectors
+    /// `(dP/dlat_rad, dP/dlon_rad)` in **metres per radian** together with the
+    /// outward unit geodetic normal at `(lat_deg, lon_deg)`.
+    ///
+    /// Both tangent vectors are strictly orthogonal to the outward normal and
+    /// avoid `~6.37e6 m` ECEF subtraction cancellation down to sub-millimetre
+    /// pixel spacings.
+    #[inline]
+    pub(crate) fn surface_metric_tangents(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+    ) -> (DVec3, DVec3, DVec3) {
+        let (sin_lat, cos_lat) = lat_deg.to_radians().sin_cos();
+        let (sin_lon, cos_lon) = lon_deg.to_radians().sin_cos();
+        let e2 = self.eccentricity_sq();
+        let denom_sq = 1.0 - e2 * sin_lat * sin_lat;
+        let denom = denom_sq.sqrt();
+        let prime_vertical = self.semi_major_m / denom;
+        let meridional = self.semi_major_m * (1.0 - e2) / (denom_sq * denom);
+
+        let normal = DVec3::new(cos_lat * cos_lon, cos_lat * sin_lon, sin_lat);
+        let e_east = DVec3::new(-sin_lon, cos_lon, 0.0);
+        let e_north = DVec3::new(-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat);
+        let dp_dlat = e_north * meridional;
+        let dp_dlon = e_east * (prime_vertical * cos_lat);
+        (dp_dlat, dp_dlon, normal)
+    }
+
     /// Evaluate a separable `lats_deg.len() x lons_deg.len()` row-major grid of
     /// surface (`height_m = 0.0`) ECEF points and outward unit normals,
     /// computing trigonometry once per row and once per column.
@@ -302,7 +331,7 @@ pub(in crate::geo) fn spherical_centroid(
 
 /// Shift `lon_deg` by an integer multiple of 360 degrees so it lies within
 /// `[-180, +180]` of `base`.
-pub(in crate::geo) fn unwind(base: f64, lon_deg: f64) -> f64 {
+pub(crate) fn unwind(base: f64, lon_deg: f64) -> f64 {
     let apart = lon_deg - base;
     let turns = if apart > 180.0 {
         ((apart - 180.0) / TURN_DEG).ceil()

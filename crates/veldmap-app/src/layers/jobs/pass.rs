@@ -12,7 +12,7 @@ use veldmap_raster::{
 };
 use veldmap_storage::DiskTileKey;
 
-use crate::gpu_tiles::tile_format_bytes;
+use crate::gpu_tiles::tile_stream_bytes;
 
 use super::super::disk_cache::{TileWriteBatch, load_cached_tile};
 use super::super::runtime::OverlayRuntime;
@@ -159,45 +159,44 @@ fn run_source_pass(spec: &PassJobSpec, already_hit: &HashSet<TileKey>) -> Result
         .runtime
         .decode_context_with_nodata(pass_cancel, spec.nodata_override);
 
-    let result =
-        spec.source
-            .produce_pass(stream_spec, &ctx, &mut |level, tx, ty, tw, th, bytes| {
-                if pass_cancel.is_cancelled() {
-                    return Err(RasterError::Cancelled);
-                }
-                let tk = spec.meta.tile_key(level, tx, ty);
-                if already_hit.contains(&tk) {
-                    return Ok(());
-                }
-                let mut tile = DecodedTile::try_new(tw, th, stream_spec.format, bytes)
-                    .map_err(|e| RasterError::Decode(e.to_string()))?;
-                if let Some(ref disk) = spec.runtime.disk_cache {
-                    write_batch.push_and_maybe_flush(
-                        disk,
-                        DiskTileKey::from_tile_key(spec.fingerprint_hex.clone(), &tk),
-                        &tile,
-                        pass_cancel,
-                    );
-                }
+    let result = spec.source.produce_pass(stream_spec, &ctx, &mut |emitted| {
+        if pass_cancel.is_cancelled() {
+            return Err(RasterError::Cancelled);
+        }
+        let tk = spec.meta.tile_key(emitted.level, emitted.x, emitted.y);
+        if already_hit.contains(&tk) {
+            return Ok(());
+        }
+        let mut tile = DecodedTile::try_with_valid_region(
+            emitted.width,
+            emitted.height,
+            emitted.valid_w,
+            emitted.valid_h,
+            emitted.gutter,
+            stream_spec.format,
+            emitted.bytes,
+        )
+        .map_err(|e| RasterError::Decode(e.to_string()))?;
+        if let Some(ref disk) = spec.runtime.disk_cache {
+            write_batch.push_and_maybe_flush(
+                disk,
+                DiskTileKey::from_tile_key(spec.fingerprint_hex.clone(), &tk),
+                &tile,
+                pass_cancel,
+            );
+        }
 
-                // Read live `wanted_shared` briefly (never nesting locks) so mid-pass
-                // zooms upload tiles matching the current viewport.
-                let should_upload = level == max_level
-                    || initial_missing.contains(&tk)
-                    || lock_unpoisoned(&spec.wanted_shared).contains(&tk);
-                if should_upload {
-                    generate_tile_mipmaps(&mut tile);
-                    let _ = deliver_pass_tile(
-                        &spec.runtime,
-                        stream_key,
-                        pass_id,
-                        tk,
-                        tile,
-                        pass_cancel,
-                    );
-                }
-                Ok(())
-            });
+        // Read live `wanted_shared` briefly (never nesting locks) so mid-pass
+        // zooms upload tiles matching the current viewport.
+        let should_upload = emitted.level == max_level
+            || initial_missing.contains(&tk)
+            || lock_unpoisoned(&spec.wanted_shared).contains(&tk);
+        if should_upload {
+            generate_tile_mipmaps(&mut tile);
+            let _ = deliver_pass_tile(&spec.runtime, stream_key, pass_id, tk, tile, pass_cancel);
+        }
+        Ok(())
+    });
 
     if let Some(ref disk) = spec.runtime.disk_cache {
         if result.is_ok() {
@@ -250,7 +249,11 @@ pub(super) fn submit_pass_job(spec: PassJobSpec) {
 
     let job = DecodeJob {
         key: DecodeJobKey::Pass(stream_key),
-        queued_bytes: queued_bytes.max(tile_format_bytes(RASTER_TILE_SIZE, spec.meta.spec.format)),
+        queued_bytes: queued_bytes.max(tile_stream_bytes(
+            RASTER_TILE_SIZE,
+            spec.meta.spec.format,
+            spec.meta.spec.gutter,
+        )),
         cancel: pass_cancel,
         work: Box::new(move || run_pass_job(spec, guard)),
     };

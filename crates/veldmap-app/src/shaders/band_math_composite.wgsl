@@ -113,18 +113,18 @@ fn fs_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32
 
     var out_color: vec4<f32>;
 
-    // Mode 6: Direct Display dual-epoch RGB cross-fade (`rgba0_tex` vs `rgba1_tex`).
-    if params.mode == 6u {
+    // Direct Display dual-epoch RGB cross-fade (`rgba0_tex` vs `rgba1_tex`).
+    if params.mode == COMPOSITE_MODE_DIRECT_DISPLAY_CROSS_FADE {
         let c0 = load_rgba_safe(rgba0_tex, px);
         let c1 = load_rgba_safe(rgba1_tex, px);
         out_color = cross_fade_straight(c0, c1, params.rgb_inv_range.w);
-    } else if params.mode == 5u {
-        // Mode 5: BandMath RGB dual-epoch cross-fade (`rgba0_tex` vs live Epoch B `band0..2 + mask`).
+    } else if params.mode == COMPOSITE_MODE_BAND_MATH_RGB_CROSS_FADE {
+        // BandMath RGB dual-epoch cross-fade (`rgba0_tex` vs live Epoch B `band0..2 + mask`).
         let c0 = load_rgba_safe(rgba0_tex, px);
         let c1 = stretch_band_rgb_linear(px);
         out_color = cross_fade_straight(c0, c1, params.rgb_inv_range.w);
-    } else if params.mode == 3u {
-        // Mode 3: 3-band physical RGB composite (also used with `blend: None` to bake Epoch A).
+    } else if params.mode == COMPOSITE_MODE_RGB_COMPOSITE {
+        // 3-band physical RGB composite (also used with `blend: None` to bake Epoch A).
         out_color = stretch_band_rgb_linear(px);
     } else {
         if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {

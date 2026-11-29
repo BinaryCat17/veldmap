@@ -11,9 +11,10 @@ use veldmap_raster::ExternalBandMeta;
 use crate::band_math::{BandMathFormula, clamp_rgb_gamma};
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::layers::{
-    BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, StacCogAuthMode, StretchPreset,
-    TrackKind,
+    BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, ReliefStyleSpec,
+    StacCogAuthMode, StretchPreset, TrackKind,
 };
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 fn deserialize_str_variant<T>(raw: &str) -> Option<T>
 where
@@ -84,6 +85,18 @@ wire_enum!(WireTrackKind <-> TrackKind {
     Display,
     Scientific,
     Categorical,
+    Relief,
+});
+
+wire_enum!(WireReliefMode <-> ReliefMode {
+    Hillshade,
+    Slope,
+    Aspect,
+});
+
+wire_enum!(WireReliefBlendMode <-> ReliefBlendMode {
+    Normal,
+    Multiply,
 });
 
 wire_enum!(WireStretchPreset <-> StretchPreset {
@@ -189,6 +202,53 @@ impl SavedNodataOverride {
     }
 }
 
+/// Forward-compatible wire proxy for [`ReliefStyleSpec`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct SavedReliefStyle {
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    mode: Option<WireReliefMode>,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    blend_mode: Option<WireReliefBlendMode>,
+    sun_azimuth_deg: Option<f32>,
+    sun_altitude_deg: Option<f32>,
+    z_factor: Option<f32>,
+    slope_max_deg: Option<f32>,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    colormap: Option<WireColormapId>,
+    invert_colormap: bool,
+}
+
+impl From<&ReliefStyleSpec> for SavedReliefStyle {
+    fn from(spec: &ReliefStyleSpec) -> Self {
+        Self {
+            mode: spec.mode.map(WireReliefMode::from),
+            blend_mode: spec.blend_mode.map(WireReliefBlendMode::from),
+            sun_azimuth_deg: spec.sun_azimuth_deg,
+            sun_altitude_deg: spec.sun_altitude_deg,
+            z_factor: spec.z_factor,
+            slope_max_deg: spec.slope_max_deg,
+            colormap: spec.colormap.map(WireColormapId::from),
+            invert_colormap: spec.invert_colormap,
+        }
+    }
+}
+
+impl From<&SavedReliefStyle> for ReliefStyleSpec {
+    fn from(saved: &SavedReliefStyle) -> Self {
+        Self {
+            mode: saved.mode.map(ReliefMode::from),
+            blend_mode: saved.blend_mode.map(ReliefBlendMode::from),
+            sun_azimuth_deg: saved.sun_azimuth_deg,
+            sun_altitude_deg: saved.sun_altitude_deg,
+            z_factor: saved.z_factor,
+            slope_max_deg: saved.slope_max_deg,
+            colormap: saved.colormap.map(ColormapId::from),
+            invert_colormap: saved.invert_colormap,
+        }
+    }
+}
+
 /// Forward-compatible `session.json` wire proxy for [`LayerStyleSpec`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -207,6 +267,8 @@ pub(super) struct SavedLayerStyle {
     invert_colormap: bool,
     #[serde(deserialize_with = "deserialize_lossy_opt")]
     categorical_palette: Option<WireCategoricalPaletteId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relief: Option<SavedReliefStyle>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -227,6 +289,7 @@ impl From<&LayerStyleSpec> for SavedLayerStyle {
             colormap: spec.colormap.map(WireColormapId::from),
             invert_colormap: spec.invert_colormap,
             categorical_palette: spec.categorical_palette.map(WireCategoricalPaletteId::from),
+            relief: spec.relief.as_ref().map(SavedReliefStyle::from),
             nodata_override: SavedNodataOverride::from_domain(spec.nodata_override),
         }
     }
@@ -244,6 +307,7 @@ impl From<&SavedLayerStyle> for LayerStyleSpec {
             colormap: saved.colormap.map(ColormapId::from),
             invert_colormap: saved.invert_colormap,
             categorical_palette: saved.categorical_palette.map(CategoricalPaletteId::from),
+            relief: saved.relief.as_ref().map(ReliefStyleSpec::from),
             nodata_override: saved.nodata_override.map_or(
                 veldmap_core::tile::NodataOverride::Source,
                 SavedNodataOverride::to_domain,

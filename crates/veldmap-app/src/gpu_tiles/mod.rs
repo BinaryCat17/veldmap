@@ -27,9 +27,24 @@ pub(crate) fn display_tile_mip_bytes(tile_px: u32) -> usize {
 /// `format` (full mip chain for `Rgba8UnormSrgb` / `R32Float`; 1 mip for
 /// discrete categorical `R8Uint` / `R16Uint`).
 pub(crate) fn tile_format_bytes(tile_px: u32, format: PixelFormat) -> usize {
-    let mips = match format {
-        PixelFormat::Rgba8UnormSrgb | PixelFormat::R32Float => max_mip_levels(tile_px, tile_px),
-        PixelFormat::R8Uint | PixelFormat::R16Uint => 1,
+    tile_stream_bytes(tile_px, format, 0)
+}
+
+/// Estimated GPU byte footprint of one square tile (`valid_px x valid_px` plus
+/// `2 * gutter` border texels) for `(format, gutter)`.
+///
+/// Guttered tiles (`gutter > 0`, e.g., `514×514` `R32Float` DEM relief tiles)
+/// are strictly 1-mip (`1,056,784 B`), avoiding the ~32% permanent VRAM
+/// appetite over-weighting of a full-mip `R32Float` estimate (`1,398,100 B`).
+pub(crate) fn tile_stream_bytes(valid_px: u32, format: PixelFormat, gutter: u8) -> usize {
+    let side = valid_px.saturating_add(2 * u32::from(gutter));
+    let mips = if gutter > 0 {
+        1
+    } else {
+        match format {
+            PixelFormat::Rgba8UnormSrgb | PixelFormat::R32Float => max_mip_levels(side, side),
+            PixelFormat::R8Uint | PixelFormat::R16Uint => 1,
+        }
     };
-    mip_chain_byte_size(tile_px, tile_px, format, mips).max(1)
+    mip_chain_byte_size(side, side, format, mips).max(1)
 }

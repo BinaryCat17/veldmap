@@ -2,25 +2,33 @@
 // `band_math_reduce.wgsl` and `band_math_composite.wgsl` so single-epoch,
 // dual-epoch reduction, and final compositing evaluate identical formulas.
 
+const COMPOSITE_MODE_NORMALIZED_DIFF: u32 = 0u;
+const COMPOSITE_MODE_DIFFERENCE: u32 = 1u;
+const COMPOSITE_MODE_RATIO: u32 = 2u;
+const COMPOSITE_MODE_RGB_COMPOSITE: u32 = 3u;
+const COMPOSITE_MODE_SINGLE_BAND_PASSTHROUGH: u32 = 4u;
+const COMPOSITE_MODE_BAND_MATH_RGB_CROSS_FADE: u32 = 5u;
+const COMPOSITE_MODE_DIRECT_DISPLAY_CROSS_FADE: u32 = 6u;
+
 struct ScalarEval {
     value: f32,
     valid: bool,
 };
 
-/// Evaluate a 2-band scalar formula (`0 = (A-B)/(A+B)`, `1 = A-B`, `2 = A/B`).
+/// Evaluate a 2-band scalar formula (`NormalizedDiff`, `Difference`, `Ratio`).
 /// Unsupported modes return `valid = false` (caller discards or writes qNaN).
 fn eval_scalar_formula(mode: u32, a: f32, b: f32) -> ScalarEval {
-    if mode == 0u {
+    if mode == COMPOSITE_MODE_NORMALIZED_DIFF {
         let denom = a + b;
         if abs(denom) < 1e-6 {
             return ScalarEval(0.0, false);
         }
         let v = (a - b) / denom;
         return ScalarEval(v, is_finite_f32(v));
-    } else if mode == 1u {
+    } else if mode == COMPOSITE_MODE_DIFFERENCE {
         let v = a - b;
         return ScalarEval(v, is_finite_f32(v));
-    } else if mode == 2u {
+    } else if mode == COMPOSITE_MODE_RATIO {
         if abs(b) < 1e-6 {
             return ScalarEval(0.0, false);
         }
@@ -30,11 +38,11 @@ fn eval_scalar_formula(mode: u32, a: f32, b: f32) -> ScalarEval {
     return ScalarEval(0.0, false);
 }
 
-/// Load and evaluate a scalar formula (`0 = (A-B)/(A+B)`, `1 = A-B`, `2 = A/B`,
-/// `4 = single-band passthrough A`) from `band0`/`band1` at pixel `px`.
+/// Load and evaluate a scalar formula (`NormalizedDiff`, `Difference`, `Ratio`,
+/// or `SingleBandPassthrough`) from `band0`/`band1` at pixel `px`.
 ///
-/// Mode `4u` returns before loading `band1` so a 1×1 dummy texture is never
-/// read out of bounds on single-band passthrough layers.
+/// `COMPOSITE_MODE_SINGLE_BAND_PASSTHROUGH` returns before loading `band1` so a
+/// 1×1 dummy texture is never read out of bounds on single-band passthrough layers.
 fn eval_band_scalar(
     mode: u32,
     band0: texture_2d<f32>,
@@ -45,7 +53,7 @@ fn eval_band_scalar(
     if !is_finite_f32(a) {
         return ScalarEval(0.0, false);
     }
-    if mode == 4u {
+    if mode == COMPOSITE_MODE_SINGLE_BAND_PASSTHROUGH {
         return ScalarEval(a, true);
     }
     let b = textureLoad(band1, px, 0).r;

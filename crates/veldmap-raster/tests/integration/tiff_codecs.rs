@@ -250,8 +250,8 @@ fn decodes_big_endian_f32_pass_preserving_nan() {
     let be_src = open_mem_tiff(be_tiff, &harness.budget, &harness.cancel)
         .expect("open Big-Endian Float32 TIFF");
     let mut emitted = Vec::new();
-    let mut emit_fn = |level: u8, x: u32, y: u32, w: u32, h: u32, bytes: Vec<u8>| {
-        emitted.push((level, x, y, w, h, bytes));
+    let mut emit_fn = |tile: veldmap_raster::EmittedTile| {
+        emitted.push(tile);
         Ok(())
     };
     be_src
@@ -262,9 +262,9 @@ fn decodes_big_endian_f32_pass_preserving_nan() {
         )
         .expect("produce_pass R32Float");
     assert_eq!(emitted.len(), 1);
-    assert_eq!((emitted[0].3, emitted[0].4), (2, 2));
+    assert_eq!((emitted[0].width, emitted[0].height), (2, 2));
     let pass_vals: Vec<f32> = emitted[0]
-        .5
+        .bytes
         .chunks_exact(4)
         .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
         .collect();

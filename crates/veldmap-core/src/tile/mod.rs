@@ -31,7 +31,9 @@ pub use key::{QuadTileId, TileKey, compose_uv_rect};
 #[cfg(any(test, feature = "test-support"))]
 pub use overlay::MIN_WARP_SEGMENTS;
 pub use overlay::{
-    MAX_WARP_SEGMENTS, OverlayCullTree, WarpPatch, build_warp_patch, level_segments,
+    MAX_WARP_SEGMENTS, OverlayCullTree, ReliefWarpPatch, TerrainSample, WarpPatch,
+    aspect_compass_label, build_relief_warp_patch, build_warp_patch, contravariant_tangents_at,
+    level_segments, sample_terrain_from_3x3,
 };
 pub use pyramid::{
     CarrierLayout, RASTER_TILE_SIZE, cell_image_rect, cell_uv_rect, grid_dim, level_count,

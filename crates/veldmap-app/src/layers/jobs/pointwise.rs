@@ -11,7 +11,7 @@ use veldmap_raster::{
 };
 use veldmap_storage::DiskTileKey;
 
-use crate::gpu_tiles::tile_format_bytes;
+use crate::gpu_tiles::tile_stream_bytes;
 
 use super::super::disk_cache::load_cached_tile;
 use super::super::runtime::OverlayRuntime;
@@ -318,7 +318,7 @@ fn spawn_remote_pointwise_job(
         let job_cancel = cancel.clone();
         let job = DecodeJob {
             key: DecodeJobKey::Tile(tile_key),
-            queued_bytes: tile_format_bytes(RASTER_TILE_SIZE, tile_key.format),
+            queued_bytes: tile_stream_bytes(RASTER_TILE_SIZE, tile_key.format, tile_key.gutter),
             cancel,
             work: Box::new(move || {
                 run_pointwise_job(PointwiseRunArgs {
@@ -358,7 +358,7 @@ fn submit_direct_pointwise_job(
     let pool = runtime.pool_for_source(source.is_remote());
     let job = DecodeJob {
         key: DecodeJobKey::Tile(tile_key),
-        queued_bytes: tile_format_bytes(RASTER_TILE_SIZE, tile_key.format),
+        queued_bytes: tile_stream_bytes(RASTER_TILE_SIZE, tile_key.format, tile_key.gutter),
         cancel: cancel.clone(),
         work: Box::new(move || {
             run_pointwise_job(PointwiseRunArgs {

@@ -168,6 +168,18 @@ fn upload_batch_report_isolates_stream_keys_and_tile_format_bytes() {
     assert_eq!(cat8_bytes, 512 * 512, "R8Uint is 1-mip 1 B/px");
     assert_eq!(cat16_bytes, 512 * 512 * 2, "R16Uint is 1-mip 2 B/px");
 
+    let relief_g1_bytes = crate::gpu_tiles::tile_stream_bytes(512, PixelFormat::R32Float, 1);
+    let relief_g0_bytes = crate::gpu_tiles::tile_stream_bytes(512, PixelFormat::R32Float, 0);
+    assert_eq!(
+        relief_g1_bytes,
+        514 * 514 * 4,
+        "gutter=1 R32Float relief tile must budget 1-mip 514x514x4 bytes"
+    );
+    assert_eq!(
+        relief_g0_bytes, sci_bytes,
+        "gutter=0 R32Float tile keeps full mip-chain VRAM budget"
+    );
+
     let shared_src = SourceId::from_stable_key("multi-band-sentinel");
     let sci_stream = StreamKey::new(shared_src, BandKey::Index(0), PixelFormat::R32Float, 0);
     let cat_stream = StreamKey::new(shared_src, BandKey::Index(1), PixelFormat::R8Uint, 0);

@@ -6,6 +6,73 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::band_math::BandMathFormula;
 use crate::colormap::PALETTE_LUT_LEN;
+use crate::terrain::{ReliefBlendMode, ReliefMode};
+
+/// Typed numeric shader stretch mode ID shared with `overlay_scientific.wgsl`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScientificStretchMode {
+    Linear = 0,
+    Log10Db = 1,
+}
+
+impl ScientificStretchMode {
+    pub(super) const fn from_log10_db(log10_db: bool) -> Self {
+        if log10_db {
+            Self::Log10Db
+        } else {
+            Self::Linear
+        }
+    }
+
+    pub(super) const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Typed numeric shader mode ID shared with `overlay_relief.wgsl`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReliefShaderMode {
+    Hillshade = 0,
+    Slope = 1,
+    Aspect = 2,
+}
+
+impl ReliefShaderMode {
+    pub(super) const fn from_mode(mode: ReliefMode) -> Self {
+        match mode {
+            ReliefMode::Hillshade => Self::Hillshade,
+            ReliefMode::Slope => Self::Slope,
+            ReliefMode::Aspect => Self::Aspect,
+        }
+    }
+
+    pub(super) const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Typed numeric blend mode ID shared with `overlay_relief.wgsl`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReliefBlendShaderMode {
+    Normal = 0,
+    Multiply = 1,
+}
+
+impl ReliefBlendShaderMode {
+    pub(super) const fn from_blend(blend: ReliefBlendMode) -> Self {
+        match blend {
+            ReliefBlendMode::Normal => Self::Normal,
+            ReliefBlendMode::Multiply => Self::Multiply,
+        }
+    }
+
+    pub(super) const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
 
 /// Typed numeric shader mode ID shared across [`BandMathReduceUniform`],
 /// [`BandMathCompositeUniform`], `band_math_reduce.wgsl`, and
@@ -95,6 +162,26 @@ pub(super) struct CategoricalPatchUniform {
     pub(super) uv_rect: [f32; 4],
     pub(super) has_nodata: u32,
     pub(super) nodata_value: u32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct ReliefPatchUniform {
+    pub(super) offset_eye: [f32; 3],
+    pub(super) opacity: f32,
+    pub(super) uv_rect: [f32; 4],
+    pub(super) scale: f32,
+    pub(super) offset: f32,
+    pub(super) sun_azimuth_rad: f32,
+    pub(super) sun_altitude_rad: f32,
+    pub(super) z_factor: f32,
+    pub(super) slope_inv_max_deg: f32,
+    pub(super) relief_mode: u32,
+    pub(super) blend_mode: u32,
+    pub(super) carrier_level: u32,
+    pub(super) invert_colormap: u32,
     pub(super) _pad0: u32,
     pub(super) _pad1: u32,
 }
@@ -258,6 +345,21 @@ define_uniform_layouts! {
         has_nodata => 32,
         nodata_value => 36,
     },
+    ReliefPatchUniform (80) {
+        offset_eye => 0,
+        opacity => 12,
+        uv_rect => 16,
+        scale => 32,
+        offset => 36,
+        sun_azimuth_rad => 40,
+        sun_altitude_rad => 44,
+        z_factor => 48,
+        slope_inv_max_deg => 52,
+        relief_mode => 56,
+        blend_mode => 60,
+        carrier_level => 64,
+        invert_colormap => 68,
+    },
     PaletteUniform (4096) {
         entries => 0,
     },
@@ -310,7 +412,7 @@ define_uniform_layouts! {
 
 /// Number of typed dynamic-uniform bind-group slots backed by
 /// [`DynamicUniformArena`].
-pub(super) const UNIFORM_SLOT_COUNT: usize = 9;
+pub(super) const UNIFORM_SLOT_COUNT: usize = 10;
 
 /// Typed index into the frame-wide [`DynamicUniformArena`] bind-group slots and
 /// [`super::pipelines::SharedLayouts`] dynamic-uniform layouts.
@@ -321,11 +423,12 @@ pub(super) enum UniformSlot {
     Overlay = 1,
     Scientific = 2,
     Categorical = 3,
-    Vector = 4,
-    ScratchSingle = 5,
-    ScratchMrt = 6,
-    BandMathComposite = 7,
-    BandMathReduce = 8,
+    Relief = 4,
+    Vector = 5,
+    ScratchSingle = 6,
+    ScratchMrt = 7,
+    BandMathComposite = 8,
+    BandMathReduce = 9,
 }
 
 struct UniformSlotSpec {
@@ -340,6 +443,7 @@ impl UniformSlot {
         Self::Overlay,
         Self::Scientific,
         Self::Categorical,
+        Self::Relief,
         Self::Vector,
         Self::ScratchSingle,
         Self::ScratchMrt,
@@ -372,6 +476,11 @@ impl UniformSlot {
                 layout_label: "categorical overlay patch dynamic uniform layout",
                 bind_group_label: "arena categorical overlay dynamic uniform bind group",
                 binding_size: std::mem::size_of::<CategoricalPatchUniform>(),
+            },
+            Self::Relief => UniformSlotSpec {
+                layout_label: "terrain relief overlay patch dynamic uniform layout",
+                bind_group_label: "arena terrain relief overlay dynamic uniform bind group",
+                binding_size: std::mem::size_of::<ReliefPatchUniform>(),
             },
             Self::Vector => UniformSlotSpec {
                 layout_label: "vector dynamic uniform layout",

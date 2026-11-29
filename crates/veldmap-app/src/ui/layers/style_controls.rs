@@ -5,9 +5,13 @@ use eframe::egui;
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::layers::{
-    CategoricalSummary, LayerId, OverlayEdit, ScientificSummary, SingleRasterEdit, StretchPreset,
+    CategoricalSummary, LayerId, OverlayEdit, ReliefSummary, ScientificSummary, SingleRasterEdit,
+    StretchPreset,
 };
-use crate::ui::widgets::{DragCommit, track_drag_commit};
+use crate::terrain::{
+    MAX_SLOPE_MAX_DEG, MAX_Z_FACTOR, MIN_SLOPE_MAX_DEG, MIN_Z_FACTOR, ReliefBlendMode, ReliefMode,
+};
+use crate::ui::widgets::{DragCommit, track_drag_commit, track_response_drag_commit};
 
 use super::LayerUiAction;
 use super::histogram::paint_interactive_histogram;
@@ -214,6 +218,163 @@ pub(super) fn show_categorical_controls_with(
     });
     if let Some(nd) = cat.nodata_value {
         ui.weak(egui::RichText::new(format!("Nodata class: {nd}")).small());
+    }
+}
+
+/// Terrain relief (`Hillshade`, `Slope`, `Aspect`) controls for single-file
+/// local DEM/DSM layers.
+pub(super) fn show_relief_controls(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    relief: &ReliefSummary,
+    actions: &mut Vec<LayerUiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Relief").small());
+        let mut mode = relief.mode;
+        egui::ComboBox::from_id_salt(("relief_mode", layer_id))
+            .selected_text(egui::RichText::new(mode.label()).small())
+            .width(126.0)
+            .show_ui(ui, |ui| {
+                for opt in ReliefMode::ALL {
+                    if ui.selectable_value(&mut mode, opt, opt.label()).clicked() {
+                        actions.push(LayerUiAction::edit_raster(
+                            layer_id,
+                            OverlayEdit::SingleRaster(SingleRasterEdit::ReliefMode(opt)),
+                        ));
+                    }
+                }
+            });
+    });
+
+    match relief.mode {
+        ReliefMode::Hillshade => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Azimuth").small());
+                let mut az = relief.sun_azimuth_deg;
+                let resp = ui.add(
+                    egui::Slider::new(&mut az, 0.0..=360.0)
+                        .fixed_decimals(0)
+                        .suffix("°"),
+                );
+                if let Some(commit) =
+                    track_response_drag_commit(ui, ("relief_az", layer_id), &resp).into_commit()
+                {
+                    actions.push(LayerUiAction::edit_raster_drag(
+                        layer_id,
+                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefSunAzimuth(az)),
+                        commit,
+                    ));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Altitude").small());
+                let mut alt = relief.sun_altitude_deg;
+                let resp = ui.add(
+                    egui::Slider::new(&mut alt, 0.0..=90.0)
+                        .fixed_decimals(0)
+                        .suffix("°"),
+                );
+                if let Some(commit) =
+                    track_response_drag_commit(ui, ("relief_alt", layer_id), &resp).into_commit()
+                {
+                    actions.push(LayerUiAction::edit_raster_drag(
+                        layer_id,
+                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefSunAltitude(alt)),
+                        commit,
+                    ));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Z-factor").small());
+                let mut zf = relief.z_factor;
+                let resp = ui.add(
+                    egui::Slider::new(&mut zf, MIN_Z_FACTOR..=MAX_Z_FACTOR)
+                        .logarithmic(true)
+                        .fixed_decimals(2)
+                        .suffix("×"),
+                );
+                if let Some(commit) =
+                    track_response_drag_commit(ui, ("relief_zf", layer_id), &resp).into_commit()
+                {
+                    actions.push(LayerUiAction::edit_raster_drag(
+                        layer_id,
+                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefZFactor(zf)),
+                        commit,
+                    ));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Blend").small());
+                let mut blend = relief.blend_mode;
+                egui::ComboBox::from_id_salt(("relief_blend", layer_id))
+                    .selected_text(egui::RichText::new(blend.label()).small())
+                    .width(126.0)
+                    .show_ui(ui, |ui| {
+                        for opt in ReliefBlendMode::ALL {
+                            if ui.selectable_value(&mut blend, opt, opt.label()).clicked() {
+                                actions.push(LayerUiAction::edit_raster(
+                                    layer_id,
+                                    OverlayEdit::SingleRaster(SingleRasterEdit::ReliefBlendMode(
+                                        opt,
+                                    )),
+                                ));
+                            }
+                        }
+                    });
+            });
+        }
+        ReliefMode::Slope => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Max slope").small());
+                let mut max_deg = relief.slope_max_deg;
+                let resp = ui.add(
+                    egui::Slider::new(&mut max_deg, MIN_SLOPE_MAX_DEG..=MAX_SLOPE_MAX_DEG)
+                        .fixed_decimals(0)
+                        .suffix("°"),
+                );
+                if let Some(commit) =
+                    track_response_drag_commit(ui, ("relief_slope_max", layer_id), &resp)
+                        .into_commit()
+                {
+                    actions.push(LayerUiAction::edit_raster_drag(
+                        layer_id,
+                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefSlopeMaxDeg(max_deg)),
+                        commit,
+                    ));
+                }
+            });
+            show_colormap_picker(
+                ui,
+                ("relief_colormap", layer_id),
+                relief.colormap,
+                relief.invert_colormap,
+                |colormap, invert| {
+                    actions.push(LayerUiAction::edit_raster(
+                        layer_id,
+                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefColormap {
+                            colormap,
+                            invert,
+                        }),
+                    ));
+                },
+            );
+        }
+        ReliefMode::Aspect => {
+            ui.weak(
+                egui::RichText::new("Compass: 0° N · 90° E · 180° S · 270° W · Flat = gray")
+                    .small(),
+            );
+        }
+    }
+
+    let vlabel = relief
+        .vertical_label
+        .as_deref()
+        .unwrap_or("source units (unspecified vertical datum)");
+    ui.weak(egui::RichText::new(format!("Vertical: {vlabel}")).small());
+    if relief.gutter_fallback {
+        ui.weak(egui::RichText::new("Using gutter=0 fallback (oversized chunks)").small());
     }
 }
 

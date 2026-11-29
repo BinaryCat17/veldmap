@@ -14,9 +14,10 @@ use super::super::pipelines::OverlayPipelines;
 use super::super::snapshot::{DrawOverlayPatch, DrawOverlayTrack, WarpPatchSet};
 use super::super::uniforms::{
     CategoricalPatchUniform, DynamicUniformArena, OverlayPatchUniform, ScientificPatchUniform,
-    UniformSlot,
+    ScientificStretchMode, UniformSlot,
 };
 use super::mesh::OverlayMeshPool;
+use super::relief::{ReliefDrawParams, push_relief_uniforms, record_relief_layer};
 use super::{safe_inv_range, sanitize_scale_offset};
 
 type TileTextureLookup =
@@ -71,6 +72,7 @@ impl<'a> LayerDrawBindings<'a> {
                 palette_bg: Some(palettes.bind_group(track)?),
                 texture_lookup: TileBindGroupCache::get_uint,
             }),
+            DrawOverlayTrack::Relief { .. } => None,
         }
     }
 
@@ -120,7 +122,7 @@ impl PreparedTrackParams {
                     offset: safe_offset,
                     stretch_min,
                     stretch_inv_range,
-                    stretch_mode: u32::from(*log10_db),
+                    stretch_mode: ScientificStretchMode::from_log10_db(*log10_db).as_u32(),
                     invert_colormap: u32::from(*invert_colormap),
                 }
             }
@@ -128,6 +130,9 @@ impl PreparedTrackParams {
                 has_nodata: u32::from(nodata_value.is_some()),
                 nodata_value: nodata_value.unwrap_or(0),
             },
+            DrawOverlayTrack::Relief { .. } => {
+                unreachable!("Relief track is handled by overlay::relief")
+            }
         }
     }
 }
@@ -158,7 +163,7 @@ pub(super) fn push_display_patch_uniforms(
 }
 
 /// Push dynamic uniforms for one direct-track (`Display` / `Scientific` /
-/// `Categorical`) overlay layer.
+/// `Categorical` / `Relief`) overlay layer.
 pub(super) fn push_direct_uniforms(
     meshes: &OverlayMeshPool,
     arena: &mut DynamicUniformArena,
@@ -169,6 +174,39 @@ pub(super) fn push_direct_uniforms(
 ) -> Vec<Option<u32>> {
     if opacity <= 0.001 {
         return Vec::new();
+    }
+    if let DrawOverlayTrack::Relief {
+        scale,
+        offset,
+        mode,
+        blend_mode,
+        sun_azimuth_deg,
+        sun_altitude_deg,
+        z_factor,
+        slope_max_deg,
+        colormap,
+        invert_colormap,
+    } = *track
+    {
+        return push_relief_uniforms(
+            meshes,
+            arena,
+            eye,
+            ReliefDrawParams {
+                scale,
+                offset,
+                mode,
+                blend_mode,
+                sun_azimuth_deg,
+                sun_altitude_deg,
+                z_factor,
+                slope_max_deg,
+                colormap,
+                invert_colormap,
+            },
+            warp,
+            opacity,
+        );
     }
     let params = PreparedTrackParams::from_track(track);
     if matches!(params, PreparedTrackParams::Display) {
@@ -237,6 +275,39 @@ pub(super) fn record_direct_layer<'a>(
     patch_offsets: &[Option<u32>],
     ctx: &DirectDrawCtx<'a>,
 ) {
+    if let DrawOverlayTrack::Relief {
+        scale,
+        offset,
+        mode,
+        blend_mode,
+        sun_azimuth_deg,
+        sun_altitude_deg,
+        z_factor,
+        slope_max_deg,
+        colormap,
+        invert_colormap,
+    } = *track
+    {
+        record_relief_layer(
+            pass,
+            ReliefDrawParams {
+                scale,
+                offset,
+                mode,
+                blend_mode,
+                sun_azimuth_deg,
+                sun_altitude_deg,
+                z_factor,
+                slope_max_deg,
+                colormap,
+                invert_colormap,
+            },
+            warp,
+            patch_offsets,
+            ctx,
+        );
+        return;
+    }
     let Some(bindings) = LayerDrawBindings::resolve(track, ctx.pipelines, ctx.arena, ctx.palettes)
     else {
         return;

@@ -9,6 +9,9 @@
 // - Canonical physical reflectance/value scaling `fma(raw, scale, offset)`
 //   plus linear or `log10` dB (`10 * log10`) stretch into a 256-entry linear LUT.
 
+const SCIENTIFIC_STRETCH_LINEAR: u32 = 0u;
+const SCIENTIFIC_STRETCH_LOG10_DB: u32 = 1u;
+
 struct ScientificPatchUniform {
     /// `(patch_origin_ecef_m - camera_eye_ecef_m) as f32` computed in f64 on CPU.
     offset_eye: vec3<f32>,
@@ -63,7 +66,7 @@ fn fs_scientific(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     var mapped = physical;
-    if tile.stretch_mode == 1u {
+    if tile.stretch_mode == SCIENTIFIC_STRETCH_LOG10_DB {
         // SAR dB stretch: `10 * log10(x) = 10 * log2(x) / log2(10)`.
         let safe_pos = max(physical, 1e-10);
         mapped = log2(safe_pos) * 3.010299956639812;

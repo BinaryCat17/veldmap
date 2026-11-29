@@ -46,8 +46,12 @@ pub(crate) use manager::{
 pub(crate) use persist::{
     BandAssetPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo, TimelinePersistEntry,
 };
-pub(crate) use style::{LayerStyleSpec, StretchPreset, TrackKind};
-pub(crate) use summary::{CategoricalSummary, LayerSummary, LayerSummaryKind, ScientificSummary};
+pub(crate) use style::{
+    LayerBandOption, LayerStyleSpec, ReliefStyleSpec, StretchPreset, TrackKind,
+};
+pub(crate) use summary::{
+    CategoricalSummary, LayerSummary, LayerSummaryKind, ReliefSummary, ScientificSummary,
+};
 #[cfg(test)]
 pub(crate) use timeline::TimelineEpochPersistEntry;
 pub(crate) use timeline::{

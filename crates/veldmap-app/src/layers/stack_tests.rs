@@ -28,6 +28,8 @@ impl StubSource {
             ties: Vec::new(),
             placement: None,
             geographic_crs: None,
+            vertical_datum: None,
+            vertical_units: None,
             binding_trouble: None,
             levels: vec![LevelPlan {
                 serve: ServeMode::Pointwise,

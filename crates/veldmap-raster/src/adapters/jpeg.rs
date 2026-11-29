@@ -98,6 +98,8 @@ impl JpegSource {
             ties: Vec::new(),
             placement,
             geographic_crs: None,
+            vertical_datum: None,
+            vertical_units: None,
             binding_trouble,
             levels,
         };
@@ -264,7 +266,7 @@ impl RasterSource for JpegSource {
             rgba
         };
 
-        let mut cascade = Cascade::new(self.pass_level, lw, lh, PixelFormat::Rgba8UnormSrgb);
+        let mut cascade = Cascade::new(self.pass_level, lw, lh, PixelFormat::Rgba8UnormSrgb, 0);
         let mut bled_emit = bleed_display_emit(emit);
         cascade.push_rows(&rgba, lh, &mut bled_emit)?;
         cascade.finish(&mut bled_emit)
@@ -334,7 +336,7 @@ fn jpeg_level_peak_bytes(inputs: JpegPeakInputs) -> u64 {
         .max(rgba.saturating_add(resampled));
     codec_working
         .saturating_add(max_frame_pair)
-        .saturating_add(cascade_bytes(lw, lh, PixelFormat::Rgba8UnormSrgb))
+        .saturating_add(cascade_bytes(lw, lh, PixelFormat::Rgba8UnormSrgb, 0))
 }
 
 fn map_jpeg_error(err: jpeg_decoder::Error, cancel: &CancelToken) -> RasterError {

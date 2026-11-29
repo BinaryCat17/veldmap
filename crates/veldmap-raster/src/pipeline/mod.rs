@@ -24,7 +24,7 @@ mod source;
 #[cfg(any(test, feature = "test-support"))]
 pub use binding::frame_from_description;
 pub use binding::frame_from_description_with_override;
-pub use cascade::TileEmit;
+pub use cascade::{EmittedTile, TileEmit};
 pub use chunk_cache::SharedChunkCache;
 pub use metadata::{
     BandInfo, BandSample, BandStats, ExternalBandMeta, GeoPlacement, GeoTie, HISTOGRAM_BINS,
@@ -32,7 +32,10 @@ pub use metadata::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use plan::MAX_SOURCE_SIDE;
-pub use plan::{DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, ServeMode, stream_spec_for_band};
+pub use plan::{
+    DISPLAY_STREAM_SPEC, LevelPlan, PyramidMeta, ServeMode, relief_stream_spec_for_band,
+    stream_spec_for_band,
+};
 pub use region::{
     ChunkCachePolicy, PixelRect, RegionChunk, RegionChunkPlan, RegionChunkValues,
     aligned_block_footprint_bytes, batch_region_chunk_plans, collect_batch_byte_ranges,
@@ -48,7 +51,9 @@ pub(crate) use chunk_cache::{ChunkKey, DecodedChunk};
 pub(crate) use driver::{Chunked, DirectRead, alloc_empty_surface, direct, pass, plan_direct};
 pub(crate) use grid::{Grid, Overview, admit_chunk_working_bytes, chunk_working_bytes};
 pub(crate) use metadata::is_valid_lat_lon;
-pub(crate) use plan::{build_chunked_level_table, check_max_source_side};
+pub(crate) use plan::{
+    build_chunked_level_table, check_max_source_side, resolve_chunked_pyramid_plan,
+};
 pub(crate) use radiometry::{
     DisplayMapping, PixelLayout, STRETCH_SAMPLES, apply_rgba8_collar_nodata, compute_band_stats,
     expand_u8_into_rgba, is_data_f64, normalize_alpha_u8, percentile_stretch, raw_bytes_to_rgba,

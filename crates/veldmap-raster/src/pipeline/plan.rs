@@ -43,6 +43,12 @@ pub const fn stream_spec_for_band(band: BandKey, format: PixelFormat) -> TileStr
     TileStreamSpec::new(band, format, 0, rev)
 }
 
+/// Construct the canonical `gutter = 1` terrain-relief [`TileStreamSpec`]
+/// (`R32Float`, `514×514` 1-mip tiles) for `band`.
+pub const fn relief_stream_spec_for_band(band: BandKey) -> TileStreamSpec {
+    TileStreamSpec::new(band, PixelFormat::R32Float, 1, TRACK_DECODE_REV)
+}
+
 /// Enforce [`MAX_SOURCE_SIDE`] on untiled/full-frame raster dimensions.
 pub(crate) fn check_max_source_side(width: u32, height: u32) -> Result<(), RasterError> {
     if width > MAX_SOURCE_SIDE || height > MAX_SOURCE_SIDE {
@@ -182,7 +188,7 @@ impl PyramidMeta {
 }
 
 /// Build the per-level serving plan (`0..level_count`) for a chunked raster in
-/// `format`.
+/// `format` with `gutter` (`0` for standard tiles, `1` for DEM relief tiles).
 ///
 /// When `allow_pass` is `false` (remote HTTP COGs), levels that cannot be
 /// served pointwise are marked `fits = false` so the scheduler never falls back
@@ -192,6 +198,7 @@ pub(crate) fn build_chunked_level_table(
     width: u32,
     height: u32,
     format: PixelFormat,
+    gutter: u8,
     budget: &MemoryBudget,
     allow_pass: bool,
 ) -> Vec<LevelPlan> {
@@ -201,9 +208,9 @@ pub(crate) fn build_chunked_level_table(
     (0..count)
         .map(|lvl_u32| {
             let level = lvl_u32 as u8;
-            match grid.footprint(base, level, format, budget) {
+            match grid.footprint(base, level, format, gutter, budget) {
                 Some(fp) => {
-                    let peak = grid.direct_peak_for_footprint(&fp, format).total();
+                    let peak = grid.direct_peak_for_footprint(&fp, format, gutter).total();
                     LevelPlan {
                         serve: ServeMode::Pointwise,
                         estimated_peak_bytes: peak,
@@ -211,7 +218,7 @@ pub(crate) fn build_chunked_level_table(
                     }
                 }
                 None => {
-                    let peak = grid.pass_peak(base, format).total();
+                    let peak = grid.pass_peak(base, format, gutter).total();
                     LevelPlan {
                         serve: ServeMode::Pass { from: 0 },
                         estimated_peak_bytes: peak,
@@ -221,6 +228,47 @@ pub(crate) fn build_chunked_level_table(
             }
         })
         .collect()
+}
+
+/// Resolve a chunked pyramid plan for `(spec, allow_pass)`, falling back
+/// **stream-wide** to `gutter = 0` whenever `spec.gutter > 0` degrades any
+/// level's admissibility or pointwise eligibility compared to `gutter = 0` so
+/// pyramid ancestor walks stay consistent across every level.
+pub(crate) fn resolve_chunked_pyramid_plan(
+    grid: &Grid,
+    width: u32,
+    height: u32,
+    spec: TileStreamSpec,
+    budget: &MemoryBudget,
+    allow_pass: bool,
+) -> (TileStreamSpec, Vec<LevelPlan>) {
+    if spec.gutter == 0 {
+        let levels =
+            build_chunked_level_table(grid, width, height, spec.format, 0, budget, allow_pass);
+        return (spec, levels);
+    }
+    let guttered = build_chunked_level_table(
+        grid,
+        width,
+        height,
+        spec.format,
+        spec.gutter,
+        budget,
+        allow_pass,
+    );
+    let unguttered =
+        build_chunked_level_table(grid, width, height, spec.format, 0, budget, allow_pass);
+    let regressed = unguttered.iter().zip(&guttered).any(|(u, g)| {
+        (u.fits && !g.fits)
+            || (u.fits
+                && matches!(u.serve, ServeMode::Pointwise)
+                && !matches!(g.serve, ServeMode::Pointwise))
+    });
+    if regressed {
+        (spec.with_gutter(0), unguttered)
+    } else {
+        (spec, guttered)
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +288,7 @@ mod tests {
             8192,
             8192,
             PixelFormat::Rgba8UnormSrgb,
+            0,
             &tiny_budget,
             true,
         );
@@ -251,9 +300,31 @@ mod tests {
             8192,
             8192,
             PixelFormat::Rgba8UnormSrgb,
+            0,
             &tiny_budget,
             false,
         );
         assert!(remote_tbl.iter().all(|row| !row.fits));
+    }
+
+    #[test]
+    fn resolve_chunked_pyramid_plan_falls_back_stream_wide_to_gutter0_on_oversized_chunks() {
+        let mut budget = MemoryBudget::for_host_ram(8 * 1024 * 1024 * 1024);
+        // 512x512 chunks fit 1x1=1 MiB at gutter=0, but 3x3=9 MiB exceeds a 6 MiB cache cap.
+        budget.decoded_chunk_cache_bytes = 6 * 1024 * 1024;
+        budget.region_cap_bytes = 3 * 1024 * 1024;
+        let grid = Grid {
+            chunk: (512, 512),
+            overviews: Vec::new(),
+            depth: 4,
+        };
+        let req = relief_stream_spec_for_band(BandKey::Index(0));
+        let (resolved, levels) =
+            resolve_chunked_pyramid_plan(&grid, 2048, 2048, req, &budget, true);
+        assert_eq!(
+            resolved.gutter, 0,
+            "oversized chunks degrading level 0 from Pointwise to Pass must fall back stream-wide to gutter=0"
+        );
+        assert!(matches!(levels[0].serve, ServeMode::Pointwise));
     }
 }

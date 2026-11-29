@@ -8,6 +8,7 @@
 mod band_math;
 mod direct;
 mod mesh;
+mod relief;
 mod scratch_epoch;
 mod temporal;
 
@@ -31,7 +32,7 @@ use band_math::{
 };
 use direct::{DirectDrawCtx, push_direct_uniforms, record_direct_layer};
 use mesh::OverlayMeshPool;
-pub(super) use mesh::OverlayVertex;
+pub(super) use mesh::{OverlayVertex, ReliefVertex};
 pub(super) use scratch_epoch::{BandMathPassCtx, begin_color_only_pass};
 use scratch_epoch::{BandMathUniformCtx, mrt_tiles_for_bands};
 use temporal::{

@@ -1315,3 +1315,220 @@ fn shared_source_nodata_override_commit_hide_and_remove_prune_orphaned_revisions
     pool.shutdown();
     mgr.finish_shutdown();
 }
+
+#[test]
+fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
+    use veldmap_core::geo::ExportCrs;
+    use veldmap_core::tile::NodataOverride;
+    use veldmap_raster::{
+        Float32GeoTiffSpec, Float32GeoTiffWriter, GeoTiffCompression, GeoTiffRasterType,
+    };
+
+    use crate::layers::{LayerSummaryKind, OverlayEdit, SingleRasterEdit, TrackKind};
+
+    let dir = TestTempDir::new("local-dem-relief-cursor");
+    let tif_path = dir.path().join("ramp_dem.tif");
+    let (w, h) = (32u32, 32u32);
+    // East-rising 45 deg linear ramp on UTM 37N (100 m GSD -> +100 m per +1 px East).
+    let file = std::fs::File::create(&tif_path).expect("create dem tif");
+    let mut writer = Float32GeoTiffWriter::new(
+        file,
+        Float32GeoTiffSpec {
+            width: w,
+            height: h,
+            crs: ExportCrs::ProjectedEpsg {
+                code: 32637,
+                label: "WGS 84 / UTM zone 37N".to_owned(),
+            },
+            pixel_affine: [100.0, 0.0, 500_000.0, 0.0, -100.0, 5_250_000.0],
+            nodata: None,
+            rows_per_strip: 8,
+            compression: GeoTiffCompression::None,
+            use_predictor3: false,
+            raster_type: GeoTiffRasterType::PixelIsArea,
+            units: Some("m".to_owned()),
+            description: Some("Synthetic DEM".to_owned()),
+        },
+    )
+    .expect("writer");
+    let mut strip = Vec::with_capacity((w * 8) as usize);
+    for sy in (0..h).step_by(8) {
+        strip.clear();
+        for _y in sy..(sy + 8).min(h) {
+            for x in 0..w {
+                strip.push(500.0 + (x as f32) * 100.0);
+            }
+        }
+        writer.write_strip(&strip).expect("write strip");
+    }
+    writer.finish().expect("finish dem tif");
+
+    let budget = MemoryBudget::default();
+    let shutdown = CancelToken::new();
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: None,
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    mgr.begin_open_file(OpenOverlayRequest {
+        path: &tif_path,
+        visible: true,
+        opacity: 1.0,
+        crs_override: None,
+        style: None,
+        fly_to: false,
+        restore_id: None,
+    })
+    .expect("queue dem open");
+    let (layer_id, bounds) = match wait_for_io_event(&mut mgr) {
+        OverlayIoEvent::Opened { id, bounds, .. } => (id, bounds.expect("valid dem footprint")),
+        other => panic!("expected Opened, got {other:?}"),
+    };
+
+    // Switch the Float32 DEM layer to Terrain Relief track.
+    let relief_spec = match &mgr.layer_summaries()[0].kind {
+        LayerSummaryKind::SingleRaster(single) => {
+            single
+                .band_options
+                .iter()
+                .find(|opt| opt.track == TrackKind::Relief)
+                .expect("Float32 DEM must expose Terrain Relief band option")
+                .spec
+        }
+        other => panic!("expected SingleRaster summary, got {other:?}"),
+    };
+    let switched = mgr
+        .set_layer_stream(layer_id, relief_spec)
+        .expect("switching to Relief stream must succeed");
+    assert!(switched.changed);
+    assert_eq!(relief_spec.gutter, 1);
+    assert!(
+        relief_spec.decode_rev > 0,
+        "canonical track decode_rev must be non-zero"
+    );
+    let active_after_switch = mgr.stack.layers()[0]
+        .single_asset()
+        .expect("single")
+        .meta()
+        .spec;
+    assert_eq!(
+        active_after_switch.decode_rev, relief_spec.decode_rev,
+        "switching streams must preserve canonical track decode_rev"
+    );
+
+    // 1) Hover cursor readout at center returns Elevation + ~45 deg Slope + ~270 deg (West) Aspect.
+    let readout = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let center_elev = match &readout.value {
+        CursorReadoutValue::Terrain {
+            elevation,
+            slope_deg,
+            aspect_deg,
+            ..
+        } => {
+            let slope = slope_deg.expect("finite slope");
+            let aspect = aspect_deg.expect("finite aspect");
+            assert!(
+                (slope - 45.0).abs() < 1.0,
+                "expected ~45 deg slope, got {slope}"
+            );
+            assert!(
+                (aspect - 270.0).abs() < 2.0,
+                "expected ~270 deg (West) aspect, got {aspect}"
+            );
+            *elevation
+        }
+        other => panic!("expected Terrain cursor readout, got {other:?}"),
+    };
+
+    // 2) Masking the right neighbor (center_elev + 100.0) via NodataOverride must still compute
+    //    a valid one-sided slope/aspect in the 3x3 neighborhood without returning NaN or Nodata.
+    let _ = mgr.edit_layer(
+        layer_id,
+        OverlayEdit::SingleRaster(SingleRasterEdit::SetNodataOverride(NodataOverride::Value(
+            center_elev + 100.0,
+        ))),
+    );
+    let one_sided = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    match &one_sided.value {
+        CursorReadoutValue::Terrain {
+            elevation,
+            slope_deg,
+            aspect_deg,
+            ..
+        } => {
+            assert!((*elevation - center_elev).abs() < 1e-3);
+            let slope = slope_deg.expect("one-sided fallback slope");
+            let aspect = aspect_deg.expect("one-sided fallback aspect");
+            assert!((slope - 45.0).abs() < 1.5, "one-sided slope={slope}");
+            assert!((aspect - 270.0).abs() < 2.5, "one-sided aspect={aspect}");
+        }
+        other => panic!("expected one-sided Terrain readout, got {other:?}"),
+    }
+
+    // 3) Click-to-Inspect on the same point resolves matching Terrain readout, and masking the
+    //    center pixel elevation via NodataOverride returns Nodata cleanly.
+    mgr.start_click_inspect(
+        veldmap_core::geo::GeoPoint::new(bounds.lat, bounds.lon),
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = mgr.poll_io_events();
+        let entries = mgr.click_inspect_entries();
+        if let Some(entry) = entries.first()
+            && entry.readout.value != CursorReadoutValue::Pending
+        {
+            assert!(
+                matches!(entry.readout.value, CursorReadoutValue::Terrain { .. }),
+                "expected Click-to-Inspect Terrain readout, got {:?}",
+                entry.readout.value
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "click inspect timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let _ = mgr.edit_layer(
+        layer_id,
+        OverlayEdit::SingleRaster(SingleRasterEdit::SetNodataOverride(NodataOverride::Value(
+            center_elev,
+        ))),
+    );
+    let masked = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    assert_eq!(masked.value, CursorReadoutValue::Nodata);
+
+    // Resetting back to NodataOverride::Source must restore canonical track decode_rev (not 0).
+    let _ = mgr.edit_layer(
+        layer_id,
+        OverlayEdit::SingleRaster(SingleRasterEdit::SetNodataOverride(NodataOverride::Source)),
+    );
+    assert_eq!(
+        mgr.stack.layers()[0]
+            .single_asset()
+            .expect("single")
+            .meta()
+            .spec
+            .decode_rev,
+        relief_spec.decode_rev
+    );
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+}

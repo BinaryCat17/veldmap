@@ -8,10 +8,14 @@
 
 use std::sync::Arc;
 
+use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{NodataOverride, TileStreamSpec};
+use veldmap_core::tile::{NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3};
 use veldmap_net::HttpRangeSource;
-use veldmap_raster::{BandSample, DecodeJob, DecodeJobKey, RasterSource};
+use veldmap_raster::{
+    BandSample, ChunkCachePolicy, DecodeJob, DecodeJobKey, PixelRect, RasterSource,
+    RegionChunkValues,
+};
 
 use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, sentinel2_scl_class_name};
@@ -103,6 +107,13 @@ pub(super) enum LayerProbeJob {
         input: ProbeBandInput,
         is_scl_palette: bool,
     },
+    Terrain {
+        input: ProbeBandInput,
+        frame: Arc<Frame>,
+        width: u32,
+        height: u32,
+        vertical_label: Option<String>,
+    },
     BandMath {
         formula: BandMathFormula,
         formula_label: String,
@@ -187,18 +198,37 @@ pub(super) fn build_layer_probe_job(
     capture_remote_refresh: bool,
 ) -> (LayerProbeJob, bool) {
     match resolved.kind {
-        ResolvedProbeTarget::Single { asset, style } => (
-            LayerProbeJob::Single {
-                input: ProbeBandInput::from_asset(
-                    asset,
-                    Some(resolved.target.pixel),
-                    false,
-                    capture_remote_refresh,
-                ),
-                is_scl_palette: style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl,
-            },
-            asset.source().is_remote(),
-        ),
+        ResolvedProbeTarget::Single { asset, style } => {
+            let input = ProbeBandInput::from_asset(
+                asset,
+                Some(resolved.target.pixel),
+                false,
+                capture_remote_refresh,
+            );
+            let is_remote = asset.source().is_remote();
+            if style.is_relief() && asset.meta().spec.format == PixelFormat::R32Float {
+                let desc = asset.source().description();
+                (
+                    LayerProbeJob::Terrain {
+                        input,
+                        frame: Arc::clone(asset.geo().frame()),
+                        width: desc.width,
+                        height: desc.height,
+                        vertical_label: asset.vertical_label(),
+                    },
+                    is_remote,
+                )
+            } else {
+                (
+                    LayerProbeJob::Single {
+                        input,
+                        is_scl_palette: style.categorical_palette()
+                            == CategoricalPaletteId::Sentinel2Scl,
+                    },
+                    is_remote,
+                )
+            }
+        }
         ResolvedProbeTarget::BandMath(bm) => {
             let any_remote = bm.assets().any(|a| a.source().is_remote());
             let (bands, scl) = make_bm_inputs(bm, resolved.target, capture_remote_refresh);
@@ -314,10 +344,73 @@ fn outcome_to_diff_sample(o: EvalPixelOutcome) -> DiffEpochSample {
     }
 }
 
+/// Read the `3×3` physical elevation neighborhood around `(px, py)` from a
+/// local raster using `plan_region_chunks` + `read_region_chunk` so each
+/// covered chunk is decoded at most once in native `f64` while honoring
+/// `input.nodata_override` across all 9 neighbors.
+fn sample_local_terrain_3x3(
+    rt: &OverlayRuntime,
+    input: &ProbeBandInput,
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    cancel: &CancelToken,
+) -> ProbeStep<Option<[[Option<f64>; 3]; 3]>> {
+    let x0 = px.saturating_sub(1);
+    let y0 = py.saturating_sub(1);
+    let x1 = px.saturating_add(1).min(width.saturating_sub(1));
+    let y1 = py.saturating_add(1).min(height.saturating_sub(1));
+    let rect = PixelRect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    let plans = match input.source.plan_region_chunks(input.spec, rect) {
+        Ok(plans) => plans,
+        Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
+        Err(_) => return ProbeStep::Ok(None),
+    };
+    let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
+    let mut window = [[None; 3]; 3];
+    for plan in plans {
+        if cancel.is_cancelled() {
+            return ProbeStep::Cancelled;
+        }
+        let chunk = match input.source.read_region_chunk(
+            input.spec,
+            plan.chunk_index,
+            ChunkCachePolicy::ReadWrite,
+            &ctx,
+        ) {
+            Ok(chunk) => chunk,
+            Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
+            Err(_) => return ProbeStep::Ok(None),
+        };
+        if !matches!(chunk.values, RegionChunkValues::ScalarF64(_)) {
+            return ProbeStep::Ok(None);
+        }
+        for dy in -1_i32..=1 {
+            let ny_i = py as i64 + i64::from(dy);
+            if ny_i < 0 || ny_i >= i64::from(height) {
+                continue;
+            }
+            for dx in -1_i32..=1 {
+                let nx_i = px as i64 + i64::from(dx);
+                if nx_i < 0 || nx_i >= i64::from(width) {
+                    continue;
+                }
+                if let Some(v) = chunk.sample_f64(nx_i as u32, ny_i as u32) {
+                    window[(dy + 1) as usize][(dx + 1) as usize] = Some(v);
+                }
+            }
+        }
+    }
+    ProbeStep::Ok(Some(window))
+}
+
 /// Evaluate `job` using caller-provided leaf band sampler `sample_band`,
 /// returning `None` if cancelled.
 pub(super) fn eval_layer_probe_job(
     job: LayerProbeJob,
+    rt: &OverlayRuntime,
+    cancel: &CancelToken,
     sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
 ) -> Option<CursorReadoutValue> {
     match job {
@@ -341,6 +434,64 @@ pub(super) fn eval_layer_probe_job(
             ProbeStep::Ok(BandSample::Nodata) => Some(CursorReadoutValue::Nodata),
             ProbeStep::Ok(BandSample::Unavailable) => Some(CursorReadoutValue::Unavailable),
         },
+        LayerProbeJob::Terrain {
+            mut input,
+            frame,
+            width,
+            height,
+            vertical_label,
+        } => {
+            let Some((px, py)) = input.pixel else {
+                return Some(CursorReadoutValue::Nodata);
+            };
+            let window = if !input.source.is_remote() {
+                match sample_local_terrain_3x3(rt, &input, px, py, width, height, cancel) {
+                    ProbeStep::Cancelled => return None,
+                    ProbeStep::Ok(Some(win)) => win,
+                    ProbeStep::Ok(None) => return Some(CursorReadoutValue::Unavailable),
+                }
+            } else {
+                let mut win = [[None; 3]; 3];
+                let center_sample = match sample_band(&mut input) {
+                    ProbeStep::Cancelled => return None,
+                    ProbeStep::Ok(BandSample::Scalar { physical, .. }) => physical,
+                    ProbeStep::Ok(BandSample::Nodata) => return Some(CursorReadoutValue::Nodata),
+                    ProbeStep::Ok(_) => return Some(CursorReadoutValue::Unavailable),
+                };
+                win[1][1] = Some(center_sample);
+                for dy in -1_i32..=1 {
+                    for dx in -1_i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = px as i64 + i64::from(dx);
+                        let ny = py as i64 + i64::from(dy);
+                        if nx < 0 || ny < 0 || nx >= i64::from(width) || ny >= i64::from(height) {
+                            continue;
+                        }
+                        input.pixel = Some((nx as u32, ny as u32));
+                        match sample_band(&mut input) {
+                            ProbeStep::Cancelled => return None,
+                            ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
+                                win[(dy + 1) as usize][(dx + 1) as usize] = Some(physical);
+                            }
+                            ProbeStep::Ok(_) => {}
+                        }
+                    }
+                }
+                win
+            };
+            let Some(sample) = sample_terrain_from_3x3(&frame, width, height, px, py, window)
+            else {
+                return Some(CursorReadoutValue::Nodata);
+            };
+            Some(CursorReadoutValue::Terrain {
+                elevation: sample.elevation_m,
+                slope_deg: sample.slope_deg,
+                aspect_deg: sample.aspect_deg,
+                vertical_label,
+            })
+        }
         LayerProbeJob::BandMath {
             formula,
             formula_label,
@@ -486,7 +637,7 @@ pub(super) fn build_probe_job(
         queued_bytes,
         cancel,
         work: Box::new(move || {
-            if let Some(val) = eval_layer_probe_job(layer_job, &mut |b| {
+            if let Some(val) = eval_layer_probe_job(layer_job, &rt, &job_cancel, &mut |b| {
                 sample_band_cache_only(&rt, b, &job_cancel)
             }) {
                 probe_guard.resolve(val);

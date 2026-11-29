@@ -11,12 +11,13 @@ use veldmap_raster::{BandStats, RasterDescription};
 
 use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, ColorbarInfo, ColormapId};
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::LayerId;
 use super::asset::{RasterAsset, is_non_identity_affine};
 use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary};
 use super::layer::{LayerKind, OverlayLayer};
-use super::style::{LayerBandOption, LayerStyle, StretchPreset, format_band_label};
+use super::style::{LayerBandOption, LayerStyle, StretchPreset, TrackKind, format_band_label};
 use super::timeline::{
     TimelineCompareMode, TimelineEpoch, TimelineEpochContent, TimelineLayerData, TimelineSummary,
 };
@@ -50,6 +51,21 @@ pub(crate) struct CategoricalSummary {
     pub(crate) nodata_value: Option<u32>,
 }
 
+/// Read-only terrain relief track summary projected into [`LayerSummary`].
+#[derive(Clone, Debug)]
+pub(crate) struct ReliefSummary {
+    pub(crate) mode: ReliefMode,
+    pub(crate) blend_mode: ReliefBlendMode,
+    pub(crate) sun_azimuth_deg: f32,
+    pub(crate) sun_altitude_deg: f32,
+    pub(crate) z_factor: f32,
+    pub(crate) slope_max_deg: f32,
+    pub(crate) colormap: ColormapId,
+    pub(crate) invert_colormap: bool,
+    pub(crate) vertical_label: Option<String>,
+    pub(crate) gutter_fallback: bool,
+}
+
 /// Read-only `SingleRaster`-specific summary fields inside [`LayerSummaryKind`].
 #[derive(Clone, Debug)]
 pub(crate) struct SingleRasterSummary {
@@ -60,11 +76,13 @@ pub(crate) struct SingleRasterSummary {
     pub(crate) can_override_crs: bool,
     pub(crate) has_crs_override: bool,
     pub(crate) active_spec: TileStreamSpec,
+    pub(crate) active_track: TrackKind,
     pub(crate) nodata_override: veldmap_core::tile::NodataOverride,
     pub(crate) source_nodata: Option<f64>,
     pub(crate) band_options: Vec<LayerBandOption>,
     pub(crate) scientific: Option<ScientificSummary>,
     pub(crate) categorical: Option<CategoricalSummary>,
+    pub(crate) relief: Option<ReliefSummary>,
 }
 
 /// Tagged kind-specific UI projection embedded in [`LayerSummary`].
@@ -149,21 +167,22 @@ pub(super) fn build_scientific_categorical_summaries(
     let desc = asset.source().description();
     let active_band_info = desc.band_info(active_spec.band);
     let sci = style.scientific();
-    let scientific = (active_spec.format == PixelFormat::R32Float).then(|| {
-        let (scale, offset) = active_band_info.map_or((1.0, 0.0), |b| (b.scale, b.offset));
-        ScientificSummary {
-            preset: sci.preset(),
-            min: sci.min(),
-            max: sci.max(),
-            colormap: sci.colormap(),
-            invert_colormap: sci.invert_colormap(),
-            units: active_band_info.and_then(|b| b.units.clone()),
-            scale,
-            offset,
-            stats: sci.stats().map(Arc::clone),
-            stats_loading: sci.is_loading(),
-        }
-    });
+    let scientific =
+        (active_spec.format == PixelFormat::R32Float && !style.is_relief()).then(|| {
+            let (scale, offset) = active_band_info.map_or((1.0, 0.0), |b| (b.scale, b.offset));
+            ScientificSummary {
+                preset: sci.preset(),
+                min: sci.min(),
+                max: sci.max(),
+                colormap: sci.colormap(),
+                invert_colormap: sci.invert_colormap(),
+                units: active_band_info.and_then(|b| b.units.clone()),
+                scale,
+                offset,
+                stats: sci.stats().map(Arc::clone),
+                stats_loading: sci.is_loading(),
+            }
+        });
     let categorical = matches!(
         active_spec.format,
         PixelFormat::R8Uint | PixelFormat::R16Uint
@@ -241,6 +260,21 @@ fn single_raster_summary_fields(
         },
     );
     let (scientific, categorical) = build_scientific_categorical_summaries(asset, style);
+    let relief = (active_spec.format == PixelFormat::R32Float && style.is_relief()).then(|| {
+        let r = style.relief();
+        ReliefSummary {
+            mode: r.mode(),
+            blend_mode: r.blend_mode(),
+            sun_azimuth_deg: r.sun_azimuth_deg(),
+            sun_altitude_deg: r.sun_altitude_deg(),
+            z_factor: r.z_factor(),
+            slope_max_deg: r.slope_max_deg(),
+            colormap: r.colormap(),
+            invert_colormap: r.invert_colormap(),
+            vertical_label: asset.vertical_label(),
+            gutter_fallback: active_spec.gutter == 0,
+        }
+    });
     LayerKindSummaryFields {
         is_remote: asset.is_remote(),
         remote_url: asset.remote_url().map(str::to_owned),
@@ -264,6 +298,7 @@ fn single_raster_summary_fields(
             can_override_crs: desc.can_override_crs(),
             has_crs_override: geo.crs_override().is_some(),
             active_spec,
+            active_track: style.active_track(),
             nodata_override: asset.nodata_override(),
             source_nodata: desc
                 .band_info(active_spec.band)
@@ -272,6 +307,7 @@ fn single_raster_summary_fields(
             band_options: style.band_options().to_vec(),
             scientific,
             categorical,
+            relief,
         }),
     }
 }
@@ -371,6 +407,18 @@ fn single_colorbar_info(
 ) -> Option<ColorbarInfo> {
     if asset.meta().spec.format != PixelFormat::R32Float {
         return None;
+    }
+    if style.is_relief() {
+        let r = style.relief();
+        return (r.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
+            title: format!("{title} · Slope"),
+            units: Some("°".to_owned()),
+            min: 0.0,
+            max: f64::from(r.slope_max_deg()),
+            log10_db: false,
+            colormap: r.colormap(),
+            invert_colormap: r.invert_colormap(),
+        });
     }
     let sci = style.scientific();
     Some(ColorbarInfo {

@@ -10,10 +10,16 @@ use std::sync::Arc;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use veldmap_raster::{
-    BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource, stream_spec_for_band,
+    BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource,
+    relief_stream_spec_for_band, stream_spec_for_band,
 };
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
+use crate::terrain::{
+    DEFAULT_SLOPE_MAX_DEG, DEFAULT_SUN_ALTITUDE_DEG, DEFAULT_SUN_AZIMUTH_DEG, DEFAULT_Z_FACTOR,
+    ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
+    clamp_sun_azimuth_deg, clamp_z_factor,
+};
 
 use super::manager::SingleRasterEdit;
 
@@ -23,6 +29,7 @@ pub(crate) enum TrackKind {
     Display,
     Scientific,
     Categorical,
+    Relief,
 }
 
 impl TrackKind {
@@ -31,6 +38,14 @@ impl TrackKind {
             PixelFormat::Rgba8UnormSrgb => Self::Display,
             PixelFormat::R32Float => Self::Scientific,
             PixelFormat::R8Uint | PixelFormat::R16Uint => Self::Categorical,
+        }
+    }
+
+    pub(super) const fn from_spec(spec: TileStreamSpec) -> Self {
+        if spec.gutter > 0 && matches!(spec.format, PixelFormat::R32Float) {
+            Self::Relief
+        } else {
+            Self::from_format(spec.format)
         }
     }
 }
@@ -355,14 +370,134 @@ fn default_categorical_palette(has_color_map: bool) -> CategoricalPaletteId {
     }
 }
 
-/// Cohesive per-layer analytical style state: selectable band options, optional
-/// embedded TIFF ColorMap, live scientific stretch/colormap/stats state, and
-/// categorical palette selection.
+/// Live analytical terrain relief (`Hillshade`, `Slope`, `Aspect`) style state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ReliefStyle {
+    mode: ReliefMode,
+    blend_mode: ReliefBlendMode,
+    sun_azimuth_deg: f32,
+    sun_altitude_deg: f32,
+    z_factor: f32,
+    slope_max_deg: f32,
+    colormap: ColormapId,
+    invert_colormap: bool,
+}
+
+impl Default for ReliefStyle {
+    fn default() -> Self {
+        Self {
+            mode: ReliefMode::Hillshade,
+            blend_mode: ReliefBlendMode::Normal,
+            sun_azimuth_deg: DEFAULT_SUN_AZIMUTH_DEG,
+            sun_altitude_deg: DEFAULT_SUN_ALTITUDE_DEG,
+            z_factor: DEFAULT_Z_FACTOR,
+            slope_max_deg: DEFAULT_SLOPE_MAX_DEG,
+            colormap: ColormapId::Inferno,
+            invert_colormap: false,
+        }
+    }
+}
+
+impl ReliefStyle {
+    pub(super) const fn mode(&self) -> ReliefMode {
+        self.mode
+    }
+
+    pub(super) const fn blend_mode(&self) -> ReliefBlendMode {
+        self.blend_mode
+    }
+
+    pub(super) const fn sun_azimuth_deg(&self) -> f32 {
+        self.sun_azimuth_deg
+    }
+
+    pub(super) const fn sun_altitude_deg(&self) -> f32 {
+        self.sun_altitude_deg
+    }
+
+    pub(super) const fn z_factor(&self) -> f32 {
+        self.z_factor
+    }
+
+    pub(super) const fn slope_max_deg(&self) -> f32 {
+        self.slope_max_deg
+    }
+
+    pub(super) const fn colormap(&self) -> ColormapId {
+        self.colormap
+    }
+
+    pub(super) const fn invert_colormap(&self) -> bool {
+        self.invert_colormap
+    }
+
+    pub(super) fn is_default_untouched(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(super) fn apply_saved(&mut self, saved: &ReliefStyleSpec) {
+        if let Some(mode) = saved.mode {
+            self.mode = mode;
+        }
+        if let Some(blend) = saved.blend_mode {
+            self.blend_mode = blend;
+        }
+        if let Some(az) = saved.sun_azimuth_deg {
+            self.sun_azimuth_deg = clamp_sun_azimuth_deg(az);
+        }
+        if let Some(alt) = saved.sun_altitude_deg {
+            self.sun_altitude_deg = clamp_sun_altitude_deg(alt);
+        }
+        if let Some(z) = saved.z_factor {
+            self.z_factor = clamp_z_factor(z);
+        }
+        if let Some(slope_max) = saved.slope_max_deg {
+            self.slope_max_deg = clamp_slope_max_deg(slope_max);
+        }
+        if let Some(cm) = saved.colormap {
+            self.colormap = cm;
+        }
+        self.invert_colormap = saved.invert_colormap;
+    }
+
+    pub(super) fn to_spec(self) -> ReliefStyleSpec {
+        ReliefStyleSpec {
+            mode: Some(self.mode),
+            blend_mode: Some(self.blend_mode),
+            sun_azimuth_deg: Some(self.sun_azimuth_deg),
+            sun_altitude_deg: Some(self.sun_altitude_deg),
+            z_factor: Some(self.z_factor),
+            slope_max_deg: Some(self.slope_max_deg),
+            colormap: Some(self.colormap),
+            invert_colormap: self.invert_colormap,
+        }
+    }
+}
+
+/// Pure domain snapshot of terrain relief parameters for persistence/reload.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ReliefStyleSpec {
+    pub(crate) mode: Option<ReliefMode>,
+    pub(crate) blend_mode: Option<ReliefBlendMode>,
+    pub(crate) sun_azimuth_deg: Option<f32>,
+    pub(crate) sun_altitude_deg: Option<f32>,
+    pub(crate) z_factor: Option<f32>,
+    pub(crate) slope_max_deg: Option<f32>,
+    pub(crate) colormap: Option<ColormapId>,
+    pub(crate) invert_colormap: bool,
+}
+
+/// Cohesive per-layer analytical style state: selectable band options, active
+/// track classification (decoupled from `gutter = 0` oversized-chunk fallback),
+/// optional embedded TIFF ColorMap, live scientific stretch/colormap/stats
+/// state, categorical palette selection, and terrain relief parameters.
 pub(super) struct LayerStyle {
     band_options: Vec<LayerBandOption>,
+    active_track: TrackKind,
     custom_color_map: Option<Arc<[[u8; 4]]>>,
     scientific: ScientificStyle,
     categorical: CategoricalStyle,
+    relief: ReliefStyle,
     nodata_override: NodataOverride,
 }
 
@@ -374,6 +509,12 @@ impl LayerStyle {
     ) -> Self {
         let band_options = build_band_options(source.description());
         let custom_color_map = source.color_map();
+        let active_track = match saved.and_then(|s| s.track) {
+            Some(TrackKind::Relief) if active_spec.format == PixelFormat::R32Float => {
+                TrackKind::Relief
+            }
+            _ => TrackKind::from_spec(active_spec),
+        };
         let mut scientific = ScientificStyle {
             last_scientific_band: (active_spec.format == PixelFormat::R32Float)
                 .then_some(active_spec.band),
@@ -382,6 +523,7 @@ impl LayerStyle {
         let mut categorical = CategoricalStyle {
             palette: default_categorical_palette(custom_color_map.is_some()),
         };
+        let mut relief = ReliefStyle::default();
         let mut nodata_override = NodataOverride::Source;
         if let Some(saved) = saved {
             scientific.apply_saved(saved);
@@ -390,15 +532,28 @@ impl LayerStyle {
             {
                 categorical.palette = pal;
             }
+            if let Some(ref saved_relief) = saved.relief {
+                relief.apply_saved(saved_relief);
+            }
             nodata_override = saved.nodata_override.sanitized();
         }
         Self {
             band_options,
+            active_track,
             custom_color_map,
             scientific,
             categorical,
+            relief,
             nodata_override,
         }
+    }
+
+    pub(super) const fn active_track(&self) -> TrackKind {
+        self.active_track
+    }
+
+    pub(super) const fn is_relief(&self) -> bool {
+        matches!(self.active_track, TrackKind::Relief)
     }
 
     pub(super) fn scientific(&self) -> &ScientificStyle {
@@ -407,6 +562,10 @@ impl LayerStyle {
 
     pub(super) fn scientific_mut(&mut self) -> &mut ScientificStyle {
         &mut self.scientific
+    }
+
+    pub(super) fn relief(&self) -> &ReliefStyle {
+        &self.relief
     }
 
     pub(super) fn categorical_palette(&self) -> CategoricalPaletteId {
@@ -434,8 +593,16 @@ impl LayerStyle {
         true
     }
 
-    pub(super) fn on_stream_switched(&mut self, spec: TileStreamSpec) {
-        self.scientific.on_stream_switched(spec);
+    pub(super) fn on_stream_switched(&mut self, requested_spec: TileStreamSpec) -> bool {
+        let next_track = TrackKind::from_spec(requested_spec);
+        let track_changed = self.active_track != next_track;
+        self.active_track = next_track;
+        if next_track == TrackKind::Scientific {
+            self.scientific.on_stream_switched(requested_spec);
+        } else {
+            self.scientific.cancel_loading();
+        }
+        track_changed
     }
 
     pub(super) fn apply_edit(&mut self, edit: SingleRasterEdit) -> bool {
@@ -445,6 +612,67 @@ impl LayerStyle {
             SingleRasterEdit::Colormap { colormap, invert } => self.set_colormap(colormap, invert),
             SingleRasterEdit::CategoricalPalette(palette) => self.set_categorical_palette(palette),
             SingleRasterEdit::SetNodataOverride(nodata) => self.set_nodata_override(nodata),
+            SingleRasterEdit::ReliefMode(mode) => {
+                if self.relief.mode == mode {
+                    false
+                } else {
+                    self.relief.mode = mode;
+                    true
+                }
+            }
+            SingleRasterEdit::ReliefBlendMode(blend) => {
+                if self.relief.blend_mode == blend {
+                    false
+                } else {
+                    self.relief.blend_mode = blend;
+                    true
+                }
+            }
+            SingleRasterEdit::ReliefSunAzimuth(az) => {
+                let c = clamp_sun_azimuth_deg(az);
+                if (self.relief.sun_azimuth_deg - c).abs() <= 1e-4 {
+                    false
+                } else {
+                    self.relief.sun_azimuth_deg = c;
+                    true
+                }
+            }
+            SingleRasterEdit::ReliefSunAltitude(alt) => {
+                let c = clamp_sun_altitude_deg(alt);
+                if (self.relief.sun_altitude_deg - c).abs() <= 1e-4 {
+                    false
+                } else {
+                    self.relief.sun_altitude_deg = c;
+                    true
+                }
+            }
+            SingleRasterEdit::ReliefZFactor(z) => {
+                let c = clamp_z_factor(z);
+                if (self.relief.z_factor - c).abs() <= 1e-4 {
+                    false
+                } else {
+                    self.relief.z_factor = c;
+                    true
+                }
+            }
+            SingleRasterEdit::ReliefSlopeMaxDeg(deg) => {
+                let c = clamp_slope_max_deg(deg);
+                if (self.relief.slope_max_deg - c).abs() <= 1e-4 {
+                    false
+                } else {
+                    self.relief.slope_max_deg = c;
+                    true
+                }
+            }
+            SingleRasterEdit::ReliefColormap { colormap, invert } => {
+                if self.relief.colormap == colormap && self.relief.invert_colormap == invert {
+                    false
+                } else {
+                    self.relief.colormap = colormap;
+                    self.relief.invert_colormap = invert;
+                    true
+                }
+            }
         }
     }
 
@@ -478,21 +706,31 @@ impl LayerStyle {
     ) -> Option<LayerStyleSpec> {
         let default_cat = default_categorical_palette(self.custom_color_map.is_some());
         if spec == source.default_stream_spec()
+            && self.active_track == TrackKind::Display
             && spec.format == PixelFormat::Rgba8UnormSrgb
             && self.scientific.is_default_untouched()
             && self.categorical.palette == default_cat
+            && self.relief.is_default_untouched()
             && self.nodata_override.is_source_default()
         {
             return None;
         }
-        let track_kind = TrackKind::from_format(spec.format);
+        let track_kind =
+            if self.active_track == TrackKind::Relief && spec.format == PixelFormat::R32Float {
+                TrackKind::Relief
+            } else {
+                TrackKind::from_format(spec.format)
+            };
         let (band_index, track) = match (spec.band, track_kind) {
             (_, TrackKind::Display) => (None, Some(track_kind)),
-            (BandKey::Index(i), TrackKind::Scientific | TrackKind::Categorical) => {
-                (Some(i), Some(track_kind))
-            }
+            (
+                BandKey::Index(i),
+                TrackKind::Scientific | TrackKind::Categorical | TrackKind::Relief,
+            ) => (Some(i), Some(track_kind)),
             _ => (None, None),
         };
+        let relief = (track_kind == TrackKind::Relief || !self.relief.is_default_untouched())
+            .then(|| self.relief.to_spec());
         Some(LayerStyleSpec {
             band_index,
             track,
@@ -503,6 +741,7 @@ impl LayerStyle {
             colormap: Some(self.scientific.colormap),
             invert_colormap: self.scientific.invert_colormap,
             categorical_palette: Some(self.categorical.palette),
+            relief,
             nodata_override: self.nodata_override,
         })
     }
@@ -513,6 +752,7 @@ impl LayerStyle {
 pub(crate) struct LayerBandOption {
     pub(crate) label: String,
     pub(crate) short_label: String,
+    pub(crate) track: TrackKind,
     pub(crate) spec: TileStreamSpec,
 }
 
@@ -522,6 +762,7 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
     opts.push(LayerBandOption {
         label: "Display (RGB)".to_owned(),
         short_label: "Display".to_owned(),
+        track: TrackKind::Display,
         spec: DISPLAY_STREAM_SPEC,
     });
     for info in desc.indexed_bands() {
@@ -529,7 +770,14 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
         opts.push(LayerBandOption {
             label: format!("{base_label} · Scientific (f32)"),
             short_label: base_label.clone(),
+            track: TrackKind::Scientific,
             spec: stream_spec_for_band(info.band_key, PixelFormat::R32Float),
+        });
+        opts.push(LayerBandOption {
+            label: format!("{base_label} · Terrain Relief (DEM)"),
+            short_label: base_label.clone(),
+            track: TrackKind::Relief,
+            spec: relief_stream_spec_for_band(info.band_key),
         });
         if let Some(cat_fmt) = info.sample_type.categorical_pixel_format() {
             let fmt_tag = match cat_fmt {
@@ -540,6 +788,7 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
             opts.push(LayerBandOption {
                 label: format!("{base_label} · Categorical ({fmt_tag})"),
                 short_label: base_label,
+                track: TrackKind::Categorical,
                 spec: stream_spec_for_band(info.band_key, cat_fmt),
             });
         }
@@ -560,7 +809,7 @@ pub(super) fn format_band_label(info: &BandInfo) -> String {
 pub(crate) struct LayerStyleSpec {
     /// Selected band index (`None` = Display composite).
     pub(crate) band_index: Option<u16>,
-    /// Selected track (`Display`, `Scientific`, or `Categorical`).
+    /// Selected track (`Display`, `Scientific`, `Categorical`, or `Relief`).
     pub(crate) track: Option<TrackKind>,
     pub(crate) stretch_preset: Option<StretchPreset>,
     pub(crate) stretch_min: Option<f64>,
@@ -569,6 +818,7 @@ pub(crate) struct LayerStyleSpec {
     pub(crate) colormap: Option<ColormapId>,
     pub(crate) invert_colormap: bool,
     pub(crate) categorical_palette: Option<CategoricalPaletteId>,
+    pub(crate) relief: Option<ReliefStyleSpec>,
     /// Decode-time user NoData / black-collar override.
     pub(crate) nodata_override: NodataOverride,
 }
@@ -584,6 +834,12 @@ impl LayerStyleSpec {
                 let band = BandKey::Index(idx);
                 desc.band_info(band)?;
                 Some(stream_spec_for_band(band, PixelFormat::R32Float))
+            }
+            TrackKind::Relief => {
+                let idx = self.band_index.unwrap_or(0);
+                let band = BandKey::Index(idx);
+                desc.band_info(band)?;
+                Some(relief_stream_spec_for_band(band))
             }
             TrackKind::Categorical => {
                 let idx = self.band_index.unwrap_or(0);

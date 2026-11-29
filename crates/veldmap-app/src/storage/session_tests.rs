@@ -193,7 +193,8 @@ fn session_normalize_rejects_out_of_range_poses_and_nan_opacity() {
 #[test]
 fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
     use crate::colormap::{CategoricalPaletteId, ColormapId};
-    use crate::layers::{LayerStyleSpec, StretchPreset, TrackKind};
+    use crate::layers::{LayerStyleSpec, ReliefStyleSpec, StretchPreset, TrackKind};
+    use crate::terrain::{ReliefBlendMode, ReliefMode};
 
     let tmp = TestTempDir::new("veldmap-session-style");
     let paths = StoragePaths::with_root(tmp.path());
@@ -209,7 +210,23 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
         colormap: Some(ColormapId::Inferno),
         invert_colormap: true,
         categorical_palette: Some(CategoricalPaletteId::Sentinel2Scl),
+        relief: None,
         nodata_override: veldmap_core::tile::NodataOverride::Value(-9999.0),
+    };
+    let relief_style = LayerStyleSpec {
+        band_index: Some(0),
+        track: Some(TrackKind::Relief),
+        relief: Some(ReliefStyleSpec {
+            mode: Some(ReliefMode::Hillshade),
+            blend_mode: Some(ReliefBlendMode::Multiply),
+            sun_azimuth_deg: Some(225.0),
+            sun_altitude_deg: Some(30.0),
+            z_factor: Some(2.5),
+            slope_max_deg: Some(60.0),
+            colormap: Some(ColormapId::Terrain),
+            invert_colormap: true,
+        }),
+        ..LayerStyleSpec::default()
     };
     session.open_layers.push(SavedLayerEntry::with_style(
         PathBuf::from("/tmp/sar.tif"),
@@ -218,10 +235,18 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
         None,
         Some(&style),
     ));
+    session.open_layers.push(SavedLayerEntry::with_style(
+        PathBuf::from("/tmp/dem.tif"),
+        true,
+        0.75,
+        None,
+        Some(&relief_style),
+    ));
     session.save(&paths).expect("save session");
     let loaded = AppSession::load_or_default(&paths);
-    assert_eq!(loaded.open_layers.len(), 1);
+    assert_eq!(loaded.open_layers.len(), 2);
     assert_eq!(loaded.open_layers[0].style(), Some(style));
+    assert_eq!(loaded.open_layers[1].style(), Some(relief_style));
 
     // Unknown future enum variants must fall back to None instead of corrupting the whole session.
     std::fs::write(
@@ -237,7 +262,13 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
               "track": "scientific",
               "stretch_preset": "future_histogram_eq",
               "colormap": "future_cividis",
-              "categorical_palette": "future_modis_qa"
+              "categorical_palette": "future_modis_qa",
+              "relief": {
+                "mode": "future_multidirectional",
+                "blend_mode": "future_soft_light",
+                "colormap": "future_hypsometric",
+                "sun_azimuth_deg": 180.0
+              }
             }
           }]
         }"#,
@@ -254,6 +285,11 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
     assert_eq!(st.stretch_preset, None);
     assert_eq!(st.colormap, None);
     assert_eq!(st.categorical_palette, None);
+    let rel = st.relief.expect("relief present");
+    assert_eq!(rel.mode, None);
+    assert_eq!(rel.blend_mode, None);
+    assert_eq!(rel.colormap, None);
+    assert_eq!(rel.sun_azimuth_deg, Some(180.0));
 }
 
 #[test]

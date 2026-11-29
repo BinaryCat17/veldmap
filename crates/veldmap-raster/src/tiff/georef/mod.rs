@@ -12,7 +12,8 @@ use crate::sidecar::{SidecarGeoref, missing_prj_trouble};
 
 use crs::{build_user_defined_projected_crs, resolve_geographic_crs};
 use geokeys::{
-    GEOKEY_UNDEFINED, GEOKEY_USER_DEFINED, GeoKeyParams, MODEL_TYPE_GEOGRAPHIC,
+    GEOKEY_UNDEFINED, GEOKEY_USER_DEFINED, GEOKEY_VERTICAL_CITATION, GEOKEY_VERTICAL_CS_TYPE,
+    GEOKEY_VERTICAL_DATUM, GEOKEY_VERTICAL_UNITS, GeoKeyParams, MODEL_TYPE_GEOGRAPHIC,
     MODEL_TYPE_PROJECTED, parse_geokeys,
 };
 
@@ -37,7 +38,70 @@ pub(super) struct ParsedGeoref {
     /// even when no CRS GeoKeys were present (enabling `.prj`-only sidecars).
     pub(super) embedded_affine: Option<[f64; 6]>,
     pub(super) geographic_crs: Option<CrsSpec>,
+    pub(super) vertical_datum: Option<String>,
+    pub(super) vertical_units: Option<String>,
     pub(super) trouble: Option<String>,
+}
+
+fn vertical_cs_label(code: u16) -> Option<&'static str> {
+    match code {
+        3855 | 5173 => Some("EGM2008"),
+        5773 | 5171 => Some("EGM96"),
+        5703 | 5103 => Some("NAVD88"),
+        5702 | 5102 => Some("NGVD29"),
+        5714 | 5100 => Some("MSL"),
+        5715 => Some("MSL depth"),
+        5701 => Some("ODN"),
+        5730 => Some("EVRF2000"),
+        5621 => Some("EVRF2007"),
+        7837 => Some("DHHN2016"),
+        _ => None,
+    }
+}
+
+fn vertical_unit_label(code: u16) -> Option<&'static str> {
+    match code {
+        9001 => Some("m"),
+        9002 => Some("ft"),
+        9003 => Some("US ft"),
+        9036 => Some("km"),
+        _ => None,
+    }
+}
+
+fn parse_vertical_meta(geo_params: &GeoKeyParams) -> (Option<String>, Option<String>) {
+    let vertical_units = geo_params
+        .get_u16(GEOKEY_VERTICAL_UNITS)
+        .and_then(vertical_unit_label)
+        .map(str::to_owned);
+
+    let datum = geo_params
+        .get_u16(GEOKEY_VERTICAL_CS_TYPE)
+        .filter(|&c| c != GEOKEY_UNDEFINED && c != GEOKEY_USER_DEFINED)
+        .map(|code| {
+            vertical_cs_label(code)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("EPSG:{code}"))
+        })
+        .or_else(|| {
+            geo_params
+                .get_u16(GEOKEY_VERTICAL_DATUM)
+                .filter(|&c| c != GEOKEY_UNDEFINED && c != GEOKEY_USER_DEFINED)
+                .and_then(vertical_cs_label)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            geo_params
+                .get_ascii(GEOKEY_VERTICAL_CITATION)
+                .map(|s| s.trim_matches(['|', '\0', ' ', '\t', '\r', '\n']))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            (geo_params.geographic_crs == Some(4979)).then(|| "WGS84 ellipsoid".to_owned())
+        });
+
+    (datum, vertical_units)
 }
 
 pub(super) fn parse_georef(tags: &RawGeoTiffTags, width: u32, height: u32) -> ParsedGeoref {
@@ -63,6 +127,7 @@ pub(super) fn parse_georef(tags: &RawGeoTiffTags, width: u32, height: u32) -> Pa
     } else {
         None
     };
+    let (vertical_datum, vertical_units) = parse_vertical_meta(&geo_params);
 
     let carries = !points.is_empty() || !scale.is_empty() || !matrix.is_empty();
     let taken = !ties.is_empty() || placement.is_some();
@@ -81,6 +146,8 @@ pub(super) fn parse_georef(tags: &RawGeoTiffTags, width: u32, height: u32) -> Pa
         placement,
         embedded_affine,
         geographic_crs,
+        vertical_datum,
+        vertical_units,
         trouble,
     }
 }

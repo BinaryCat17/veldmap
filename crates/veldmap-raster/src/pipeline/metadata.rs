@@ -205,11 +205,53 @@ pub struct RasterDescription {
     /// Resolved geographic CRS for tie-point grid bindings (`None` implies
     /// default WGS 84 / EPSG:4326).
     pub geographic_crs: Option<CrsSpec>,
+    /// Optional vertical datum/CRS label extracted from GeoTIFF vertical
+    /// GeoKeys (`4096`–`4098`, e.g. `"EGM2008"`, `"EGM96"`, `"NAVD88"`).
+    pub vertical_datum: Option<String>,
+    /// Optional vertical linear unit label extracted from GeoTIFF
+    /// `VerticalUnitsGeoKey` (`4099`, e.g. `"m"`, `"ft"`).
+    pub vertical_units: Option<String>,
     pub binding_trouble: Option<String>,
     pub levels: Vec<LevelPlan>,
 }
 
 impl RasterDescription {
+    /// Return a concise human-readable vertical elevation unit & datum label
+    /// for `band` (e.g., `"m EGM2008"`, `"ft NAVD88"`, `"m"`, or `None` when
+    /// neither unit nor vertical datum metadata is embedded).
+    pub fn vertical_label_for_band(&self, band: BandKey) -> Option<String> {
+        let unit = self
+            .band_info(band)
+            .and_then(|b| b.units.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.vertical_units
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let datum = self
+            .vertical_datum
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (unit, datum) {
+            (Some(u), Some(d)) => {
+                let has_unit_token = d
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|tok| tok.eq_ignore_ascii_case(u));
+                if has_unit_token {
+                    Some(d.to_owned())
+                } else {
+                    Some(format!("{u} {d}"))
+                }
+            }
+            (Some(u), None) => Some(u.to_owned()),
+            (None, Some(d)) => Some(d.to_owned()),
+            (None, None) => None,
+        }
+    }
     /// Return whether this raster carries enough pixel-to-coordinate geometry
     /// (an affine placement or tie-point grid) for a CRS override to bind it.
     pub fn can_override_crs(&self) -> bool {
@@ -226,5 +268,65 @@ impl RasterDescription {
         self.bands
             .iter()
             .filter(|b| matches!(b.band_key, BandKey::Index(_)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc_with_vertical(units: Option<&str>, datum: Option<&str>) -> RasterDescription {
+        RasterDescription {
+            width: 16,
+            height: 16,
+            bands: vec![BandInfo {
+                band_key: BandKey::Index(0),
+                index: 0,
+                name: None,
+                units: None,
+                pixel_format: PixelFormat::R32Float,
+                sample_type: SampleType::F32,
+                scale: 1.0,
+                offset: 0.0,
+                has_embedded_scale_offset: false,
+                nodata: None,
+                channels: 1,
+                has_alpha: false,
+            }],
+            ties: Vec::new(),
+            placement: None,
+            geographic_crs: None,
+            vertical_datum: datum.map(str::to_owned),
+            vertical_units: units.map(str::to_owned),
+            binding_trouble: None,
+            levels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn vertical_label_for_band_matches_whole_unit_tokens_not_substrings() {
+        assert_eq!(
+            desc_with_vertical(Some("m"), Some("EGM2008"))
+                .vertical_label_for_band(BandKey::Index(0)),
+            Some("m EGM2008".to_owned())
+        );
+        assert_eq!(
+            desc_with_vertical(Some("m"), Some("EGM96")).vertical_label_for_band(BandKey::Index(0)),
+            Some("m EGM96".to_owned())
+        );
+        assert_eq!(
+            desc_with_vertical(Some("m"), Some("MSL")).vertical_label_for_band(BandKey::Index(0)),
+            Some("m MSL".to_owned())
+        );
+        assert_eq!(
+            desc_with_vertical(Some("m"), Some("EGM2008 (m)"))
+                .vertical_label_for_band(BandKey::Index(0)),
+            Some("EGM2008 (m)".to_owned())
+        );
+        assert_eq!(
+            desc_with_vertical(Some("ft"), Some("NAVD88"))
+                .vertical_label_for_band(BandKey::Index(0)),
+            Some("ft NAVD88".to_owned())
+        );
     }
 }

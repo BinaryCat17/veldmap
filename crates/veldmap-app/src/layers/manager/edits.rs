@@ -5,6 +5,7 @@ use veldmap_core::geo::FootprintBounds;
 use veldmap_core::tile::{SourceId, TileStreamSpec};
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::super::opener::bind_frame_with_override;
 use super::super::timeline::TimelineCompareMode;
@@ -24,6 +25,16 @@ pub(crate) enum SingleRasterEdit {
         invert: bool,
     },
     CategoricalPalette(CategoricalPaletteId),
+    ReliefMode(ReliefMode),
+    ReliefBlendMode(ReliefBlendMode),
+    ReliefSunAzimuth(f32),
+    ReliefSunAltitude(f32),
+    ReliefZFactor(f32),
+    ReliefSlopeMaxDeg(f32),
+    ReliefColormap {
+        colormap: ColormapId,
+        invert: bool,
+    },
     /// Decode-time user NoData / black-collar override (commit-only, never
     /// per-frame drag).
     SetNodataOverride(veldmap_core::tile::NodataOverride),

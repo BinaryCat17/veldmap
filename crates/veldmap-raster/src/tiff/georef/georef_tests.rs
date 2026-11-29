@@ -145,6 +145,8 @@ fn wide_and_global_pixel_is_point_geographic_geotiffs_bind_without_wrapping_or_r
         placement: None,
         ties,
         geographic_crs: None,
+        vertical_datum: None,
+        vertical_units: None,
         binding_trouble: None,
         levels: Vec::new(),
     };
@@ -275,4 +277,28 @@ fn merge_georef_with_sidecar_preserves_trouble_when_sidecar_lacks_crs() {
         Some(PlacementCrs::Resolved { .. })
     ));
     assert!(trouble_ok.is_none());
+}
+
+#[test]
+fn vertical_geokeys_extract_egm2008_datum_and_units() {
+    let raw_keys = vec![
+        1, 1, 0, 3, // header: version 1.1.0, 3 keys
+        1024, 0, 1, 2, // ModelType = Geographic
+        4096, 0, 1, 3855, // VerticalCSTypeGeoKey = EGM2008 height
+        4099, 0, 1, 9001, // VerticalUnitsGeoKey = Linear_Meter
+    ];
+    let parsed = parse_georef(
+        &RawGeoTiffTags {
+            raw_keys,
+            double_params: Vec::new(),
+            ascii_params: Vec::new(),
+            points: vec![0.0, 0.0, 0.0, 10.0, 50.0, 0.0],
+            scale: vec![0.001, 0.001, 0.0],
+            matrix: Vec::new(),
+        },
+        16,
+        16,
+    );
+    assert_eq!(parsed.vertical_datum.as_deref(), Some("EGM2008"));
+    assert_eq!(parsed.vertical_units.as_deref(), Some("m"));
 }

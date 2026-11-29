@@ -6,12 +6,12 @@ mod band_math;
 
 use super::bind_groups::TileBindGroupCache;
 use super::mesh::TileVertex;
-use super::overlay::OverlayVertex;
+use super::overlay::{OverlayVertex, ReliefVertex};
 use super::uniforms::{CameraUniform, PaletteUniform, UNIFORM_SLOT_COUNT, UniformSlot};
 use super::vector_pack::{GpuRibbonSegment, GpuVectorVertex};
 use super::{
-    COMPOSITE_WGSL, GLOBE_WGSL, OVERLAY_CATEGORICAL_WGSL, OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL,
-    VECTOR_WGSL,
+    COMPOSITE_WGSL, GLOBE_WGSL, OVERLAY_CATEGORICAL_WGSL, OVERLAY_RELIEF_WGSL,
+    OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, VECTOR_WGSL,
 };
 
 pub(super) use band_math::BandMathPipelines;
@@ -139,6 +139,8 @@ pub(super) struct OverlayPipelines {
     pub(super) display: wgpu::RenderPipeline,
     pub(super) scientific: wgpu::RenderPipeline,
     pub(super) categorical: wgpu::RenderPipeline,
+    pub(super) relief_alpha: wgpu::RenderPipeline,
+    pub(super) relief_multiply: wgpu::RenderPipeline,
 }
 
 /// Owned Pass-2 vector render pipelines passed by reference into
@@ -451,11 +453,69 @@ fn create_overlay_pipelines(
         "fs_categorical",
     );
 
+    let relief_shader = wgsl_module(device, "overlay terrain relief wgsl", OVERLAY_RELIEF_WGSL);
+    let relief_layout = pipeline_layout(
+        device,
+        "overlay terrain relief pipeline layout",
+        &[
+            Some(&layouts.camera_layout),
+            Some(layouts.dynamic_uniform_layout(UniformSlot::Relief)),
+            Some(tile_bind_groups.r32f_layout()),
+            Some(&layouts.palette_uniform_layout),
+        ],
+    );
+    let relief_alpha = create_mesh_pipeline(
+        device,
+        &relief_shader,
+        &relief_layout,
+        MeshPipelineSpec {
+            label: "overlay terrain relief alpha pipeline (depth-less)",
+            vertex_entry: "vs_relief",
+            vertex_layout: ReliefVertex::LAYOUT,
+            fragment_entry: "fs_relief",
+            targets: &alpha,
+            cull_mode: Some(wgpu::Face::Back),
+            depth_stencil: None,
+        },
+    );
+    // Linear-light opacity-interpolated Multiply blend:
+    // shader outputs `(factor * opacity, opacity)` -> hardware computes
+    // `dst.rgb * (factor * opacity) + dst.rgb * (1 - opacity) = dst.rgb * mix(1, factor, opacity)`.
+    let multiply_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Dst,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    let multiply_targets = [srgb_target(multiply_blend)];
+    let relief_multiply = create_mesh_pipeline(
+        device,
+        &relief_shader,
+        &relief_layout,
+        MeshPipelineSpec {
+            label: "overlay terrain relief multiply pipeline (depth-less)",
+            vertex_entry: "vs_relief",
+            vertex_layout: ReliefVertex::LAYOUT,
+            fragment_entry: "fs_relief",
+            targets: &multiply_targets,
+            cull_mode: Some(wgpu::Face::Back),
+            depth_stencil: None,
+        },
+    );
+
     (
         OverlayPipelines {
             display,
             scientific,
             categorical,
+            relief_alpha,
+            relief_multiply,
         },
         display_scratch,
     )

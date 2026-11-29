@@ -74,7 +74,7 @@ impl PngSource {
             png::ColorType::Rgba => 4,
         };
 
-        let cascade_bytes = cascade_bytes(width, height, PixelFormat::Rgba8UnormSrgb);
+        let cascade_bytes = cascade_bytes(width, height, PixelFormat::Rgba8UnormSrgb, 0);
         let row_bytes = u64::from(width).saturating_mul(4);
         let pass_peak_bytes = if interlaced {
             // Adam7 requires a full decoded frame buffer + RGBA conversion + cascade.
@@ -114,6 +114,8 @@ impl PngSource {
             ties: Vec::new(),
             placement,
             geographic_crs: None,
+            vertical_datum: None,
+            vertical_units: None,
             binding_trouble,
             levels,
         };
@@ -182,7 +184,7 @@ impl RasterSource for PngSource {
             ));
         }
 
-        let mut cascade = Cascade::new(0, w, h, PixelFormat::Rgba8UnormSrgb);
+        let mut cascade = Cascade::new(0, w, h, PixelFormat::Rgba8UnormSrgb, 0);
         let mut bled_emit = bleed_display_emit(emit);
 
         if interlaced || self.interlaced {
@@ -191,7 +193,7 @@ impl RasterSource for PngSource {
             })?;
             let est = (buf_len as u64)
                 .saturating_add(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4))
-                .saturating_add(cascade_bytes(w, h, PixelFormat::Rgba8UnormSrgb));
+                .saturating_add(cascade_bytes(w, h, PixelFormat::Rgba8UnormSrgb, 0));
             if est > ctx.budget.decode_working_bytes {
                 return Err(RasterError::LimitExceeded {
                     width: w,

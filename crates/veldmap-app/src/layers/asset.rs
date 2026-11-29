@@ -15,7 +15,7 @@ use veldmap_core::tile::{
 use veldmap_net::HttpRangeSource;
 use veldmap_raster::{ExternalBandMeta, PyramidMeta, RasterSource};
 
-use crate::gpu_tiles::tile_format_bytes;
+use crate::gpu_tiles::tile_stream_bytes;
 
 use super::{BandAssetPersistEntry, CrsOverride, RemoteAssetPersistInfo};
 
@@ -153,7 +153,7 @@ pub(super) struct LayerStream {
 
 impl LayerStream {
     pub(super) fn new(meta: PyramidMeta) -> Self {
-        let initial_bytes = tile_format_bytes(RASTER_TILE_SIZE, meta.spec.format);
+        let initial_bytes = tile_stream_bytes(RASTER_TILE_SIZE, meta.spec.format, meta.spec.gutter);
         Self {
             meta,
             wanted_shared: Arc::new(Mutex::new(HashSet::new())),
@@ -441,6 +441,12 @@ impl RasterAsset {
             .and_then(|b| b.units.clone())
     }
 
+    pub(super) fn vertical_label(&self) -> Option<String> {
+        self.source
+            .description()
+            .vertical_label_for_band(self.meta().spec.band)
+    }
+
     pub(super) fn nodata_override(&self) -> NodataOverride {
         self.nodata_override
     }
@@ -454,7 +460,8 @@ impl RasterAsset {
     }
 
     pub(super) fn set_active_stream(&mut self, spec: TileStreamSpec) -> Result<bool, String> {
-        let base_spec = TileStreamSpec::new(spec.band, spec.format, spec.gutter, 0);
+        let base_spec =
+            veldmap_raster::stream_spec_for_band(spec.band, spec.format).with_gutter(spec.gutter);
         let effective = base_spec.with_nodata_override(self.nodata_override);
         if self.meta().spec == effective {
             return Ok(false);
@@ -463,6 +470,9 @@ impl RasterAsset {
             .source
             .pyramid_meta(effective)
             .map_err(|e| e.to_string())?;
+        if self.meta().spec == meta.spec {
+            return Ok(false);
+        }
         let desc = self.source.description();
         self.geo
             .rebuild_cull(desc.width, desc.height, meta.max_level());
@@ -478,7 +488,8 @@ impl RasterAsset {
     ) -> Result<Option<(SourceId, TileStreamSpec)>, String> {
         let sanitized = nodata_override.sanitized();
         let old_spec = self.meta().spec;
-        let base_spec = TileStreamSpec::new(old_spec.band, old_spec.format, old_spec.gutter, 0);
+        let base_spec = veldmap_raster::stream_spec_for_band(old_spec.band, old_spec.format)
+            .with_gutter(old_spec.gutter);
         let new_spec = base_spec.with_nodata_override(sanitized);
         if self.nodata_override == sanitized && old_spec == new_spec {
             return Ok(None);

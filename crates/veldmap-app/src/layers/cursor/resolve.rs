@@ -226,6 +226,7 @@ impl ResolvedProbe<'_> {
                     format: spec.format,
                     decode_rev: spec.decode_rev,
                     is_scl_palette,
+                    is_relief: style.is_relief(),
                     x: self.target.pixel.0,
                     y: self.target.pixel.1,
                 }

@@ -1,0 +1,290 @@
+use glam::DVec3;
+
+use crate::geo::{CrsSpec, Frame, Projection, WGS84};
+
+use super::{
+    aspect_compass_label, build_relief_warp_patch, contravariant_tangents_at,
+    sample_terrain_from_3x3,
+};
+
+fn build_synthetic_window(
+    frame: &Frame,
+    width: u32,
+    height: u32,
+    px: u32,
+    py: u32,
+    slope_deg: f64,
+    aspect_deg: f64,
+) -> [[Option<f64>; 3]; 3] {
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let (lat0, lon0) = frame.geodetic((f64::from(px) + 0.5) / w, (f64::from(py) + 0.5) / h);
+    let (p0, normal) = WGS84.surface_ecef_and_normal(lat0, lon0);
+    let east_raw = DVec3::new(-normal.y, normal.x, 0.0);
+    let e_east = if east_raw.length_squared() > 1e-12 {
+        east_raw.normalize()
+    } else {
+        DVec3::Y
+    };
+    let e_north = normal.cross(e_east).normalize();
+
+    // Downslope unit vector points toward `aspect_deg` clockwise from North;
+    // uphill gradient is opposite to downslope.
+    let az = aspect_deg.to_radians();
+    let downslope = e_east * az.sin() + e_north * az.cos();
+    let uphill_grad = -downslope * slope_deg.to_radians().tan();
+
+    let mut win = [[None; 3]; 3];
+    for dy in -1_i32..=1 {
+        for dx in -1_i32..=1 {
+            let nx = f64::from(px as i32 + dx) + 0.5;
+            let ny = f64::from(py as i32 + dy) + 0.5;
+            let (lat, lon) = frame.geodetic(nx / w, ny / h);
+            let (p, _) = WGS84.surface_ecef_and_normal(lat, lon);
+            let disp = p - p0;
+            let tangent_disp = disp - normal * disp.dot(normal);
+            let elev = 500.0 + tangent_disp.dot(uphill_grad);
+            win[(dy + 1) as usize][(dx + 1) as usize] = Some(elev);
+        }
+    }
+    win
+}
+
+#[test]
+fn analytic_slope_and_aspect_accurate_across_latitudes_and_utm() {
+    let crs = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    for &lat in &[0.0_f64, 60.0, 80.0] {
+        // Geographic EPSG:4326 raster (~30 m pixels at equator, narrower in lon at high lat).
+        let deg_px = 1.0 / 3600.0;
+        let width = 512_u32;
+        let height = 512_u32;
+        let frame = Frame::from_crs_pixel_affine(
+            &crs,
+            [
+                deg_px,
+                0.0,
+                10.0,
+                0.0,
+                -deg_px,
+                lat + deg_px * f64::from(height) * 0.5,
+            ],
+            width,
+            height,
+        )
+        .expect("geographic frame");
+
+        for &(target_slope, target_aspect) in &[(15.0, 0.0), (28.5, 135.0), (42.0, 260.0)] {
+            let win = build_synthetic_window(
+                &frame,
+                width,
+                height,
+                256,
+                256,
+                target_slope,
+                target_aspect,
+            );
+            let sample = sample_terrain_from_3x3(&frame, width, height, 256, 256, win)
+                .expect("valid sample");
+            let slope = sample.slope_deg.expect("slope");
+            let aspect = sample.aspect_deg.expect("aspect");
+            let aspect_err = ((aspect - target_aspect + 540.0).rem_euclid(360.0) - 180.0).abs();
+            assert!(
+                (slope - target_slope).abs() < 0.02,
+                "lat={lat}, target_slope={target_slope}, got={slope}"
+            );
+            assert!(
+                aspect_err < 0.05,
+                "lat={lat}, target_aspect={target_aspect}, got={aspect} (err={aspect_err})"
+            );
+        }
+    }
+}
+
+#[test]
+fn cm_scale_drone_dsm_does_not_trip_degeneracy_guard() {
+    // 0.01 m/px (1 cm GSD) UTM Zone 37N drone DSM: g00 = g11 = 1e-4, det = 1e-8.
+    let utm37 = Projection::from_epsg(32637).expect("UTM 37N");
+    let width = 1024_u32;
+    let height = 1024_u32;
+    let frame = Frame::from_pixel_affine(
+        utm37,
+        [0.01, 0.0, 410_000.0, 0.0, -0.01, 6_180_000.0],
+        width,
+        height,
+    )
+    .expect("cm-scale UTM frame");
+
+    let (tx, ty) = contravariant_tangents_at(&frame, width, height, 512.5, 512.5);
+    assert!(
+        (tx.length() - 100.0).abs() < 0.5,
+        "1 cm GSD must yield ~100 px/m contravariant tangent, got {}",
+        tx.length()
+    );
+    assert!(
+        (ty.length() - 100.0).abs() < 0.5,
+        "1 cm GSD must yield ~100 px/m contravariant tangent, got {}",
+        ty.length()
+    );
+
+    let win = build_synthetic_window(&frame, width, height, 512, 512, 33.0, 215.0);
+    let sample = sample_terrain_from_3x3(&frame, width, height, 512, 512, win).expect("sample");
+    let slope = sample.slope_deg.expect("cm-scale slope");
+    let aspect = sample.aspect_deg.expect("cm-scale aspect");
+    let aspect_err = ((aspect - 215.0 + 540.0).rem_euclid(360.0) - 180.0).abs();
+    assert!(
+        (slope - 33.0).abs() < 0.05,
+        "cm-scale slope expected 33.0, got {slope}"
+    );
+    assert!(
+        aspect_err < 0.1,
+        "cm-scale aspect expected 215.0, got {aspect}"
+    );
+}
+
+#[test]
+fn rotated_and_mirrored_projected_dem_preserves_slope_and_aspect() {
+    let utm33 = Projection::from_epsg(32633).expect("UTM 33N");
+    let width = 512_u32;
+    let height = 512_u32;
+    let theta = 37.0_f64.to_radians();
+    let gsd = 5.0;
+    // Rotated + south-up (mirrored) affine: x = a0*i + a1*j + a2, y = a3*i + a4*j + a5.
+    let frame = Frame::from_pixel_affine(
+        utm33,
+        [
+            gsd * theta.cos(),
+            -gsd * theta.sin(),
+            500_000.0,
+            gsd * theta.sin(),
+            gsd * theta.cos(),
+            5_200_000.0,
+        ],
+        width,
+        height,
+    )
+    .expect("rotated UTM frame");
+
+    let win = build_synthetic_window(&frame, width, height, 256, 256, 22.5, 310.0);
+    let sample = sample_terrain_from_3x3(&frame, width, height, 256, 256, win).expect("sample");
+    let slope = sample.slope_deg.expect("rotated slope");
+    let aspect = sample.aspect_deg.expect("rotated aspect");
+    let aspect_err = ((aspect - 310.0 + 540.0).rem_euclid(360.0) - 180.0).abs();
+    assert!(
+        (slope - 22.5).abs() < 0.05,
+        "rotated slope expected 22.5, got {slope}"
+    );
+    assert!(
+        aspect_err < 0.1,
+        "rotated aspect expected 310.0, got {aspect}"
+    );
+}
+
+#[test]
+fn polar_stereographic_is_smooth_while_geographic_pole_clamps_safely() {
+    // Smooth WGS84 / UPS North (EPSG:32661) across the exact North Pole (lat = +90).
+    let ups = Projection::from_epsg(32661).expect("UPS North");
+    let width = 256_u32;
+    let height = 256_u32;
+    let gsd = 100.0;
+    let frame_ups = Frame::from_pixel_affine(
+        ups,
+        [
+            gsd,
+            0.0,
+            2_000_000.0 - gsd * 128.0,
+            0.0,
+            -gsd,
+            2_000_000.0 + gsd * 128.0,
+        ],
+        width,
+        height,
+    )
+    .expect("UPS North frame");
+
+    let (tx, ty) = contravariant_tangents_at(&frame_ups, width, height, 128.0, 128.0);
+    assert!(tx.is_finite() && ty.is_finite());
+    assert!(
+        (tx.length() - 1.0 / gsd).abs() < 2e-4 && (ty.length() - 1.0 / gsd).abs() < 2e-4,
+        "UPS tangents at exact pole should stay smooth (~0.01 px/m), got {}, {}",
+        tx.length(),
+        ty.length()
+    );
+
+    // Geographic EPSG:4326 touching exact lat = +90 deg: longitude metric collapses (g00 -> 0).
+    let crs4326 = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    let frame_geo =
+        Frame::from_crs_pixel_affine(&crs4326, [0.01, 0.0, 0.0, 0.0, -0.01, 90.0], 256, 256)
+            .expect("polar geographic frame");
+    let (tx_pole, ty_pole) = contravariant_tangents_at(&frame_geo, 256, 256, 128.0, 0.0);
+    assert_eq!(tx_pole, DVec3::ZERO);
+    assert_eq!(ty_pole, DVec3::ZERO);
+}
+
+#[test]
+fn nodata_neighbors_fall_back_to_one_sided_and_isolated_pixel_omits_slope() {
+    let utm37 = Projection::from_epsg(32637).expect("UTM 37N");
+    let frame = Frame::from_pixel_affine(
+        utm37,
+        [10.0, 0.0, 400_000.0, 0.0, -10.0, 6_000_000.0],
+        64,
+        64,
+    )
+    .expect("UTM frame");
+
+    // Pure Eastward rise of 10 m per 10 m pixel -> 45 deg slope facing West (270 deg).
+    let mut win = [
+        [Some(0.0), Some(10.0), Some(20.0)],
+        [Some(0.0), Some(10.0), Some(20.0)],
+        [Some(0.0), Some(10.0), Some(20.0)],
+    ];
+    // Mask left column (simulating NoData override or raster left edge).
+    win[0][0] = None;
+    win[1][0] = None;
+    win[2][0] = None;
+
+    let sample = sample_terrain_from_3x3(&frame, 64, 64, 0, 32, win).expect("sample");
+    assert_eq!(sample.elevation_m, 10.0);
+    assert!(
+        (sample.slope_deg.expect("one-sided slope") - 45.0).abs() < 0.1,
+        "got {:?}",
+        sample.slope_deg
+    );
+    let aspect = sample.aspect_deg.expect("one-sided aspect");
+    assert!(
+        (aspect - 270.0).abs() < 2.0,
+        "expected West (~270 deg), got {aspect}"
+    );
+    assert_eq!(aspect_compass_label(aspect), "W");
+
+    // Completely isolated center pixel surrounded by NoData.
+    let isolated = [
+        [None, None, None],
+        [None, Some(123.4), None],
+        [None, None, None],
+    ];
+    let iso_sample = sample_terrain_from_3x3(&frame, 64, 64, 32, 32, isolated).expect("isolated");
+    assert_eq!(iso_sample.elevation_m, 123.4);
+    assert_eq!(iso_sample.slope_deg, None);
+    assert_eq!(iso_sample.aspect_deg, None);
+}
+
+#[test]
+fn build_relief_warp_patch_produces_finite_tangents_for_clipped_cells() {
+    let crs4326 = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    let frame =
+        Frame::from_crs_pixel_affine(&crs4326, [0.001, 0.0, 10.0, 0.0, -0.001, 50.0], 700, 600)
+            .expect("geographic frame");
+    let patch = build_relief_warp_patch(&frame, 700, 600, [512.0, 512.0, 700.0, 600.0], 16);
+    let expected = 17 * 17;
+    assert_eq!(patch.warp.rel_positions.len(), expected);
+    assert_eq!(patch.tangent_x.len(), expected);
+    assert_eq!(patch.tangent_y.len(), expected);
+    assert!(
+        patch
+            .tangent_x
+            .iter()
+            .chain(&patch.tangent_y)
+            .all(|v| v.iter().all(|c| c.is_finite()))
+    );
+    assert!(patch.tangent_x[0].iter().any(|&c| c.abs() > 0.0));
+}

@@ -38,8 +38,8 @@ use crate::pipeline::{
     BandSample, BandStats, ByteRange, ChunkCachePolicy, DEFAULT_COALESCE_GAP_BYTES,
     DEFAULT_COALESCE_MAX_SPAN_BYTES, DISPLAY_STREAM_SPEC, DecodeContext, DirectRead,
     DisplayMapping, Grid, PixelRect, PyramidMeta, RasterDescription, RasterSource, RegionChunk,
-    RegionChunkPlan, SampleType, TileEmit, build_chunked_level_table, coalesce_byte_ranges, direct,
-    pass, plan_direct, stream_spec_for_band,
+    RegionChunkPlan, SampleType, TileEmit, coalesce_byte_ranges, direct, pass, plan_direct,
+    resolve_chunked_pyramid_plan, stream_spec_for_band,
 };
 
 use chunk_reader::{ChunkReadMode, TiffChunkReader};
@@ -152,23 +152,17 @@ impl TiffSource {
     }
 
     fn validate_stream_spec(&self, spec: TileStreamSpec) -> Result<(), RasterError> {
-        if spec.gutter != 0 {
-            return Err(RasterError::Decode(format!(
-                "TiffSource does not support gutter={} yet",
-                spec.gutter
-            )));
-        }
         let base = self.base_ifd();
-        match (spec.band, spec.format) {
-            (BandKey::Display, PixelFormat::Rgba8UnormSrgb) => Ok(()),
-            (
-                BandKey::Index(_),
-                PixelFormat::R32Float | PixelFormat::R8Uint | PixelFormat::R16Uint,
-            ) => {
+        match (spec.band, spec.format, spec.gutter) {
+            (BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0) => Ok(()),
+            (BandKey::Index(_), PixelFormat::R32Float, 0 | 1) => {
+                resolve_band_index(base, spec.band)?;
+                Ok(())
+            }
+            (BandKey::Index(_), PixelFormat::R8Uint | PixelFormat::R16Uint, 0) => {
                 resolve_band_index(base, spec.band)?;
                 match (spec.format, base.sample_type) {
-                    (PixelFormat::R32Float, _)
-                    | (PixelFormat::R8Uint, SampleType::U8)
+                    (PixelFormat::R8Uint, SampleType::U8)
                     | (PixelFormat::R16Uint, SampleType::U8 | SampleType::U16) => Ok(()),
                     _ => Err(RasterError::Decode(format!(
                         "categorical format {:?} requires U8/U16 source samples, got {:?}",
@@ -266,6 +260,7 @@ impl RasterSource for TiffSource {
             &self.grid,
             (self.description.width, self.description.height),
             spec.format,
+            spec.gutter,
             level,
             wants,
             budget,
@@ -331,21 +326,24 @@ impl RasterSource for TiffSource {
 
     fn pyramid_meta(&self, spec: TileStreamSpec) -> Result<PyramidMeta, RasterError> {
         self.validate_stream_spec(spec)?;
-        let levels = if spec.format == PixelFormat::Rgba8UnormSrgb {
-            self.description.levels.clone()
-        } else {
-            build_chunked_level_table(
-                &self.grid,
-                self.description.width,
-                self.description.height,
-                spec.format,
-                &self.budget_snapshot,
-                !self.is_remote(),
-            )
-        };
+        if spec.format == PixelFormat::Rgba8UnormSrgb && spec.gutter == 0 {
+            return Ok(PyramidMeta {
+                source: self.source_id,
+                spec,
+                levels: self.description.levels.clone(),
+            });
+        }
+        let (resolved_spec, levels) = resolve_chunked_pyramid_plan(
+            &self.grid,
+            self.description.width,
+            self.description.height,
+            spec,
+            &self.budget_snapshot,
+            !self.is_remote(),
+        );
         Ok(PyramidMeta {
             source: self.source_id,
-            spec,
+            spec: resolved_spec,
             levels,
         })
     }
@@ -354,6 +352,7 @@ impl RasterSource for TiffSource {
         self.grid.pass_peak_bytes(
             (self.description.width, self.description.height),
             spec.format,
+            spec.gutter,
         )
     }
 
@@ -385,6 +384,7 @@ impl RasterSource for TiffSource {
             grid: &self.grid,
             base: (self.description.width, self.description.height),
             format: spec.format,
+            gutter: spec.gutter,
             level,
             wants: &wants,
             budget: ctx.budget,
@@ -392,9 +392,17 @@ impl RasterSource for TiffSource {
             cancel: ctx.cancel,
         };
         let mut produced: Option<DecodedTile> = None;
-        direct(&mut reader, &req, &mut |_lvl, _x, _y, tw, th, bytes| {
-            let tile = DecodedTile::try_new(tw, th, spec.format, bytes)
-                .map_err(|e| RasterError::Decode(e.to_string()))?;
+        direct(&mut reader, &req, &mut |emitted| {
+            let tile = DecodedTile::try_with_valid_region(
+                emitted.width,
+                emitted.height,
+                emitted.valid_w,
+                emitted.valid_h,
+                emitted.gutter,
+                spec.format,
+                emitted.bytes,
+            )
+            .map_err(|e| RasterError::Decode(e.to_string()))?;
             produced = Some(tile);
             Ok(())
         })?;
@@ -435,6 +443,7 @@ impl RasterSource for TiffSource {
         let pass_peak_bytes = self.grid.admit_pass_peak(
             (self.description.width, self.description.height),
             spec.format,
+            spec.gutter,
             ctx.budget.decode_working_bytes,
         )?;
         let _pass_lease = ctx
@@ -452,6 +461,7 @@ impl RasterSource for TiffSource {
             &self.grid,
             (self.description.width, self.description.height),
             spec.format,
+            spec.gutter,
             ctx.cancel,
             emit,
         )

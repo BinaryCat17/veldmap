@@ -33,7 +33,7 @@ pub use footprint::FootprintBounds;
 pub use geodesic::{
     GeodesicPolygonMeasurement, polygon_area_m2, polyline_length_m, ring_perimeter_and_area,
 };
-pub(crate) use geodesy::EQUATORIAL_CIRCUMFERENCE_M;
+pub(crate) use geodesy::{EQUATORIAL_CIRCUMFERENCE_M, unwind as unwind_lon_deg};
 pub use geodesy::{Ellipsoid, Geodetic, SEMI_MAJOR_M, WGS84};
 pub use geojson::{
     DEFAULT_VECTOR_MAX_CHORD_DEG, GeoJsonError, GeoJsonFeature, GeoJsonFeatureCollection,

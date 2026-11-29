@@ -6,13 +6,15 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use veldmap_core::glam::DVec3;
-use veldmap_core::tile::{MAX_WARP_SEGMENTS, build_warp_patch};
+use veldmap_core::tile::{MAX_WARP_SEGMENTS, build_relief_warp_patch, build_warp_patch};
 use wgpu::util::DeviceExt;
 
 use super::super::mesh_cache::{
     DEFAULT_MESH_CACHE_BYTES, ElasticMeshCache, push_grid_quad_indices,
 };
-use super::super::snapshot::{DrawOverlayPatch, OverlayMeshKey, WarpPatchSetRef};
+use super::super::snapshot::{
+    DrawOverlayPatch, OverlayMeshKey, OverlayVertexLayout, WarpPatchSetRef,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -35,6 +37,38 @@ impl OverlayVertex {
                 0 => Float32x3,
                 1 => Float32x3,
                 2 => Float32x2,
+            ],
+        };
+}
+
+/// 56 B DEM terrain relief vertex carrying per-vertex contravariant 3D ECEF
+/// dual tangent vectors `[T^x, T^y]` (`base-px / m`), invariant across clipped
+/// edge cells and carrier LOD upgrades.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(in crate::render) struct ReliefVertex {
+    rel_pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    tangent_x: [f32; 3],
+    tangent_y: [f32; 3],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<ReliefVertex>() == 56);
+};
+
+impl ReliefVertex {
+    pub(in crate::render) const LAYOUT: wgpu::VertexBufferLayout<'static> =
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x2,
+                3 => Float32x3,
+                4 => Float32x3,
             ],
         };
 }
@@ -90,19 +124,21 @@ impl OverlayMeshPool {
     }
 
     /// Accumulate vertex-buffer byte demand and live mesh keys for one warp
-    /// patch set.
+    /// patch set (accounting `32 B/vertex` for standard meshes and `56 B/vertex`
+    /// for terrain relief meshes).
     pub(super) fn account_patch_set(
         set: WarpPatchSetRef<'_>,
         needed_bytes: &mut usize,
         live_keys: &mut Vec<OverlayMeshKey>,
     ) {
         let side = (clamp_warp_segments(set.segments) + 1) as usize;
-        *needed_bytes = needed_bytes.saturating_add(
-            set.patches
-                .len()
-                .saturating_mul(side * side * std::mem::size_of::<OverlayVertex>()),
-        );
-        live_keys.extend(set.patches.iter().map(|p| p.mesh_key));
+        let verts_per_patch = side * side;
+        for patch in set.patches {
+            *needed_bytes = needed_bytes.saturating_add(
+                verts_per_patch.saturating_mul(patch.mesh_key.layout.vertex_bytes()),
+            );
+            live_keys.push(patch.mesh_key);
+        }
     }
 
     fn ensure_index_buffer(&mut self, device: &wgpu::Device, segments: u32, flip_winding: bool) {
@@ -136,32 +172,78 @@ impl OverlayMeshPool {
         {
             return;
         }
-        let warp = build_warp_patch(
-            set.frame,
-            set.image_width,
-            set.image_height,
-            patch.cell_rect,
-            segs,
-        );
-        self.ensure_index_buffer(device, warp.segments, warp.flip_winding);
-        let Some(vertices) =
-            build_overlay_vertices(warp.segments, &warp.rel_positions, &warp.normals)
-        else {
-            return;
+        let (origin_ecef_m, built_segments, flip_winding, buffer, byte_size) = match patch
+            .mesh_key
+            .layout
+        {
+            OverlayVertexLayout::Standard => {
+                let warp = build_warp_patch(
+                    set.frame,
+                    set.image_width,
+                    set.image_height,
+                    patch.cell_rect,
+                    segs,
+                );
+                self.ensure_index_buffer(device, warp.segments, warp.flip_winding);
+                let Some(vertices) =
+                    build_overlay_vertices(warp.segments, &warp.rel_positions, &warp.normals)
+                else {
+                    return;
+                };
+                let byte_size = std::mem::size_of_val(vertices.as_slice());
+                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("overlay warp-mesh RTC vertex buffer"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                (
+                    warp.origin_ecef_m,
+                    warp.segments,
+                    warp.flip_winding,
+                    buffer,
+                    byte_size,
+                )
+            }
+            OverlayVertexLayout::Relief => {
+                let relief = build_relief_warp_patch(
+                    set.frame,
+                    set.image_width,
+                    set.image_height,
+                    patch.cell_rect,
+                    segs,
+                );
+                self.ensure_index_buffer(device, relief.warp.segments, relief.warp.flip_winding);
+                let Some(vertices) = build_relief_vertices(
+                    relief.warp.segments,
+                    &relief.warp.rel_positions,
+                    &relief.warp.normals,
+                    &relief.tangent_x,
+                    &relief.tangent_y,
+                ) else {
+                    return;
+                };
+                let byte_size = std::mem::size_of_val(vertices.as_slice());
+                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("relief warp-mesh 56 B RTC vertex buffer"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                (
+                    relief.warp.origin_ecef_m,
+                    relief.warp.segments,
+                    relief.warp.flip_winding,
+                    buffer,
+                    byte_size,
+                )
+            }
         };
-        let byte_size = std::mem::size_of_val(vertices.as_slice());
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("overlay warp-mesh RTC vertex buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
         self.meshes.insert(
             patch.mesh_key,
             CachedOverlayMesh {
                 buffer,
-                origin_ecef_m: warp.origin_ecef_m,
-                segments: warp.segments,
-                flip_winding: warp.flip_winding,
+                origin_ecef_m,
+                segments: built_segments,
+                flip_winding,
             },
             byte_size,
         );
@@ -213,6 +295,41 @@ fn build_overlay_vertices(
                 rel_pos: rel_positions[idx],
                 normal: normals[idx],
                 uv: [u, v],
+            });
+        }
+    }
+    Some(vertices)
+}
+
+fn build_relief_vertices(
+    segments: u32,
+    rel_positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    tangent_x: &[[f32; 3]],
+    tangent_y: &[[f32; 3]],
+) -> Option<Vec<ReliefVertex>> {
+    let side = (segments + 1) as usize;
+    let total = side.checked_mul(side)?;
+    if rel_positions.len() < total
+        || normals.len() < total
+        || tangent_x.len() < total
+        || tangent_y.len() < total
+    {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(total);
+    let inv = 1.0 / (segments as f32);
+    for row in 0..side {
+        let v = (row as f32) * inv;
+        for col in 0..side {
+            let u = (col as f32) * inv;
+            let idx = row * side + col;
+            vertices.push(ReliefVertex {
+                rel_pos: rel_positions[idx],
+                normal: normals[idx],
+                uv: [u, v],
+                tangent_x: tangent_x[idx],
+                tangent_y: tangent_y[idx],
             });
         }
     }

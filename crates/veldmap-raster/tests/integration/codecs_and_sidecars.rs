@@ -192,15 +192,11 @@ fn png_and_jpeg_adapters_decode_world_file_and_enforce_memory_budget() {
     };
     let mut emitted_png = 0usize;
     png_src
-        .produce_pass(
-            DISPLAY_STREAM_SPEC,
-            &ctx,
-            &mut |_lvl, _x, _y, tw, th, rgba| {
-                assert_eq!(rgba.len(), (tw * th * 4) as usize);
-                emitted_png += 1;
-                Ok(())
-            },
-        )
+        .produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |tile| {
+            assert_eq!(tile.bytes.len(), (tile.width * tile.height * 4) as usize);
+            emitted_png += 1;
+            Ok(())
+        })
         .expect("PNG pass succeeds");
     assert_eq!(emitted_png, 1);
     let probe = sample_display_rgba(&png_src, 2, 3, &ctx)
@@ -226,15 +222,11 @@ fn png_and_jpeg_adapters_decode_world_file_and_enforce_memory_budget() {
     assert!(jpg_frame.measurable());
     let mut emitted_jpg = 0usize;
     jpg_src
-        .produce_pass(
-            DISPLAY_STREAM_SPEC,
-            &ctx,
-            &mut |_lvl, _x, _y, tw, th, rgba| {
-                assert_eq!(rgba.len(), (tw * th * 4) as usize);
-                emitted_jpg += 1;
-                Ok(())
-            },
-        )
+        .produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |tile| {
+            assert_eq!(tile.bytes.len(), (tile.width * tile.height * 4) as usize);
+            emitted_jpg += 1;
+            Ok(())
+        })
         .expect("JPEG pass succeeds");
     assert_eq!(emitted_jpg, 1);
     assert_eq!(

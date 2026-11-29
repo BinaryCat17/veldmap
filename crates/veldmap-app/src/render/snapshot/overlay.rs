@@ -10,9 +10,29 @@ use veldmap_core::tile::{PixelFormat, SourceId};
 use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::gpu_tiles::GpuTile;
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::super::scratch::ScratchDemand;
 use super::super::uniforms::CompositeShaderMode;
+
+/// Vertex buffer layout tag embedded in [`OverlayMeshKey`] so 32 B standard
+/// warp-mesh buffers and 56 B contravariant-tangent DEM relief buffers never
+/// alias in `OverlayMeshPool` and account exact vertex bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverlayVertexLayout {
+    #[default]
+    Standard,
+    Relief,
+}
+
+impl OverlayVertexLayout {
+    pub(in crate::render) const fn vertex_bytes(self) -> usize {
+        match self {
+            Self::Standard => 32,
+            Self::Relief => 56,
+        }
+    }
+}
 
 /// Cache identity for an uploaded overlay cell warp-mesh vertex buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -22,6 +42,7 @@ pub struct OverlayMeshKey {
     pub level: u8,
     pub x: u32,
     pub y: u32,
+    pub layout: OverlayVertexLayout,
 }
 
 /// Single draped raster overlay warp-mesh cell inside [`DrawOverlayLayer`].
@@ -36,6 +57,9 @@ pub struct DrawOverlayPatch {
     pub cell_rect: [f64; 4],
     /// Carrier UV sub-rectangle `(u_offset, v_offset, u_scale, v_scale)`.
     pub uv_rect: [f32; 4],
+    /// Pyramid level of `texture` (`0` = native base pixels; used by relief
+    /// shaders to scale texel derivatives by `2^(-carrier_level)`).
+    pub carrier_level: u8,
     pub texture: Arc<GpuTile>,
 }
 
@@ -102,6 +126,20 @@ pub enum DrawOverlayTrack {
         palette: CategoricalPaletteId,
         custom_color_map: Option<Arc<[[u8; 4]]>>,
         nodata_value: Option<u32>,
+    },
+    /// Analytical `R32Float` DEM/DSM terrain relief (Hillshade, Slope, or
+    /// Aspect) rendered over 56 B contravariant-tangent warp meshes.
+    Relief {
+        scale: f32,
+        offset: f32,
+        mode: ReliefMode,
+        blend_mode: ReliefBlendMode,
+        sun_azimuth_deg: f32,
+        sun_altitude_deg: f32,
+        z_factor: f32,
+        slope_max_deg: f32,
+        colormap: ColormapId,
+        invert_colormap: bool,
     },
 }
 

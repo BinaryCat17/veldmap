@@ -185,7 +185,7 @@ fn two_lane_decode_pool_prevents_bulk_jobs_from_blocking_fast_tiles() {
                     nodata_override: veldmap_core::tile::NodataOverride::Source,
                 };
                 let mut signaled = false;
-                let _ = src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |_, _, _, _, _, _| {
+                let _ = src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |_| {
                     if !signaled {
                         signaled = true;
                         started.fetch_add(1, Ordering::AcqRel);
@@ -298,11 +298,11 @@ fn scheduler_and_tiff_source_coordinate_pointwise_and_pass_execution() {
                     .admit_pass(&meta, lvl, &[k0], |_| false, &cancel)
                     .expect("admit pass");
                 assert_eq!(admitted.tiles, vec![k0]);
-                src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |plvl, px, py, _, _, _| {
+                src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |tile| {
                     sched.on_pass_tile_arrived(
                         admitted.key,
                         admitted.pass_id,
-                        &meta.tile_key(plvl, px, py),
+                        &meta.tile_key(tile.level, tile.x, tile.y),
                     );
                     Ok(())
                 })
@@ -352,14 +352,10 @@ fn concurrent_pass_and_pointwise_under_tight_budget_never_deadlock() {
                 nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             let mut count = 0usize;
-            src.produce_pass(
-                DISPLAY_STREAM_SPEC,
-                &ctx,
-                &mut |_lvl, _tx, _ty, _w, _h, _rgba| {
-                    count += 1;
-                    Ok(())
-                },
-            )
+            src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |_| {
+                count += 1;
+                Ok(())
+            })
             .expect("pass completes");
             count
         })
@@ -496,7 +492,7 @@ fn untiled_stripped_pass_on_bulk_lane_never_blocks_tiled_cog_pointwise_on_fast_l
                     nodata_override: veldmap_core::tile::NodataOverride::Source,
                 };
                 let mut signaled = false;
-                let _ = src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |_, _, _, _, _, _| {
+                let _ = src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |_| {
                     if !signaled {
                         signaled = true;
                         let _ = paused_tx.send(());

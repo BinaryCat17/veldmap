@@ -7,15 +7,16 @@ use std::sync::Arc;
 
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{PixelFormat, level_size, tile_extent};
+use veldmap_core::tile::{PixelFormat, RASTER_TILE_SIZE, level_size, tile_extent};
 
 use crate::RasterError;
 
-use super::cascade::{Cascade, TileEmit, bleed_display_emit};
+use super::cascade::{Cascade, EmittedTile, TileEmit, bleed_display_emit};
 use super::chunk_cache::DecodedChunk;
 use super::grid::{Grid, Region, region_of};
 use super::resample::{
-    Window, bleed_alpha, resample_f32_window, resample_rgba8_window, resample_uint_nearest_window,
+    OobMargins, Window, bleed_alpha, resample_f32_window_with_oob, resample_rgba8_window,
+    resample_uint_nearest_window,
 };
 
 /// Chunked raster backend driving [`direct`] and [`pass`].
@@ -34,6 +35,7 @@ pub(crate) struct DirectRead<'a> {
     pub(crate) grid: &'a Grid,
     pub(crate) base: (u32, u32),
     pub(crate) format: PixelFormat,
+    pub(crate) gutter: u8,
     pub(crate) level: u8,
     pub(crate) wants: &'a [(u32, u32)],
     pub(crate) budget: &'a MemoryBudget,
@@ -99,6 +101,9 @@ struct TileChunkPlan {
     ty: u32,
     tw: u32,
     th: u32,
+    out_w: u32,
+    out_h: u32,
+    oob: OobMargins,
     sx0: u32,
     sy0: u32,
     rw: u32,
@@ -148,6 +153,7 @@ pub(crate) fn plan_direct(
     grid: &Grid,
     base: (u32, u32),
     format: PixelFormat,
+    gutter: u8,
     level: u8,
     wants: &[(u32, u32)],
     budget: &MemoryBudget,
@@ -171,6 +177,7 @@ pub(crate) fn plan_direct(
     }
     let across = sw.div_ceil(cw);
     let region_cap_pixels = budget.region_cap_pixels_for(format);
+    let g = u32::from(gutter);
     let mut tiles = Vec::with_capacity(wants.len());
 
     for &(tx, ty) in wants {
@@ -185,7 +192,7 @@ pub(crate) fn plan_direct(
             sy0,
             sy1,
             window,
-        } = region_of((tx, ty), (tw, th), base, (sw, sh), level);
+        } = region_of((tx, ty), (tw, th), base, (sw, sh), level, gutter);
         let (rw, rh) = ((sx1 - sx0) as u32, (sy1 - sy0) as u32);
         if rw == 0 || rh == 0 {
             return Err(RasterError::Decode(format!(
@@ -201,11 +208,34 @@ pub(crate) fn plan_direct(
             });
         }
         let (sx0, sy0) = (sx0 as u32, sy0 as u32);
+        let out_w = tw + 2 * g;
+        let out_h = th + 2 * g;
+        let oob = if g > 0 {
+            OobMargins {
+                left: if tx == 0 { g } else { 0 },
+                top: if ty == 0 { g } else { 0 },
+                right: if tx.saturating_mul(RASTER_TILE_SIZE).saturating_add(tw) >= lw {
+                    g
+                } else {
+                    0
+                },
+                bottom: if ty.saturating_mul(RASTER_TILE_SIZE).saturating_add(th) >= lh {
+                    g
+                } else {
+                    0
+                },
+            }
+        } else {
+            OobMargins::default()
+        };
         tiles.push(TileChunkPlan {
             tx,
             ty,
             tw,
             th,
+            out_w,
+            out_h,
+            oob,
             sx0,
             sy0,
             rw,
@@ -238,7 +268,9 @@ pub(crate) fn direct<S: Chunked>(
     let format = req.format;
     let bpp = format.bytes_per_pixel();
     let bpp_u64 = bpp as u64;
-    let plan = plan_direct(req.grid, req.base, format, req.level, req.wants, req.budget)?;
+    let plan = plan_direct(
+        req.grid, req.base, format, req.gutter, req.level, req.wants, req.budget,
+    )?;
 
     for tile_plan in plan.tiles {
         if req.cancel.is_cancelled() {
@@ -249,6 +281,9 @@ pub(crate) fn direct<S: Chunked>(
             ty,
             tw,
             th,
+            out_w,
+            out_h,
+            oob,
             sx0,
             sy0,
             rw,
@@ -277,8 +312,8 @@ pub(crate) fn direct<S: Chunked>(
         let region_bytes = u64::from(rw)
             .saturating_mul(u64::from(rh))
             .saturating_mul(bpp_u64);
-        let tile_bytes = u64::from(tw)
-            .saturating_mul(u64::from(th))
+        let tile_bytes = u64::from(out_w)
+            .saturating_mul(u64::from(out_h))
             .saturating_mul(bpp_u64);
         let _work_lease = req
             .budget_tracker
@@ -298,19 +333,33 @@ pub(crate) fn direct<S: Chunked>(
         }
 
         let mut tile = match format {
-            PixelFormat::Rgba8UnormSrgb => resample_rgba8_window(&region, rw, rh, window, tw, th),
-            PixelFormat::R32Float => resample_f32_window(&region, rw, rh, window, tw, th),
+            PixelFormat::Rgba8UnormSrgb => {
+                resample_rgba8_window(&region, rw, rh, window, out_w, out_h)
+            }
+            PixelFormat::R32Float => {
+                resample_f32_window_with_oob(&region, rw, rh, window, out_w, out_h, oob)
+            }
             PixelFormat::R8Uint | PixelFormat::R16Uint => {
-                resample_uint_nearest_window(&region, rw, rh, window, tw, th, bpp)
+                resample_uint_nearest_window(&region, rw, rh, window, out_w, out_h, bpp)
             }
         };
         drop(region);
         // Alpha bleeding is strictly for RGBA8 display tiles; scientific and
         // categorical tracks preserve exact nodata / class boundaries.
         if format == PixelFormat::Rgba8UnormSrgb {
-            bleed_alpha(&mut tile, tw, th);
+            bleed_alpha(&mut tile, out_w, out_h);
         }
-        emit(req.level, tx, ty, tw, th, tile)?;
+        emit(EmittedTile {
+            level: req.level,
+            x: tx,
+            y: ty,
+            width: out_w,
+            height: out_h,
+            valid_w: tw,
+            valid_h: th,
+            gutter: req.gutter,
+            bytes: tile,
+        })?;
     }
 
     Ok(())
@@ -318,12 +367,14 @@ pub(crate) fn direct<S: Chunked>(
 
 /// Sequential top-to-bottom pass over the base IFD feeding [`Cascade`].
 ///
-/// Callers must admit/reserve `grid.admit_pass_peak(base, format, limit)` before invoking `pass`.
+/// Callers must admit/reserve `grid.admit_pass_peak(base, format, gutter, limit)`
+/// before invoking `pass`.
 pub(crate) fn pass<S: Chunked>(
     source: &mut S,
     grid: &Grid,
     base: (u32, u32),
     format: PixelFormat,
+    gutter: u8,
     cancel: &CancelToken,
     emit: TileEmit<'_>,
 ) -> Result<(), RasterError> {
@@ -336,7 +387,7 @@ pub(crate) fn pass<S: Chunked>(
     let across = width.div_ceil(cw);
     let down = height.div_ceil(ch);
 
-    let mut cascade = Cascade::new(0, width, height, format);
+    let mut cascade = Cascade::new(0, width, height, format, gutter);
     let mut bled_holder;
     let sink: TileEmit<'_> = if format == PixelFormat::Rgba8UnormSrgb {
         bled_holder = bleed_display_emit(emit);

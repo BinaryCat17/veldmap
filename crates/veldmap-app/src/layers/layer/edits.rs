@@ -68,8 +68,10 @@ impl OverlayLayer {
         }
         let check = |asset: &RasterAsset, style: &LayerStyle| {
             let spec = asset.meta().spec;
-            (spec.format == PixelFormat::R32Float && style.scientific().needs_stats())
-                .then_some(spec.band)
+            (spec.format == PixelFormat::R32Float
+                && !style.is_relief()
+                && style.scientific().needs_stats())
+            .then_some(spec.band)
         };
         match &self.kind {
             LayerKind::SingleRaster { asset, style, .. } => check(asset, style),
@@ -154,7 +156,8 @@ impl OverlayLayer {
     }
 
     /// Switch a single-raster layer's active stream (`Display` / `Scientific` /
-    /// `Categorical` + band index). Returns `true` if the active stream changed.
+    /// `Relief` / `Categorical` + band index). Returns `true` if the active
+    /// stream or track mode changed.
     pub(in crate::layers) fn set_active_stream(
         &mut self,
         spec: TileStreamSpec,
@@ -164,11 +167,9 @@ impl OverlayLayer {
                 "only single-raster layers support switching single-band streams".to_owned(),
             );
         };
-        let changed = asset.set_active_stream(spec)?;
-        if changed {
-            style.on_stream_switched(spec);
-        }
-        Ok(changed)
+        let stream_changed = asset.set_active_stream(spec)?;
+        let track_changed = style.on_stream_switched(spec);
+        Ok(stream_changed || track_changed)
     }
 
     pub(in crate::layers) fn set_visible(&mut self, visible: bool) -> bool {

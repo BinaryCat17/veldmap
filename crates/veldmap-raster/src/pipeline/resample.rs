@@ -196,28 +196,99 @@ pub(super) fn halve_f32(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     downsample_r32f_2x(src, w, h, DownsampleRounding::Ceil)
 }
 
+/// Out-of-bounds halo margins (in output texels) that lie strictly outside the
+/// raster's `[0, lw) × [0, lh)` domain and must unconditionally emit `f32::NAN`
+/// instead of normalizing partial edge slivers on GDAL `floor` overviews.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OobMargins {
+    pub(super) left: u32,
+    pub(super) right: u32,
+    pub(super) top: u32,
+    pub(super) bottom: u32,
+}
+
+impl OobMargins {
+    #[inline]
+    fn is_oob(self, dx: u32, dy: u32, dw: u32, dh: u32) -> bool {
+        dx < self.left
+            || dy < self.top
+            || dx >= dw.saturating_sub(self.right)
+            || dy >= dh.saturating_sub(self.bottom)
+    }
+}
+
 /// Area-weighted NaN-skipping resampling of fractional `window` inside an
-/// `R32Float` buffer (`sw x sh`) to `dw x dh`.
-pub(super) fn resample_f32_window(
+/// `R32Float` buffer (`sw x sh`) to `dw x dh`, unconditionally filling any
+/// out-of-bounds halo texels indicated by `oob` with `f32::NAN`.
+pub(super) fn resample_f32_window_with_oob(
     src: &[u8],
     sw: u32,
     sh: u32,
     window: Window,
     dw: u32,
     dh: u32,
+    oob: OobMargins,
 ) -> Vec<u8> {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
         return Vec::new();
     }
     debug_assert_eq!(src.len(), (sw as usize) * (sh as usize) * 4);
-    if window.is_identity(sw, sh, dw, dh) {
+    if oob == OobMargins::default() && window.is_identity(sw, sh, dw, dh) {
         return src.to_vec();
     }
+
+    // Fast path for 1:1 aligned integer blits (e.g., level-0 `gutter = 1` tiles
+    // including outer raster edges where `window.x0` or `window.y0` is `-1.0`).
+    let dx_len = window.x1 - window.x0;
+    let dy_len = window.y1 - window.y0;
+    let x0_round = window.x0.round();
+    let y0_round = window.y0.round();
+    if (dx_len - f64::from(dw)).abs() < 1e-9
+        && (dy_len - f64::from(dh)).abs() < 1e-9
+        && (window.x0 - x0_round).abs() < 1e-9
+        && (window.y0 - y0_round).abs() < 1e-9
+    {
+        let off_x = x0_round as i64;
+        let off_y = y0_round as i64;
+        let nan = f32::NAN.to_ne_bytes();
+        let total = (dw as usize) * (dh as usize);
+        let mut out = Vec::with_capacity(total * 4);
+        for _ in 0..total {
+            out.extend_from_slice(&nan);
+        }
+        let dx_start = oob.left.max((-off_x).max(0) as u32);
+        let dy_start = oob.top.max((-off_y).max(0) as u32);
+        let dx_end = dw
+            .saturating_sub(oob.right)
+            .min((i64::from(sw) - off_x).max(0) as u32);
+        let dy_end = dh
+            .saturating_sub(oob.bottom)
+            .min((i64::from(sh) - off_y).max(0) as u32);
+        if dx_start < dx_end && dy_start < dy_end {
+            let run_bytes = ((dx_end - dx_start) as usize) * 4;
+            let src_stride = (sw as usize) * 4;
+            let dst_stride = (dw as usize) * 4;
+            for dy in dy_start..dy_end {
+                let sy = (i64::from(dy) + off_y) as usize;
+                let sx = (i64::from(dx_start) + off_x) as usize;
+                let src_off = sy * src_stride + sx * 4;
+                let dst_off = (dy as usize) * dst_stride + (dx_start as usize) * 4;
+                out[dst_off..dst_off + run_bytes]
+                    .copy_from_slice(&src[src_off..src_off + run_bytes]);
+            }
+        }
+        return out;
+    }
+
     let x_spans = spans(window.x0, window.x1, dw);
     let y_spans = spans(window.y0, window.y1, dh);
     let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
     for (dy, &(y0, y1)) in y_spans.iter().enumerate() {
         for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+            if oob.is_oob(dx as u32, dy as u32, dw, dh) {
+                write_f32_ne(&mut out, dy * (dw as usize) + dx, f32::NAN);
+                continue;
+            }
             let mut sum = 0.0f64;
             let mut weight = 0.0f64;
             let mut sy = y0.max(0.0).floor() as u32;
@@ -247,6 +318,20 @@ pub(super) fn resample_f32_window(
         }
     }
     out
+}
+
+/// Area-weighted NaN-skipping resampling of fractional `window` inside an
+/// `R32Float` buffer (`sw x sh`) to `dw x dh`.
+#[cfg(test)]
+pub(super) fn resample_f32_window(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    window: Window,
+    dw: u32,
+    dh: u32,
+) -> Vec<u8> {
+    resample_f32_window_with_oob(src, sw, sh, window, dw, dh, OobMargins::default())
 }
 
 /// Non-averaging nearest-neighbor 2x2 decimation for categorical `R8Uint` /

@@ -490,7 +490,7 @@ impl ClickInspector {
                 queued_bytes: 8 * 1024,
                 cancel: cancel.clone(),
                 work: Box::new(move || {
-                    if let Some(val) = eval_layer_probe_job(layer_job, &mut |b| {
+                    if let Some(val) = eval_layer_probe_job(layer_job, &rt, &job_cancel, &mut |b| {
                         probe_band_on_click(&rt, &env, b, &job_cancel)
                     }) {
                         guard.resolve(val);
