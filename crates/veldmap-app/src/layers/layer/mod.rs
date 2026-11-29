@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
-use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey};
+use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileStreamSpec};
 use veldmap_net::HttpRangeSource;
 use veldmap_raster::{PyramidMeta, RasterSource, stream_spec_for_band};
 
@@ -449,6 +449,20 @@ impl OverlayLayer {
             }
             LayerKind::Timeline(tl) => tl.all_stream_keys(),
         }
+    }
+
+    /// Collect active `(SourceId, TileStreamSpec)` pairs (preserving
+    /// `decode_rev`) owned by this layer so hiding, removing, or reloading a
+    /// shared-source layer can cancel and prune orphaned revisions.
+    pub(super) fn active_stream_specs(&self) -> Vec<(SourceId, TileStreamSpec)> {
+        let mut out = Vec::new();
+        for s in self.streams() {
+            let pair = (s.meta().source, s.meta().spec);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+        out
     }
 
     pub(super) fn is_visible(&self) -> bool {

@@ -272,7 +272,13 @@ impl Chunked for TiffChunkReader<'_> {
                 chunk_cache,
                 budget_tracker,
             } => {
-                let key = ChunkKey::from_spec(self.view.source_id, self.spec, image, index);
+                let key = ChunkKey::from_spec(
+                    self.view.source_id,
+                    self.spec,
+                    self.view.nodata_override.cache_key(),
+                    image,
+                    index,
+                );
                 chunk_cache.get_or_decode(key, cancel, || {
                     self.decode_chunk_uncached(image, index, Some(budget_tracker), cancel)
                 })

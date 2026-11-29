@@ -415,7 +415,6 @@ fn nodata_override_isolates_chunk_cache_revs_and_applies_value_and_disabled() {
             crs: veldmap_core::geo::ExportCrs::ProjectedEpsg {
                 code: 32637,
                 label: "EPSG:32637".to_owned(),
-                wkt: None,
             },
             nodata: Some(-9999.0),
             units: None,

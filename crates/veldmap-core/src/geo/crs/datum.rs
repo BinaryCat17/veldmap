@@ -118,6 +118,13 @@ impl Datum {
             && self.scale_ppm == 0.0
     }
 
+    /// Return whether `self` and `other` represent the same ellipsoid and
+    /// 7-parameter Helmert transform regardless of rotation sign convention
+    /// (`CoordinateFrame` vs. `PositionVector`).
+    pub fn same_datum(&self, other: &Self) -> bool {
+        self.ellipsoid == other.ellipsoid && self.to_towgs84() == other.to_towgs84()
+    }
+
     /// Return Coordinate-Frame rotation angles `(wx, wy, wz)` in radians and
     /// linear scale factor.
     fn turn(&self) -> ([f64; 3], f64) {

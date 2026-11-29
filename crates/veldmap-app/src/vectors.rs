@@ -99,6 +99,7 @@ struct LoadedVectorData {
     feature_count: usize,
     polygon_count: usize,
     collection: Arc<GeoJsonFeatureCollection>,
+    resolved_ids: Vec<String>,
     mesh: Arc<VectorMesh>,
 }
 
@@ -119,6 +120,7 @@ fn load_vector_file(path: &Path) -> Result<LoadedVectorData, String> {
             )
         })
         .count();
+    let resolved_ids = veldmap_core::geo::resolve_feature_ids(&collection.features);
     let mesh = Arc::new(VectorMesh::from_collection(
         &collection,
         DEFAULT_VECTOR_MAX_CHORD_DEG,
@@ -134,6 +136,7 @@ fn load_vector_file(path: &Path) -> Result<LoadedVectorData, String> {
         feature_count,
         polygon_count,
         collection: Arc::new(collection),
+        resolved_ids,
         mesh,
     })
 }
@@ -213,6 +216,7 @@ struct VectorLayer {
     feature_count: usize,
     polygon_count: usize,
     collection: Arc<GeoJsonFeatureCollection>,
+    resolved_ids: Vec<String>,
     mesh: Arc<VectorMesh>,
 }
 
@@ -307,6 +311,7 @@ impl VectorLayerStack {
             feature_count: data.feature_count,
             polygon_count: data.polygon_count,
             collection: data.collection,
+            resolved_ids: data.resolved_ids,
             mesh: data.mesh,
         });
         (id, bounds)
@@ -485,8 +490,8 @@ impl VectorLayerStack {
             geometry,
             GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
         ));
-        let feature =
-            GeoJsonFeature::new(Some(name.clone()), geometry).with_id(format!("aoi_{}", id.0));
+        let feature_id = format!("aoi_{}", id.0);
+        let feature = GeoJsonFeature::new(Some(name.clone()), geometry).with_id(feature_id.clone());
         let collection = Arc::new(GeoJsonFeatureCollection {
             features: vec![feature],
         });
@@ -508,9 +513,55 @@ impl VectorLayerStack {
             feature_count: 1,
             polygon_count,
             collection,
+            resolved_ids: vec![feature_id],
             mesh,
         });
         (id, bounds)
+    }
+
+    fn inspect_at(
+        &self,
+        pt: veldmap_core::geo::GeoPoint,
+        tolerance_m: f64,
+    ) -> Vec<InspectedVectorHit> {
+        let mut hits = Vec::new();
+        for layer in self.layers.iter().rev() {
+            if !layer.visible || layer.opacity <= 0.001 {
+                continue;
+            }
+            if let Some(bounds) = layer.mesh.bounds
+                && !bounds.might_intersect_point_m(pt.lat, pt.lon, tolerance_m)
+            {
+                continue;
+            }
+            for (idx, feat) in layer.collection.features.iter().enumerate() {
+                if !feat.geometry.hit_test(pt, tolerance_m) {
+                    continue;
+                }
+                let mut properties = feat.formatted_properties();
+                let truncated_property_count = properties
+                    .len()
+                    .saturating_sub(MAX_INSPECT_PROPERTIES_PER_FEATURE);
+                properties.truncate(MAX_INSPECT_PROPERTIES_PER_FEATURE);
+                let feature_id = layer
+                    .resolved_ids
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("feature_{idx}"));
+                hits.push(InspectedVectorHit {
+                    layer_name: layer.name.clone(),
+                    feature_id,
+                    feature_name: feat.name.clone(),
+                    geometry_kind: feat.geometry.kind_label(),
+                    properties,
+                    truncated_property_count,
+                });
+                if hits.len() >= MAX_INSPECT_VECTOR_HITS {
+                    return hits;
+                }
+            }
+        }
+        hits
     }
 }
 
@@ -635,35 +686,7 @@ impl VectorManager {
         pt: veldmap_core::geo::GeoPoint,
         tolerance_m: f64,
     ) -> Vec<InspectedVectorHit> {
-        let mut hits = Vec::new();
-        for layer in self.stack.layers.iter().rev() {
-            if !layer.visible {
-                continue;
-            }
-            let ids = veldmap_core::geo::resolve_feature_ids(&layer.collection.features);
-            for (feat, fid) in layer.collection.features.iter().zip(ids) {
-                if !feat.geometry.hit_test(pt, tolerance_m) {
-                    continue;
-                }
-                let mut properties = feat.formatted_properties();
-                let truncated_property_count = properties
-                    .len()
-                    .saturating_sub(MAX_INSPECT_PROPERTIES_PER_FEATURE);
-                properties.truncate(MAX_INSPECT_PROPERTIES_PER_FEATURE);
-                hits.push(InspectedVectorHit {
-                    layer_name: layer.name.clone(),
-                    feature_id: fid,
-                    feature_name: feat.name.clone(),
-                    geometry_kind: feat.geometry.kind_label(),
-                    properties,
-                    truncated_property_count,
-                });
-                if hits.len() >= MAX_INSPECT_VECTOR_HITS {
-                    return hits;
-                }
-            }
-        }
-        hits
+        self.stack.inspect_at(pt, tolerance_m)
     }
 
     pub(crate) fn saved_entries_iter(&self) -> impl Iterator<Item = VectorPersistEntry<'_>> {

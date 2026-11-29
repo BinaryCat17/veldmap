@@ -5,26 +5,26 @@ use super::super::tag_ids::{TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS};
 
 const GEOKEY_LOCATION_SHORT: u16 = 0;
 
-const GEOKEY_MODEL_TYPE: u16 = 1024;
-const GEOKEY_RASTER_TYPE: u16 = 1025;
-const GEOKEY_GEOGRAPHIC_TYPE: u16 = 2048;
-pub(super) const GEOKEY_GEOG_GEODETIC_DATUM: u16 = 2050;
-pub(super) const GEOKEY_GEOG_ELLIPSOID: u16 = 2056;
-pub(super) const GEOKEY_GEOG_SEMI_MAJOR_AXIS: u16 = 2057;
-pub(super) const GEOKEY_GEOG_SEMI_MINOR_AXIS: u16 = 2058;
-pub(super) const GEOKEY_GEOG_INV_FLATTENING: u16 = 2059;
-pub(super) const GEOKEY_GEOG_TOWGS84: u16 = 2062;
-const GEOKEY_PROJECTED_CS_TYPE: u16 = 3072;
-pub(super) const GEOKEY_PCS_CITATION: u16 = 3073;
-pub(super) const GEOKEY_PROJ_COORD_TRANS: u16 = 3075;
-pub(super) const GEOKEY_PROJ_LINEAR_UNITS: u16 = 3076;
-pub(super) const GEOKEY_PROJ_LINEAR_UNIT_SIZE: u16 = 3077;
+pub(in crate::tiff) const GEOKEY_MODEL_TYPE: u16 = 1024;
+pub(in crate::tiff) const GEOKEY_RASTER_TYPE: u16 = 1025;
+pub(in crate::tiff) const GEOKEY_GEOGRAPHIC_TYPE: u16 = 2048;
+pub(in crate::tiff) const GEOKEY_GEOG_GEODETIC_DATUM: u16 = 2050;
+pub(in crate::tiff) const GEOKEY_GEOG_ELLIPSOID: u16 = 2056;
+pub(in crate::tiff) const GEOKEY_GEOG_SEMI_MAJOR_AXIS: u16 = 2057;
+pub(in crate::tiff) const GEOKEY_GEOG_SEMI_MINOR_AXIS: u16 = 2058;
+pub(in crate::tiff) const GEOKEY_GEOG_INV_FLATTENING: u16 = 2059;
+pub(in crate::tiff) const GEOKEY_GEOG_TOWGS84: u16 = 2062;
+pub(in crate::tiff) const GEOKEY_PROJECTED_CS_TYPE: u16 = 3072;
+pub(in crate::tiff) const GEOKEY_PCS_CITATION: u16 = 3073;
+pub(in crate::tiff) const GEOKEY_PROJ_COORD_TRANS: u16 = 3075;
+pub(in crate::tiff) const GEOKEY_PROJ_LINEAR_UNITS: u16 = 3076;
+pub(in crate::tiff) const GEOKEY_PROJ_LINEAR_UNIT_SIZE: u16 = 3077;
 pub(super) const GEOKEY_PROJ_STD_PARALLEL1: u16 = 3078;
 pub(super) const GEOKEY_PROJ_STD_PARALLEL2: u16 = 3079;
-pub(super) const GEOKEY_PROJ_NAT_ORIGIN_LONG: u16 = 3080;
-pub(super) const GEOKEY_PROJ_NAT_ORIGIN_LAT: u16 = 3081;
-pub(super) const GEOKEY_PROJ_FALSE_EASTING: u16 = 3082;
-pub(super) const GEOKEY_PROJ_FALSE_NORTHING: u16 = 3083;
+pub(in crate::tiff) const GEOKEY_PROJ_NAT_ORIGIN_LONG: u16 = 3080;
+pub(in crate::tiff) const GEOKEY_PROJ_NAT_ORIGIN_LAT: u16 = 3081;
+pub(in crate::tiff) const GEOKEY_PROJ_FALSE_EASTING: u16 = 3082;
+pub(in crate::tiff) const GEOKEY_PROJ_FALSE_NORTHING: u16 = 3083;
 pub(super) const GEOKEY_PROJ_FALSE_ORIGIN_LONG: u16 = 3084;
 pub(super) const GEOKEY_PROJ_FALSE_ORIGIN_LAT: u16 = 3085;
 pub(super) const GEOKEY_PROJ_FALSE_ORIGIN_EASTING: u16 = 3086;
@@ -33,11 +33,11 @@ pub(super) const GEOKEY_PROJ_CENTER_LONG: u16 = 3088;
 pub(super) const GEOKEY_PROJ_CENTER_LAT: u16 = 3089;
 pub(super) const GEOKEY_PROJ_CENTER_EASTING: u16 = 3090;
 pub(super) const GEOKEY_PROJ_CENTER_NORTHING: u16 = 3091;
-pub(super) const GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN: u16 = 3092;
+pub(in crate::tiff) const GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN: u16 = 3092;
 pub(super) const GEOKEY_PROJ_SCALE_AT_CENTER: u16 = 3093;
 pub(super) const GEOKEY_PROJ_STRAIGHT_VERT_POLE_LONG: u16 = 3095;
 
-pub(super) const CT_TRANSVERSE_MERCATOR: u16 = 1;
+pub(in crate::tiff) const CT_TRANSVERSE_MERCATOR: u16 = 1;
 pub(super) const CT_MERCATOR: u16 = 7;
 pub(super) const CT_LAMBERT_CONF_CONIC_2SP: u16 = 8;
 pub(super) const CT_LAMBERT_CONF_CONIC_1SP: u16 = 9;
@@ -45,18 +45,18 @@ pub(super) const CT_LAMBERT_AZIMUTHAL_EQUAL_AREA: u16 = 10;
 pub(super) const CT_ALBERS_EQUAL_AREA: u16 = 11;
 pub(super) const CT_POLAR_STEREOGRAPHIC: u16 = 15;
 
-pub(super) const MODEL_TYPE_PROJECTED: u16 = 1;
-pub(super) const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
+pub(in crate::tiff) const MODEL_TYPE_PROJECTED: u16 = 1;
+pub(in crate::tiff) const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
 
 const RASTER_TYPE_PIXEL_IS_AREA: u16 = 1;
 const RASTER_TYPE_PIXEL_IS_POINT: u16 = 2;
 
 pub(super) const GEOKEY_UNDEFINED: u16 = 0;
-pub(super) const GEOKEY_USER_DEFINED: u16 = 32767;
+pub(in crate::tiff) const GEOKEY_USER_DEFINED: u16 = 32767;
 pub(super) const UNSAID_GEOKEY_CODES: [u16; 2] = [GEOKEY_UNDEFINED, GEOKEY_USER_DEFINED];
 
 pub(super) const WGS84_GEOGRAPHIC_CODES: [u16; 2] = [4326, 4979];
-pub(super) const EPSG_UNIT_KILOMETRE: u16 = 9036;
+pub(in crate::tiff) const EPSG_UNIT_KILOMETRE: u16 = 9036;
 pub(super) const EPSG_WGS84_DATUM: u16 = 6326;
 
 /// Pixel coordinate reference convention (`GTRasterTypeGeoKey = 1025`).

@@ -195,6 +195,11 @@ impl SceneState {
         self.mark_dirty();
     }
 
+    /// Monotonic generation bumped on every scene / layer / vector mutation.
+    pub(crate) fn scene_generation(&self) -> u64 {
+        self.scene_generation
+    }
+
     /// Read-only access to the basemap coordinator (all mutations stay on
     /// `SceneState` to preserve `scene_generation` and cache invariants).
     pub(crate) fn basemap(&self) -> &BasemapManager {
@@ -254,18 +259,15 @@ impl SceneState {
     }
 
     /// List loaded GeoJSON vector layers that contain at least one polygon for
-    /// `Active AOI` clipping.
+    /// `Active AOI` clipping without cloning polygon geometries.
     pub(crate) fn geotiff_aoi_options(&self) -> Vec<GeoTiffAoiOption> {
         self.vectors
-            .summaries()
+            .polygon_aoi_options()
             .into_iter()
-            .filter_map(|v| {
-                let (_, poly_count) = self.vectors.combined_polygon_geometry(v.id)?;
-                Some(GeoTiffAoiOption {
-                    id: v.id,
-                    name: v.name,
-                    polygon_count: poly_count,
-                })
+            .map(|opt| GeoTiffAoiOption {
+                id: opt.vector_layer_id,
+                name: opt.name,
+                polygon_count: opt.polygon_count,
             })
             .collect()
     }
@@ -544,6 +546,7 @@ impl SceneState {
         let overlay_mutation = self.overlays.clear_all();
         let mut changed = self.apply_overlay_mutation(overlay_mutation);
         self.inspect_vectors.clear();
+        self.geotiff_export.clear_last_outcome();
         let vec_changed = self.vectors.clear();
         let analytics_changed = self.analytics.clear();
         if vec_changed || analytics_changed {
@@ -594,7 +597,14 @@ impl SceneState {
     /// highlight referencing a removed AOI vector layer).
     pub(crate) fn edit_vector(&mut self, id: VectorLayerId, edit: VectorEdit) -> bool {
         let is_remove = matches!(edit, VectorEdit::Remove);
+        let affects_inspect = matches!(
+            edit,
+            VectorEdit::Remove | VectorEdit::SetVisible(_) | VectorEdit::SetOpacity(_)
+        );
         let mut changed = self.vectors.edit(id, edit);
+        if changed && affects_inspect {
+            self.clear_click_inspect();
+        }
         if is_remove && changed {
             changed |= self.analytics.invalidate_vector_layer(id);
         }
@@ -602,6 +612,9 @@ impl SceneState {
     }
 
     fn apply_overlay_mutation(&mut self, mutation: OverlayMutation) -> bool {
+        if self.overlays.click_inspect_point().is_none() {
+            self.inspect_vectors.clear();
+        }
         for src in mutation.purge_sources {
             self.purge_source_caches(src);
         }

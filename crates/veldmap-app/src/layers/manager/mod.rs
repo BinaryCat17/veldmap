@@ -20,7 +20,7 @@ use std::time::Duration;
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_core::tile::{SourceId, StreamKey, TileKey};
+use veldmap_core::tile::{SourceId, StreamKey, TileKey, TileStreamSpec};
 use veldmap_net::NetContext;
 use veldmap_raster::{DecodePool, DecodePoolConfig, DecodePoolHandle};
 use veldmap_storage::TileDiskCache;
@@ -242,8 +242,10 @@ impl OverlayManager {
         &self,
         sources: &[SourceId],
         stream_keys: &[StreamKey],
+        stream_specs: &[(SourceId, TileStreamSpec)],
         gpu_purge_max_refs: Option<usize>,
         purge_out: &mut Vec<SourceId>,
+        prune_streams_out: &mut Vec<(SourceId, TileStreamSpec)>,
     ) {
         let mut purged_sources = Vec::new();
         for &src in sources {
@@ -261,6 +263,26 @@ impl OverlayManager {
         for &sk in stream_keys {
             if !purged_sources.contains(&sk.source) {
                 self.cancel_stream_if_unused(sk);
+            }
+        }
+        // When a source/stream is shared across layers using distinct
+        // `decode_rev` values (e.g. different `NodataOverride`s), cancel the
+        // orphaned revision and prune its queued uploads (including pinned roots).
+        for &(src, spec) in stream_specs {
+            if purged_sources.contains(&src) {
+                continue;
+            }
+            let still_used = self.stack.layers().iter().any(|l| {
+                l.is_active()
+                    && l.streams()
+                        .any(|s| s.meta().source == src && s.meta().spec == spec)
+            });
+            if !still_used {
+                let sk = StreamKey::new(src, spec.band, spec.format, spec.gutter);
+                self.runtime.cancel_stream_rev(sk, spec.decode_rev);
+                if !prune_streams_out.contains(&(src, spec)) {
+                    prune_streams_out.push((src, spec));
+                }
             }
         }
     }

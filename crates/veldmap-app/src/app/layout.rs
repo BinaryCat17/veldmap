@@ -136,14 +136,40 @@ impl VeldmapApp {
                 .panels
                 .export_geotiff
                 .sync_and_resolve_bounds(&layers, &aois);
-            let viewport_bbox = self.current_viewport_bbox();
-            let preview = self
-                .panels
-                .export_geotiff
-                .selected_layer
-                .map(|id| self.scene.preview_geotiff_export(id, bounds, viewport_bbox));
             let progress = self.scene.geotiff_export().progress().cloned();
             let last_outcome = self.scene.geotiff_export().last_outcome().cloned();
+            let viewport_bbox =
+                matches!(bounds, crate::export::GeoTiffExportBounds::CurrentViewport)
+                    .then(|| self.viewport.viewport_bbox(&self.camera))
+                    .flatten();
+            // Memoize pre-flight preview keyed on scene generation, layer,
+            // bounds, and (when in CurrentViewport mode) viewport bbox bits so
+            // opening the modal never projects AOI polygons at 60 FPS.
+            let preview: Option<Result<crate::export::GeoTiffExportPreview, String>> =
+                if let Some(id) = self.panels.export_geotiff.selected_layer {
+                    let key = super::GeoTiffPreviewKey {
+                        scene_generation: self.scene.scene_generation(),
+                        layer_id: id,
+                        bounds,
+                        viewport_bbox_bits: viewport_bbox.map(|b| b.map(f64::to_bits)),
+                    };
+                    if progress.is_some()
+                        && let Some((_, cached)) = self.geotiff_preview_cache.as_ref()
+                    {
+                        Some(cached.clone())
+                    } else if let Some((cached_key, cached)) = self.geotiff_preview_cache.as_ref()
+                        && *cached_key == key
+                    {
+                        Some(cached.clone())
+                    } else {
+                        let computed = self.scene.preview_geotiff_export(id, bounds, viewport_bbox);
+                        self.geotiff_preview_cache = Some((key, computed.clone()));
+                        Some(computed)
+                    }
+                } else {
+                    self.geotiff_preview_cache = None;
+                    None
+                };
             let act = show_export_geotiff_modal(
                 ctx,
                 &mut self.panels.export_geotiff,
@@ -159,15 +185,25 @@ impl VeldmapApp {
                 self.scene.cancel_geotiff_export();
                 needs_repaint = true;
             }
-            if act.pick_save_path {
+            if act.pick_save_path
+                && let Some(layer_id) = self.panels.export_geotiff.selected_layer
+            {
                 let default_name = preview
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
                     .map(|p| sanitize_export_filename(&p.layer_name))
                     .unwrap_or_else(|| "veldmap_export.tif".to_owned());
-                self.trigger_export_geotiff_save_dialog(&default_name, frame);
+                let request = super::dialogs::PendingGeoTiffExport {
+                    layer_id,
+                    bounds,
+                    compression: self.panels.export_geotiff.compression,
+                    viewport_bbox,
+                };
+                self.trigger_export_geotiff_save_dialog(&default_name, request, frame);
                 needs_repaint = true;
             }
+        } else {
+            self.geotiff_preview_cache = None;
         }
         if let Some((point, layers, vectors)) = self.scene.click_inspect_state() {
             use crate::ui::inspect_popover::{

@@ -39,7 +39,7 @@ use super::timeline::{
 use super::{BandMathAssetOpenSpec, LayerId, RemoteCogSourceSpec};
 
 pub(crate) use batch::{
-    DecodedBandWindow, MAX_REF_BATCH_DECODED_BYTES, decode_band_rect_batched,
+    DecodedBandWindow, MAX_REF_BATCH_DECODED_BYTES, SlidingBandCache, decode_band_rect_batched,
     decode_band_rects_batched, map_ref_pixel_to_band, map_ref_rect_to_band_rect,
     partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
     safe_remote_batch_cap_bytes,

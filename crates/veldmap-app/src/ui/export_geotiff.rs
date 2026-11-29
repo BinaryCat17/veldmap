@@ -152,13 +152,15 @@ pub(crate) fn show_export_geotiff_modal(
     let mut close_clicked = false;
     let is_running = inputs.progress.is_some();
 
-    egui::Window::new("Export Float32 GeoTIFF")
-        .open(&mut is_open)
+    let mut win = egui::Window::new("Export Float32 GeoTIFF")
         .collapsible(false)
         .resizable(false)
         .default_width(430.0)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+    if !is_running {
+        win = win.open(&mut is_open);
+    }
+    win.show(ctx, |ui| {
             ui.weak("Exports a 1-band IEEE-754 Float32 GeoTIFF (GDAL_NODATA = nan) preserving CRS provenance and SCL/NoData masks.");
             ui.add_space(6.0);
 
@@ -299,12 +301,16 @@ pub(crate) fn show_export_geotiff_modal(
                             ui.end_row();
 
                             ui.weak("Output Size");
-                            ui.monospace(format!(
-                                "{} × {} px (~{} Float32)",
-                                preview.output_width,
-                                preview.output_height,
-                                format_bytes_human(preview.estimated_uncompressed_bytes)
-                            ));
+                            if preview.output_width > 0 && preview.output_height > 0 {
+                                ui.monospace(format!(
+                                    "{} × {} px (~{} Float32)",
+                                    preview.output_width,
+                                    preview.output_height,
+                                    format_bytes_human(preview.estimated_uncompressed_bytes)
+                                ));
+                            } else {
+                                ui.weak("—");
+                            }
                             ui.end_row();
                         });
 
@@ -328,12 +334,17 @@ pub(crate) fn show_export_geotiff_modal(
             // 5. Live progress or completion outcome.
             if let Some(prog) = inputs.progress {
                 ui.add_space(6.0);
+                let progress_text = if prog.width == 0 || prog.height == 0 {
+                    "Preparing export…".to_owned()
+                } else {
+                    format!(
+                        "Writing strips {}/{} ({} × {} px)…",
+                        prog.completed_strips, prog.total_strips, prog.width, prog.height
+                    )
+                };
                 ui.add(
                     egui::ProgressBar::new(prog.fraction())
-                        .text(format!(
-                            "Writing strips {}/{} ({} × {} px)…",
-                            prog.completed_strips, prog.total_strips, prog.width, prog.height
-                        ))
+                        .text(progress_text)
                         .animate(true),
                 );
             } else if let Some(outcome) = inputs.last_outcome {

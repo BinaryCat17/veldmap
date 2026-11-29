@@ -24,9 +24,9 @@ use veldmap_raster::{
 use veldmap_storage::{StorageError, write_atomic_durable, write_file_atomic_durable};
 
 use crate::layers::eval::{
-    BandInputSpec, DecodedBandWindow, EvalPixelOutcome, EvalRuntimeCtx, GeoTiffExportKind,
-    GeoTiffExportTarget, ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig,
-    decode_band_rect_batched, eval_scalar_from_samples, eval_temporal_delta, map_ref_pixel_to_band,
+    BandInputSpec, EvalPixelOutcome, EvalRuntimeCtx, GeoTiffExportKind, GeoTiffExportTarget,
+    ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig, SlidingBandCache,
+    eval_scalar_from_samples, eval_temporal_delta, map_ref_pixel_to_band,
     map_ref_rect_to_band_rect,
 };
 use crate::worker::SingleThreadWorker;
@@ -47,6 +47,11 @@ pub(crate) const MAX_GEOTIFF_EXPORT_PIXELS_REMOTE: u64 = 16_000_000;
 
 /// Soft warning threshold for remote COG exports (4M px = 16 MiB uncompressed).
 pub(crate) const WARN_GEOTIFF_EXPORT_PIXELS_REMOTE: u64 = 4_000_000;
+
+/// Maximum horizontal column slice width (pixels) per strip decode pass so
+/// wide tiled rasters stay bounded in working RAM while normal rasters
+/// (`<= 4096 px`) decode in a single slice with full tile-row reuse across strips.
+const EXPORT_STRIP_COL_SLICE_WIDTH: u32 = 4096;
 
 impl GeoTiffCompressionChoice {
     fn into_raster_codec(self) -> (GeoTiffCompression, bool) {
@@ -95,9 +100,18 @@ pub(crate) fn viewport_bbox_to_pixel_rect(
         return None;
     }
 
+    // Disjoint spherical pre-check prevents antipodal viewports from triggering
+    // discontinuous TM / wrapped-longitude blowups that falsely clamp to full extent.
+    let footprint = frame.footprint_bounds();
+    if let Some(fp) = footprint
+        && !fp.might_intersect_bbox_deg(south, west, north, east, 1.0)
+    {
+        return None;
+    }
+
     let lon_in_bbox = |lon: f64| -> bool {
         let norm = ((lon - west).rem_euclid(360.0)).min(360.0);
-        norm <= lon_span + 1e-6
+        norm <= lon_span + 1e-6 || (360.0 - norm) <= 1e-6
     };
 
     let mut min_x = f64::INFINITY;
@@ -108,6 +122,10 @@ pub(crate) fn viewport_bbox_to_pixel_rect(
     let h = f64::from(height);
 
     // 1. Sample a 7x7 grid across the viewport bbox into raster pixel space.
+    //    For localized rasters (`radius_deg < 60°`), skip far-side samples
+    //    (`> 85°` from footprint center) so wide hemispheric viewports don't
+    //    blow up Transverse Mercator inverse projections; Step 2 handles
+    //    rasters enclosed by a zoomed-out viewport.
     const STEPS: u32 = 6;
     for iy in 0..=STEPS {
         let ty = f64::from(iy) / f64::from(STEPS);
@@ -117,6 +135,12 @@ pub(crate) fn viewport_bbox_to_pixel_rect(
             let mut lon = west + lon_span * tx;
             if lon > 180.0 {
                 lon -= 360.0;
+            }
+            if let Some(fp) = footprint
+                && fp.radius_deg < 60.0
+                && fp.separation_deg(lat, lon) > 85.0
+            {
+                continue;
             }
             if let Some((fx, fy)) = frame.fraction_at_unclamped(lat, lon) {
                 let px = fx * w;
@@ -165,47 +189,78 @@ pub(crate) fn viewport_bbox_to_pixel_rect(
     (!rect.is_empty()).then_some(rect)
 }
 
+enum ExportPlanError {
+    WithoutRect(String),
+    Guardrail { rect: PixelRect, message: String },
+}
+
+impl ExportPlanError {
+    fn into_message(self) -> String {
+        match self {
+            Self::WithoutRect(msg) | Self::Guardrail { message: msg, .. } => msg,
+        }
+    }
+}
+
 fn resolve_export_plan(
     target: &GeoTiffExportTarget,
     bounds: GeoTiffExportBounds,
     aoi_collection: Option<&GeoJsonFeatureCollection>,
     viewport_bbox: Option<[f64; 4]>,
-) -> Result<ResolvedExportPlan, String> {
+) -> Result<ResolvedExportPlan, ExportPlanError> {
     let (width, height) = target.dimensions();
     let frame = target.frame();
     let (crs, pixel_affine) = match target.export_georef() {
         FrameExportGeoref::Affine { crs, pixel_affine } => (crs, pixel_affine),
         FrameExportGeoref::DenseTieGrid { label } => {
-            return Err(format!(
+            return Err(ExportPlanError::WithoutRect(format!(
                 "'{label}' uses a dense curvilinear tie-point grid that cannot be represented as a single GeoTIFF affine transform without resampling."
-            ));
+            )));
         }
     };
+    if !crs.is_geotiff_exportable() {
+        return Err(ExportPlanError::WithoutRect(format!(
+            "CRS '{}' lacks standard EPSG, explicit datum/TM GeoKeys, or companion WKT provenance needed to write a valid GeoTIFF.",
+            crs.label()
+        )));
+    }
 
     let (rect, aoi_mask) = match bounds {
         GeoTiffExportBounds::FullExtent => (PixelRect::new(0, 0, width, height), None),
         GeoTiffExportBounds::CurrentViewport => {
-            let bbox = viewport_bbox
-                .ok_or_else(|| "Current viewport does not intersect the globe.".to_owned())?;
+            let bbox = viewport_bbox.ok_or_else(|| {
+                ExportPlanError::WithoutRect(
+                    "Current viewport does not intersect the globe.".to_owned(),
+                )
+            })?;
             let rect = viewport_bbox_to_pixel_rect(bbox, frame, width, height).ok_or_else(|| {
-                "Selected raster does not intersect the current viewport. Pan to the raster or choose Active AOI / Full Extent.".to_owned()
+                ExportPlanError::WithoutRect(
+                    "Selected raster does not intersect the current viewport. Pan to the raster or choose Active AOI / Full Extent.".to_owned(),
+                )
             })?;
             (rect, None)
         }
         GeoTiffExportBounds::ActiveAoi(_) => {
             let col = aoi_collection.ok_or_else(|| {
-                "Selected AOI vector layer is unavailable or contains no polygons.".to_owned()
+                ExportPlanError::WithoutRect(
+                    "Selected AOI vector layer is unavailable or contains no polygons.".to_owned(),
+                )
             })?;
             let mask = ProjectedPolygonMask::from_collection(col, frame, width, height)
                 .ok_or_else(|| {
-                    "Selected AOI polygons do not intersect this raster's footprint.".to_owned()
+                    ExportPlanError::WithoutRect(
+                        "Selected AOI polygons do not intersect this raster's footprint."
+                            .to_owned(),
+                    )
                 })?;
             (mask.bounds, Some(mask))
         }
     };
 
     if rect.is_empty() {
-        return Err("Resolved export extent is empty (0 pixels).".to_owned());
+        return Err(ExportPlanError::WithoutRect(
+            "Resolved export extent is empty (0 pixels).".to_owned(),
+        ));
     }
 
     let pixel_count = u64::from(rect.width).saturating_mul(u64::from(rect.height));
@@ -222,12 +277,15 @@ fn resolve_export_plan(
         } else {
             "local raster"
         };
-        return Err(format!(
-            "Export extent ({} × {} px, ~{est_mib:.1} MiB Float32) exceeds the {scope} safety guardrail ({:.0}M px / {cap_mib:.0} MiB). Clip to an Active AOI or zoom in and use Current Viewport.",
-            rect.width,
-            rect.height,
-            (max_pixels as f64) / 1e6,
-        ));
+        return Err(ExportPlanError::Guardrail {
+            rect,
+            message: format!(
+                "Export extent ({} × {} px, ~{est_mib:.1} MiB Float32) exceeds the {scope} safety guardrail ({:.0}M px / {cap_mib:.0} MiB). Clip to an Active AOI or zoom in and use Current Viewport.",
+                rect.width,
+                rect.height,
+                (max_pixels as f64) / 1e6,
+            ),
+        });
     }
 
     let shifted_affine = shift_pixel_affine_origin(pixel_affine, rect.x0, rect.y0);
@@ -287,29 +345,41 @@ pub(crate) fn preview_geotiff_export(
                 blocking_error: None,
             }
         }
-        Err(err) => {
-            let (w, h) = target.dimensions();
-            GeoTiffExportPreview {
-                layer_id: target.layer_id,
-                layer_name: target.layer_name.clone(),
-                description,
-                crs_label,
-                is_remote,
-                will_write_prj,
-                output_width: w,
-                output_height: h,
-                estimated_uncompressed_bytes: u64::from(w)
-                    .saturating_mul(u64::from(h))
-                    .saturating_mul(4),
-                guardrail_warning: None,
-                blocking_error: Some(err),
-            }
-        }
+        Err(ExportPlanError::Guardrail { rect, message }) => GeoTiffExportPreview {
+            layer_id: target.layer_id,
+            layer_name: target.layer_name.clone(),
+            description,
+            crs_label,
+            is_remote,
+            will_write_prj,
+            output_width: rect.width,
+            output_height: rect.height,
+            estimated_uncompressed_bytes: u64::from(rect.width)
+                .saturating_mul(u64::from(rect.height))
+                .saturating_mul(4),
+            guardrail_warning: None,
+            blocking_error: Some(message),
+        },
+        Err(ExportPlanError::WithoutRect(message)) => GeoTiffExportPreview {
+            layer_id: target.layer_id,
+            layer_name: target.layer_name.clone(),
+            description,
+            crs_label,
+            is_remote,
+            will_write_prj,
+            output_width: 0,
+            output_height: 0,
+            estimated_uncompressed_bytes: 0,
+            guardrail_warning: None,
+            blocking_error: Some(message),
+        },
     }
 }
 
 /// Prepared evaluation state for one [`ScalarEvalSpec`] relative to a
-/// canonical output grid `(out_frame, out_w, out_h)`.
+/// canonical output grid `(out_frame, out_w, out_h)`, backed by per-band
+/// [`SlidingBandCache`]s so sequential 64-row strips reuse decoded tile rows
+/// without re-decoding or bloating `SharedChunkCache`.
 struct PreparedSpec {
     formula: Option<crate::band_math::BandMathFormula>,
     bands: Vec<BandInputSpec>,
@@ -319,10 +389,12 @@ struct PreparedSpec {
     /// True when `bands[i]` IS the canonical grid itself (1:1 pixel coords).
     band_is_identity: Vec<bool>,
     band_refreshed: Vec<bool>,
+    band_caches: Vec<SlidingBandCache>,
     scl: Option<BandInputSpec>,
     scl_affine: Option<[f64; 6]>,
     scl_mask: SclMaskConfig,
     scl_refreshed: bool,
+    scl_cache: SlidingBandCache,
 }
 
 impl PreparedSpec {
@@ -369,35 +441,37 @@ impl PreparedSpec {
             .filter(|_| scl_mask.enabled)
             .and_then(|s| out_frame.pixel_affine_to(out_w, out_h, &s.frame, s.width(), s.height()));
         let n = bands.len();
+        let band_caches = (0..n).map(|_| SlidingBandCache::new()).collect();
         Self {
             formula,
             bands,
             band_affines,
             band_is_identity,
             band_refreshed: vec![false; n],
+            band_caches,
             scl,
             scl_affine,
             scl_mask,
             scl_refreshed: false,
+            scl_cache: SlidingBandCache::new(),
         }
     }
 
-    fn decode_for_strip(
+    fn update_for_slice(
         &mut self,
         eval_ctx: &EvalRuntimeCtx,
-        strip_rect: PixelRect,
+        slice_rect: PixelRect,
         out_frame: &Frame,
         out_w: u32,
         out_h: u32,
         ctx: &DecodeContext<'_>,
-    ) -> Result<(Vec<Option<DecodedBandWindow>>, Option<DecodedBandWindow>), String> {
-        let mut band_windows = Vec::with_capacity(self.bands.len());
+    ) -> Result<(), String> {
         for (i, band) in self.bands.iter_mut().enumerate() {
             let mapped = if self.band_is_identity[i] {
-                Some(strip_rect)
+                Some(slice_rect)
             } else {
                 map_ref_rect_to_band_rect(
-                    strip_rect,
+                    slice_rect,
                     out_frame,
                     out_w,
                     out_h,
@@ -405,46 +479,44 @@ impl PreparedSpec {
                     self.band_affines[i],
                 )
             };
-            let win = match mapped {
-                Some(r) => Some(decode_band_rect_batched(
+            match mapped {
+                Some(r) => self.band_caches[i].update_for_rect(
                     eval_ctx,
                     band,
                     r,
                     ChunkCachePolicy::ReadOnly,
                     &mut self.band_refreshed[i],
                     ctx,
-                )?),
-                None => None,
-            };
-            band_windows.push(win);
+                )?,
+                None => self.band_caches[i].clear(),
+            }
         }
 
-        let scl_window = if self.scl_mask.enabled
+        if self.scl_mask.enabled
             && let Some(scl_band) = self.scl.as_mut()
         {
             match map_ref_rect_to_band_rect(
-                strip_rect,
+                slice_rect,
                 out_frame,
                 out_w,
                 out_h,
                 scl_band,
                 self.scl_affine,
             ) {
-                Some(r) => Some(decode_band_rect_batched(
+                Some(r) => self.scl_cache.update_for_rect(
                     eval_ctx,
                     scl_band,
                     r,
                     ChunkCachePolicy::ReadOnly,
                     &mut self.scl_refreshed,
                     ctx,
-                )?),
-                None => None,
+                )?,
+                None => self.scl_cache.clear(),
             }
         } else {
-            None
-        };
-
-        Ok((band_windows, scl_window))
+            self.scl_cache.clear();
+        }
+        Ok(())
     }
 
     #[inline]
@@ -453,34 +525,28 @@ impl PreparedSpec {
         pixel: (u32, u32),
         out_frame: &Frame,
         out_dims: (u32, u32),
-        band_windows: &[Option<DecodedBandWindow>],
-        scl_window: Option<&DecodedBandWindow>,
         scratch: &mut Vec<Option<f64>>,
     ) -> EvalPixelOutcome {
         let (px, py) = pixel;
         let (out_w, out_h) = out_dims;
-        let scl_class = match (scl_window, self.scl.as_ref()) {
-            (Some(win), Some(scl_band)) => {
-                map_ref_pixel_to_band(px, py, out_frame, out_w, out_h, scl_band, self.scl_affine)
-                    .and_then(|(sx, sy)| win.sample_scl_class(sx, sy, scl_band.nodata_class_lt_32))
-            }
-            _ => None,
+        let scl_class = if self.scl_mask.enabled
+            && let Some(scl_band) = self.scl.as_ref()
+        {
+            map_ref_pixel_to_band(px, py, out_frame, out_w, out_h, scl_band, self.scl_affine)
+                .and_then(|(sx, sy)| {
+                    self.scl_cache
+                        .sample_scl_class(sx, sy, scl_band.nodata_class_lt_32)
+                })
+        } else {
+            None
         };
         scratch.clear();
         for (i, band) in self.bands.iter().enumerate() {
-            let val = match band_windows[i].as_ref() {
-                Some(win) if self.band_is_identity[i] => win.sample_f64(px, py),
-                Some(win) => map_ref_pixel_to_band(
-                    px,
-                    py,
-                    out_frame,
-                    out_w,
-                    out_h,
-                    band,
-                    self.band_affines[i],
-                )
-                .and_then(|(bx, by)| win.sample_f64(bx, by)),
-                None => None,
+            let val = if self.band_is_identity[i] {
+                self.band_caches[i].sample_f64(px, py)
+            } else {
+                map_ref_pixel_to_band(px, py, out_frame, out_w, out_h, band, self.band_affines[i])
+                    .and_then(|(bx, by)| self.band_caches[i].sample_f64(bx, by))
             };
             scratch.push(val);
         }
@@ -523,7 +589,8 @@ pub(crate) fn run_geotiff_export_job(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let plan = resolve_export_plan(target, bounds, aoi_collection, viewport_bbox)?;
+    let plan = resolve_export_plan(target, bounds, aoi_collection, viewport_bbox)
+        .map_err(ExportPlanError::into_message)?;
     let (out_w_full, out_h_full) = target.dimensions();
     let out_frame = Arc::clone(target.frame());
     let (compression, use_predictor3) = compression_choice.into_raster_codec();
@@ -619,97 +686,122 @@ pub(crate) fn run_geotiff_export_job(
             strip_f32.clear();
             strip_f32.resize(strip_len, f32::NAN);
 
-            // When clipping to an Active AOI, build a strip-local boolean mask
-            // and short-circuit empty strips without touching any raster I/O.
+            // When clipping to an Active AOI, build a strip-local boolean mask,
+            // tighten the decoded x-span to `[min_lx..=max_lx]`, and short-circuit
+            // empty strips without touching any raster I/O.
             let has_aoi_mask = plan.aoi_mask.is_some();
-            if let Some(mask) = plan.aoi_mask.as_ref() {
+            let rw = strip_rect.width as usize;
+            let (active_lx0, active_lx1) = if let Some(mask) = plan.aoi_mask.as_ref() {
                 aoi_strip_mask.clear();
                 aoi_strip_mask.resize(strip_len, false);
-                let mut any_inside = false;
+                let mut min_lx = usize::MAX;
+                let mut max_lx = 0usize;
                 mask.for_each_covered_pixel(strip_rect, |px, py| {
                     let lx = (px - strip_rect.x0) as usize;
                     let ly = (py - strip_rect.y0) as usize;
-                    aoi_strip_mask[ly * (strip_rect.width as usize) + lx] = true;
-                    any_inside = true;
+                    aoi_strip_mask[ly * rw + lx] = true;
+                    min_lx = min_lx.min(lx);
+                    max_lx = max_lx.max(lx);
                 });
-                if !any_inside {
+                if min_lx == usize::MAX {
                     nodata_pixels = nodata_pixels.saturating_add(strip_len as u64);
                     writer
                         .write_strip(&strip_f32)
                         .map_err(|e| format!("failed to write GeoTIFF strip: {e}"))?;
                     continue;
                 }
+                (min_lx, max_lx + 1)
+            } else {
+                (0, rw)
+            };
+
+            // Account for AOI-excluded columns outside `[active_lx0..active_lx1)`.
+            let skipped_cols = rw - (active_lx1 - active_lx0);
+            if skipped_cols > 0 {
+                nodata_pixels =
+                    nodata_pixels.saturating_add((skipped_cols as u64) * u64::from(strip_rows));
             }
 
-            let (win_b, scl_b) = spec_primary.decode_for_strip(
-                &target.ctx,
-                strip_rect,
-                &out_frame,
-                out_w_full,
-                out_h_full,
-                &decode_ctx,
-            )?;
-            let decoded_a = if let Some(epoch_a) = spec_epoch_a.as_mut() {
-                Some(epoch_a.decode_for_strip(
+            // Slice wide strips horizontally so peak decoded working RAM stays
+            // bounded; normal strips (`<= EXPORT_STRIP_COL_SLICE_WIDTH`) run in
+            // one slice and retain their full tile row across subsequent strips.
+            let mut slice_lx0 = active_lx0;
+            while slice_lx0 < active_lx1 {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned().into());
+                }
+                let slice_lx1 = (slice_lx0 + EXPORT_STRIP_COL_SLICE_WIDTH as usize).min(active_lx1);
+                let slice_rect = PixelRect::new(
+                    strip_rect.x0 + slice_lx0 as u32,
+                    strip_rect.y0,
+                    (slice_lx1 - slice_lx0) as u32,
+                    strip_rows,
+                );
+
+                spec_primary.update_for_slice(
                     &target.ctx,
-                    strip_rect,
+                    slice_rect,
                     &out_frame,
                     out_w_full,
                     out_h_full,
                     &decode_ctx,
-                )?)
-            } else {
-                None
-            };
-
-            let rw = strip_rect.width as usize;
-            for ly in 0..(strip_rows as usize) {
-                let py = strip_rect.y0 + ly as u32;
-                let row_off = ly * rw;
-                for lx in 0..rw {
-                    let idx = row_off + lx;
-                    if has_aoi_mask && !aoi_strip_mask[idx] {
-                        nodata_pixels = nodata_pixels.saturating_add(1);
-                        continue;
-                    }
-                    let px = strip_rect.x0 + lx as u32;
-                    let outcome_b = spec_primary.eval_pixel(
-                        (px, py),
+                )?;
+                if let Some(epoch_a) = spec_epoch_a.as_mut() {
+                    epoch_a.update_for_slice(
+                        &target.ctx,
+                        slice_rect,
                         &out_frame,
-                        (out_w_full, out_h_full),
-                        &win_b,
-                        scl_b.as_ref(),
-                        &mut scratch_b,
-                    );
-                    let final_outcome = match (&spec_epoch_a, &decoded_a) {
-                        (Some(epoch_a), Some((win_a, scl_a))) => {
-                            let outcome_a = epoch_a.eval_pixel(
-                                (px, py),
-                                &out_frame,
-                                (out_w_full, out_h_full),
-                                win_a,
-                                scl_a.as_ref(),
-                                &mut scratch_a,
-                            );
-                            eval_temporal_delta(outcome_a, outcome_b)
+                        out_w_full,
+                        out_h_full,
+                        &decode_ctx,
+                    )?;
+                }
+
+                for ly in 0..(strip_rows as usize) {
+                    let py = strip_rect.y0 + ly as u32;
+                    let row_off = ly * rw;
+                    for lx in slice_lx0..slice_lx1 {
+                        let idx = row_off + lx;
+                        if has_aoi_mask && !aoi_strip_mask[idx] {
+                            nodata_pixels = nodata_pixels.saturating_add(1);
+                            continue;
                         }
-                        _ => outcome_b,
-                    };
-                    match final_outcome {
-                        EvalPixelOutcome::Value(v) if v.is_finite() => {
-                            let vf = v as f32;
-                            if vf.is_finite() {
-                                strip_f32[idx] = vf;
-                                valid_pixels = valid_pixels.saturating_add(1);
-                            } else {
+                        let px = strip_rect.x0 + lx as u32;
+                        let outcome_b = spec_primary.eval_pixel(
+                            (px, py),
+                            &out_frame,
+                            (out_w_full, out_h_full),
+                            &mut scratch_b,
+                        );
+                        let final_outcome = match (&spec_epoch_a, outcome_b) {
+                            (Some(epoch_a), EvalPixelOutcome::Value(_)) => {
+                                let outcome_a = epoch_a.eval_pixel(
+                                    (px, py),
+                                    &out_frame,
+                                    (out_w_full, out_h_full),
+                                    &mut scratch_a,
+                                );
+                                eval_temporal_delta(outcome_a, outcome_b)
+                            }
+                            _ => outcome_b,
+                        };
+                        match final_outcome {
+                            EvalPixelOutcome::Value(v) if v.is_finite() => {
+                                let vf = v as f32;
+                                if vf.is_finite() {
+                                    strip_f32[idx] = vf;
+                                    valid_pixels = valid_pixels.saturating_add(1);
+                                } else {
+                                    nodata_pixels = nodata_pixels.saturating_add(1);
+                                }
+                            }
+                            _ => {
                                 nodata_pixels = nodata_pixels.saturating_add(1);
                             }
                         }
-                        _ => {
-                            nodata_pixels = nodata_pixels.saturating_add(1);
-                        }
                     }
                 }
+                slice_lx0 = slice_lx1;
             }
 
             writer
@@ -717,6 +809,9 @@ pub(crate) fn run_geotiff_export_job(
                 .map_err(|e| format!("failed to write GeoTIFF strip: {e}"))?;
         }
 
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned().into());
+        }
         let buf_writer = writer
             .finish()
             .map_err(|e| format!("failed to finalize GeoTIFF: {e}"))?;
@@ -725,6 +820,9 @@ pub(crate) fn run_geotiff_export_job(
             .map_err(|e| format!("failed to flush GeoTIFF buffer: {}", e.error()))?;
         std::io::Write::flush(&mut inner_file)
             .map_err(|e| format!("failed to flush GeoTIFF file: {e}"))?;
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned().into());
+        }
         Ok(())
     })
     .map_err(|e| {

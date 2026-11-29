@@ -92,37 +92,57 @@ fn corners_within_singleton_limits(
 
 impl TieGrid {
     /// Recover an exact pixel-space geographic affine `[a0, a1, a2, a3, a4, a5]`
-    /// (`lon = a0*i + a1*j + a2`, `lat = a3*i + a4*j + a5`) from a `2 × 2`
-    /// non-dense tie grid when its four corners form an affine parallelogram.
+    /// (`lon = a0*i + a1*j + a2`, `lat = a3*i + a4*j + a5`) from any `>= 2 × 2`
+    /// rectangular tie grid whose nodes all lie on a single non-degenerate
+    /// affine plane within `1e-6` degrees.
+    ///
+    /// This recovers exact affines for subdivided global / `> 170°`-wide
+    /// geographic GeoTIFFs while still returning `None` for genuinely
+    /// curvilinear tie-point lattices.
     pub fn recover_pixel_affine(&self, width: u32, height: u32) -> Option<[f64; 6]> {
-        if self.is_dense() || width == 0 || height == 0 || self.nodes.len() != 4 {
+        let cols = self.xs.len();
+        let rows = self.ys.len();
+        if width == 0
+            || height == 0
+            || cols < 2
+            || rows < 2
+            || self.nodes.len() != cols.checked_mul(rows)?
+        {
             return None;
         }
         let fx0 = self.xs[0];
-        let fx1 = self.xs[1];
+        let fx1 = self.xs[cols - 1];
         let fy0 = self.ys[0];
-        let fy1 = self.ys[1];
+        let fy1 = self.ys[rows - 1];
         let dfx = fx1 - fx0;
         let dfy = fy1 - fy0;
         if dfx.abs() < 1e-12 || dfy.abs() < 1e-12 {
             return None;
         }
         let (lat00, lon00) = self.nodes[0];
-        let (lat10, lon10) = self.nodes[1];
-        let (lat01, lon01) = self.nodes[2];
-        let (lat11, lon11) = self.nodes[3];
-        // Parallelogram check: n00 + n11 == n10 + n01 within 1e-6 deg.
-        if ((lat00 + lat11) - (lat10 + lat01)).abs() > 1e-6
-            || ((lon00 + lon11) - (lon10 + lon01)).abs() > 1e-6
-        {
-            return None;
-        }
+        let (lat10, lon10) = self.nodes[cols - 1];
+        let (lat01, lon01) = self.nodes[(rows - 1) * cols];
+
         let dlon_dfx = (lon10 - lon00) / dfx;
         let dlon_dfy = (lon01 - lon00) / dfy;
         let dlat_dfx = (lat10 - lat00) / dfx;
         let dlat_dfy = (lat01 - lat00) / dfy;
         let lon0 = lon00 - dlon_dfx * fx0 - dlon_dfy * fy0;
         let lat0 = lat00 - dlat_dfx * fx0 - dlat_dfy * fy0;
+
+        // Verify every node in the lattice (including the far corner and any
+        // interior subdivided nodes) matches the candidate affine within 1e-6 deg.
+        for (r, &fy) in self.ys.iter().enumerate() {
+            for (c, &fx) in self.xs.iter().enumerate() {
+                let (lat, lon) = self.nodes[r * cols + c];
+                let expected_lon = dlon_dfx * fx + dlon_dfy * fy + lon0;
+                let expected_lat = dlat_dfx * fx + dlat_dfy * fy + lat0;
+                if (lat - expected_lat).abs() > 1e-6 || (lon - expected_lon).abs() > 1e-6 {
+                    return None;
+                }
+            }
+        }
+
         let w = f64::from(width);
         let h = f64::from(height);
         let affine = [
@@ -133,7 +153,8 @@ impl TieGrid {
             dlat_dfy / h,
             lat0,
         ];
-        affine.iter().all(|v| v.is_finite()).then_some(affine)
+        let det = affine[0] * affine[4] - affine[1] * affine[3];
+        (affine.iter().all(|v| v.is_finite()) && det.is_finite() && det != 0.0).then_some(affine)
     }
 
     /// Assemble a rectangular tie-point grid from `ties`.

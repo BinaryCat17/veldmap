@@ -109,9 +109,13 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 LayerUiAction::OpenExportGeoTiff(id) => {
-                    let aois = self.scene.geotiff_aoi_options();
-                    self.scene.clear_geotiff_export_outcome();
-                    self.panels.export_geotiff.open_for_layer(Some(id), &aois);
+                    if self.scene.geotiff_export().progress().is_some() {
+                        self.panels.export_geotiff.open = true;
+                    } else {
+                        let aois = self.scene.geotiff_aoi_options();
+                        self.scene.clear_geotiff_export_outcome();
+                        self.panels.export_geotiff.open_for_layer(Some(id), &aois);
+                    }
                     needs_repaint = true;
                 }
                 LayerUiAction::EditVector { id, edit, persist } => {
@@ -453,13 +457,17 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 ToolbarAction::OpenExportGeoTiffModal => {
-                    let aois = self.scene.geotiff_aoi_options();
-                    let layers = self.scene.geotiff_layer_options();
-                    let default_layer = layers.last().map(|l| l.id);
-                    self.scene.clear_geotiff_export_outcome();
-                    self.panels
-                        .export_geotiff
-                        .open_for_layer(default_layer, &aois);
+                    if self.scene.geotiff_export().progress().is_some() {
+                        self.panels.export_geotiff.open = true;
+                    } else {
+                        let aois = self.scene.geotiff_aoi_options();
+                        let layers = self.scene.geotiff_layer_options();
+                        let default_layer = layers.last().map(|l| l.id);
+                        self.scene.clear_geotiff_export_outcome();
+                        self.panels
+                            .export_geotiff
+                            .open_for_layer(default_layer, &aois);
+                    }
                     needs_repaint = true;
                 }
                 ToolbarAction::ToggleLayersPanel => {
@@ -665,17 +673,25 @@ impl VeldmapApp {
                 self.panels.measure.clear_notice();
                 true
             }
-            ViewportEvent::MapClick(clicked_pt) => {
+            ViewportEvent::MapClick {
+                point: clicked_pt,
+                screen_pos,
+            } => {
                 if !self.panels.analytics.open {
-                    let vp_h = self.viewport.viewport_height_px().max(1.0);
-                    let tol_m = (self.camera.metres_per_pixel(vp_h) * 8.0).clamp(1.0, 50_000.0);
+                    let ppp = super::clamped_ppp(ctx);
+                    let vp_h_pt = self
+                        .viewport
+                        .viewport_rect()
+                        .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
+                            f64::from(r.height())
+                        })
+                        .max(1.0);
+                    let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
                     let excluded = if self.swipe.is_active()
-                        && let Some(cursor_pos) = self.viewport.cursor_screen_pos()
                         && let Some(rect) = self.viewport.viewport_rect()
                     {
                         let vp = super::viewport_pixels(ctx, rect);
-                        let ppp = super::clamped_ppp(ctx);
-                        let cursor_x_px = cursor_pos.x * ppp - vp.left_px as f32;
+                        let cursor_x_px = screen_pos.x * ppp - vp.left_px as f32;
                         self.swipe
                             .excluded_layer_for_cursor(cursor_x_px, vp.width_px)
                     } else {

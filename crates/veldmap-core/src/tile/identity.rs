@@ -212,13 +212,13 @@ impl NodataOverride {
         }
     }
 
-    /// Resolve effective unsigned integer categorical NoData (`0..=65535`).
+    /// Resolve effective unsigned integer categorical NoData (`0..=u32::MAX`).
     pub fn resolve_u32(self, source_nodata: Option<u32>) -> Option<u32> {
         match self.sanitized() {
             Self::Source => source_nodata,
             Self::Disabled => None,
             Self::Value(v) => {
-                if v >= 0.0 && v <= f64::from(u16::MAX) && v.fract() == 0.0 {
+                if v >= 0.0 && v <= f64::from(u32::MAX) && v.fract() == 0.0 {
                     Some(v as u32)
                 } else {
                     None
@@ -249,13 +249,13 @@ impl NodataOverride {
     ///
     /// - [`Self::Source`] preserves `base_rev` unchanged so existing tile
     ///   caches experience zero invalidation.
-    /// - [`Self::Disabled`] maps to `0x4000_0000 | (base_rev & 0xFFFF)`.
+    /// - [`Self::Disabled`] maps to `0x4000_0000 | (base_rev & 0x3FFF_FFFF)`.
     /// - [`Self::Value`] maps to `0x8000_0000 | (hash & 0x7FFF_FFFF)` using a
     ///   deterministic FNV-1a hash of `(base_rev, canonical_f64_bits)`.
     pub fn decode_rev(self, base_rev: u32) -> u32 {
         match self.sanitized() {
             Self::Source => base_rev,
-            Self::Disabled => 0x4000_0000 | (base_rev & 0xFFFF),
+            Self::Disabled => 0x4000_0000 | (base_rev & 0x3FFF_FFFF),
             Self::Value(v) => {
                 let mut bytes = [0u8; 12];
                 bytes[..4].copy_from_slice(&base_rev.to_le_bytes());
@@ -302,30 +302,19 @@ impl TileStreamSpec {
     /// Return `true` when `self` and `other` address the same `(band, format,
     /// gutter)` stream independent of `decode_rev`.
     pub const fn same_stream(self, other: Self) -> bool {
-        matches!(
-            (self.band, other.band),
-            (BandKey::Display, BandKey::Display)
-        ) && matches!(
+        let same_band = match (self.band, other.band) {
+            (BandKey::Display, BandKey::Display) => true,
+            (BandKey::Index(a), BandKey::Index(b)) => a == b,
+            _ => false,
+        };
+        let same_format = matches!(
             (self.format, other.format),
             (PixelFormat::Rgba8UnormSrgb, PixelFormat::Rgba8UnormSrgb)
                 | (PixelFormat::R32Float, PixelFormat::R32Float)
                 | (PixelFormat::R8Uint, PixelFormat::R8Uint)
                 | (PixelFormat::R16Uint, PixelFormat::R16Uint)
-        ) && self.gutter == other.gutter
-            || match (self.band, other.band) {
-                (BandKey::Index(a), BandKey::Index(b)) => {
-                    a == b
-                        && matches!(
-                            (self.format, other.format),
-                            (PixelFormat::Rgba8UnormSrgb, PixelFormat::Rgba8UnormSrgb)
-                                | (PixelFormat::R32Float, PixelFormat::R32Float)
-                                | (PixelFormat::R8Uint, PixelFormat::R8Uint)
-                                | (PixelFormat::R16Uint, PixelFormat::R16Uint)
-                        )
-                        && self.gutter == other.gutter
-                }
-                _ => false,
-            }
+        );
+        same_band && same_format && self.gutter == other.gutter
     }
 }
 

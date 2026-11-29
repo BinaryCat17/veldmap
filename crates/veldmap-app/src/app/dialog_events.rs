@@ -12,7 +12,7 @@ use crate::storage::project::is_project_path;
 use crate::ui::workbench::WorkbenchTab;
 
 use super::VeldmapApp;
-use super::dialogs::{DialogKind, DialogSpawnError, FileDialogEvent};
+use super::dialogs::{DialogKind, DialogSpawnError, FileDialogEvent, PendingGeoTiffExport};
 use super::viewport_bridge::clamped_ppp;
 
 impl VeldmapApp {
@@ -107,11 +107,12 @@ impl VeldmapApp {
     pub(super) fn trigger_export_geotiff_save_dialog(
         &mut self,
         default_name: &str,
+        request: PendingGeoTiffExport,
         frame: &eframe::Frame,
     ) {
         if let Err(err) = self
             .dialogs
-            .spawn_pick_geotiff_export_path(default_name, frame)
+            .spawn_pick_geotiff_export_path(default_name, request, frame)
         {
             self.set_status_notice(err.notice(DialogKind::Save).to_owned());
         }
@@ -238,27 +239,22 @@ impl VeldmapApp {
                         self.set_status_notice("PNG export is already in progress.".to_owned());
                     }
                 }
-                FileDialogEvent::GeoTiffExportPathPicked(path) => {
-                    let layers = self.scene.geotiff_layer_options();
-                    let aois = self.scene.geotiff_aoi_options();
-                    let bounds = self
-                        .panels
-                        .export_geotiff
-                        .sync_and_resolve_bounds(&layers, &aois);
-                    let Some(layer_id) = self.panels.export_geotiff.selected_layer else {
+                FileDialogEvent::GeoTiffExportPathPicked { path, request } => {
+                    if let crate::export::GeoTiffExportBounds::ActiveAoi(vec_id) = request.bounds
+                        && self.scene.vectors().collection(vec_id).is_none()
+                    {
                         self.set_status_notice(
-                            "No layer selected for Float32 GeoTIFF export.".to_owned(),
+                            "GeoTIFF export cancelled: selected AOI vector layer was removed."
+                                .to_owned(),
                         );
                         continue;
-                    };
-                    let viewport_bbox = self.current_viewport_bbox();
-                    let compression = self.panels.export_geotiff.compression;
+                    }
                     if let Err(err) = self.scene.start_geotiff_export(
-                        layer_id,
+                        request.layer_id,
                         path,
-                        bounds,
-                        compression,
-                        viewport_bbox,
+                        request.bounds,
+                        request.compression,
+                        request.viewport_bbox,
                     ) {
                         self.set_status_notice(format!("GeoTIFF export could not start: {err}"));
                     }

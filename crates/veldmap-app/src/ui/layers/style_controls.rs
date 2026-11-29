@@ -234,28 +234,39 @@ pub(super) fn show_nodata_override_controls(
     let current = current.sanitized();
     let draft_id = ui.scope_id().with(("nodata_draft", layer_id));
     let sync_id = ui.scope_id().with(("nodata_synced", layer_id));
-    let prev_key = ui.data_mut(|d| *d.get_temp_mut_or(sync_id, current.cache_key()));
-    let mut draft = ui.data_mut(|d| {
-        d.get_temp_mut_or_insert_with(draft_id, || match current {
+    let custom_open_id = ui.scope_id().with(("nodata_custom_open", layer_id));
+    let seed_draft = |val: NodataOverride| -> String {
+        match val {
             NodataOverride::Value(v) => format!("{v}"),
-            _ => source_nodata.map_or_else(|| "0".to_owned(), |v| format!("{v}")),
-        })
-        .clone()
+            _ => source_nodata.map_or_else(String::new, |v| format!("{v}")),
+        }
+    };
+    let prev_key = ui.data_mut(|d| *d.get_temp_mut_or(sync_id, current.cache_key()));
+    let mut custom_open = ui.data_mut(|d| {
+        *d.get_temp_mut_or(custom_open_id, matches!(current, NodataOverride::Value(_)))
+    });
+    let mut draft = ui.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(draft_id, || seed_draft(current))
+            .clone()
     });
     if prev_key != current.cache_key() {
-        if let NodataOverride::Value(v) = current {
-            draft = format!("{v}");
-            ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
-        }
-        ui.data_mut(|d| d.insert_temp(sync_id, current.cache_key()));
+        custom_open = matches!(current, NodataOverride::Value(_));
+        draft = seed_draft(current);
+        ui.data_mut(|d| {
+            d.insert_temp(sync_id, current.cache_key());
+            d.insert_temp(custom_open_id, custom_open);
+            d.insert_temp(draft_id, draft.clone());
+        });
     }
+    let show_custom = custom_open || matches!(current, NodataOverride::Value(_));
 
     let mode_label = match current {
+        NodataOverride::Value(v) => format!("Custom ({v})"),
+        _ if custom_open => "Custom…".to_owned(),
         NodataOverride::Source => match source_nodata {
             Some(v) => format!("Source ({v})"),
             None => "Source (none)".to_owned(),
         },
-        NodataOverride::Value(v) => format!("Custom ({v})"),
         NodataOverride::Disabled => "Off".to_owned(),
     };
 
@@ -270,43 +281,54 @@ pub(super) fn show_nodata_override_controls(
                     None => "Source (none)".to_owned(),
                 };
                 if ui
-                    .selectable_label(matches!(current, NodataOverride::Source), src_lbl)
+                    .selectable_label(
+                        !show_custom && matches!(current, NodataOverride::Source),
+                        src_lbl,
+                    )
                     .clicked()
-                    && !matches!(current, NodataOverride::Source)
                 {
-                    actions.push(LayerUiAction::edit_raster(
-                        layer_id,
-                        wrap_edit(SingleRasterEdit::SetNodataOverride(NodataOverride::Source)),
-                    ));
-                }
-                if ui
-                    .selectable_label(matches!(current, NodataOverride::Value(_)), "Custom…")
-                    .clicked()
-                    && !matches!(current, NodataOverride::Value(_))
-                {
-                    let parsed = draft.trim().parse::<f64>().ok().filter(|v| v.is_finite());
-                    let val = parsed.or(source_nodata).unwrap_or(0.0);
-                    if let Some(ov) = NodataOverride::value(val) {
+                    custom_open = false;
+                    draft = seed_draft(NodataOverride::Source);
+                    ui.data_mut(|d| {
+                        d.insert_temp(custom_open_id, false);
+                        d.insert_temp(draft_id, draft.clone());
+                    });
+                    if !matches!(current, NodataOverride::Source) {
                         actions.push(LayerUiAction::edit_raster(
                             layer_id,
-                            wrap_edit(SingleRasterEdit::SetNodataOverride(ov)),
+                            wrap_edit(SingleRasterEdit::SetNodataOverride(NodataOverride::Source)),
                         ));
                     }
                 }
+                if ui.selectable_label(show_custom, "Custom…").clicked() && !show_custom {
+                    custom_open = true;
+                    draft = seed_draft(current);
+                    ui.data_mut(|d| {
+                        d.insert_temp(custom_open_id, true);
+                        d.insert_temp(draft_id, draft.clone());
+                    });
+                }
                 if ui
                     .selectable_label(
-                        matches!(current, NodataOverride::Disabled),
+                        !show_custom && matches!(current, NodataOverride::Disabled),
                         "Off (all valid)",
                     )
                     .clicked()
-                    && !matches!(current, NodataOverride::Disabled)
                 {
-                    actions.push(LayerUiAction::edit_raster(
-                        layer_id,
-                        wrap_edit(SingleRasterEdit::SetNodataOverride(
-                            NodataOverride::Disabled,
-                        )),
-                    ));
+                    custom_open = false;
+                    draft = seed_draft(NodataOverride::Disabled);
+                    ui.data_mut(|d| {
+                        d.insert_temp(custom_open_id, false);
+                        d.insert_temp(draft_id, draft.clone());
+                    });
+                    if !matches!(current, NodataOverride::Disabled) {
+                        actions.push(LayerUiAction::edit_raster(
+                            layer_id,
+                            wrap_edit(SingleRasterEdit::SetNodataOverride(
+                                NodataOverride::Disabled,
+                            )),
+                        ));
+                    }
                 }
             });
 
@@ -317,6 +339,12 @@ pub(super) fn show_nodata_override_controls(
                 .on_hover_text("Mask pure-black (0, 0, 0) collar pixels transparent at decode time")
                 .clicked()
         {
+            custom_open = true;
+            draft = "0".to_owned();
+            ui.data_mut(|d| {
+                d.insert_temp(custom_open_id, true);
+                d.insert_temp(draft_id, draft.clone());
+            });
             actions.push(LayerUiAction::edit_raster(
                 layer_id,
                 wrap_edit(SingleRasterEdit::SetNodataOverride(NodataOverride::Value(
@@ -326,7 +354,7 @@ pub(super) fn show_nodata_override_controls(
         }
     });
 
-    if matches!(current, NodataOverride::Value(_)) {
+    if custom_open || matches!(current, NodataOverride::Value(_)) {
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut draft)
@@ -341,7 +369,7 @@ pub(super) fn show_nodata_override_controls(
                 .parse::<f64>()
                 .ok()
                 .and_then(NodataOverride::value);
-            let commit_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let commit_enter = crate::ui::widgets::submitted_with_enter(ui, &resp);
             let apply_clicked = ui
                 .add_enabled(parsed.is_some(), egui::Button::new("Apply").small())
                 .on_hover_text("Commit decode-time NoData override")

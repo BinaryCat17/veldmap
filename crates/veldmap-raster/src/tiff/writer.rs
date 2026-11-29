@@ -19,6 +19,7 @@
 //!   strip, tag payload, and IFD write so malformed 4 GiB+ Classic TIFFs are
 //!   rejected cleanly instead of silently wrapping.
 
+use std::borrow::Cow;
 use std::io::{Seek, SeekFrom, Write};
 
 use flate2::Compression as FlateCompression;
@@ -27,6 +28,15 @@ use veldmap_core::geo::{Datum, ExportCrs, US_SURVEY_FOOT_M};
 
 use crate::RasterError;
 
+use super::georef::geokeys::{
+    CT_TRANSVERSE_MERCATOR, EPSG_UNIT_KILOMETRE, GEOKEY_GEOG_ELLIPSOID, GEOKEY_GEOG_GEODETIC_DATUM,
+    GEOKEY_GEOG_INV_FLATTENING, GEOKEY_GEOG_SEMI_MAJOR_AXIS, GEOKEY_GEOG_SEMI_MINOR_AXIS,
+    GEOKEY_GEOG_TOWGS84, GEOKEY_GEOGRAPHIC_TYPE, GEOKEY_MODEL_TYPE, GEOKEY_PCS_CITATION,
+    GEOKEY_PROJ_COORD_TRANS, GEOKEY_PROJ_FALSE_EASTING, GEOKEY_PROJ_FALSE_NORTHING,
+    GEOKEY_PROJ_LINEAR_UNIT_SIZE, GEOKEY_PROJ_LINEAR_UNITS, GEOKEY_PROJ_NAT_ORIGIN_LAT,
+    GEOKEY_PROJ_NAT_ORIGIN_LONG, GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN, GEOKEY_PROJECTED_CS_TYPE,
+    GEOKEY_RASTER_TYPE, GEOKEY_USER_DEFINED, MODEL_TYPE_GEOGRAPHIC, MODEL_TYPE_PROJECTED,
+};
 use super::tag_ids::{
     TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_GDAL_METADATA, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS,
     TAG_GEO_DOUBLE_PARAMS, TAG_GEO_KEY_DIRECTORY, TAG_IMAGE_DESCRIPTION, TAG_IMAGE_LENGTH,
@@ -51,35 +61,19 @@ const PHOTOMETRIC_MIN_IS_BLACK: u16 = 1;
 const PLANAR_CHUNKY: u16 = 1;
 const SAMPLE_FORMAT_IEEE_FP: u16 = 3;
 
-const GEOKEY_MODEL_TYPE: u16 = 1024;
-const GEOKEY_RASTER_TYPE: u16 = 1025;
-const GEOKEY_GEOGRAPHIC_TYPE: u16 = 2048;
 const GEOKEY_GEOG_CITATION: u16 = 2049;
-const GEOKEY_GEOG_GEODETIC_DATUM: u16 = 2050;
-const GEOKEY_GEOG_ELLIPSOID: u16 = 2056;
-const GEOKEY_GEOG_SEMI_MAJOR_AXIS: u16 = 2057;
-const GEOKEY_GEOG_INV_FLATTENING: u16 = 2059;
-const GEOKEY_GEOG_TOWGS84: u16 = 2062;
-const GEOKEY_PROJECTED_CS_TYPE: u16 = 3072;
-const GEOKEY_PCS_CITATION: u16 = 3073;
-const GEOKEY_PROJ_COORD_TRANS: u16 = 3075;
-const GEOKEY_PROJ_LINEAR_UNITS: u16 = 3076;
-const GEOKEY_PROJ_LINEAR_UNIT_SIZE: u16 = 3077;
-const GEOKEY_PROJ_NAT_ORIGIN_LONG: u16 = 3080;
-const GEOKEY_PROJ_NAT_ORIGIN_LAT: u16 = 3081;
-const GEOKEY_PROJ_FALSE_EASTING: u16 = 3082;
-const GEOKEY_PROJ_FALSE_NORTHING: u16 = 3083;
-const GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN: u16 = 3092;
-
-const MODEL_TYPE_PROJECTED: u16 = 1;
-const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
-const GEOKEY_USER_DEFINED: u16 = 32767;
-const CT_TRANSVERSE_MERCATOR: u16 = 1;
+const GEOKEY_GEOG_ANGULAR_UNITS: u16 = 2054;
+const GEOKEY_PROJECTION: u16 = 3074;
 const EPSG_WGS84_GEOGRAPHIC: u16 = 4326;
+const EPSG_ANGULAR_DEGREE: u16 = 9102;
 const EPSG_UNIT_METRE: u16 = 9001;
 const EPSG_UNIT_FOOT: u16 = 9002;
 const EPSG_UNIT_US_SURVEY_FOOT: u16 = 9003;
-const EPSG_UNIT_KILOMETRE: u16 = 9036;
+
+/// Hard upper bound on strip count (`1,048,576` strips = 8 MiB for
+/// `StripOffsets` + `StripByteCounts`), preventing pathological upfront
+/// allocation on degenerate `rows_per_strip = 1` dimensions.
+const MAX_CLASSIC_TIFF_STRIPS: u32 = 1_048_576;
 
 /// Default strip height (in rows) for exported Float32 GeoTIFFs.
 pub const DEFAULT_GEOTIFF_ROWS_PER_STRIP: u32 = 64;
@@ -195,10 +189,29 @@ impl Float32GeoTiffSpec {
                 "GeoTIFF pixel_affine is degenerate (zero determinant)".to_string(),
             ));
         }
+        if self.nodata.is_some_and(f32::is_infinite) {
+            return Err(RasterError::Encode(
+                "GeoTIFF GDAL_NODATA cannot be infinite (use NaN or a finite sentinel)".to_string(),
+            ));
+        }
+        if !self.crs.is_geotiff_exportable() {
+            return Err(RasterError::Encode(format!(
+                "GeoTIFF export requires a standard EPSG code, explicit datum/TM GeoKeys, or companion WKT (CRS '{}' has none)",
+                self.crs.label()
+            )));
+        }
+        let strip_count = self.strip_count();
+        if strip_count > MAX_CLASSIC_TIFF_STRIPS {
+            return Err(RasterError::Encode(format!(
+                "GeoTIFF strip count ({strip_count}) exceeds Classic TIFF limit ({MAX_CLASSIC_TIFF_STRIPS})"
+            )));
+        }
         let raw_bytes = u64::from(self.width)
             .saturating_mul(u64::from(self.height))
             .saturating_mul(4);
-        if self.compression == GeoTiffCompression::None && raw_bytes > u64::from(u32::MAX) - 65_536
+        let strip_table_bytes = u64::from(strip_count).saturating_mul(8);
+        if self.compression == GeoTiffCompression::None
+            && raw_bytes.saturating_add(strip_table_bytes) > u64::from(u32::MAX) - 65_536
         {
             return Err(RasterError::Encode(format!(
                 "uncompressed GeoTIFF ({raw_bytes} B) exceeds Classic TIFF 4 GiB offset limit"
@@ -318,7 +331,7 @@ impl<W: Write + Seek> Float32GeoTiffWriter<W> {
             )));
         }
 
-        self.encode_strip_raw(pixels, expected_rows as usize);
+        self.encode_strip_raw(pixels, expected_rows as usize)?;
         let compressed = compress_strip(&self.raw_buf, self.spec.compression)?;
 
         let strip_offset = self.checked_u32_pos(self.pos, "strip offset")?;
@@ -454,11 +467,16 @@ impl<W: Write + Seek> Float32GeoTiffWriter<W> {
         })
     }
 
-    fn encode_strip_raw(&mut self, pixels: &[f32], rows: usize) {
+    fn encode_strip_raw(&mut self, pixels: &[f32], rows: usize) -> Result<(), RasterError> {
         let width = self.spec.width as usize;
-        let row_bytes = width * 4;
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or_else(|| RasterError::Encode("strip row byte count overflow".to_string()))?;
+        let strip_bytes = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| RasterError::Encode("strip byte count overflow".to_string()))?;
         self.raw_buf.clear();
-        self.raw_buf.reserve(rows * row_bytes);
+        self.raw_buf.reserve(strip_bytes);
 
         if self.spec.effective_predictor() == PREDICTOR_FLOATING_POINT {
             self.predictor_row_buf.resize(row_bytes, 0);
@@ -472,6 +490,7 @@ impl<W: Write + Seek> Float32GeoTiffWriter<W> {
                 self.raw_buf.extend_from_slice(&sample.to_le_bytes());
             }
         }
+        Ok(())
     }
 }
 
@@ -497,9 +516,12 @@ fn encode_predictor3_row_f32(src: &[f32], out: &mut [u8]) {
     }
 }
 
-fn compress_strip(raw: &[u8], compression: GeoTiffCompression) -> Result<Vec<u8>, RasterError> {
+fn compress_strip(
+    raw: &[u8],
+    compression: GeoTiffCompression,
+) -> Result<Cow<'_, [u8]>, RasterError> {
     match compression {
-        GeoTiffCompression::None => Ok(raw.to_vec()),
+        GeoTiffCompression::None => Ok(Cow::Borrowed(raw)),
         GeoTiffCompression::Deflate => {
             let mut encoder = ZlibEncoder::new(Vec::new(), FlateCompression::default());
             encoder.write_all(raw).map_err(|e| {
@@ -507,9 +529,11 @@ fn compress_strip(raw: &[u8], compression: GeoTiffCompression) -> Result<Vec<u8>
             })?;
             encoder
                 .finish()
+                .map(Cow::Owned)
                 .map_err(|e| RasterError::Encode(format!("Deflate strip finish failed: {e}")))
         }
         GeoTiffCompression::Zstd => zstd::bulk::compress(raw, 3)
+            .map(Cow::Owned)
             .map_err(|e| RasterError::Encode(format!("ZSTD strip compression failed: {e}"))),
     }
 }
@@ -717,6 +741,10 @@ fn push_datum_geokeys(items: &mut Vec<(u16, GeoKeyItem)>, datum: &Datum) {
         GeoKeyItem::Short(GEOKEY_USER_DEFINED),
     ));
     items.push((
+        GEOKEY_GEOG_ANGULAR_UNITS,
+        GeoKeyItem::Short(EPSG_ANGULAR_DEGREE),
+    ));
+    items.push((
         GEOKEY_GEOG_ELLIPSOID,
         GeoKeyItem::Short(GEOKEY_USER_DEFINED),
     ));
@@ -728,6 +756,13 @@ fn push_datum_geokeys(items: &mut Vec<(u16, GeoKeyItem)>, datum: &Datum) {
         items.push((
             GEOKEY_GEOG_INV_FLATTENING,
             GeoKeyItem::Doubles(vec![1.0 / datum.ellipsoid.flattening]),
+        ));
+    } else {
+        // Spherical datum: emit SemiMinorAxis = SemiMajorAxis so GeoTIFF
+        // readers reconstruct flattening = 0.0 instead of rejecting the ellipsoid.
+        items.push((
+            GEOKEY_GEOG_SEMI_MINOR_AXIS,
+            GeoKeyItem::Doubles(vec![datum.ellipsoid.semi_major_m]),
         ));
     }
     let towgs84 = datum.to_towgs84();
@@ -800,6 +835,7 @@ fn build_geokeys(
                 GEOKEY_PCS_CITATION,
                 GeoKeyItem::Ascii(sanitize_geokey_ascii(label)),
             ));
+            items.push((GEOKEY_PROJECTION, GeoKeyItem::Short(GEOKEY_USER_DEFINED)));
             items.push((
                 GEOKEY_PROJ_COORD_TRANS,
                 GeoKeyItem::Short(CT_TRANSVERSE_MERCATOR),
@@ -846,22 +882,36 @@ fn build_geokeys(
             items.push((GEOKEY_MODEL_TYPE, GeoKeyItem::Short(MODEL_TYPE_GEOGRAPHIC)));
             items.push((GEOKEY_GEOGRAPHIC_TYPE, GeoKeyItem::Short(*code)));
         }
-        ExportCrs::GeographicCustom { datum, label, wkt } => {
+        ExportCrs::GeographicCustom { datum, label, .. } => {
             items.push((GEOKEY_MODEL_TYPE, GeoKeyItem::Short(MODEL_TYPE_GEOGRAPHIC)));
-            if wkt.is_some() && datum.is_wgs84() {
-                // Custom WKT geographic CRS without a bundled Helmert shift:
-                // emit User-Defined (32767) instead of EPSG:4326 so readers
-                // honor the companion `.prj` WKT sidecar.
-                items.push((
-                    GEOKEY_GEOGRAPHIC_TYPE,
-                    GeoKeyItem::Short(GEOKEY_USER_DEFINED),
-                ));
-                items.push((
-                    GEOKEY_GEOG_CITATION,
-                    GeoKeyItem::Ascii(sanitize_geokey_ascii(label)),
-                ));
-            } else {
-                push_datum_geokeys(&mut items, datum);
+            match datum {
+                Some(d) if !d.is_wgs84() => {
+                    push_datum_geokeys(&mut items, d);
+                    items.push((
+                        GEOKEY_GEOG_CITATION,
+                        GeoKeyItem::Ascii(sanitize_geokey_ascii(label)),
+                    ));
+                }
+                Some(d) if crs.companion_wkt().is_none() => {
+                    push_datum_geokeys(&mut items, d);
+                }
+                _ => {
+                    // Custom WKT geographic CRS without a bundled Helmert shift:
+                    // emit User-Defined (32767) instead of EPSG:4326 so readers
+                    // honor the companion `.prj` WKT sidecar.
+                    items.push((
+                        GEOKEY_GEOGRAPHIC_TYPE,
+                        GeoKeyItem::Short(GEOKEY_USER_DEFINED),
+                    ));
+                    items.push((
+                        GEOKEY_GEOG_CITATION,
+                        GeoKeyItem::Ascii(sanitize_geokey_ascii(label)),
+                    ));
+                    items.push((
+                        GEOKEY_GEOG_ANGULAR_UNITS,
+                        GeoKeyItem::Short(EPSG_ANGULAR_DEGREE),
+                    ));
+                }
             }
         }
     }
@@ -953,476 +1003,5 @@ fn build_gdal_metadata_xml(description: Option<&str>, units: Option<&str>) -> Op
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::Cursor;
-    use std::sync::Arc;
-
-    use tiff::decoder::{Decoder, DecodingResult};
-    use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
-    use veldmap_core::geo::{CrsSpec, Frame, FrameExportGeoref, PULKOVO_1942, WGS84_DATUM};
-    use veldmap_core::io::testing::MemoryByteSource;
-    use veldmap_core::sync::CancelToken;
-    use veldmap_core::tile::SourceFingerprint;
-
-    use crate::pipeline::{
-        ChunkCachePolicy, DecodeContext, PixelRect, RasterSource, RegionChunkValues,
-        SharedChunkCache, frame_from_description, stream_spec_for_band,
-    };
-    use crate::tiff::TiffSource;
-
-    use super::*;
-
-    fn make_test_pixels(width: u32, height: u32) -> Vec<f32> {
-        let mut out = Vec::with_capacity((width * height) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                if (x + y) % 17 == 0 {
-                    out.push(f32::NAN);
-                } else {
-                    let v = -1.25 + (x as f32) * 0.03125 + (y as f32) * 0.125;
-                    out.push(v);
-                }
-            }
-        }
-        out
-    }
-
-    fn write_all_strips(spec: Float32GeoTiffSpec, pixels: &[f32]) -> Vec<u8> {
-        let mut writer =
-            Float32GeoTiffWriter::new(Cursor::new(Vec::new()), spec.clone()).expect("writer new");
-        let rps = spec.effective_rows_per_strip();
-        let w = spec.width as usize;
-        for strip_idx in 0..spec.strip_count() {
-            let rows = spec.rows_in_strip(strip_idx).expect("rows") as usize;
-            let start_row = (strip_idx * rps) as usize;
-            let slice = &pixels[start_row * w..(start_row + rows) * w];
-            writer.write_strip(slice).expect("write strip");
-        }
-        writer.finish().expect("finish").into_inner()
-    }
-
-    fn assert_pixels_equal(actual: &[f32], expected: &[f32]) {
-        assert_eq!(actual.len(), expected.len());
-        for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
-            if b.is_nan() {
-                assert!(a.is_nan(), "pixel {i}: expected NaN, got {a}");
-            } else {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "pixel {i}: exact IEEE-754 mismatch ({a} vs {b})"
-                );
-            }
-        }
-    }
-
-    fn read_via_tiff_source(bytes: &[u8]) -> (TiffSource, Vec<f32>) {
-        let src: Arc<dyn veldmap_core::io::ByteSource> =
-            Arc::new(MemoryByteSource::new(bytes.to_vec().into()));
-        let budget = MemoryBudget::for_host_ram(1024 * 1024 * 1024);
-        let cancel = CancelToken::new();
-        let tiff = TiffSource::open(
-            src,
-            SourceFingerprint::from_digest([7u8; 32]),
-            &budget,
-            &cancel,
-        )
-        .expect("TiffSource::open");
-        let desc = tiff.description();
-        let sci_band = desc
-            .bands
-            .iter()
-            .find(|b| b.pixel_format == veldmap_core::tile::PixelFormat::R32Float)
-            .expect("scientific R32Float band");
-        let spec = stream_spec_for_band(sci_band.band_key, sci_band.pixel_format);
-        let chunk_cache = SharedChunkCache::new(64 * 1024 * 1024);
-        let tracker = DecodeBudgetTracker::new(64 * 1024 * 1024);
-        let ctx = DecodeContext::new(&chunk_cache, &tracker, &budget, &cancel);
-        let plan = tiff
-            .plan_region_chunks(spec, PixelRect::new(0, 0, desc.width, desc.height))
-            .expect("plan_region_chunks");
-        let mut out = vec![0.0_f32; (desc.width * desc.height) as usize];
-        for entry in plan {
-            let chunk = tiff
-                .read_region_chunk(spec, entry.chunk_index, ChunkCachePolicy::ReadOnly, &ctx)
-                .expect("read_region_chunk");
-            let RegionChunkValues::ScalarF64(vals) = chunk.values else {
-                panic!("expected ScalarF64 chunk");
-            };
-            for row in 0..chunk.rect.height {
-                let dst_y = (chunk.rect.y0 + row) as usize;
-                let dst_x = chunk.rect.x0 as usize;
-                let rw = chunk.rect.width as usize;
-                let src_row = &vals[(row as usize) * rw..(row as usize + 1) * rw];
-                for (dx, &v) in src_row.iter().enumerate() {
-                    out[dst_y * (desc.width as usize) + dst_x + dx] = v as f32;
-                }
-            }
-        }
-        (tiff, out)
-    }
-
-    fn read_via_external_tiff_crate_uncompressed(bytes: &[u8]) -> Vec<f32> {
-        let mut decoder = Decoder::new(Cursor::new(bytes)).expect("tiff::Decoder::new");
-        let res = decoder.read_image().expect("tiff::Decoder::read_image");
-        match res {
-            DecodingResult::F32(v) => v,
-            other => panic!("expected DecodingResult::F32, got {other:?}"),
-        }
-    }
-
-    fn verify_ifd_via_external_tiff_crate(
-        bytes: &[u8],
-        expected_w: u32,
-        expected_h: u32,
-        expected_compression: u16,
-        expected_predictor: Option<u16>,
-    ) {
-        let mut decoder = Decoder::new(Cursor::new(bytes)).expect("tiff::Decoder::new");
-        assert_eq!(
-            decoder.dimensions().expect("dimensions"),
-            (expected_w, expected_h)
-        );
-        let comp = decoder
-            .get_tag_u32(tiff::tags::Tag::Compression)
-            .expect("Compression tag");
-        assert_eq!(comp, u32::from(expected_compression));
-        let sf = decoder
-            .get_tag_u32(tiff::tags::Tag::SampleFormat)
-            .expect("SampleFormat tag");
-        assert_eq!(sf, u32::from(SAMPLE_FORMAT_IEEE_FP));
-        if let Some(pred) = expected_predictor {
-            let actual_pred = decoder
-                .get_tag_u32(tiff::tags::Tag::Predictor)
-                .expect("Predictor tag");
-            assert_eq!(actual_pred, u32::from(pred));
-        }
-        // Verify GeoKeyDirectoryTag (34735) is readable by external TIFF parser.
-        let geokeys = decoder
-            .get_tag_u32_vec(tiff::tags::Tag::Unknown(TAG_GEO_KEY_DIRECTORY))
-            .expect("GeoKeyDirectoryTag");
-        assert!(geokeys.len() >= 8 && geokeys[0] == 1 && geokeys[1] == 1);
-    }
-
-    #[test]
-    fn round_trip_deflate_predictor3_utm_via_both_decoders() {
-        let width = 37;
-        let height = 29;
-        let pixels = make_test_pixels(width, height);
-        let affine = [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0];
-        let spec = Float32GeoTiffSpec {
-            width,
-            height,
-            rows_per_strip: 8,
-            compression: GeoTiffCompression::Deflate,
-            use_predictor3: true,
-            raster_type: GeoTiffRasterType::PixelIsArea,
-            pixel_affine: affine,
-            crs: ExportCrs::ProjectedEpsg {
-                code: 32637,
-                label: "EPSG:32637".to_string(),
-                wkt: None,
-            },
-            nodata: Some(f32::NAN),
-            units: Some("index".to_string()),
-            description: Some("NDVI".to_string()),
-        };
-
-        let bytes = write_all_strips(spec, &pixels);
-        let (source, our_pixels) = read_via_tiff_source(&bytes);
-        assert_pixels_equal(&our_pixels, &pixels);
-        let desc = source.description();
-        let sci_band = desc
-            .bands
-            .iter()
-            .find(|b| b.pixel_format == veldmap_core::tile::PixelFormat::R32Float)
-            .expect("R32Float band");
-        assert_eq!(sci_band.name.as_deref(), Some("NDVI"));
-        assert_eq!(sci_band.units.as_deref(), Some("index"));
-        assert!(sci_band.nodata.is_some_and(f64::is_nan));
-
-        let frame = frame_from_description(desc).expect("frame_from_description");
-        let FrameExportGeoref::Affine {
-            crs,
-            pixel_affine: recovered_affine,
-        } = frame.export_georef(width, height)
-        else {
-            panic!("expected Affine georef");
-        };
-        assert!(matches!(crs, ExportCrs::ProjectedEpsg { code: 32637, .. }));
-        for (a, b) in recovered_affine.iter().zip(affine.iter()) {
-            assert!((a - b).abs() < 1e-9, "affine mismatch: {a} vs {b}");
-        }
-
-        // Independent IFD & tag verification via dev-dependency `tiff` crate.
-        verify_ifd_via_external_tiff_crate(
-            &bytes,
-            width,
-            height,
-            COMPRESSION_DEFLATE,
-            Some(PREDICTOR_FLOATING_POINT),
-        );
-    }
-
-    #[test]
-    fn round_trip_zstd_and_uncompressed_modes() {
-        let width = 23;
-        let height = 19;
-        let pixels = make_test_pixels(width, height);
-        for (compression, use_predictor3) in [
-            (GeoTiffCompression::Zstd, true),
-            (GeoTiffCompression::None, false),
-            (GeoTiffCompression::Deflate, false),
-        ] {
-            let spec = Float32GeoTiffSpec {
-                width,
-                height,
-                rows_per_strip: 7,
-                compression,
-                use_predictor3,
-                raster_type: GeoTiffRasterType::PixelIsArea,
-                pixel_affine: [100.0, 0.0, 4_000_000.0, 0.0, -100.0, 6_000_000.0],
-                crs: ExportCrs::ProjectedEpsg {
-                    code: 3857,
-                    label: "EPSG:3857".to_string(),
-                    wkt: None,
-                },
-                nodata: Some(-9999.0),
-                units: None,
-                description: None,
-            };
-            let bytes = write_all_strips(spec, &pixels);
-            let (source, our_pixels) = read_via_tiff_source(&bytes);
-            assert_pixels_equal(&our_pixels, &pixels);
-            let sci_band = source
-                .description()
-                .bands
-                .iter()
-                .find(|b| b.pixel_format == veldmap_core::tile::PixelFormat::R32Float)
-                .expect("R32Float band");
-            assert_eq!(sci_band.nodata, Some(-9999.0));
-            // External `tiff` crate parses IFD tags for all codecs and decodes
-            // uncompressed Float32 strips bit-identically (workspace `tiff`
-            // has `default-features = false`, so Deflate/ZSTD pixel decode is
-            // verified by `TiffSource` above).
-            verify_ifd_via_external_tiff_crate(
-                &bytes,
-                width,
-                height,
-                compression.tiff_code(),
-                (use_predictor3 && !matches!(compression, GeoTiffCompression::None))
-                    .then_some(PREDICTOR_FLOATING_POINT),
-            );
-            if matches!(compression, GeoTiffCompression::None) {
-                let ext_pixels = read_via_external_tiff_crate_uncompressed(&bytes);
-                assert_pixels_equal(&ext_pixels, &pixels);
-            }
-        }
-    }
-
-    #[test]
-    fn round_trip_rotated_affine_and_pixel_is_point() {
-        let width = 16;
-        let height = 12;
-        let pixels = make_test_pixels(width, height);
-        // Rotated 30-degree affine in UTM 37N.
-        let cos30 = 30.0_f64.to_radians().cos();
-        let sin30 = 30.0_f64.to_radians().sin();
-        let affine = [
-            10.0 * cos30,
-            -10.0 * sin30,
-            450_000.0,
-            10.0 * sin30,
-            -10.0 * cos30,
-            5_100_000.0,
-        ];
-        for raster_type in [
-            GeoTiffRasterType::PixelIsArea,
-            GeoTiffRasterType::PixelIsPoint,
-        ] {
-            let spec = Float32GeoTiffSpec {
-                width,
-                height,
-                rows_per_strip: 6,
-                compression: GeoTiffCompression::Deflate,
-                use_predictor3: true,
-                raster_type,
-                pixel_affine: affine,
-                crs: ExportCrs::ProjectedEpsg {
-                    code: 32637,
-                    label: "EPSG:32637".to_string(),
-                    wkt: None,
-                },
-                nodata: Some(f32::NAN),
-                units: None,
-                description: None,
-            };
-            let bytes = write_all_strips(spec, &pixels);
-            let (source, our_pixels) = read_via_tiff_source(&bytes);
-            assert_pixels_equal(&our_pixels, &pixels);
-            let frame = frame_from_description(source.description()).expect("frame");
-            let FrameExportGeoref::Affine {
-                pixel_affine: recovered,
-                ..
-            } = frame.export_georef(width, height)
-            else {
-                panic!("expected Affine");
-            };
-            for (a, b) in recovered.iter().zip(affine.iter()) {
-                assert!(
-                    (a - b).abs() < 1e-8,
-                    "{raster_type:?} rotated affine mismatch: {a} vs {b}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn round_trip_msk61_pseudo_epsg_never_truncates_to_u16() {
-        // MSK-61 Zone 1 has regional pseudo-EPSG 6336101 (> u16::MAX).
-        let crs_spec = CrsSpec::from_epsg(6_336_101).expect("MSK-61 zone 1");
-        let affine = [5.0, 0.0, 1_320_000.0, 0.0, -5.0, 480_000.0];
-        let orig_frame = Frame::from_crs_pixel_affine(&crs_spec, affine, 16, 16).expect("frame");
-        let FrameExportGeoref::Affine {
-            crs: export_crs,
-            pixel_affine,
-        } = orig_frame.export_georef(16, 16)
-        else {
-            panic!("expected Affine");
-        };
-        assert!(
-            matches!(export_crs, ExportCrs::ProjectedTransverseMercator { .. }),
-            "MSK-61 must emit ProjectedTransverseMercator, got {export_crs:?}"
-        );
-        assert!(
-            export_crs.companion_wkt().is_some(),
-            "MSK-61 must provide companion .prj WKT"
-        );
-
-        let pixels = make_test_pixels(16, 16);
-        let bytes = write_all_strips(
-            Float32GeoTiffSpec {
-                width: 16,
-                height: 16,
-                rows_per_strip: 8,
-                compression: GeoTiffCompression::Deflate,
-                use_predictor3: true,
-                raster_type: GeoTiffRasterType::PixelIsArea,
-                pixel_affine,
-                crs: export_crs,
-                nodata: Some(f32::NAN),
-                units: None,
-                description: None,
-            },
-            &pixels,
-        );
-
-        // Re-open without any sidecar .prj: embedded user-defined TM GeoKeys
-        // must reproduce identical WGS84 coordinates to sub-millimetre accuracy.
-        let (source, _) = read_via_tiff_source(&bytes);
-        let reopened = frame_from_description(source.description()).expect("reopened frame");
-        for &(fx, fy) in &[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0), (0.25, 0.75)] {
-            let (lat0, lon0) = orig_frame.geodetic(fx, fy);
-            let (lat1, lon1) = reopened.geodetic(fx, fy);
-            assert!(
-                (lat0 - lat1).abs() < 1e-8 && (lon0 - lon1).abs() < 1e-8,
-                "MSK-61 round-trip drift at ({fx},{fy}): ({lat0},{lon0}) vs ({lat1},{lon1})"
-            );
-        }
-    }
-
-    #[test]
-    fn round_trip_geographic_wgs84_and_pulkovo42() {
-        let width = 12;
-        let height = 10;
-        let pixels = make_test_pixels(width, height);
-        let affine = [0.01, 0.0, 39.0, 0.0, -0.01, 47.5];
-
-        for (crs, expected_code) in [
-            (
-                ExportCrs::GeographicEpsg {
-                    code: 4326,
-                    datum: WGS84_DATUM,
-                    label: "EPSG:4326".to_string(),
-                    wkt: None,
-                },
-                Some(4326u16),
-            ),
-            (
-                ExportCrs::GeographicEpsg {
-                    code: 4284,
-                    datum: PULKOVO_1942,
-                    label: "EPSG:4284".to_string(),
-                    wkt: None,
-                },
-                Some(4284u16),
-            ),
-        ] {
-            let bytes = write_all_strips(
-                Float32GeoTiffSpec {
-                    width,
-                    height,
-                    rows_per_strip: 5,
-                    compression: GeoTiffCompression::Deflate,
-                    use_predictor3: true,
-                    raster_type: GeoTiffRasterType::PixelIsArea,
-                    pixel_affine: affine,
-                    crs,
-                    nodata: Some(f32::NAN),
-                    units: None,
-                    description: None,
-                },
-                &pixels,
-            );
-            let (source, our_pixels) = read_via_tiff_source(&bytes);
-            assert_pixels_equal(&our_pixels, &pixels);
-            let frame = frame_from_description(source.description()).expect("frame");
-            let FrameExportGeoref::Affine {
-                crs: recovered_crs,
-                pixel_affine: recovered_affine,
-            } = frame.export_georef(width, height)
-            else {
-                panic!("expected Affine");
-            };
-            match recovered_crs {
-                ExportCrs::GeographicEpsg { code, .. } => assert_eq!(Some(code), expected_code),
-                other => panic!("expected GeographicEpsg, got {other:?}"),
-            }
-            for (a, b) in recovered_affine.iter().zip(affine.iter()) {
-                assert!((a - b).abs() < 1e-9, "geo affine mismatch: {a} vs {b}");
-            }
-        }
-    }
-
-    #[test]
-    fn classic_tiff_u32_offset_overflow_rejected_cleanly() {
-        let spec = Float32GeoTiffSpec {
-            width: 16,
-            height: 16,
-            rows_per_strip: 8,
-            compression: GeoTiffCompression::None,
-            use_predictor3: false,
-            raster_type: GeoTiffRasterType::PixelIsArea,
-            pixel_affine: [1.0, 0.0, 0.0, 0.0, -1.0, 16.0],
-            crs: ExportCrs::ProjectedEpsg {
-                code: 3857,
-                label: "EPSG:3857".to_string(),
-                wkt: None,
-            },
-            nodata: Some(f32::NAN),
-            units: None,
-            description: None,
-        };
-        let mut writer = Float32GeoTiffWriter::new(Cursor::new(Vec::new()), spec)
-            .expect("writer")
-            .with_max_file_offset(256);
-        let strip = vec![1.0_f32; 16 * 8];
-        let err = writer
-            .write_strip(&strip)
-            .expect_err("must reject strip exceeding Classic TIFF u32 limit");
-        assert!(
-            matches!(err, RasterError::Encode(ref msg) if msg.contains("Classic TIFF")),
-            "unexpected error: {err:?}"
-        );
-    }
-}
+#[path = "writer_tests.rs"]
+mod tests;

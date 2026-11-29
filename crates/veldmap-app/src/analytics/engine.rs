@@ -18,28 +18,75 @@
 
 use std::sync::Arc;
 
-use veldmap_core::geo::{Frame, GeoJsonFeatureCollection, GeoPoint};
+use veldmap_core::geo::{
+    Frame, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, polygon_area_m2,
+    resolve_feature_ids,
+};
 use veldmap_core::sync::CancelToken;
 use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RegionChunkPlan};
 
 use crate::colormap::sentinel2_scl_class_name;
 use crate::layers::eval::{
     AnalyticsLayerTarget, AnalyticsTargetKind, DecodedBandWindow, EvalPixelOutcome,
-    MAX_REF_BATCH_DECODED_BYTES, ScalarEvalSpec, SclMaskConfig, decode_band_rect_batched,
-    decode_band_rects_batched, eval_scalar_from_samples, map_ref_pixel_to_band,
-    map_ref_rect_to_band_rect, open_timeline_epoch_for_eval, partition_ref_batches,
-    prefetch_band_batch_with_retry, read_region_chunk_with_retry, safe_remote_batch_cap_bytes,
+    MAX_REF_BATCH_DECODED_BYTES, ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig,
+    decode_band_rect_batched, decode_band_rects_batched, eval_scalar_from_samples,
+    map_ref_pixel_to_band, map_ref_rect_to_band_rect, open_timeline_epoch_for_eval,
+    partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
+    safe_remote_batch_cap_bytes,
 };
 
 use super::csv::normalize_iso8601_utc;
-use super::polygon_raster::{
-    ProjectedAoiPolygon, extract_aoi_polygons, project_aoi_polygon_to_grid,
-};
 use super::stats::ZonalAccumulator;
 use super::types::{
     AnalyticsProgress, AoiPolygonInfo, EpochRowStatus, PixelEpochPoint, PixelSeriesResult,
     PolygonEpochRow, PolygonZonalStats, WeightMode, ZonalEpochInfo, ZonalSeriesResult,
 };
+
+/// One AOI feature projected onto the canonical reference raster grid.
+struct ProjectedAoiPolygon {
+    polygon_index: usize,
+    bounds: PixelRect,
+    mask: ProjectedPolygonMask,
+}
+
+impl ProjectedAoiPolygon {
+    fn for_each_covered_pixel(&self, chunk_rect: PixelRect, visit: impl FnMut(u32, u32)) {
+        self.mask.for_each_covered_pixel(chunk_rect, visit);
+    }
+}
+
+/// Extract all polygon / multi-polygon features from `collection` with
+/// deterministic RFC 7946 `Feature.id` / numeric `properties.id` / index
+/// fallback identifiers and exact Karney WGS84 geodesic areas.
+fn extract_aoi_polygons(collection: &GeoJsonFeatureCollection) -> Vec<AoiPolygonInfo> {
+    let resolved_ids = resolve_feature_ids(&collection.features);
+    let mut out = Vec::new();
+    for (idx, feature) in collection.features.iter().enumerate() {
+        let area_m2 = match &feature.geometry {
+            GeoJsonGeometry::Polygon(p) => polygon_area_m2(p),
+            GeoJsonGeometry::MultiPolygon(ps) => ps.iter().map(polygon_area_m2).sum(),
+            _ => continue,
+        };
+        let id = resolved_ids
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("feature_{idx}"));
+        let name = feature
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| id.clone(), str::to_owned);
+        out.push(AoiPolygonInfo {
+            polygon_index: out.len(),
+            id,
+            name,
+            area_m2,
+            geometry: feature.geometry.clone(),
+        });
+    }
+    out
+}
 
 /// Upper guardrail on summed clipped AOI bounding-box pixels per epoch so
 /// accidental continental AOIs at 10 m GSD fail fast with an actionable notice
@@ -362,14 +409,21 @@ fn scan_zonal_epoch(
     let mut bbox_px_sum = 0u64;
 
     for poly in polygons {
-        if let Some(p) = project_aoi_polygon_to_grid(poly, &ref_frame, ref_w, ref_h) {
-            let area_px = u64::from(p.bounds.width).saturating_mul(u64::from(p.bounds.height));
+        if let Some(mask) =
+            ProjectedPolygonMask::from_geometry(&poly.geometry, &ref_frame, ref_w, ref_h)
+        {
+            let bounds = mask.bounds;
+            let area_px = u64::from(bounds.width).saturating_mul(u64::from(bounds.height));
             bbox_px_sum = bbox_px_sum.saturating_add(area_px);
-            union_x0 = union_x0.min(p.bounds.x0);
-            union_y0 = union_y0.min(p.bounds.y0);
-            union_x1 = union_x1.max(p.bounds.x1());
-            union_y1 = union_y1.max(p.bounds.y1());
-            projected.push(p);
+            union_x0 = union_x0.min(bounds.x0);
+            union_y0 = union_y0.min(bounds.y0);
+            union_x1 = union_x1.max(bounds.x1());
+            union_y1 = union_y1.max(bounds.y1());
+            projected.push(ProjectedAoiPolygon {
+                polygon_index: poly.polygon_index,
+                bounds,
+                mask,
+            });
         }
     }
 

@@ -278,14 +278,25 @@ impl TimelineLayerData {
             if let Some(TimelineEpochContent::Single { asset, style }) = epoch.ready_content_mut() {
                 if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
                     let sanitized = nodata.sanitized();
-                    if let Ok(Some(old)) = asset.set_nodata_override(sanitized) {
-                        superseded.push(old);
-                        style.set_nodata_override(sanitized);
-                        style.scientific_mut().reset_stats();
-                        changed = true;
-                    } else if style.set_nodata_override(sanitized) {
-                        style.scientific_mut().reset_stats();
-                        changed = true;
+                    match asset.set_nodata_override(sanitized) {
+                        Ok(Some(old)) => {
+                            superseded.push(old);
+                            style.set_nodata_override(sanitized);
+                            style.scientific_mut().reset_stats();
+                            changed = true;
+                        }
+                        Ok(None) => {
+                            if style.set_nodata_override(sanitized) {
+                                style.scientific_mut().reset_stats();
+                                changed = true;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed to apply NoData override to timeline epoch asset"
+                            );
+                        }
                     }
                 } else {
                     changed |= style.apply_edit(edit);
@@ -294,7 +305,7 @@ impl TimelineLayerData {
         }
         if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
             let sanitized = nodata.sanitized();
-            if !changed {
+            if !changed && self.any_ready_content().is_none() {
                 let cur = self
                     .single_style
                     .as_ref()

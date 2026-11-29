@@ -211,7 +211,7 @@ impl OverlayManager {
         id: LayerId,
     ) -> Result<OverlayMutation, String> {
         let cancel = self.workspace_cancel.child_token();
-        let (mut request, prep, old_stream) = {
+        let (mut request, prep, old_stream, old_spec) = {
             let Some(layer) = self.stack.get_mut(id) else {
                 return Err("layer no longer exists".to_owned());
             };
@@ -220,6 +220,7 @@ impl OverlayManager {
             };
             let local_path = local_path.to_path_buf();
             let old_stream = asset.meta().stream_key();
+            let old_spec = asset.meta().spec;
             let crs_override_epoch = asset.geo().crs_override_epoch();
             let old_fingerprint_hex = asset.fingerprint_hex().to_owned();
             let crs_override = asset.geo().crs_override().cloned();
@@ -237,11 +238,12 @@ impl OverlayManager {
                 crs_override,
                 cancel,
             };
-            (request, prep, old_stream)
+            (request, prep, old_stream, old_spec)
         };
         if let Some(prev) = prep.old_cancel {
             prev.cancel();
         }
+        self.click_inspect.clear();
 
         let unshared = self.stack.count_sharing_source(prep.old_source) <= 1;
         request.clear_old_disk_cache = unshared;
@@ -251,11 +253,14 @@ impl OverlayManager {
         // `clear_source` so no pre-reload tile can poison SQLite, while
         // preserving sibling layers that share `old_source`.
         let mut purge_sources = Vec::new();
+        let mut prune_streams = Vec::new();
         self.release_sources_and_streams(
             &[prep.old_source],
             &[old_stream],
+            &[(prep.old_source, old_spec)],
             Some(1),
             &mut purge_sources,
+            &mut prune_streams,
         );
 
         if !self.io_worker.send(OverlayIoCmd::Reload(request)) {
@@ -270,7 +275,7 @@ impl OverlayManager {
             changed: true,
             topology_changed: true,
             purge_sources,
-            ..OverlayMutation::default()
+            prune_streams,
         })
     }
 
@@ -522,7 +527,7 @@ impl OverlayManager {
             path,
             outcome,
         } = reloaded;
-        let (old_src, new_src, old_stream) = {
+        let (old_src, new_src, old_stream, old_spec) = {
             let Some(slot) = self.stack.get_mut(id) else {
                 return;
             };
@@ -535,7 +540,7 @@ impl OverlayManager {
                     // If `override_layer_crs` ran while this reload was in flight,
                     // re-bind the reloaded source against the live `crs_override`
                     // so it never silently reverts.
-                    let (live_epoch, live_override, old_stream) = {
+                    let (live_epoch, live_override, old_stream, old_spec) = {
                         let Some(asset) = slot.single_asset() else {
                             return;
                         };
@@ -543,6 +548,7 @@ impl OverlayManager {
                             asset.geo().crs_override_epoch(),
                             asset.geo().crs_override().cloned(),
                             asset.meta().stream_key(),
+                            asset.meta().spec,
                         )
                     };
                     if live_epoch != crs_override_epoch {
@@ -567,7 +573,7 @@ impl OverlayManager {
                     let Some(old_src) = slot.replace_reloaded(path, source, frame, relaid) else {
                         return;
                     };
-                    (old_src, new_src, old_stream)
+                    (old_src, new_src, old_stream, old_spec)
                 }
                 Err(err) => {
                     slot.fail_reload(err.message.clone());
@@ -592,10 +598,13 @@ impl OverlayManager {
             self.release_sources_and_streams(
                 &[old_src],
                 &[old_stream],
+                &[(old_src, old_spec)],
                 Some(0),
                 &mut mutation.purge_sources,
+                &mut mutation.prune_streams,
             );
         }
+        self.click_inspect.clear();
         self.purge_source(new_src);
         mutation.purge_sources.push(new_src);
         mutation.changed = true;

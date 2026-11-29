@@ -37,7 +37,13 @@ fn fetch_base_chunk(
     ctx: &DecodeContext<'_>,
 ) -> Result<Option<Arc<DecodedChunk>>, RasterError> {
     if view.access.byte_source.is_remote() {
-        let key = ChunkKey::from_spec(view.source_id, spec, 0, chunk_index);
+        let key = ChunkKey::from_spec(
+            view.source_id,
+            spec,
+            view.nodata_override.cache_key(),
+            0,
+            chunk_index,
+        );
         return Ok(ctx.chunk_cache.get_cached(&key));
     }
     let display_mapping = get_mapping()?;

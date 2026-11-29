@@ -13,6 +13,86 @@ pub struct FootprintBounds {
     pub radius_deg: f64,
 }
 
+impl FootprintBounds {
+    /// Great-circle angular separation in degrees between this bounding circle's
+    /// center and `(lat_deg, lon_deg)`.
+    pub fn separation_deg(&self, lat_deg: f64, lon_deg: f64) -> f64 {
+        geodesy::separation((self.lat, self.lon), (lat_deg, lon_deg))
+    }
+
+    /// Conservative spherical pre-filter testing whether `(lat_deg, lon_deg)` can
+    /// lie within `margin_m` metres of this bounding circle.
+    pub fn might_intersect_point_m(&self, lat_deg: f64, lon_deg: f64, margin_m: f64) -> bool {
+        if !lat_deg.is_finite()
+            || !lon_deg.is_finite()
+            || !self.radius_deg.is_finite()
+            || self.radius_deg >= 90.0
+        {
+            return true;
+        }
+        // Conservative lower bound on WGS84 metres/deg (equatorial meridional ~110.574 km/deg).
+        let margin_deg = margin_m.max(0.0) / 110_000.0 + 1e-4;
+        self.separation_deg(lat_deg, lon_deg) <= self.radius_deg + margin_deg
+    }
+
+    /// Conservative spherical pre-filter testing whether the geographic bounding
+    /// box `[south, north] × [west, east]` (with `east < west` wrapping across
+    /// the antimeridian) can intersect this bounding circle expanded by
+    /// `margin_deg`.
+    pub fn might_intersect_bbox_deg(
+        &self,
+        south: f64,
+        west: f64,
+        north: f64,
+        east: f64,
+        margin_deg: f64,
+    ) -> bool {
+        if !south.is_finite()
+            || !west.is_finite()
+            || !north.is_finite()
+            || !east.is_finite()
+            || !self.radius_deg.is_finite()
+            || self.radius_deg >= 90.0
+            || south > north
+        {
+            return true;
+        }
+        let span = if (east - west).abs() >= 360.0 - 1e-9 {
+            360.0
+        } else {
+            (east - west).rem_euclid(360.0)
+        };
+        let dlon_min = if span >= 360.0 - 1e-9 {
+            0.0
+        } else {
+            let rel = (self.lon - west).rem_euclid(360.0);
+            if rel <= span {
+                0.0
+            } else {
+                (rel - span).min(360.0 - rel)
+            }
+        };
+        let min_sep = if dlon_min == 0.0 {
+            let clamped_lat = self.lat.clamp(south, north);
+            (self.lat - clamped_lat).abs()
+        } else if dlon_min < 90.0 {
+            let opt_lat = if self.lat.abs() >= 89.999_9 {
+                self.lat.signum() * 90.0
+            } else {
+                (self.lat.to_radians().tan() / dlon_min.to_radians().cos())
+                    .atan()
+                    .to_degrees()
+            };
+            let clamped_lat = opt_lat.clamp(south, north);
+            geodesy::separation((self.lat, 0.0), (clamped_lat, dlon_min))
+        } else {
+            geodesy::separation((self.lat, 0.0), (south, dlon_min))
+                .min(geodesy::separation((self.lat, 0.0), (north, dlon_min)))
+        };
+        min_sep <= self.radius_deg + margin_deg.max(0.0)
+    }
+}
+
 /// Compute the spherical framing circle enclosing all `(lat, lon)` degree
 /// coordinates emitted by `visit` in two streaming passes with zero heap
 /// allocation, or `None` if empty.

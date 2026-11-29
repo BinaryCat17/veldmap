@@ -18,8 +18,21 @@ use std::thread;
 
 use veldmap_core::sync::{CancelToken, Wakeup};
 
-use crate::layers::{ScannedTimelineFile, scan_dated_raster_folder};
+use crate::export::{GeoTiffCompressionChoice, GeoTiffExportBounds};
+use crate::layers::{LayerId, ScannedTimelineFile, scan_dated_raster_folder};
 use crate::storage::project::ProjectFile;
+
+/// Frozen Float32 GeoTIFF export parameters captured when the user clicks
+/// `"Save GeoTIFF…"` so background workspace changes or camera panning while
+/// the native Save dialog is open never silently substitute another layer or
+/// viewport extent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingGeoTiffExport {
+    pub(super) layer_id: LayerId,
+    pub(super) bounds: GeoTiffExportBounds,
+    pub(super) compression: GeoTiffCompressionChoice,
+    pub(super) viewport_bbox: Option<[f64; 4]>,
+}
 
 /// Completed result from a background native file dialog or background project
 /// load.
@@ -48,7 +61,10 @@ pub(super) enum FileDialogEvent {
         result: Result<ProjectFile, String>,
     },
     PngExportPathPicked(PathBuf),
-    GeoTiffExportPathPicked(PathBuf),
+    GeoTiffExportPathPicked {
+        path: PathBuf,
+        request: PendingGeoTiffExport,
+    },
 }
 
 /// Normalize a user-picked save path to end with `.veldmap.json` without
@@ -425,10 +441,11 @@ impl DialogHost {
     }
 
     /// Spawn a non-blocking native save dialog selecting a destination `.tif`
-    /// path for Float32 GeoTIFF export.
+    /// path for Float32 GeoTIFF export, carrying the frozen export `request`.
     pub(super) fn spawn_pick_geotiff_export_path(
         &self,
         default_name: &str,
+        request: PendingGeoTiffExport,
         frame: &eframe::Frame,
     ) -> Result<(), DialogSpawnError> {
         self.run_exclusive_dialog("veldmap-export-geotiff-dialog", || {
@@ -441,7 +458,7 @@ impl DialogHost {
             async move {
                 let handle = fut.await?;
                 let path = normalize_geotiff_save_path(PathBuf::from(handle));
-                Some(FileDialogEvent::GeoTiffExportPathPicked(path))
+                Some(FileDialogEvent::GeoTiffExportPathPicked { path, request })
             }
         })
     }

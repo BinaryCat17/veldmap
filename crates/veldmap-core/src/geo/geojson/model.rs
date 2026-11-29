@@ -90,16 +90,6 @@ impl GeoJsonGeometry {
     }
 }
 
-fn unwind_lon_deg(anchor_lon: f64, lon: f64) -> f64 {
-    let mut d = (lon - anchor_lon) % 360.0;
-    if d > 180.0 {
-        d -= 360.0;
-    } else if d < -180.0 {
-        d += 360.0;
-    }
-    anchor_lon + d
-}
-
 fn point_in_geo_polygon(poly: &Polygon, pt: GeoPoint) -> bool {
     if !point_in_geo_ring(&poly.exterior.points, pt) {
         return false;
@@ -123,7 +113,7 @@ fn point_in_geo_ring(ring: &[GeoPoint], pt: GeoPoint) -> bool {
         let lon = if unwound.is_empty() {
             v.lon
         } else {
-            unwind_lon_deg(prev_lon, v.lon)
+            crate::geo::geodesy::unwind(prev_lon, v.lon)
         };
         prev_lon = lon;
         min_lon = min_lon.min(lon);
@@ -131,7 +121,7 @@ fn point_in_geo_ring(ring: &[GeoPoint], pt: GeoPoint) -> bool {
         unwound.push((v.lat, lon));
     }
     let mid_lon = 0.5 * (min_lon + max_lon);
-    let pt_lon = unwind_lon_deg(mid_lon, pt.lon);
+    let pt_lon = crate::geo::geodesy::unwind(mid_lon, pt.lon);
 
     let mut inside = false;
     for i in 0..n {
@@ -170,21 +160,41 @@ fn hit_test_polyline(line: &[GeoPoint], pt: GeoPoint, tol_sq: f64) -> bool {
         return ecef_dist_sq_m(pt, line[0]) <= tol_sq;
     }
     let p = geo_to_ecef(pt);
+    let p_len = p.length();
+    if p_len <= 0.0 {
+        return false;
+    }
+    let up = p / p_len;
     for seg in line.windows(2) {
         if !seg[0].is_finite() || !seg[1].is_finite() {
             continue;
         }
         let a = geo_to_ecef(seg[0]);
         let b = geo_to_ecef(seg[1]);
-        let ab = b - a;
-        let ab_len_sq = ab.length_squared();
-        let t = if ab_len_sq > 0.0 {
-            ((p - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let closest = a + ab * t;
-        if (p - closest).length_squared() <= tol_sq {
+        let ua = a.normalize_or_zero();
+        let ub = b.normalize_or_zero();
+        // Exact minor great-circle arc projection in the plane spanned by (ua, ub),
+        // avoiding subterranean ECEF chord sag on long segments while staying
+        // antipode-safe.
+        let n = ua.cross(ub);
+        let n_len_sq = n.length_squared();
+        if n_len_sq > 1e-24 {
+            let n_hat = n / n_len_sq.sqrt();
+            let ta = n_hat.cross(ua);
+            let tb = ub.cross(n_hat);
+            if up.dot(ta) > 0.0 && up.dot(tb) > 0.0 {
+                let q = up - n_hat * up.dot(n_hat);
+                let q_len_sq = q.length_squared();
+                if q_len_sq > 1e-24 {
+                    let closest_dir = q / q_len_sq.sqrt();
+                    if (closest_dir * p_len - p).length_squared() <= tol_sq {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+        }
+        if (p - a).length_squared() <= tol_sq || (p - b).length_squared() <= tol_sq {
             return true;
         }
     }

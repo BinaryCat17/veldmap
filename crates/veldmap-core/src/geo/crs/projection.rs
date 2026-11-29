@@ -292,8 +292,7 @@ impl Projection {
         match (self, other) {
             (Self::WebMercator, Self::WebMercator) => true,
             (Self::Transverse { system: a, .. }, Self::Transverse { system: b, .. }) => {
-                a.datum.ellipsoid == b.datum.ellipsoid
-                    && a.datum.to_towgs84() == b.datum.to_towgs84()
+                a.datum.same_datum(&b.datum)
                     && a.central_meridian_deg == b.central_meridian_deg
                     && a.origin_lat_deg == b.origin_lat_deg
                     && a.scale == b.scale
@@ -342,6 +341,14 @@ fn web_mercator_from_geodetic_strict(lat_deg: f64, lon_deg: f64) -> Option<(f64,
     }
     let (x, y) = web_mercator_xy_unchecked(lat_deg, lon_deg);
     (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KnownTm {
+    UtmNorth(u32),
+    UtmSouth(u32),
+    PulkovoGk(u32),
+    Msk61(u32),
 }
 
 /// Transverse cylindrical projection parameters.
@@ -457,14 +464,7 @@ impl System {
         }
     }
 
-    /// Return the standard GeoTIFF-compatible EPSG code (`<= u16::MAX`) for
-    /// this Transverse Mercator system if it matches WGS84 UTM North/South
-    /// (`32601..=32760`) or Pulkovo 1942 Gauss-Kruger (`28402..=28432`).
-    ///
-    /// Regional pseudo-EPSG codes `> u16::MAX` (such as MSK-61 `6336101..=6336103`)
-    /// intentionally return `None` so GeoTIFF export writes user-defined TM
-    /// GeoKeys (`ProjectedCSTypeGeoKey = 32767`) plus a `.prj` WKT sidecar.
-    pub fn standard_epsg(&self) -> Option<u16> {
+    fn classify(&self) -> Option<KnownTm> {
         if self.datum.is_wgs84()
             && self.origin_lat_deg == 0.0
             && (self.scale - 0.9996).abs() < 1e-12
@@ -475,14 +475,14 @@ impl System {
             let zone = zone_f.round() as u32;
             if UTM_ZONES.contains(&zone) && (zone_f - f64::from(zone)).abs() < 1e-9 {
                 if self.false_northing_m == 0.0 {
-                    return u16::try_from(UTM_NORTH_EPSG_BASE + zone).ok();
+                    return Some(KnownTm::UtmNorth(zone));
                 }
                 if (self.false_northing_m - UTM_FALSE_NORTHING_SOUTH).abs() < 1e-6 {
-                    return u16::try_from(UTM_SOUTH_EPSG_BASE + zone).ok();
+                    return Some(KnownTm::UtmSouth(zone));
                 }
             }
         }
-        if self.datum == PULKOVO_1942
+        if self.datum.same_datum(&PULKOVO_1942)
             && self.origin_lat_deg == 0.0
             && (self.scale - 1.0).abs() < 1e-12
             && (self.safe_unit_to_metres() - 1.0).abs() < 1e-12
@@ -494,10 +494,35 @@ impl System {
                 && (self.false_easting_m - (f64::from(zone) * 1_000_000.0 + 500_000.0)).abs() < 1e-3
                 && self.false_northing_m.abs() < 1e-3
             {
-                return u16::try_from(GK_PULKOVO_EPSG_BASE + zone).ok();
+                return Some(KnownTm::PulkovoGk(zone));
+            }
+            for zone in MSK61_ZONES {
+                if let Some(msk) = Self::msk61(zone)
+                    && (self.central_meridian_deg - msk.central_meridian_deg).abs() < 1e-8
+                    && (self.false_easting_m - msk.false_easting_m).abs() < 1e-3
+                    && (self.false_northing_m - msk.false_northing_m).abs() < 1e-3
+                {
+                    return Some(KnownTm::Msk61(zone));
+                }
             }
         }
         None
+    }
+
+    /// Return the standard GeoTIFF-compatible EPSG code (`<= u16::MAX`) for
+    /// this Transverse Mercator system if it matches WGS84 UTM North/South
+    /// (`32601..=32760`) or Pulkovo 1942 Gauss-Kruger (`28402..=28432`).
+    ///
+    /// Regional pseudo-EPSG codes `> u16::MAX` (such as MSK-61 `6336101..=6336103`)
+    /// intentionally return `None` so GeoTIFF export writes user-defined TM
+    /// GeoKeys (`ProjectedCSTypeGeoKey = 32767`) plus a `.prj` WKT sidecar.
+    pub fn standard_epsg(&self) -> Option<u16> {
+        match self.classify()? {
+            KnownTm::UtmNorth(zone) => u16::try_from(UTM_NORTH_EPSG_BASE + zone).ok(),
+            KnownTm::UtmSouth(zone) => u16::try_from(UTM_SOUTH_EPSG_BASE + zone).ok(),
+            KnownTm::PulkovoGk(zone) => u16::try_from(GK_PULKOVO_EPSG_BASE + zone).ok(),
+            KnownTm::Msk61(_) => None,
+        }
     }
 
     /// Format this Transverse Mercator system as standard OGC WKT1 (`PROJCS[...]`)
@@ -520,7 +545,7 @@ impl System {
         };
         let (geog_name, datum_name, sph_name) = if self.datum.is_wgs84() {
             ("WGS 84", "WGS_1984", "WGS 84")
-        } else if self.datum == PULKOVO_1942 {
+        } else if self.datum.same_datum(&PULKOVO_1942) {
             ("Pulkovo 1942", "Pulkovo_1942", "Krassowsky 1940")
         } else {
             ("User Geographic", "User_Datum", "User_Ellipsoid")
@@ -552,54 +577,23 @@ impl System {
 
     /// Human-readable description of this Transverse Mercator system.
     pub(super) fn label(&self) -> String {
-        if self.datum.is_wgs84()
-            && self.origin_lat_deg == 0.0
-            && (self.scale - 0.9996).abs() < 1e-12
-            && (self.false_easting_m - UTM_FALSE_EASTING).abs() < 1e-6
-            && (self.safe_unit_to_metres() - 1.0).abs() < 1e-12
-        {
-            let zone_f = (self.central_meridian_deg + 183.0) / 6.0;
-            let zone = zone_f.round() as u32;
-            if UTM_ZONES.contains(&zone) && (zone_f - f64::from(zone)).abs() < 1e-9 {
-                if self.false_northing_m == 0.0 {
-                    return format!("EPSG:{} (UTM {zone}N)", UTM_NORTH_EPSG_BASE + zone);
-                }
-                if (self.false_northing_m - UTM_FALSE_NORTHING_SOUTH).abs() < 1e-6 {
-                    return format!("EPSG:{} (UTM {zone}S)", UTM_SOUTH_EPSG_BASE + zone);
-                }
+        match self.classify() {
+            Some(KnownTm::UtmNorth(zone)) => {
+                format!("EPSG:{} (UTM {zone}N)", UTM_NORTH_EPSG_BASE + zone)
             }
+            Some(KnownTm::UtmSouth(zone)) => {
+                format!("EPSG:{} (UTM {zone}S)", UTM_SOUTH_EPSG_BASE + zone)
+            }
+            Some(KnownTm::PulkovoGk(zone)) => format!(
+                "EPSG:{} (Pulkovo 1942 / GK zone {zone})",
+                GK_PULKOVO_EPSG_BASE + zone
+            ),
+            Some(KnownTm::Msk61(zone)) => format!("MSK-61 / Pulkovo 1942 zone {zone}"),
+            None => format!(
+                "Transverse Mercator (lon0={:.3} deg, lat0={:.3} deg, k={:.4})",
+                self.central_meridian_deg, self.origin_lat_deg, self.scale
+            ),
         }
-        if self.datum == PULKOVO_1942
-            && self.origin_lat_deg == 0.0
-            && (self.scale - 1.0).abs() < 1e-12
-            && (self.safe_unit_to_metres() - 1.0).abs() < 1e-12
-        {
-            let zone_f = (self.central_meridian_deg + 3.0) / 6.0;
-            let zone = zone_f.round() as u32;
-            if GK_PULKOVO_ZONES.contains(&zone)
-                && (zone_f - f64::from(zone)).abs() < 1e-9
-                && (self.false_easting_m - (f64::from(zone) * 1_000_000.0 + 500_000.0)).abs() < 1e-3
-                && self.false_northing_m.abs() < 1e-3
-            {
-                return format!(
-                    "EPSG:{} (Pulkovo 1942 / GK zone {zone})",
-                    GK_PULKOVO_EPSG_BASE + zone
-                );
-            }
-            for zone in MSK61_ZONES {
-                if let Some(msk) = Self::msk61(zone)
-                    && (self.central_meridian_deg - msk.central_meridian_deg).abs() < 1e-8
-                    && (self.false_easting_m - msk.false_easting_m).abs() < 1e-3
-                    && (self.false_northing_m - msk.false_northing_m).abs() < 1e-3
-                {
-                    return format!("MSK-61 / Pulkovo 1942 zone {zone}");
-                }
-            }
-        }
-        format!(
-            "Transverse Mercator (lon0={:.3} deg, lat0={:.3} deg, k={:.4})",
-            self.central_meridian_deg, self.origin_lat_deg, self.scale
-        )
     }
 
     /// Convert WGS84 `(lat_deg, lon_deg)` to projected `(easting, northing)`

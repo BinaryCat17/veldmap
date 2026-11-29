@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::geo::{
     CrsSpec, Frame, FrameExportGeoref, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
-    GeoPoint, Polygon, Projection, Ring, Tie, TieGrid, WGS84_DATUM,
+    GeoPoint, Polygon, Projection, Ring, Tie, TieGrid,
 };
 use veldmap_core::io::testing::MemoryByteSource;
 use veldmap_core::sync::{CancelToken, Wakeup};
@@ -204,9 +204,7 @@ fn write_f32_epsg4326(path: &Path, w: u32, h: u32, affine: [f64; 6], value: f32)
             pixel_affine: affine,
             crs: ExportCrs::GeographicEpsg {
                 code: 4326,
-                datum: WGS84_DATUM,
                 label: "EPSG:4326".to_owned(),
-                wkt: None,
             },
             nodata: Some(f32::NAN),
             units: None,
@@ -595,28 +593,123 @@ fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
     let prj_text = std::fs::read_to_string(&prj_path).expect("read .prj");
     assert!(prj_text.contains("Transverse_Mercator"));
 
+    // Mid-export cancellation on a multi-strip (>64-row) raster must abort
+    // inside `write_file_atomic_durable` and leave zero partial/temp files.
+    let multi_path = h.tmp_dir.join("multi_strip_src.tif");
+    write_tiled_f32_geotiff(&multi_path, 32, 140, 32, 10.0, None, None, |x, y| {
+        (x + y) as f32 * 0.5
+    })
+    .expect("write multi-strip tif");
+    let multi_id = h.open_local_sync(&multi_path);
+    let multi_target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(multi_id)
+        .expect("multi-strip snapshot");
+
+    // Verify full multi-strip (>64-row, 3 strips) export round-trips pixel-exact
+    // through `SlidingBandCache`.
+    let multi_out = h.tmp_dir.join("multi_strip_out.tif");
+    let multi_outcome = run_geotiff_export_job(
+        &multi_target,
+        &multi_out,
+        GeoTiffExportBounds::FullExtent,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        None,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("multi-strip export");
+    assert_eq!(multi_outcome.width, 32);
+    assert_eq!(multi_outcome.height, 140);
+    assert_eq!(multi_outcome.valid_pixels, 32 * 140);
+    let (_, multi_px) = read_exported_tif(&multi_out);
+    for y in 0..140u32 {
+        for x in 0..32u32 {
+            assert_eq!(
+                multi_px[(y * 32 + x) as usize],
+                (x + y) as f32 * 0.5,
+                "multi-strip mismatch at ({x},{y})"
+            );
+        }
+    }
+
+    // Now cancel mid-export on strip 1 (after strip 0 has already been written
+    // to the sibling temp file) and verify zero temp files or `.tif` remain.
     let cancel_dir = h.tmp_dir.join("cancel_check");
     std::fs::create_dir_all(&cancel_dir).expect("mkdir");
     let cancelled_out = cancel_dir.join("cancelled.tif");
-    let cancelled_token = CancelToken::new();
-    cancelled_token.cancel();
+    let cancel_mid = CancelToken::new();
+    let cancel_trigger = cancel_mid.clone();
     let err = run_geotiff_export_job(
-        &target,
+        &multi_target,
         &cancelled_out,
         GeoTiffExportBounds::FullExtent,
         GeoTiffCompressionChoice::DeflatePredictor3,
         None,
         None,
-        &cancelled_token,
-        |_| {},
+        &cancel_mid,
+        move |prog| {
+            if prog.completed_strips >= 1 {
+                cancel_trigger.cancel();
+            }
+        },
     )
-    .expect_err("cancelled export must return Err");
+    .expect_err("mid-export cancelled job must return Err");
     assert_eq!(err, "cancelled");
     assert!(!cancelled_out.exists());
     let leftover: Vec<_> = std::fs::read_dir(&cancel_dir).expect("read_dir").collect();
     assert!(
         leftover.is_empty(),
-        "cancelled export must leave zero temp files, found {leftover:?}"
+        "mid-export cancelled job must leave zero temp files, found {leftover:?}"
+    );
+}
+
+#[test]
+fn antipodal_viewport_returns_none_and_preview_reports_zero_size() {
+    let mut h = ExportHarness::new("antipodal_vp");
+    let tif_path = h.tmp_dir.join("utm37.tif");
+    write_tiled_f32_geotiff(&tif_path, 16, 16, 16, 10.0, None, None, |x, y| {
+        (x + y) as f32
+    })
+    .expect("write utm37 tif");
+    let id = h.open_local_sync(&tif_path);
+    let target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(id)
+        .expect("snapshot");
+
+    // UTM 37N sits around lon ~39 E, lat ~47 N; antipodal viewport around 141 W, 47 S
+    // must NOT clamp to Full Extent.
+    let antipodal_bbox = [-150.0, -52.0, -130.0, -42.0];
+    assert!(
+        viewport_bbox_to_pixel_rect(antipodal_bbox, target.frame(), 16, 16).is_none(),
+        "antipodal viewport must not intersect UTM raster"
+    );
+
+    let preview = preview_geotiff_export(
+        &target,
+        GeoTiffExportBounds::CurrentViewport,
+        None,
+        Some(antipodal_bbox),
+    );
+    assert!(preview.blocking_error.is_some());
+    assert_eq!(preview.output_width, 0);
+    assert_eq!(preview.output_height, 0);
+    assert!(!preview.can_export());
+
+    // Geographic raster at lon [170, 180] with opposite-hemisphere viewport [-15, +5]
+    // must also return None rather than Full Extent.
+    let geo_path = h.tmp_dir.join("east_pacific.tif");
+    write_f32_epsg4326(&geo_path, 10, 10, [1.0, 0.0, 170.0, 0.0, -1.0, 20.0], 1.0);
+    let geo_id = h.open_local_sync(&geo_path);
+    let geo_target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(geo_id)
+        .expect("geo snapshot");
+    assert!(
+        viewport_bbox_to_pixel_rect([-15.0, 10.0, 5.0, 20.0], geo_target.frame(), 10, 10).is_none(),
+        "opposite-hemisphere viewport must not falsely intersect east-Pacific geographic raster"
     );
 }
 

@@ -488,3 +488,38 @@ fn rfc7946_feature_id_numeric_properties_id_and_collision_free_resolution() {
         vec!["a", "a#3", "a#2"]
     );
 }
+
+#[test]
+fn point_in_geo_ring_handles_antimeridian_without_antipode_false_positive() {
+    let poly = GeoJsonGeometry::Polygon(Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(-5.0, 178.0),
+                GeoPoint::new(-5.0, -178.0),
+                GeoPoint::new(5.0, -178.0),
+                GeoPoint::new(5.0, 178.0),
+            ],
+        },
+        holes: Vec::new(),
+    });
+    assert!(poly.contains_point(GeoPoint::new(0.0, 179.0)));
+    assert!(poly.contains_point(GeoPoint::new(0.0, -179.0)));
+    assert!(
+        !poly.contains_point(GeoPoint::new(0.0, 0.0)),
+        "antipodal point at lon=0 must not falsely hit antimeridian polygon"
+    );
+    assert!(!poly.contains_point(GeoPoint::new(10.0, 179.0)));
+}
+
+#[test]
+fn polyline_hit_test_follows_surface_great_circle_on_long_segments() {
+    // 20-degree equatorial segment (~2,226 km) has ~96 km ECEF chord sag at
+    // its midpoint; clicking directly on the surface arc at (0, 5) or (0, 10)
+    // must hit within a tight 50 m tolerance, while off-track / antipode points miss.
+    let line = GeoJsonGeometry::LineString(vec![GeoPoint::new(0.0, 0.0), GeoPoint::new(0.0, 20.0)]);
+    assert!(line.hit_test(GeoPoint::new(0.0, 10.0), 50.0));
+    assert!(line.hit_test(GeoPoint::new(0.0, 5.0), 50.0));
+    assert!(!line.hit_test(GeoPoint::new(0.01, 10.0), 50.0));
+    assert!(!line.hit_test(GeoPoint::new(0.0, -170.0), 50.0));
+    assert!(!line.hit_test(GeoPoint::new(0.0, -0.01), 50.0));
+}

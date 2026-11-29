@@ -13,6 +13,7 @@ fn test_key(idx: u32) -> ChunkKey {
             0,
             1,
         ),
+        NodataOverrideKey::Source,
         0,
         idx,
     )
@@ -33,8 +34,13 @@ fn chunk_key_ignores_tile_gutter_so_relief_and_scientific_streams_share_chunks()
         1,
     );
     assert_eq!(
-        ChunkKey::from_spec(SourceId::new(7), sci, 0, 3),
-        ChunkKey::from_spec(SourceId::new(7), relief, 0, 3)
+        ChunkKey::from_spec(SourceId::new(7), sci, NodataOverrideKey::Source, 0, 3),
+        ChunkKey::from_spec(SourceId::new(7), relief, NodataOverrideKey::Source, 0, 3)
+    );
+    assert_ne!(
+        ChunkKey::from_spec(SourceId::new(7), sci, NodataOverrideKey::Source, 0, 3),
+        ChunkKey::from_spec(SourceId::new(7), sci, NodataOverrideKey::Disabled, 0, 3),
+        "distinct nodata overrides must never alias in SharedChunkCache"
     );
 }
 

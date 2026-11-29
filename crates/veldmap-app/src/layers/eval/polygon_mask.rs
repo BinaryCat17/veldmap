@@ -1,7 +1,7 @@
 //! Shared pixel-center hole-aware polygon scanline rasterizer projected onto
 //! a canonical raster `(Frame, width, height)` grid.
 //!
-//! Shared across `crate::analytics::polygon_raster` (zonal statistics) and
+//! Shared across `crate::analytics` (zonal statistics) and
 //! `crate::export::geotiff` (Active AOI GeoTIFF clipping) so both subsystems
 //! apply identical pixel-center inclusion and hole-subtraction rules with zero
 //! `export -> analytics` coupling.
@@ -300,4 +300,46 @@ fn project_ring_to_pixel_space(ring: &Ring, frame: &Frame, width: u32, height: u
         }
     }
     PixelRing { pts }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veldmap_core::geo::{GeoPoint, Projection};
+
+    #[test]
+    fn pixel_center_rasterizer_subtracts_interior_hole() {
+        // 10x10 UTM raster at 10 m/px: x in [500_000, 500_100], y in [5_000_000, 5_000_100].
+        let proj = Projection::from_epsg(32637).expect("UTM 37N");
+        let affine = [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_000_100.0];
+        let frame = Frame::from_pixel_affine(proj, affine, 10, 10).expect("valid frame");
+
+        let pt = |px: f64, py: f64| {
+            let (lat, lon) = frame.geodetic(px / 10.0, py / 10.0);
+            GeoPoint::new(lat, lon)
+        };
+        // Exterior covers pixels [1..9) x [1..9) = 64 pixels.
+        // Hole covers pixels [3..7) x [3..7) = 16 pixels.
+        // Expected net covered pixels = 48.
+        let exterior = Ring {
+            points: vec![pt(1.0, 1.0), pt(9.0, 1.0), pt(9.0, 9.0), pt(1.0, 9.0)],
+        };
+        let hole = Ring {
+            points: vec![pt(3.0, 3.0), pt(7.0, 3.0), pt(7.0, 7.0), pt(3.0, 7.0)],
+        };
+        let geom = GeoJsonGeometry::Polygon(Polygon {
+            exterior,
+            holes: vec![hole],
+        });
+        let mask = ProjectedPolygonMask::from_geometry(&geom, &frame, 10, 10).expect("intersects");
+
+        let mut covered = Vec::new();
+        mask.for_each_covered_pixel(PixelRect::new(0, 0, 10, 10), |px, py| {
+            covered.push((px, py));
+        });
+        assert_eq!(covered.len(), 48);
+        assert!(!covered.contains(&(4, 4)));
+        assert!(covered.contains(&(2, 2)));
+        assert!(covered.contains(&(8, 8)));
+    }
 }

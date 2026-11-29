@@ -85,6 +85,61 @@ fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(tmp, target)
 }
 
+/// RAII guard owning both the open temporary [`File`] handle and its path so
+/// Windows always closes the handle *before* removing the temp file on error
+/// or panic unwind.
+struct TempFileGuard {
+    parent: PathBuf,
+    file: Option<File>,
+    tmp_path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn create(path: &Path, private: bool) -> Result<Self, StorageError> {
+        let (parent, tmp_path, file) = create_unique_temp(path, private)?;
+        Ok(Self {
+            parent,
+            file: Some(file),
+            tmp_path: Some(tmp_path),
+        })
+    }
+
+    fn file_mut(&mut self) -> Result<&mut File, StorageError> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("temp file already closed")))
+    }
+
+    fn sync_and_commit(mut self, target: &Path) -> Result<(), StorageError> {
+        let file = self
+            .file
+            .take()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("temp file already closed")))?;
+        file.sync_all()?;
+        // Explicitly close the file handle before rename (Windows requirement).
+        drop(file);
+        let tmp_path = self
+            .tmp_path
+            .as_deref()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("temp path missing")))?;
+        rename_replace(tmp_path, target)?;
+        // Disarm cleanup only after the atomic rename succeeds.
+        self.tmp_path = None;
+        sync_parent_dir(&self.parent);
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        // Drop the file handle first so Windows permits removing the temp file.
+        drop(self.file.take());
+        if let Some(tmp_path) = self.tmp_path.take() {
+            let _ = fs::remove_file(tmp_path);
+        }
+    }
+}
+
 /// Atomically and durably write `bytes` to `path`.
 ///
 /// Writes to a unique sibling temporary file in the same directory, flushes
@@ -100,33 +155,24 @@ pub fn write_atomic_durable(path: &Path, bytes: &[u8]) -> Result<(), StorageErro
 ///
 /// Flushes via `sync_all()`, closes the handle synchronously **before**
 /// renaming (required on Windows), atomically renames over `path`, and
-/// removes the temporary file if `f` returns `Err` (including cancellation).
+/// removes the temporary file if `f` returns `Err` (including cancellation) or
+/// panics.
 pub fn write_file_atomic_durable<T, E, F>(path: &Path, f: F) -> Result<T, E>
 where
     E: From<StorageError>,
     F: FnOnce(&mut File) -> Result<T, E>,
 {
-    let (parent, tmp_path, mut file) = create_unique_temp(path, false)?;
-    let value = match f(&mut file) {
-        Ok(val) => val,
-        Err(err) => {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    };
-    if let Err(err) = file.sync_all() {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io(err).into());
-    }
-    // Explicitly close the file handle before rename (Windows requirement).
-    drop(file);
-    if let Err(err) = rename_replace(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io(err).into());
-    }
-    sync_parent_dir(&parent);
+    write_file_atomic_impl(path, false, f)
+}
+
+fn write_file_atomic_impl<T, E, F>(path: &Path, private: bool, f: F) -> Result<T, E>
+where
+    E: From<StorageError>,
+    F: FnOnce(&mut File) -> Result<T, E>,
+{
+    let mut guard = TempFileGuard::create(path, private)?;
+    let value = f(guard.file_mut()?)?;
+    guard.sync_and_commit(path)?;
     Ok(value)
 }
 
@@ -167,28 +213,9 @@ fn create_unique_temp(
 }
 
 fn write_atomic_impl(path: &Path, bytes: &[u8], private: bool) -> Result<(), StorageError> {
-    let (parent, tmp_path, mut file) = create_unique_temp(path, private)?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        // Explicitly close the file handle before rename (Windows requirement).
-        drop(file);
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io(err));
-    }
-
-    if let Err(err) = rename_replace(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io(err));
-    }
-
-    sync_parent_dir(&parent);
-    Ok(())
+    write_file_atomic_impl(path, private, |file| {
+        file.write_all(bytes).map_err(StorageError::Io)
+    })
 }
 
 fn write_json_impl<T: Serialize>(

@@ -1,15 +1,22 @@
-//! Background CPU pixel sampling jobs for single-raster, `BandMath`, and
-//! dual-epoch `TemporalDiff` cursor probes.
+//! Shared CPU pixel probe job definitions and hover-mode cache-only sampling
+//! for single-raster, `BandMath`, and dual-epoch `TemporalDiff` layers.
+//!
+//! Both passive hover (`CursorProber`) and on-click multi-layer probing
+//! (`ClickInspector`) share [`LayerProbeJob`] and [`eval_layer_probe_job`] so
+//! Band Math formulas, `SCL` masking, and dual-epoch delta rules stay strictly
+//! identical across hover and Click-to-Inspect.
 
 use std::sync::Arc;
 
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{NodataOverride, TileStreamSpec};
-use veldmap_raster::{BandSample, DecodeContext, DecodeJob, DecodeJobKey, RasterSource};
+use veldmap_net::HttpRangeSource;
+use veldmap_raster::{BandSample, DecodeJob, DecodeJobKey, RasterSource};
 
 use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, sentinel2_scl_class_name};
 
+use super::super::RemoteCogSourceSpec;
 use super::super::asset::RasterAsset;
 use super::super::band_math::{
     BandChannelSample, BandMathLayerData, BandMathReadout, is_scl_class_masked,
@@ -19,451 +26,148 @@ use super::super::eval::{
     EvalPixelOutcome, SclMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
 };
 use super::super::runtime::OverlayRuntime;
-use super::super::style::LayerStyle;
 use super::super::timeline::TimelineEpochContent;
 use super::resolve::{
     ProbeTarget, ResolvedProbe, ResolvedProbeTarget, asset_pixel_at, content_is_remote,
 };
 use super::{CursorProbeGuard, CursorReadoutValue, DiffEpochSample, TemporalDiffReadout};
 
-struct SingleProbeJobSpec {
-    source: Arc<dyn RasterSource>,
-    spec: TileStreamSpec,
-    nodata_override: NodataOverride,
-    is_scl_palette: bool,
-    pixel: (u32, u32),
-}
-
-fn sample_single_pixel(
-    rt: &OverlayRuntime,
-    job: SingleProbeJobSpec,
-    cancel: &CancelToken,
-    probe_guard: CursorProbeGuard,
-) {
-    let ctx = rt.decode_context_with_nodata(cancel, job.nodata_override);
-    match job
-        .source
-        .sample_band(job.spec, job.pixel.0, job.pixel.1, &ctx)
-    {
-        Ok(BandSample::Rgba(rgba)) => probe_guard.resolve(CursorReadoutValue::Rgba(rgba)),
-        Ok(BandSample::Scalar { raw, physical }) => {
-            probe_guard.resolve(CursorReadoutValue::Scalar { raw, physical })
-        }
-        Ok(BandSample::Categorical(class_id)) => {
-            probe_guard.resolve(CursorReadoutValue::Categorical {
-                class_id,
-                class_name: job
-                    .is_scl_palette
-                    .then(|| sentinel2_scl_class_name(class_id))
-                    .flatten(),
-            })
-        }
-        Ok(BandSample::Nodata) => probe_guard.resolve(CursorReadoutValue::Nodata),
-        Ok(BandSample::Unavailable) => probe_guard.resolve(CursorReadoutValue::Unavailable),
-        Err(err) if err.is_cancelled() => probe_guard.clear_transient(),
-        Err(_) => probe_guard.resolve(CursorReadoutValue::Unavailable),
-    }
-}
-
-struct BandMathBandProbeSpec {
-    label: String,
-    source: Arc<dyn RasterSource>,
-    spec: TileStreamSpec,
-    nodata_override: NodataOverride,
-    pixel: Option<(u32, u32)>,
-    /// For `SCL` masks whose TIFF/STAC metadata declares a maskable class ID
-    /// (`< 32`, e.g. `nodata = 0` = ESA "No Data"), preserve that class on
-    /// `BandSample::Nodata` so CPU cursor readouts match GPU `SCL` bitmasking.
-    nodata_class_lt_32: Option<u16>,
-}
-
-fn make_band_probe_spec(
-    asset: &RasterAsset,
-    lat_deg: f64,
-    lon_deg: f64,
-    is_scl: bool,
-) -> BandMathBandProbeSpec {
-    let spec = asset.meta().spec;
-    let nodata_class_lt_32 = is_scl
-        .then(|| scl_cpu_maskable_nodata_class(asset))
-        .flatten();
-    BandMathBandProbeSpec {
-        label: asset.label().to_owned(),
-        source: Arc::clone(asset.source()),
-        spec,
-        nodata_override: asset.nodata_override(),
-        pixel: asset_pixel_at(asset, lat_deg, lon_deg),
-        nodata_class_lt_32,
-    }
-}
-
-struct BandMathProbeJobSpec {
-    formula: BandMathFormula,
-    formula_label: String,
-    scl_mask_enabled: bool,
-    scl_mask_bits: u32,
-    bands: Vec<BandMathBandProbeSpec>,
-    scl: Option<BandMathBandProbeSpec>,
-}
-
-enum SampleStep<T> {
+pub(super) enum ProbeStep<T> {
     Ok(T),
     Cancelled,
 }
 
-fn sample_scalar_band(
-    b: &BandMathBandProbeSpec,
-    ctx: &DecodeContext<'_>,
-) -> SampleStep<BandChannelSample> {
-    let Some((px, py)) = b.pixel else {
-        return SampleStep::Ok(BandChannelSample::Nodata);
-    };
-    let band_ctx = DecodeContext {
-        nodata_override: b.nodata_override,
-        ..*ctx
-    };
-    match b.source.sample_band(b.spec, px, py, &band_ctx) {
-        Ok(BandSample::Scalar { physical, .. }) => {
-            SampleStep::Ok(BandChannelSample::Value(physical))
-        }
-        Ok(BandSample::Nodata) => SampleStep::Ok(BandChannelSample::Nodata),
-        Err(err) if err.is_cancelled() => SampleStep::Cancelled,
-        _ => SampleStep::Ok(BandChannelSample::Unavailable),
-    }
+#[derive(Clone)]
+pub(super) struct ProbeBandInput {
+    pub(super) label: String,
+    pub(super) source: Arc<dyn RasterSource>,
+    pub(super) spec: TileStreamSpec,
+    pub(super) nodata_override: NodataOverride,
+    pub(super) range: Option<HttpRangeSource>,
+    pub(super) refresh_remote: Option<RemoteCogSourceSpec>,
+    pub(super) pixel: Option<(u32, u32)>,
+    pub(super) scale_offset: (f64, f64),
+    /// For `SCL` masks whose TIFF/STAC metadata declares a maskable class ID
+    /// (`< 32`, e.g. `nodata = 0` = ESA "No Data"), preserve that class on
+    /// `BandSample::Nodata` so CPU cursor readouts match GPU `SCL` bitmasking.
+    pub(super) nodata_class_lt_32: Option<u16>,
 }
 
-struct SclSampleResult {
-    class: Option<u16>,
-    unavailable: bool,
-}
-
-fn sample_scl_mask(
-    scl: Option<&BandMathBandProbeSpec>,
-    ctx: &DecodeContext<'_>,
-) -> SampleStep<SclSampleResult> {
-    let Some(scl) = scl else {
-        return SampleStep::Ok(SclSampleResult {
-            class: None,
-            unavailable: false,
-        });
-    };
-    let Some((px, py)) = scl.pixel else {
-        return SampleStep::Ok(SclSampleResult {
-            class: None,
-            unavailable: false,
-        });
-    };
-    match scl.source.sample_band(scl.spec, px, py, ctx) {
-        Ok(BandSample::Categorical(c)) => SampleStep::Ok(SclSampleResult {
-            class: Some(c),
-            unavailable: false,
-        }),
-        Ok(BandSample::Nodata) => SampleStep::Ok(SclSampleResult {
-            class: scl.nodata_class_lt_32,
-            unavailable: false,
-        }),
-        Err(err) if err.is_cancelled() => SampleStep::Cancelled,
-        Ok(BandSample::Unavailable) | Err(_) => SampleStep::Ok(SclSampleResult {
-            class: None,
-            unavailable: true,
-        }),
-        _ => SampleStep::Ok(SclSampleResult {
-            class: None,
-            unavailable: false,
-        }),
-    }
-}
-
-fn sample_band_math_pixel(
-    rt: &OverlayRuntime,
-    spec: BandMathProbeJobSpec,
-    cancel: &CancelToken,
-    probe_guard: CursorProbeGuard,
-) {
-    let ctx = rt.decode_context(cancel);
-    let mut channels: Vec<(String, BandChannelSample)> = Vec::with_capacity(spec.bands.len());
-    let mut has_unavailable = false;
-
-    for b in &spec.bands {
-        let SampleStep::Ok(sample) = sample_scalar_band(b, &ctx) else {
-            probe_guard.clear_transient();
-            return;
+impl ProbeBandInput {
+    pub(super) fn from_asset(
+        asset: &RasterAsset,
+        pixel: Option<(u32, u32)>,
+        is_scl: bool,
+        capture_remote_refresh: bool,
+    ) -> Self {
+        let spec = asset.meta().spec;
+        let nodata_class_lt_32 = is_scl
+            .then(|| scl_cpu_maskable_nodata_class(asset))
+            .flatten();
+        let (range, refresh_remote) = if capture_remote_refresh {
+            (
+                asset.remote_range().cloned(),
+                asset.remote_meta().and_then(|m| m.to_refresh_remote_spec()),
+            )
+        } else {
+            (None, None)
         };
-        if matches!(sample, BandChannelSample::Unavailable) {
-            has_unavailable = true;
+        Self {
+            label: asset.label().to_owned(),
+            source: Arc::clone(asset.source()),
+            spec,
+            nodata_override: if is_scl {
+                NodataOverride::Source
+            } else {
+                asset.nodata_override()
+            },
+            range,
+            refresh_remote,
+            pixel,
+            scale_offset: asset.band_scale_offset(),
+            nodata_class_lt_32,
         }
-        channels.push((b.label.clone(), sample));
     }
-
-    // BandMath always samples SCL when present so the status bar can still display
-    // the ESA SCL class name even when cloud masking is toggled off.
-    let SampleStep::Ok(scl_res) = sample_scl_mask(spec.scl.as_ref(), &ctx) else {
-        probe_guard.clear_transient();
-        return;
-    };
-    let scl_class = scl_res.class;
-    if scl_res.unavailable && spec.scl_mask_enabled {
-        has_unavailable = true;
-    }
-
-    if channels
-        .iter()
-        .all(|(_, v)| matches!(v, BandChannelSample::Unavailable))
-        && scl_class.is_none()
-    {
-        probe_guard.resolve(CursorReadoutValue::Unavailable);
-        return;
-    }
-
-    let scl_masked = scl_class
-        .is_some_and(|c| is_scl_class_masked(spec.scl_mask_enabled, spec.scl_mask_bits, c));
-
-    let computed = if spec.formula.is_scalar() && channels.len() >= 2 {
-        match (channels[0].1.value(), channels[1].1.value()) {
-            (Some(a), Some(b)) => spec.formula.evaluate_scalar(a, b),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    probe_guard.resolve(CursorReadoutValue::BandMath(BandMathReadout {
-        formula_label: spec.formula_label,
-        is_scalar: spec.formula.is_scalar(),
-        computed,
-        channels,
-        scl_class,
-        scl_class_name: scl_class.and_then(sentinel2_scl_class_name),
-        scl_masked,
-        has_unavailable,
-    }))
 }
 
-struct DiffEpochProbeSpec {
-    formula: Option<BandMathFormula>,
-    scl_mask_enabled: bool,
-    scl_mask_bits: u32,
-    bands: Vec<BandMathBandProbeSpec>,
-    scl: Option<BandMathBandProbeSpec>,
+pub(super) struct DiffEpochProbeSpec {
+    pub(super) formula: Option<BandMathFormula>,
+    pub(super) scl_mask_enabled: bool,
+    pub(super) scl_mask_bits: u32,
+    pub(super) bands: Vec<ProbeBandInput>,
+    pub(super) scl: Option<ProbeBandInput>,
 }
 
-struct TemporalDiffProbeJobSpec {
-    formula_label: String,
-    label_a: String,
-    label_b: String,
-    epoch_a: DiffEpochProbeSpec,
-    epoch_b: DiffEpochProbeSpec,
+pub(super) enum LayerProbeJob {
+    Single {
+        input: ProbeBandInput,
+        is_scl_palette: bool,
+    },
+    BandMath {
+        formula: BandMathFormula,
+        formula_label: String,
+        scl_mask_enabled: bool,
+        scl_mask_bits: u32,
+        bands: Vec<ProbeBandInput>,
+        scl: Option<ProbeBandInput>,
+    },
+    TemporalDiff {
+        formula_label: String,
+        label_a: String,
+        label_b: String,
+        epoch_a: Box<DiffEpochProbeSpec>,
+        epoch_b: Box<DiffEpochProbeSpec>,
+    },
 }
 
-enum EpochScalarEval {
-    Sample(DiffEpochSample),
-    Cancelled,
-}
-
-fn eval_diff_epoch_scalar(
-    rt: &OverlayRuntime,
-    spec: &DiffEpochProbeSpec,
-    cancel: &CancelToken,
-) -> EpochScalarEval {
-    let ctx = rt.decode_context(cancel);
-    let mut vals: Vec<Option<f64>> = Vec::with_capacity(spec.bands.len());
-    let mut has_unavailable = false;
-    for b in &spec.bands {
-        let SampleStep::Ok(sample) = sample_scalar_band(b, &ctx) else {
-            return EpochScalarEval::Cancelled;
-        };
-        if matches!(sample, BandChannelSample::Unavailable) {
-            has_unavailable = true;
-        }
-        vals.push(sample.value());
-    }
-    let (scl_class, scl_unavailable) = if spec.scl_mask_enabled {
-        let SampleStep::Ok(scl_res) = sample_scl_mask(spec.scl.as_ref(), &ctx) else {
-            return EpochScalarEval::Cancelled;
-        };
-        (scl_res.class, scl_res.unavailable)
-    } else {
-        (None, false)
-    };
-    let scl_mask = SclMaskConfig {
-        enabled: spec.scl_mask_enabled,
-        mask_bits: spec.scl_mask_bits,
-    };
-    let outcome = eval_scalar_from_samples(
-        spec.formula,
-        &vals,
-        has_unavailable,
-        scl_class,
-        scl_unavailable,
-        scl_mask,
-    );
-    EpochScalarEval::Sample(match outcome {
-        EvalPixelOutcome::Value(v) => DiffEpochSample::Value(v),
-        EvalPixelOutcome::SclMasked(_) => DiffEpochSample::Masked,
-        EvalPixelOutcome::Unavailable => DiffEpochSample::Unavailable,
-        EvalPixelOutcome::Nodata => DiffEpochSample::Nodata,
-    })
-}
-
-fn sample_temporal_diff_pixel(
-    rt: &OverlayRuntime,
-    spec: TemporalDiffProbeJobSpec,
-    cancel: &CancelToken,
-    probe_guard: CursorProbeGuard,
-) {
-    let EpochScalarEval::Sample(sample_a) = eval_diff_epoch_scalar(rt, &spec.epoch_a, cancel)
-    else {
-        probe_guard.clear_transient();
-        return;
-    };
-    let EpochScalarEval::Sample(sample_b) = eval_diff_epoch_scalar(rt, &spec.epoch_b, cancel)
-    else {
-        probe_guard.clear_transient();
-        return;
-    };
-    let has_unavailable = matches!(sample_a, DiffEpochSample::Unavailable)
-        || matches!(sample_b, DiffEpochSample::Unavailable);
-    if matches!(sample_a, DiffEpochSample::Unavailable)
-        && matches!(sample_b, DiffEpochSample::Unavailable)
-    {
-        probe_guard.resolve(CursorReadoutValue::Unavailable);
-        return;
-    }
-    let to_outcome = |s: DiffEpochSample| match s {
-        DiffEpochSample::Value(v) => EvalPixelOutcome::Value(v),
-        DiffEpochSample::Masked => EvalPixelOutcome::SclMasked(None),
-        DiffEpochSample::Nodata => EvalPixelOutcome::Nodata,
-        DiffEpochSample::Unavailable => EvalPixelOutcome::Unavailable,
-    };
-    let delta = match eval_temporal_delta(to_outcome(sample_a), to_outcome(sample_b)) {
-        EvalPixelOutcome::Value(d) => Some(d),
-        _ => None,
-    };
-    probe_guard.resolve(CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
-        formula_label: spec.formula_label,
-        label_a: spec.label_a,
-        label_b: spec.label_b,
-        sample_a,
-        sample_b,
-        delta,
-        has_unavailable,
-    }));
-}
-
-fn make_band_math_probe_inputs(
+fn make_bm_inputs(
     bm: &BandMathLayerData,
     target: ProbeTarget,
-) -> (Vec<BandMathBandProbeSpec>, Option<BandMathBandProbeSpec>) {
+    capture_remote_refresh: bool,
+) -> (Vec<ProbeBandInput>, Option<ProbeBandInput>) {
     let bands = bm
         .bands
         .iter()
-        .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, false))
+        .map(|a| {
+            ProbeBandInput::from_asset(
+                a,
+                asset_pixel_at(a, target.lat_deg, target.lon_deg),
+                false,
+                capture_remote_refresh,
+            )
+        })
         .collect();
-    let scl = bm
-        .scl
-        .as_ref()
-        .map(|a| make_band_probe_spec(a, target.lat_deg, target.lon_deg, true));
+    let scl = bm.scl.as_ref().map(|a| {
+        ProbeBandInput::from_asset(
+            a,
+            asset_pixel_at(a, target.lat_deg, target.lon_deg),
+            true,
+            capture_remote_refresh,
+        )
+    });
     (bands, scl)
 }
 
-fn make_probe_decode_job(
-    ref_asset: &RasterAsset,
-    pixel: (u32, u32),
-    queued_bytes: usize,
-    cancel: CancelToken,
-    work: impl FnOnce() + Send + 'static,
-) -> DecodeJob {
-    let ref_spec = ref_asset.meta().spec;
-    DecodeJob {
-        key: DecodeJobKey::Probe {
-            source: ref_asset.source_id(),
-            band: ref_spec.band,
-            format: ref_spec.format,
-            decode_rev: ref_spec.decode_rev,
-            x: pixel.0,
-            y: pixel.1,
-        },
-        queued_bytes,
-        cancel,
-        work: Box::new(work),
-    }
-}
-
-fn build_single_probe_job(
-    asset: &RasterAsset,
-    style: &LayerStyle,
-    pixel: (u32, u32),
-    cancel: CancelToken,
-    rt: Arc<OverlayRuntime>,
-    probe_guard: CursorProbeGuard,
-) -> (DecodeJob, bool) {
-    let spec = asset.meta().spec;
-    let source = Arc::clone(asset.source());
-    let is_remote = source.is_remote();
-    let is_scl_palette = style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl;
-    let job_spec = SingleProbeJobSpec {
-        source,
-        spec,
-        nodata_override: asset.nodata_override(),
-        is_scl_palette,
-        pixel,
-    };
-    let job_cancel = cancel.clone();
-    let job = make_probe_decode_job(asset, pixel, 4096, cancel, move || {
-        sample_single_pixel(&rt, job_spec, &job_cancel, probe_guard);
-    });
-    (job, is_remote)
-}
-
-fn build_band_math_probe_job(
-    bm: &BandMathLayerData,
-    target: ProbeTarget,
-    cancel: CancelToken,
-    rt: Arc<OverlayRuntime>,
-    probe_guard: CursorProbeGuard,
-) -> (DecodeJob, bool) {
-    let any_remote = bm.assets().any(|a| a.source().is_remote());
-    let (bands, scl) = make_band_math_probe_inputs(bm, target);
-    let job_spec = BandMathProbeJobSpec {
-        formula: bm.style.formula(),
-        formula_label: bm.style.recipe_label().to_owned(),
-        scl_mask_enabled: bm.style.scl_mask_enabled(),
-        scl_mask_bits: bm.style.scl_mask_bits(),
-        bands,
-        scl,
-    };
-    let job_cancel = cancel.clone();
-    let job = make_probe_decode_job(
-        bm.reference_asset(),
-        target.pixel,
-        8192,
-        cancel,
-        move || {
-            sample_band_math_pixel(&rt, job_spec, &job_cancel, probe_guard);
-        },
-    );
-    (job, any_remote)
-}
-
-fn make_diff_epoch_probe_spec(
+fn make_diff_epoch(
     content: &TimelineEpochContent,
     target: ProbeTarget,
+    capture_remote_refresh: bool,
 ) -> DiffEpochProbeSpec {
     match content {
         TimelineEpochContent::Single { asset, .. } => DiffEpochProbeSpec {
             formula: None,
             scl_mask_enabled: false,
             scl_mask_bits: 0,
-            bands: vec![make_band_probe_spec(
+            bands: vec![ProbeBandInput::from_asset(
                 asset,
-                target.lat_deg,
-                target.lon_deg,
+                asset_pixel_at(asset, target.lat_deg, target.lon_deg),
                 false,
+                capture_remote_refresh,
             )],
             scl: None,
         },
         TimelineEpochContent::BandMath(bm) => {
-            let (bands, scl) = make_band_math_probe_inputs(bm, target);
+            let (bands, scl) = make_bm_inputs(bm, target, capture_remote_refresh);
             DiffEpochProbeSpec {
                 formula: Some(bm.style.formula()),
                 scl_mask_enabled: bm.style.scl_mask_enabled(),
@@ -475,39 +179,283 @@ fn make_diff_epoch_probe_spec(
     }
 }
 
-fn build_temporal_diff_probe_job(
-    epoch_a: (&str, &TimelineEpochContent),
-    epoch_b: (&str, &TimelineEpochContent),
-    target: ProbeTarget,
-    cancel: CancelToken,
-    rt: Arc<OverlayRuntime>,
-    probe_guard: CursorProbeGuard,
-) -> (DecodeJob, bool) {
-    let (label_a, content_a) = epoch_a;
-    let (label_b, content_b) = epoch_b;
-    let formula_label = match content_b {
-        TimelineEpochContent::BandMath(bm) => format!("Δ{}", bm.style.recipe_label()),
-        TimelineEpochContent::Single { .. } => "Δ".to_owned(),
+/// Build a self-contained [`LayerProbeJob`] snapshot for either cache-only
+/// hover (`capture_remote_refresh = false`) or on-click remote-fetching inspect
+/// (`capture_remote_refresh = true`), returning `(job, is_remote)`.
+pub(super) fn build_layer_probe_job(
+    resolved: &ResolvedProbe<'_>,
+    capture_remote_refresh: bool,
+) -> (LayerProbeJob, bool) {
+    match resolved.kind {
+        ResolvedProbeTarget::Single { asset, style } => (
+            LayerProbeJob::Single {
+                input: ProbeBandInput::from_asset(
+                    asset,
+                    Some(resolved.target.pixel),
+                    false,
+                    capture_remote_refresh,
+                ),
+                is_scl_palette: style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl,
+            },
+            asset.source().is_remote(),
+        ),
+        ResolvedProbeTarget::BandMath(bm) => {
+            let any_remote = bm.assets().any(|a| a.source().is_remote());
+            let (bands, scl) = make_bm_inputs(bm, resolved.target, capture_remote_refresh);
+            (
+                LayerProbeJob::BandMath {
+                    formula: bm.style.formula(),
+                    formula_label: bm.style.recipe_label().to_owned(),
+                    scl_mask_enabled: bm.style.scl_mask_enabled(),
+                    scl_mask_bits: bm.style.scl_mask_bits(),
+                    bands,
+                    scl,
+                },
+                any_remote,
+            )
+        }
+        ResolvedProbeTarget::TemporalDiff {
+            label_a,
+            label_b,
+            content_a,
+            content_b,
+            ..
+        } => {
+            let any_remote = content_is_remote(content_a) || content_is_remote(content_b);
+            let formula_label = match content_b {
+                TimelineEpochContent::BandMath(bm) => format!("Δ{}", bm.style.recipe_label()),
+                TimelineEpochContent::Single { .. } => "Δ".to_owned(),
+            };
+            (
+                LayerProbeJob::TemporalDiff {
+                    formula_label,
+                    label_a: label_a.to_owned(),
+                    label_b: label_b.to_owned(),
+                    epoch_a: Box::new(make_diff_epoch(
+                        content_a,
+                        resolved.target,
+                        capture_remote_refresh,
+                    )),
+                    epoch_b: Box::new(make_diff_epoch(
+                        content_b,
+                        resolved.target,
+                        capture_remote_refresh,
+                    )),
+                },
+                any_remote,
+            )
+        }
+    }
+}
+
+fn eval_scl_band(
+    scl: Option<&mut ProbeBandInput>,
+    sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
+) -> ProbeStep<(Option<u16>, bool)> {
+    let Some(scl) = scl else {
+        return ProbeStep::Ok((None, false));
     };
-    let is_remote = content_is_remote(content_a) || content_is_remote(content_b);
-    let job_spec = TemporalDiffProbeJobSpec {
-        formula_label,
-        label_a: label_a.to_owned(),
-        label_b: label_b.to_owned(),
-        epoch_a: make_diff_epoch_probe_spec(content_a, target),
-        epoch_b: make_diff_epoch_probe_spec(content_b, target),
+    if scl.pixel.is_none() {
+        return ProbeStep::Ok((None, false));
+    }
+    match sample_band(scl) {
+        ProbeStep::Cancelled => ProbeStep::Cancelled,
+        ProbeStep::Ok(BandSample::Categorical(c)) => ProbeStep::Ok((Some(c), false)),
+        ProbeStep::Ok(BandSample::Nodata) => ProbeStep::Ok((scl.nodata_class_lt_32, false)),
+        ProbeStep::Ok(BandSample::Unavailable) => ProbeStep::Ok((None, true)),
+        ProbeStep::Ok(_) => ProbeStep::Ok((None, false)),
+    }
+}
+
+fn eval_diff_epoch(
+    ep: &mut DiffEpochProbeSpec,
+    sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
+) -> ProbeStep<EvalPixelOutcome> {
+    let mut vals = Vec::with_capacity(ep.bands.len());
+    let mut has_unavailable = false;
+    for b in &mut ep.bands {
+        match sample_band(b) {
+            ProbeStep::Cancelled => return ProbeStep::Cancelled,
+            ProbeStep::Ok(BandSample::Scalar { physical, .. }) => vals.push(Some(physical)),
+            ProbeStep::Ok(BandSample::Nodata) => vals.push(None),
+            ProbeStep::Ok(_) => {
+                has_unavailable = true;
+                vals.push(None);
+            }
+        }
+    }
+    let (scl_class, scl_unavail) = if ep.scl_mask_enabled {
+        let ProbeStep::Ok(res) = eval_scl_band(ep.scl.as_mut(), sample_band) else {
+            return ProbeStep::Cancelled;
+        };
+        res
+    } else {
+        (None, false)
     };
-    let job_cancel = cancel.clone();
-    let job = make_probe_decode_job(
-        content_b.reference_asset(),
-        target.pixel,
-        12_288,
-        cancel,
-        move || {
-            sample_temporal_diff_pixel(&rt, job_spec, &job_cancel, probe_guard);
+    ProbeStep::Ok(eval_scalar_from_samples(
+        ep.formula,
+        &vals,
+        has_unavailable,
+        scl_class,
+        scl_unavail,
+        SclMaskConfig {
+            enabled: ep.scl_mask_enabled,
+            mask_bits: ep.scl_mask_bits,
         },
-    );
-    (job, is_remote)
+    ))
+}
+
+fn outcome_to_diff_sample(o: EvalPixelOutcome) -> DiffEpochSample {
+    match o {
+        EvalPixelOutcome::Value(v) => DiffEpochSample::Value(v),
+        EvalPixelOutcome::SclMasked(_) => DiffEpochSample::Masked,
+        EvalPixelOutcome::Nodata => DiffEpochSample::Nodata,
+        EvalPixelOutcome::Unavailable => DiffEpochSample::Unavailable,
+    }
+}
+
+/// Evaluate `job` using caller-provided leaf band sampler `sample_band`,
+/// returning `None` if cancelled.
+pub(super) fn eval_layer_probe_job(
+    job: LayerProbeJob,
+    sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
+) -> Option<CursorReadoutValue> {
+    match job {
+        LayerProbeJob::Single {
+            mut input,
+            is_scl_palette,
+        } => match sample_band(&mut input) {
+            ProbeStep::Cancelled => None,
+            ProbeStep::Ok(BandSample::Rgba(rgba)) => Some(CursorReadoutValue::Rgba(rgba)),
+            ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
+                Some(CursorReadoutValue::Scalar { raw, physical })
+            }
+            ProbeStep::Ok(BandSample::Categorical(class_id)) => {
+                Some(CursorReadoutValue::Categorical {
+                    class_id,
+                    class_name: is_scl_palette
+                        .then(|| sentinel2_scl_class_name(class_id))
+                        .flatten(),
+                })
+            }
+            ProbeStep::Ok(BandSample::Nodata) => Some(CursorReadoutValue::Nodata),
+            ProbeStep::Ok(BandSample::Unavailable) => Some(CursorReadoutValue::Unavailable),
+        },
+        LayerProbeJob::BandMath {
+            formula,
+            formula_label,
+            scl_mask_enabled,
+            scl_mask_bits,
+            mut bands,
+            mut scl,
+        } => {
+            let mut channels = Vec::with_capacity(bands.len());
+            let mut has_unavailable = false;
+            for b in &mut bands {
+                match sample_band(b) {
+                    ProbeStep::Cancelled => return None,
+                    ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
+                        channels.push((b.label.clone(), BandChannelSample::Value(physical)));
+                    }
+                    ProbeStep::Ok(BandSample::Nodata) => {
+                        channels.push((b.label.clone(), BandChannelSample::Nodata));
+                    }
+                    ProbeStep::Ok(_) => {
+                        has_unavailable = true;
+                        channels.push((b.label.clone(), BandChannelSample::Unavailable));
+                    }
+                }
+            }
+            // Always sample SCL when present so the readout can display the
+            // ESA SCL class name even when cloud masking is toggled off.
+            let ProbeStep::Ok((scl_class, scl_unavail)) = eval_scl_band(scl.as_mut(), sample_band)
+            else {
+                return None;
+            };
+            if scl_unavail && scl_mask_enabled {
+                has_unavailable = true;
+            }
+            if channels
+                .iter()
+                .all(|(_, v)| matches!(v, BandChannelSample::Unavailable))
+                && scl_class.is_none()
+            {
+                return Some(CursorReadoutValue::Unavailable);
+            }
+            let scl_masked =
+                scl_class.is_some_and(|c| is_scl_class_masked(scl_mask_enabled, scl_mask_bits, c));
+            let computed = if formula.is_scalar() && channels.len() >= 2 {
+                match (channels[0].1.value(), channels[1].1.value()) {
+                    (Some(a), Some(b)) => formula.evaluate_scalar(a, b),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            Some(CursorReadoutValue::BandMath(BandMathReadout {
+                formula_label,
+                is_scalar: formula.is_scalar(),
+                computed,
+                channels,
+                scl_class,
+                scl_class_name: scl_class.and_then(sentinel2_scl_class_name),
+                scl_masked,
+                has_unavailable,
+            }))
+        }
+        LayerProbeJob::TemporalDiff {
+            formula_label,
+            label_a,
+            label_b,
+            mut epoch_a,
+            mut epoch_b,
+        } => {
+            let ProbeStep::Ok(outcome_a) = eval_diff_epoch(&mut epoch_a, sample_band) else {
+                return None;
+            };
+            let ProbeStep::Ok(outcome_b) = eval_diff_epoch(&mut epoch_b, sample_band) else {
+                return None;
+            };
+            let sample_a = outcome_to_diff_sample(outcome_a);
+            let sample_b = outcome_to_diff_sample(outcome_b);
+            let has_unavailable = matches!(sample_a, DiffEpochSample::Unavailable)
+                || matches!(sample_b, DiffEpochSample::Unavailable);
+            if matches!(sample_a, DiffEpochSample::Unavailable)
+                && matches!(sample_b, DiffEpochSample::Unavailable)
+            {
+                return Some(CursorReadoutValue::Unavailable);
+            }
+            let delta = match eval_temporal_delta(outcome_a, outcome_b) {
+                EvalPixelOutcome::Value(d) => Some(d),
+                _ => None,
+            };
+            Some(CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
+                formula_label,
+                label_a,
+                label_b,
+                sample_a,
+                sample_b,
+                delta,
+                has_unavailable,
+            }))
+        }
+    }
+}
+
+fn sample_band_cache_only(
+    rt: &OverlayRuntime,
+    input: &mut ProbeBandInput,
+    cancel: &CancelToken,
+) -> ProbeStep<BandSample> {
+    let Some((px, py)) = input.pixel else {
+        return ProbeStep::Ok(BandSample::Nodata);
+    };
+    let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
+    match input.source.sample_band(input.spec, px, py, &ctx) {
+        Ok(sample) => ProbeStep::Ok(sample),
+        Err(err) if err.is_cancelled() => ProbeStep::Cancelled,
+        Err(_) => ProbeStep::Ok(BandSample::Unavailable),
+    }
 }
 
 pub(super) fn build_probe_job(
@@ -516,26 +464,36 @@ pub(super) fn build_probe_job(
     rt: Arc<OverlayRuntime>,
     probe_guard: CursorProbeGuard,
 ) -> (DecodeJob, bool) {
-    match resolved.kind {
-        ResolvedProbeTarget::Single { asset, style } => {
-            build_single_probe_job(asset, style, resolved.target.pixel, cancel, rt, probe_guard)
+    let (layer_job, is_remote) = build_layer_probe_job(resolved, false);
+    let (ref_asset, queued_bytes) = match resolved.kind {
+        ResolvedProbeTarget::Single { asset, .. } => (asset, 4096),
+        ResolvedProbeTarget::BandMath(bm) => (bm.reference_asset(), 8192),
+        ResolvedProbeTarget::TemporalDiff { content_b, .. } => {
+            (content_b.reference_asset(), 12_288)
         }
-        ResolvedProbeTarget::BandMath(bm) => {
-            build_band_math_probe_job(bm, resolved.target, cancel, rt, probe_guard)
-        }
-        ResolvedProbeTarget::TemporalDiff {
-            label_a,
-            label_b,
-            content_a,
-            content_b,
-            ..
-        } => build_temporal_diff_probe_job(
-            (label_a, content_a),
-            (label_b, content_b),
-            resolved.target,
-            cancel,
-            rt,
-            probe_guard,
-        ),
-    }
+    };
+    let ref_spec = ref_asset.meta().spec;
+    let job_cancel = cancel.clone();
+    let job = DecodeJob {
+        key: DecodeJobKey::Probe {
+            source: ref_asset.source_id(),
+            band: ref_spec.band,
+            format: ref_spec.format,
+            decode_rev: ref_spec.decode_rev,
+            x: resolved.target.pixel.0,
+            y: resolved.target.pixel.1,
+        },
+        queued_bytes,
+        cancel,
+        work: Box::new(move || {
+            if let Some(val) = eval_layer_probe_job(layer_job, &mut |b| {
+                sample_band_cache_only(&rt, b, &job_cancel)
+            }) {
+                probe_guard.resolve(val);
+            } else {
+                probe_guard.clear_transient();
+            }
+        }),
+    };
+    (job, is_remote)
 }

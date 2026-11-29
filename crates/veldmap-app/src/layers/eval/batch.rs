@@ -77,7 +77,11 @@ pub(crate) fn prefetch_band_batch_with_retry(
     {
         Ok(pin) => Ok(Some(pin)),
         Err(err) if err.is_cancelled() => Err("cancelled".to_owned()),
-        Err(err) if matches!(err.http_status(), Some(401 | 403)) && !*refreshed_once => {
+        Err(err)
+            if matches!(err.http_status(), Some(401 | 403))
+                && !*refreshed_once
+                && band.refresh_remote.is_some() =>
+        {
             *refreshed_once = true;
             let refreshed = refresh_and_reopen_remote_band_ctx(eval_ctx, band, cancel)?;
             *band = refreshed;
@@ -446,4 +450,173 @@ pub(crate) fn decode_band_rect_batched(
         refreshed_once,
         ctx,
     )
+}
+
+/// Reusable per-band sliding chunk cache for sequential strip exports.
+///
+/// On each strip or horizontal column slice, plans the needed `chunk_index`es,
+/// retains only chunks still required for the current slice (safe across
+/// north-up, south-up, rotated, mixed-GSD, cross-CRS Epoch A, and stripped
+/// inputs), decodes only missing chunks in `<= cap / 2` remote prefetch
+/// batches, and maintains O(1) pitch-indexed pixel lookup.
+pub(crate) struct SlidingBandCache {
+    chunks: HashMap<u32, RegionChunk>,
+    by_origin: HashMap<(u32, u32), u32>,
+    origin_x: u32,
+    origin_y: u32,
+    pitch_x: u32,
+    pitch_y: u32,
+}
+
+impl SlidingBandCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            chunks: HashMap::new(),
+            by_origin: HashMap::new(),
+            origin_x: 0,
+            origin_y: 0,
+            pitch_x: 1,
+            pitch_y: 1,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.chunks.clear();
+        self.by_origin.clear();
+        self.origin_x = 0;
+        self.origin_y = 0;
+        self.pitch_x = 1;
+        self.pitch_y = 1;
+    }
+
+    pub(crate) fn update_for_rect(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        band: &mut BandInputSpec,
+        rect: PixelRect,
+        cache_policy: ChunkCachePolicy,
+        refreshed_once: &mut bool,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<(), String> {
+        if rect.is_empty() {
+            self.clear();
+            return Ok(());
+        }
+        let plans = band
+            .source
+            .plan_region_chunks(band.spec, rect)
+            .map_err(|e| e.to_string())?;
+        if plans.is_empty() {
+            self.clear();
+            return Ok(());
+        }
+        let needed: HashSet<u32> = plans.iter().map(|p| p.chunk_index).collect();
+        let prev_len = self.chunks.len();
+        self.chunks.retain(|idx, _| needed.contains(idx));
+        let mut changed = self.chunks.len() != prev_len;
+
+        let mut missing: Vec<RegionChunkPlan> = plans
+            .into_iter()
+            .filter(|p| !self.chunks.contains_key(&p.chunk_index))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable_by_key(|p| p.chunk_index);
+            let batch_cap = safe_remote_batch_cap_bytes(band, eval_ctx.net());
+            let batches = batch_region_chunk_plans(&missing, batch_cap, RANGE_BLOCK_SIZE);
+            for range in batches {
+                let _pin = prefetch_band_batch_with_retry(
+                    eval_ctx,
+                    band,
+                    &missing,
+                    range.clone(),
+                    refreshed_once,
+                    ctx.cancel,
+                )?;
+                for plan in &missing[range] {
+                    let chunk = read_region_chunk_with_retry(
+                        eval_ctx,
+                        band,
+                        plan.chunk_index,
+                        cache_policy,
+                        refreshed_once,
+                        ctx,
+                    )?;
+                    self.chunks.insert(plan.chunk_index, chunk);
+                }
+            }
+            changed = true;
+        }
+
+        if changed {
+            self.rebuild_index();
+        }
+        Ok(())
+    }
+
+    fn rebuild_index(&mut self) {
+        self.by_origin.clear();
+        if self.chunks.is_empty() {
+            self.origin_x = 0;
+            self.origin_y = 0;
+            self.pitch_x = 1;
+            self.pitch_y = 1;
+            return;
+        }
+        let mut origin_x = u32::MAX;
+        let mut origin_y = u32::MAX;
+        let mut pitch_x = 1u32;
+        let mut pitch_y = 1u32;
+        for (&idx, c) in &self.chunks {
+            self.by_origin.insert((c.rect.x0, c.rect.y0), idx);
+            origin_x = origin_x.min(c.rect.x0);
+            origin_y = origin_y.min(c.rect.y0);
+            pitch_x = pitch_x.max(c.rect.width);
+            pitch_y = pitch_y.max(c.rect.height);
+        }
+        self.origin_x = origin_x;
+        self.origin_y = origin_y;
+        self.pitch_x = pitch_x;
+        self.pitch_y = pitch_y;
+    }
+
+    fn find_chunk(&self, px: u32, py: u32) -> Option<&RegionChunk> {
+        if self.chunks.is_empty() {
+            return None;
+        }
+        if let (Some(dx), Some(dy)) = (px.checked_sub(self.origin_x), py.checked_sub(self.origin_y))
+        {
+            let ox = self
+                .origin_x
+                .saturating_add((dx / self.pitch_x) * self.pitch_x);
+            let oy = self
+                .origin_y
+                .saturating_add((dy / self.pitch_y) * self.pitch_y);
+            if let Some(&idx) = self.by_origin.get(&(ox, oy))
+                && let Some(c) = self.chunks.get(&idx)
+                && px >= c.rect.x0
+                && px < c.rect.x1()
+                && py >= c.rect.y0
+                && py < c.rect.y1()
+            {
+                return Some(c);
+            }
+        }
+        self.chunks
+            .values()
+            .find(|c| px >= c.rect.x0 && px < c.rect.x1() && py >= c.rect.y0 && py < c.rect.y1())
+    }
+
+    pub(crate) fn sample_f64(&self, px: u32, py: u32) -> Option<f64> {
+        self.find_chunk(px, py)?.sample_f64(px, py)
+    }
+
+    pub(crate) fn sample_scl_class(
+        &self,
+        px: u32,
+        py: u32,
+        nodata_class_lt_32: Option<u16>,
+    ) -> Option<u16> {
+        let chunk = self.find_chunk(px, py)?;
+        chunk.sample_u16_raw(px, py).or(nodata_class_lt_32)
+    }
 }

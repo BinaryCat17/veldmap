@@ -34,7 +34,6 @@ pub enum ExportCrs {
     ProjectedEpsg {
         code: u16,
         label: String,
-        wkt: Option<String>,
     },
     ProjectedTransverseMercator {
         system: System,
@@ -44,16 +43,13 @@ pub enum ExportCrs {
     ProjectedUserDefined {
         label: String,
         wkt: Option<String>,
-        proj_string: String,
     },
     GeographicEpsg {
         code: u16,
-        datum: Datum,
         label: String,
-        wkt: Option<String>,
     },
     GeographicCustom {
-        datum: Datum,
+        datum: Option<Datum>,
         label: String,
         wkt: Option<String>,
     },
@@ -63,11 +59,27 @@ impl ExportCrs {
     /// Companion OGC WKT1/WKT2 string suitable for writing a `.prj` sidecar
     /// when a GeoTIFF cannot be represented solely by a standard EPSG code.
     pub fn companion_wkt(&self) -> Option<&str> {
-        match self {
+        let raw = match self {
             Self::ProjectedEpsg { .. } | Self::GeographicEpsg { .. } => None,
             Self::ProjectedTransverseMercator { wkt, .. } => Some(wkt.as_str()),
             Self::ProjectedUserDefined { wkt, .. } | Self::GeographicCustom { wkt, .. } => {
                 wkt.as_deref()
+            }
+        };
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Return `true` when this CRS carries enough provenance (standard EPSG,
+    /// explicit Transverse Mercator / datum GeoKeys, or companion WKT) to write
+    /// a valid georeferenced GeoTIFF.
+    pub fn is_geotiff_exportable(&self) -> bool {
+        match self {
+            Self::ProjectedEpsg { .. }
+            | Self::ProjectedTransverseMercator { .. }
+            | Self::GeographicEpsg { .. } => true,
+            Self::ProjectedUserDefined { .. } => self.companion_wkt().is_some(),
+            Self::GeographicCustom { datum, .. } => {
+                datum.is_some() || self.companion_wkt().is_some()
             }
         }
     }
@@ -382,11 +394,7 @@ impl Frame {
                 ];
                 let label = system.label();
                 let crs = if let Some(code) = system.standard_epsg() {
-                    ExportCrs::ProjectedEpsg {
-                        code,
-                        label,
-                        wkt: system.wkt(),
-                    }
+                    ExportCrs::ProjectedEpsg { code, label }
                 } else {
                     match system {
                         Projection::Transverse { system: tm, name } => {
@@ -399,13 +407,8 @@ impl Frame {
                         Projection::Proj4(proj) => ExportCrs::ProjectedUserDefined {
                             label,
                             wkt: proj.wkt().map(str::to_owned),
-                            proj_string: proj.proj_string().to_owned(),
                         },
-                        Projection::WebMercator => ExportCrs::ProjectedEpsg {
-                            code: 3857,
-                            label,
-                            wkt: None,
-                        },
+                        Projection::WebMercator => ExportCrs::ProjectedEpsg { code: 3857, label },
                     }
                 };
                 FrameExportGeoref::Affine { crs, pixel_affine }
@@ -425,15 +428,13 @@ impl Frame {
                     };
                 };
                 let (datum, wkt) = match shift {
-                    GeographicShift::Datum(d) => (*d, None),
-                    GeographicShift::Proj4(p) => (WGS84_DATUM, p.wkt().map(str::to_owned)),
+                    GeographicShift::Datum(d) => (Some(*d), None),
+                    GeographicShift::Proj4(p) => (None, p.wkt().map(str::to_owned)),
                 };
                 let crs = match *epsg {
                     Some(code) => ExportCrs::GeographicEpsg {
                         code,
-                        datum,
                         label: label.clone(),
-                        wkt,
                     },
                     None => ExportCrs::GeographicCustom {
                         datum,

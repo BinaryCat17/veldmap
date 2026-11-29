@@ -568,4 +568,32 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
     let restored = bm.style();
     assert_eq!(restored.rgb_min, [0.02, 0.05, 0.08]);
     assert_eq!(restored.rgb_max, [0.35, 0.42, 0.50]);
+
+    // Forward-compatibility: an unknown future `nodata_override.mode` inside
+    // session/project JSON degrades cleanly to `NodataOverride::Source` rather
+    // than failing deserialization or backing up the file as `.corrupt`.
+    let future_json = r#"{
+        "schema_version": 2,
+        "open_layers": [
+            {
+                "kind": "local_raster",
+                "path": "sample.tif",
+                "visible": true,
+                "opacity": 1.0,
+                "style": {
+                    "nodata_override": { "mode": "future_range", "lo": 0.0, "hi": 10.0 }
+                }
+            }
+        ]
+    }"#;
+    let future_path = tmp.path().join("future_nodata.veldmap.json");
+    std::fs::write(&future_path, future_json).expect("write future json");
+    let parsed_future = ProjectFile::load_from(&future_path).expect("forward-compatible load");
+    let SavedLayerEntry::LocalRaster(lr_future) = &parsed_future.open_layers[0] else {
+        panic!("expected LocalRaster");
+    };
+    assert_eq!(
+        lr_future.style().expect("style").nodata_override,
+        NodataOverride::Source
+    );
 }

@@ -454,9 +454,8 @@ impl RasterAsset {
     }
 
     pub(super) fn set_active_stream(&mut self, spec: TileStreamSpec) -> Result<bool, String> {
-        let base_spec = veldmap_raster::stream_spec_for_band(spec.band, spec.format);
-        let effective =
-            base_spec.with_decode_rev(self.nodata_override.decode_rev(base_spec.decode_rev));
+        let base_spec = TileStreamSpec::new(spec.band, spec.format, spec.gutter, 0);
+        let effective = base_spec.with_nodata_override(self.nodata_override);
         if self.meta().spec == effective {
             return Ok(false);
         }
@@ -479,7 +478,7 @@ impl RasterAsset {
     ) -> Result<Option<(SourceId, TileStreamSpec)>, String> {
         let sanitized = nodata_override.sanitized();
         let old_spec = self.meta().spec;
-        let base_spec = veldmap_raster::stream_spec_for_band(old_spec.band, old_spec.format);
+        let base_spec = TileStreamSpec::new(old_spec.band, old_spec.format, old_spec.gutter, 0);
         let new_spec = base_spec.with_nodata_override(sanitized);
         if self.nodata_override == sanitized && old_spec == new_spec {
             return Ok(None);

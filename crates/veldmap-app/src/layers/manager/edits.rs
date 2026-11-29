@@ -120,6 +120,7 @@ impl OverlayManager {
             combined.changed |= m.changed;
             combined.topology_changed |= m.topology_changed;
             combined.purge_sources.extend(m.purge_sources);
+            combined.prune_streams.extend(m.prune_streams);
         }
         combined
     }
@@ -130,14 +131,26 @@ impl OverlayManager {
         match edit {
             OverlayEdit::SetVisible(visible) => self.set_visible(id, visible),
             OverlayEdit::Remove => self.remove_layer(id),
-            OverlayEdit::MoveUp => OverlayMutation {
-                changed: self.stack.move_up(id),
-                ..OverlayMutation::default()
-            },
-            OverlayEdit::MoveDown => OverlayMutation {
-                changed: self.stack.move_down(id),
-                ..OverlayMutation::default()
-            },
+            OverlayEdit::MoveUp => {
+                let changed = self.stack.move_up(id);
+                if changed {
+                    self.click_inspect.clear();
+                }
+                OverlayMutation {
+                    changed,
+                    ..OverlayMutation::default()
+                }
+            }
+            OverlayEdit::MoveDown => {
+                let changed = self.stack.move_down(id);
+                if changed {
+                    self.click_inspect.clear();
+                }
+                OverlayMutation {
+                    changed,
+                    ..OverlayMutation::default()
+                }
+            }
             OverlayEdit::SetOpacity(opacity) => {
                 self.mutate_layer(id, |layer| layer.set_opacity(opacity))
             }
@@ -155,6 +168,16 @@ impl OverlayManager {
         let (changed, superseded) = self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
             layer.apply_single_raster_edit(sr_edit)
         });
+        if changed
+            && matches!(
+                sr_edit,
+                SingleRasterEdit::CategoricalPalette(_)
+                    | SingleRasterEdit::StretchPreset(_)
+                    | SingleRasterEdit::SetNodataOverride(_)
+            )
+        {
+            self.click_inspect.clear();
+        }
         self.finish_nodata_superseded_edit(id, changed, superseded)
     }
 
@@ -172,7 +195,7 @@ impl OverlayManager {
                 .stack
                 .layers()
                 .iter()
-                .any(|layer| layer.has_source_spec(source_id, old_spec));
+                .any(|layer| layer.is_active() && layer.has_source_spec(source_id, old_spec));
             if !still_in_use {
                 let sk = veldmap_core::tile::StreamKey::new(
                     source_id,
@@ -185,6 +208,7 @@ impl OverlayManager {
             }
         }
         if changed && topology_changed {
+            self.click_inspect.clear();
             self.request_band_stats_if_needed(id);
             self.runtime.request_reschedule();
         }
@@ -213,6 +237,14 @@ impl OverlayManager {
         for sk in disabled_scl_streams {
             self.cancel_stream_if_unused(sk);
         }
+        if changed
+            && matches!(
+                bm_edit,
+                BandMathEdit::SetSclEnabled(_) | BandMathEdit::SetSclMaskBits(_)
+            )
+        {
+            self.click_inspect.clear();
+        }
         OverlayMutation {
             changed,
             topology_changed: changed && matches!(bm_edit, BandMathEdit::SetSclEnabled(_)),
@@ -237,6 +269,7 @@ impl OverlayManager {
         let frame = bind_frame_with_override(asset.source().description(), crs_override.as_ref())?;
         let relaid = alloc_seq(&mut self.next_relaid);
         layer.apply_rebound_frame(frame, crs_override, relaid);
+        self.click_inspect.clear();
         Ok((
             layer.footprint(),
             OverlayMutation {
@@ -253,6 +286,7 @@ impl OverlayManager {
         let Some(mut removed) = self.stack.remove(id) else {
             return OverlayMutation::default();
         };
+        self.click_inspect.clear();
         removed.cancel_stats_job();
         removed.cancel_timeline_loading();
         if let Some(tok) = removed.take_reload_cancel() {
@@ -260,6 +294,7 @@ impl OverlayManager {
         }
         let sources = removed.all_source_ids();
         let stream_keys = removed.all_stream_keys();
+        let stream_specs = removed.active_stream_specs();
         let mut mutation = OverlayMutation {
             changed: true,
             topology_changed: true,
@@ -268,14 +303,16 @@ impl OverlayManager {
         self.release_sources_and_streams(
             &sources,
             &stream_keys,
+            &stream_specs,
             Some(0),
             &mut mutation.purge_sources,
+            &mut mutation.prune_streams,
         );
         mutation
     }
 
     fn set_visible(&mut self, id: LayerId, visible: bool) -> OverlayMutation {
-        let (sources, stream_keys) = {
+        let (sources, stream_keys, stream_specs) = {
             let Some(layer) = self.stack.get_mut(id) else {
                 return OverlayMutation::default();
             };
@@ -285,11 +322,24 @@ impl OverlayManager {
             if !visible {
                 layer.cancel_timeline_loading();
             }
-            (layer.all_source_ids(), layer.all_stream_keys())
+            (
+                layer.all_source_ids(),
+                layer.all_stream_keys(),
+                layer.active_stream_specs(),
+            )
         };
+        self.click_inspect.clear();
+        let mut prune_streams = Vec::new();
         if !visible {
             let mut unused_gpu_purge = Vec::new();
-            self.release_sources_and_streams(&sources, &stream_keys, None, &mut unused_gpu_purge);
+            self.release_sources_and_streams(
+                &sources,
+                &stream_keys,
+                &stream_specs,
+                None,
+                &mut unused_gpu_purge,
+                &mut prune_streams,
+            );
         } else {
             self.sync_timeline_epochs(id);
             self.request_band_stats_if_needed(id);
@@ -297,7 +347,8 @@ impl OverlayManager {
         OverlayMutation {
             changed: true,
             topology_changed: true,
-            ..OverlayMutation::default()
+            purge_sources: Vec::new(),
+            prune_streams,
         }
     }
 
@@ -325,6 +376,7 @@ impl OverlayManager {
         }
         self.cancel_stream_if_unused(old_stream);
         self.cursor.invalidate_source(source_id);
+        self.click_inspect.clear();
         self.request_band_stats_if_needed(id);
         self.runtime.request_reschedule();
         Ok(OverlayMutation {

@@ -30,7 +30,9 @@ use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::Wakeup;
 use veldmap_storage::detect_memory_budget;
 
+use crate::export::{GeoTiffExportBounds, GeoTiffExportPreview};
 use crate::gpu_tiles::UploadChannelClosed;
+use crate::layers::LayerId;
 use crate::scene::{SceneRepaintHint, SceneState};
 use crate::stac::AuthTrust;
 use crate::storage::AppStorage;
@@ -145,6 +147,16 @@ impl UiPanels {
     }
 }
 
+/// Memoization key for the Export GeoTIFF pre-flight preview so opening the
+/// modal never projects AOI polygons or probes the viewport on every 60 FPS frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GeoTiffPreviewKey {
+    scene_generation: u64,
+    layer_id: LayerId,
+    bounds: GeoTiffExportBounds,
+    viewport_bbox_bits: Option<[u64; 4]>,
+}
+
 pub struct VeldmapApp {
     adapter_label: String,
     device: wgpu::Device,
@@ -160,6 +172,7 @@ pub struct VeldmapApp {
     deferred_startup_session: Option<DeferredStartupSession>,
     swipe: SwipeState,
     png_export: PngExportController,
+    geotiff_preview_cache: Option<(GeoTiffPreviewKey, Result<GeoTiffExportPreview, String>)>,
     context_menu_geo: Option<(f64, f64)>,
     status_notice: StatusNotice,
 }
@@ -170,10 +183,10 @@ impl Drop for VeldmapApp {
         // serialized disk worker so `session.json` drains durably before exit.
         self.persist_session_snapshot(true, &[]);
 
-        // Deterministic shutdown order:
-        // 1. Cancel tokens / signal background workers (`dialogs`, `overlays`, `vectors`, `analytics`, `basemap`, `stac`, `decode_shutdown`, `NetContext`, `storage`)
-        // 2. Close bounded upload queue (`PendingUploads::close`) and join `veldmap-png-export`
-        // 3. Join `veldmap-analytics`, `TwoLaneDecodePool`, `veldmap-remote-io`, overlay/tile-write & vector I/O workers -> shut down `LiveTilePipeline` -> shut down `NetContext` (`tokio::Runtime`) -> join `DiskCacheWorker`
+        // Deterministic 3-phase shutdown (canonical sequence in `docs/README.md`):
+        // Phase 1: cancel/close channels (`dialogs`, `scene` incl. `veldmap-geotiff-export`, `storage`).
+        // Phase 2: close `PendingUploads` and join `veldmap-png-export`.
+        // Phase 3: join all scene workers (strictly before `NetContext::shutdown()`) -> join `DiskCacheWorker`.
         self.dialogs.begin_shutdown();
         self.scene.begin_shutdown();
         self.storage.begin_shutdown();
@@ -249,6 +262,7 @@ impl VeldmapApp {
             deferred_startup_session: None,
             swipe: SwipeState::default(),
             png_export,
+            geotiff_preview_cache: None,
             context_menu_geo: None,
             status_notice: StatusNotice::default(),
         };
@@ -298,15 +312,6 @@ impl VeldmapApp {
             return format!("VeldMap · {}", settings.gibs_date.trim());
         }
         "VeldMap".to_owned()
-    }
-
-    pub(super) fn current_viewport_bbox(&self) -> Option<[f64; 4]> {
-        let aspect = self
-            .viewport
-            .viewport_rect()
-            .filter(|r| r.height() > 0.0)
-            .map_or(16.0 / 9.0, |r| f64::from(r.width()) / f64::from(r.height()));
-        viewport_geo::compute_viewport_bbox(&self.camera, aspect)
     }
 
     pub(super) fn focus_footprint(&mut self, bounds: FootprintBounds) {

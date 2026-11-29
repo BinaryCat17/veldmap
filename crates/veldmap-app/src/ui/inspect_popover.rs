@@ -7,7 +7,7 @@ use veldmap_core::geo::GeoPoint;
 
 use crate::format;
 use crate::layers::{ClickInspectLayerEntry, CursorReadoutValue};
-use crate::ui::status_bar::format_cursor_readout;
+use crate::ui::status_bar::{format_cursor_readout, format_diff_epoch_sample};
 use crate::vectors::InspectedVectorHit;
 
 /// Read-only view data rendered by [`show_inspect_popover`].
@@ -79,7 +79,7 @@ pub(crate) fn show_inspect_popover(
                         );
                     } else {
                         for entry in view.layers {
-                            let (val_text, tip) = format_cursor_readout(&entry.readout);
+                            let (val_text, tip) = format_cursor_readout(&entry.readout, false);
                             let pending =
                                 matches!(entry.readout.value, CursorReadoutValue::Pending);
                             ui.group(|ui| {
@@ -97,31 +97,47 @@ pub(crate) fn show_inspect_popover(
                                 });
                                 ui.label(egui::RichText::new(val_text).monospace().small())
                                     .on_hover_text(&tip);
-                                if let CursorReadoutValue::BandMath(ref bm) = entry.readout.value {
-                                    let ch_summary = bm
-                                        .channels
-                                        .iter()
-                                        .map(|(lbl, s)| {
-                                            let s_txt = match s {
-                                                crate::layers::BandChannelSample::Value(v) => {
-                                                    format::format_scalar(*v)
-                                                }
-                                                crate::layers::BandChannelSample::Nodata => {
-                                                    "nodata".to_owned()
-                                                }
-                                                crate::layers::BandChannelSample::Unavailable => {
-                                                    "n/a".to_owned()
-                                                }
-                                            };
-                                            format!("{lbl}={s_txt}")
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    if !ch_summary.is_empty() {
+                                match &entry.readout.value {
+                                    CursorReadoutValue::BandMath(bm) => {
+                                        let ch_summary = bm
+                                            .channels
+                                            .iter()
+                                            .map(|(lbl, s)| {
+                                                let s_txt = match s {
+                                                    crate::layers::BandChannelSample::Value(v) => {
+                                                        format::format_scalar(*v)
+                                                    }
+                                                    crate::layers::BandChannelSample::Nodata => {
+                                                        "nodata".to_owned()
+                                                    }
+                                                    crate::layers::BandChannelSample::Unavailable => {
+                                                        "n/a".to_owned()
+                                                    }
+                                                };
+                                                format!("{lbl}={s_txt}")
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        if !ch_summary.is_empty() {
+                                            ui.weak(
+                                                egui::RichText::new(ch_summary).small().monospace(),
+                                            );
+                                        }
+                                    }
+                                    CursorReadoutValue::TemporalDiff(td) => {
                                         ui.weak(
-                                            egui::RichText::new(ch_summary).small().monospace(),
+                                            egui::RichText::new(format!(
+                                                "A ({}): {}  ·  B ({}): {}",
+                                                td.label_a,
+                                                format_diff_epoch_sample(td.sample_a),
+                                                td.label_b,
+                                                format_diff_epoch_sample(td.sample_b),
+                                            ))
+                                            .small()
+                                            .monospace(),
                                         );
                                     }
+                                    _ => {}
                                 }
                             });
                         }

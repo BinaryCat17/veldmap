@@ -178,3 +178,57 @@ fn read_json_or_default_backs_up_invalid_utf8_and_rejects_oversized_or_non_regul
         Err(StorageError::FileTooLarge { limit_bytes: 8, .. })
     ));
 }
+
+#[test]
+fn write_file_atomic_durable_commits_overwrites_and_cleans_up_on_error_and_panic() {
+    use std::io::Write;
+
+    let dir = TestTempDir::new("atomic-stream");
+    let target = dir.path().join("out.bin");
+
+    let written = write_file_atomic_durable(&target, |f| -> Result<usize, StorageError> {
+        f.write_all(b"first-payload")?;
+        Ok(13)
+    })
+    .expect("first streaming write");
+    assert_eq!(written, 13);
+    assert_eq!(fs::read(&target).expect("read first"), b"first-payload");
+
+    // Overwrite atomically.
+    write_file_atomic_durable(&target, |f| -> Result<(), StorageError> {
+        f.write_all(b"second-payload")?;
+        Ok(())
+    })
+    .expect("second streaming write");
+    assert_eq!(fs::read(&target).expect("read second"), b"second-payload");
+
+    // Error cleans up temp file and preserves existing target.
+    let err: Result<(), StorageError> = write_file_atomic_durable(&target, |f| {
+        f.write_all(b"aborted")?;
+        Err(StorageError::InvalidPath("aborted".to_owned()))
+    });
+    assert!(err.is_err());
+    assert_eq!(fs::read(&target).expect("preserved"), b"second-payload");
+
+    // Panic inside closure closes handle before removing temp file and preserves target.
+    let target_clone = target.clone();
+    let panicked = std::panic::catch_unwind(move || {
+        let _: Result<(), StorageError> = write_file_atomic_durable(&target_clone, |f| {
+            let _ = f.write_all(b"panicking");
+            panic!("simulated writer panic");
+        });
+    });
+    assert!(panicked.is_err());
+    assert_eq!(
+        fs::read(&target).expect("preserved after panic"),
+        b"second-payload"
+    );
+
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .expect("list dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+}

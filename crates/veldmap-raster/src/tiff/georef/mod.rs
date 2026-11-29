@@ -3,7 +3,7 @@
 //! resolution from plain pre-extracted TIFF tag payloads.
 
 mod crs;
-mod geokeys;
+pub(super) mod geokeys;
 
 use veldmap_core::geo::CrsSpec;
 

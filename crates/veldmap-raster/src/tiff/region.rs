@@ -155,7 +155,13 @@ fn fetch_region_cached_chunk(
     cache_policy: ChunkCachePolicy,
     ctx: &DecodeContext<'_>,
 ) -> Result<Option<std::sync::Arc<crate::pipeline::DecodedChunk>>, RasterError> {
-    let key = ChunkKey::from_spec(view.source_id, spec, 0, chunk_index);
+    let key = ChunkKey::from_spec(
+        view.source_id,
+        spec,
+        view.nodata_override.cache_key(),
+        0,
+        chunk_index,
+    );
     if let Some(cached) = ctx.chunk_cache.get_cached(&key) {
         return Ok(Some(cached));
     }

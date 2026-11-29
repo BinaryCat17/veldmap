@@ -205,12 +205,22 @@ impl OverlayLayer {
                     let sanitized = nodata.sanitized();
                     let mut superseded = Vec::new();
                     let mut changed = false;
-                    if let Ok(Some(old)) = asset.set_nodata_override(sanitized) {
-                        superseded.push(old);
-                        changed = true;
-                    }
-                    if style.set_nodata_override(sanitized) {
-                        changed = true;
+                    match asset.set_nodata_override(sanitized) {
+                        Ok(Some(old)) => {
+                            superseded.push(old);
+                            style.set_nodata_override(sanitized);
+                            changed = true;
+                        }
+                        Ok(None) => {
+                            changed = style.set_nodata_override(sanitized);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                layer_id = self.id.0,
+                                error = %err,
+                                "Failed to apply NoData override to raster asset"
+                            );
+                        }
                     }
                     if changed {
                         style.scientific_mut().reset_stats();

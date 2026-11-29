@@ -11,6 +11,7 @@ fn sample_loaded(name: &str) -> LoadedVectorData {
             GeoJsonGeometry::Point(GeoPoint::new(47.2, 39.7)),
         )],
     });
+    let resolved_ids = veldmap_core::geo::resolve_feature_ids(&fc.features);
     LoadedVectorData {
         path: PathBuf::from(format!("/tmp/{name}.geojson")),
         feature_count: 1,
@@ -19,6 +20,7 @@ fn sample_loaded(name: &str) -> LoadedVectorData {
             &fc,
             DEFAULT_VECTOR_MAX_CHORD_DEG,
         )),
+        resolved_ids,
         collection: fc,
     }
 }
@@ -119,6 +121,7 @@ fn combined_polygon_geometry_unions_multi_feature_geojson_and_skips_in_memory_pe
             GeoJsonFeature::new(Some("f3".into()), GeoJsonGeometry::Polygon(p4)),
         ],
     });
+    let resolved_ids = veldmap_core::geo::resolve_feature_ids(&fc.features);
     let loaded = LoadedVectorData {
         path: PathBuf::from("/tmp/parcels.geojson"),
         feature_count: 4,
@@ -127,6 +130,7 @@ fn combined_polygon_geometry_unions_multi_feature_geojson_and_skips_in_memory_pe
             &fc,
             DEFAULT_VECTOR_MAX_CHORD_DEG,
         )),
+        resolved_ids,
         collection: fc,
     };
     let mut stack = VectorLayerStack::default();
@@ -161,4 +165,37 @@ fn combined_polygon_geometry_unions_multi_feature_geojson_and_skips_in_memory_pe
     assert!(stack.remove(drawn1));
     let name2 = stack.alloc_drawn_aoi_name();
     assert_eq!(name2, "Drawn AOI #2");
+}
+
+#[test]
+fn inspect_at_respects_visibility_opacity_top_to_bottom_order_and_bounds() {
+    let mut stack = VectorLayerStack::default();
+    let (bottom_id, _) = stack.push_loaded(sample_loaded("bottom"), true, 1.0, false);
+    let (top_id, _) = stack.push_loaded(sample_loaded("top"), true, 1.0, false);
+
+    // Clicking on (47.2, 39.7) returns top-to-bottom order.
+    let hits = stack.inspect_at(GeoPoint::new(47.2, 39.7), 100.0);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].layer_name, "top.geojson");
+    assert_eq!(hits[1].layer_name, "bottom.geojson");
+
+    // Clicking far away is rejected cleanly by bounds pre-filter.
+    assert!(
+        stack
+            .inspect_at(GeoPoint::new(-30.0, -60.0), 100.0)
+            .is_empty()
+    );
+
+    // Hidden or fully transparent layers are skipped (consistent with draw_layers).
+    assert!(stack.set_opacity(top_id, 0.0));
+    let hits_after_alpha = stack.inspect_at(GeoPoint::new(47.2, 39.7), 100.0);
+    assert_eq!(hits_after_alpha.len(), 1);
+    assert_eq!(hits_after_alpha[0].layer_name, "bottom.geojson");
+
+    assert!(stack.set_visible(bottom_id, false));
+    assert!(
+        stack
+            .inspect_at(GeoPoint::new(47.2, 39.7), 100.0)
+            .is_empty()
+    );
 }

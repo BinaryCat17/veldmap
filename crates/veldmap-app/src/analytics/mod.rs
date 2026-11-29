@@ -8,7 +8,6 @@
 
 mod csv;
 mod engine;
-mod polygon_raster;
 mod stats;
 mod types;
 
@@ -31,7 +30,6 @@ pub(crate) use csv::export_analytics_csv;
 pub(crate) use csv::{export_pixel_series_csv, export_zonal_series_csv};
 #[cfg(test)]
 pub(crate) use engine::{run_pixel_series_job, run_zonal_series_job};
-pub(crate) use polygon_raster::point_in_geo_geometry;
 pub(crate) use types::{
     AnalyticsAoiOption, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
     PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
@@ -447,7 +445,7 @@ impl AnalyticsController {
             Some(AnalyticsResult::Zonal(zonal)) => zonal
                 .polygons
                 .iter()
-                .find(|p| point_in_geo_geometry(&p.geometry, pt))
+                .find(|p| p.geometry.contains_point(pt))
                 .map(|p| p.polygon_index),
             _ => return false,
         };

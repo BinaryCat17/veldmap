@@ -463,3 +463,90 @@ fn frame_pixel_affine_same_crs_unclamped_and_webmercator_wrap_guard() {
         "antimeridian-straddling WebMercator frames must not compose an unwrapped direct affine"
     );
 }
+
+#[test]
+fn global_subdivided_geographic_tie_grid_recovers_exact_affine_and_position_vector_pulkovo_matches()
+{
+    use crate::geo::binding::{ExportCrs, FrameExportGeoref, SingletonAxisPolicy, Tie, TieGrid};
+    use crate::geo::crs::{CrsSpec, Datum, PULKOVO_1942, Projection, System};
+
+    // Global 360x180 EPSG:4326 raster: sample_geographic_affine_pixels subdivides
+    // lon > 170 deg into > 2x2 nodes, yet recover_pixel_affine must recover the
+    // exact affine rather than falsely classifying it as DenseTieGrid.
+    let affine = [1.0, 0.0, -180.0, 0.0, -1.0, 90.0];
+    let samples = TieGrid::sample_geographic_affine_pixels(
+        affine,
+        360,
+        180,
+        0.0,
+        SingletonAxisPolicy::ValidateAndClamp,
+    )
+    .expect("valid samples");
+    let ties: Vec<Tie> = samples
+        .into_iter()
+        .map(|s| Tie {
+            fx: s.px / 360.0,
+            fy: s.py / 180.0,
+            lat: s.lat,
+            lon: s.lon,
+        })
+        .collect();
+    let grid = TieGrid::new(&ties).expect("valid subdivided tie grid");
+    assert!(
+        grid.is_dense(),
+        "global >170 deg geographic tie grid must subdivide into > 2x2 nodes"
+    );
+    let crs = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    let frame = Frame::from_grid_with_crs(grid, Some(&crs));
+    match frame.export_georef(360, 180) {
+        FrameExportGeoref::Affine {
+            crs: ExportCrs::GeographicEpsg { code: 4326, .. },
+            pixel_affine,
+        } => {
+            for (got, exp) in pixel_affine.iter().zip(affine.iter()) {
+                assert!((got - exp).abs() < 1e-9, "got={got}, exp={exp}");
+            }
+        }
+        other => panic!("expected global geographic affine export, got {other:?}"),
+    }
+
+    // PositionVector Pulkovo 1942 (as parsed from GeogTOWGS84GeoKey) must match
+    // CoordinateFrame PULKOVO_1942 in standard_epsg(), label(), and to_wkt1().
+    let pulkovo_pv = Datum::from_towgs84(PULKOVO_1942.ellipsoid, PULKOVO_1942.to_towgs84());
+    assert_ne!(pulkovo_pv, PULKOVO_1942);
+    assert!(pulkovo_pv.same_datum(&PULKOVO_1942));
+
+    let Projection::Transverse { system: gk7, .. } = Projection::from_epsg(28407).expect("GK 7")
+    else {
+        panic!("expected GK 7 Transverse");
+    };
+    let gk7_pv = System {
+        datum: pulkovo_pv,
+        ..gk7
+    };
+    assert_eq!(gk7_pv.standard_epsg(), Some(28407));
+
+    let Projection::Transverse { system: msk2, .. } =
+        Projection::from_epsg(6336102).expect("MSK-61 zone 2")
+    else {
+        panic!("expected MSK-61 Transverse");
+    };
+    let msk2_pv = System {
+        datum: pulkovo_pv,
+        ..msk2
+    };
+    assert_eq!(msk2_pv.standard_epsg(), None);
+    let wkt = msk2_pv.to_wkt1(None);
+    assert!(
+        wkt.contains("Pulkovo_1942"),
+        "expected Pulkovo_1942 in {wkt}"
+    );
+    assert!(
+        wkt.contains("Krassowsky 1940"),
+        "expected Krassowsky 1940 in {wkt}"
+    );
+    assert!(
+        wkt.contains("MSK-61 / Pulkovo 1942 zone 2"),
+        "expected MSK-61 label in {wkt}"
+    );
+}

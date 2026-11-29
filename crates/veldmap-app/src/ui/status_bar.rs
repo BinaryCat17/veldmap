@@ -92,9 +92,24 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
     (format!("{main_str}{short_scl}"), hover_extra)
 }
 
+/// Format one epoch's sample ([`crate::layers::DiffEpochSample`]) for a
+/// temporal-diff readout.
+pub(crate) fn format_diff_epoch_sample(s: crate::layers::DiffEpochSample) -> String {
+    match s {
+        crate::layers::DiffEpochSample::Value(x) => format::format_scalar(x),
+        crate::layers::DiffEpochSample::Masked => "masked".to_owned(),
+        crate::layers::DiffEpochSample::Nodata => "nodata".to_owned(),
+        crate::layers::DiffEpochSample::Unavailable => "n/a".to_owned(),
+    }
+}
+
 /// Format a zoom-invariant [`CursorReadout`] into `(status_text, tooltip_text)`
-/// for the single-line GIS status bar.
-pub(crate) fn format_cursor_readout(readout: &CursorReadout) -> (String, String) {
+/// for the single-line GIS status bar (`show_remote_cache_hint = true`) or the
+/// Click-to-Inspect popover (`show_remote_cache_hint = false`).
+pub(crate) fn format_cursor_readout(
+    readout: &CursorReadout,
+    show_remote_cache_hint: bool,
+) -> (String, String) {
     let mut hover_extra: Option<String> = None;
     let val_text = match &readout.value {
         CursorReadoutValue::Rgba([r, g, b, a]) => {
@@ -148,18 +163,12 @@ pub(crate) fn format_cursor_readout(readout: &CursorReadout) -> (String, String)
             text
         }
         CursorReadoutValue::TemporalDiff(td) => {
-            let fmt_sample = |s: crate::layers::DiffEpochSample| match s {
-                crate::layers::DiffEpochSample::Value(x) => format::format_scalar(x),
-                crate::layers::DiffEpochSample::Masked => "masked".to_owned(),
-                crate::layers::DiffEpochSample::Nodata => "nodata".to_owned(),
-                crate::layers::DiffEpochSample::Unavailable => "n/a".to_owned(),
-            };
             hover_extra = Some(format!(
                 "A ({}): {}\nB ({}): {} @ ({},{})",
                 td.label_a,
-                fmt_sample(td.sample_a),
+                format_diff_epoch_sample(td.sample_a),
                 td.label_b,
-                fmt_sample(td.sample_b),
+                format_diff_epoch_sample(td.sample_b),
                 readout.pixel.0,
                 readout.pixel.1
             ));
@@ -201,7 +210,13 @@ pub(crate) fn format_cursor_readout(readout: &CursorReadout) -> (String, String)
         None => format!("Native base-resolution readout: {}", readout.layer_name),
     };
     if remote_cache_hint {
-        tip.push_str("\nRemote COG hover is cache-only: zoom in to load native-resolution tiles.");
+        if show_remote_cache_hint {
+            tip.push_str(
+                "\nRemote COG hover is cache-only: zoom in to load native-resolution tiles.",
+            );
+        } else {
+            tip.push_str("\nRemote COG chunk read failed or timed out.");
+        }
     }
     (val_text, tip)
 }
@@ -231,7 +246,7 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
 
         if let Some(readout) = cursor_readout {
             ui.separator();
-            let (val_text, tip) = format_cursor_readout(readout);
+            let (val_text, tip) = format_cursor_readout(readout, true);
             ui.monospace(val_text).on_hover_text(tip);
         }
 
@@ -324,15 +339,25 @@ mod tests {
             log10_db: false,
             value: CursorReadoutValue::Unavailable,
         };
-        let (text, tip) = format_cursor_readout(&base);
+        let (text, tip) = format_cursor_readout(&base, true);
         assert_eq!(text, "n/a @ (10,20)");
         assert!(tip.contains("cache-only"), "expected remote hint: {tip}");
+
+        let (_, inspect_tip) = format_cursor_readout(&base, false);
+        assert!(
+            !inspect_tip.contains("cache-only"),
+            "inspect popover must not show cache-only hover hint: {inspect_tip}"
+        );
+        assert!(
+            inspect_tip.contains("failed or timed out"),
+            "inspect popover should explain remote read failure: {inspect_tip}"
+        );
 
         let local = CursorReadout {
             is_remote: false,
             ..base.clone()
         };
-        let (_, local_tip) = format_cursor_readout(&local);
+        let (_, local_tip) = format_cursor_readout(&local, true);
         assert!(!local_tip.contains("cache-only"));
 
         // BandMath where float bands are cached but active remote SCL mask is uncached.
@@ -352,7 +377,7 @@ mod tests {
             }),
             ..base
         };
-        let (_, bm_tip) = format_cursor_readout(&bm_scl_missing);
+        let (_, bm_tip) = format_cursor_readout(&bm_scl_missing, true);
         assert!(
             bm_tip.contains("cache-only"),
             "expected remote cache-only hint when BandMath has_unavailable is true: {bm_tip}"

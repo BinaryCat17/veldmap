@@ -173,13 +173,18 @@ jobs:
               if feat_name != "test-support" and (vals & {"tiff", "dep:tiff"}):
                   errors.append(f"veldmap-raster feature `{feat_name}` must not enable `tiff`")
           for crate_name, data in manifests.items():
-              for sec in ("dependencies", "build-dependencies"):
-                  spec = data.get(sec, {}).get("veldmap-raster")
+              dep_tables = [(sec, data.get(sec, {})) for sec in ("dependencies", "build-dependencies")]
+              for tgt_name, tgt in data.get("target", {}).items():
+                  if isinstance(tgt, dict):
+                      for sec in ("dependencies", "build-dependencies"):
+                          dep_tables.append((f"target.{tgt_name}.{sec}", tgt.get(sec, {})))
+              for sec_label, table in dep_tables:
+                  spec = table.get("veldmap-raster")
                   if isinstance(spec, dict):
                       enabled = set(spec.get("features", []))
                       if enabled & {"test-support", "tiff"}:
                           errors.append(
-                              f"{crate_name} [{sec}] must not enable veldmap-raster features {sorted(enabled & {'test-support', 'tiff'})}"
+                              f"{crate_name} [{sec_label}] must not enable veldmap-raster features {sorted(enabled & {'test-support', 'tiff'})}"
                           )
 
           # 2. Internal `veldmap-app` module isolation checks (strip comments first).
@@ -202,6 +207,7 @@ jobs:
                   errors.append(f"{rs_path}: forbidden ui/ reference `{match.group(0)}`")
 
           layers_forbidden = re.compile(
+              r"\b(egui|eframe|rfd)\b|"
               r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|analytics|measure|format)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/layers").rglob("*.rs")):

@@ -46,6 +46,16 @@ impl OverlayManager {
                     self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
                         layer.apply_timeline_single_raster_edit(sr_edit)
                     });
+                if changed
+                    && matches!(
+                        sr_edit,
+                        super::SingleRasterEdit::CategoricalPalette(_)
+                            | super::SingleRasterEdit::StretchPreset(_)
+                            | super::SingleRasterEdit::SetNodataOverride(_)
+                    )
+                {
+                    self.click_inspect.clear();
+                }
                 self.finish_nodata_superseded_edit(id, changed, superseded)
             }
             TimelineEdit::BandMath(bm_edit) => {
@@ -109,6 +119,7 @@ impl OverlayManager {
             }
         });
         if changed {
+            self.click_inspect.clear();
             self.sync_timeline_epochs(id);
             self.request_band_stats_if_needed(id);
         }

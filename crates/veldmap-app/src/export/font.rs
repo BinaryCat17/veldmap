@@ -3,9 +3,10 @@
 //! present in `Cargo.lock` via `epaint`) with exact analytic anti-aliased
 //! non-zero winding scanline coverage.
 
+use skrifa::charmap::Charmap;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 /// Measured pixel bounds and vertical metrics for a single-line text run.
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +28,14 @@ impl DejaVuRasterizer {
         Some(Self { font })
     }
 
+    #[inline]
+    fn resolve_glyph(charmap: &Charmap<'_>, ch: char) -> Option<GlyphId> {
+        if ch.is_control() {
+            return None;
+        }
+        Some(charmap.map(ch).unwrap_or(GlyphId::NOTDEF))
+    }
+
     /// Measure pixel width and vertical line metrics for `text` at `font_px`.
     pub(super) fn measure(&self, text: &str, font_px: f32) -> TextMetrics {
         let size = Size::new(font_px.max(4.0));
@@ -37,7 +46,7 @@ impl DejaVuRasterizer {
 
         let mut width = 0.0_f32;
         for ch in text.chars() {
-            if let Some(gid) = charmap.map(ch)
+            if let Some(gid) = Self::resolve_glyph(&charmap, ch)
                 && let Some(adv) = glyph_metrics.advance_width(gid)
             {
                 width += adv;
@@ -52,8 +61,8 @@ impl DejaVuRasterizer {
         }
     }
 
-    /// Clip `text` so its rendered width fits within `max_width_px`, appending
-    /// `"…"` when truncated.
+    /// Clip `text` so its rendered width fits strictly within `max_width_px`,
+    /// appending `"…"` when truncated.
     pub(super) fn clip_to_width(&self, text: &str, font_px: f32, max_width_px: i32) -> String {
         if max_width_px <= 0 {
             return String::new();
@@ -65,20 +74,20 @@ impl DejaVuRasterizer {
         let loc = LocationRef::default();
         let charmap = self.font.charmap();
         let glyph_metrics = self.font.glyph_metrics(size, loc);
-        let ellipsis_w = charmap
-            .map('…')
+        let ellipsis_w = Self::resolve_glyph(&charmap, '…')
             .and_then(|gid| glyph_metrics.advance_width(gid))
             .unwrap_or(font_px * 0.6);
-        let budget = (max_width_px as f32 - ellipsis_w).max(0.0);
+        if ellipsis_w.ceil() as i32 > max_width_px {
+            return String::new();
+        }
 
         let mut out = String::new();
         let mut acc = 0.0_f32;
         for ch in text.chars() {
-            let adv = charmap
-                .map(ch)
+            let adv = Self::resolve_glyph(&charmap, ch)
                 .and_then(|gid| glyph_metrics.advance_width(gid))
                 .unwrap_or(0.0);
-            if acc + adv > budget && !out.is_empty() {
+            if (acc + adv + ellipsis_w).ceil() as i32 > max_width_px {
                 break;
             }
             out.push(ch);
@@ -132,7 +141,7 @@ impl DejaVuRasterizer {
         let mut pen = FlattenPen::new();
 
         for ch in text.chars() {
-            let Some(gid) = charmap.map(ch) else {
+            let Some(gid) = Self::resolve_glyph(&charmap, ch) else {
                 continue;
             };
             let adv = glyph_metrics.advance_width(gid).unwrap_or(0.0);
@@ -141,9 +150,11 @@ impl DejaVuRasterizer {
                 if outline
                     .draw(DrawSettings::unhinted(size, loc), &mut pen)
                     .is_ok()
-                    && !pen.edges.is_empty()
                 {
-                    rasterize_edges(&pen.edges, &mut blend);
+                    pen.close();
+                    if !pen.edges.is_empty() {
+                        rasterize_edges(&pen.edges, &mut blend);
+                    }
                 }
             }
             cursor_x += adv;
@@ -324,8 +335,8 @@ fn rasterize_edges(edges: &[Edge], blend: &mut impl FnMut(i32, i32, f32)) {
     let ix1 = max_x.ceil() as i32;
     let iy0 = min_y.floor() as i32;
     let iy1 = max_y.ceil() as i32;
-    let width = (ix1 - ix0).max(0) as usize;
-    let height = (iy1 - iy0).max(0) as usize;
+    let width = ix1.saturating_sub(ix0).max(0) as usize;
+    let height = iy1.saturating_sub(iy0).max(0) as usize;
     if width == 0 || height == 0 || width > 2048 || height > 2048 {
         return;
     }

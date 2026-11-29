@@ -1209,3 +1209,109 @@ fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_o
         n.shutdown();
     }
 }
+
+#[test]
+fn shared_source_nodata_override_commit_hide_and_remove_prune_orphaned_revisions() {
+    use veldmap_core::tile::NodataOverride;
+
+    use crate::layers::{OverlayEdit, SingleRasterEdit};
+
+    let dir = TestTempDir::new("shared-nodata-prune");
+    let tif_path = dir.path().join("sci_shared.tif");
+    write_tiled_geotiff_cog(&tif_path, 32, 32, [40, 80, 120]).expect("write shared cog");
+
+    let budget = MemoryBudget::default();
+    let shutdown = CancelToken::new();
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: None,
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    // Open the same file twice so both layers share one `SourceId`.
+    let mut ids = Vec::new();
+    let mut center = None;
+    for _ in 0..2 {
+        mgr.begin_open_file(OpenOverlayRequest {
+            path: &tif_path,
+            visible: true,
+            opacity: 1.0,
+            crs_override: None,
+            style: None,
+            fly_to: false,
+            restore_id: None,
+        })
+        .expect("queue local open");
+        match wait_for_io_event(&mut mgr) {
+            OverlayIoEvent::Opened { id, bounds, .. } => {
+                ids.push(id);
+                center = bounds;
+            }
+            other => panic!("expected Opened, got {other:?}"),
+        }
+    }
+    let (_id_a, id_b) = (ids[0], ids[1]);
+    let bounds = center.expect("valid footprint");
+
+    // Start Click-to-Inspect; committing a NoData override on Layer B must clear
+    // stale click-inspect state and NOT prune the base `rev = 0` spec still used by Layer A.
+    mgr.start_click_inspect(
+        veldmap_core::geo::GeoPoint::new(bounds.lat, bounds.lon),
+        None,
+    );
+    assert!(mgr.click_inspect_point().is_some());
+
+    let commit = mgr.edit_layer(
+        id_b,
+        OverlayEdit::SingleRaster(SingleRasterEdit::SetNodataOverride(NodataOverride::Value(
+            0.0,
+        ))),
+    );
+    assert!(commit.changed);
+    assert!(commit.topology_changed);
+    assert!(
+        commit.prune_streams.is_empty(),
+        "base rev=0 is still actively used by Layer A"
+    );
+    assert!(
+        mgr.click_inspect_point().is_none(),
+        "committing NoData override must invalidate stale Click-to-Inspect"
+    );
+
+    // Hiding Layer B must prune Layer B's unique `Value(0.0)` revision even though
+    // Layer A still shares the same `SourceId` and `StreamKey`.
+    let hide_b = mgr.edit_layer(id_b, OverlayEdit::SetVisible(false));
+    assert!(hide_b.changed);
+    assert_eq!(
+        hide_b.prune_streams.len(),
+        1,
+        "hiding shared-source Layer B must prune its orphaned non-default decode_rev"
+    );
+    assert_ne!(hide_b.prune_streams[0].1.decode_rev, 0);
+
+    // Re-show Layer B, then remove it: removing Layer B must likewise prune its
+    // unique `decode_rev` without purging the shared `SourceId`.
+    let _ = mgr.edit_layer(id_b, OverlayEdit::SetVisible(true));
+    let remove_b = mgr.edit_layer(id_b, OverlayEdit::Remove);
+    assert!(remove_b.purge_sources.is_empty());
+    assert_eq!(remove_b.prune_streams.len(), 1);
+    assert_ne!(remove_b.prune_streams[0].1.decode_rev, 0);
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+}
