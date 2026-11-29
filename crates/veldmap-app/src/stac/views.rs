@@ -16,11 +16,11 @@ use super::{
     StacRecipeAssetView, StacRecipeView,
 };
 
-const S2_ALPS_B08_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/MS/2023/8/S2A_32TMS_20230820_0_L2A/B08.tif";
-const S2_ALPS_B04_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/MS/2023/8/S2A_32TMS_20230820_0_L2A/B04.tif";
-const S2_ALPS_B03_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/MS/2023/8/S2A_32TMS_20230820_0_L2A/B03.tif";
-const S2_ALPS_SCL_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/MS/2023/8/S2A_32TMS_20230820_0_L2A/SCL.tif";
-const S2_ALPS_TCI_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/MS/2023/8/S2A_32TMS_20230820_0_L2A/TCI.tif";
+const S2_ALPS_B08_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/LS/2025/9/S2B_32TLS_20250920_0_L2A/B08.tif";
+const S2_ALPS_B04_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/LS/2025/9/S2B_32TLS_20250920_0_L2A/B04.tif";
+const S2_ALPS_B03_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/LS/2025/9/S2B_32TLS_20250920_0_L2A/B03.tif";
+const S2_ALPS_SCL_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/LS/2025/9/S2B_32TLS_20250920_0_L2A/SCL.tif";
+const S2_ALPS_TCI_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/LS/2025/9/S2B_32TLS_20250920_0_L2A/TCI.tif";
 const COP_DEM_MATTERHORN_URL: &str = "https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_E007_00_DEM/Copernicus_DSM_COG_10_N46_00_E007_00_DEM.tif";
 
 fn external_bands_from_asset(asset: &StacAsset) -> Vec<ExternalBandMeta> {
