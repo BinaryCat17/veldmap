@@ -11,6 +11,7 @@ use crate::format;
 use crate::ui;
 use crate::ui::analytics::{AnalyticsPanelInputs, show_analytics_panel};
 use crate::ui::crs_picker::show_crs_picker_window;
+use crate::ui::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
 use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
 use crate::ui::hud;
 use crate::ui::measure::show_measure_window;
@@ -23,6 +24,29 @@ use crate::ui::workbench::{
 use super::VeldmapApp;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
 use super::viewport_input::{ViewportInputCtx, ViewportToolMode};
+
+fn sanitize_export_filename(layer_name: &str) -> String {
+    let stem: String = layer_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = stem.trim_matches(|c| c == '_' || c == '.');
+    if trimmed.is_empty() {
+        "veldmap_export.tif".to_owned()
+    } else if trimmed.to_ascii_lowercase().ends_with(".tif")
+        || trimmed.to_ascii_lowercase().ends_with(".tiff")
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.tif")
+    }
+}
 
 impl VeldmapApp {
     pub(super) fn show_toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
@@ -104,6 +128,69 @@ impl VeldmapApp {
         ) {
             self.trigger_export_png_save_dialog(frame);
             needs_repaint = true;
+        }
+        if self.panels.export_geotiff.open {
+            let layers = self.scene.geotiff_layer_options();
+            let aois = self.scene.geotiff_aoi_options();
+            let bounds = self
+                .panels
+                .export_geotiff
+                .sync_and_resolve_bounds(&layers, &aois);
+            let viewport_bbox = self.current_viewport_bbox();
+            let preview = self
+                .panels
+                .export_geotiff
+                .selected_layer
+                .map(|id| self.scene.preview_geotiff_export(id, bounds, viewport_bbox));
+            let progress = self.scene.geotiff_export().progress().cloned();
+            let last_outcome = self.scene.geotiff_export().last_outcome().cloned();
+            let act = show_export_geotiff_modal(
+                ctx,
+                &mut self.panels.export_geotiff,
+                &ExportGeoTiffInputs {
+                    layers: &layers,
+                    aois: &aois,
+                    preview: preview.as_ref(),
+                    progress: progress.as_ref(),
+                    last_outcome: last_outcome.as_ref(),
+                },
+            );
+            if act.cancel_export {
+                self.scene.cancel_geotiff_export();
+                needs_repaint = true;
+            }
+            if act.pick_save_path {
+                let default_name = preview
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|p| sanitize_export_filename(&p.layer_name))
+                    .unwrap_or_else(|| "veldmap_export.tif".to_owned());
+                self.trigger_export_geotiff_save_dialog(&default_name, frame);
+                needs_repaint = true;
+            }
+        }
+        if let Some((point, layers, vectors)) = self.scene.click_inspect_state() {
+            use crate::ui::inspect_popover::{
+                InspectPopoverAction, InspectPopoverView, show_inspect_popover,
+            };
+            if let Some(inspect_action) = show_inspect_popover(
+                ctx,
+                InspectPopoverView {
+                    point,
+                    layers,
+                    vectors,
+                },
+            ) {
+                match inspect_action {
+                    InspectPopoverAction::Close => {
+                        self.scene.clear_click_inspect();
+                    }
+                    InspectPopoverAction::CopyCoordinates { label, text } => {
+                        self.copy_coord_to_clipboard(ctx, label, text);
+                    }
+                }
+                needs_repaint = true;
+            }
         }
         needs_repaint
     }
@@ -291,7 +378,7 @@ impl VeldmapApp {
                             swipe_divider_x,
                         },
                     ) {
-                        viewport_needs_repaint |= self.apply_viewport_event(ev);
+                        viewport_needs_repaint |= self.apply_viewport_event(ctx, ev);
                     }
 
                     let m_per_pt = self.camera.metres_per_pixel(height_pt);
@@ -391,13 +478,17 @@ impl VeldmapApp {
             .handle_keyboard_navigation(ctx, &mut self.camera, dt_s);
 
         if !ctx.egui_wants_keyboard_input() {
-            if (self.panels.draw_aoi_active
-                || self.swipe.is_active()
-                || self.scene.measure().is_active())
-                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            {
-                self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                active = true;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.panels.draw_aoi_active
+                    || self.swipe.is_active()
+                    || self.scene.measure().is_active()
+                {
+                    self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                    active = true;
+                } else if self.scene.click_inspect_state().is_some() {
+                    self.scene.clear_click_inspect();
+                    active = true;
+                }
             }
             // `Ctrl+Shift+C` / `Cmd+Shift+C`: quick copy cursor (or center) DD coordinates.
             if ctx.input(|i| {

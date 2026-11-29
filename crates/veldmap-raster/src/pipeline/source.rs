@@ -4,7 +4,7 @@
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::tile::{
-    BandKey, DecodedTile, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec,
+    BandKey, DecodedTile, NodataOverride, SourceFingerprint, SourceId, TileStreamSpec,
 };
 
 use crate::RasterError;
@@ -78,8 +78,9 @@ pub trait RasterSource: Send + Sync {
     }
 
     /// Return `true` when `Display` (`Rgba8UnormSrgb`) rendering still requires
-    /// computing an initial percentile stretch before tile decode.
-    fn needs_display_stretch(&self) -> bool {
+    /// computing an initial percentile stretch for `nodata` before tile decode.
+    fn needs_display_stretch(&self, nodata: NodataOverride) -> bool {
+        let _ = nodata;
         false
     }
 
@@ -97,15 +98,24 @@ pub trait RasterSource: Send + Sync {
     }
 
     /// Plan coalesced source byte ranges needed to compute the initial display
-    /// percentile stretch (empty when already computed or 8-bit identity).
-    fn plan_stretch_byte_ranges(&self) -> Result<Vec<ByteRange>, RasterError> {
+    /// percentile stretch for `nodata` (empty when already computed or 8-bit
+    /// identity).
+    fn plan_stretch_byte_ranges(
+        &self,
+        nodata: NodataOverride,
+    ) -> Result<Vec<ByteRange>, RasterError> {
+        let _ = nodata;
         Ok(Vec::new())
     }
 
     /// Plan coalesced source byte ranges needed to compute sampled statistics
-    /// for `band` (empty when already cached or unsupported).
-    fn plan_band_stats_byte_ranges(&self, band: BandKey) -> Result<Vec<ByteRange>, RasterError> {
-        let _ = band;
+    /// for `(band, nodata)` (empty when already cached or unsupported).
+    fn plan_band_stats_byte_ranges(
+        &self,
+        band: BandKey,
+        nodata: NodataOverride,
+    ) -> Result<Vec<ByteRange>, RasterError> {
+        let _ = (band, nodata);
         Ok(Vec::new())
     }
 
@@ -116,10 +126,10 @@ pub trait RasterSource: Send + Sync {
 
     /// Scheduler-facing [`PyramidMeta`] for stream `spec`.
     fn pyramid_meta(&self, spec: TileStreamSpec) -> Result<PyramidMeta, RasterError> {
-        if spec == DISPLAY_STREAM_SPEC {
+        if spec.same_stream(DISPLAY_STREAM_SPEC) {
             Ok(PyramidMeta {
                 source: self.source_id(),
-                spec: DISPLAY_STREAM_SPEC,
+                spec,
                 levels: self.description().levels.clone(),
             })
         } else {
@@ -157,12 +167,11 @@ pub trait RasterSource: Send + Sync {
         )))
     }
 
-    /// Zoom-invariant native-resolution CPU sample readout for `band` and
-    /// `format` at `(px, py)`.
+    /// Zoom-invariant native-resolution CPU sample readout for active stream
+    /// `spec` at `(px, py)`.
     fn sample_band(
         &self,
-        band: BandKey,
-        format: PixelFormat,
+        spec: TileStreamSpec,
         px: u32,
         py: u32,
         ctx: &DecodeContext<'_>,
@@ -184,32 +193,31 @@ pub trait RasterSource: Send + Sync {
         None
     }
 
-    /// Plan all base-IFD chunks intersecting `rect` for `(band, format)`, along
-    /// with validated byte ranges for remote COG batch prefetching.
+    /// Plan all base-IFD chunks intersecting `rect` for `spec`, along with
+    /// validated byte ranges for remote COG batch prefetching.
     fn plan_region_chunks(
         &self,
-        band: BandKey,
-        format: PixelFormat,
+        spec: TileStreamSpec,
         rect: PixelRect,
     ) -> Result<Vec<RegionChunkPlan>, RasterError> {
-        let _ = (band, format, rect);
+        let _ = (spec, rect);
         Err(RasterError::Decode(
             "chunked region reading is not supported by this raster format".to_owned(),
         ))
     }
 
-    /// Decode a single base-IFD chunk `chunk_index` for `(band, format)` into
-    /// physical `f64` scalar values or raw `u16` categorical classes, obeying
-    /// `cache_policy` and `ctx.budget_tracker` / `ctx.cancel`.
+    /// Decode a single base-IFD chunk `chunk_index` for `spec` into physical
+    /// `f64` scalar values or raw `u16` categorical classes, obeying
+    /// `cache_policy`, `ctx.nodata_override`, and `ctx.budget_tracker` /
+    /// `ctx.cancel`.
     fn read_region_chunk(
         &self,
-        band: BandKey,
-        format: PixelFormat,
+        spec: TileStreamSpec,
         chunk_index: u32,
         cache_policy: ChunkCachePolicy,
         ctx: &DecodeContext<'_>,
     ) -> Result<RegionChunk, RasterError> {
-        let _ = (band, format, chunk_index, cache_policy, ctx);
+        let _ = (spec, chunk_index, cache_policy, ctx);
         Err(RasterError::Decode(
             "chunked region reading is not supported by this raster format".to_owned(),
         ))

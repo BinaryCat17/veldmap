@@ -55,6 +55,19 @@ pub(super) enum MinMaxEvent {
 pub(super) fn show_min_max_drag(
     ui: &mut egui::Ui,
     drag_salt: (&str, LayerId),
+    lo: f64,
+    hi: f64,
+    reset_tooltip: Option<&str>,
+) -> MinMaxEvent {
+    show_min_max_drag_labeled(ui, drag_salt, None, lo, hi, reset_tooltip)
+}
+
+/// Shared `Min`/`Max` `DragValue` row with an optional leading channel label
+/// (e.g., `R`, `G`, `B`) and optional `Reset` button.
+pub(super) fn show_min_max_drag_labeled(
+    ui: &mut egui::Ui,
+    drag_salt: (&str, LayerId),
+    prefix: Option<(&str, egui::Color32)>,
     mut lo: f64,
     mut hi: f64,
     reset_tooltip: Option<&str>,
@@ -63,6 +76,9 @@ pub(super) fn show_min_max_drag(
     let drag_id = ui.scope_id().with(drag_salt);
     let mut event = MinMaxEvent::None;
     ui.horizontal(|ui| {
+        if let Some((lbl, color)) = prefix {
+            ui.label(egui::RichText::new(lbl).small().strong().color(color));
+        }
         ui.label(egui::RichText::new("Min").small());
         let r_lo = ui.add(egui::DragValue::new(&mut lo).speed(speed).max_decimals(4));
         ui.label(egui::RichText::new("Max").small());
@@ -198,5 +214,147 @@ pub(super) fn show_categorical_controls_with(
     });
     if let Some(nd) = cat.nodata_value {
         ui.weak(egui::RichText::new(format!("Nodata class: {nd}")).small());
+    }
+}
+
+/// Commit-only decode-time NoData / black-collar override control (never fires
+/// per-frame drag) shared across `SingleRaster` (Display/Scientific/Categorical)
+/// and `Timeline` (Single) cards.
+pub(super) fn show_nodata_override_controls(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    current: veldmap_core::tile::NodataOverride,
+    source_nodata: Option<f64>,
+    is_display: bool,
+    actions: &mut Vec<LayerUiAction>,
+    mut wrap_edit: impl FnMut(SingleRasterEdit) -> OverlayEdit,
+) {
+    use veldmap_core::tile::NodataOverride;
+
+    let current = current.sanitized();
+    let draft_id = ui.scope_id().with(("nodata_draft", layer_id));
+    let sync_id = ui.scope_id().with(("nodata_synced", layer_id));
+    let prev_key = ui.data_mut(|d| *d.get_temp_mut_or(sync_id, current.cache_key()));
+    let mut draft = ui.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(draft_id, || match current {
+            NodataOverride::Value(v) => format!("{v}"),
+            _ => source_nodata.map_or_else(|| "0".to_owned(), |v| format!("{v}")),
+        })
+        .clone()
+    });
+    if prev_key != current.cache_key() {
+        if let NodataOverride::Value(v) = current {
+            draft = format!("{v}");
+            ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
+        }
+        ui.data_mut(|d| d.insert_temp(sync_id, current.cache_key()));
+    }
+
+    let mode_label = match current {
+        NodataOverride::Source => match source_nodata {
+            Some(v) => format!("Source ({v})"),
+            None => "Source (none)".to_owned(),
+        },
+        NodataOverride::Value(v) => format!("Custom ({v})"),
+        NodataOverride::Disabled => "Off".to_owned(),
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("NoData").small());
+        egui::ComboBox::from_id_salt(("nodata_mode", layer_id))
+            .selected_text(egui::RichText::new(mode_label).small())
+            .width(108.0)
+            .show_ui(ui, |ui| {
+                let src_lbl = match source_nodata {
+                    Some(v) => format!("Source ({v})"),
+                    None => "Source (none)".to_owned(),
+                };
+                if ui
+                    .selectable_label(matches!(current, NodataOverride::Source), src_lbl)
+                    .clicked()
+                    && !matches!(current, NodataOverride::Source)
+                {
+                    actions.push(LayerUiAction::edit_raster(
+                        layer_id,
+                        wrap_edit(SingleRasterEdit::SetNodataOverride(NodataOverride::Source)),
+                    ));
+                }
+                if ui
+                    .selectable_label(matches!(current, NodataOverride::Value(_)), "Custom…")
+                    .clicked()
+                    && !matches!(current, NodataOverride::Value(_))
+                {
+                    let parsed = draft.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                    let val = parsed.or(source_nodata).unwrap_or(0.0);
+                    if let Some(ov) = NodataOverride::value(val) {
+                        actions.push(LayerUiAction::edit_raster(
+                            layer_id,
+                            wrap_edit(SingleRasterEdit::SetNodataOverride(ov)),
+                        ));
+                    }
+                }
+                if ui
+                    .selectable_label(
+                        matches!(current, NodataOverride::Disabled),
+                        "Off (all valid)",
+                    )
+                    .clicked()
+                    && !matches!(current, NodataOverride::Disabled)
+                {
+                    actions.push(LayerUiAction::edit_raster(
+                        layer_id,
+                        wrap_edit(SingleRasterEdit::SetNodataOverride(
+                            NodataOverride::Disabled,
+                        )),
+                    ));
+                }
+            });
+
+        if is_display
+            && current != NodataOverride::Value(0.0)
+            && ui
+                .small_button("0 collar")
+                .on_hover_text("Mask pure-black (0, 0, 0) collar pixels transparent at decode time")
+                .clicked()
+        {
+            actions.push(LayerUiAction::edit_raster(
+                layer_id,
+                wrap_edit(SingleRasterEdit::SetNodataOverride(NodataOverride::Value(
+                    0.0,
+                ))),
+            ));
+        }
+    });
+
+    if matches!(current, NodataOverride::Value(_)) {
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut draft)
+                    .desired_width(72.0)
+                    .hint_text("value"),
+            );
+            if resp.changed() {
+                ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
+            }
+            let parsed = draft
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(NodataOverride::value);
+            let commit_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let apply_clicked = ui
+                .add_enabled(parsed.is_some(), egui::Button::new("Apply").small())
+                .on_hover_text("Commit decode-time NoData override")
+                .clicked();
+            if (commit_enter || apply_clicked)
+                && let Some(ov) = parsed
+                && ov != current
+            {
+                actions.push(LayerUiAction::edit_raster(
+                    layer_id,
+                    wrap_edit(SingleRasterEdit::SetNodataOverride(ov)),
+                ));
+            }
+        });
     }
 }

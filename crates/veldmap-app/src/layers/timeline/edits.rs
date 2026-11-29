@@ -9,7 +9,7 @@ use crate::colormap::ColormapId;
 use crate::render::ScratchDemand;
 
 use super::super::band_math::BandMathStyle;
-use super::super::style::{LayerStyle, normalize_stretch_range};
+use super::super::style::normalize_stretch_range;
 use super::TimelineLayerData;
 use super::epoch::{ReadyComparePair, TimelineEpochContent, TimelineEpochState};
 use super::types::TimelineCompareMode;
@@ -256,18 +256,57 @@ impl TimelineLayerData {
 
     /// Apply a single-raster style mutation across all currently-ready `Single`
     /// epochs and sync `self.single_style` so newly opened epochs and saved
-    /// sessions inherit the edit.
-    pub(in crate::layers) fn apply_single_style_edit(
+    /// sessions inherit the edit. Returns `(changed, superseded_streams)` where
+    /// `superseded_streams` lists any `(source_id, old_spec)` whose `decode_rev`
+    /// changed due to a decode-time NoData override commit.
+    pub(in crate::layers) fn apply_single_raster_edit(
         &mut self,
-        mut edit: impl FnMut(&mut LayerStyle) -> bool,
-    ) -> bool {
+        edit: super::super::manager::SingleRasterEdit,
+    ) -> (
+        bool,
+        Vec<(
+            veldmap_core::tile::SourceId,
+            veldmap_core::tile::TileStreamSpec,
+        )>,
+    ) {
         if self.band_math_style.is_some() {
-            return false;
+            return (false, Vec::new());
         }
         let mut changed = false;
+        let mut superseded = Vec::new();
         for epoch in &mut self.epochs {
-            if let Some(TimelineEpochContent::Single { style, .. }) = epoch.ready_content_mut() {
-                changed |= edit(style);
+            if let Some(TimelineEpochContent::Single { asset, style }) = epoch.ready_content_mut() {
+                if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
+                    let sanitized = nodata.sanitized();
+                    if let Ok(Some(old)) = asset.set_nodata_override(sanitized) {
+                        superseded.push(old);
+                        style.set_nodata_override(sanitized);
+                        style.scientific_mut().reset_stats();
+                        changed = true;
+                    } else if style.set_nodata_override(sanitized) {
+                        style.scientific_mut().reset_stats();
+                        changed = true;
+                    }
+                } else {
+                    changed |= style.apply_edit(edit);
+                }
+            }
+        }
+        if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
+            let sanitized = nodata.sanitized();
+            if !changed {
+                let cur = self
+                    .single_style
+                    .as_ref()
+                    .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
+                        s.nodata_override
+                    });
+                if cur != sanitized {
+                    let mut spec = self.single_style.clone().unwrap_or_default();
+                    spec.nodata_override = sanitized;
+                    self.single_style = Some(spec);
+                    changed = true;
+                }
             }
         }
         if changed
@@ -275,7 +314,7 @@ impl TimelineLayerData {
         {
             self.single_style = style.saved_style(asset.source().as_ref(), asset.meta().spec);
         }
-        changed
+        (changed, superseded)
     }
 
     pub(in crate::layers) fn step_epoch(&mut self, delta: i32) -> bool {

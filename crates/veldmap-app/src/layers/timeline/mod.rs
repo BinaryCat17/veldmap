@@ -232,10 +232,6 @@ impl TimelineLayerData {
         self.single_style.as_ref()
     }
 
-    pub(super) fn analytics_filtered_indices(&self) -> Vec<usize> {
-        self.filtered_indices()
-    }
-
     pub(super) fn epoch(&self, idx: usize) -> Option<&TimelineEpoch> {
         self.epochs.get(idx)
     }
@@ -414,13 +410,25 @@ impl TimelineLayerData {
         })
     }
 
-    pub(super) fn has_single_source(&self, source_id: SourceId) -> bool {
+    pub(super) fn has_single_source_rev(&self, source_id: SourceId, decode_rev: u32) -> bool {
         self.epochs.iter().any(|e| {
             matches!(
                 e.ready_content(),
                 Some(TimelineEpochContent::Single { asset, .. })
-                    if asset.source_id() == source_id
+                    if asset.source_id() == source_id && asset.meta().spec.decode_rev == decode_rev
             )
+        })
+    }
+
+    pub(super) fn has_source_spec(
+        &self,
+        source_id: SourceId,
+        spec: veldmap_core::tile::TileStreamSpec,
+    ) -> bool {
+        self.epochs.iter().any(|e| {
+            e.ready_content().is_some_and(|c| {
+                c.any_asset(|a| a.source_id() == source_id && a.meta().spec == spec)
+            })
         })
     }
 

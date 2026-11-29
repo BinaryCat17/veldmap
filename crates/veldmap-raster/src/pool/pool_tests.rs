@@ -402,6 +402,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
         source: SourceId::new(7),
         band: veldmap_core::tile::BandKey::Display,
         format: PixelFormat::Rgba8UnormSrgb,
+        decode_rev: 2,
         x: 10,
         y: 20,
     };
@@ -409,6 +410,7 @@ fn probe_job_key_deduplicates_prioritizes_ahead_of_tiles_and_respects_root_rank(
         source: SourceId::new(7),
         band: veldmap_core::tile::BandKey::Index(0),
         format: PixelFormat::R32Float,
+        decode_rev: 2,
         x: 10,
         y: 20,
     };

@@ -47,6 +47,7 @@ pub(super) fn resolve_geographic_crs(geo_params: &GeoKeyParams) -> Option<CrsSpe
         let (datum, warning) = resolve_user_datum(geo_params);
         return Some(CrsSpec::Geographic {
             datum,
+            epsg: None,
             label: "User-defined geographic CRS".to_string(),
             warning,
         });
@@ -62,6 +63,7 @@ pub(super) fn resolve_geographic_crs(geo_params: &GeoKeyParams) -> Option<CrsSpe
     if let Some((datum, warning)) = known_datum_from_code(code_u32) {
         return Some(CrsSpec::Geographic {
             datum,
+            epsg: Some(code),
             label: format!("EPSG:{code}"),
             warning,
         });
@@ -73,6 +75,7 @@ pub(super) fn resolve_geographic_crs(geo_params: &GeoKeyParams) -> Option<CrsSpe
     );
     Some(CrsSpec::Geographic {
         datum: WGS84_DATUM,
+        epsg: Some(code),
         label: format!("EPSG:{code}"),
         warning: Some(DatumWarning::UnshiftedForeignDatum {
             label: format!("EPSG:{code}"),

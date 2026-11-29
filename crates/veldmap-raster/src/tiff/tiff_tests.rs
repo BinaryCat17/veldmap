@@ -120,6 +120,7 @@ fn display_mapping_distinguishes_leader_cancel_from_permanent_failure() {
                 budget_tracker: &t,
                 budget: &budget,
                 cancel: &cancel,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             s.display_mapping(&ctx)
         })
@@ -138,6 +139,7 @@ fn display_mapping_distinguishes_leader_cancel_from_permanent_failure() {
                 budget_tracker: &t,
                 budget: &budget,
                 cancel: &cancel,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             s.display_mapping(&ctx)
         })
@@ -194,6 +196,7 @@ fn display_mapping_distinguishes_leader_cancel_from_permanent_failure() {
                 budget_tracker: &t,
                 budget: &budget,
                 cancel: &lc,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             s.display_mapping(&ctx)
         })
@@ -215,6 +218,7 @@ fn display_mapping_distinguishes_leader_cancel_from_permanent_failure() {
                 budget_tracker: &t,
                 budget: &budget,
                 cancel: &cancel,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             s.display_mapping(&ctx)
         })
@@ -240,6 +244,7 @@ fn display_mapping_distinguishes_leader_cancel_from_permanent_failure() {
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &CancelToken::new(),
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
     assert_eq!(cancel_src.display_mapping(&ctx).expect("cached"), mapping);
 }
@@ -284,6 +289,7 @@ fn waiting_for_display_mapping_wakes_immediately_on_caller_cancel() {
                 budget_tracker: &tracker,
                 budget: &b,
                 cancel: &cancel,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             src.decode_pointwise_tile(DISPLAY_STREAM_SPEC, 0, 0, 0, &ctx)
         })
@@ -306,6 +312,7 @@ fn waiting_for_display_mapping_wakes_immediately_on_caller_cancel() {
                 budget_tracker: &tracker,
                 budget: &b,
                 cancel: &c,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             src.decode_pointwise_tile(DISPLAY_STREAM_SPEC, 0, 0, 0, &ctx)
         })
@@ -349,13 +356,19 @@ fn sample_band_rejects_unsupported_spec_without_io_and_enforces_output_working_c
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
 
     // U16 source queried as R8Uint is incompatible: must return Unavailable
     // upfront without touching the underlying chunk data.
     assert_eq!(
-        src.sample_band(BandKey::Index(0), PixelFormat::R8Uint, 0, 0, &ctx)
-            .expect("unsupported spec returns Unavailable"),
+        src.sample_band(
+            crate::pipeline::stream_spec_for_band(BandKey::Index(0), PixelFormat::R8Uint),
+            0,
+            0,
+            &ctx
+        )
+        .expect("unsupported spec returns Unavailable"),
         BandSample::Unavailable
     );
     assert_eq!(gate.tail_reads.load(Ordering::Acquire), 0);
@@ -370,10 +383,122 @@ fn sample_band_rejects_unsupported_spec_without_io_and_enforces_output_working_c
         budget_tracker: &tracker,
         budget: &tight_budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
     assert!(matches!(
-        src.sample_band(BandKey::Index(0), PixelFormat::R32Float, 0, 0, &tight_ctx),
+        src.sample_band(
+            crate::pipeline::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+            0,
+            0,
+            &tight_ctx
+        ),
         Err(RasterError::LimitExceeded { .. })
     ));
     assert_eq!(gate.tail_reads.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn nodata_override_isolates_chunk_cache_revs_and_applies_value_and_disabled() {
+    use crate::pipeline::ChunkCachePolicy;
+    use veldmap_core::tile::NodataOverride;
+
+    let mut bytes_cursor = Cursor::new(Vec::new());
+    {
+        let spec = super::Float32GeoTiffSpec {
+            width: 8,
+            height: 8,
+            rows_per_strip: 8,
+            compression: super::GeoTiffCompression::Deflate,
+            use_predictor3: true,
+            raster_type: super::GeoTiffRasterType::PixelIsArea,
+            pixel_affine: [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0],
+            crs: veldmap_core::geo::ExportCrs::ProjectedEpsg {
+                code: 32637,
+                label: "EPSG:32637".to_owned(),
+                wkt: None,
+            },
+            nodata: Some(-9999.0),
+            units: None,
+            description: None,
+        };
+        let mut writer = super::Float32GeoTiffWriter::new(&mut bytes_cursor, spec).expect("writer");
+        let mut px = vec![5.0_f32; 64];
+        px[0] = -9999.0; // declared source nodata
+        px[1] = 0.0; // candidate user nodata override
+        writer.write_strip(&px).expect("strip");
+        writer.finish().expect("finish");
+    }
+
+    let budget = MemoryBudget::default();
+    let cancel = CancelToken::new();
+    let src = TiffSource::open(
+        Arc::new(MemoryByteSource::from_vec(bytes_cursor.into_inner())),
+        SourceFingerprint::from_digest([55u8; 32]),
+        &budget,
+        &cancel,
+    )
+    .expect("open");
+
+    let chunk_cache = SharedChunkCache::new(budget.decoded_chunk_cache_bytes);
+    let tracker = DecodeBudgetTracker::new(budget.decode_working_bytes);
+    let base_spec = crate::pipeline::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
+
+    let scalar = |v: f64| BandSample::Scalar {
+        raw: v,
+        physical: v,
+    };
+
+    // 1. Source mode: pixel (0,0) = -9999 is Nodata; pixel (1,0) = 0.0 is valid.
+    let ctx_src = DecodeContext::new(&chunk_cache, &tracker, &budget, &cancel);
+    assert_eq!(
+        src.sample_band(base_spec, 0, 0, &ctx_src).expect("s0"),
+        BandSample::Nodata
+    );
+    assert_eq!(
+        src.sample_band(base_spec, 1, 0, &ctx_src).expect("s1"),
+        scalar(0.0)
+    );
+
+    // 2. Value(0.0) override on SAME shared chunk cache: pixel (1,0) becomes Nodata,
+    //    and pixel (0,0) = -9999 becomes finite because Value replaces source nodata.
+    let spec_zero = base_spec.with_nodata_override(NodataOverride::Value(0.0));
+    assert_ne!(spec_zero.decode_rev, base_spec.decode_rev);
+    let ctx_zero = DecodeContext::new(&chunk_cache, &tracker, &budget, &cancel)
+        .with_nodata_override(NodataOverride::Value(0.0));
+    assert_eq!(
+        src.sample_band(spec_zero, 1, 0, &ctx_zero).expect("z1"),
+        BandSample::Nodata
+    );
+    assert_eq!(
+        src.sample_band(spec_zero, 0, 0, &ctx_zero).expect("z0"),
+        scalar(-9999.0)
+    );
+    let chunk_zero = src
+        .read_region_chunk(spec_zero, 0, ChunkCachePolicy::ReadWrite, &ctx_zero)
+        .expect("chunk zero");
+    assert!(chunk_zero.sample_f64(1, 0).is_none());
+    assert_eq!(chunk_zero.sample_f64(0, 0), Some(-9999.0));
+
+    // 3. Disabled override: both -9999 and 0.0 are finite values.
+    let spec_off = base_spec.with_nodata_override(NodataOverride::Disabled);
+    let ctx_off = DecodeContext::new(&chunk_cache, &tracker, &budget, &cancel)
+        .with_nodata_override(NodataOverride::Disabled);
+    assert_eq!(
+        src.sample_band(spec_off, 0, 0, &ctx_off).expect("off0"),
+        scalar(-9999.0)
+    );
+    assert_eq!(
+        src.sample_band(spec_off, 1, 0, &ctx_off).expect("off1"),
+        scalar(0.0)
+    );
+
+    // 4. Re-querying original Source rev still returns original cached interpretation (no aliasing).
+    assert_eq!(
+        src.sample_band(base_spec, 0, 0, &ctx_src).expect("re0"),
+        BandSample::Nodata
+    );
+    assert_eq!(
+        src.sample_band(base_spec, 1, 0, &ctx_src).expect("re1"),
+        scalar(0.0)
+    );
 }

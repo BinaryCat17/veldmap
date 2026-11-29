@@ -32,11 +32,33 @@ impl OverlayLayer {
         }
     }
 
-    pub(in crate::layers) fn has_single_source(&self, source_id: SourceId) -> bool {
+    pub(in crate::layers) fn has_single_source_rev(
+        &self,
+        source_id: SourceId,
+        decode_rev: u32,
+    ) -> bool {
         match &self.kind {
-            LayerKind::SingleRaster { asset, .. } => asset.source_id() == source_id,
-            LayerKind::Timeline(tl) => tl.has_single_source(source_id),
+            LayerKind::SingleRaster { asset, .. } => {
+                asset.source_id() == source_id && asset.meta().spec.decode_rev == decode_rev
+            }
+            LayerKind::Timeline(tl) => tl.has_single_source_rev(source_id, decode_rev),
             LayerKind::BandMath(_) => false,
+        }
+    }
+
+    pub(in crate::layers) fn has_source_spec(
+        &self,
+        source_id: SourceId,
+        spec: TileStreamSpec,
+    ) -> bool {
+        match &self.kind {
+            LayerKind::SingleRaster { asset, .. } => {
+                asset.source_id() == source_id && asset.meta().spec == spec
+            }
+            LayerKind::BandMath(bm) => bm
+                .assets()
+                .any(|a| a.source_id() == source_id && a.meta().spec == spec),
+            LayerKind::Timeline(tl) => tl.has_source_spec(source_id, spec),
         }
     }
 
@@ -170,11 +192,35 @@ impl OverlayLayer {
     }
 
     /// Apply a `SingleRaster` style edit strictly to `SingleRaster` layers,
-    /// rejecting `BandMath` and `Timeline` layers cleanly.
-    pub(in crate::layers) fn apply_single_raster_edit(&mut self, edit: SingleRasterEdit) -> bool {
+    /// rejecting `BandMath` and `Timeline` layers cleanly. Returns `(changed,
+    /// superseded_streams)` where `superseded_streams` contains any
+    /// `(source_id, old_spec)` whose `decode_rev` changed on a NoData commit.
+    pub(in crate::layers) fn apply_single_raster_edit(
+        &mut self,
+        edit: SingleRasterEdit,
+    ) -> (bool, Vec<(SourceId, TileStreamSpec)>) {
         match &mut self.kind {
-            LayerKind::SingleRaster { style, .. } => style.apply_edit(edit),
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => false,
+            LayerKind::SingleRaster { asset, style } => {
+                if let SingleRasterEdit::SetNodataOverride(nodata) = edit {
+                    let sanitized = nodata.sanitized();
+                    let mut superseded = Vec::new();
+                    let mut changed = false;
+                    if let Ok(Some(old)) = asset.set_nodata_override(sanitized) {
+                        superseded.push(old);
+                        changed = true;
+                    }
+                    if style.set_nodata_override(sanitized) {
+                        changed = true;
+                    }
+                    if changed {
+                        style.scientific_mut().reset_stats();
+                    }
+                    (changed, superseded)
+                } else {
+                    (style.apply_edit(edit), Vec::new())
+                }
+            }
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) => (false, Vec::new()),
         }
     }
 
@@ -206,10 +252,10 @@ impl OverlayLayer {
     pub(in crate::layers) fn apply_timeline_single_raster_edit(
         &mut self,
         edit: SingleRasterEdit,
-    ) -> bool {
+    ) -> (bool, Vec<(SourceId, TileStreamSpec)>) {
         match &mut self.kind {
-            LayerKind::Timeline(tl) => tl.apply_single_style_edit(|s| s.apply_edit(edit)),
-            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) => false,
+            LayerKind::Timeline(tl) => tl.apply_single_raster_edit(edit),
+            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) => (false, Vec::new()),
         }
     }
 

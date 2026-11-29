@@ -15,21 +15,7 @@ fn tiff_io_err(err: ::tiff::TiffError) -> io::Error {
 fn write_utm37n_geotags<W: io::Write + io::Seek, K: ::tiff::encoder::TiffKind>(
     dir: &mut ::tiff::encoder::DirectoryEncoder<'_, W, K>,
 ) -> io::Result<()> {
-    let geokeys: [u16; 16] = [
-        1, 1, 0, 3, // header
-        1024, 0, 1, 1, // Projected
-        1025, 0, 1, 1, // PixelIsArea
-        3072, 0, 1, 32637, // EPSG:32637
-    ];
-    dir.write_tag(Tag::GeoKeyDirectoryTag, &geokeys[..])
-        .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::ModelPixelScaleTag, &[10.0_f64, 10.0, 0.0][..])
-        .map_err(tiff_io_err)?;
-    dir.write_tag(
-        Tag::ModelTiepointTag,
-        &[0.0_f64, 0.0, 0.0, 500_000.0, 5_250_000.0, 0.0][..],
-    )
-    .map_err(tiff_io_err)
+    write_utm37n_geotags_scaled(dir, 10.0)
 }
 
 fn write_cog_level(

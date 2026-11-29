@@ -221,6 +221,8 @@ impl ZonalAccumulator {
             };
         }
 
+        // Population weighted standard deviation (`sqrt(m2 / sum_w)`),
+        // matching GDAL/QGIS zonal conventions.
         let std_dev = if self.valid_px <= 1 {
             0.0
         } else {
@@ -255,10 +257,11 @@ impl ZonalAccumulator {
 
 /// Compute quantile `p in [0, 1]` over sorted `(value, weight)` samples.
 ///
-/// When `use_weights == false` (or all weights are equal), uses standard linear
-/// interpolation between order statistics (`i = p * (n - 1)`). When
-/// `use_weights == true`, interpolates linearly over cumulative midpoint
-/// weights so `p = 0.5` returns the exact weighted median.
+/// When `use_weights == false` (approximate A-Res reservoir mode), uses R
+/// type-7 linear interpolation between order statistics (`i = p * (n - 1)`).
+/// When `use_weights == true` (exact mode), interpolates linearly over
+/// cumulative midpoint weights (Hazen midpoints when weights are equal) so
+/// `p = 0.5` returns the exact weighted median.
 fn weighted_quantile(sorted: &[(f64, f64)], p: f64, use_weights: bool) -> Option<f64> {
     let n = sorted.len();
     if n == 0 {

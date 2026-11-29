@@ -9,7 +9,9 @@ use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TE
 
 use super::LayerUiAction;
 use super::band_math_card::show_band_math_controls;
-use super::style_controls::{show_categorical_controls, show_scientific_controls};
+use super::style_controls::{
+    show_categorical_controls, show_nodata_override_controls, show_scientific_controls,
+};
 use super::timeline_card::show_timeline_controls;
 
 fn show_layer_status_banners(ui: &mut egui::Ui, layer: &LayerSummary) {
@@ -51,7 +53,7 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                 let current_label = single
                     .band_options
                     .iter()
-                    .find(|opt| opt.spec == single.active_spec)
+                    .find(|opt| opt.spec.same_stream(single.active_spec))
                     .map_or("Display (RGB)", |opt| opt.label.as_str());
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Band").small());
@@ -60,7 +62,7 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                         .width(172.0)
                         .show_ui(ui, |ui| {
                             for opt in &single.band_options {
-                                let selected = opt.spec == single.active_spec;
+                                let selected = opt.spec.same_stream(single.active_spec);
                                 if ui.selectable_label(selected, &opt.label).clicked() && !selected
                                 {
                                     actions.push(LayerUiAction::SetStream(layer.id, opt.spec));
@@ -75,6 +77,16 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
             } else if let Some(cat) = single.categorical {
                 show_categorical_controls(ui, layer.id, cat, actions);
             }
+
+            show_nodata_override_controls(
+                ui,
+                layer.id,
+                single.nodata_override,
+                single.source_nodata,
+                single.scientific.is_none() && single.categorical.is_none(),
+                actions,
+                OverlayEdit::SingleRaster,
+            );
         }
         LayerSummaryKind::BandMath(bm) => {
             show_band_math_controls(ui, layer.id, bm, actions);
@@ -164,6 +176,13 @@ fn show_layer_actions(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Vec
             {
                 actions.push(LayerUiAction::ReloadBypassCache(layer.id));
             }
+        }
+        if ui
+            .small_button("GeoTIFF…")
+            .on_hover_text("Export Float32 GeoTIFF (preserving CRS, Band Math, SCL/NoData masks)")
+            .clicked()
+        {
+            actions.push(LayerUiAction::OpenExportGeoTiff(layer.id));
         }
         if ui
             .small_button("Remove")

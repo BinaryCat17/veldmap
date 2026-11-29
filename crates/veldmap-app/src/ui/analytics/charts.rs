@@ -24,13 +24,18 @@ const CHART_GRID: egui::Color32 = egui::Color32::from_gray(44);
 const CHART_BORDER: egui::Color32 = egui::Color32::from_gray(72);
 const CHART_AXIS_TEXT: egui::Color32 = egui::Color32::from_gray(175);
 
+#[derive(Default)]
 pub(super) struct ChartInteraction {
     pub(super) hovered_polygon: Option<usize>,
     pub(super) clicked_polygon: Option<usize>,
 }
 
-fn series_color(idx: usize) -> egui::Color32 {
+pub(super) fn series_color(idx: usize) -> egui::Color32 {
     SERIES_COLORS[idx % SERIES_COLORS.len()]
+}
+
+pub(super) fn fmt_opt_4(v: Option<f64>) -> String {
+    v.map_or_else(|| "—".to_owned(), |x| format!("{x:.4}"))
 }
 
 fn padded_value_bounds(min_v: f64, max_v: f64) -> (f64, f64) {
@@ -58,8 +63,50 @@ fn fmt_axis_value(v: f64) -> String {
     }
 }
 
+fn allocate_chart_frame(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    left_pad: f32,
+    has_unit: bool,
+    sense: egui::Sense,
+) -> Option<(egui::Rect, egui::Response, egui::Painter, egui::Rect)> {
+    let (outer, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(120.0), height.max(96.0)), sense);
+    let painter = ui.painter_at(outer);
+    let top_pad = if has_unit { 15.0 } else { 8.0 };
+    let plot_rect = egui::Rect::from_min_max(
+        egui::pos2(outer.left() + left_pad, outer.top() + top_pad),
+        egui::pos2(outer.right() - 10.0, outer.bottom() - 20.0),
+    );
+    plot_rect
+        .is_positive()
+        .then_some((outer, response, painter, plot_rect))
+}
+
+/// Build up to 3 X-axis date ticks placed at each label's exact plotted
+/// fractional position (`idx / (n - 1)`), omitting the middle tick on narrow
+/// viewports to avoid horizontal collisions.
+fn build_date_x_labels<'a>(labels: &[&'a str], plot_width: f32) -> Vec<(f32, &'a str)> {
+    let n = labels.len();
+    let mut out = Vec::new();
+    if n == 1 {
+        out.push((0.5, labels[0]));
+    } else if n > 1 {
+        out.push((0.0, labels[0]));
+        if n >= 3 && plot_width >= 190.0 {
+            let mid = n / 2;
+            let frac = (mid as f32) / ((n - 1) as f32);
+            out.push((frac, labels[mid]));
+        }
+        out.push((1.0, labels[n - 1]));
+    }
+    out
+}
+
 fn paint_axes_and_grid(
     painter: &egui::Painter,
+    outer: egui::Rect,
     plot_rect: egui::Rect,
     y_min: f64,
     y_max: f64,
@@ -90,9 +137,11 @@ fn paint_axes_and_grid(
         );
     }
 
+    // Place unit label in the top header band above `plot_rect` so it never
+    // overlaps plotted points or top-edge `SclMasked` markers.
     if let Some(unit) = y_unit {
         painter.text(
-            egui::pos2(plot_rect.left() + 4.0, plot_rect.top() + 3.0),
+            egui::pos2(plot_rect.left(), outer.top() + 1.0),
             egui::Align2::LEFT_TOP,
             unit,
             font.clone(),
@@ -156,18 +205,16 @@ pub(super) fn paint_pixel_time_series_chart(
     width: f32,
     height: f32,
 ) {
-    let (outer, response) = ui.allocate_exact_size(
-        egui::vec2(width.max(180.0), height.max(96.0)),
+    let Some((outer, response, painter, plot_rect)) = allocate_chart_frame(
+        ui,
+        width,
+        height,
+        62.0,
+        res.unit.is_some(),
         egui::Sense::hover(),
-    );
-    let painter = ui.painter();
-    let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(outer.left() + 58.0, outer.top() + 8.0),
-        egui::pos2(outer.right() - 10.0, outer.bottom() - 20.0),
-    );
-    if !plot_rect.is_positive() {
+    ) else {
         return;
-    }
+    };
 
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
@@ -182,18 +229,11 @@ pub(super) fn paint_pixel_time_series_chart(
     let (y_min, y_max) = padded_value_bounds(min_v, max_v);
 
     let n = res.points.len();
-    let mut x_labels: Vec<(f32, &str)> = Vec::new();
-    if n == 1 {
-        x_labels.push((0.5, res.points[0].date_label.as_str()));
-    } else if n > 1 {
-        x_labels.push((0.0, res.points[0].date_label.as_str()));
-        if n >= 3 {
-            x_labels.push((0.5, res.points[n / 2].date_label.as_str()));
-        }
-        x_labels.push((1.0, res.points[n - 1].date_label.as_str()));
-    }
+    let date_labels: Vec<&str> = res.points.iter().map(|p| p.date_label.as_str()).collect();
+    let x_labels = build_date_x_labels(&date_labels, plot_rect.width());
     paint_axes_and_grid(
-        painter,
+        &painter,
+        outer,
         plot_rect,
         y_min,
         y_max,
@@ -300,6 +340,28 @@ pub(super) fn paint_zonal_chart(
     }
 }
 
+fn find_zonal_row(
+    res: &ZonalSeriesResult,
+    poly_count: usize,
+    ep_pos: usize,
+    ep_index: usize,
+    poly_pos: usize,
+    poly_index: usize,
+) -> Option<(usize, &crate::analytics::PolygonEpochRow)> {
+    // Fast O(1) dense layout lookup (matches `run_zonal_series_job` row order).
+    let guess = ep_pos.saturating_mul(poly_count).saturating_add(poly_pos);
+    if let Some(row) = res.rows.get(guess)
+        && row.polygon_index == poly_index
+        && row.epoch_index == ep_index
+    {
+        return Some((guess, row));
+    }
+    res.rows
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.polygon_index == poly_index && r.epoch_index == ep_index)
+}
+
 fn paint_zonal_time_series_chart(
     ui: &mut egui::Ui,
     res: &ZonalSeriesResult,
@@ -308,21 +370,16 @@ fn paint_zonal_time_series_chart(
     width: f32,
     height: f32,
 ) -> ChartInteraction {
-    let (outer, response) = ui.allocate_exact_size(
-        egui::vec2(width.max(180.0), height.max(100.0)),
+    let Some((outer, response, painter, plot_rect)) = allocate_chart_frame(
+        ui,
+        width,
+        height,
+        62.0,
+        res.unit.is_some(),
         egui::Sense::click(),
-    );
-    let painter = ui.painter();
-    let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(outer.left() + 58.0, outer.top() + 8.0),
-        egui::pos2(outer.right() - 10.0, outer.bottom() - 20.0),
-    );
-    if !plot_rect.is_positive() {
-        return ChartInteraction {
-            hovered_polygon: None,
-            clicked_polygon: None,
-        };
-    }
+    ) else {
+        return ChartInteraction::default();
+    };
 
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
@@ -337,16 +394,11 @@ fn paint_zonal_time_series_chart(
     let (y_min, y_max) = padded_value_bounds(min_v, max_v);
 
     let ep_count = res.epochs.len();
-    let mut x_labels: Vec<(f32, &str)> = Vec::new();
-    if ep_count >= 2 {
-        x_labels.push((0.0, res.epochs[0].date_label.as_str()));
-        if ep_count >= 3 {
-            x_labels.push((0.5, res.epochs[ep_count / 2].date_label.as_str()));
-        }
-        x_labels.push((1.0, res.epochs[ep_count - 1].date_label.as_str()));
-    }
+    let date_labels: Vec<&str> = res.epochs.iter().map(|e| e.date_label.as_str()).collect();
+    let x_labels = build_date_x_labels(&date_labels, plot_rect.width());
     paint_axes_and_grid(
-        painter,
+        &painter,
+        outer,
         plot_rect,
         y_min,
         y_max,
@@ -355,16 +407,18 @@ fn paint_zonal_time_series_chart(
     );
 
     let active_highlight = hovered_polygon.or(selected_polygon);
+    let poly_count = res.polygons.len();
     let mut hit_candidates: Vec<(egui::Pos2, usize, usize)> = Vec::new();
-    let row_index: std::collections::HashMap<(usize, usize), usize> = res
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| ((r.polygon_index, r.epoch_index), idx))
-        .collect();
 
-    for (poly_i, poly) in res.polygons.iter().enumerate() {
-        let base_col = series_color(poly_i);
+    // Paint dimmed series first, then active highlighted series last so it stays on top.
+    let mut draw_order: Vec<usize> = (0..poly_count).collect();
+    if let Some(active_idx) = active_highlight {
+        draw_order.sort_by_key(|&i| usize::from(res.polygons[i].polygon_index == active_idx));
+    }
+
+    for poly_pos in draw_order {
+        let poly = &res.polygons[poly_pos];
+        let base_col = series_color(poly.polygon_index);
         let is_highlighted = active_highlight.is_none_or(|h| h == poly.polygon_index);
         let col = if is_highlighted {
             base_col
@@ -380,9 +434,14 @@ fn paint_zonal_time_series_chart(
         let mut prev_pos: Option<egui::Pos2> = None;
         for (ep_pos, ep) in res.epochs.iter().enumerate() {
             let x = x_pos_for_index(ep_pos, ep_count, plot_rect);
-            let row = row_index
-                .get(&(poly.polygon_index, ep.epoch_index))
-                .map(|&row_idx| (row_idx, &res.rows[row_idx]));
+            let row = find_zonal_row(
+                res,
+                poly_count,
+                ep_pos,
+                ep.epoch_index,
+                poly_pos,
+                poly.polygon_index,
+            );
             if let Some((row_idx, row)) = row
                 && row.status == EpochRowStatus::Ok
                 && let Some(mean) = row.stats.mean
@@ -417,21 +476,13 @@ fn paint_zonal_time_series_chart(
         }
         painter.circle_stroke(pos, 6.0, egui::Stroke::new(1.5, SELECTION_ACCENT_COLOR));
         let row = &res.rows[row_idx];
-        let mean_s = row
-            .stats
-            .mean
-            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
-        let med_s = row
-            .stats
-            .median
-            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
         response.on_hover_text(format!(
             "{} ({})\nDate: {}\nMean: {} · Median: {}\nValid: {} px · Masked: {} px",
             row.polygon_name,
             row.polygon_id,
             row.date_label,
-            mean_s,
-            med_s,
+            fmt_opt_4(row.stats.mean),
+            fmt_opt_4(row.stats.median),
             row.stats.valid_px,
             row.stats.scl_masked_px,
         ));
@@ -451,30 +502,28 @@ fn paint_zonal_box_chart(
     width: f32,
     height: f32,
 ) -> ChartInteraction {
-    let (outer, response) = ui.allocate_exact_size(
-        egui::vec2(width.max(180.0), height.max(100.0)),
+    let Some((outer, response, painter, plot_rect)) = allocate_chart_frame(
+        ui,
+        width,
+        height,
+        88.0,
+        res.unit.is_some(),
         egui::Sense::click(),
-    );
-    let painter = ui.painter();
-    let label_w = 88.0;
-    let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(outer.left() + label_w, outer.top() + 8.0),
-        egui::pos2(outer.right() - 10.0, outer.bottom() - 20.0),
-    );
-    if !plot_rect.is_positive() {
-        return ChartInteraction {
-            hovered_polygon: None,
-            clicked_polygon: None,
-        };
-    }
+    ) else {
+        return ChartInteraction::default();
+    };
 
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
     for row in &res.rows {
-        if let Some(lo) = row.stats.min {
+        if let Some(lo) = row.stats.min
+            && lo.is_finite()
+        {
             min_v = min_v.min(lo);
         }
-        if let Some(hi) = row.stats.max {
+        if let Some(hi) = row.stats.max
+            && hi.is_finite()
+        {
             max_v = max_v.max(hi);
         }
     }
@@ -487,6 +536,15 @@ fn paint_zonal_box_chart(
 
     painter.rect_filled(plot_rect, 2.0, CHART_BG);
     let font = egui::FontId::monospace(10.0);
+    if let Some(unit) = res.unit.as_deref() {
+        painter.text(
+            egui::pos2(plot_rect.left(), outer.top() + 1.0),
+            egui::Align2::LEFT_TOP,
+            unit,
+            font.clone(),
+            CHART_AXIS_TEXT,
+        );
+    }
     for step in 0..=3 {
         let t = (step as f32) / 3.0;
         let x = plot_rect.left() + t * plot_rect.width();
@@ -498,30 +556,71 @@ fn paint_zonal_box_chart(
             ],
             egui::Stroke::new(0.75, CHART_GRID),
         );
+        let align = match step {
+            0 => egui::Align2::LEFT_TOP,
+            3 => egui::Align2::RIGHT_TOP,
+            _ => egui::Align2::CENTER_TOP,
+        };
         painter.text(
             egui::pos2(x, plot_rect.bottom() + 3.0),
-            egui::Align2::CENTER_TOP,
+            align,
             fmt_axis_value(val),
             font.clone(),
             CHART_AXIS_TEXT,
         );
     }
 
-    let max_fit_rows = ((plot_rect.height() / 14.0).floor() as usize).clamp(1, 12);
-    let visible_rows = res.rows.len().min(max_fit_rows);
-    if visible_rows == 0 {
-        return ChartInteraction {
-            hovered_polygon: None,
-            clicked_polygon: None,
-        };
+    if res.rows.is_empty() {
+        painter.text(
+            plot_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No zonal rows",
+            font,
+            CHART_AXIS_TEXT,
+        );
+        painter.rect_stroke(
+            plot_rect,
+            2.0,
+            egui::Stroke::new(1.0, CHART_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        return ChartInteraction::default();
     }
-    let row_h = plot_rect.height() / (visible_rows as f32);
+
+    let max_fit_rows = ((plot_rect.height() / 16.0).floor() as usize).clamp(1, 12);
+    let truncated = res.rows.len() > max_fit_rows;
+    let visible_count = if truncated {
+        (max_fit_rows - 1).max(1)
+    } else {
+        res.rows.len()
+    };
+    let hidden_count = res.rows.len().saturating_sub(visible_count);
+
+    // Ensure a selected polygon beyond the visible cap still appears in the last
+    // visible lane so linked table/globe selection stays visible in the chart.
+    let mut display_indices: Vec<usize> = (0..visible_count).collect();
+    if truncated
+        && let Some(sel) = selected_polygon
+        && let Some(sel_pos) = res.rows.iter().position(|r| r.polygon_index == sel)
+        && sel_pos >= visible_count
+        && let Some(last) = display_indices.last_mut()
+    {
+        *last = sel_pos;
+    }
+
+    let lanes_height = if truncated {
+        (plot_rect.height() - 14.0).max(16.0)
+    } else {
+        plot_rect.height()
+    };
+    let row_h = lanes_height / (display_indices.len() as f32);
     let mut out_hovered = None;
     let mut out_clicked = None;
     let mut hover_tip: Option<String> = None;
 
-    for (i, row) in res.rows.iter().take(visible_rows).enumerate() {
-        let y_top = plot_rect.top() + (i as f32) * row_h;
+    for (lane, &row_idx) in display_indices.iter().enumerate() {
+        let row = &res.rows[row_idx];
+        let y_top = plot_rect.top() + (lane as f32) * row_h;
         let y_mid = y_top + row_h * 0.5;
         let band_rect = egui::Rect::from_min_max(
             egui::pos2(outer.left(), y_top),
@@ -536,25 +635,22 @@ fn paint_zonal_box_chart(
             if response.clicked() {
                 out_clicked = Some(row.polygon_index);
             }
-            hover_tip = Some(format!(
-                "{} ({})\nMean: {} · Median: {}\nMin..Max: {} .. {}\nValid: {} px · Masked: {} px",
+            let mut tip = format!(
+                "{} ({}) · {}\nMean: {} · Median: {}\nMin..Max: {} .. {}\nValid: {} px · Masked: {} px",
                 row.polygon_name,
                 row.polygon_id,
-                row.stats
-                    .mean
-                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}")),
-                row.stats
-                    .median
-                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}")),
-                row.stats
-                    .min
-                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}")),
-                row.stats
-                    .max
-                    .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}")),
+                row.status.label(),
+                fmt_opt_4(row.stats.mean),
+                fmt_opt_4(row.stats.median),
+                fmt_opt_4(row.stats.min),
+                fmt_opt_4(row.stats.max),
                 row.stats.valid_px,
                 row.stats.scl_masked_px,
-            ));
+            );
+            if let Some(err) = &row.error {
+                tip.push_str(&format!("\nError: {err}"));
+            }
+            hover_tip = Some(tip);
         }
         if is_sel {
             painter.rect_filled(
@@ -577,14 +673,21 @@ fn paint_zonal_box_chart(
             },
         );
 
-        let col = series_color(i);
-        if let (Some(lo), Some(hi), Some(q25), Some(med), Some(q75)) = (
-            row.stats.min,
-            row.stats.max,
-            row.stats.p25,
-            row.stats.median,
-            row.stats.p75,
-        ) {
+        let col = series_color(row.polygon_index);
+        if row.status == EpochRowStatus::Ok
+            && let (Some(lo), Some(hi), Some(q25), Some(med), Some(q75)) = (
+                row.stats.min,
+                row.stats.max,
+                row.stats.p25,
+                row.stats.median,
+                row.stats.p75,
+            )
+            && lo.is_finite()
+            && hi.is_finite()
+            && q25.is_finite()
+            && med.is_finite()
+            && q75.is_finite()
+        {
             // Whisker min..max
             painter.line_segment(
                 [
@@ -619,15 +722,38 @@ fn paint_zonal_box_chart(
                 ],
                 egui::Stroke::new(2.0, egui::Color32::WHITE),
             );
-            // Mean dot
-            if let Some(mean) = row.stats.mean {
-                painter.circle_filled(
-                    egui::pos2(val_to_x(mean), y_mid),
-                    3.0,
-                    SELECTION_ACCENT_COLOR,
-                );
+            // Mean dot with dark halo so it remains readable over warm IQR fills.
+            if let Some(mean) = row.stats.mean
+                && mean.is_finite()
+            {
+                let mpos = egui::pos2(val_to_x(mean), y_mid);
+                painter.circle_filled(mpos, 3.8, CHART_BG);
+                painter.circle_filled(mpos, 2.8, SELECTION_ACCENT_COLOR);
             }
+        } else {
+            let cue_col = match row.status {
+                EpochRowStatus::SclMasked => WARN_TEXT_COLOR,
+                EpochRowStatus::Failed => ERROR_TEXT_COLOR,
+                _ => CHART_AXIS_TEXT,
+            };
+            painter.text(
+                egui::pos2(plot_rect.center().x, y_mid),
+                egui::Align2::CENTER_CENTER,
+                row.status.label(),
+                font.clone(),
+                cue_col,
+            );
         }
+    }
+
+    if hidden_count > 0 {
+        painter.text(
+            egui::pos2(plot_rect.right() - 4.0, plot_rect.bottom() - 2.0),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("+{hidden_count} more in table"),
+            font,
+            CHART_AXIS_TEXT,
+        );
     }
 
     painter.rect_stroke(

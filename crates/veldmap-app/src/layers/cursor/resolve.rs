@@ -175,6 +175,28 @@ pub(super) fn resolve_topmost_probe(
     })
 }
 
+/// Resolve every active raster layer covering `(lat_deg, lon_deg)` in
+/// top-to-bottom painter's order (excluding `excluded_layer` when Swipe hides
+/// one side of the curtain).
+pub(super) fn resolve_all_layer_probes(
+    stack: &LayerStack,
+    lat_deg: f64,
+    lon_deg: f64,
+    excluded_layer: Option<LayerId>,
+) -> Vec<ResolvedProbe<'_>> {
+    stack
+        .layers()
+        .iter()
+        .rev()
+        .filter_map(|layer| {
+            if !layer.is_active() || excluded_layer == Some(layer.id()) {
+                return None;
+            }
+            resolve_layer_probe(layer, lat_deg, lon_deg)
+        })
+        .collect()
+}
+
 type EpochKeySlots = ([Option<SourceId>; 4], [Option<(u32, u32)>; 4]);
 
 fn fill_epoch_key_slots(content: &TimelineEpochContent, target: ProbeTarget) -> EpochKeySlots {
@@ -202,6 +224,7 @@ impl ResolvedProbe<'_> {
                     source: asset.source_id(),
                     band: spec.band,
                     format: spec.format,
+                    decode_rev: spec.decode_rev,
                     is_scl_palette,
                     x: self.target.pixel.0,
                     y: self.target.pixel.1,

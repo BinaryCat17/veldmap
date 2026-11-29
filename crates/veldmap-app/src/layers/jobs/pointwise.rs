@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{DecodedTile, PixelFormat, RASTER_TILE_SIZE, TileKey};
+use veldmap_core::tile::{DecodedTile, NodataOverride, PixelFormat, RASTER_TILE_SIZE, TileKey};
 use veldmap_net::{HttpRangeSource, NetContext, PrefetchPin};
 use veldmap_raster::{
     AdmittedTile, ByteRange, DecodeJob, DecodeJobKey, RasterError, RasterSource,
@@ -110,6 +110,7 @@ struct PointwiseRunArgs<'a> {
     source: &'a dyn RasterSource,
     fp: String,
     tile_key: TileKey,
+    nodata_override: NodataOverride,
     cancel: &'a CancelToken,
     check_disk: bool,
     pin: Option<PrefetchPin>,
@@ -122,6 +123,7 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
         source,
         fp,
         tile_key,
+        nodata_override,
         cancel,
         check_disk,
         pin: _pin,
@@ -141,7 +143,7 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
     }
 
     let spec = tile_key.stream_spec();
-    let ctx = rt.decode_context(cancel);
+    let ctx = rt.decode_context_with_nodata(cancel, nodata_override);
     match source.decode_pointwise_tile(spec, tile_key.level, tile_key.x, tile_key.y, &ctx) {
         Ok(mut tile) => {
             if cancel.is_cancelled() {
@@ -201,6 +203,7 @@ fn plan_remote_tile_ranges(
     rt: &OverlayRuntime,
     source: &dyn RasterSource,
     tile_key: TileKey,
+    nodata_override: NodataOverride,
 ) -> Result<Vec<ByteRange>, RasterError> {
     let spec = tile_key.stream_spec();
     let mut ranges = source.plan_pointwise_byte_ranges(
@@ -209,8 +212,8 @@ fn plan_remote_tile_ranges(
         &[(tile_key.x, tile_key.y)],
         &rt.budget,
     )?;
-    if spec.format == PixelFormat::Rgba8UnormSrgb && source.needs_display_stretch() {
-        ranges.extend(source.plan_stretch_byte_ranges()?);
+    if spec.format == PixelFormat::Rgba8UnormSrgb && source.needs_display_stretch(nodata_override) {
+        ranges.extend(source.plan_stretch_byte_ranges(nodata_override)?);
     }
     Ok(ranges)
 }
@@ -219,6 +222,7 @@ fn spawn_remote_pointwise_job(
     admitted: AdmittedTile,
     source: Arc<dyn RasterSource>,
     fp: String,
+    nodata_override: NodataOverride,
     range_src: HttpRangeSource,
     net: Arc<NetContext>,
     runtime: &Arc<OverlayRuntime>,
@@ -262,25 +266,26 @@ fn spawn_remote_pointwise_job(
         }
 
         // 2. Plan and asynchronously prefetch/pin all needed byte ranges.
-        let raw_ranges = match plan_remote_tile_ranges(&rt, source.as_ref(), tile_key) {
-            Ok(ranges) => ranges,
-            Err(err) if err.is_cancelled() => {
-                guard.mark_cancelled();
-                return;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    source = ?tile_key.source,
-                    level = tile_key.level,
-                    x = tile_key.x,
-                    y = tile_key.y,
-                    error = %err,
-                    "Remote COG range planning failed"
-                );
-                guard.mark_failed(err.is_terminal());
-                return;
-            }
-        };
+        let raw_ranges =
+            match plan_remote_tile_ranges(&rt, source.as_ref(), tile_key, nodata_override) {
+                Ok(ranges) => ranges,
+                Err(err) if err.is_cancelled() => {
+                    guard.mark_cancelled();
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        source = ?tile_key.source,
+                        level = tile_key.level,
+                        x = tile_key.x,
+                        y = tile_key.y,
+                        error = %err,
+                        "Remote COG range planning failed"
+                    );
+                    guard.mark_failed(err.is_terminal());
+                    return;
+                }
+            };
         let pin = match prefetch_coalesced_ranges(&range_src, raw_ranges, &cancel).await {
             Ok(pin) => pin,
             Err(err) if err.is_cancelled() => {
@@ -321,6 +326,7 @@ fn spawn_remote_pointwise_job(
                     source: source.as_ref(),
                     fp,
                     tile_key,
+                    nodata_override,
                     cancel: &job_cancel,
                     check_disk: false,
                     pin,
@@ -339,6 +345,7 @@ fn submit_direct_pointwise_job(
     admitted: AdmittedTile,
     source: Arc<dyn RasterSource>,
     fp: String,
+    nodata_override: NodataOverride,
     runtime: &Arc<OverlayRuntime>,
 ) -> bool {
     let tile_key = admitted.key;
@@ -359,6 +366,7 @@ fn submit_direct_pointwise_job(
                 source: source.as_ref(),
                 fp,
                 tile_key,
+                nodata_override,
                 cancel: &cancel,
                 check_disk: true,
                 pin: None,
@@ -387,6 +395,7 @@ pub(super) fn submit_pointwise_job(
     source: &Arc<dyn RasterSource>,
     remote_range: Option<&HttpRangeSource>,
     fingerprint_hex: &str,
+    nodata_override: NodataOverride,
     runtime: &Arc<OverlayRuntime>,
 ) -> bool {
     let source = Arc::clone(source);
@@ -394,8 +403,16 @@ pub(super) fn submit_pointwise_job(
     if source.is_remote()
         && let (Some(range_src), Some(net)) = (remote_range.cloned(), runtime.net.clone())
     {
-        spawn_remote_pointwise_job(admitted, source, fp, range_src, net, runtime)
+        spawn_remote_pointwise_job(
+            admitted,
+            source,
+            fp,
+            nodata_override,
+            range_src,
+            net,
+            runtime,
+        )
     } else {
-        submit_direct_pointwise_job(admitted, source, fp, runtime)
+        submit_direct_pointwise_job(admitted, source, fp, nodata_override, runtime)
     }
 }

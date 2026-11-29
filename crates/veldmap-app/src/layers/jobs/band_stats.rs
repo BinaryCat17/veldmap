@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_core::tile::{BandKey, SourceId};
+use veldmap_core::tile::{BandKey, NodataOverride, SourceId};
 use veldmap_net::{HttpRangeSource, NetContext};
 use veldmap_raster::{BandStats, DecodeJob, DecodeJobKey, RasterError, RasterSource};
 
@@ -26,6 +26,7 @@ struct BandStatsMsg {
     job_id: u64,
     source_id: SourceId,
     band: BandKey,
+    decode_rev: u32,
     outcome: BandStatsOutcome,
 }
 
@@ -33,12 +34,13 @@ fn compute_band_stats_outcome(
     rt: &OverlayRuntime,
     source: &dyn RasterSource,
     band: BandKey,
+    nodata_override: NodataOverride,
     cancel: &CancelToken,
 ) -> BandStatsOutcome {
     if cancel.is_cancelled() {
         return BandStatsOutcome::Cancelled;
     }
-    let ctx = rt.decode_context(cancel);
+    let ctx = rt.decode_context_with_nodata(cancel, nodata_override);
     match source.band_stats(band, &ctx) {
         Ok(Some(stats)) => BandStatsOutcome::Ready(Arc::new(stats)),
         Ok(None) => BandStatsOutcome::Empty,
@@ -50,6 +52,7 @@ fn compute_band_stats_outcome(
 
 fn build_stats_decode_job(
     source: Arc<dyn RasterSource>,
+    nodata_override: NodataOverride,
     rt: Arc<OverlayRuntime>,
     cancel: CancelToken,
     pin: Option<veldmap_net::PrefetchPin>,
@@ -73,6 +76,7 @@ fn build_stats_decode_job(
                 &rt,
                 source.as_ref(),
                 band,
+                nodata_override,
                 &job_cancel,
             ));
         }),
@@ -87,6 +91,7 @@ struct StatsCompletionGuard {
     job_id: u64,
     source_id: SourceId,
     band: BandKey,
+    decode_rev: u32,
     outcome: Option<BandStatsOutcome>,
 }
 
@@ -107,6 +112,7 @@ impl Drop for StatsCompletionGuard {
             job_id: self.job_id,
             source_id: self.source_id,
             band: self.band,
+            decode_rev: self.decode_rev,
             outcome,
         });
         (self.wakeup)();
@@ -118,6 +124,8 @@ struct StatsJobParams {
     job_id: u64,
     source_id: SourceId,
     band: BandKey,
+    decode_rev: u32,
+    nodata_override: NodataOverride,
     source: Arc<dyn RasterSource>,
     cancel: CancelToken,
     rt: Arc<OverlayRuntime>,
@@ -135,6 +143,8 @@ fn spawn_remote_band_stats(
         job_id,
         source_id,
         band,
+        decode_rev,
+        nodata_override,
         source,
         cancel,
         rt,
@@ -147,7 +157,7 @@ fn spawn_remote_band_stats(
             guard.finish(BandStatsOutcome::Cancelled);
             return;
         }
-        let raw_ranges = match source.plan_band_stats_byte_ranges(band) {
+        let raw_ranges = match source.plan_band_stats_byte_ranges(band, nodata_override) {
             Ok(raw) => raw,
             Err(err) => {
                 tracing::warn!(
@@ -187,7 +197,8 @@ fn spawn_remote_band_stats(
         // `BandStatsState` returns to `NotRequested` and retries cleanly.
         let reject_tx = guard.tx.clone();
         let reject_wakeup = Arc::clone(&guard.wakeup);
-        let job = build_stats_decode_job(source, Arc::clone(&rt), cancel, pin, guard);
+        let job =
+            build_stats_decode_job(source, nodata_override, Arc::clone(&rt), cancel, pin, guard);
         let disarm_on_reject = Arc::clone(&disarmed);
         let _ = rt.try_submit_guarded(&rt.remote_pool, job, true, move || {
             disarm_on_reject.store(true, Ordering::Release);
@@ -196,6 +207,7 @@ fn spawn_remote_band_stats(
                 job_id,
                 source_id,
                 band,
+                decode_rev,
                 outcome: BandStatsOutcome::Cancelled,
             });
             (reject_wakeup)();
@@ -206,6 +218,7 @@ fn spawn_remote_band_stats(
 fn submit_direct_band_stats(params: StatsJobParams) -> bool {
     let StatsJobParams {
         source,
+        nodata_override,
         cancel,
         rt,
         disarmed,
@@ -213,7 +226,14 @@ fn submit_direct_band_stats(params: StatsJobParams) -> bool {
         ..
     } = params;
     let is_remote = source.is_remote();
-    let job = build_stats_decode_job(source, Arc::clone(&rt), cancel, None, guard);
+    let job = build_stats_decode_job(
+        source,
+        nodata_override,
+        Arc::clone(&rt),
+        cancel,
+        None,
+        guard,
+    );
     // Preserve pool isolation (`docs/decisions.md` §11): a remote source
     // without an async prefetch handle still routes to `remote_pool`.
     let pool = rt.pool_for_source(is_remote);
@@ -258,6 +278,8 @@ impl BandStatsTracker {
         let id = layer.id();
         let source = Arc::clone(asset.source());
         let source_id = asset.source_id();
+        let decode_rev = asset.meta().spec.decode_rev;
+        let nodata_override = asset.nodata_override();
         let remote_range = asset.remote_range().cloned();
 
         let job_id = self.next_job_id;
@@ -278,6 +300,7 @@ impl BandStatsTracker {
             job_id,
             source_id,
             band,
+            decode_rev,
             outcome: None,
         };
         let params = StatsJobParams {
@@ -285,6 +308,8 @@ impl BandStatsTracker {
             job_id,
             source_id,
             band,
+            decode_rev,
+            nodata_override,
             source: Arc::clone(&source),
             cancel,
             rt: Arc::clone(runtime),
@@ -309,7 +334,7 @@ impl BandStatsTracker {
             match msg.outcome {
                 BandStatsOutcome::Ready(stats) => {
                     for layer in stack.layers_mut() {
-                        if layer.has_single_source(msg.source_id)
+                        if layer.has_single_source_rev(msg.source_id, msg.decode_rev)
                             && layer.apply_band_stats_ready(
                                 msg.source_id,
                                 msg.band,
@@ -322,7 +347,7 @@ impl BandStatsTracker {
                 }
                 BandStatsOutcome::Empty => {
                     if let Some(layer) = stack.get_mut(msg.layer_id)
-                        && layer.has_single_source(msg.source_id)
+                        && layer.has_single_source_rev(msg.source_id, msg.decode_rev)
                         && layer.apply_band_stats_empty(msg.source_id, msg.band, msg.job_id)
                     {
                         changed = true;
@@ -330,7 +355,7 @@ impl BandStatsTracker {
                 }
                 BandStatsOutcome::Cancelled => {
                     if let Some(layer) = stack.get_mut(msg.layer_id)
-                        && layer.has_single_source(msg.source_id)
+                        && layer.has_single_source_rev(msg.source_id, msg.decode_rev)
                     {
                         let _ =
                             layer.apply_band_stats_cancelled(msg.source_id, msg.band, msg.job_id);

@@ -150,6 +150,7 @@ struct ActivePass {
     pass_id: u64,
     level: u8,
     pass_from: u8,
+    decode_rev: u32,
     cancel: CancelToken,
     tiles: Vec<TileKey>,
 }
@@ -181,6 +182,41 @@ impl TileScheduler {
             in_flight: HashMap::new(),
             failures: TileFailureMap::default(),
         }
+    }
+
+    /// Cancel any active pass and in-flight pointwise tiles for `(key,
+    /// decode_rev)` and clear failure states matching that specific revision.
+    ///
+    /// Returns the removed cancellation tokens so the caller can invoke
+    /// `cancel()` outside any scheduler lock.
+    pub fn cancel_stream_rev(&mut self, key: StreamKey, decode_rev: u32) -> Vec<CancelToken> {
+        let mut tokens = Vec::new();
+        let pass_matches = self
+            .active_passes
+            .get(&key)
+            .is_some_and(|p| p.decode_rev == decode_rev);
+        if pass_matches && let Some(pass) = self.active_passes.remove(&key) {
+            tokens.push(self.teardown_pass(pass));
+        }
+        let stale_pointwise: Vec<TileKey> = self
+            .in_flight
+            .iter()
+            .filter_map(|(k, entry)| {
+                (k.stream_key() == key
+                    && k.decode_rev == decode_rev
+                    && matches!(entry, FlightEntry::Pointwise { .. }))
+                .then_some(*k)
+            })
+            .collect();
+        for tile in stale_pointwise {
+            if let Some(FlightEntry::Pointwise { cancel, .. }) = self.in_flight.remove(&tile) {
+                tokens.push(cancel);
+            }
+        }
+        self.failures
+            .states
+            .retain(|k, _| !(k.stream_key() == key && k.decode_rev == decode_rev));
+        tokens
     }
 
     /// Return whether `key` currently has an active `ServeMode::Pass`.
@@ -371,6 +407,7 @@ impl TileScheduler {
                 pass_id,
                 level,
                 pass_from,
+                decode_rev: meta.spec.decode_rev,
                 cancel: cancel.clone(),
                 tiles: tiles.clone(),
             },

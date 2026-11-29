@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use veldmap_raster::{
     BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource, stream_spec_for_band,
 };
@@ -189,6 +189,13 @@ impl ScientificStyle {
         }
     }
 
+    /// Discard cached/in-flight band statistics so they recompute (e.g. after
+    /// committing a decode-time user NoData override).
+    pub(super) fn reset_stats(&mut self) {
+        self.cancel_loading();
+        self.stats_state = BandStatsState::NotRequested;
+    }
+
     pub(super) fn begin_loading(&mut self, job_id: u64, cancel: CancelToken) {
         self.cancel_loading();
         self.stats_state = BandStatsState::Loading { job_id, cancel };
@@ -356,6 +363,7 @@ pub(super) struct LayerStyle {
     custom_color_map: Option<Arc<[[u8; 4]]>>,
     scientific: ScientificStyle,
     categorical: CategoricalStyle,
+    nodata_override: NodataOverride,
 }
 
 impl LayerStyle {
@@ -374,6 +382,7 @@ impl LayerStyle {
         let mut categorical = CategoricalStyle {
             palette: default_categorical_palette(custom_color_map.is_some()),
         };
+        let mut nodata_override = NodataOverride::Source;
         if let Some(saved) = saved {
             scientific.apply_saved(saved);
             if let Some(pal) = saved.categorical_palette
@@ -381,12 +390,14 @@ impl LayerStyle {
             {
                 categorical.palette = pal;
             }
+            nodata_override = saved.nodata_override.sanitized();
         }
         Self {
             band_options,
             custom_color_map,
             scientific,
             categorical,
+            nodata_override,
         }
     }
 
@@ -414,6 +425,15 @@ impl LayerStyle {
         &self.band_options
     }
 
+    pub(super) fn set_nodata_override(&mut self, nodata: NodataOverride) -> bool {
+        let sanitized = nodata.sanitized();
+        if self.nodata_override == sanitized {
+            return false;
+        }
+        self.nodata_override = sanitized;
+        true
+    }
+
     pub(super) fn on_stream_switched(&mut self, spec: TileStreamSpec) {
         self.scientific.on_stream_switched(spec);
     }
@@ -424,6 +444,7 @@ impl LayerStyle {
             SingleRasterEdit::StretchRange { min, max } => self.set_stretch_range(min, max),
             SingleRasterEdit::Colormap { colormap, invert } => self.set_colormap(colormap, invert),
             SingleRasterEdit::CategoricalPalette(palette) => self.set_categorical_palette(palette),
+            SingleRasterEdit::SetNodataOverride(nodata) => self.set_nodata_override(nodata),
         }
     }
 
@@ -460,6 +481,7 @@ impl LayerStyle {
             && spec.format == PixelFormat::Rgba8UnormSrgb
             && self.scientific.is_default_untouched()
             && self.categorical.palette == default_cat
+            && self.nodata_override.is_source_default()
         {
             return None;
         }
@@ -481,6 +503,7 @@ impl LayerStyle {
             colormap: Some(self.scientific.colormap),
             invert_colormap: self.scientific.invert_colormap,
             categorical_palette: Some(self.categorical.palette),
+            nodata_override: self.nodata_override,
         })
     }
 }
@@ -546,6 +569,8 @@ pub(crate) struct LayerStyleSpec {
     pub(crate) colormap: Option<ColormapId>,
     pub(crate) invert_colormap: bool,
     pub(crate) categorical_palette: Option<CategoricalPaletteId>,
+    /// Decode-time user NoData / black-collar override.
+    pub(crate) nodata_override: NodataOverride,
 }
 
 impl LayerStyleSpec {

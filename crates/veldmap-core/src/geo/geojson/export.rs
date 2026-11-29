@@ -23,8 +23,8 @@ pub fn export_geojson_feature_collection(collection: &GeoJsonFeatureCollection) 
             }
             let mut feature_obj = serde_json::Map::new();
             feature_obj.insert("type".to_string(), Value::String("Feature".to_string()));
-            if let Some(id) = &f.id {
-                feature_obj.insert("id".to_string(), Value::String(id.clone()));
+            if let Some(id) = f.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                feature_obj.insert("id".to_string(), Value::String(id.to_string()));
             }
             feature_obj.insert("properties".to_string(), Value::Object(props));
             feature_obj.insert(

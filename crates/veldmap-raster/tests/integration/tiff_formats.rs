@@ -243,7 +243,12 @@ fn decodes_palette_tiff_display_and_categorical_indices() {
     assert_eq!(pal_cat.data(), &[0, 1, 2, 1, 2, 1, 0, 2]);
     assert_eq!(
         pal_src
-            .sample_band(BandKey::Index(0), PixelFormat::R8Uint, 2, 0, &ctx)
+            .sample_band(
+                veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R8Uint),
+                2,
+                0,
+                &ctx
+            )
             .expect("sample palette"),
         BandSample::Categorical(2)
     );
@@ -309,7 +314,12 @@ fn decodes_4band_rgbn_with_unspecified_extra_samples_and_gdal_scale_offset() {
         .collect();
     assert_eq!(nir_vals, vec![0.0, 5000.0, 8000.0, 10000.0]);
     let nir_sample = rgbn_src
-        .sample_band(BandKey::Index(3), PixelFormat::R32Float, 1, 0, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(3), PixelFormat::R32Float),
+            1,
+            0,
+            &ctx,
+        )
         .expect("sample NIR");
     match nir_sample {
         BandSample::Scalar { raw, physical } => {
@@ -371,13 +381,23 @@ fn decodes_white_is_zero_with_nodata_inversion_and_raw_scientific() {
     );
     assert_eq!(
         wiz_src
-            .sample_band(BandKey::Index(0), PixelFormat::R32Float, 0, 0, &ctx)
+            .sample_band(
+                veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+                0,
+                0,
+                &ctx
+            )
             .expect("sci nodata"),
         BandSample::Nodata
     );
     assert_eq!(
         wiz_src
-            .sample_band(BandKey::Index(0), PixelFormat::R32Float, 1, 0, &ctx)
+            .sample_band(
+                veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+                1,
+                0,
+                &ctx
+            )
             .expect("sci px1"),
         BandSample::Scalar {
             raw: 10.0,
@@ -460,7 +480,12 @@ fn decodes_sparse_chunk_as_transparent_display_and_nodata_scientific() {
     );
     assert_eq!(
         sparse_src
-            .sample_band(BandKey::Index(0), PixelFormat::R32Float, 1, 1, &ctx)
+            .sample_band(
+                veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+                1,
+                1,
+                &ctx
+            )
             .expect("sparse sci"),
         BandSample::Nodata
     );

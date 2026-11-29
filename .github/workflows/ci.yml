@@ -190,7 +190,8 @@ jobs:
               r"BasemapManager|StacSession|MeasureSession|SceneState|GlobeRenderer|"
               r"AppStorage|DiskCacheWorker|LayerStack|OverlayRuntime|RemoteOpenTracker|"
               r"CursorProber|TileWriteWorker|SingleThreadWorker|VeldmapApp|SwipeState|"
-              r"PngExportController|AnalyticsController|SessionRestoreTracker|DialogHost|GlobePaintCallback|"
+              r"PngExportController|AnalyticsController|GeoTiffExportController|"
+              r"SessionRestoreTracker|DialogHost|GlobePaintCallback|"
               r"NetContext|TileDiskCache|TwoLaneDecodePool|StacClient)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|worker)\b|"
               r"\bstd::(fs|net|process|thread)\b"
@@ -216,6 +217,56 @@ jobs:
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
               for match in render_forbidden.finditer(stripped):
                   errors.append(f"{rs_path}: forbidden render/ reference `{match.group(0)}`")
+
+          analytics_forbidden = re.compile(
+              r"\b(egui|eframe|wgpu|egui_wgpu|rfd|veldmap_storage|VeldmapApp|SceneState|"
+              r"GlobeRenderer|StacSession|BasemapManager|VectorManager|AppStorage)\b|"
+              r"\bcrate::(app|ui|scene|stac|storage|basemap|export|measure)\b"
+          )
+          analytics_prod_only_forbidden = re.compile(
+              r"\b(OverlayManager|PendingUploads)\b|\bcrate::gpu_tiles\b"
+          )
+          analytics_types_forbidden = re.compile(
+              r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
+              r"OverlayManager|VectorManager|SceneState|SingleThreadWorker|DrawVectorLayer)\b|"
+              r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|export|measure)\b|"
+              r"\bstd::(fs|net|process|thread)\b"
+          )
+          for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/analytics").rglob("*.rs")):
+              stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
+              for match in analytics_forbidden.finditer(stripped):
+                  errors.append(f"{rs_path}: forbidden analytics/ reference `{match.group(0)}`")
+              if not rs_path.name.endswith("_tests.rs"):
+                  for match in analytics_prod_only_forbidden.finditer(stripped):
+                      errors.append(f"{rs_path}: forbidden production analytics/ reference `{match.group(0)}`")
+              if rs_path.name == "types.rs":
+                  for match in analytics_types_forbidden.finditer(stripped):
+                      errors.append(f"{rs_path}: forbidden analytics/types.rs reference `{match.group(0)}`")
+
+          export_forbidden = re.compile(
+              r"\b(egui|eframe|wgpu|egui_wgpu|rfd|VeldmapApp|SceneState|"
+              r"GlobeRenderer|StacSession|BasemapManager|VectorManager|AppStorage)\b|"
+              r"\bcrate::(app|ui|scene|stac|storage|basemap|analytics|measure)\b"
+          )
+          export_prod_only_forbidden = re.compile(
+              r"\b(OverlayManager|PendingUploads)\b|\bcrate::gpu_tiles\b"
+          )
+          export_types_forbidden = re.compile(
+              r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
+              r"OverlayManager|VectorManager|SceneState|SingleThreadWorker)\b|"
+              r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|analytics|measure)\b|"
+              r"\bstd::(fs|net|process|thread)\b"
+          )
+          for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/export").rglob("*.rs")):
+              stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
+              for match in export_forbidden.finditer(stripped):
+                  errors.append(f"{rs_path}: forbidden export/ reference `{match.group(0)}`")
+              if not rs_path.name.endswith("_tests.rs"):
+                  for match in export_prod_only_forbidden.finditer(stripped):
+                      errors.append(f"{rs_path}: forbidden production export/ reference `{match.group(0)}`")
+              if rs_path.name == "geotiff_types.rs":
+                  for match in export_types_forbidden.finditer(stripped):
+                      errors.append(f"{rs_path}: forbidden export/geotiff_types.rs reference `{match.group(0)}`")
 
           if errors:
               print("Architecture boundary check failed:", file=sys.stderr)

@@ -94,7 +94,7 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
 
 /// Format a zoom-invariant [`CursorReadout`] into `(status_text, tooltip_text)`
 /// for the single-line GIS status bar.
-fn format_cursor_readout(readout: &CursorReadout) -> (String, String) {
+pub(crate) fn format_cursor_readout(readout: &CursorReadout) -> (String, String) {
     let mut hover_extra: Option<String> = None;
     let val_text = match &readout.value {
         CursorReadoutValue::Rgba([r, g, b, a]) => {

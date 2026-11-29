@@ -78,8 +78,7 @@ impl RasterSource for StubSource {
 
     fn sample_band(
         &self,
-        _band: veldmap_core::tile::BandKey,
-        _format: veldmap_core::tile::PixelFormat,
+        _spec: veldmap_core::tile::TileStreamSpec,
         _px: u32,
         _py: u32,
         _ctx: &DecodeContext<'_>,

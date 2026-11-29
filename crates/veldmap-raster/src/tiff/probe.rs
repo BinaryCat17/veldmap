@@ -13,8 +13,8 @@ use veldmap_core::tile::{PixelFormat, TileStreamSpec};
 
 use crate::RasterError;
 use crate::pipeline::{
-    BandSample, ChunkKey, Chunked as _, DISPLAY_STREAM_SPEC, DecodeContext, DecodedChunk,
-    DisplayMapping, SampleType, chunk_working_bytes, is_data_f64, read_native_sample_f64,
+    BandSample, ChunkKey, Chunked as _, DecodeContext, DecodedChunk, DisplayMapping, SampleType,
+    chunk_working_bytes, is_data_f64, read_native_sample_f64,
 };
 
 use super::chunk_reader::{ChunkReadMode, TiffChunkReader};
@@ -155,6 +155,7 @@ fn categorical_sample(value: u16, nodata: Option<f64>) -> BandSample {
 /// succeeds, preventing stretch I/O on probes rejected by `LimitExceeded`.
 pub(super) fn sample_display_rgba(
     view: TiffSourceView<'_>,
+    spec: TileStreamSpec,
     px: u32,
     py: u32,
     get_mapping: impl FnOnce() -> Result<DisplayMapping, RasterError>,
@@ -164,7 +165,7 @@ pub(super) fn sample_display_rgba(
     let loc = base.chunk_loc(px, py)?;
     let Some((chunk, off, end)) = fetch_cached_pixel_bytes(
         view,
-        DISPLAY_STREAM_SPEC,
+        spec,
         loc,
         base.raw_pixel_bytes(),
         || get_mapping().map(Some),

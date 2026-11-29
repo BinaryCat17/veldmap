@@ -4,6 +4,7 @@
 
 use veldmap_core::budget::DecodeBudgetTracker;
 use veldmap_core::sync::CancelToken;
+use veldmap_core::tile::{NodataOverride, NodataOverrideKey};
 
 use crate::RasterError;
 use crate::pipeline::{
@@ -17,36 +18,39 @@ use super::raw_decode::{RawChunkPayload, decode_raw_chunk};
 use super::view::{RawTiffAccess, identity_display_mapping, needs_display_stretch, stretch_planes};
 
 pub(super) struct StretchCache {
-    map: SingleflightMap<(), DisplayMapping>,
+    map: SingleflightMap<NodataOverrideKey, DisplayMapping>,
 }
 
 impl StretchCache {
     pub(super) fn new(initial: Option<DisplayMapping>) -> Self {
         let map = match initial {
-            Some(mapping) => SingleflightMap::with_ready((), mapping),
+            Some(mapping) => SingleflightMap::with_ready(NodataOverrideKey::Source, mapping),
             None => SingleflightMap::new(),
         };
         Self { map }
     }
 
-    pub(super) fn is_ready(&self) -> bool {
-        self.map.is_ready(&())
+    pub(super) fn is_ready(&self, key: NodataOverrideKey) -> bool {
+        self.map.is_ready(&key)
     }
 
     pub(super) fn get_or_compute(
         &self,
         req: &StretchRequest<'_>,
     ) -> Result<DisplayMapping, RasterError> {
-        self.get_or_compute_with(req.cancel, || compute_mapping(req))
+        self.get_or_compute_with(req.nodata_override.cache_key(), req.cancel, || {
+            compute_mapping(req)
+        })
     }
 
     fn get_or_compute_with(
         &self,
+        key: NodataOverrideKey,
         cancel: &CancelToken,
         compute: impl FnOnce() -> Result<DisplayMapping, RasterError>,
     ) -> Result<DisplayMapping, RasterError> {
         self.map.get_or_compute(
-            (),
+            key,
             cancel,
             "display-mapping sampling leader panicked",
             compute,
@@ -56,7 +60,7 @@ impl StretchCache {
 
 /// Per-band physical statistics & histogram cache with singleflight dedup.
 pub(super) struct BandStatsCache {
-    map: SingleflightMap<u16, Option<BandStats>>,
+    map: SingleflightMap<(u16, NodataOverrideKey), Option<BandStats>>,
 }
 
 impl BandStatsCache {
@@ -66,8 +70,8 @@ impl BandStatsCache {
         }
     }
 
-    pub(super) fn is_ready(&self, band: u16) -> bool {
-        self.map.is_ready(&band)
+    pub(super) fn is_ready(&self, band: u16, key: NodataOverrideKey) -> bool {
+        self.map.is_ready(&(band, key))
     }
 
     pub(super) fn get_or_compute(
@@ -78,8 +82,9 @@ impl BandStatsCache {
         band_nodata: Option<f64>,
         req: &StretchRequest<'_>,
     ) -> Result<Option<BandStats>, RasterError> {
+        let key = (band, req.nodata_override.cache_key());
         self.map
-            .get_or_compute(band, req.cancel, "band stats leader panicked", || {
+            .get_or_compute(key, req.cancel, "band stats leader panicked", || {
                 compute_single_band_stats(band, scale, offset, band_nodata, req)
             })
     }
@@ -90,6 +95,7 @@ pub(super) struct StretchRequest<'a> {
     pub(super) stats_ifd: &'a CachedIfd,
     pub(super) nodata_f64: Option<f64>,
     pub(super) per_band_nodata: &'a [Option<f64>],
+    pub(super) nodata_override: NodataOverride,
     pub(super) budget_tracker: &'a DecodeBudgetTracker,
     pub(super) cancel: &'a CancelToken,
 }
@@ -160,17 +166,20 @@ fn push_stretch_samples(
 
 fn compute_mapping(req: &StretchRequest<'_>) -> Result<DisplayMapping, RasterError> {
     let ifd = req.stats_ifd;
+    let display_nodata = req.nodata_override.resolve(req.nodata_f64);
     if !needs_display_stretch(ifd) {
-        return Ok(identity_display_mapping(ifd, req.nodata_f64));
+        return Ok(identity_display_mapping(ifd, display_nodata));
     }
     let colors = ifd.pixel_layout.colors().max(1);
     let mut values = Vec::new();
     let band_nodata = |ch: usize| {
-        req.per_band_nodata
+        let embedded = req
+            .per_band_nodata
             .get(ch)
             .copied()
             .flatten()
-            .or(req.nodata_f64)
+            .or(req.nodata_f64);
+        req.nodata_override.resolve(embedded)
     };
 
     for_each_sampled_chunk(
@@ -221,9 +230,9 @@ fn compute_mapping(req: &StretchRequest<'_>) -> Result<DisplayMapping, RasterErr
     values.truncate(STRETCH_SAMPLES);
 
     Ok(match percentile_stretch(&mut values) {
-        Some((lo, hi)) => DisplayMapping::stretched(lo, hi, req.nodata_f64)
+        Some((lo, hi)) => DisplayMapping::stretched(lo, hi, display_nodata)
             .with_invert(ifd.photometric == Photometric::WhiteIsZero),
-        None => identity_display_mapping(ifd, req.nodata_f64),
+        None => identity_display_mapping(ifd, display_nodata),
     })
 }
 
@@ -286,7 +295,7 @@ mod tests {
             let started = Arc::clone(&started);
             let release = release.clone();
             thread::spawn(move || {
-                cache.get_or_compute_with(&CancelToken::new(), || {
+                cache.get_or_compute_with(NodataOverrideKey::Source, &CancelToken::new(), || {
                     started.store(true, Ordering::Release);
                     while !release.is_cancelled() {
                         thread::sleep(Duration::from_millis(2));
@@ -303,7 +312,7 @@ mod tests {
         let follower = {
             let cache = Arc::clone(&cache);
             thread::spawn(move || {
-                cache.get_or_compute_with(&CancelToken::new(), || {
+                cache.get_or_compute_with(NodataOverrideKey::Source, &CancelToken::new(), || {
                     unreachable!("follower must not retry uncancelled leader error")
                 })
             })
@@ -326,7 +335,7 @@ mod tests {
         let cancelled = CancelToken::new();
         cancelled.cancel();
         assert!(matches!(
-            ready_cache.get_or_compute_with(&cancelled, || {
+            ready_cache.get_or_compute_with(NodataOverrideKey::Source, &cancelled, || {
                 unreachable!("pre-cancelled caller must not run compute")
             }),
             Err(RasterError::Cancelled)

@@ -60,6 +60,8 @@ pub(crate) struct SingleRasterSummary {
     pub(crate) can_override_crs: bool,
     pub(crate) has_crs_override: bool,
     pub(crate) active_spec: TileStreamSpec,
+    pub(crate) nodata_override: veldmap_core::tile::NodataOverride,
+    pub(crate) source_nodata: Option<f64>,
     pub(crate) band_options: Vec<LayerBandOption>,
     pub(crate) scientific: Option<ScientificSummary>,
     pub(crate) categorical: Option<CategoricalSummary>,
@@ -262,6 +264,11 @@ fn single_raster_summary_fields(
             can_override_crs: desc.can_override_crs(),
             has_crs_override: geo.crs_override().is_some(),
             active_spec,
+            nodata_override: asset.nodata_override(),
+            source_nodata: desc
+                .band_info(active_spec.band)
+                .and_then(|b| b.nodata)
+                .or_else(|| desc.bands.first().and_then(|b| b.nodata)),
             band_options: style.band_options().to_vec(),
             scientific,
             categorical,

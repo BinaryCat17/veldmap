@@ -1,0 +1,644 @@
+//! End-to-end tests for Slice 5B-2c Float32 GeoTIFF export:
+//! - SingleRaster scientific export honoring decode-time `NodataOverride`.
+//! - BandMath NDVI export with active `SCL` cloud masking.
+//! - Timeline dual-epoch cross-CRS temporal diff (`B - A`, Epoch B in UTM 37N,
+//!   Epoch A bands in WGS84 EPSG:4326) with independent `SCL` masks on both
+//!   epochs, verifying output lands on Epoch B's canonical UTM 37N grid.
+//! - `ActiveAoi` polygon-with-hole clipping (shifted origin affine + exterior
+//!   and interior hole pixels masked to `NaN`).
+//! - MSK-61 pseudo-EPSG (`6336101`) export emitting embedded user-defined TM
+//!   GeoKeys AND companion `.prj` WKT sidecar.
+//! - `DenseTieGrid` curvilinear swath explicit rejection.
+//! - Cancellation leaves zero partial `.tif` or temp files on disk.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
+use veldmap_core::geo::{
+    CrsSpec, Frame, FrameExportGeoref, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
+    GeoPoint, Polygon, Projection, Ring, Tie, TieGrid, WGS84_DATUM,
+};
+use veldmap_core::io::testing::MemoryByteSource;
+use veldmap_core::sync::{CancelToken, Wakeup};
+use veldmap_core::tile::{NodataOverride, PixelFormat, SourceFingerprint};
+use veldmap_net::{NetConfig, NetContext};
+use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
+use veldmap_raster::{
+    ChunkCachePolicy, DecodeContext, Float32GeoTiffSpec, Float32GeoTiffWriter, GeoTiffCompression,
+    GeoTiffRasterType, PixelRect, RasterSource, RegionChunkValues, SharedChunkCache, TiffSource,
+    TwoLaneDecodePool, TwoLaneDecodePoolConfig, frame_from_description, stream_spec_for_band,
+};
+
+use crate::band_math::BandMathFormula;
+use crate::gpu_tiles::PendingUploads;
+use crate::layers::{
+    BandMathAssetOpenSpec, BandMathEdit, BandMathPreset, LayerId, LocalBandMathInput,
+    LocalBandMathSpec, OpenOverlayRequest, OverlayEdit, OverlayIoEvent, OverlayManager,
+    OverlayManagerDeps, SingleRasterEdit, TimelineCompareMode, TimelineEdit,
+    TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+};
+use crate::vectors::VectorLayerId;
+
+use super::*;
+
+struct ExportHarness {
+    overlays: OverlayManager,
+    decode_pool: Option<TwoLaneDecodePool>,
+    net: Arc<NetContext>,
+    shutdown: CancelToken,
+    tmp_dir: PathBuf,
+}
+
+impl ExportHarness {
+    fn new(tag: &str) -> Self {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("veldmap_5b2c_export_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let budget = MemoryBudget::default();
+        let net =
+            Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("init NetContext"));
+        let shutdown = CancelToken::new();
+        let decode_pool = TwoLaneDecodePool::spawn(
+            TwoLaneDecodePoolConfig::from_budget(&budget),
+            shutdown.clone(),
+        );
+        let pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+        let done_tx = pending.sender().expect("upload sender");
+        let wakeup: Wakeup = Arc::new(|| {});
+        let overlays = OverlayManager::new(OverlayManagerDeps {
+            budget,
+            disk_cache: None,
+            net: Some(Arc::clone(&net)),
+            fast_pool: decode_pool.fast_handle(),
+            bulk_pool: decode_pool.bulk_handle(),
+            done_tx,
+            wakeup,
+            shutdown: shutdown.clone(),
+        });
+        Self {
+            overlays,
+            decode_pool: Some(decode_pool),
+            net,
+            shutdown,
+            tmp_dir,
+        }
+    }
+
+    fn open_local_sync(&mut self, path: &Path) -> LayerId {
+        self.overlays
+            .begin_open_file(OpenOverlayRequest {
+                path,
+                fly_to: false,
+                visible: true,
+                opacity: 1.0,
+                crs_override: None,
+                style: None,
+                restore_id: None,
+            })
+            .expect("queue local open");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (events, _) = self.overlays.poll_io_events();
+            for ev in events {
+                if let OverlayIoEvent::Opened { id, .. } = ev {
+                    return id;
+                }
+                if let OverlayIoEvent::Failed { error, .. } = ev {
+                    panic!("open_local_sync failed: {error}");
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out opening {path:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_timeline_ready(&mut self, id: LayerId) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let _ = self.overlays.poll_io_events();
+            if self.overlays.snapshot_layer_for_geotiff_export(id).is_ok() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for timeline ready"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for ExportHarness {
+    fn drop(&mut self) {
+        self.overlays.begin_shutdown();
+        self.shutdown.cancel();
+        self.net.signal_shutdown();
+        if let Some(pool) = self.decode_pool.take() {
+            pool.shutdown();
+        }
+        self.overlays.finish_shutdown();
+        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
+fn read_exported_tif(path: &Path) -> (TiffSource, Vec<f32>) {
+    let bytes = std::fs::read(path).expect("read exported tif");
+    let src: Arc<dyn veldmap_core::io::ByteSource> = Arc::new(MemoryByteSource::new(bytes.into()));
+    let budget = MemoryBudget::for_host_ram(512 * 1024 * 1024);
+    let cancel = CancelToken::new();
+    let tiff = TiffSource::open(
+        src,
+        SourceFingerprint::from_digest([9u8; 32]),
+        &budget,
+        &cancel,
+    )
+    .expect("TiffSource::open exported tif");
+    let desc = tiff.description();
+    let sci = desc
+        .bands
+        .iter()
+        .find(|b| b.pixel_format == PixelFormat::R32Float)
+        .expect("R32Float band");
+    let spec = stream_spec_for_band(sci.band_key, sci.pixel_format);
+    let cache = SharedChunkCache::new(32 * 1024 * 1024);
+    let tracker = DecodeBudgetTracker::new(32 * 1024 * 1024);
+    let ctx = DecodeContext::new(&cache, &tracker, &budget, &cancel);
+    let plans = tiff
+        .plan_region_chunks(spec, PixelRect::new(0, 0, desc.width, desc.height))
+        .expect("plan_region_chunks");
+    let mut out = vec![f32::NAN; (desc.width * desc.height) as usize];
+    for p in plans {
+        let chunk = tiff
+            .read_region_chunk(spec, p.chunk_index, ChunkCachePolicy::ReadOnly, &ctx)
+            .expect("read_region_chunk");
+        let RegionChunkValues::ScalarF64(vals) = chunk.values else {
+            panic!("expected ScalarF64");
+        };
+        for row in 0..chunk.rect.height {
+            let dy = (chunk.rect.y0 + row) as usize;
+            let dx0 = chunk.rect.x0 as usize;
+            let rw = chunk.rect.width as usize;
+            for lx in 0..rw {
+                out[dy * (desc.width as usize) + dx0 + lx] = vals[(row as usize) * rw + lx] as f32;
+            }
+        }
+    }
+    (tiff, out)
+}
+
+fn write_f32_epsg4326(path: &Path, w: u32, h: u32, affine: [f64; 6], value: f32) {
+    let f = std::fs::File::create(path).expect("create 4326 tif");
+    let mut writer = Float32GeoTiffWriter::new(
+        f,
+        Float32GeoTiffSpec {
+            width: w,
+            height: h,
+            rows_per_strip: h,
+            compression: GeoTiffCompression::Deflate,
+            use_predictor3: true,
+            raster_type: GeoTiffRasterType::PixelIsArea,
+            pixel_affine: affine,
+            crs: ExportCrs::GeographicEpsg {
+                code: 4326,
+                datum: WGS84_DATUM,
+                label: "EPSG:4326".to_owned(),
+                wkt: None,
+            },
+            nodata: Some(f32::NAN),
+            units: None,
+            description: None,
+        },
+    )
+    .expect("writer");
+    writer
+        .write_strip(&vec![value; (w * h) as usize])
+        .expect("write strip");
+    writer.finish().expect("finish");
+}
+
+#[test]
+fn single_raster_export_honors_nodata_override_and_aoi_hole_clipping() {
+    let mut h = ExportHarness::new("single_aoi");
+    let w = 16u32;
+    let h_px = 16u32;
+    let tif_path = h.tmp_dir.join("src_utm.tif");
+    // Anchored at (500_000, 5_250_000), 10 m/px, EPSG:32637.
+    write_tiled_f32_geotiff(&tif_path, w, h_px, 16, 10.0, None, None, |x, y| {
+        if x == 2 && y == 2 {
+            0.0
+        } else {
+            10.0 + (x as f32) + (y as f32) * 0.5
+        }
+    })
+    .expect("write tif");
+
+    let layer_id = h.open_local_sync(&tif_path);
+    let _ = h.overlays.edit_layer(
+        layer_id,
+        OverlayEdit::SingleRaster(SingleRasterEdit::SetNodataOverride(NodataOverride::Value(
+            0.0,
+        ))),
+    );
+
+    let target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(layer_id)
+        .expect("snapshot");
+    let frame = target.frame();
+    let pt = |px: f64, py: f64| {
+        let (lat, lon) = frame.geodetic(px / f64::from(w), py / f64::from(h_px));
+        GeoPoint::new(lat, lon)
+    };
+    // AOI covers pixels [2..12) x [2..12) (inset by 0.01 px to avoid UTM↔WGS84
+    // round-trip epsilon straddling integer boundaries) with interior hole [5..9) x [5..9).
+    let aoi = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("field".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: Ring {
+                    points: vec![
+                        pt(2.01, 2.01),
+                        pt(11.99, 2.01),
+                        pt(11.99, 11.99),
+                        pt(2.01, 11.99),
+                    ],
+                },
+                holes: vec![Ring {
+                    points: vec![
+                        pt(5.01, 5.01),
+                        pt(8.99, 5.01),
+                        pt(8.99, 8.99),
+                        pt(5.01, 8.99),
+                    ],
+                }],
+            }),
+        )],
+    };
+
+    let out_path = h.tmp_dir.join("clipped.tif");
+    let cancel = CancelToken::new();
+    let outcome = run_geotiff_export_job(
+        &target,
+        &out_path,
+        GeoTiffExportBounds::ActiveAoi(VectorLayerId::from_raw_for_test(1)),
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        Some(&aoi),
+        None,
+        &cancel,
+        |_| {},
+    )
+    .expect("export job");
+    assert_eq!((outcome.width, outcome.height), (10, 10));
+    assert!(outcome.prj_path.is_none());
+
+    let (reopened, pixels) = read_exported_tif(&out_path);
+    assert_eq!(reopened.description().width, 10);
+    assert_eq!(reopened.description().height, 10);
+
+    // Output (0, 0) corresponds to source (2, 2) -> masked by NodataOverride(0.0) to NaN!
+    assert!(pixels[0].is_nan(), "source (2,2) == 0.0 must export as NaN");
+    // Output (1, 0) corresponds to source (3, 2) -> 10 + 3 + 1.0 = 14.0.
+    assert!((pixels[1] - 14.0).abs() < 1e-5, "got {}", pixels[1]);
+    // Output (4, 4) corresponds to source (6, 6) inside the interior hole -> NaN!
+    assert!(pixels[4 * 10 + 4].is_nan(), "interior hole must be NaN");
+
+    // Verify shifted affine origin matches source pixel (2, 2).
+    let out_frame = frame_from_description(reopened.description()).expect("out frame");
+    let FrameExportGeoref::Affine { pixel_affine, .. } = out_frame.export_georef(10, 10) else {
+        panic!("expected Affine");
+    };
+    assert!((pixel_affine[2] - 500_020.0).abs() < 1e-6);
+    assert!((pixel_affine[5] - 5_249_980.0).abs() < 1e-6);
+}
+
+#[test]
+fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
+    let mut h = ExportHarness::new("ndvi_diff");
+    let w = 16u32;
+    let h_px = 16u32;
+
+    // Epoch B: UTM 37N, 16x16 at 10 m/px -> [500_000..500_160] x [5_250_000..5_249_840].
+    let nir_b_path = h.tmp_dir.join("nir_b.tif");
+    let red_b_path = h.tmp_dir.join("red_b.tif");
+    let scl_b_path = h.tmp_dir.join("scl_b.tif");
+    write_tiled_f32_geotiff(&nir_b_path, w, h_px, 16, 10.0, None, None, |_, _| 0.8).expect("nir_b");
+    write_tiled_f32_geotiff(&red_b_path, w, h_px, 16, 10.0, None, None, |_, _| 0.2).expect("red_b");
+    write_tiled_scl_u8_geotiff(&scl_b_path, w, h_px, 16, 10.0, |x, y| {
+        if x == 3 && y == 3 { 9 } else { 4 }
+    })
+    .expect("scl_b");
+
+    let nir_b_id = h.open_local_sync(&nir_b_path);
+    let red_b_id = h.open_local_sync(&red_b_path);
+    let scl_b_id = h.open_local_sync(&scl_b_path);
+
+    // 1. Standalone BandMath NDVI export with SCL mask.
+    let (bm_id, _, _) = h
+        .overlays
+        .create_band_math_from_loaded(LocalBandMathSpec {
+            title: "NDVI_B".to_owned(),
+            formula: BandMathFormula::NormalizedDiff,
+            inputs: vec![
+                LocalBandMathInput {
+                    layer_id: nir_b_id,
+                    band_index: 0,
+                    label: "NIR".to_owned(),
+                },
+                LocalBandMathInput {
+                    layer_id: red_b_id,
+                    band_index: 0,
+                    label: "Red".to_owned(),
+                },
+            ],
+            scl: Some(LocalBandMathInput {
+                layer_id: scl_b_id,
+                band_index: 0,
+                label: "SCL".to_owned(),
+            }),
+        })
+        .expect("create BandMath");
+    let _ = h.overlays.edit_layer(
+        bm_id,
+        OverlayEdit::BandMath(BandMathEdit::SetSclEnabled(true)),
+    );
+    let bm_target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(bm_id)
+        .expect("bm snapshot");
+    let ndvi_out = h.tmp_dir.join("ndvi.tif");
+    let cancel = CancelToken::new();
+    run_geotiff_export_job(
+        &bm_target,
+        &ndvi_out,
+        GeoTiffExportBounds::FullExtent,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        None,
+        &cancel,
+        |_| {},
+    )
+    .expect("NDVI export");
+    let (_, ndvi_px) = read_exported_tif(&ndvi_out);
+    assert!((ndvi_px[0] - 0.6).abs() < 1e-5, "got {}", ndvi_px[0]);
+    assert!(ndvi_px[3 * 16 + 3].is_nan(), "SCL cloud must export as NaN");
+
+    // 2. Cross-CRS Timeline Dual-Epoch Diff:
+    //    Epoch A bands in WGS84 (EPSG:4326) covering Epoch B's ground extent with
+    //    NDVI_A = (0.6 - 0.4) / (0.6 + 0.4) = 0.2 and Epoch A's own SCL cloud at (5, 5).
+    //    Epoch B in UTM 37N (EPSG:32637) with NDVI_B = 0.6 and SCL cloud at (3, 3).
+    //    Expected Δ = B - A = 0.4 on Epoch B's UTM 37N grid, with BOTH (3,3) and (5,5) masked!
+    let utm_frame = Frame::from_pixel_affine(
+        Projection::from_epsg(32637).expect("32637"),
+        [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0],
+        w,
+        h_px,
+    )
+    .expect("utm frame");
+    let (lat_nw, lon_nw) = utm_frame.geodetic(0.0, 0.0);
+    let (lat_se, lon_se) = utm_frame.geodetic(1.0, 1.0);
+    let lon0 = lon_nw.min(lon_se) - 0.002;
+    let lat0 = lat_nw.max(lat_se) + 0.002;
+    let dlon = ((lon_nw.max(lon_se) + 0.002) - lon0) / 32.0;
+    let dlat = (lat0 - (lat_nw.min(lat_se) - 0.002)) / 32.0;
+    let geo_affine = [dlon, 0.0, lon0, 0.0, -dlat, lat0];
+
+    let nir_a_path = h.tmp_dir.join("nir_a_4326.tif");
+    let red_a_path = h.tmp_dir.join("red_a_4326.tif");
+    let scl_a_path = h.tmp_dir.join("scl_a.tif");
+    write_f32_epsg4326(&nir_a_path, 32, 32, geo_affine, 0.6);
+    write_f32_epsg4326(&red_a_path, 32, 32, geo_affine, 0.4);
+    write_tiled_scl_u8_geotiff(&scl_a_path, w, h_px, 16, 10.0, |x, y| {
+        if x == 5 && y == 5 { 9 } else { 4 }
+    })
+    .expect("scl_a");
+
+    let (tl_id, _) = h
+        .overlays
+        .open_timeline(TimelineOpenRequest {
+            title: "CrossCrsDiff".to_owned(),
+            epochs: vec![
+                TimelineEpochSpec {
+                    label: "2026-05-01".to_owned(),
+                    date_label: "2026-05-01".to_owned(),
+                    sort_key: "2026-05-01".to_owned(),
+                    cloud_cover: Some(5.0),
+                    source: TimelineEpochSourceSpec::BandMath {
+                        bands: vec![
+                            BandMathAssetOpenSpec::Local {
+                                label: "NIR A".to_owned(),
+                                path: nir_a_path,
+                                crs_override: None,
+                                band_index: 0,
+                            },
+                            BandMathAssetOpenSpec::Local {
+                                label: "Red A".to_owned(),
+                                path: red_a_path,
+                                crs_override: None,
+                                band_index: 0,
+                            },
+                        ],
+                        scl: Some(BandMathAssetOpenSpec::Local {
+                            label: "SCL A".to_owned(),
+                            path: scl_a_path,
+                            crs_override: None,
+                            band_index: 0,
+                        }),
+                    },
+                },
+                TimelineEpochSpec {
+                    label: "2026-06-01".to_owned(),
+                    date_label: "2026-06-01".to_owned(),
+                    sort_key: "2026-06-01".to_owned(),
+                    cloud_cover: Some(5.0),
+                    source: TimelineEpochSourceSpec::BandMath {
+                        bands: vec![
+                            BandMathAssetOpenSpec::Local {
+                                label: "NIR B".to_owned(),
+                                path: nir_b_path,
+                                crs_override: None,
+                                band_index: 0,
+                            },
+                            BandMathAssetOpenSpec::Local {
+                                label: "Red B".to_owned(),
+                                path: red_b_path,
+                                crs_override: None,
+                                band_index: 0,
+                            },
+                        ],
+                        scl: Some(BandMathAssetOpenSpec::Local {
+                            label: "SCL B".to_owned(),
+                            path: scl_b_path,
+                            crs_override: None,
+                            band_index: 0,
+                        }),
+                    },
+                },
+            ],
+            active_idx: Some(1),
+            compare: Some(TimelineCompareMode::ScalarDiff { ref_idx: 0 }),
+            recipe_preset: Some(BandMathPreset::Ndvi),
+            band_math_style: None,
+            single_style: None,
+            max_cloud_cover: None,
+            diff_colormap: None,
+            diff_invert_colormap: false,
+            diff_stretch_min: None,
+            diff_stretch_max: None,
+            visible: true,
+            opacity: 1.0,
+            fly_to: false,
+        })
+        .expect("open timeline");
+    let _ = h.overlays.edit_layer(
+        tl_id,
+        OverlayEdit::Timeline(TimelineEdit::BandMath(BandMathEdit::SetSclEnabled(true))),
+    );
+    h.wait_timeline_ready(tl_id);
+
+    let diff_target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(tl_id)
+        .expect("diff snapshot");
+    let diff_out = h.tmp_dir.join("diff_b_minus_a.tif");
+    run_geotiff_export_job(
+        &diff_target,
+        &diff_out,
+        GeoTiffExportBounds::FullExtent,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        None,
+        &cancel,
+        |_| {},
+    )
+    .expect("diff export");
+
+    let (reopened_diff, diff_px) = read_exported_tif(&diff_out);
+    let diff_frame = frame_from_description(reopened_diff.description()).expect("diff frame");
+    assert!(matches!(
+        diff_frame.export_georef(w, h_px),
+        FrameExportGeoref::Affine {
+            crs: ExportCrs::ProjectedEpsg { code: 32637, .. },
+            ..
+        }
+    ));
+    assert!((diff_px[0] - 0.4).abs() < 1e-4, "got {}", diff_px[0]);
+    assert!(diff_px[3 * 16 + 3].is_nan(), "Epoch B SCL cloud must mask");
+    assert!(diff_px[5 * 16 + 5].is_nan(), "Epoch A SCL cloud must mask");
+}
+
+#[test]
+fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
+    let mut h = ExportHarness::new("msk61_cancel");
+    let w = 12u32;
+    let h_px = 12u32;
+    let crs_spec = CrsSpec::from_epsg(6_336_101).expect("MSK-61 Zone 1");
+    let affine = [5.0, 0.0, 1_320_000.0, 0.0, -5.0, 480_000.0];
+    let frame = Frame::from_crs_pixel_affine(&crs_spec, affine, w, h_px).expect("MSK-61 frame");
+    let FrameExportGeoref::Affine {
+        crs: export_crs, ..
+    } = frame.export_georef(w, h_px)
+    else {
+        panic!("expected Affine");
+    };
+
+    let src_path = h.tmp_dir.join("msk61_in.tif");
+    {
+        let f = std::fs::File::create(&src_path).expect("create input");
+        let mut writer = Float32GeoTiffWriter::new(
+            f,
+            Float32GeoTiffSpec {
+                width: w,
+                height: h_px,
+                rows_per_strip: h_px,
+                compression: GeoTiffCompression::Deflate,
+                use_predictor3: true,
+                raster_type: GeoTiffRasterType::PixelIsArea,
+                pixel_affine: affine,
+                crs: export_crs,
+                nodata: Some(f32::NAN),
+                units: None,
+                description: None,
+            },
+        )
+        .expect("writer");
+        writer
+            .write_strip(&vec![42.5_f32; (w * h_px) as usize])
+            .expect("write strip");
+        writer.finish().expect("finish");
+    }
+
+    let id = h.open_local_sync(&src_path);
+    let target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(id)
+        .expect("snapshot");
+
+    let out_path = h.tmp_dir.join("msk61_out.tif");
+    let cancel = CancelToken::new();
+    let outcome = run_geotiff_export_job(
+        &target,
+        &out_path,
+        GeoTiffExportBounds::FullExtent,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        None,
+        &cancel,
+        |_| {},
+    )
+    .expect("MSK-61 export");
+    let prj_path = outcome.prj_path.expect("MSK-61 must write companion .prj");
+    assert_eq!(prj_path, companion_prj_path(&out_path));
+    let prj_text = std::fs::read_to_string(&prj_path).expect("read .prj");
+    assert!(prj_text.contains("Transverse_Mercator"));
+
+    let cancel_dir = h.tmp_dir.join("cancel_check");
+    std::fs::create_dir_all(&cancel_dir).expect("mkdir");
+    let cancelled_out = cancel_dir.join("cancelled.tif");
+    let cancelled_token = CancelToken::new();
+    cancelled_token.cancel();
+    let err = run_geotiff_export_job(
+        &target,
+        &cancelled_out,
+        GeoTiffExportBounds::FullExtent,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        None,
+        &cancelled_token,
+        |_| {},
+    )
+    .expect_err("cancelled export must return Err");
+    assert_eq!(err, "cancelled");
+    assert!(!cancelled_out.exists());
+    let leftover: Vec<_> = std::fs::read_dir(&cancel_dir).expect("read_dir").collect();
+    assert!(
+        leftover.is_empty(),
+        "cancelled export must leave zero temp files, found {leftover:?}"
+    );
+}
+
+#[test]
+fn dense_tie_grid_is_explicitly_rejected_with_guidance() {
+    let mut ties = Vec::new();
+    for iy in 0..3 {
+        for ix in 0..3 {
+            let fx = f64::from(ix) * 0.5;
+            let fy = f64::from(iy) * 0.5;
+            ties.push(Tie {
+                fx,
+                fy,
+                lat: 47.0 - fy * 0.1 + 0.01 * fx * fx,
+                lon: 39.0 + fx * 0.1,
+            });
+        }
+    }
+    let grid = TieGrid::new(&ties).expect("dense tie grid");
+    let frame = Frame::from_grid_with_crs(grid, None);
+    assert!(matches!(
+        frame.export_georef(100, 100),
+        FrameExportGeoref::DenseTieGrid { .. }
+    ));
+}

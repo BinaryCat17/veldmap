@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use veldmap_core::io::ByteSource;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceId, TileStreamSpec};
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, SourceId, TileStreamSpec};
 
 use crate::RasterError;
 use crate::pipeline::{DisplayMapping, SampleType};
@@ -29,6 +29,7 @@ pub(super) struct TiffSourceView<'a> {
     pub(super) ifds: &'a [CachedIfd],
     pub(super) nodata_f64: Option<f64>,
     pub(super) per_band_nodata: &'a [Option<f64>],
+    pub(super) nodata_override: NodataOverride,
 }
 
 impl<'a> TiffSourceView<'a> {
@@ -36,13 +37,15 @@ impl<'a> TiffSourceView<'a> {
         &self.ifds[0]
     }
 
-    /// Resolve declared nodata for 0-based band `band_index`.
+    /// Resolve effective nodata for 0-based band `band_index`, applying
+    /// `self.nodata_override` on top of embedded metadata.
     ///
     /// `per_band_nodata` is initialized from file-wide `GDAL_NODATA` at open
     /// time and overlaid with per-band `GDAL_METADATA` / external overrides, so
     /// indexed bands never inherit display-only nodata derived from color bands.
     pub(super) fn nodata_for_band(&self, band_index: usize) -> Option<f64> {
-        self.per_band_nodata.get(band_index).copied().flatten()
+        let embedded = self.per_band_nodata.get(band_index).copied().flatten();
+        self.nodata_override.resolve(embedded)
     }
 }
 

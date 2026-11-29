@@ -24,7 +24,8 @@ pub use geometry::{
     sample_tile_surface, tile_lon_bounds, web_mercator_y_bounds,
 };
 pub use identity::{
-    BandKey, PixelFormat, SourceFingerprint, SourceId, StreamKey, TileStreamSpec, fnv1a_64,
+    BandKey, NodataOverride, NodataOverrideKey, PixelFormat, SourceFingerprint, SourceId,
+    StreamKey, TileStreamSpec, fnv1a_64,
 };
 pub use key::{QuadTileId, TileKey, compose_uv_rect};
 #[cfg(any(test, feature = "test-support"))]

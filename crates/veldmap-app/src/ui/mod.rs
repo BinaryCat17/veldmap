@@ -6,8 +6,10 @@
 pub(crate) mod analytics;
 pub(crate) mod basemap;
 pub(crate) mod crs_picker;
+pub(crate) mod export_geotiff;
 pub(crate) mod export_png;
 pub(crate) mod hud;
+pub(crate) mod inspect_popover;
 pub(crate) mod layers;
 pub(crate) mod measure;
 pub(crate) mod settings;

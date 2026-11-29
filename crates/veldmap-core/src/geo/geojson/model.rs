@@ -47,6 +47,148 @@ impl GeoJsonGeometry {
         acc.extend_geometry(self);
         acc.finish()
     }
+
+    /// Human-readable GeoJSON geometry type label (`"Point"`, `"Polygon"`, etc.).
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Point(_) => "Point",
+            Self::MultiPoint(_) => "MultiPoint",
+            Self::LineString(_) => "LineString",
+            Self::MultiLineString(_) => "MultiLineString",
+            Self::Polygon(_) => "Polygon",
+            Self::MultiPolygon(_) => "MultiPolygon",
+        }
+    }
+
+    /// Return `true` if `pt` lies inside a `Polygon` or `MultiPolygon`
+    /// geometry (subtracting interior holes and handling antimeridian rings).
+    pub fn contains_point(&self, pt: GeoPoint) -> bool {
+        match self {
+            Self::Polygon(p) => point_in_geo_polygon(p, pt),
+            Self::MultiPolygon(ps) => ps.iter().any(|p| point_in_geo_polygon(p, pt)),
+            _ => false,
+        }
+    }
+
+    /// Return `true` if `pt` hits this geometry:
+    /// - `Polygon` / `MultiPolygon`: point-in-polygon (hole-aware).
+    /// - `Point` / `MultiPoint`: ECEF surface distance `<= tolerance_m`.
+    /// - `LineString` / `MultiLineString`: closest segment distance `<= tolerance_m`.
+    pub fn hit_test(&self, pt: GeoPoint, tolerance_m: f64) -> bool {
+        if !pt.is_finite() {
+            return false;
+        }
+        let tol = tolerance_m.max(0.0);
+        let tol_sq = tol * tol;
+        match self {
+            Self::Polygon(_) | Self::MultiPolygon(_) => self.contains_point(pt),
+            Self::Point(p) => ecef_dist_sq_m(pt, *p) <= tol_sq,
+            Self::MultiPoint(pts) => pts.iter().any(|&p| ecef_dist_sq_m(pt, p) <= tol_sq),
+            Self::LineString(line) => hit_test_polyline(line, pt, tol_sq),
+            Self::MultiLineString(lines) => lines.iter().any(|l| hit_test_polyline(l, pt, tol_sq)),
+        }
+    }
+}
+
+fn unwind_lon_deg(anchor_lon: f64, lon: f64) -> f64 {
+    let mut d = (lon - anchor_lon) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d < -180.0 {
+        d += 360.0;
+    }
+    anchor_lon + d
+}
+
+fn point_in_geo_polygon(poly: &Polygon, pt: GeoPoint) -> bool {
+    if !point_in_geo_ring(&poly.exterior.points, pt) {
+        return false;
+    }
+    !poly.holes.iter().any(|h| point_in_geo_ring(&h.points, pt))
+}
+
+fn point_in_geo_ring(ring: &[GeoPoint], pt: GeoPoint) -> bool {
+    let n = ring.len();
+    if n < 3 || !pt.is_finite() {
+        return false;
+    }
+    let mut unwound: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut prev_lon = ring[0].lon;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    for &v in ring {
+        if !v.is_finite() {
+            return false;
+        }
+        let lon = if unwound.is_empty() {
+            v.lon
+        } else {
+            unwind_lon_deg(prev_lon, v.lon)
+        };
+        prev_lon = lon;
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        unwound.push((v.lat, lon));
+    }
+    let mid_lon = 0.5 * (min_lon + max_lon);
+    let pt_lon = unwind_lon_deg(mid_lon, pt.lon);
+
+    let mut inside = false;
+    for i in 0..n {
+        let (a_lat, a_lon) = unwound[i];
+        let (b_lat, b_lon) = unwound[(i + 1) % n];
+        if (a_lat <= pt.lat && b_lat > pt.lat) || (b_lat <= pt.lat && a_lat > pt.lat) {
+            let x = a_lon + (pt.lat - a_lat) * (b_lon - a_lon) / (b_lat - a_lat);
+            if pt_lon < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn geo_to_ecef(pt: GeoPoint) -> glam::DVec3 {
+    crate::geo::geodesy::WGS84.to_ecef(crate::geo::geodesy::Geodetic {
+        lat_deg: pt.lat,
+        lon_deg: pt.lon,
+        height_m: 0.0,
+    })
+}
+
+fn ecef_dist_sq_m(a: GeoPoint, b: GeoPoint) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::INFINITY;
+    }
+    (geo_to_ecef(a) - geo_to_ecef(b)).length_squared()
+}
+
+fn hit_test_polyline(line: &[GeoPoint], pt: GeoPoint, tol_sq: f64) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    if line.len() == 1 {
+        return ecef_dist_sq_m(pt, line[0]) <= tol_sq;
+    }
+    let p = geo_to_ecef(pt);
+    for seg in line.windows(2) {
+        if !seg[0].is_finite() || !seg[1].is_finite() {
+            continue;
+        }
+        let a = geo_to_ecef(seg[0]);
+        let b = geo_to_ecef(seg[1]);
+        let ab = b - a;
+        let ab_len_sq = ab.length_squared();
+        let t = if ab_len_sq > 0.0 {
+            ((p - a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = a + ab * t;
+        if (p - closest).length_squared() <= tol_sq {
+            return true;
+        }
+    }
+    false
 }
 
 /// A single parsed GeoJSON feature.
@@ -119,6 +261,39 @@ impl GeoJsonFeature {
         }
         format!("feature_{index}")
     }
+
+    /// Return this feature's GeoJSON `properties` formatted as deterministic,
+    /// key-sorted `(key, display_value)` pairs without exposing `serde_json`
+    /// outside `veldmap-core`.
+    pub fn formatted_properties(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = self
+            .properties
+            .iter()
+            .map(|(k, v)| (k.clone(), format_json_property_value(v)))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
+    }
+}
+
+fn format_json_property_value(v: &Value) -> String {
+    const MAX_VALUE_CHARS: usize = 200;
+    let raw = match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(_) | Value::Object(_) => {
+            serde_json::to_string(v).unwrap_or_else(|_| "<object>".to_owned())
+        }
+    };
+    if raw.chars().count() > MAX_VALUE_CHARS {
+        let mut truncated: String = raw.chars().take(MAX_VALUE_CHARS - 1).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        raw
+    }
 }
 
 /// Resolve deterministic, collision-free identifiers for every feature in
@@ -136,30 +311,26 @@ pub fn resolve_feature_ids(features: &[GeoJsonFeature]) -> Vec<String> {
         .enumerate()
         .map(|(i, f)| f.resolved_id(i))
         .collect();
-    let mut totals: HashMap<String, usize> = HashMap::with_capacity(raw.len());
-    for id in &raw {
-        *totals.entry(id.clone()).or_insert(0) += 1;
-    }
+    // Reserve every explicit raw ID so generated `#<n>` suffixes never clobber
+    // a later feature's explicit ID (e.g. `["a", "a", "a#2"]` -> `["a", "a#3", "a#2"]`).
+    let raw_set: HashSet<&str> = raw.iter().map(String::as_str).collect();
     let mut used: HashSet<String> = HashSet::with_capacity(raw.len());
-    let mut seen: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
-    for base in raw {
-        if totals.get(base.as_str()).copied().unwrap_or(0) <= 1 && !used.contains(&base) {
+    for base in &raw {
+        if !used.contains(base.as_str()) {
             used.insert(base.clone());
-            out.push(base);
+            out.push(base.clone());
             continue;
         }
-        let occ = seen.entry(base.clone()).or_insert(0);
-        *occ += 1;
-        let mut candidate = if *occ == 1 && !used.contains(&base) {
-            base.clone()
-        } else {
-            format!("{base}#{occ}")
-        };
-        while used.contains(&candidate) {
+        let occ = seen.entry(base.as_str()).or_insert(1);
+        let candidate = loop {
             *occ += 1;
-            candidate = format!("{base}#{occ}");
-        }
+            let cand = format!("{base}#{occ}");
+            if !used.contains(&cand) && !raw_set.contains(cand.as_str()) {
+                break cand;
+            }
+        };
         used.insert(candidate.clone());
         out.push(candidate);
     }
@@ -282,4 +453,65 @@ pub(super) fn extract_feature_name(props: &Map<String, Value>) -> Option<String>
         }
     }
     extract_property_id(props)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo::Ring;
+
+    #[test]
+    fn formatted_properties_sorts_keys_and_truncates_long_values() {
+        let long_str = "a".repeat(250);
+        let feat = GeoJsonFeature::new(
+            Some("Parcel".to_owned()),
+            GeoJsonGeometry::Point(GeoPoint::new(47.0, 39.0)),
+        )
+        .with_string_prop("zeta", long_str)
+        .with_f64_prop("area_ha", 12.5)
+        .with_string_prop("alpha", "wheat");
+
+        let props = feat.formatted_properties();
+        assert_eq!(props.len(), 3);
+        assert_eq!(props[0], ("alpha".to_owned(), "wheat".to_owned()));
+        assert_eq!(props[1], ("area_ha".to_owned(), "12.5".to_owned()));
+        assert_eq!(props[2].0, "zeta");
+        assert!(props[2].1.ends_with('…'));
+        assert_eq!(props[2].1.chars().count(), 200);
+    }
+
+    #[test]
+    fn hit_test_covers_polygon_with_hole_point_and_linestring() {
+        let poly = GeoJsonGeometry::Polygon(Polygon {
+            exterior: Ring {
+                points: vec![
+                    GeoPoint::new(47.0, 39.0),
+                    GeoPoint::new(47.0, 39.2),
+                    GeoPoint::new(47.2, 39.2),
+                    GeoPoint::new(47.2, 39.0),
+                ],
+            },
+            holes: vec![Ring {
+                points: vec![
+                    GeoPoint::new(47.05, 39.05),
+                    GeoPoint::new(47.05, 39.15),
+                    GeoPoint::new(47.15, 39.15),
+                    GeoPoint::new(47.15, 39.05),
+                ],
+            }],
+        });
+        assert!(poly.hit_test(GeoPoint::new(47.02, 39.02), 10.0));
+        assert!(!poly.hit_test(GeoPoint::new(47.10, 39.10), 10.0));
+
+        let line = GeoJsonGeometry::LineString(vec![
+            GeoPoint::new(47.0, 39.0),
+            GeoPoint::new(47.0, 39.01),
+        ]);
+        assert!(line.hit_test(GeoPoint::new(47.0001, 39.005), 50.0));
+        assert!(!line.hit_test(GeoPoint::new(47.01, 39.005), 50.0));
+
+        let pt = GeoJsonGeometry::Point(GeoPoint::new(47.0, 39.0));
+        assert!(pt.hit_test(GeoPoint::new(47.0001, 39.0), 50.0));
+        assert!(!pt.hit_test(GeoPoint::new(47.01, 39.0), 50.0));
+    }
 }

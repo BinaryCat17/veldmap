@@ -257,6 +257,24 @@ impl VeldmapApp {
                         restore_id,
                     );
                 }
+                SceneIoEvent::GeoTiffExported(outcome) => match outcome {
+                    Ok(ok) => {
+                        let prj_note = if ok.prj_path.is_some() {
+                            " (+ .prj)"
+                        } else {
+                            ""
+                        };
+                        self.set_status_notice(format!(
+                            "Exported {} × {} px Float32 GeoTIFF{prj_note}: {}",
+                            ok.width,
+                            ok.height,
+                            crate::display_name_from_path(&ok.path)
+                        ));
+                    }
+                    Err(err) => {
+                        self.set_status_notice(format!("GeoTIFF export failed: {err}"));
+                    }
+                },
             }
         }
         self.resolve_pending_swipe_if_ready();

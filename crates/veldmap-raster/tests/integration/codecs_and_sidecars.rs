@@ -68,6 +68,7 @@ fn decodes_ycbcr_444_tiff_with_bt601_and_reference_black_white() {
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
 
     let white = sample_display_rgba(&tiff, 0, 0, &ctx)
@@ -136,6 +137,7 @@ fn decodes_webp_compressed_0xc351_rgb_tiff() {
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
 
     let px = sample_display_rgba(&tiff, 3, 1, &ctx)
@@ -186,6 +188,7 @@ fn png_and_jpeg_adapters_decode_world_file_and_enforce_memory_budget() {
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
     let mut emitted_png = 0usize;
     png_src
@@ -237,8 +240,10 @@ fn png_and_jpeg_adapters_decode_world_file_and_enforce_memory_budget() {
     assert_eq!(
         jpg_src
             .sample_band(
-                veldmap_core::tile::BandKey::Display,
-                veldmap_core::tile::PixelFormat::Rgba8UnormSrgb,
+                veldmap_raster::stream_spec_for_band(
+                    veldmap_core::tile::BandKey::Display,
+                    veldmap_core::tile::PixelFormat::Rgba8UnormSrgb
+                ),
                 2,
                 3,
                 &ctx,

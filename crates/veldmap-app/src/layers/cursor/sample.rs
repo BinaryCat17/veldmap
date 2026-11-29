@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat};
+use veldmap_core::tile::{NodataOverride, TileStreamSpec};
 use veldmap_raster::{BandSample, DecodeContext, DecodeJob, DecodeJobKey, RasterSource};
 
 use crate::band_math::BandMathFormula;
@@ -28,22 +28,22 @@ use super::{CursorProbeGuard, CursorReadoutValue, DiffEpochSample, TemporalDiffR
 
 struct SingleProbeJobSpec {
     source: Arc<dyn RasterSource>,
-    band: BandKey,
-    format: PixelFormat,
+    spec: TileStreamSpec,
+    nodata_override: NodataOverride,
     is_scl_palette: bool,
     pixel: (u32, u32),
 }
 
 fn sample_single_pixel(
     rt: &OverlayRuntime,
-    spec: SingleProbeJobSpec,
+    job: SingleProbeJobSpec,
     cancel: &CancelToken,
     probe_guard: CursorProbeGuard,
 ) {
-    let ctx = rt.decode_context(cancel);
-    match spec
+    let ctx = rt.decode_context_with_nodata(cancel, job.nodata_override);
+    match job
         .source
-        .sample_band(spec.band, spec.format, spec.pixel.0, spec.pixel.1, &ctx)
+        .sample_band(job.spec, job.pixel.0, job.pixel.1, &ctx)
     {
         Ok(BandSample::Rgba(rgba)) => probe_guard.resolve(CursorReadoutValue::Rgba(rgba)),
         Ok(BandSample::Scalar { raw, physical }) => {
@@ -52,7 +52,7 @@ fn sample_single_pixel(
         Ok(BandSample::Categorical(class_id)) => {
             probe_guard.resolve(CursorReadoutValue::Categorical {
                 class_id,
-                class_name: spec
+                class_name: job
                     .is_scl_palette
                     .then(|| sentinel2_scl_class_name(class_id))
                     .flatten(),
@@ -68,8 +68,8 @@ fn sample_single_pixel(
 struct BandMathBandProbeSpec {
     label: String,
     source: Arc<dyn RasterSource>,
-    band: BandKey,
-    format: PixelFormat,
+    spec: TileStreamSpec,
+    nodata_override: NodataOverride,
     pixel: Option<(u32, u32)>,
     /// For `SCL` masks whose TIFF/STAC metadata declares a maskable class ID
     /// (`< 32`, e.g. `nodata = 0` = ESA "No Data"), preserve that class on
@@ -90,8 +90,8 @@ fn make_band_probe_spec(
     BandMathBandProbeSpec {
         label: asset.label().to_owned(),
         source: Arc::clone(asset.source()),
-        band: spec.band,
-        format: spec.format,
+        spec,
+        nodata_override: asset.nodata_override(),
         pixel: asset_pixel_at(asset, lat_deg, lon_deg),
         nodata_class_lt_32,
     }
@@ -118,7 +118,11 @@ fn sample_scalar_band(
     let Some((px, py)) = b.pixel else {
         return SampleStep::Ok(BandChannelSample::Nodata);
     };
-    match b.source.sample_band(b.band, b.format, px, py, ctx) {
+    let band_ctx = DecodeContext {
+        nodata_override: b.nodata_override,
+        ..*ctx
+    };
+    match b.source.sample_band(b.spec, px, py, &band_ctx) {
         Ok(BandSample::Scalar { physical, .. }) => {
             SampleStep::Ok(BandChannelSample::Value(physical))
         }
@@ -149,7 +153,7 @@ fn sample_scl_mask(
             unavailable: false,
         });
     };
-    match scl.source.sample_band(scl.band, scl.format, px, py, ctx) {
+    match scl.source.sample_band(scl.spec, px, py, ctx) {
         Ok(BandSample::Categorical(c)) => SampleStep::Ok(SclSampleResult {
             class: Some(c),
             unavailable: false,
@@ -375,6 +379,7 @@ fn make_probe_decode_job(
             source: ref_asset.source_id(),
             band: ref_spec.band,
             format: ref_spec.format,
+            decode_rev: ref_spec.decode_rev,
             x: pixel.0,
             y: pixel.1,
         },
@@ -398,8 +403,8 @@ fn build_single_probe_job(
     let is_scl_palette = style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl;
     let job_spec = SingleProbeJobSpec {
         source,
-        band: spec.band,
-        format: spec.format,
+        spec,
+        nodata_override: asset.nodata_override(),
         is_scl_palette,
         pixel,
     };

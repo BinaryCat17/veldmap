@@ -1095,3 +1095,117 @@ fn timeline_opens_active_and_adjacent_prefetch_protects_wanted_and_switches_to_d
     pool.shutdown();
     mgr.finish_shutdown();
 }
+
+#[test]
+fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_only() {
+    use veldmap_net::{NetConfig, NetContext};
+
+    let dir = TestTempDir::new("click-inspect-remote-f32");
+    let tif_path = dir.path().join("sci_remote.tif");
+    veldmap_raster::test_support::write_tiled_f32_geotiff(
+        &tif_path,
+        64,
+        64,
+        32,
+        10.0,
+        None,
+        None,
+        |_, _| 123.75,
+    )
+    .expect("write tiled f32");
+    let payload = Arc::new(std::fs::read(&tif_path).expect("read tif"));
+    let data_srv = Arc::clone(&payload);
+    let srv = TestHttpServer::spawn(move |_path, range_hdr, _addr, stream| {
+        write_range_206(stream, &data_srv, range_hdr, "sci-v1");
+    });
+    let addr = srv.addr();
+
+    let budget = MemoryBudget::default();
+    let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net ctx"));
+    let shutdown = CancelToken::new();
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: Some(Arc::clone(&net)),
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    mgr.begin_open_remote_cog(RemoteCogRequest {
+        remote: RemoteCogSourceSpec {
+            url: format!("http://{addr}/sci_remote.tif"),
+            auth_mode: crate::layers::StacCogAuthMode::None,
+            extra_headers: Vec::new(),
+            external_bands: Vec::new(),
+            stac_item_href: None,
+            asset_key: Some("data".to_owned()),
+            refresh_policy: None,
+        },
+        title: "Remote Sci COG".to_owned(),
+        is_scl: false,
+        visible: true,
+        opacity: 1.0,
+        style: None,
+        fly_to: false,
+        restore_id: None,
+    })
+    .expect("queue remote open");
+
+    let bounds = match wait_for_io_event(&mut mgr) {
+        OverlayIoEvent::RemoteOpened { bounds, .. } => bounds.expect("valid footprint"),
+        other => panic!("expected RemoteOpened, got {other:?}"),
+    };
+
+    // 1. Hover probe remains strictly cache-only (`Unavailable` before streaming tiles).
+    let hover = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    assert_eq!(hover.value, CursorReadoutValue::Unavailable);
+
+    // 2. Click-to-Inspect fetches the single covering chunk via `veldmap-remote-io`
+    //    and returns exact native f64 precision (`123.75`).
+    mgr.start_click_inspect(
+        veldmap_core::geo::GeoPoint::new(bounds.lat, bounds.lon),
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = mgr.poll_io_events();
+        let entries = mgr.click_inspect_entries();
+        if let Some(entry) = entries.first()
+            && entry.readout.value != CursorReadoutValue::Pending
+        {
+            match &entry.readout.value {
+                CursorReadoutValue::Scalar { physical, .. } => {
+                    assert!((physical - 123.75).abs() < 1e-6, "got {physical}");
+                    break;
+                }
+                other => panic!("expected exact Scalar(123.75), got {other:?}"),
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for click inspect"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+    drop(srv);
+    if let Ok(n) = Arc::try_unwrap(net) {
+        n.shutdown();
+    }
+}

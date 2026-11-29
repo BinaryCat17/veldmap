@@ -4,6 +4,7 @@
 
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::sync::CancelToken;
+use veldmap_core::tile::NodataOverride;
 
 mod binding;
 mod cascade;
@@ -49,8 +50,9 @@ pub(crate) use grid::{Grid, Overview, admit_chunk_working_bytes, chunk_working_b
 pub(crate) use metadata::is_valid_lat_lon;
 pub(crate) use plan::{build_chunked_level_table, check_max_source_side};
 pub(crate) use radiometry::{
-    DisplayMapping, PixelLayout, STRETCH_SAMPLES, compute_band_stats, expand_u8_into_rgba,
-    is_data_f64, normalize_alpha_u8, percentile_stretch, raw_bytes_to_rgba, read_native_sample_f64,
+    DisplayMapping, PixelLayout, STRETCH_SAMPLES, apply_rgba8_collar_nodata, compute_band_stats,
+    expand_u8_into_rgba, is_data_f64, normalize_alpha_u8, percentile_stretch, raw_bytes_to_rgba,
+    read_native_sample_f64,
 };
 pub(crate) use resample::{Window, resample_rgba8_window};
 pub(crate) use singleflight::SingleflightMap;
@@ -61,4 +63,30 @@ pub struct DecodeContext<'a> {
     pub budget_tracker: &'a DecodeBudgetTracker,
     pub budget: &'a MemoryBudget,
     pub cancel: &'a CancelToken,
+    /// User-configured NoData / black-collar override applied at decode time.
+    pub nodata_override: NodataOverride,
+}
+
+impl<'a> DecodeContext<'a> {
+    /// Construct a decode context using the source's embedded NoData metadata.
+    pub fn new(
+        chunk_cache: &'a SharedChunkCache,
+        budget_tracker: &'a DecodeBudgetTracker,
+        budget: &'a MemoryBudget,
+        cancel: &'a CancelToken,
+    ) -> Self {
+        Self {
+            chunk_cache,
+            budget_tracker,
+            budget,
+            cancel,
+            nodata_override: NodataOverride::Source,
+        }
+    }
+
+    /// Return a copy of this context with `nodata_override` applied.
+    pub fn with_nodata_override(mut self, nodata_override: NodataOverride) -> Self {
+        self.nodata_override = nodata_override.sanitized();
+        self
+    }
 }

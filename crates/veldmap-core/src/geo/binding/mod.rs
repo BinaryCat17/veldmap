@@ -7,7 +7,7 @@
 mod frame;
 mod tie_grid;
 
-pub use frame::Frame;
+pub use frame::{ExportCrs, Frame, FrameExportGeoref, shift_pixel_affine_origin};
 pub use tie_grid::{PixelGeoSample, SingletonAxisPolicy, Tie, TieGrid};
 
 #[cfg(test)]

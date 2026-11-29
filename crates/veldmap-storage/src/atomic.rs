@@ -95,6 +95,41 @@ pub fn write_atomic_durable(path: &Path, bytes: &[u8]) -> Result<(), StorageErro
     write_atomic_impl(path, bytes, false)
 }
 
+/// Atomically and durably stream content to `path` via a caller closure `f`
+/// writing directly into a unique sibling temporary [`File`].
+///
+/// Flushes via `sync_all()`, closes the handle synchronously **before**
+/// renaming (required on Windows), atomically renames over `path`, and
+/// removes the temporary file if `f` returns `Err` (including cancellation).
+pub fn write_file_atomic_durable<T, E, F>(path: &Path, f: F) -> Result<T, E>
+where
+    E: From<StorageError>,
+    F: FnOnce(&mut File) -> Result<T, E>,
+{
+    let (parent, tmp_path, mut file) = create_unique_temp(path, false)?;
+    let value = match f(&mut file) {
+        Ok(val) => val,
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::Io(err).into());
+    }
+    // Explicitly close the file handle before rename (Windows requirement).
+    drop(file);
+    if let Err(err) = rename_replace(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::Io(err).into());
+    }
+    sync_parent_dir(&parent);
+    Ok(value)
+}
+
 fn create_unique_temp(
     path: &Path,
     private: bool,

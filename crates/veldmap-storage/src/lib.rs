@@ -29,8 +29,8 @@ mod paths;
 mod tile_cache;
 
 pub use atomic::{
-    read_json_limited, read_json_or_default_with_backup, write_atomic_durable, write_json_durable,
-    write_json_durable_private,
+    read_json_limited, read_json_or_default_with_backup, write_atomic_durable,
+    write_file_atomic_durable, write_json_durable, write_json_durable_private,
 };
 pub use file_source::{LocalFileSource, read_regular_file_utf8_limited};
 pub use fingerprint::LocalFingerprintCache;

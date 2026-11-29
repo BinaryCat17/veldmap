@@ -178,11 +178,22 @@ impl OverlayRuntime {
     /// Build a [`DecodeContext`] borrowing this runtime's shared chunk cache,
     /// decode working-memory tracker, budget, and the caller's `cancel` token.
     pub(super) fn decode_context<'a>(&'a self, cancel: &'a CancelToken) -> DecodeContext<'a> {
+        self.decode_context_with_nodata(cancel, veldmap_core::tile::NodataOverride::Source)
+    }
+
+    /// Build a [`DecodeContext`] with an explicit decode-time
+    /// [`veldmap_core::tile::NodataOverride`].
+    pub(super) fn decode_context_with_nodata<'a>(
+        &'a self,
+        cancel: &'a CancelToken,
+        nodata_override: veldmap_core::tile::NodataOverride,
+    ) -> DecodeContext<'a> {
         DecodeContext {
             chunk_cache: &self.chunk_cache,
             budget_tracker: &self.budget_tracker,
             budget: &self.budget,
             cancel,
+            nodata_override: nodata_override.sanitized(),
         }
     }
 
@@ -412,6 +423,16 @@ impl OverlayRuntime {
     /// scheduler lock acquisition, cancelling tokens strictly outside the lock.
     pub(super) fn cancel_stream(&self, stream_key: StreamKey) {
         let tokens = lock_unpoisoned(&self.scheduler).reset_stream(stream_key);
+        for tok in tokens {
+            tok.cancel();
+        }
+    }
+
+    /// Cancel any active pass and in-flight pointwise tiles for a specific
+    /// `(stream_key, decode_rev)` revision, cancelling tokens strictly outside
+    /// the scheduler lock.
+    pub(super) fn cancel_stream_rev(&self, stream_key: StreamKey, decode_rev: u32) {
+        let tokens = lock_unpoisoned(&self.scheduler).cancel_stream_rev(stream_key, decode_rev);
         for tok in tokens {
             tok.cancel();
         }

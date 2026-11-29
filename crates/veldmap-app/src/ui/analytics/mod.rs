@@ -15,8 +15,9 @@ use crate::analytics::{
 };
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry};
+use crate::vectors::VectorLayerId;
 
-use super::{ERROR_TEXT_COLOR, SELECTION_ACCENT_COLOR, WARN_TEXT_COLOR};
+use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 /// Transient presentation state for the bottom Analytics panel.
 #[derive(Clone, Debug, Default)]
@@ -24,20 +25,26 @@ pub(crate) struct AnalyticsPanelState {
     pub(crate) open: bool,
     pub(crate) mode: AnalyticsMode,
     pub(crate) selected_layer: Option<LayerId>,
-    pub(crate) selected_vector_id: Option<u64>,
+    pub(crate) selected_vector_id: Option<VectorLayerId>,
     pub(crate) weighting: WeightMode,
 }
 
 impl AnalyticsPanelState {
-    /// Ensure selected raster layer and AOI vector ID stay valid as layers load
-    /// or are removed.
-    pub(crate) fn reconcile(&mut self, layers: &[LayerListEntry], aois: &[AnalyticsAoiOption]) {
+    /// Ensure selected raster layer stays valid as layers load or are removed
+    /// without disturbing `selected_vector_id`.
+    pub(crate) fn reconcile_layers(&mut self, layers: &[LayerListEntry]) {
         if self
             .selected_layer
             .is_none_or(|id| !layers.iter().any(|l| l.id == id))
         {
             self.selected_layer = layers.last().map(|l| l.id);
         }
+    }
+
+    /// Ensure selected raster layer and AOI vector ID stay valid as layers load
+    /// or are removed.
+    pub(crate) fn reconcile(&mut self, layers: &[LayerListEntry], aois: &[AnalyticsAoiOption]) {
+        self.reconcile_layers(layers);
         if self
             .selected_vector_id
             .is_none_or(|id| !aois.iter().any(|a| a.vector_layer_id == id))
@@ -64,9 +71,10 @@ pub(crate) struct AnalyticsPanelInputs<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum AnalyticsUiAction {
     Close,
+    ModeChanged,
     RunZonal {
         layer_id: LayerId,
-        vector_layer_id: u64,
+        vector_layer_id: VectorLayerId,
         weighting: WeightMode,
     },
     RunPixel {
@@ -162,15 +170,19 @@ fn show_header_controls(
             .selectable_label(state.mode == AnalyticsMode::PixelSeries, "1D Pixel")
             .on_hover_text("Click on the globe to inspect a 1D pixel time-series")
             .clicked()
+            && state.mode != AnalyticsMode::PixelSeries
         {
             state.mode = AnalyticsMode::PixelSeries;
+            actions.push(AnalyticsUiAction::ModeChanged);
         }
         if ui
             .selectable_label(state.mode == AnalyticsMode::ZonalAoi, "AOI Zonal Stats")
             .on_hover_text("Compute multi-polygon zonal statistics & temporal series")
             .clicked()
+            && state.mode != AnalyticsMode::ZonalAoi
         {
             state.mode = AnalyticsMode::ZonalAoi;
+            actions.push(AnalyticsUiAction::ModeChanged);
         }
 
         ui.separator();
@@ -339,8 +351,7 @@ fn show_result_body(
     actions: &mut Vec<AnalyticsUiAction>,
 ) {
     let avail = ui.available_size();
-    let chart_w = (avail.x * 0.56).max(200.0);
-    let chart_h = (avail.y - 26.0).clamp(110.0, 280.0);
+    let chart_h = (avail.y - 26.0).clamp(110.0, 380.0);
 
     match result {
         AnalyticsResult::Pixel(px) => {
@@ -354,7 +365,7 @@ fn show_result_body(
                 ));
             });
             ui.columns(2, |cols| {
-                let cw = cols[0].available_width().min(chart_w).max(180.0);
+                let cw = cols[0].available_width().max(120.0);
                 charts::paint_pixel_time_series_chart(&mut cols[0], px, cw, chart_h);
 
                 egui::ScrollArea::vertical()
@@ -413,7 +424,7 @@ fn show_result_body(
 
             let mut next_hover: Option<usize> = None;
             ui.columns(2, |cols| {
-                let cw = cols[0].available_width().min(chart_w).max(180.0);
+                let cw = cols[0].available_width().max(120.0);
                 let interaction = charts::paint_zonal_chart(
                     &mut cols[0],
                     zonal,
@@ -426,7 +437,12 @@ fn show_result_body(
                     next_hover = interaction.hovered_polygon;
                 }
                 if let Some(clicked) = interaction.clicked_polygon {
-                    actions.push(AnalyticsUiAction::SelectPolygon(Some(clicked)));
+                    let toggled = if selected_polygon == Some(clicked) {
+                        None
+                    } else {
+                        Some(clicked)
+                    };
+                    actions.push(AnalyticsUiAction::SelectPolygon(toggled));
                 }
 
                 egui::ScrollArea::vertical()
@@ -450,7 +466,20 @@ fn show_result_body(
 
                                 for row in &zonal.rows {
                                     let is_sel = selected_polygon == Some(row.polygon_index);
-                                    let resp = ui.selectable_label(is_sel, &row.polygon_name);
+                                    let resp = ui
+                                        .horizontal(|ui| {
+                                            let (swatch_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(8.0, 8.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                swatch_rect,
+                                                2.0,
+                                                charts::series_color(row.polygon_index),
+                                            );
+                                            ui.selectable_label(is_sel, &row.polygon_name)
+                                        })
+                                        .inner;
                                     if resp.hovered() {
                                         next_hover = Some(row.polygon_index);
                                     }
@@ -466,14 +495,17 @@ fn show_result_body(
                                         ui.monospace(&row.date_label);
                                     }
                                     if row.status == EpochRowStatus::Ok {
-                                        ui.monospace(fmt_opt_4(row.stats.mean));
-                                        ui.monospace(fmt_opt_4(row.stats.median));
-                                        ui.monospace(fmt_opt_4(row.stats.std_dev));
+                                        ui.monospace(charts::fmt_opt_4(row.stats.mean));
+                                        ui.monospace(charts::fmt_opt_4(row.stats.median));
+                                        ui.monospace(charts::fmt_opt_4(row.stats.std_dev));
                                     } else {
-                                        ui.colored_label(
+                                        let lbl = ui.colored_label(
                                             status_color(row.status),
                                             row.status.label(),
                                         );
+                                        if let Some(err) = &row.error {
+                                            lbl.on_hover_text(err);
+                                        }
                                         ui.weak("—");
                                         ui.weak("—");
                                     }
@@ -495,13 +527,9 @@ fn show_result_body(
     }
 }
 
-fn fmt_opt_4(v: Option<f64>) -> String {
-    v.map_or_else(|| "—".to_owned(), |x| format!("{x:.4}"))
-}
-
 fn status_color(status: EpochRowStatus) -> egui::Color32 {
     match status {
-        EpochRowStatus::Ok => SELECTION_ACCENT_COLOR,
+        EpochRowStatus::Ok => BADGE_RECIPE_COLOR,
         EpochRowStatus::SclMasked => WARN_TEXT_COLOR,
         EpochRowStatus::Nodata => egui::Color32::from_gray(160),
         EpochRowStatus::Failed => ERROR_TEXT_COLOR,

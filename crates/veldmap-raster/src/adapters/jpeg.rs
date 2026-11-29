@@ -18,7 +18,7 @@ use veldmap_core::budget::MemoryBudget;
 use veldmap_core::io::{BufferedByteReader, ByteSource};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{
-    BandKey, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec, level_count, level_size,
+    PixelFormat, SourceFingerprint, SourceId, TileStreamSpec, level_count, level_size,
 };
 
 use crate::image_codec::{
@@ -27,8 +27,8 @@ use crate::image_codec::{
 };
 use crate::pipeline::{
     BandInfo, BandSample, Cascade, DISPLAY_STREAM_SPEC, DecodeContext, GeoPlacement, LevelPlan,
-    RasterDescription, RasterSource, SampleType, ServeMode, TileEmit, Window, bleed_display_emit,
-    cascade_bytes, resample_rgba8_window,
+    RasterDescription, RasterSource, SampleType, ServeMode, TileEmit, Window,
+    apply_rgba8_collar_nodata, bleed_display_emit, cascade_bytes, resample_rgba8_window,
 };
 use crate::{RasterError, map_std_io_error};
 
@@ -192,7 +192,7 @@ impl RasterSource for JpegSource {
         ctx: &DecodeContext<'_>,
         emit: TileEmit<'_>,
     ) -> Result<(), RasterError> {
-        if spec != DISPLAY_STREAM_SPEC {
+        if !spec.same_stream(DISPLAY_STREAM_SPEC) {
             return Err(RasterError::Decode(format!(
                 "JpegSource only supports Display RGBA8 stream, not {spec:?}"
             )));
@@ -241,9 +241,10 @@ impl RasterSource for JpegSource {
             .ok_or_else(|| RasterError::Decode("JPEG header missing after decode".to_string()))?;
 
         let pixel_count = (dw as usize).saturating_mul(dh as usize);
-        let rgba = decode_jpeg_pixels_to_rgba8(dinfo.pixel_format, &pixels, pixel_count);
+        let mut rgba = decode_jpeg_pixels_to_rgba8(dinfo.pixel_format, &pixels, pixel_count);
         // Release raw JPEG buffer before resampling/cascading so we never hold 3 full frames.
         drop(pixels);
+        apply_rgba8_collar_nodata(&mut rgba, ctx.nodata_override);
 
         let rgba = if (dw, dh) != (lw, lh) {
             resample_rgba8_window(
@@ -271,8 +272,7 @@ impl RasterSource for JpegSource {
 
     fn sample_band(
         &self,
-        _band: BandKey,
-        _format: PixelFormat,
+        _spec: TileStreamSpec,
         _px: u32,
         _py: u32,
         _ctx: &DecodeContext<'_>,

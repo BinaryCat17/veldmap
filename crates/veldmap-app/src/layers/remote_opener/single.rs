@@ -201,6 +201,62 @@ pub(super) struct RemoteAssetOpenSpec {
     pub(super) cancel: CancelToken,
 }
 
+/// Perform a single origin-fenced STAC item refresh and open a fresh
+/// [`HttpRangeSource`] for the refreshed asset href.
+pub(in crate::layers) async fn fetch_refreshed_range_source(
+    net: &Arc<NetContext>,
+    ref_ctx: &RemoteRefreshContext,
+    cancel: &CancelToken,
+) -> Result<HttpRangeSource, Result<RangeOpenError, String>> {
+    if cancel.is_cancelled() {
+        return Err(Ok(RangeOpenError::Cancelled));
+    }
+    let client = StacClient::new(Arc::clone(net));
+    let item = match ref_ctx
+        .flight_cache
+        .fetch_item_coalesced_async(
+            &client,
+            ref_ctx.epoch,
+            &ref_ctx.stac_item_href,
+            &ref_ctx.policy.item_auth,
+            cancel,
+        )
+        .await
+    {
+        Ok(item) => item,
+        Err(refresh_err) => {
+            if refresh_err.is_cancelled() || cancel.is_cancelled() {
+                return Err(Ok(RangeOpenError::Cancelled));
+            }
+            return Err(Err(format!("STAC item refresh failed: {refresh_err}")));
+        }
+    };
+
+    let Some(asset) = item.assets.iter().find(|a| a.key == ref_ctx.asset_key) else {
+        return Err(Err(format!(
+            "STAC item refresh missing asset '{}'",
+            ref_ctx.asset_key
+        )));
+    };
+
+    let (refreshed_url, refreshed_headers) = match validate_refreshed_asset_href(
+        &ref_ctx.expected_canonical_url,
+        &asset.href,
+        &ref_ctx.policy,
+    ) {
+        Ok(pair) => pair,
+        Err(reason) => return Err(Err(format!("STAC item refresh rejected: {reason}"))),
+    };
+
+    let retry_cfg = HttpRangeConfig {
+        extra_headers: refreshed_headers,
+        ..HttpRangeConfig::default()
+    };
+    HttpRangeSource::open_async(Arc::clone(net), &refreshed_url, retry_cfg, cancel)
+        .await
+        .map_err(Ok)
+}
+
 pub(in crate::layers) async fn open_range_with_optional_refresh(
     net: &Arc<NetContext>,
     url: &str,
@@ -229,56 +285,12 @@ pub(in crate::layers) async fn open_range_with_optional_refresh(
         return Err(Ok(first_err));
     };
 
-    let client = StacClient::new(Arc::clone(net));
-    let item = match ref_ctx
-        .flight_cache
-        .fetch_item_coalesced_async(
-            &client,
-            ref_ctx.epoch,
-            &ref_ctx.stac_item_href,
-            &ref_ctx.policy.item_auth,
-            cancel,
-        )
+    fetch_refreshed_range_source(net, &ref_ctx, cancel)
         .await
-    {
-        Ok(item) => item,
-        Err(refresh_err) => {
-            if refresh_err.is_cancelled() || cancel.is_cancelled() {
-                return Err(Ok(RangeOpenError::Cancelled));
-            }
-            return Err(Err(format!(
-                "{first_err} (STAC item refresh failed: {refresh_err})"
-            )));
-        }
-    };
-
-    let Some(asset) = item.assets.iter().find(|a| a.key == ref_ctx.asset_key) else {
-        return Err(Err(format!(
-            "{first_err} (STAC item refresh missing asset '{}')",
-            ref_ctx.asset_key
-        )));
-    };
-
-    let (refreshed_url, refreshed_headers) = match validate_refreshed_asset_href(
-        &ref_ctx.expected_canonical_url,
-        &asset.href,
-        &ref_ctx.policy,
-    ) {
-        Ok(pair) => pair,
-        Err(reason) => {
-            return Err(Err(format!(
-                "{first_err} (STAC item refresh rejected: {reason})"
-            )));
-        }
-    };
-
-    let retry_cfg = HttpRangeConfig {
-        extra_headers: refreshed_headers,
-        ..HttpRangeConfig::default()
-    };
-    HttpRangeSource::open_async(Arc::clone(net), &refreshed_url, retry_cfg, cancel)
-        .await
-        .map_err(Ok)
+        .map_err(|err| match err {
+            Ok(open_err) => Ok(open_err),
+            Err(msg) => Err(format!("{first_err} ({msg})")),
+        })
 }
 
 /// Spawn one remote COG HTTP Range probe + non-Tokio `remote_pool` IFD parse,

@@ -425,6 +425,7 @@ fn decodes_bigtiff_with_geodouble_geoascii_pixel_is_point_and_model_transformati
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
 
     // BigTIFF + user-defined TM CRS using GeoDoubleParamsTag + GeoAsciiParamsTag +
@@ -583,6 +584,7 @@ fn pixel_is_area_vs_pixel_is_point_shifts_warp_mesh_and_readout_by_half_pixel() 
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
 
     let bytes_area = build_geotiff(1);
@@ -694,6 +696,7 @@ fn pixel_is_area_vs_pixel_is_point_shifts_warp_mesh_and_readout_by_half_pixel() 
         budget_tracker: &tracker,
         budget: &tiny_budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
     assert!(matches!(
         sample_display_rgba(&cog_src, cpx, cpy, &tiny_ctx),

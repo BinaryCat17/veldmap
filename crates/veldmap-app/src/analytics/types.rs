@@ -7,6 +7,7 @@
 use veldmap_core::geo::GeoJsonGeometry;
 
 use crate::layers::LayerId;
+use crate::vectors::VectorLayerId;
 
 /// Active analytical workflow mode inside the Analytics panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -147,6 +148,7 @@ pub(crate) struct PolygonZonalStats {
     pub(crate) quantiles_approx: bool,
     pub(crate) mean: Option<f64>,
     pub(crate) median: Option<f64>,
+    /// Population standard deviation (`sqrt(m2 / sum_w)`, matching GDAL/QGIS).
     pub(crate) std_dev: Option<f64>,
     pub(crate) min: Option<f64>,
     pub(crate) max: Option<f64>,
@@ -214,7 +216,7 @@ pub(crate) enum AnalyticsResult {
 /// Presentation-only summary of one selectable polygon AOI vector layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AnalyticsAoiOption {
-    pub(crate) vector_layer_id: u64,
+    pub(crate) vector_layer_id: VectorLayerId,
     pub(crate) name: String,
     pub(crate) polygon_count: usize,
 }

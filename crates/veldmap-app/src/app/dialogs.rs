@@ -48,6 +48,7 @@ pub(super) enum FileDialogEvent {
         result: Result<ProjectFile, String>,
     },
     PngExportPathPicked(PathBuf),
+    GeoTiffExportPathPicked(PathBuf),
 }
 
 /// Normalize a user-picked save path to end with `.veldmap.json` without
@@ -87,6 +88,17 @@ fn normalize_png_save_path(path: PathBuf) -> PathBuf {
 
 fn normalize_csv_save_path(path: PathBuf) -> PathBuf {
     normalize_extension_save_path(path, "csv")
+}
+
+fn normalize_geotiff_save_path(path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
+    {
+        return path;
+    }
+    normalize_extension_save_path(path, "tif")
 }
 
 fn normalize_extension_save_path(path: PathBuf, ext: &str) -> PathBuf {
@@ -408,6 +420,28 @@ impl DialogHost {
                 let handle = fut.await?;
                 let path = normalize_png_save_path(PathBuf::from(handle));
                 Some(FileDialogEvent::PngExportPathPicked(path))
+            }
+        })
+    }
+
+    /// Spawn a non-blocking native save dialog selecting a destination `.tif`
+    /// path for Float32 GeoTIFF export.
+    pub(super) fn spawn_pick_geotiff_export_path(
+        &self,
+        default_name: &str,
+        frame: &eframe::Frame,
+    ) -> Result<(), DialogSpawnError> {
+        self.run_exclusive_dialog("veldmap-export-geotiff-dialog", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title("Export Float32 GeoTIFF")
+                .set_file_name(default_name)
+                .add_filter("GeoTIFF (*.tif, *.tiff)", &["tif", "tiff"])
+                .save_file();
+            async move {
+                let handle = fut.await?;
+                let path = normalize_geotiff_save_path(PathBuf::from(handle));
+                Some(FileDialogEvent::GeoTiffExportPathPicked(path))
             }
         })
     }

@@ -145,7 +145,12 @@ pub(super) fn build_single_raster_parts(
             ..LayerStyleSpec::default()
         });
     }
-    let preferred_spec = style
+    let nodata_override = style
+        .as_ref()
+        .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
+            s.nodata_override.sanitized()
+        });
+    let base_preferred_spec = style
         .as_ref()
         .and_then(|s| s.resolve_stream_spec(desc))
         .unwrap_or_else(|| {
@@ -155,12 +160,14 @@ pub(super) fn build_single_raster_parts(
                 source.default_stream_spec()
             }
         });
+    let preferred_spec = base_preferred_spec.with_nodata_override(nodata_override);
+    let fallback_spec = veldmap_raster::DISPLAY_STREAM_SPEC.with_nodata_override(nodata_override);
     let meta = source
         .pyramid_meta(preferred_spec)
-        .or_else(|_| source.pyramid_meta(veldmap_raster::DISPLAY_STREAM_SPEC))
+        .or_else(|_| source.pyramid_meta(fallback_spec))
         .unwrap_or_else(|_| PyramidMeta {
             source: source.source_id(),
-            spec: veldmap_raster::DISPLAY_STREAM_SPEC,
+            spec: fallback_spec,
             levels: desc.levels.clone(),
         });
     let layer_style = LayerStyle::new(source.as_ref(), meta.spec, style.as_ref());
@@ -172,7 +179,8 @@ pub(super) fn build_single_raster_parts(
         crs_override,
         relaid,
     );
-    let asset = RasterAsset::new(name, origin, source, geo, meta);
+    let asset =
+        RasterAsset::new(name, origin, source, geo, meta).with_nodata_override(nodata_override);
     (asset, layer_style)
 }
 

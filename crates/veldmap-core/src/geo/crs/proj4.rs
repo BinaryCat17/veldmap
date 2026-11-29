@@ -26,6 +26,11 @@ pub struct Proj4Projection {
     proj: Proj,
     label: String,
     proj_string: String,
+    /// Standard EPSG code (`<= u16::MAX`), never set for regional pseudo-EPSG
+    /// codes or arbitrary WKT/PROJ strings.
+    epsg: Option<u16>,
+    /// Original WKT1/WKT2 text when constructed via [`Self::from_wkt`].
+    wkt: Option<String>,
     warning: Option<DatumWarning>,
 }
 
@@ -33,6 +38,8 @@ impl PartialEq for Proj4Projection {
     fn eq(&self, other: &Self) -> bool {
         self.proj_string == other.proj_string
             && self.label == other.label
+            && self.epsg == other.epsg
+            && self.wkt == other.wkt
             && self.warning == other.warning
     }
 }
@@ -87,6 +94,8 @@ impl Proj4Projection {
             proj,
             label: display_label,
             proj_string: trimmed.to_string(),
+            epsg: None,
+            wkt: None,
             warning,
         })
     }
@@ -98,6 +107,7 @@ impl Proj4Projection {
             .map_err(|e| CrsError::InvalidWkt(e.to_string()))?;
         let label = extract_wkt_name(trimmed).unwrap_or_else(|| proj_string.clone());
         let mut out = Self::from_proj_string(&proj_string, Some(label.clone()))?;
+        out.wkt = Some(trimmed.to_string());
         if out.warning.is_none() {
             out.warning = detect_wkt_datum_warning(trimmed, &proj_string, &label);
         }
@@ -110,6 +120,7 @@ impl Proj4Projection {
         let def = crs_definitions::from_code(code16).ok_or(CrsError::UnsupportedEpsg(code))?;
         let label = format!("EPSG:{code}");
         let mut out = Self::from_proj_string(def.proj4, Some(label.clone()))?;
+        out.epsg = Some(code16);
         if out.warning.is_none() && is_plate_fixed_grid_epsg(code) {
             out.warning = Some(DatumWarning::GridShiftRecommended { label });
         }
@@ -127,8 +138,19 @@ impl Proj4Projection {
         &self.label
     }
 
+    /// Standard GeoTIFF-compatible EPSG code (`<= u16::MAX`) if constructed
+    /// from an EPSG code.
+    pub const fn epsg(&self) -> Option<u16> {
+        self.epsg
+    }
+
+    /// Original WKT1/WKT2 CRS text if constructed from WKT.
+    pub fn wkt(&self) -> Option<&str> {
+        self.wkt.as_deref()
+    }
+
     /// Raw trimmed PROJ.4 parameter string used to construct this projection.
-    pub(in crate::geo) fn proj_string(&self) -> &str {
+    pub fn proj_string(&self) -> &str {
         &self.proj_string
     }
 

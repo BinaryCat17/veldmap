@@ -42,7 +42,11 @@ impl OverlayManager {
     ) -> OverlayMutation {
         match edit {
             TimelineEdit::SingleRaster(sr_edit) => {
-                self.mutate_layer(id, |layer| layer.apply_timeline_single_raster_edit(sr_edit))
+                let (changed, superseded) =
+                    self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
+                        layer.apply_timeline_single_raster_edit(sr_edit)
+                    });
+                self.finish_nodata_superseded_edit(id, changed, superseded)
             }
             TimelineEdit::BandMath(bm_edit) => {
                 let (changed, disabled_scl_streams) =
@@ -111,7 +115,7 @@ impl OverlayManager {
         OverlayMutation {
             changed,
             topology_changed: changed,
-            purge_sources: Vec::new(),
+            ..OverlayMutation::default()
         }
     }
 

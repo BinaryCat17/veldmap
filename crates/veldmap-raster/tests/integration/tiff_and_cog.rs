@@ -400,7 +400,12 @@ fn remote_cog_opens_in_one_read_plans_ranges_and_keeps_hover_cache_only() {
 
     // Remote sample_band on uncached F64 COG must NOT hit ByteSource (0 extra reads!).
     let hover_miss = cog_src
-        .sample_band(BandKey::Index(0), PixelFormat::R32Float, 10, 10, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+            10,
+            10,
+            &ctx,
+        )
         .expect("cache-only hover");
     assert_eq!(hover_miss, BandSample::Unavailable);
     assert_eq!(
@@ -418,7 +423,10 @@ fn remote_cog_opens_in_one_read_plans_ranges_and_keeps_hover_cache_only() {
     assert_eq!(ranges[0].len, (64 * 64 * 8) as u64);
 
     let stats_ranges = cog_src
-        .plan_band_stats_byte_ranges(BandKey::Index(0))
+        .plan_band_stats_byte_ranges(
+            BandKey::Index(0),
+            veldmap_core::tile::NodataOverride::Source,
+        )
         .expect("plan stats ranges");
     assert_eq!(stats_ranges.len(), 1);
 
@@ -428,7 +436,12 @@ fn remote_cog_opens_in_one_read_plans_ranges_and_keeps_hover_cache_only() {
         .expect("decode tile");
     let reads_after_decode = cog_remote.read_calls();
     let hover_hit = cog_src
-        .sample_band(BandKey::Index(0), PixelFormat::R32Float, 10, 10, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+            10,
+            10,
+            &ctx,
+        )
         .expect("cached hover");
     assert!(matches!(hover_hit, BandSample::Scalar { raw, .. } if (raw - 12.5).abs() < 1e-6));
     assert_eq!(cog_remote.read_calls(), reads_after_decode);

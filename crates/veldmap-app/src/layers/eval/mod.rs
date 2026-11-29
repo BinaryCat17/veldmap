@@ -1,22 +1,23 @@
-//! Canonical shared CPU raster, Band Math, `SCL` cloud-masking, and
-//! multi-temporal evaluation seam (`veldmap-app::layers::eval`).
+//! Canonical shared CPU raster, Band Math, `SCL` cloud-masking, batched
+//! chunk-window reading, polygon-mask rasterization, and multi-temporal
+//! evaluation seam (`veldmap-app::layers::eval`).
 //!
 //! Shared across [`super::cursor::CursorProber`], `crate::analytics` (Slice
-//! 5B-2b multi-polygon AOI zonal statistics & 1D time-series), and upcoming
-//! Click-to-Inspect / Float32 GeoTIFF export (Slice 5B-2c) so formula math,
-//! `SCL` `< 32` class masking, canonical `bands[0]` reference grids, and
-//! off-UI-thread `Timeline` epoch streaming never diverge or duplicate
-//! `LayerKind`/`TimelineEpochContent` dispatch.
+//! 5B-2b multi-polygon AOI zonal statistics & 1D time-series), Click-to-Inspect,
+//! and Float32 GeoTIFF export (Slice 5B-2c) so formula math, `SCL` `< 32` class
+//! masking, canonical `bands[0]` / Epoch B reference grids, batched prefetch
+//! safety, polygon masks, and off-UI-thread `Timeline` epoch streaming never
+//! diverge or couple `export` to `analytics`.
+
+mod batch;
+mod polygon_mask;
 
 use std::sync::Arc;
 
-use veldmap_core::geo::Frame;
+use veldmap_core::geo::{Frame, FrameExportGeoref};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, PixelFormat};
-use veldmap_net::{
-    HttpRangeConfig, HttpRangeSource, NetContext, StacClient, StacItemFlightCache,
-    sanitize_url_for_persistence,
-};
+use veldmap_net::{HttpRangeSource, NetContext, StacItemFlightCache, sanitize_url_for_persistence};
 use veldmap_raster::{DecodeContext, RasterSource};
 
 use crate::band_math::BandMathFormula;
@@ -29,11 +30,21 @@ use super::layer::{LayerKind, OverlayLayer};
 use super::opener::{open_local_raster, open_remote_cog_source};
 use super::remote_opener::{
     RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
-    open_range_with_optional_refresh, validate_refreshed_asset_href,
+    fetch_refreshed_range_source, open_range_with_optional_refresh,
 };
 use super::runtime::OverlayRuntime;
-use super::timeline::{TimelineEpochContent, TimelineEpochSourceSpec, TimelineLayerData};
+use super::timeline::{
+    TimelineCompareMode, TimelineEpochContent, TimelineEpochSourceSpec, TimelineLayerData,
+};
 use super::{BandMathAssetOpenSpec, LayerId, RemoteCogSourceSpec};
+
+pub(crate) use batch::{
+    DecodedBandWindow, MAX_REF_BATCH_DECODED_BYTES, decode_band_rect_batched,
+    decode_band_rects_batched, map_ref_pixel_to_band, map_ref_rect_to_band_rect,
+    partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
+    safe_remote_batch_cap_bytes,
+};
+pub(crate) use polygon_mask::ProjectedPolygonMask;
 
 /// Map WGS84 `(lat_deg, lon_deg)` to integer pixel coordinates `(px, py)` on a
 /// `width × height` raster bound by `frame` (`None` outside the raster footprint).
@@ -76,12 +87,7 @@ pub(crate) fn scl_maskable_nodata_class_for_source(
     source: &dyn RasterSource,
     band: BandKey,
 ) -> Option<u16> {
-    let nd = source
-        .description()
-        .band_info(band)
-        .and_then(|b| b.nodata)
-        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
-        .map(|v| v.round() as u32)?;
+    let nd = super::asset::categorical_nodata_for_source(source, band)?;
     (nd < 32).then_some(nd as u16)
 }
 
@@ -203,8 +209,11 @@ pub(crate) fn eval_temporal_delta(
 pub(crate) struct BandInputSpec {
     pub(crate) source: Arc<dyn RasterSource>,
     pub(crate) frame: Arc<Frame>,
-    pub(crate) band: BandKey,
-    pub(crate) format: PixelFormat,
+    /// Active stream spec (including band key, pixel format, and deterministic
+    /// `decode_rev`) for `SharedChunkCache`-consistent region planning & reading.
+    pub(crate) spec: veldmap_core::tile::TileStreamSpec,
+    /// Decode-time user NoData override applied when reading this band.
+    pub(crate) nodata_override: veldmap_core::tile::NodataOverride,
     pub(crate) range: Option<HttpRangeSource>,
     pub(crate) nodata_class_lt_32: Option<u16>,
     pub(crate) units: Option<String>,
@@ -222,6 +231,10 @@ impl BandInputSpec {
         self.source.description().height
     }
 
+    pub(crate) fn is_remote(&self) -> bool {
+        self.range.is_some()
+    }
+
     pub(crate) fn pixel_at(&self, lat_deg: f64, lon_deg: f64) -> Option<(u32, u32)> {
         frame_pixel_at(&self.frame, self.width(), self.height(), lat_deg, lon_deg)
     }
@@ -233,6 +246,13 @@ impl BandInputSpec {
         is_scl: bool,
         refresh_remote: Option<RemoteCogSourceSpec>,
     ) -> Self {
+        let nodata_override = if is_scl {
+            veldmap_core::tile::NodataOverride::Source
+        } else {
+            asset.nodata_override()
+        };
+        let base_spec = veldmap_raster::stream_spec_for_band(band, format);
+        let spec = base_spec.with_nodata_override(nodata_override);
         let nodata_class_lt_32 = is_scl
             .then(|| scl_cpu_maskable_nodata_class(asset))
             .flatten();
@@ -246,8 +266,8 @@ impl BandInputSpec {
         Self {
             source: Arc::clone(asset.source()),
             frame: Arc::clone(asset.geo().frame()),
-            band,
-            format,
+            spec,
+            nodata_override,
             range: asset.remote_range().cloned(),
             nodata_class_lt_32,
             units,
@@ -307,6 +327,23 @@ impl ScalarEvalSpec {
             Self::Single { .. } => None,
             Self::BandMath { scl, scl_mask, .. } => {
                 scl.as_ref().and_then(|_| scl_mask.active_bits())
+            }
+        }
+    }
+
+    /// Return whether any input band (or active `SCL` band) is backed by a
+    /// remote HTTP Range COG.
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Self::Single { input, .. } => input.is_remote(),
+            Self::BandMath {
+                bands,
+                scl,
+                scl_mask,
+                ..
+            } => {
+                bands.iter().any(BandInputSpec::is_remote)
+                    || (scl_mask.enabled && scl.as_ref().is_some_and(BandInputSpec::is_remote))
             }
         }
     }
@@ -456,21 +493,22 @@ pub(crate) enum AnalyticsTargetKind {
         band_math_style: Option<BandMathStyleSpec>,
         band_math_formula_label: Option<String>,
         preferred_band_index: Option<u16>,
+        single_nodata_override: veldmap_core::tile::NodataOverride,
     },
 }
 
-/// Immutable, `Send + 'static` snapshot handed to `crate::analytics` workers
-/// so off-UI-thread zonal stats and 1D time-series never borrow `LayerStack`.
-pub(crate) struct AnalyticsLayerTarget {
-    pub(crate) layer_id: LayerId,
-    pub(crate) layer_name: String,
+/// Shared off-UI-thread runtime context handed to analytical scan and Float32
+/// GeoTIFF export workers so both share `SharedChunkCache`, `MemoryBudget`,
+/// `NetContext`, and workspace `StacItemFlightCache` without borrowing
+/// `LayerStack`.
+#[derive(Clone)]
+pub(crate) struct EvalRuntimeCtx {
     pub(super) workspace_epoch: u64,
     pub(super) flight_cache: StacItemFlightCache,
     pub(super) runtime: Arc<OverlayRuntime>,
-    pub(crate) kind: AnalyticsTargetKind,
 }
 
-impl AnalyticsLayerTarget {
+impl EvalRuntimeCtx {
     /// Build a [`DecodeContext`] borrowing the shared `SharedChunkCache`,
     /// `DecodeBudgetTracker`, and `MemoryBudget` with the caller's `cancel`.
     pub(crate) fn decode_context<'a>(&'a self, cancel: &'a CancelToken) -> DecodeContext<'a> {
@@ -481,6 +519,205 @@ impl AnalyticsLayerTarget {
     /// epoch streaming.
     pub(crate) fn net(&self) -> Option<&Arc<NetContext>> {
         self.runtime.net.as_ref()
+    }
+}
+
+/// Immutable, `Send + 'static` snapshot handed to `crate::analytics` workers
+/// so off-UI-thread zonal stats and 1D time-series never borrow `LayerStack`.
+pub(crate) struct AnalyticsLayerTarget {
+    pub(crate) layer_id: LayerId,
+    pub(crate) layer_name: String,
+    pub(crate) ctx: EvalRuntimeCtx,
+    pub(crate) kind: AnalyticsTargetKind,
+}
+
+impl AnalyticsLayerTarget {
+    /// Build a [`DecodeContext`] borrowing the shared `SharedChunkCache`,
+    /// `DecodeBudgetTracker`, and `MemoryBudget` with the caller's `cancel`.
+    pub(crate) fn decode_context<'a>(&'a self, cancel: &'a CancelToken) -> DecodeContext<'a> {
+        self.ctx.decode_context(cancel)
+    }
+
+    /// Optional shared [`NetContext`] for async remote COG prefetching and STAC
+    /// epoch streaming.
+    pub(crate) fn net(&self) -> Option<&Arc<NetContext>> {
+        self.ctx.net()
+    }
+}
+
+/// Evaluation payload for a Float32 GeoTIFF export target.
+#[derive(Clone)]
+pub(crate) enum GeoTiffExportKind {
+    /// Single scientific band or scalar Band Math recipe (including Timeline
+    /// active single epoch).
+    Single(Box<ScalarEvalSpec>),
+    /// Dual-epoch temporal difference `Δ = B − A` rendered onto **Epoch B's**
+    /// canonical `Frame` and pixel grid, resampling Epoch A via `Frame`
+    /// (same-CRS affine or cross-CRS `geodetic -> fraction_at`) and applying
+    /// independent `SCL` masks on both epochs.
+    TemporalDiff {
+        epoch_a: Box<ScalarEvalSpec>,
+        epoch_b: Box<ScalarEvalSpec>,
+        label_a: String,
+        label_b: String,
+    },
+}
+
+impl GeoTiffExportKind {
+    /// Canonical output reference band (`bands[0]` of the exported grid: for
+    /// [`Self::TemporalDiff`], this is always Epoch B's reference band).
+    pub(crate) fn canonical_reference(&self) -> &BandInputSpec {
+        match self {
+            Self::Single(spec) => spec.reference_input(),
+            Self::TemporalDiff { epoch_b, .. } => epoch_b.reference_input(),
+        }
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Self::Single(spec) => spec.is_remote(),
+            Self::TemporalDiff {
+                epoch_a, epoch_b, ..
+            } => epoch_a.is_remote() || epoch_b.is_remote(),
+        }
+    }
+
+    pub(crate) fn output_units(&self) -> Option<String> {
+        match self {
+            Self::Single(spec) => spec.output_units(),
+            Self::TemporalDiff { epoch_b, .. } => epoch_b.output_units(),
+        }
+    }
+
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Single(spec) => spec.formula_or_band_label(),
+            Self::TemporalDiff {
+                epoch_b,
+                label_a,
+                label_b,
+                ..
+            } => format!(
+                "{} delta ({label_b} - {label_a})",
+                epoch_b.formula_or_band_label()
+            ),
+        }
+    }
+}
+
+/// Immutable, `Send + 'static` snapshot handed to `crate::export::geotiff`
+/// workers and export-modal preview calculation.
+#[derive(Clone)]
+pub(crate) struct GeoTiffExportTarget {
+    pub(crate) layer_id: LayerId,
+    pub(crate) layer_name: String,
+    pub(crate) ctx: EvalRuntimeCtx,
+    pub(crate) kind: GeoTiffExportKind,
+}
+
+impl GeoTiffExportTarget {
+    /// Canonical output raster dimensions `(width, height)` in pixels.
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        let r = self.kind.canonical_reference();
+        (r.width(), r.height())
+    }
+
+    /// Canonical output georeference frame.
+    pub(crate) fn frame(&self) -> &Arc<Frame> {
+        &self.kind.canonical_reference().frame
+    }
+
+    /// Extract exportable CRS provenance & top-left `PixelIsArea` affine (or
+    /// [`FrameExportGeoref::DenseTieGrid`] for curvilinear swaths).
+    pub(crate) fn export_georef(&self) -> FrameExportGeoref {
+        let (w, h) = self.dimensions();
+        self.frame().export_georef(w, h)
+    }
+
+    /// Whether any source band involved in this export is backed by a remote
+    /// HTTP Range COG.
+    pub(crate) fn is_remote(&self) -> bool {
+        self.kind.is_remote()
+    }
+}
+
+/// Snapshot an [`OverlayLayer`] into an immutable [`GeoTiffExportTarget`] for
+/// Float32 GeoTIFF export.
+pub(super) fn snapshot_layer_for_geotiff_export(
+    layer: &OverlayLayer,
+    workspace_epoch: u64,
+    flight_cache: StacItemFlightCache,
+    runtime: Arc<OverlayRuntime>,
+) -> Result<GeoTiffExportTarget, String> {
+    let kind = match layer.kind() {
+        LayerKind::SingleRaster { asset, .. } => {
+            GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::from_single_asset(asset, None)?))
+        }
+        LayerKind::BandMath(bm) => {
+            GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::from_band_math(bm, &[], None)?))
+        }
+        LayerKind::Timeline(tl) => snapshot_timeline_for_geotiff_export(tl)?,
+    };
+    Ok(GeoTiffExportTarget {
+        layer_id: layer.id(),
+        layer_name: layer.name().to_owned(),
+        ctx: EvalRuntimeCtx {
+            workspace_epoch,
+            flight_cache,
+            runtime,
+        },
+        kind,
+    })
+}
+
+fn snapshot_timeline_for_geotiff_export(
+    tl: &TimelineLayerData,
+) -> Result<GeoTiffExportKind, String> {
+    if let Some(style) = tl.band_math_style()
+        && !style.formula().is_scalar()
+    {
+        return Err(format!(
+            "Timeline '{}' uses RGB composite '{}'; Float32 GeoTIFF export requires a scalar formula or scientific band",
+            style.recipe_label(),
+            style.formula().short_label()
+        ));
+    }
+    let active_idx = tl.active_idx();
+    let active_ep = tl
+        .epoch(active_idx)
+        .ok_or_else(|| "Timeline has no active epoch to export".to_owned())?;
+    let active_content = active_ep.ready_content().ok_or_else(|| {
+        format!(
+            "Active epoch '{}' is still loading; wait for it to finish opening before exporting",
+            active_ep.date_label()
+        )
+    })?;
+    let active_spec = ScalarEvalSpec::from_timeline_content(active_content, active_ep.source())?;
+
+    match tl.compare() {
+        TimelineCompareMode::ScalarDiff { ref_idx } if ref_idx != active_idx => {
+            let ref_ep = tl
+                .epoch(ref_idx)
+                .ok_or_else(|| "Timeline reference epoch A is missing".to_owned())?;
+            let ref_content = ref_ep.ready_content().ok_or_else(|| {
+                format!(
+                    "Reference epoch '{}' is still loading; wait for both epochs to finish opening before exporting diff",
+                    ref_ep.date_label()
+                )
+            })?;
+            let ref_spec = ScalarEvalSpec::from_timeline_content(ref_content, ref_ep.source())?;
+            Ok(GeoTiffExportKind::TemporalDiff {
+                epoch_a: Box::new(ref_spec),
+                epoch_b: Box::new(active_spec),
+                label_a: ref_ep.date_label().to_owned(),
+                label_b: active_ep.date_label().to_owned(),
+            })
+        }
+        TimelineCompareMode::Single
+        | TimelineCompareMode::ScalarDiff { .. }
+        | TimelineCompareMode::CrossFade { .. } => {
+            Ok(GeoTiffExportKind::Single(Box::new(active_spec)))
+        }
     }
 }
 
@@ -503,9 +740,11 @@ pub(super) fn snapshot_layer_for_analytics(
     Ok(AnalyticsLayerTarget {
         layer_id: layer.id(),
         layer_name: layer.name().to_owned(),
-        workspace_epoch,
-        flight_cache,
-        runtime,
+        ctx: EvalRuntimeCtx {
+            workspace_epoch,
+            flight_cache,
+            runtime,
+        },
         kind,
     })
 }
@@ -520,7 +759,7 @@ fn snapshot_timeline_for_analytics(tl: &TimelineLayerData) -> Result<AnalyticsTa
             style.formula().short_label()
         ));
     }
-    let filtered = tl.analytics_filtered_indices();
+    let filtered = tl.filtered_indices();
     if filtered.is_empty() {
         return Err("Timeline has no epochs matching the current filter".to_owned());
     }
@@ -546,11 +785,17 @@ fn snapshot_timeline_for_analytics(tl: &TimelineLayerData) -> Result<AnalyticsTa
             source: ep.source().clone(),
         });
     }
+    let single_nodata_override = tl
+        .single_style()
+        .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
+            s.nodata_override.sanitized()
+        });
     Ok(AnalyticsTargetKind::Timeline {
         epochs,
         band_math_style,
         band_math_formula_label,
         preferred_band_index,
+        single_nodata_override,
     })
 }
 
@@ -608,9 +853,15 @@ fn open_remote_cog_blocking(
             refresh,
             cancel,
         ))
-        .map_err(|res| match res {
-            Ok(err) => err.to_string(),
-            Err(msg) => msg,
+        .map_err(|res| {
+            if cancel.is_cancelled() {
+                return "cancelled".to_owned();
+            }
+            match res {
+                Ok(err) if err.is_cancelled() => "cancelled".to_owned(),
+                Ok(err) => err.to_string(),
+                Err(msg) => msg,
+            }
         })?;
     let (source, frame) = open_remote_cog_source(
         range_source.clone(),
@@ -618,27 +869,29 @@ fn open_remote_cog_blocking(
         &rt.budget,
         cancel,
     )
-    .map_err(|e| e.message)?;
+    .map_err(|e| {
+        if cancel.is_cancelled() {
+            "cancelled".to_owned()
+        } else {
+            e.message
+        }
+    })?;
     Ok((range_source, source, frame))
 }
 
-/// Perform a single-attempt STAC `stac_item_href` refresh and reopen for an
-/// already-open remote [`BandInputSpec`] that encountered HTTP `401`/`403`
-/// mid-scan during chunk prefetching.
-///
-/// Uses the workspace `workspace_epoch` with the shared `flight_cache` so
-/// concurrent interactive opens are never evicted.
-pub(crate) fn refresh_and_reopen_remote_band(
-    target: &AnalyticsLayerTarget,
-    input: &BandInputSpec,
+/// Perform a single-attempt STAC `stac_item_href` refresh and reopen for one
+/// remote COG descriptor off the Tokio runtime, returning the fresh
+/// `(HttpRangeSource, Arc<dyn RasterSource>, Frame)`.
+pub(super) fn refresh_remote_cog_blocking(
+    rt: &OverlayRuntime,
+    workspace_epoch: u64,
+    flight_cache: &StacItemFlightCache,
+    remote: &RemoteCogSourceSpec,
     cancel: &CancelToken,
-) -> Result<BandInputSpec, String> {
-    let rt = &target.runtime;
-    let workspace_epoch = target.workspace_epoch;
-    let flight_cache = &target.flight_cache;
-    let Some(remote) = input.refresh_remote.as_ref() else {
-        return Err("remote asset has no STAC refresh metadata".to_owned());
-    };
+) -> Result<(HttpRangeSource, Arc<dyn RasterSource>, Frame), String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
     let Some(policy) = remote.refresh_policy.as_ref() else {
         return Err("remote asset has no STAC refresh policy".to_owned());
     };
@@ -659,44 +912,60 @@ pub(crate) fn refresh_and_reopen_remote_band(
         return Err("network subsystem is unavailable".to_owned());
     };
 
-    let client = StacClient::new(Arc::clone(&net));
-    let item = net
-        .handle()
-        .block_on(flight_cache.fetch_item_coalesced_async(
-            &client,
-            workspace_epoch,
-            &item_href,
-            &policy.item_auth,
-            cancel,
-        ))
-        .map_err(|e| format!("STAC item refresh failed: {e}"))?;
-    let asset = item
-        .assets
-        .iter()
-        .find(|a| a.key == asset_key)
-        .ok_or_else(|| format!("STAC item refresh missing asset '{asset_key}'"))?;
-    let (refreshed_url, refreshed_headers) =
-        validate_refreshed_asset_href(&expected_canonical, &asset.href, policy)?;
-    let cfg = HttpRangeConfig {
-        extra_headers: refreshed_headers,
-        ..HttpRangeConfig::default()
+    let ref_ctx = RemoteRefreshContext {
+        epoch: workspace_epoch,
+        stac_item_href: item_href,
+        asset_key: asset_key.to_owned(),
+        expected_canonical_url: expected_canonical,
+        policy: policy.clone(),
+        flight_cache: flight_cache.clone(),
     };
     let range_source = net
         .handle()
-        .block_on(HttpRangeSource::open_async(
-            Arc::clone(&net),
-            &refreshed_url,
-            cfg,
-            cancel,
-        ))
-        .map_err(|e| e.to_string())?;
+        .block_on(fetch_refreshed_range_source(&net, &ref_ctx, cancel))
+        .map_err(|res| {
+            if cancel.is_cancelled() {
+                return "cancelled".to_owned();
+            }
+            match res {
+                Ok(err) if err.is_cancelled() => "cancelled".to_owned(),
+                Ok(err) => err.to_string(),
+                Err(msg) => msg,
+            }
+        })?;
     let (source, frame) = open_remote_cog_source(
         range_source.clone(),
         &remote.external_bands,
         &rt.budget,
         cancel,
     )
-    .map_err(|e| e.message)?;
+    .map_err(|e| {
+        if cancel.is_cancelled() {
+            "cancelled".to_owned()
+        } else {
+            e.message
+        }
+    })?;
+    Ok((range_source, source, frame))
+}
+
+/// Perform a single-attempt STAC `stac_item_href` refresh and reopen for an
+/// already-open remote [`BandInputSpec`] using [`EvalRuntimeCtx`].
+pub(crate) fn refresh_and_reopen_remote_band_ctx(
+    eval_ctx: &EvalRuntimeCtx,
+    input: &BandInputSpec,
+    cancel: &CancelToken,
+) -> Result<BandInputSpec, String> {
+    let Some(remote) = input.refresh_remote.as_ref() else {
+        return Err("remote asset has no STAC refresh metadata".to_owned());
+    };
+    let (range_source, source, frame) = refresh_remote_cog_blocking(
+        &eval_ctx.runtime,
+        eval_ctx.workspace_epoch,
+        &eval_ctx.flight_cache,
+        remote,
+        cancel,
+    )?;
 
     let mut refreshed = input.clone();
     refreshed.source = source;
@@ -709,15 +978,25 @@ pub(crate) fn refresh_and_reopen_remote_band(
 /// owned [`ScalarEvalSpec`] without mutating `LayerStack` or touching the
 /// interactive 6-epoch GPU LRU.
 ///
+/// When `open_optional_scl` is `false` and `SCL` cloud masking is disabled,
+/// remote/local `SCL` assets are skipped to avoid unnecessary HTTP Range opens
+/// during zonal statistics scans.
+///
 /// Callers should drop the returned [`ScalarEvalSpec`] immediately after
 /// scanning the epoch so per-epoch `HttpRangeSource` heads and handles are
 /// released promptly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit timeline epoch parameters keep off-UI-thread opening stateless and decoupled from TimelineLayerData"
+)]
 pub(crate) fn open_timeline_epoch_for_eval(
     target: &AnalyticsLayerTarget,
     epoch: &AnalyticsEpochPlan,
     band_math_style: Option<&BandMathStyleSpec>,
     band_math_formula_label: Option<&str>,
     preferred_band_index: Option<u16>,
+    single_nodata_override: veldmap_core::tile::NodataOverride,
+    open_optional_scl: bool,
     cancel: &CancelToken,
 ) -> Result<ScalarEvalSpec, String> {
     if let Some(ready) = &epoch.ready {
@@ -726,7 +1005,7 @@ pub(crate) fn open_timeline_epoch_for_eval(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let rt = &target.runtime;
+    let rt = &target.ctx.runtime;
     match &epoch.source {
         TimelineEpochSourceSpec::LocalSingle { path, crs_override } => {
             let (source, frame) = open_local_raster(
@@ -745,13 +1024,14 @@ pub(crate) fn open_timeline_epoch_for_eval(
                 None,
                 None,
                 preferred_band_index,
+                single_nodata_override,
             )
         }
         TimelineEpochSourceSpec::RemoteSingle { remote, is_scl } => {
             let (range, source, frame) = open_remote_cog_blocking(
                 rt,
-                target.workspace_epoch,
-                &target.flight_cache,
+                target.ctx.workspace_epoch,
+                &target.ctx.flight_cache,
                 remote,
                 *is_scl,
                 cancel,
@@ -763,6 +1043,7 @@ pub(crate) fn open_timeline_epoch_for_eval(
                 Some(range),
                 Some(remote.clone()),
                 preferred_band_index,
+                single_nodata_override,
             )
         }
         TimelineEpochSourceSpec::BandMath { bands, scl } => {
@@ -776,8 +1057,8 @@ pub(crate) fn open_timeline_epoch_for_eval(
             for spec in bands {
                 opened_bands.push(open_band_asset_for_eval(
                     rt,
-                    target.workspace_epoch,
-                    &target.flight_cache,
+                    target.ctx.workspace_epoch,
+                    &target.ctx.flight_cache,
                     spec,
                     false,
                     cancel,
@@ -790,8 +1071,8 @@ pub(crate) fn open_timeline_epoch_for_eval(
                 Some(spec) if style.scl_mask_enabled => Some(
                     open_band_asset_for_eval(
                         rt,
-                        target.workspace_epoch,
-                        &target.flight_cache,
+                        target.ctx.workspace_epoch,
+                        &target.ctx.flight_cache,
                         spec,
                         true,
                         cancel,
@@ -804,10 +1085,10 @@ pub(crate) fn open_timeline_epoch_for_eval(
                         }
                     })?,
                 ),
-                Some(spec) => match open_band_asset_for_eval(
+                Some(spec) if open_optional_scl => match open_band_asset_for_eval(
                     rt,
-                    target.workspace_epoch,
-                    &target.flight_cache,
+                    target.ctx.workspace_epoch,
+                    &target.ctx.flight_cache,
                     spec,
                     true,
                     cancel,
@@ -825,7 +1106,7 @@ pub(crate) fn open_timeline_epoch_for_eval(
                         None
                     }
                 },
-                None => None,
+                Some(_) | None => None,
             };
             let formula_label = band_math_formula_label
                 .map(str::to_owned)
@@ -851,6 +1132,7 @@ fn build_single_epoch_eval_spec(
     range: Option<HttpRangeSource>,
     refresh_remote: Option<RemoteCogSourceSpec>,
     preferred_band_index: Option<u16>,
+    nodata_override: veldmap_core::tile::NodataOverride,
 ) -> Result<ScalarEvalSpec, String> {
     let desc = source.description();
     let target_band = preferred_band_index
@@ -869,12 +1151,15 @@ fn build_single_epoch_eval_spec(
         .and_then(|info| info.name.clone())
         .unwrap_or_else(|| "Band 1".to_owned());
     let units = band_info.and_then(|info| info.units.clone());
+    let nodata_override = nodata_override.sanitized();
+    let spec = veldmap_raster::stream_spec_for_band(target_band, PixelFormat::R32Float)
+        .with_nodata_override(nodata_override);
     Ok(ScalarEvalSpec::Single {
         input: BandInputSpec {
             source,
             frame: Arc::new(frame),
-            band: target_band,
-            format: PixelFormat::R32Float,
+            spec,
+            nodata_override,
             range,
             nodata_class_lt_32: None,
             units,
@@ -941,12 +1226,13 @@ fn open_band_asset_for_eval(
         .then(|| scl_maskable_nodata_class_for_source(&*source, band))
         .flatten();
     let units = desc.band_info(band).and_then(|b| b.units.clone());
+    let stream_spec = veldmap_raster::stream_spec_for_band(band, format);
 
     Ok(BandInputSpec {
         source,
         frame: Arc::new(frame),
-        band,
-        format,
+        spec: stream_spec,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
         range,
         nodata_class_lt_32,
         units,

@@ -1,10 +1,22 @@
 //! Cartographic PNG export: pure-Rust CPU overlay compositor (metric scale bar,
 //! rotated North arrow, scientific colorbar, and acquisition date/caption pill)
-//! invoked strictly off the UI thread before encoding via
-//! [`veldmap_raster::encode_png_rgba8`].
+//! rendered with bundled `dejavu::sans::regular()` via `skrifa` strictly off
+//! the UI thread before encoding via [`veldmap_raster::encode_png_rgba8`].
+
+mod font;
+mod geotiff;
+mod geotiff_types;
+
+pub(crate) use geotiff::{GeoTiffExportController, preview_geotiff_export};
+pub(crate) use geotiff_types::{
+    GeoTiffAoiOption, GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome,
+    GeoTiffExportPreview, GeoTiffExportProgress, GeoTiffLayerOption,
+};
 
 use crate::colormap::{ColorbarInfo, sample_colormap_srgb};
 use crate::format::{self, compute_scale_bar};
+
+use font::DejaVuRasterizer;
 
 /// User-configurable toggles for the Export PNG dialog.
 #[derive(Clone, Debug)]
@@ -204,120 +216,22 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn draw_text(&mut self, x0: i32, y0: i32, text: &str, scale: i32, color: [u8; 4]) {
-        let s = scale.max(1);
-        let mut cursor_x = x0;
-        for ch in text.chars() {
-            let glyph = glyph_5x7(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..5 {
-                    if (bits & (1 << (4 - col))) != 0 {
-                        self.fill_rect(cursor_x + col * s, y0 + (row as i32) * s, s, s, color);
-                    }
-                }
+    fn draw_text(
+        &mut self,
+        font: &DejaVuRasterizer,
+        x0: i32,
+        y0: i32,
+        text: &str,
+        font_px: f32,
+        color: [u8; 4],
+    ) {
+        let base_a = f32::from(color[3]);
+        font.draw_text(x0, y0, text, font_px, |x, y, cov| {
+            let alpha = (base_a * cov).round().clamp(0.0, 255.0) as u8;
+            if alpha > 0 {
+                self.blend_px(x, y, [color[0], color[1], color[2], alpha]);
             }
-            cursor_x += 6 * s;
-        }
-    }
-}
-
-fn text_width_px(text: &str, scale: i32) -> i32 {
-    let count = text.chars().count() as i32;
-    if count <= 0 {
-        0
-    } else {
-        (count * 6 - 1) * scale.max(1)
-    }
-}
-
-/// Compact 5×7 ASCII bitmap font covering digits, uppercase and lowercase
-/// letters (preserving SI unit casing such as `m`, `km`, `mm`, `dB`), and
-/// common GIS punctuation.
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
-        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
-        'c' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
-        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
-        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
-        'f' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
-        'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
-        'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
-        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
-        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
-        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
-        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15],
-        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
-        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
-        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
-        'q' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01],
-        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
-        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
-        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
-        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
-        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
-        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
-        'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
-        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        '-' | '−' | '—' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '°' => [0x06, 0x09, 0x06, 0x00, 0x00, 0x00, 0x00],
-        '·' => [0x00, 0x00, 0x00, 0x06, 0x06, 0x00, 0x00],
-        '²' => [0x0C, 0x02, 0x04, 0x0E, 0x00, 0x00, 0x00],
-        '×' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
-        'µ' | 'μ' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x1E, 0x10],
-        _ => [0x00; 7],
+        });
     }
 }
 
@@ -325,7 +239,8 @@ struct OverlayMetrics {
     ppp: f32,
     width_pt: f32,
     height_pt: f32,
-    text_scale: i32,
+    font_px: f32,
+    tick_font_px: f32,
     margin: i32,
     border_t: i32,
 }
@@ -341,7 +256,8 @@ impl OverlayMetrics {
             ppp,
             width_pt: (width as f32) / ppp,
             height_pt: (height as f32) / ppp,
-            text_scale: ppp.round().clamp(1.0, 3.0) as i32,
+            font_px: (11.5 * ppp).clamp(8.0, 48.0),
+            tick_font_px: (10.0 * ppp).clamp(7.5, 42.0),
             margin: (16.0 * ppp).round() as i32,
             border_t: (1.0 * ppp).round().max(1.0) as i32,
         }
@@ -350,6 +266,7 @@ impl OverlayMetrics {
 
 fn draw_caption_badge(
     canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
     spec: &CartographicOverlaySpec,
     m: &OverlayMetrics,
 ) -> i32 {
@@ -365,35 +282,32 @@ fn draw_caption_badge(
         return m.margin;
     }
     let pad_x = (8.0 * m.ppp).round() as i32;
-    let pad_y = (6.0 * m.ppp).round() as i32;
+    let pad_y = (5.0 * m.ppp).round() as i32;
     let north_reserve = if spec.include_north_arrow {
         (56.0 * m.ppp).round() as i32 + m.margin
     } else {
         0
     };
     let max_badge_w = canvas.width - m.margin * 2 - north_reserve;
-    let min_badge_w = 4 * 6 * m.text_scale + pad_x * 2;
+    let min_badge_w = (36.0 * m.ppp).round() as i32 + pad_x * 2;
     if max_badge_w < min_badge_w {
         return m.margin;
     }
-    let max_chars = ((max_badge_w - pad_x * 2) / (6 * m.text_scale).max(1)).max(1) as usize;
-    let clipped: String = caption.chars().take(max_chars).collect();
-    if !clipped
-        .chars()
-        .any(|c| glyph_5x7(c).iter().any(|&b| b != 0))
-    {
+    let clipped = font.clip_to_width(caption, m.font_px, max_badge_w - pad_x * 2);
+    if !font.has_renderable_glyph(&clipped, m.font_px) {
         return m.margin;
     }
-    let tw = text_width_px(&clipped, m.text_scale);
-    let box_w = tw + pad_x * 2;
-    let box_h = 7 * m.text_scale + pad_y * 2;
+    let tm = font.measure(&clipped, m.font_px);
+    let box_w = (tm.width_px + pad_x * 2).min(max_badge_w);
+    let box_h = tm.line_height_px + pad_y * 2;
     canvas.fill_rect(m.margin, m.margin, box_w, box_h, BG_CARD);
     canvas.stroke_rect(m.margin, m.margin, box_w, box_h, m.border_t, BORDER_SUBTLE);
     canvas.draw_text(
+        font,
         m.margin + pad_x,
         m.margin + pad_y,
         &clipped,
-        m.text_scale,
+        m.font_px,
         INK_PRIMARY,
     );
     m.margin + box_h + (8.0 * m.ppp).round() as i32
@@ -401,6 +315,7 @@ fn draw_caption_badge(
 
 fn draw_scale_bar(
     canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
     spec: &CartographicOverlaySpec,
     m: &OverlayMetrics,
     top_left_bottom: i32,
@@ -419,11 +334,11 @@ fn draw_scale_bar(
     }
     let (label, bar_w_pt) = compute_scale_bar(spec.m_per_pt, max_w_pt);
     let bar_w_px = (bar_w_pt * m.ppp).round().max(8.0) as i32;
-    let tw = text_width_px(&label, m.text_scale);
+    let tm = font.measure(&label, m.tick_font_px);
     let pad_x = (10.0 * m.ppp).round() as i32;
-    let content_w = bar_w_px.max(tw);
+    let content_w = bar_w_px.max(tm.width_px);
     let box_w = (content_w + pad_x * 2).min(canvas.width - m.margin * 2);
-    let box_h = (34.0 * m.ppp).round() as i32;
+    let box_h = (36.0 * m.ppp).round() as i32;
     let bx = m.margin;
     let by = canvas.height - m.margin - box_h;
 
@@ -435,7 +350,7 @@ fn draw_scale_bar(
 
     let tick_t = (2.0 * m.ppp).round().max(1.0) as i32;
     let tick_h = (6.0 * m.ppp).round().max(3.0) as i32;
-    let y_bar = by + box_h - (9.0 * m.ppp).round() as i32;
+    let y_bar = by + box_h - (8.0 * m.ppp).round() as i32;
     let x0 = bx + (box_w - bar_w_px) / 2;
     canvas.fill_rect(x0, y_bar, bar_w_px, tick_t, INK_PRIMARY);
     canvas.fill_rect(x0, y_bar - tick_h + tick_t, tick_t, tick_h, INK_PRIMARY);
@@ -447,14 +362,15 @@ fn draw_scale_bar(
         INK_PRIMARY,
     );
 
-    let tx = bx + (box_w - tw) / 2;
-    let ty = by + (7.0 * m.ppp).round() as i32;
-    canvas.draw_text(tx, ty, &label, m.text_scale, INK_PRIMARY);
+    let tx = bx + (box_w - tm.width_px) / 2;
+    let ty = by + (5.0 * m.ppp).round() as i32;
+    canvas.draw_text(font, tx, ty, &label, m.tick_font_px, INK_PRIMARY);
     Some(by)
 }
 
 fn draw_colorbar(
     canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
     cb: &ColorbarInfo,
     m: &OverlayMetrics,
     top_left_bottom: i32,
@@ -465,7 +381,7 @@ fn draw_colorbar(
     }
     let desired_w = ((m.width_pt * 0.28).clamp(180.0, 260.0) * m.ppp).round() as i32;
     let box_w = desired_w.min(canvas.width - m.margin * 2);
-    let box_h = (56.0 * m.ppp).round() as i32;
+    let box_h = (60.0 * m.ppp).round() as i32;
     let bx = m.margin;
     let bottom_y = scale_bar_top.map_or(canvas.height - m.margin, |top| {
         top - (8.0 * m.ppp).round() as i32
@@ -479,19 +395,19 @@ fn draw_colorbar(
     canvas.stroke_rect(bx, by, box_w, box_h, m.border_t, BORDER_SUBTLE);
 
     let pad_x = (8.0 * m.ppp).round() as i32;
-    let max_chars = ((box_w - pad_x * 2) / (6 * m.text_scale).max(1)).max(4) as usize;
     let title_full = cb.header_text();
-    let title: String = title_full.chars().take(max_chars).collect();
+    let title = font.clip_to_width(&title_full, m.font_px, box_w - pad_x * 2);
     canvas.draw_text(
+        font,
         bx + pad_x,
-        by + (6.0 * m.ppp).round() as i32,
+        by + (5.0 * m.ppp).round() as i32,
         &title,
-        m.text_scale,
+        m.font_px,
         INK_PRIMARY,
     );
 
     let bar_x = bx + pad_x;
-    let bar_y = by + (22.0 * m.ppp).round() as i32;
+    let bar_y = by + (24.0 * m.ppp).round() as i32;
     let bar_w = (box_w - pad_x * 2).max(16);
     let bar_h = (12.0 * m.ppp).round().max(4.0) as i32;
     for dx in 0..bar_w {
@@ -503,22 +419,28 @@ fn draw_colorbar(
 
     let min_s = format::format_scalar(cb.min);
     let max_s = format::format_scalar(cb.max);
-    let tick_y = bar_y + bar_h + (5.0 * m.ppp).round() as i32;
-    let min_w = text_width_px(&min_s, m.text_scale);
-    let max_w = text_width_px(&max_s, m.text_scale);
-    canvas.draw_text(bar_x, tick_y, &min_s, m.text_scale, INK_PRIMARY);
-    if min_w + max_w + 4 * m.text_scale <= bar_w {
+    let tick_y = bar_y + bar_h + (4.0 * m.ppp).round() as i32;
+    let min_w = font.measure(&min_s, m.tick_font_px).width_px;
+    let max_w = font.measure(&max_s, m.tick_font_px).width_px;
+    canvas.draw_text(font, bar_x, tick_y, &min_s, m.tick_font_px, INK_PRIMARY);
+    if min_w + max_w + (6.0 * m.ppp).round() as i32 <= bar_w {
         canvas.draw_text(
+            font,
             bar_x + bar_w - max_w,
             tick_y,
             &max_s,
-            m.text_scale,
+            m.tick_font_px,
             INK_PRIMARY,
         );
     }
 }
 
-fn draw_north_arrow(canvas: &mut Canvas<'_>, heading_deg: f64, m: &OverlayMetrics) {
+fn draw_north_arrow(
+    canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
+    heading_deg: f64,
+    m: &OverlayMetrics,
+) {
     if m.width_pt < 120.0 || m.height_pt < 120.0 {
         return;
     }
@@ -547,13 +469,13 @@ fn draw_north_arrow(canvas: &mut Canvas<'_>, heading_deg: f64, m: &OverlayMetric
     canvas.fill_triangle(tip_s, left, right, NEEDLE_SOUTH);
 
     let n_pos = rot(0.0, -radius * 0.72);
-    let nw = text_width_px("N", m.text_scale);
-    let nh = 7 * m.text_scale;
+    let tm = font.measure("N", m.tick_font_px);
     canvas.draw_text(
-        n_pos[0].round() as i32 - nw / 2,
-        n_pos[1].round() as i32 - nh / 2,
+        font,
+        n_pos[0].round() as i32 - tm.width_px / 2,
+        n_pos[1].round() as i32 - (tm.ascent_px * 0.55).round() as i32,
         "N",
-        m.text_scale,
+        m.tick_font_px,
         INK_PRIMARY,
     );
 }
@@ -570,17 +492,27 @@ pub(crate) fn composite_cartographic_overlays(
     let Some(mut canvas) = Canvas::new(width, height, rgba) else {
         return;
     };
+    let Some(font) = DejaVuRasterizer::new() else {
+        return;
+    };
     let metrics = OverlayMetrics::from_canvas(width, height, spec.pixels_per_point);
     // Place the top-left caption first so bottom-left overlays never collide on short viewports.
-    let top_left_bottom = draw_caption_badge(&mut canvas, spec, &metrics);
-    let scale_bar_top = draw_scale_bar(&mut canvas, spec, &metrics, top_left_bottom);
+    let top_left_bottom = draw_caption_badge(&mut canvas, &font, spec, &metrics);
+    let scale_bar_top = draw_scale_bar(&mut canvas, &font, spec, &metrics, top_left_bottom);
     if spec.include_colorbar
         && let Some(cb) = &spec.colorbar
     {
-        draw_colorbar(&mut canvas, cb, &metrics, top_left_bottom, scale_bar_top);
+        draw_colorbar(
+            &mut canvas,
+            &font,
+            cb,
+            &metrics,
+            top_left_bottom,
+            scale_bar_top,
+        );
     }
     if spec.include_north_arrow {
-        draw_north_arrow(&mut canvas, spec.heading_deg, &metrics);
+        draw_north_arrow(&mut canvas, &font, spec.heading_deg, &metrics);
     }
 }
 
@@ -590,14 +522,17 @@ mod tests {
     use crate::colormap::ColormapId;
 
     #[test]
-    fn cartographic_compositor_renders_overlays_and_encodes_valid_png() {
-        let width = 320;
+    fn cartographic_compositor_renders_dejavu_unicode_overlays_and_encodes_valid_png() {
+        let width = 360;
         let height = 240;
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         for px in rgba.chunks_exact_mut(4) {
             px.copy_from_slice(&[20, 40, 60, 255]);
         }
 
+        // Exercise ASCII, GIS symbols (° µ ² Δ), Greek (α), accented Latin (é ü),
+        // and Cyrillic via Unicode escapes (keeping source strictly English-only).
+        let unicode_caption = "2026-11-27 \u{00B7} \u{0394}NDVI \u{00B5}m\u{00B2} \u{03B1} caf\u{00E9} \u{041F}\u{043E}\u{043B}\u{0435}";
         let spec = CartographicOverlaySpec {
             pixels_per_point: 1.0,
             m_per_pt: 10.0,
@@ -606,7 +541,7 @@ mod tests {
             include_north_arrow: true,
             include_colorbar: true,
             colorbar: Some(ColorbarInfo {
-                title: "NDVI".to_owned(),
+                title: "\u{0394}NDVI (\u{00B0}C / \u{00B5}m)".to_owned(),
                 min: -0.2,
                 max: 0.85,
                 colormap: ColormapId::RdYlGn,
@@ -614,7 +549,7 @@ mod tests {
                 units: None,
                 log10_db: false,
             }),
-            caption: Some("2026-11-27 UTC".to_owned()),
+            caption: Some(unicode_caption.to_owned()),
         };
 
         composite_cartographic_overlays(width, height, &mut rgba, &spec);
@@ -632,6 +567,25 @@ mod tests {
             .expect("encode cartographic png");
         assert!(veldmap_raster::has_png_magic(&png_bytes));
 
+        // Verify non-ASCII glyphs actually paint ink pixels (not silent blanks).
+        let font = DejaVuRasterizer::new().expect("dejavu font loads");
+        for sample in [
+            "\u{0394}\u{00B5}\u{00B2}\u{00B0}",
+            "\u{041F}\u{043E}\u{043B}\u{0435}",
+            "caf\u{00E9} \u{03B1}\u{03B2}",
+        ] {
+            let mut ink = 0usize;
+            font.draw_text(4, 4, sample, 16.0, |_x, _y, cov| {
+                if cov > 0.2 {
+                    ink += 1;
+                }
+            });
+            assert!(
+                ink > 20,
+                "expected DejaVu rasterizer to paint > 20 ink pixels for {sample:?}, got {ink}"
+            );
+        }
+
         // Non-finite metrics and compact 2x HiDPI viewports must never panic or
         // paint out-of-bounds.
         let mut hidpi_rgba = vec![0u8; (300 * 270 * 4) as usize];
@@ -646,7 +600,5 @@ mod tests {
             caption: Some("2026-11-28 · 500 m".to_owned()),
         };
         composite_cartographic_overlays(300, 270, &mut hidpi_rgba, &edge_spec);
-        assert!(glyph_5x7('m').iter().any(|&b| b != 0));
-        assert!(glyph_5x7('m') != glyph_5x7('M'));
     }
 }

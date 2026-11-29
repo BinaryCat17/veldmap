@@ -152,6 +152,122 @@ pub struct TileStreamSpec {
     pub decode_rev: u32,
 }
 
+/// Explicit user-configured NoData / black-collar override applied at decode
+/// time (never per-frame drag) and folded deterministically into
+/// [`TileStreamSpec::decode_rev`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum NodataOverride {
+    /// Respect the raster source's embedded NoData metadata.
+    #[default]
+    Source,
+    /// Treat pixels matching this exact numeric value as NoData (on Display
+    /// RGB/RGBA streams, pixels where every color channel equals this value,
+    /// e.g., `0.0` for black collars).
+    Value(f64),
+    /// Ignore embedded NoData metadata and treat all finite pixels as data.
+    Disabled,
+}
+
+/// Canonical hashable/orderable key corresponding to [`NodataOverride`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NodataOverrideKey {
+    #[default]
+    Source,
+    Value(u64),
+    Disabled,
+}
+
+impl NodataOverride {
+    /// Construct [`Self::Value`] if `value` is finite (canonicalizing `-0.0`
+    /// to `0.0`), returning `None` for non-finite inputs.
+    pub fn value(value: f64) -> Option<Self> {
+        if value.is_finite() {
+            let v = if value == 0.0 { 0.0 } else { value };
+            Some(Self::Value(v))
+        } else {
+            None
+        }
+    }
+
+    /// Normalize non-finite values to [`Self::Source`] and `-0.0` to `0.0`.
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Source => Self::Source,
+            Self::Disabled => Self::Disabled,
+            Self::Value(v) => Self::value(v).unwrap_or(Self::Source),
+        }
+    }
+
+    /// Return `true` when this override uses the source's embedded NoData.
+    pub fn is_source_default(self) -> bool {
+        matches!(self.sanitized(), Self::Source)
+    }
+
+    /// Resolve effective NoData against embedded `source_nodata`.
+    pub fn resolve(self, source_nodata: Option<f64>) -> Option<f64> {
+        match self.sanitized() {
+            Self::Source => source_nodata,
+            Self::Value(v) => Some(v),
+            Self::Disabled => None,
+        }
+    }
+
+    /// Resolve effective unsigned integer categorical NoData (`0..=65535`).
+    pub fn resolve_u32(self, source_nodata: Option<u32>) -> Option<u32> {
+        match self.sanitized() {
+            Self::Source => source_nodata,
+            Self::Disabled => None,
+            Self::Value(v) => {
+                if v >= 0.0 && v <= f64::from(u16::MAX) && v.fract() == 0.0 {
+                    Some(v as u32)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Resolve effective 8-bit collar value for PNG/JPEG display decoders when
+    /// `self` specifies an integer value in `0..=255`.
+    pub fn resolve_u8_collar(self) -> Option<u8> {
+        match self.sanitized() {
+            Self::Value(v) if (0.0..=255.0).contains(&v) && v.fract() == 0.0 => Some(v as u8),
+            _ => None,
+        }
+    }
+
+    /// Return a canonical hashable key for cache partitioning.
+    pub fn cache_key(self) -> NodataOverrideKey {
+        match self.sanitized() {
+            Self::Source => NodataOverrideKey::Source,
+            Self::Disabled => NodataOverrideKey::Disabled,
+            Self::Value(v) => NodataOverrideKey::Value(v.to_bits()),
+        }
+    }
+
+    /// Derive a deterministic `decode_rev` from a base revision `base_rev`.
+    ///
+    /// - [`Self::Source`] preserves `base_rev` unchanged so existing tile
+    ///   caches experience zero invalidation.
+    /// - [`Self::Disabled`] maps to `0x4000_0000 | (base_rev & 0xFFFF)`.
+    /// - [`Self::Value`] maps to `0x8000_0000 | (hash & 0x7FFF_FFFF)` using a
+    ///   deterministic FNV-1a hash of `(base_rev, canonical_f64_bits)`.
+    pub fn decode_rev(self, base_rev: u32) -> u32 {
+        match self.sanitized() {
+            Self::Source => base_rev,
+            Self::Disabled => 0x4000_0000 | (base_rev & 0xFFFF),
+            Self::Value(v) => {
+                let mut bytes = [0u8; 12];
+                bytes[..4].copy_from_slice(&base_rev.to_le_bytes());
+                bytes[4..].copy_from_slice(&v.to_bits().to_le_bytes());
+                let h = fnv1a_64(&bytes);
+                let folded = ((h ^ (h >> 32)) as u32) & 0x7FFF_FFFF;
+                0x8000_0000 | folded
+            }
+        }
+    }
+}
+
 impl TileStreamSpec {
     /// Canonical display stream (`BandKey::Display`, `Rgba8UnormSrgb`,
     /// `gutter = 0`, `decode_rev = 0`).
@@ -170,6 +286,46 @@ impl TileStreamSpec {
             gutter,
             decode_rev,
         }
+    }
+
+    /// Return a copy of this spec with `decode_rev` replaced.
+    pub const fn with_decode_rev(self, decode_rev: u32) -> Self {
+        Self { decode_rev, ..self }
+    }
+
+    /// Return a copy of this spec whose `decode_rev` reflects `nodata`
+    /// applied on top of this spec's base `decode_rev`.
+    pub fn with_nodata_override(self, nodata: NodataOverride) -> Self {
+        self.with_decode_rev(nodata.decode_rev(self.decode_rev))
+    }
+
+    /// Return `true` when `self` and `other` address the same `(band, format,
+    /// gutter)` stream independent of `decode_rev`.
+    pub const fn same_stream(self, other: Self) -> bool {
+        matches!(
+            (self.band, other.band),
+            (BandKey::Display, BandKey::Display)
+        ) && matches!(
+            (self.format, other.format),
+            (PixelFormat::Rgba8UnormSrgb, PixelFormat::Rgba8UnormSrgb)
+                | (PixelFormat::R32Float, PixelFormat::R32Float)
+                | (PixelFormat::R8Uint, PixelFormat::R8Uint)
+                | (PixelFormat::R16Uint, PixelFormat::R16Uint)
+        ) && self.gutter == other.gutter
+            || match (self.band, other.band) {
+                (BandKey::Index(a), BandKey::Index(b)) => {
+                    a == b
+                        && matches!(
+                            (self.format, other.format),
+                            (PixelFormat::Rgba8UnormSrgb, PixelFormat::Rgba8UnormSrgb)
+                                | (PixelFormat::R32Float, PixelFormat::R32Float)
+                                | (PixelFormat::R8Uint, PixelFormat::R8Uint)
+                                | (PixelFormat::R16Uint, PixelFormat::R16Uint)
+                        )
+                        && self.gutter == other.gutter
+                }
+                _ => false,
+            }
     }
 }
 

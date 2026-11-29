@@ -209,6 +209,7 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
         colormap: Some(ColormapId::Inferno),
         invert_colormap: true,
         categorical_palette: Some(CategoricalPaletteId::Sentinel2Scl),
+        nodata_override: veldmap_core::tile::NodataOverride::Value(-9999.0),
     };
     session.open_layers.push(SavedLayerEntry::with_style(
         PathBuf::from("/tmp/sar.tif"),
@@ -455,4 +456,116 @@ fn flattened_remote_asset_serde_tolerates_omitted_fields_and_unknown_auth_mode()
         },
         other => panic!("expected Timeline, got {other:?}"),
     }
+}
+
+#[test]
+fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
+    use veldmap_core::tile::NodataOverride;
+
+    use crate::colormap::ColormapId;
+    use crate::layers::{
+        BandAssetPersistEntry, BandMathPreset, BandMathStyleSpec, LayerStyleSpec,
+        OverlayPersistEntry,
+    };
+    use crate::storage::project::ProjectFile;
+
+    let tmp = TestTempDir::new("veldmap-5b2c-persist");
+    let proj_path = tmp.path().join("slice_5b2c.veldmap.json");
+    let src_tif = tmp.path().join("scene.tif");
+
+    let bm_spec = BandMathStyleSpec {
+        preset: BandMathPreset::TrueColor,
+        formula: crate::band_math::BandMathFormula::RgbComposite,
+        recipe_label: "True Color".to_owned(),
+        colormap: ColormapId::Viridis,
+        invert_colormap: false,
+        stretch_min: 0.0,
+        stretch_max: 1.0,
+        rgb_min: [0.02, 0.05, 0.08],
+        rgb_max: [0.35, 0.42, 0.50],
+        default_rgb_range: ([0.0; 3], [0.35; 3]),
+        rgb_gamma: 1.0,
+        scl_mask_enabled: false,
+        scl_mask_bits: 0,
+    };
+
+    let project = ProjectFile {
+        open_layers: vec![
+            SavedLayerEntry::with_style(
+                src_tif.clone(),
+                true,
+                1.0,
+                None,
+                Some(&LayerStyleSpec {
+                    nodata_override: NodataOverride::Value(-9999.0),
+                    ..LayerStyleSpec::default()
+                }),
+            ),
+            SavedLayerEntry::with_style(
+                src_tif.clone(),
+                true,
+                1.0,
+                None,
+                Some(&LayerStyleSpec {
+                    nodata_override: NodataOverride::Disabled,
+                    ..LayerStyleSpec::default()
+                }),
+            ),
+            SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
+                title: "Per-channel RGB".to_owned(),
+                visible: true,
+                opacity: 1.0,
+                bands: vec![
+                    BandAssetPersistEntry::Local {
+                        label: "R".to_owned(),
+                        path: src_tif.clone(),
+                        band_index: 0,
+                        crs_override: None,
+                    },
+                    BandAssetPersistEntry::Local {
+                        label: "G".to_owned(),
+                        path: src_tif.clone(),
+                        band_index: 1,
+                        crs_override: None,
+                    },
+                    BandAssetPersistEntry::Local {
+                        label: "B".to_owned(),
+                        path: src_tif,
+                        band_index: 2,
+                        crs_override: None,
+                    },
+                ],
+                scl: None,
+                style: bm_spec,
+            }),
+        ],
+        ..ProjectFile::default()
+    };
+
+    project.save_to(&proj_path).expect("save project");
+    let loaded = ProjectFile::load_from(&proj_path).expect("load project");
+    assert_eq!(loaded.open_layers.len(), 3);
+
+    let SavedLayerEntry::LocalRaster(lr0) = &loaded.open_layers[0] else {
+        panic!("expected LocalRaster");
+    };
+    assert_eq!(
+        lr0.style().expect("style").nodata_override,
+        NodataOverride::Value(-9999.0)
+    );
+
+    let SavedLayerEntry::LocalRaster(lr1) = &loaded.open_layers[1] else {
+        panic!("expected LocalRaster");
+    };
+    assert_eq!(
+        lr1.style().expect("style").nodata_override,
+        NodataOverride::Disabled
+    );
+
+    let SavedLayerEntry::BandMath(bm) = &loaded.open_layers[2] else {
+        panic!("expected BandMath");
+    };
+    let restored = bm.style();
+    assert_eq!(restored.rgb_min, [0.02, 0.05, 0.08]);
+    assert_eq!(restored.rgb_max, [0.35, 0.42, 0.50]);
 }

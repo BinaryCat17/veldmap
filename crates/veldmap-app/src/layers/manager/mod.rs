@@ -92,6 +92,7 @@ pub(crate) struct OverlayManager {
     tile_writer: Option<TileWriteWorker>,
     remote_opener: RemoteOpenTracker,
     cursor: CursorProber,
+    click_inspect: super::cursor::ClickInspector,
     io_worker: SingleThreadWorker<OverlayIoCmd, OverlayIoResult>,
     band_stats: BandStatsTracker,
 }
@@ -150,6 +151,7 @@ impl OverlayManager {
             tile_writer,
             remote_opener: RemoteOpenTracker::new(),
             cursor: CursorProber::new(),
+            click_inspect: super::cursor::ClickInspector::new(),
             io_worker,
             band_stats: BandStatsTracker::new(),
         }
@@ -503,6 +505,54 @@ impl OverlayManager {
             .query(&self.stack, &self.runtime, lat_deg, lon_deg, excluded_layer)
     }
 
+    /// Snapshot layer `id` into an immutable [`super::eval::GeoTiffExportTarget`]
+    /// for off-UI-thread Float32 GeoTIFF export.
+    pub(crate) fn snapshot_layer_for_geotiff_export(
+        &self,
+        id: LayerId,
+    ) -> Result<super::eval::GeoTiffExportTarget, String> {
+        let layer = self
+            .stack
+            .get(id)
+            .ok_or_else(|| "Selected layer is no longer loaded".to_owned())?;
+        super::eval::snapshot_layer_for_geotiff_export(
+            layer,
+            self.workspace_epoch,
+            self.remote_opener.item_flight_cache(),
+            Arc::clone(&self.runtime),
+        )
+    }
+
+    /// Start a multi-layer Click-to-Inspect session at `pt` across all active
+    /// covering raster layers (routing remote COG single-chunk probes strictly
+    /// to `veldmap-remote-io`).
+    pub(crate) fn start_click_inspect(
+        &mut self,
+        pt: veldmap_core::geo::GeoPoint,
+        excluded_layer: Option<LayerId>,
+    ) {
+        self.click_inspect.start(
+            pt,
+            &self.stack,
+            &self.runtime,
+            self.workspace_epoch,
+            self.remote_opener.item_flight_cache(),
+            excluded_layer,
+        );
+    }
+
+    pub(crate) fn clear_click_inspect(&mut self) {
+        self.click_inspect.clear();
+    }
+
+    pub(crate) fn click_inspect_point(&self) -> Option<veldmap_core::geo::GeoPoint> {
+        self.click_inspect.active_point()
+    }
+
+    pub(crate) fn click_inspect_entries(&self) -> &[super::ClickInspectLayerEntry] {
+        self.click_inspect.entries()
+    }
+
     /// Phase 1 shutdown: cancel active workspace opens, overlay passes,
     /// pointwise jobs, reloads, cursor probes, and close the I/O and
     /// tile-write worker channels.
@@ -525,6 +575,7 @@ impl OverlayManager {
             }
         }
         self.cursor.cancel();
+        self.click_inspect.clear();
         self.io_worker.close_channel();
         if let Some(writer) = &self.tile_writer {
             writer.close();

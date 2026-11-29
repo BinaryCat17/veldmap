@@ -270,6 +270,7 @@ impl OverlayManager {
             changed: true,
             topology_changed: true,
             purge_sources,
+            ..OverlayMutation::default()
         })
     }
 
@@ -319,6 +320,7 @@ impl OverlayManager {
         if self.band_stats.drain_into(&mut self.stack) {
             mutation.changed = true;
         }
+        let _ = self.click_inspect.poll();
 
         (events, mutation)
     }

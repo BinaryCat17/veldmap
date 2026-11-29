@@ -11,10 +11,12 @@ use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileKey};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DecodeJobKey {
     Open(u64),
+    ClickInspect(u64),
     Probe {
         source: SourceId,
         band: BandKey,
         format: PixelFormat,
+        decode_rev: u32,
         x: u32,
         y: u32,
     },
@@ -34,10 +36,11 @@ impl DecodeJobKey {
     const fn priority_tier(self) -> u8 {
         match self {
             Self::Open(_) => 0,
-            Self::Probe { .. } => 1,
-            Self::BandStats { .. } => 2,
-            Self::Tile(_) => 3,
-            Self::Pass(_) => 4,
+            Self::ClickInspect(_) => 1,
+            Self::Probe { .. } => 2,
+            Self::BandStats { .. } => 3,
+            Self::Tile(_) => 4,
+            Self::Pass(_) => 5,
         }
     }
 }
@@ -50,11 +53,13 @@ impl Ord for DecodeJobPriority {
         }
         match (self.0, other.0) {
             (DecodeJobKey::Open(a), DecodeJobKey::Open(b)) => a.cmp(&b),
+            (DecodeJobKey::ClickInspect(a), DecodeJobKey::ClickInspect(b)) => a.cmp(&b),
             (
                 DecodeJobKey::Probe {
                     source: s1,
                     band: b1,
                     format: f1,
+                    decode_rev: r1,
                     x: x1,
                     y: y1,
                 },
@@ -62,10 +67,11 @@ impl Ord for DecodeJobPriority {
                     source: s2,
                     band: b2,
                     format: f2,
+                    decode_rev: r2,
                     x: x2,
                     y: y2,
                 },
-            ) => (s1, b1, f1, x1, y1).cmp(&(s2, b2, f2, x2, y2)),
+            ) => (s1, b1, f1, r1, x1, y1).cmp(&(s2, b2, f2, r2, x2, y2)),
             (
                 DecodeJobKey::BandStats {
                     source: s1,
@@ -100,7 +106,11 @@ impl DecodeJobKey {
     pub(super) const fn coarseness_rank(self) -> u8 {
         match self {
             Self::Tile(key) => key.scheme.coarseness_rank(key.level),
-            Self::Open(_) | Self::Pass(_) | Self::Probe { .. } | Self::BandStats { .. } => 0,
+            Self::Open(_)
+            | Self::ClickInspect(_)
+            | Self::Pass(_)
+            | Self::Probe { .. }
+            | Self::BandStats { .. } => 0,
         }
     }
 

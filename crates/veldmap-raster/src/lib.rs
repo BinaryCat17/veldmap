@@ -77,7 +77,10 @@ pub use pool::{
 pub use sidecar::SidecarGeoref;
 #[cfg(any(test, feature = "test-support"))]
 pub use sidecar::{parse_prj_text, parse_world_file};
-pub use tiff::read_tiff_datetime;
+pub use tiff::{
+    DEFAULT_GEOTIFF_ROWS_PER_STRIP, Float32GeoTiffSpec, Float32GeoTiffWriter, GeoTiffCompression,
+    GeoTiffRasterType, read_tiff_datetime,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use tiff::{MAX_IFDS, TiffSource, has_tiff_magic};
 pub use tile_codec::{
@@ -150,6 +153,15 @@ impl RasterError {
     /// Return whether this error represents task cancellation.
     pub const fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled | Self::Budget(BudgetError::Cancelled))
+    }
+
+    /// Return the underlying HTTP status code if this error wraps a structured
+    /// [`IoError::HttpStatus`].
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Io(io) => io.http_status(),
+            _ => None,
+        }
     }
 
     /// Return whether this error is deterministic and permanent for the

@@ -51,6 +51,7 @@ impl DecodeHarness {
             budget_tracker: &self.tracker,
             budget: &self.budget,
             cancel: &self.cancel,
+            nodata_override: veldmap_core::tile::NodataOverride::Source,
         }
     }
 }
@@ -77,7 +78,12 @@ pub fn sample_display_rgba(
     py: u32,
     ctx: &DecodeContext<'_>,
 ) -> Result<Option<[u8; 4]>, RasterError> {
-    match src.sample_band(BandKey::Display, PixelFormat::Rgba8UnormSrgb, px, py, ctx)? {
+    match src.sample_band(
+        veldmap_raster::stream_spec_for_band(BandKey::Display, PixelFormat::Rgba8UnormSrgb),
+        px,
+        py,
+        ctx,
+    )? {
         BandSample::Rgba(px) => Ok(Some(px)),
         BandSample::Nodata | BandSample::Unavailable => Ok(None),
         other => panic!("unexpected sample for display stream: {other:?}"),

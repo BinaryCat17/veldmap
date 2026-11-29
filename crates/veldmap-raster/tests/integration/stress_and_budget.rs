@@ -77,6 +77,7 @@ fn concurrent_decode_respects_memory_cap_and_deduplicates_shared_chunks() {
                     budget_tracker: &tracker,
                     budget: &budget,
                     cancel: &cancel,
+                    nodata_override: veldmap_core::tile::NodataOverride::Source,
                 };
                 src.decode_pointwise_tile(DISPLAY_STREAM_SPEC, 0, tx, ty, &ctx)
             })
@@ -181,6 +182,7 @@ fn two_lane_decode_pool_prevents_bulk_jobs_from_blocking_fast_tiles() {
                     budget_tracker: &tracker,
                     budget: &budget,
                     cancel: &pass_cancel,
+                    nodata_override: veldmap_core::tile::NodataOverride::Source,
                 };
                 let mut signaled = false;
                 let _ = src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |_, _, _, _, _, _| {
@@ -222,6 +224,7 @@ fn two_lane_decode_pool_prevents_bulk_jobs_from_blocking_fast_tiles() {
                     budget_tracker: &tracker,
                     budget: &budget,
                     cancel: &fast_cancel,
+                    nodata_override: veldmap_core::tile::NodataOverride::Source,
                 };
                 let tile = src
                     .decode_pointwise_tile(DISPLAY_STREAM_SPEC, 0, x % 2, x / 2, &ctx)
@@ -268,6 +271,7 @@ fn scheduler_and_tiff_source_coordinate_pointwise_and_pass_execution() {
         budget_tracker: &tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
 
     // Walk `meta.ladder(0)` and drive real `decode_pointwise_tile` / `produce_pass` per ServeMode.
@@ -345,6 +349,7 @@ fn concurrent_pass_and_pointwise_under_tight_budget_never_deadlock() {
                 budget_tracker: &tracker,
                 budget: &budget,
                 cancel: &cancel,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             let mut count = 0usize;
             src.produce_pass(
@@ -373,6 +378,7 @@ fn concurrent_pass_and_pointwise_under_tight_budget_never_deadlock() {
                 budget_tracker: &tracker,
                 budget: &budget,
                 cancel: &cancel,
+                nodata_override: veldmap_core::tile::NodataOverride::Source,
             };
             src.decode_pointwise_tile(DISPLAY_STREAM_SPEC, 0, 1, 1, &ctx)
                 .expect("pointwise completes")
@@ -487,6 +493,7 @@ fn untiled_stripped_pass_on_bulk_lane_never_blocks_tiled_cog_pointwise_on_fast_l
                     budget_tracker: &tr,
                     budget: &budget,
                     cancel: &pass_cancel,
+                    nodata_override: veldmap_core::tile::NodataOverride::Source,
                 };
                 let mut signaled = false;
                 let _ = src.produce_pass(DISPLAY_STREAM_SPEC, &ctx, &mut |_, _, _, _, _, _| {
@@ -525,6 +532,7 @@ fn untiled_stripped_pass_on_bulk_lane_never_blocks_tiled_cog_pointwise_on_fast_l
                     budget_tracker: &tr,
                     budget: &budget,
                     cancel: &fast_cancel,
+                    nodata_override: veldmap_core::tile::NodataOverride::Source,
                 };
                 let tile = src
                     .decode_pointwise_tile(DISPLAY_STREAM_SPEC, 0, 1, 1, &ctx)

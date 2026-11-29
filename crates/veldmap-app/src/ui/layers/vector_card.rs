@@ -30,13 +30,23 @@ pub(super) fn show_vector_card(
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 2.0, swatch);
+                let hover_tip = if layer.path.as_os_str().is_empty() {
+                    "Drawn AOI (session only; export to GeoJSON to keep across restarts)".to_owned()
+                } else {
+                    layer.path.display().to_string()
+                };
                 ui.add(egui::Label::new(egui::RichText::new(&layer.name).strong()).truncate())
-                    .on_hover_text(layer.path.display().to_string());
+                    .on_hover_text(hover_tip);
             });
 
+            let kind_prefix = if layer.path.as_os_str().is_empty() {
+                "Drawn AOI (session only)"
+            } else {
+                "GeoJSON"
+            };
             let summary_text = if layer.point_count > 0 {
                 format!(
-                    "GeoJSON · {} features ({} tris, {} segs, {} pts)",
+                    "{kind_prefix} · {} features ({} tris, {} segs, {} pts)",
                     layer.feature_count,
                     layer.triangle_count,
                     layer.line_segment_count,
@@ -44,7 +54,7 @@ pub(super) fn show_vector_card(
                 )
             } else {
                 format!(
-                    "GeoJSON · {} features ({} tris, {} segs)",
+                    "{kind_prefix} · {} features ({} tris, {} segs)",
                     layer.feature_count, layer.triangle_count, layer.line_segment_count
                 )
             };

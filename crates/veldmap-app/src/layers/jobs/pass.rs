@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
-use veldmap_core::tile::{DecodedTile, RASTER_TILE_SIZE, StreamKey, TileKey};
+use veldmap_core::tile::{DecodedTile, NodataOverride, RASTER_TILE_SIZE, StreamKey, TileKey};
 use veldmap_raster::{
     AdmittedPass, DecodeJob, DecodeJobKey, PyramidMeta, RasterError, RasterSource,
     generate_tile_mipmaps,
@@ -23,6 +23,7 @@ pub(super) struct PassJobSpec {
     pub(super) source: Arc<dyn RasterSource>,
     pub(super) meta: PyramidMeta,
     pub(super) fingerprint_hex: String,
+    pub(super) nodata_override: NodataOverride,
     pub(super) runtime: Arc<OverlayRuntime>,
 }
 
@@ -154,7 +155,9 @@ fn run_source_pass(spec: &PassJobSpec, already_hit: &HashSet<TileKey>) -> Result
     let max_level = spec.meta.max_level();
     let stream_spec = spec.meta.spec;
     let mut write_batch = TileWriteBatch::new();
-    let ctx = spec.runtime.decode_context(pass_cancel);
+    let ctx = spec
+        .runtime
+        .decode_context_with_nodata(pass_cancel, spec.nodata_override);
 
     let result =
         spec.source

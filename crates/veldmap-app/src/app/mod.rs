@@ -41,6 +41,7 @@ use crate::storage::session::{
 use crate::storage::settings::AppSettings;
 use crate::ui::analytics::AnalyticsPanelState;
 use crate::ui::crs_picker::CrsPickerState;
+use crate::ui::export_geotiff::ExportGeoTiffModalState;
 use crate::ui::hud;
 use crate::ui::layers::LayersPanelState;
 use crate::ui::measure::MeasureUiState;
@@ -123,6 +124,7 @@ struct UiPanels {
     measure: MeasureUiState,
     toolbar: ToolbarState,
     analytics: AnalyticsPanelState,
+    export_geotiff: ExportGeoTiffModalState,
 }
 
 impl UiPanels {
@@ -138,6 +140,7 @@ impl UiPanels {
             measure: MeasureUiState::default(),
             toolbar: ToolbarState::default(),
             analytics: AnalyticsPanelState::default(),
+            export_geotiff: ExportGeoTiffModalState::default(),
         }
     }
 }
@@ -168,9 +171,9 @@ impl Drop for VeldmapApp {
         self.persist_session_snapshot(true, &[]);
 
         // Deterministic shutdown order:
-        // 1. Cancel tokens / signal background workers (`overlays`, `vectors`, `basemap`, `stac`, `decode_shutdown`, `NetContext`, `storage`)
-        // 2. Close bounded upload queue (`PendingUploads::close`)
-        // 3. Join background PNG export, `TwoLaneDecodePool`, `veldmap-remote-io`, overlay/tile-write & vector I/O workers -> shut down `LiveTilePipeline` -> shut down `NetContext` (`tokio::Runtime`) -> join `DiskCacheWorker`
+        // 1. Cancel tokens / signal background workers (`dialogs`, `overlays`, `vectors`, `analytics`, `basemap`, `stac`, `decode_shutdown`, `NetContext`, `storage`)
+        // 2. Close bounded upload queue (`PendingUploads::close`) and join `veldmap-png-export`
+        // 3. Join `veldmap-analytics`, `TwoLaneDecodePool`, `veldmap-remote-io`, overlay/tile-write & vector I/O workers -> shut down `LiveTilePipeline` -> shut down `NetContext` (`tokio::Runtime`) -> join `DiskCacheWorker`
         self.dialogs.begin_shutdown();
         self.scene.begin_shutdown();
         self.storage.begin_shutdown();
@@ -295,6 +298,15 @@ impl VeldmapApp {
             return format!("VeldMap · {}", settings.gibs_date.trim());
         }
         "VeldMap".to_owned()
+    }
+
+    pub(super) fn current_viewport_bbox(&self) -> Option<[f64; 4]> {
+        let aspect = self
+            .viewport
+            .viewport_rect()
+            .filter(|r| r.height() > 0.0)
+            .map_or(16.0 / 9.0, |r| f64::from(r.width()) / f64::from(r.height()));
+        viewport_geo::compute_viewport_bbox(&self.camera, aspect)
     }
 
     pub(super) fn focus_footprint(&mut self, bounds: FootprintBounds) {

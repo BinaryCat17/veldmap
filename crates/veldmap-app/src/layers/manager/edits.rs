@@ -15,9 +15,18 @@ use super::{OverlayManager, alloc_seq};
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SingleRasterEdit {
     StretchPreset(StretchPreset),
-    StretchRange { min: f64, max: f64 },
-    Colormap { colormap: ColormapId, invert: bool },
+    StretchRange {
+        min: f64,
+        max: f64,
+    },
+    Colormap {
+        colormap: ColormapId,
+        invert: bool,
+    },
     CategoricalPalette(CategoricalPaletteId),
+    /// Decode-time user NoData / black-collar override (commit-only, never
+    /// per-frame drag).
+    SetNodataOverride(veldmap_core::tile::NodataOverride),
 }
 
 /// Kind-specific infallible edits for `BandMath` overlay layers.
@@ -77,6 +86,9 @@ pub(crate) struct OverlayMutation {
     pub(crate) changed: bool,
     pub(crate) topology_changed: bool,
     pub(crate) purge_sources: Vec<SourceId>,
+    /// Superseded `(source, spec)` streams (including old `decode_rev` roots)
+    /// that `SceneState` should prune from `PendingUploads` on commit.
+    pub(crate) prune_streams: Vec<(SourceId, TileStreamSpec)>,
 }
 
 impl OverlayManager {
@@ -100,6 +112,7 @@ impl OverlayManager {
         self.workspace_cancel.cancel();
         self.workspace_cancel = self.runtime.shutdown.child_token();
         self.workspace_epoch = self.workspace_epoch.saturating_add(1);
+        self.click_inspect.clear();
         let ids: Vec<LayerId> = self.layer_ids();
         let mut combined = OverlayMutation::default();
         for id in ids {
@@ -139,7 +152,48 @@ impl OverlayManager {
         id: LayerId,
         sr_edit: SingleRasterEdit,
     ) -> OverlayMutation {
-        self.mutate_layer(id, |layer| layer.apply_single_raster_edit(sr_edit))
+        let (changed, superseded) = self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
+            layer.apply_single_raster_edit(sr_edit)
+        });
+        self.finish_nodata_superseded_edit(id, changed, superseded)
+    }
+
+    pub(super) fn finish_nodata_superseded_edit(
+        &mut self,
+        id: LayerId,
+        changed: bool,
+        superseded: Vec<(SourceId, TileStreamSpec)>,
+    ) -> OverlayMutation {
+        let topology_changed = !superseded.is_empty();
+        let mut prune_streams = Vec::new();
+        for (source_id, old_spec) in superseded {
+            self.cursor.invalidate_source(source_id);
+            let still_in_use = self
+                .stack
+                .layers()
+                .iter()
+                .any(|layer| layer.has_source_spec(source_id, old_spec));
+            if !still_in_use {
+                let sk = veldmap_core::tile::StreamKey::new(
+                    source_id,
+                    old_spec.band,
+                    old_spec.format,
+                    old_spec.gutter,
+                );
+                self.runtime.cancel_stream_rev(sk, old_spec.decode_rev);
+                prune_streams.push((source_id, old_spec));
+            }
+        }
+        if changed && topology_changed {
+            self.request_band_stats_if_needed(id);
+            self.runtime.request_reschedule();
+        }
+        OverlayMutation {
+            changed,
+            topology_changed,
+            purge_sources: Vec::new(),
+            prune_streams,
+        }
     }
 
     fn edit_band_math_layer(&mut self, id: LayerId, bm_edit: BandMathEdit) -> OverlayMutation {
@@ -162,7 +216,7 @@ impl OverlayManager {
         OverlayMutation {
             changed,
             topology_changed: changed && matches!(bm_edit, BandMathEdit::SetSclEnabled(_)),
-            purge_sources: Vec::new(),
+            ..OverlayMutation::default()
         }
     }
 
@@ -209,7 +263,7 @@ impl OverlayManager {
         let mut mutation = OverlayMutation {
             changed: true,
             topology_changed: true,
-            purge_sources: Vec::new(),
+            ..OverlayMutation::default()
         };
         self.release_sources_and_streams(
             &sources,
@@ -243,7 +297,7 @@ impl OverlayManager {
         OverlayMutation {
             changed: true,
             topology_changed: true,
-            purge_sources: Vec::new(),
+            ..OverlayMutation::default()
         }
     }
 
@@ -276,7 +330,7 @@ impl OverlayManager {
         Ok(OverlayMutation {
             changed: true,
             topology_changed: true,
-            purge_sources: Vec::new(),
+            ..OverlayMutation::default()
         })
     }
 }

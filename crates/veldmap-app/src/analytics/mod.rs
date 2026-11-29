@@ -20,8 +20,10 @@ use veldmap_core::geo::{
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 
+use crate::layers::LayerId;
 use crate::layers::eval::AnalyticsLayerTarget;
 use crate::render::{DrawVectorId, DrawVectorLayer};
+use crate::vectors::VectorLayerId;
 use crate::worker::SingleThreadWorker;
 
 pub(crate) use csv::export_analytics_csv;
@@ -29,14 +31,23 @@ pub(crate) use csv::export_analytics_csv;
 pub(crate) use csv::{export_pixel_series_csv, export_zonal_series_csv};
 #[cfg(test)]
 pub(crate) use engine::{run_pixel_series_job, run_zonal_series_job};
-pub(crate) use polygon_raster::{extract_aoi_polygons, point_in_geo_geometry};
+pub(crate) use polygon_raster::point_in_geo_geometry;
 pub(crate) use types::{
     AnalyticsAoiOption, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
-    PixelSeriesResult, WeightMode, ZonalSeriesResult,
+    PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
 };
 
 const ANALYTICS_HIGHLIGHT_FILL: [f32; 4] = [0.18, 0.85, 0.98, 0.28];
 const ANALYTICS_HIGHLIGHT_LINE: [f32; 4] = [0.25, 0.95, 1.0, 0.98];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RenderedHighlight {
+    Point(GeoPoint),
+    Polygon {
+        result_gen: u64,
+        polygon_index: usize,
+    },
+}
 
 enum AnalyticsCmd {
     PixelSeries {
@@ -74,12 +85,18 @@ pub(crate) struct AnalyticsController {
     active_cancel: CancelToken,
     next_job_id: u64,
     active_job_id: Option<u64>,
+    active_layer_id: Option<LayerId>,
+    active_vector_id: Option<VectorLayerId>,
     progress: Option<AnalyticsProgress>,
     result: Option<AnalyticsResult>,
+    result_gen: u64,
+    result_layer_id: Option<LayerId>,
+    result_vector_id: Option<VectorLayerId>,
     last_error: Option<String>,
     selected_polygon_idx: Option<usize>,
     hovered_polygon_idx: Option<usize>,
     picked_point: Option<GeoPoint>,
+    rendered_highlight: Option<RenderedHighlight>,
     highlight_draw: Option<DrawVectorLayer>,
     highlight_rev: u64,
 }
@@ -98,6 +115,9 @@ impl AnalyticsController {
                         point,
                         cancel,
                     } => {
+                        if cancel.is_cancelled() {
+                            continue;
+                        }
                         let res =
                             engine::run_pixel_series_job(&target, point, &cancel, |progress| {
                                 let _ = tx.send(AnalyticsEvent::Progress { job_id, progress });
@@ -118,6 +138,9 @@ impl AnalyticsController {
                         weighting,
                         cancel,
                     } => {
+                        if cancel.is_cancelled() {
+                            continue;
+                        }
                         let res = engine::run_zonal_series_job(
                             &target,
                             &aoi_name,
@@ -145,12 +168,18 @@ impl AnalyticsController {
             active_cancel,
             next_job_id: 1,
             active_job_id: None,
+            active_layer_id: None,
+            active_vector_id: None,
             progress: None,
             result: None,
+            result_gen: 0,
+            result_layer_id: None,
+            result_vector_id: None,
             last_error: None,
             selected_polygon_idx: None,
             hovered_polygon_idx: None,
             picked_point: None,
+            rendered_highlight: None,
             highlight_draw: None,
             highlight_rev: 1,
         }
@@ -197,7 +226,21 @@ impl AnalyticsController {
         self.active_cancel.cancel();
         self.active_cancel = self.shutdown.child_token();
         self.active_job_id = None;
+        self.active_layer_id = None;
+        self.active_vector_id = None;
         self.progress = None;
+    }
+
+    /// Clear transient globe highlight and hover/selection state (e.g. when
+    /// closing the Analytics drawer or switching modes) while preserving cached
+    /// results and `picked_point` for reopening.
+    pub(crate) fn clear_highlight(&mut self) -> bool {
+        let had = self.highlight_draw.is_some();
+        self.selected_polygon_idx = None;
+        self.hovered_polygon_idx = None;
+        self.rendered_highlight = None;
+        self.highlight_draw = None;
+        had
     }
 
     /// Clear results, selection, and globe highlight (e.g. on workspace reset).
@@ -205,23 +248,74 @@ impl AnalyticsController {
         self.cancel_active();
         let had_highlight = self.highlight_draw.is_some();
         self.result = None;
+        self.result_layer_id = None;
+        self.result_vector_id = None;
         self.last_error = None;
         self.selected_polygon_idx = None;
         self.hovered_polygon_idx = None;
         self.picked_point = None;
+        self.rendered_highlight = None;
         self.highlight_draw = None;
         had_highlight
     }
 
-    /// Queue a 1D pixel time-series scan at `point`.
-    pub(crate) fn start_pixel_series(&mut self, target: AnalyticsLayerTarget, point: GeoPoint) {
+    /// Cancel any active scan and clear cached results/highlights referencing
+    /// a removed raster overlay `id`.
+    pub(crate) fn invalidate_raster_layer(&mut self, id: LayerId) -> bool {
+        let mut changed = false;
+        if self.active_layer_id == Some(id) {
+            self.cancel_active();
+            changed = true;
+        }
+        if self.result_layer_id == Some(id) {
+            changed |= self.clear_result_only();
+        }
+        changed
+    }
+
+    /// Cancel any active zonal scan and clear cached zonal results/highlights
+    /// referencing a removed AOI vector layer `id`.
+    pub(crate) fn invalidate_vector_layer(&mut self, id: VectorLayerId) -> bool {
+        let mut changed = false;
+        if self.active_vector_id == Some(id) {
+            self.cancel_active();
+            changed = true;
+        }
+        if self.result_vector_id == Some(id) {
+            changed |= self.clear_result_only();
+        }
+        changed
+    }
+
+    fn clear_result_only(&mut self) -> bool {
+        let had = self.result.is_some() || self.highlight_draw.is_some();
+        self.result = None;
+        self.result_layer_id = None;
+        self.result_vector_id = None;
+        self.last_error = None;
+        self.selected_polygon_idx = None;
+        self.hovered_polygon_idx = None;
+        self.rendered_highlight = None;
+        self.highlight_draw = None;
+        had
+    }
+
+    fn prepare_job(
+        &mut self,
+        layer_id: LayerId,
+        vector_layer_id: Option<VectorLayerId>,
+        layer_name: &str,
+        picked_point: Option<GeoPoint>,
+    ) -> (u64, CancelToken) {
         self.cancel_active();
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.saturating_add(1);
         let cancel = self.active_cancel.clone();
         self.active_job_id = Some(job_id);
+        self.active_layer_id = Some(layer_id);
+        self.active_vector_id = vector_layer_id;
         self.last_error = None;
-        self.picked_point = Some(point);
+        self.picked_point = picked_point;
         self.selected_polygon_idx = None;
         self.hovered_polygon_idx = None;
         self.progress = Some(AnalyticsProgress {
@@ -229,8 +323,15 @@ impl AnalyticsController {
             total_epochs: 1,
             completed_chunks: 0,
             total_chunks: 1,
-            current_label: target.layer_name.clone(),
+            current_label: layer_name.to_owned(),
         });
+        (job_id, cancel)
+    }
+
+    /// Queue a 1D pixel time-series scan at `point`.
+    pub(crate) fn start_pixel_series(&mut self, target: AnalyticsLayerTarget, point: GeoPoint) {
+        let (job_id, cancel) =
+            self.prepare_job(target.layer_id, None, &target.layer_name, Some(point));
         self.rebuild_highlight_geometry();
         if !self.worker.send(AnalyticsCmd::PixelSeries {
             job_id,
@@ -239,6 +340,7 @@ impl AnalyticsController {
             cancel,
         }) {
             self.active_job_id = None;
+            self.active_layer_id = None;
             self.progress = None;
             self.last_error = Some("Analytics worker is unavailable".to_owned());
         }
@@ -248,26 +350,17 @@ impl AnalyticsController {
     pub(crate) fn start_zonal_series(
         &mut self,
         target: AnalyticsLayerTarget,
+        vector_layer_id: VectorLayerId,
         aoi_name: String,
         collection: Arc<GeoJsonFeatureCollection>,
         weighting: WeightMode,
     ) {
-        self.cancel_active();
-        let job_id = self.next_job_id;
-        self.next_job_id = self.next_job_id.saturating_add(1);
-        let cancel = self.active_cancel.clone();
-        self.active_job_id = Some(job_id);
-        self.last_error = None;
-        self.picked_point = None;
-        self.selected_polygon_idx = None;
-        self.hovered_polygon_idx = None;
-        self.progress = Some(AnalyticsProgress {
-            completed_epochs: 0,
-            total_epochs: 1,
-            completed_chunks: 0,
-            total_chunks: 1,
-            current_label: target.layer_name.clone(),
-        });
+        let (job_id, cancel) = self.prepare_job(
+            target.layer_id,
+            Some(vector_layer_id),
+            &target.layer_name,
+            None,
+        );
         self.rebuild_highlight_geometry();
         if !self.worker.send(AnalyticsCmd::ZonalSeries {
             job_id,
@@ -278,6 +371,8 @@ impl AnalyticsController {
             cancel,
         }) {
             self.active_job_id = None;
+            self.active_layer_id = None;
+            self.active_vector_id = None;
             self.progress = None;
             self.last_error = Some("Analytics worker is unavailable".to_owned());
         }
@@ -300,9 +395,14 @@ impl AnalyticsController {
                         continue;
                     }
                     self.active_job_id = None;
+                    let fin_layer = self.active_layer_id.take();
+                    let fin_vector = self.active_vector_id.take();
                     self.progress = None;
                     match outcome {
                         Ok(res) => {
+                            self.result_gen = self.result_gen.saturating_add(1);
+                            self.result_layer_id = fin_layer;
+                            self.result_vector_id = fin_vector;
                             self.result = Some(res);
                             self.last_error = None;
                             self.rebuild_highlight_geometry();
@@ -326,8 +426,7 @@ impl AnalyticsController {
             return false;
         }
         self.hovered_polygon_idx = idx;
-        self.rebuild_highlight_geometry();
-        true
+        self.rebuild_highlight_geometry()
     }
 
     /// Update selected polygon highlight from the Analytics chart/table or a
@@ -337,12 +436,12 @@ impl AnalyticsController {
             return false;
         }
         self.selected_polygon_idx = idx;
-        self.rebuild_highlight_geometry();
-        true
+        self.rebuild_highlight_geometry()
     }
 
     /// Hit-test the currently loaded zonal result's polygons at `pt`, selecting
-    /// the matching parcel for linked globe↔chart highlighting.
+    /// the matching parcel for linked globe↔chart highlighting (or clearing
+    /// selection when clicking outside all polygons).
     pub(crate) fn try_select_zonal_polygon_at(&mut self, pt: GeoPoint) -> bool {
         let matched = match &self.result {
             Some(AnalyticsResult::Zonal(zonal)) => zonal
@@ -350,12 +449,15 @@ impl AnalyticsController {
                 .iter()
                 .find(|p| point_in_geo_geometry(&p.geometry, pt))
                 .map(|p| p.polygon_index),
-            _ => None,
+            _ => return false,
         };
         if let Some(idx) = matched {
-            return self.set_selected_polygon(Some(idx));
+            self.set_selected_polygon(Some(idx))
+        } else if self.selected_polygon_idx.is_some() {
+            self.set_selected_polygon(None)
+        } else {
+            false
         }
-        false
     }
 
     /// Serialize the current result to RFC 4180 CSV (`None` if no result).
@@ -375,19 +477,38 @@ impl AnalyticsController {
         Some((default_name, export_analytics_csv(res)))
     }
 
-    fn rebuild_highlight_geometry(&mut self) {
-        let geom = if let Some(AnalyticsResult::Zonal(zonal)) = &self.result {
-            let target_idx = self.hovered_polygon_idx.or(self.selected_polygon_idx);
-            target_idx
-                .and_then(|i| zonal.polygons.get(i))
-                .map(|p| p.geometry.clone())
-        } else {
-            self.picked_point.map(GeoJsonGeometry::Point)
-        };
+    fn rebuild_highlight_geometry(&mut self) -> bool {
+        // Prioritize `picked_point` when present (set on PixelSeries clicks and
+        // cleared by `start_zonal_series`) so clicking a pixel immediately shows
+        // the point marker even while a previous Zonal result is still cached.
+        let desired: Option<(RenderedHighlight, GeoJsonGeometry)> =
+            if let Some(pt) = self.picked_point {
+                Some((RenderedHighlight::Point(pt), GeoJsonGeometry::Point(pt)))
+            } else if let Some(AnalyticsResult::Zonal(zonal)) = &self.result {
+                let target_idx = self.hovered_polygon_idx.or(self.selected_polygon_idx);
+                target_idx.and_then(|i| zonal.polygons.get(i)).map(|p| {
+                    (
+                        RenderedHighlight::Polygon {
+                            result_gen: self.result_gen,
+                            polygon_index: p.polygon_index,
+                        },
+                        p.geometry.clone(),
+                    )
+                })
+            } else {
+                None
+            };
 
-        let Some(geometry) = geom else {
+        let next_key = desired.as_ref().map(|(k, _)| *k);
+        if next_key == self.rendered_highlight {
+            return false;
+        }
+        self.rendered_highlight = next_key;
+
+        let Some((_, geometry)) = desired else {
+            let had = self.highlight_draw.is_some();
             self.highlight_draw = None;
-            return;
+            return had;
         };
 
         let col = GeoJsonFeatureCollection {
@@ -395,8 +516,9 @@ impl AnalyticsController {
         };
         let mesh = VectorMesh::from_collection(&col, DEFAULT_VECTOR_MAX_CHORD_DEG);
         if mesh.is_empty() {
+            let had = self.highlight_draw.is_some();
             self.highlight_draw = None;
-            return;
+            return had;
         }
         self.highlight_rev = self.highlight_rev.saturating_add(1);
         self.highlight_draw = Some(DrawVectorLayer {
@@ -409,6 +531,7 @@ impl AnalyticsController {
             hatch_spacing_px: 0.0,
             mesh: Arc::new(mesh),
         });
+        true
     }
 
     /// Phase 1 shutdown: cancel any active scan and close the command channel.
@@ -421,6 +544,13 @@ impl AnalyticsController {
     /// before `NetContext` (`tokio::Runtime`) and SQLite teardown.
     pub(crate) fn join(&mut self) {
         self.worker.join();
+    }
+}
+
+impl Drop for AnalyticsController {
+    fn drop(&mut self) {
+        self.begin_shutdown();
+        self.join();
     }
 }
 

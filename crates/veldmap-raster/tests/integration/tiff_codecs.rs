@@ -326,7 +326,12 @@ fn decodes_jpeg_ycbcr_with_custom_coefficients() {
     );
     // Scientific band 0 on YCbCr IFD must also return converted Red, not raw Y luma!
     let sci_red = ycbcr_src
-        .sample_band(BandKey::Index(0), PixelFormat::R32Float, 4, 4, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+            4,
+            4,
+            &ctx,
+        )
         .expect("sample sci ycbcr");
     match sci_red {
         BandSample::Scalar { raw, .. } => {

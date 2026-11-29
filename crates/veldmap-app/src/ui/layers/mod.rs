@@ -71,6 +71,7 @@ pub(crate) enum LayerUiAction {
     OpenCrsPickerForPendingPath(PathBuf),
     ZoomToExtent(FootprintBounds),
     ReloadBypassCache(LayerId),
+    OpenExportGeoTiff(LayerId),
     EditVector {
         id: VectorLayerId,
         edit: VectorEdit,

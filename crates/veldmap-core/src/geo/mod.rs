@@ -15,7 +15,10 @@ mod mgrs;
 pub(crate) mod sag;
 mod shapes;
 
-pub use binding::{Frame, PixelGeoSample, SingletonAxisPolicy, Tie, TieGrid};
+pub use binding::{
+    ExportCrs, Frame, FrameExportGeoref, PixelGeoSample, SingletonAxisPolicy, Tie, TieGrid,
+    shift_pixel_affine_origin,
+};
 pub use camera::{Camera, MIN_HEIGHT_M, ZOOM_PER_CLICK};
 pub use coords::{LocationKind, ParseLocationError, ParsedLocation, parse_location};
 pub use crs::{

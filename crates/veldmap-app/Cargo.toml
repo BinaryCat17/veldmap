@@ -24,6 +24,7 @@ eframe.workspace = true
 pollster.workspace = true
 rfd.workspace = true
 serde = { workspace = true, features = ["derive"] }
+skrifa.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

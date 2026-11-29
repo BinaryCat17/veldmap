@@ -3,8 +3,9 @@
 //! Owns the GPU tile cache, bounded upload queue, shared two-lane CPU decode
 //! pool (`TwoLaneDecodePool`), shared [`NetContext`], [`BasemapManager`],
 //! raster [`OverlayManager`], GeoJSON [`VectorManager`], interactive geodesic
-//! [`MeasureSession`], Cloud/STAC [`StacSession`], cached immutable
-//! `DrawSnapshot`, and monotonic `scene_generation`.
+//! [`MeasureSession`], Cloud/STAC [`StacSession`], off-UI-thread
+//! [`AnalyticsController`], cached immutable `DrawSnapshot`, and monotonic
+//! `scene_generation`.
 
 mod frame;
 mod vram;
@@ -21,6 +22,10 @@ use veldmap_storage::TileDiskCache;
 
 use crate::analytics::{AnalyticsController, WeightMode};
 use crate::basemap::{BasemapManager, BasemapManagerDeps};
+use crate::export::{
+    GeoTiffAoiOption, GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportController,
+    GeoTiffExportOutcome, GeoTiffExportPreview, GeoTiffLayerOption, preview_geotiff_export,
+};
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadChannelClosed};
 use crate::layers::{
     CrsOverride, CursorReadout, LayerId, LocalBandMathSpec, OpenOverlayRequest, OverlayEdit,
@@ -42,6 +47,7 @@ use self::vram::VramBudgetState;
 pub(crate) enum SceneIoEvent {
     Raster(OverlayIoEvent),
     Vector(VectorIoEvent),
+    GeoTiffExported(Result<GeoTiffExportOutcome, String>),
 }
 
 /// Coordinates tile caches, bounded GPU uploads, shared two-lane CPU decode
@@ -60,6 +66,8 @@ pub(crate) struct SceneState {
     measure: MeasureSession,
     stac: StacSession,
     analytics: AnalyticsController,
+    geotiff_export: GeoTiffExportController,
+    inspect_vectors: Vec<crate::vectors::InspectedVectorHit>,
     cached_snapshot: Option<CachedFrameSnapshot>,
     scene_generation: u64,
     active_frame: Option<FrameState>,
@@ -68,8 +76,8 @@ pub(crate) struct SceneState {
 impl SceneState {
     /// Initialize GPU/upload caches, the shared [`NetContext`], the shared
     /// two-lane CPU decode pool, basemap streaming, local + remote raster
-    /// overlay management, STAC controller, and the GeoJSON vector manager from
-    /// startup `budget` and persisted `settings`.
+    /// overlay management, STAC controller, analytics controller, and the
+    /// GeoJSON vector manager from startup `budget` and persisted `settings`.
     pub(crate) fn new(
         basemap_config: BasemapConfigView<'_>,
         gpu_tile_cache_override_bytes: Option<usize>,
@@ -109,6 +117,8 @@ impl SceneState {
         let vectors = VectorManager::new(Arc::clone(&wakeup), decode_shutdown.clone());
         let stac = StacSession::new(net.clone(), Arc::clone(&wakeup), decode_shutdown.clone());
         let analytics = AnalyticsController::new(Arc::clone(&wakeup), decode_shutdown.clone());
+        let geotiff_export =
+            GeoTiffExportController::new(Arc::clone(&wakeup), decode_shutdown.clone());
         let overlays = OverlayManager::new(OverlayManagerDeps {
             budget: *budget,
             disk_cache,
@@ -135,6 +145,8 @@ impl SceneState {
             measure: MeasureSession::default(),
             stac,
             analytics,
+            geotiff_export,
+            inspect_vectors: Vec::new(),
             cached_snapshot: None,
             scene_generation: 1,
             active_frame: None,
@@ -214,6 +226,95 @@ impl SceneState {
         &self.analytics
     }
 
+    /// Read-only access to the off-UI-thread Float32 GeoTIFF export controller.
+    pub(crate) fn geotiff_export(&self) -> &GeoTiffExportController {
+        &self.geotiff_export
+    }
+
+    /// Clear any previous GeoTIFF export outcome banner when reopening the modal.
+    pub(crate) fn clear_geotiff_export_outcome(&mut self) {
+        self.geotiff_export.clear_last_outcome();
+    }
+
+    /// Cancel any in-flight Float32 GeoTIFF export job.
+    pub(crate) fn cancel_geotiff_export(&mut self) {
+        self.geotiff_export.cancel();
+    }
+
+    /// List loaded raster layers selectable in the Export GeoTIFF modal.
+    pub(crate) fn geotiff_layer_options(&self) -> Vec<GeoTiffLayerOption> {
+        self.overlays
+            .layer_list_entries()
+            .into_iter()
+            .map(|e| GeoTiffLayerOption {
+                id: e.id,
+                name: e.name,
+            })
+            .collect()
+    }
+
+    /// List loaded GeoJSON vector layers that contain at least one polygon for
+    /// `Active AOI` clipping.
+    pub(crate) fn geotiff_aoi_options(&self) -> Vec<GeoTiffAoiOption> {
+        self.vectors
+            .summaries()
+            .into_iter()
+            .filter_map(|v| {
+                let (_, poly_count) = self.vectors.combined_polygon_geometry(v.id)?;
+                Some(GeoTiffAoiOption {
+                    id: v.id,
+                    name: v.name,
+                    polygon_count: poly_count,
+                })
+            })
+            .collect()
+    }
+
+    /// Compute upfront pre-flight preview (dimensions, Float32 byte estimate,
+    /// CRS/PRJ note, warnings or guardrail blocks) for a Float32 GeoTIFF export.
+    pub(crate) fn preview_geotiff_export(
+        &self,
+        layer_id: LayerId,
+        bounds: GeoTiffExportBounds,
+        viewport_bbox: Option<[f64; 4]>,
+    ) -> Result<GeoTiffExportPreview, String> {
+        let target = self.overlays.snapshot_layer_for_geotiff_export(layer_id)?;
+        let aoi_col = match bounds {
+            GeoTiffExportBounds::ActiveAoi(vec_id) => self.vectors.collection(vec_id),
+            _ => None,
+        };
+        Ok(preview_geotiff_export(
+            &target,
+            bounds,
+            aoi_col.as_deref(),
+            viewport_bbox,
+        ))
+    }
+
+    /// Start an off-UI-thread streaming Float32 GeoTIFF export to `output_path`.
+    pub(crate) fn start_geotiff_export(
+        &mut self,
+        layer_id: LayerId,
+        output_path: std::path::PathBuf,
+        bounds: GeoTiffExportBounds,
+        compression: GeoTiffCompressionChoice,
+        viewport_bbox: Option<[f64; 4]>,
+    ) -> Result<(), String> {
+        let target = self.overlays.snapshot_layer_for_geotiff_export(layer_id)?;
+        let aoi_col = match bounds {
+            GeoTiffExportBounds::ActiveAoi(vec_id) => self.vectors.collection(vec_id),
+            _ => None,
+        };
+        self.geotiff_export.start(
+            target,
+            output_path,
+            bounds,
+            compression,
+            aoi_col,
+            viewport_bbox,
+        )
+    }
+
     /// Mutate the Analytics controller and mark the scene dirty whenever its
     /// globe highlight geometry revision advances.
     pub(crate) fn mutate_analytics<R>(
@@ -259,18 +360,23 @@ impl SceneState {
             .vectors
             .collection(vector_id)
             .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?;
-        self.mutate_analytics(|a| a.start_zonal_series(target, aoi_name, collection, weighting));
+        self.mutate_analytics(|a| {
+            a.start_zonal_series(target, vector_id, aoi_name, collection, weighting)
+        });
         Ok(())
     }
 
     /// Promote a drawn polygon geometry into a retained in-memory vector AOI
-    /// layer and mark the scene dirty.
+    /// layer with a monotonic display name and mark the scene dirty.
     pub(crate) fn add_drawn_polygon_aoi(
         &mut self,
-        name: String,
         geometry: veldmap_core::geo::GeoJsonGeometry,
-    ) -> (VectorLayerId, Option<veldmap_core::geo::FootprintBounds>) {
-        let res = self.vectors.add_in_memory_polygon(name, geometry);
+    ) -> (
+        VectorLayerId,
+        String,
+        Option<veldmap_core::geo::FootprintBounds>,
+    ) {
+        let res = self.vectors.add_drawn_polygon(geometry);
         self.mark_dirty();
         res
     }
@@ -437,6 +543,7 @@ impl SceneState {
     pub(crate) fn clear_workspace_layers(&mut self) -> bool {
         let overlay_mutation = self.overlays.clear_all();
         let mut changed = self.apply_overlay_mutation(overlay_mutation);
+        self.inspect_vectors.clear();
         let vec_changed = self.vectors.clear();
         let analytics_changed = self.analytics.clear();
         if vec_changed || analytics_changed {
@@ -446,16 +553,60 @@ impl SceneState {
         changed
     }
 
+    /// Trigger a multi-layer Click-to-Inspect session at `pt`, combining
+    /// visible raster layers (with on-click remote COG single-chunk `f64`
+    /// probing on `veldmap-remote-io`) and hit-tested GeoJSON vector features.
+    pub(crate) fn start_click_inspect(
+        &mut self,
+        pt: veldmap_core::geo::GeoPoint,
+        tolerance_m: f64,
+        excluded_layer: Option<LayerId>,
+    ) {
+        self.overlays.start_click_inspect(pt, excluded_layer);
+        self.inspect_vectors = self.vectors.inspect_at(pt, tolerance_m);
+    }
+
+    /// Dismiss the active Click-to-Inspect popover and cancel any pending
+    /// background remote probes.
+    pub(crate) fn clear_click_inspect(&mut self) {
+        self.overlays.clear_click_inspect();
+        self.inspect_vectors.clear();
+    }
+
+    /// Active Click-to-Inspect state for the UI popover, if open.
+    pub(crate) fn click_inspect_state(
+        &self,
+    ) -> Option<(
+        veldmap_core::geo::GeoPoint,
+        &[crate::layers::ClickInspectLayerEntry],
+        &[crate::vectors::InspectedVectorHit],
+    )> {
+        let pt = self.overlays.click_inspect_point()?;
+        Some((
+            pt,
+            self.overlays.click_inspect_entries(),
+            &self.inspect_vectors,
+        ))
+    }
+
     /// Apply an infallible [`VectorEdit`] to `id` and mark the scene dirty
-    /// whenever layer state changed.
+    /// whenever layer state changed (also invalidating any analytics result or
+    /// highlight referencing a removed AOI vector layer).
     pub(crate) fn edit_vector(&mut self, id: VectorLayerId, edit: VectorEdit) -> bool {
-        let changed = self.vectors.edit(id, edit);
+        let is_remove = matches!(edit, VectorEdit::Remove);
+        let mut changed = self.vectors.edit(id, edit);
+        if is_remove && changed {
+            changed |= self.analytics.invalidate_vector_layer(id);
+        }
         self.mark_dirty_if(changed)
     }
 
     fn apply_overlay_mutation(&mut self, mutation: OverlayMutation) -> bool {
         for src in mutation.purge_sources {
             self.purge_source_caches(src);
+        }
+        for (src, old_spec) in mutation.prune_streams {
+            self.pending_uploads.clear_stream_spec(src, old_spec);
         }
         if mutation.topology_changed {
             self.sync_viewport_target_vram();
@@ -466,11 +617,17 @@ impl SceneState {
         mutation.changed
     }
 
-    /// Apply an infallible [`OverlayEdit`] to `id` and synchronize caches and
-    /// `scene_generation`.
+    /// Apply an infallible [`OverlayEdit`] to `id` and synchronize caches,
+    /// analytics invalidation, and `scene_generation`.
     pub(crate) fn edit_overlay(&mut self, id: LayerId, edit: OverlayEdit) -> bool {
+        let is_remove = matches!(edit, OverlayEdit::Remove);
         let mutation = self.overlays.edit_layer(id, edit);
-        self.apply_overlay_mutation(mutation)
+        let mut changed = self.apply_overlay_mutation(mutation);
+        if is_remove && changed && self.analytics.invalidate_raster_layer(id) {
+            self.mark_dirty();
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn override_overlay_crs(
@@ -520,10 +677,17 @@ impl SceneState {
             self.mark_dirty();
         }
 
-        let mut events = Vec::with_capacity(raster_events.len() + vector_events.len());
+        let (geotiff_changed, geotiff_done) = self.geotiff_export.poll();
+
+        let mut events = Vec::with_capacity(
+            raster_events.len() + vector_events.len() + usize::from(geotiff_done.is_some()),
+        );
         events.extend(raster_events.into_iter().map(SceneIoEvent::Raster));
         events.extend(vector_events.into_iter().map(SceneIoEvent::Vector));
-        (events, stac_changed || analytics_changed)
+        if let Some(outcome) = geotiff_done {
+            events.push(SceneIoEvent::GeoTiffExported(outcome));
+        }
+        (events, stac_changed || analytics_changed || geotiff_changed)
     }
 
     pub(crate) fn set_overlay_stream(
@@ -568,12 +732,13 @@ impl SceneState {
     }
 
     /// Phase 1 of deterministic shutdown: cancel all worker tokens and signal
-    /// live/bundled/overlay/vector/STAC pipelines and `NetContext` BEFORE
-    /// closing `PendingUploads`.
+    /// live/bundled/overlay/vector/analytics/STAC pipelines and `NetContext`
+    /// BEFORE closing `PendingUploads`.
     pub(crate) fn begin_shutdown(&mut self) {
         self.overlays.begin_shutdown();
         self.vectors.begin_shutdown();
         self.analytics.begin_shutdown();
+        self.geotiff_export.begin_shutdown();
         self.basemap.begin_shutdown();
         self.stac.cancel();
         self.decode_shutdown.cancel();
@@ -588,12 +753,13 @@ impl SceneState {
         self.pending_uploads.close();
     }
 
-    /// Phase 3 of deterministic shutdown: join the analytics worker, shared
-    /// CPU decode pool, remote I/O pool, local I/O + tile-write workers, and
-    /// basemap pipeline BEFORE shutting down the shared `NetContext`
-    /// `tokio::Runtime`.
+    /// Phase 3 of deterministic shutdown: join the analytics and GeoTIFF export
+    /// workers, shared CPU decode pool, remote I/O pool, local I/O + tile-write
+    /// workers, and basemap pipeline BEFORE shutting down the shared
+    /// `NetContext` `tokio::Runtime`.
     pub(crate) fn finish_shutdown(&mut self) {
         self.analytics.join();
+        self.geotiff_export.join();
         if let Some(pool) = self.decode_pool.take() {
             pool.shutdown();
         }

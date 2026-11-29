@@ -33,6 +33,7 @@ pub(crate) enum ToolbarAction {
     SaveProjectDialog,
     OpenProjectDialog,
     OpenExportPngModal,
+    OpenExportGeoTiffModal,
     ToggleLayersPanel,
     ToggleCloudPanel,
     ShowUnavailableSessionLayers,
@@ -253,6 +254,19 @@ pub(crate) fn show_top_toolbar(
                     .clicked()
                 {
                     actions.push(ToolbarAction::OpenExportPngModal);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        inputs.raster_layer_count > 0,
+                        egui::Button::new("Export GeoTIFF…"),
+                    )
+                    .on_hover_text(
+                        "Export a scientific band, Band Math index, or Timeline diff as a Float32 GeoTIFF",
+                    )
+                    .clicked()
+                {
+                    actions.push(ToolbarAction::OpenExportGeoTiffModal);
                     ui.close();
                 }
             });

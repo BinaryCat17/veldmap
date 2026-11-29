@@ -273,17 +273,51 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
     assert_eq!(r2.stats.scl_masked_px, 8);
     assert_eq!(r2.stats.mean, None);
 
-    // CosLat weighting also succeeds on the same AOI.
-    let res_cos = run_zonal_series_job(
-        &target,
-        "test_parcels.geojson",
-        &collection,
+    // Latitude-varying raster verifies CosLat actually differs from Unweighted.
+    let grad_path = h.tmp_dir.join("lat_gradient.tif");
+    write_tiled_f32_geotiff(&grad_path, 16, 16, 16, 10_000.0, None, None, |_x, y| {
+        (y as f32) * 10.0
+    })
+    .expect("write lat gradient");
+    let grad_id = h.open_local_sync(&grad_path);
+    let grad_target = h
+        .overlays
+        .snapshot_analytics_target(grad_id)
+        .expect("snapshot gradient");
+    let grad_frame = utm37_frame(16, 16, 10_000.0);
+    let grad_col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Full".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: rect_ring_on_frame(&grad_frame, 16, 16, 0.0, 0.0, 16.0, 16.0),
+                holes: Vec::new(),
+            }),
+        )],
+    };
+    let unw = run_zonal_series_job(
+        &grad_target,
+        "grad",
+        &grad_col,
+        WeightMode::Unweighted,
+        &cancel,
+        |_| {},
+    )
+    .expect("unweighted grad");
+    let cos = run_zonal_series_job(
+        &grad_target,
+        "grad",
+        &grad_col,
         WeightMode::CosLat,
         &cancel,
         |_| {},
     )
-    .expect("cos_lat zonal stats");
-    assert!((res_cos.rows[0].stats.mean.expect("cos mean") - 0.6).abs() < 1e-6);
+    .expect("cos_lat grad");
+    // Northern rows (smaller y, lower values) have smaller cos(lat) than
+    // southern rows (larger y, higher values), so CosLat mean > Unweighted mean.
+    assert!(
+        cos.rows[0].stats.mean.expect("cos mean")
+            > unw.rows[0].stats.mean.expect("unweighted mean") + 0.05
+    );
 
     // RFC 4180 CSV export preserves SCL-masked empty stats + audit counts + provenance.
     let csv = export_zonal_series_csv(&res);
@@ -364,7 +398,7 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
             recipe_preset: None,
             band_math_style: None,
             single_style: None,
-            active_idx: Some(0),
+            active_idx: None,
             compare: None,
             max_cloud_cover: None,
             diff_colormap: None,
@@ -446,6 +480,7 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
         h.overlays
             .snapshot_analytics_target(tl_id)
             .expect("target for ctrl"),
+        crate::vectors::VectorLayerId::from_raw_for_test(1),
         "blocks.geojson".to_owned(),
         Arc::clone(&col),
         WeightMode::Unweighted,
@@ -468,12 +503,19 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
 /// `206 Partial Content`.
 fn spawn_mock_range_and_stac_server(
     cog_bytes: Vec<u8>,
-) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP");
     let addr = listener.local_addr().expect("local addr");
     let base_url = format!("http://{addr}");
     let range_gets = Arc::new(AtomicUsize::new(0));
     let range_gets_srv = Arc::clone(&range_gets);
+    let stac_refreshes = Arc::new(AtomicUsize::new(0));
+    let stac_refreshes_srv = Arc::clone(&stac_refreshes);
     let base_clone = base_url.clone();
 
     let handle = std::thread::spawn(move || {
@@ -503,6 +545,7 @@ fn spawn_mock_range_and_stac_server(
                 break;
             }
             if path == "/stac/item.json" {
+                stac_refreshes_srv.fetch_add(1, Ordering::Relaxed);
                 let body = format!(
                     r#"{{"type":"Feature","id":"item-1","bbox":[39.0,47.0,40.0,48.0],"geometry":null,"properties":{{"datetime":"2025-07-15T00:00:00Z"}},"assets":{{"data":{{"href":"{base_clone}/cog.tif?X-Amz-Signature=fresh"}}}}}}"#
                 );
@@ -515,13 +558,12 @@ fn spawn_mock_range_and_stac_server(
                 continue;
             }
             if path.starts_with("/cog.tif") {
-                if path.contains("expired") {
+                if path.contains("expired_all") {
                     let _ = stream.write_all(
                         b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
                     );
                     continue;
                 }
-                range_gets_srv.fetch_add(1, Ordering::Relaxed);
                 let total = cog_bytes.len();
                 let mut start = 0usize;
                 let mut end = total.saturating_sub(1);
@@ -541,6 +583,18 @@ fn spawn_mock_range_and_stac_server(
                         }
                     }
                 }
+                // `midscan_expired` lets the head probe (`start == 0`) and
+                // trailing IFD/tag block (`start >= 393_216`) succeed during
+                // open, then returns `401` on mid-scan tile blocks
+                // (`262_144..393_216`) to exercise
+                // `prefetch_band_batch_with_retry -> refresh_and_reopen_remote_band`.
+                if path.contains("midscan_expired") && (262_144..393_216).contains(&start) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
+                    );
+                    continue;
+                }
+                range_gets_srv.fetch_add(1, Ordering::Relaxed);
                 let slice = &cog_bytes[start..=end];
                 let header = format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"strong-etag-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -551,7 +605,7 @@ fn spawn_mock_range_and_stac_server(
             }
         }
     });
-    (base_url, range_gets, handle)
+    (base_url, range_gets, stac_refreshes, handle)
 }
 
 #[test]
@@ -559,11 +613,11 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
     // Tight 128 KiB PrefetchBudget -> batch cap = 64 KiB (1 block per batch!).
     let mut h = TestHarness::new("remote_batched_cog", 128 * 1024);
 
-    // Build a 384x128 tiled F32 COG with 128x128 tiles (each tile = 64 KiB,
-    // 3 tiles total = 192 KiB > 128 KiB PrefetchBudget!) so unbatched prefetch
-    // would fail with `IoError::InvalidInput`, proving chunk-batching works!
+    // Build a 384x256 tiled F32 COG with 128x128 tiles (6 tiles = 384 KiB >
+    // 256 KiB head probe + > 128 KiB PrefetchBudget!) so tiles past 256 KiB
+    // require mid-scan range GETs that trigger `midscan_expired` 401 refresh!
     let cog_path = h.tmp_dir.join("multi_tile.tif");
-    write_tiled_f32_geotiff(&cog_path, 384, 128, 128, 10.0, None, None, |x, _| {
+    write_tiled_f32_geotiff(&cog_path, 384, 256, 128, 10.0, None, None, |x, _| {
         if x < 128 {
             1.0
         } else if x < 256 {
@@ -575,11 +629,12 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
     .expect("write multi-tile COG");
     let cog_bytes = std::fs::read(&cog_path).expect("read COG bytes");
     assert!(
-        cog_bytes.len() > 192 * 1024,
-        "COG must exceed 128 KiB PrefetchBudget to exercise multi-batch prefetching"
+        cog_bytes.len() > 300 * 1024,
+        "COG must exceed 256 KiB head probe to exercise mid-scan range GETs & 401 refresh"
     );
 
-    let (base_url, range_gets, server_handle) = spawn_mock_range_and_stac_server(cog_bytes);
+    let (base_url, range_gets, stac_refreshes, server_handle) =
+        spawn_mock_range_and_stac_server(cog_bytes);
 
     let (tl_id, _) = h
         .overlays
@@ -592,7 +647,7 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
                 cloud_cover: None,
                 source: TimelineEpochSourceSpec::RemoteSingle {
                     remote: RemoteCogSourceSpec {
-                        url: format!("{base_url}/cog.tif?X-Amz-Signature=expired"),
+                        url: format!("{base_url}/cog.tif?X-Amz-Signature=midscan_expired"),
                         auth_mode: StacCogAuthMode::None,
                         extra_headers: Vec::new(),
                         external_bands: Vec::new(),
@@ -610,7 +665,7 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
             recipe_preset: None,
             band_math_style: None,
             single_style: None,
-            active_idx: Some(0),
+            active_idx: None,
             compare: None,
             max_cloud_cover: None,
             diff_colormap: None,
@@ -627,15 +682,15 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
         .overlays
         .snapshot_analytics_target(tl_id)
         .expect("snapshot remote timeline");
-    let frame = utm37_frame(384, 128, 10.0);
-    // Polygon spanning all 3 tiles ([0..384) x [0..128)).
+    let frame = utm37_frame(384, 256, 10.0);
+    // Polygon spanning all 6 tiles ([0..384) x [0..256)).
     let poly = Polygon {
-        exterior: rect_ring_on_frame(&frame, 384, 128, 0.0, 0.0, 384.0, 128.0),
+        exterior: rect_ring_on_frame(&frame, 384, 256, 0.0, 0.0, 384.0, 256.0),
         holes: Vec::new(),
     };
     let col = GeoJsonFeatureCollection {
         features: vec![
-            GeoJsonFeature::new(Some("All 3 Tiles".into()), GeoJsonGeometry::Polygon(poly))
+            GeoJsonFeature::new(Some("All 6 Tiles".into()), GeoJsonGeometry::Polygon(poly))
                 .with_id("REMOTE-1"),
         ],
     };
@@ -648,17 +703,101 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
         &cancel,
         |_| {},
     )
-    .expect("batched remote COG zonal scan must succeed after 401 refresh");
+    .expect("batched remote COG zonal scan must succeed after mid-scan 401 refresh");
 
     assert_eq!(res.rows.len(), 1);
-    assert_eq!(res.rows[0].status, EpochRowStatus::Ok);
-    assert_eq!(res.rows[0].stats.valid_px, 384 * 128);
+    assert_eq!(
+        res.rows[0].status,
+        EpochRowStatus::Ok,
+        "unexpected failure: {:?}",
+        res.rows[0].error
+    );
+    assert_eq!(res.rows[0].stats.valid_px, 384 * 256);
     // Mean of equal thirds {1.0, 2.0, 3.0} is exactly 2.0!
     assert!((res.rows[0].stats.mean.expect("mean") - 2.0).abs() < 1e-6);
-    assert!(range_gets.load(Ordering::Relaxed) >= 2);
+    assert!(range_gets.load(Ordering::Relaxed) >= 3);
+    assert_eq!(
+        stac_refreshes.load(Ordering::Relaxed),
+        1,
+        "mid-scan 401 must trigger exactly one STAC refresh via refresh_and_reopen_remote_band"
+    );
 
     // Stop mock server cleanly.
     let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
         .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     let _ = server_handle.join();
+}
+
+#[test]
+fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
+    let mut h = TestHarness::new("controller_invalidation", 2 * 1024 * 1024);
+    let tif_path = h.tmp_dir.join("simple.tif");
+    write_tiled_f32_geotiff(&tif_path, 16, 16, 16, 10.0, None, None, |_, _| 42.0)
+        .expect("write simple tif");
+    let layer_id = h.open_local_sync(&tif_path);
+    let target_zonal = h
+        .overlays
+        .snapshot_analytics_target(layer_id)
+        .expect("snapshot simple zonal");
+    let target_pixel = h
+        .overlays
+        .snapshot_analytics_target(layer_id)
+        .expect("snapshot simple pixel");
+    let frame = utm37_frame(16, 16, 10.0);
+    let col = Arc::new(GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Parcel".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: rect_ring_on_frame(&frame, 16, 16, 2.0, 2.0, 10.0, 10.0),
+                holes: Vec::new(),
+            }),
+        )],
+    });
+
+    let wakeup: Wakeup = Arc::new(|| {});
+    let shutdown = CancelToken::new();
+    let mut ctrl = AnalyticsController::new(wakeup, shutdown);
+    let vec_id = crate::vectors::VectorLayerId::from_raw_for_test(1);
+
+    ctrl.start_zonal_series(
+        target_zonal,
+        vec_id,
+        "Drawn AOI #1".to_owned(),
+        Arc::clone(&col),
+        WeightMode::Unweighted,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctrl.is_running() && Instant::now() < deadline {
+        let _ = ctrl.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(ctrl.result(), Some(AnalyticsResult::Zonal(_))));
+
+    // Selecting polygon highlights it; hovering the same polygon is a no-op;
+    // `clear_highlight` clears globe highlight while preserving cached result.
+    assert!(ctrl.set_selected_polygon(Some(0)));
+    assert!(ctrl.draw_highlight_layer().is_some());
+    let rev_before = ctrl.highlight_rev();
+    assert!(!ctrl.set_hovered_polygon(Some(0)));
+    assert_eq!(ctrl.highlight_rev(), rev_before);
+    assert!(ctrl.clear_highlight());
+    assert!(ctrl.draw_highlight_layer().is_none());
+    assert!(ctrl.result().is_some());
+
+    // Starting a pixel click while a prior Zonal result is cached immediately
+    // renders the picked point marker instead of hiding it.
+    let (lat, lon) = frame.geodetic(0.5, 0.5);
+    ctrl.start_pixel_series(target_pixel, GeoPoint::new(lat, lon));
+    assert!(ctrl.draw_highlight_layer().is_some());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctrl.is_running() && Instant::now() < deadline {
+        let _ = ctrl.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(ctrl.result(), Some(AnalyticsResult::Pixel(_))));
+
+    // Removing the referenced raster layer invalidates the result & highlight.
+    assert!(ctrl.invalidate_raster_layer(layer_id));
+    assert!(ctrl.result().is_none());
+    assert!(ctrl.draw_highlight_layer().is_none());
 }

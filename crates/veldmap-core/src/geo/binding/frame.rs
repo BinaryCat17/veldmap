@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use super::super::crs::{CrsSpec, Datum, DatumWarning, Proj4Projection, Projection, WGS84_DATUM};
+use super::super::crs::{
+    CrsSpec, Datum, DatumWarning, Proj4Projection, Projection, System, WGS84_DATUM,
+};
 use super::super::footprint::FootprintBounds;
 use super::super::geodesy;
 #[cfg(any(test, feature = "test-support"))]
@@ -18,6 +20,99 @@ enum GeographicShift {
     Datum(Datum),
     /// General `proj4rs` geographic CRS (e.g. from `.prj` WKT).
     Proj4(Arc<Proj4Projection>),
+}
+
+/// CRS provenance retained on [`Frame`] for georeferenced GeoTIFF export.
+///
+/// Explicitly separates standard GeoTIFF-compatible EPSG codes (`<= u16::MAX`)
+/// from user-defined Transverse Mercator systems (including regional
+/// pseudo-EPSG codes `> u16::MAX` like MSK-61 `633610x`, which must emit
+/// `ProjectedCSTypeGeoKey = 32767` + TM GeoKeys + `.prj` WKT rather than a
+/// truncated `u16` code).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExportCrs {
+    ProjectedEpsg {
+        code: u16,
+        label: String,
+        wkt: Option<String>,
+    },
+    ProjectedTransverseMercator {
+        system: System,
+        label: String,
+        wkt: String,
+    },
+    ProjectedUserDefined {
+        label: String,
+        wkt: Option<String>,
+        proj_string: String,
+    },
+    GeographicEpsg {
+        code: u16,
+        datum: Datum,
+        label: String,
+        wkt: Option<String>,
+    },
+    GeographicCustom {
+        datum: Datum,
+        label: String,
+        wkt: Option<String>,
+    },
+}
+
+impl ExportCrs {
+    /// Companion OGC WKT1/WKT2 string suitable for writing a `.prj` sidecar
+    /// when a GeoTIFF cannot be represented solely by a standard EPSG code.
+    pub fn companion_wkt(&self) -> Option<&str> {
+        match self {
+            Self::ProjectedEpsg { .. } | Self::GeographicEpsg { .. } => None,
+            Self::ProjectedTransverseMercator { wkt, .. } => Some(wkt.as_str()),
+            Self::ProjectedUserDefined { wkt, .. } | Self::GeographicCustom { wkt, .. } => {
+                wkt.as_deref()
+            }
+        }
+    }
+
+    /// Human-readable CRS label.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::ProjectedEpsg { label, .. }
+            | Self::ProjectedTransverseMercator { label, .. }
+            | Self::ProjectedUserDefined { label, .. }
+            | Self::GeographicEpsg { label, .. }
+            | Self::GeographicCustom { label, .. } => label.as_str(),
+        }
+    }
+}
+
+/// Georeferencing provenance extracted from a [`Frame`] for Float32 GeoTIFF
+/// export.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameExportGeoref {
+    /// Pixel-space affine in top-left `PixelIsArea` convention:
+    /// `x = a[0]*i + a[1]*j + a[2]`, `y = a[3]*i + a[4]*j + a[5]`.
+    Affine {
+        crs: ExportCrs,
+        pixel_affine: [f64; 6],
+    },
+    /// Curvilinear / dense tie-point lattice (more than 2×2 corner ties) that
+    /// cannot be represented as a single GeoTIFF affine transform without
+    /// resampling.
+    DenseTieGrid { label: String },
+}
+
+/// Shift a pixel-space affine `[a0, a1, a2, a3, a4, a5]` so pixel `(0, 0)` of
+/// an exported sub-window corresponds to source pixel `(x0, y0)`.
+pub fn shift_pixel_affine_origin(affine: [f64; 6], x0: u32, y0: u32) -> [f64; 6] {
+    let dx = f64::from(x0);
+    let dy = f64::from(y0);
+    [
+        affine[0],
+        affine[1],
+        affine[2] + affine[0] * dx + affine[1] * dy,
+        affine[3],
+        affine[4],
+        affine[5] + affine[3] * dx + affine[4] * dy,
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +130,10 @@ enum FrameKind {
     Grid {
         grid: TieGrid,
         shift: GeographicShift,
+        epsg: Option<u16>,
+        /// Exact top-left `PixelIsArea` geographic pixel affine when built via
+        /// [`Frame::from_crs_pixel_affine`].
+        pixel_affine: Option<[f64; 6]>,
         label: String,
     },
 }
@@ -179,7 +278,13 @@ impl Frame {
                     return None;
                 }
                 let grid = TieGrid::from_geographic_affine(pixel_affine, width, height)?;
-                let frame = Self::from_grid_with_crs(grid, Some(crs));
+                let mut frame = Self::from_grid_with_crs(grid, Some(crs));
+                if let FrameKind::Grid {
+                    pixel_affine: slot, ..
+                } = &mut frame.kind
+                {
+                    *slot = Some(pixel_affine);
+                }
                 frame.measurable().then_some(frame)
             }
         }
@@ -191,6 +296,8 @@ impl Frame {
             FrameKind::Grid {
                 grid,
                 shift: GeographicShift::Datum(WGS84_DATUM),
+                epsg: Some(4326),
+                pixel_affine: None,
                 label: "EPSG:4326 (WGS 84)".to_string(),
             },
             None,
@@ -204,9 +311,10 @@ impl Frame {
         match crs {
             Some(CrsSpec::Geographic {
                 datum,
+                epsg,
                 label,
                 warning,
-            }) => Self::from_grid_with_datum(grid, *datum, label.clone())
+            }) => Self::from_grid_with_datum(grid, *datum, *epsg, label.clone())
                 .with_datum_warning(warning.clone()),
             Some(CrsSpec::GeographicProj(proj)) => {
                 Self::from_grid_with_proj(grid, Arc::clone(proj))
@@ -218,11 +326,18 @@ impl Frame {
     /// Wrap a validated [`TieGrid`] on a specific horizontal [`Datum`],
     /// shifting coordinates to/from WGS84 via [`Datum::to_wgs84`] /
     /// [`Datum::shift_from_wgs84`] (discarding phantom Helmert `Delta h`).
-    fn from_grid_with_datum(grid: TieGrid, datum: Datum, label: impl Into<String>) -> Self {
+    fn from_grid_with_datum(
+        grid: TieGrid,
+        datum: Datum,
+        epsg: Option<u16>,
+        label: impl Into<String>,
+    ) -> Self {
         Self::from_parts(
             FrameKind::Grid {
                 grid,
                 shift: GeographicShift::Datum(datum),
+                epsg,
+                pixel_affine: None,
                 label: label.into(),
             },
             None,
@@ -232,15 +347,106 @@ impl Frame {
     /// Wrap a validated [`TieGrid`] on an arbitrary `proj4rs` geographic CRS.
     fn from_grid_with_proj(grid: TieGrid, proj: Arc<Proj4Projection>) -> Self {
         let datum_warning = proj.datum_warning().cloned();
+        let epsg = proj.epsg();
         let label = proj.label().to_string();
         Self::from_parts(
             FrameKind::Grid {
                 grid,
                 shift: GeographicShift::Proj4(proj),
+                epsg,
+                pixel_affine: None,
                 label,
             },
             datum_warning,
         )
+    }
+
+    /// Extract GeoTIFF-exportable CRS provenance and top-left `PixelIsArea`
+    /// pixel-space affine for a raster of dimensions `(width, height)`.
+    ///
+    /// Dense curvilinear tie-point grids (`> 2 × 2` tie points) return
+    /// [`FrameExportGeoref::DenseTieGrid`] explicitly rather than fabricating
+    /// an inaccurate affine.
+    pub fn export_georef(&self, width: u32, height: u32) -> FrameExportGeoref {
+        match &self.kind {
+            FrameKind::Projected { system, affine } => {
+                let w = f64::from(width.max(1));
+                let h = f64::from(height.max(1));
+                let pixel_affine = [
+                    affine[0] / w,
+                    affine[1] / h,
+                    affine[2],
+                    affine[3] / w,
+                    affine[4] / h,
+                    affine[5],
+                ];
+                let label = system.label();
+                let crs = if let Some(code) = system.standard_epsg() {
+                    ExportCrs::ProjectedEpsg {
+                        code,
+                        label,
+                        wkt: system.wkt(),
+                    }
+                } else {
+                    match system {
+                        Projection::Transverse { system: tm, name } => {
+                            ExportCrs::ProjectedTransverseMercator {
+                                system: *tm,
+                                label,
+                                wkt: tm.to_wkt1(name.as_deref()),
+                            }
+                        }
+                        Projection::Proj4(proj) => ExportCrs::ProjectedUserDefined {
+                            label,
+                            wkt: proj.wkt().map(str::to_owned),
+                            proj_string: proj.proj_string().to_owned(),
+                        },
+                        Projection::WebMercator => ExportCrs::ProjectedEpsg {
+                            code: 3857,
+                            label,
+                            wkt: None,
+                        },
+                    }
+                };
+                FrameExportGeoref::Affine { crs, pixel_affine }
+            }
+            FrameKind::Grid {
+                grid,
+                shift,
+                epsg,
+                pixel_affine,
+                label,
+            } => {
+                let recovered =
+                    (*pixel_affine).or_else(|| grid.recover_pixel_affine(width, height));
+                let Some(affine) = recovered else {
+                    return FrameExportGeoref::DenseTieGrid {
+                        label: label.clone(),
+                    };
+                };
+                let (datum, wkt) = match shift {
+                    GeographicShift::Datum(d) => (*d, None),
+                    GeographicShift::Proj4(p) => (WGS84_DATUM, p.wkt().map(str::to_owned)),
+                };
+                let crs = match *epsg {
+                    Some(code) => ExportCrs::GeographicEpsg {
+                        code,
+                        datum,
+                        label: label.clone(),
+                        wkt,
+                    },
+                    None => ExportCrs::GeographicCustom {
+                        datum,
+                        label: label.clone(),
+                        wkt,
+                    },
+                };
+                FrameExportGeoref::Affine {
+                    crs,
+                    pixel_affine: affine,
+                }
+            }
+        }
     }
 
     /// Attach a diagnostic [`DatumWarning`] on this frame (leaving any existing
@@ -265,20 +471,15 @@ impl Frame {
         }
     }
 
-    /// Return `true` when this frame uses a map projection (`Projected`) rather
-    /// than a geographic/curvilinear tie-point lattice (`Grid`).
-    pub const fn is_projected(&self) -> bool {
-        matches!(self.kind, FrameKind::Projected { .. })
-    }
-
     /// Compose a direct fraction-to-fraction affine `[a0, a1, a2, a3, a4, a5]`
     /// mapping `(fx, fy)` in `self` directly into `(tfx, tfy)` in `target`
     /// when both frames share the same projected CRS ([`Projection::same_crs`])
     /// and `target`'s affine is invertible.
     ///
-    /// Returns `None` when either frame is a `TieGrid`, their CRSs differ, or
-    /// `target`'s affine is singular—signaling callers to fall back to
-    /// `self.geodetic(fx, fy)` → `target.fraction_at(lat, lon)`.
+    /// Returns `None` when either frame is a `TieGrid`, their CRSs differ,
+    /// cylindrical frames straddle or sit on different antimeridian wrap
+    /// branches, or `target`'s affine is singular—signaling callers to fall
+    /// back to `self.geodetic(fx, fy)` → `target.fraction_at(lat, lon)`.
     pub fn fraction_affine_to(&self, target: &Self) -> Option<[f64; 6]> {
         let (
             FrameKind::Projected {
@@ -295,6 +496,31 @@ impl Frame {
         };
         if !src_sys.same_crs(dst_sys) {
             return None;
+        }
+        if let Some(period) = src_sys.x_wrap_period_m() {
+            let half = 0.5 * period;
+            let eps = 1e-3;
+            let x_range = |a: &[f64; 6]| -> (f64, f64, f64) {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                    let x = a[0] * fx + a[1] * fy + a[2];
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+                let cx = a[0] * 0.5 + a[1] * 0.5 + a[2];
+                (lo, hi, cx)
+            };
+            let (s_lo, s_hi, s_cx) = x_range(s);
+            let (t_lo, t_hi, t_cx) = x_range(t);
+            if (s_cx - t_cx).abs() > half
+                || s_lo < -half - eps
+                || s_hi > half + eps
+                || t_lo < -half - eps
+                || t_hi > half + eps
+            {
+                return None;
+            }
         }
         let det = t[0] * t[4] - t[1] * t[3];
         if !det.is_finite() || det.abs() < 1e-18 {
@@ -472,10 +698,10 @@ impl Frame {
                 };
                 let mut best = eval_xy(x_base);
                 if let Some(period) = system.x_wrap_period_m() {
-                    let mut best_dist = (best.0 - 0.5).abs();
-                    for shift in [-period, period] {
-                        let cand = eval_xy(x_base + shift);
-                        let dist = (cand.0 - 0.5).abs();
+                    let mut best_dist = (best.0 - 0.5).hypot(best.1 - 0.5);
+                    for k in [-2.0, -1.0, 1.0, 2.0] {
+                        let cand = eval_xy(x_base + k * period);
+                        let dist = (cand.0 - 0.5).hypot(cand.1 - 0.5);
                         if dist < best_dist {
                             best = cand;
                             best_dist = dist;

@@ -208,6 +208,26 @@ mod tests {
         rev.reverse();
         let m_rev = ring_perimeter_and_area(&rev);
         assert!((m_rev.area_m2 - m.area_m2).abs() < 1e-3);
+
+        // Hole subtraction in polygon_area_m2.
+        let poly_no_hole = Polygon {
+            exterior: crate::geo::Ring { points: outer },
+            holes: Vec::new(),
+        };
+        let poly_with_hole = Polygon {
+            exterior: poly_no_hole.exterior.clone(),
+            holes: vec![crate::geo::Ring {
+                points: vec![
+                    GeoPoint::new(0.25, 0.25),
+                    GeoPoint::new(0.25, 0.75),
+                    GeoPoint::new(0.75, 0.75),
+                    GeoPoint::new(0.75, 0.25),
+                ],
+            }],
+        };
+        let full = polygon_area_m2(&poly_no_hole);
+        let net = polygon_area_m2(&poly_with_hole);
+        assert!((net - full * 0.75).abs() / full < 1e-3);
     }
 
     #[test]

@@ -108,13 +108,22 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
+                LayerUiAction::OpenExportGeoTiff(id) => {
+                    let aois = self.scene.geotiff_aoi_options();
+                    self.scene.clear_geotiff_export_outcome();
+                    self.panels.export_geotiff.open_for_layer(Some(id), &aois);
+                    needs_repaint = true;
+                }
                 LayerUiAction::EditVector { id, edit, persist } => {
+                    let is_persisted = self.scene.vectors().is_persisted(id);
                     let changed = self.scene.edit_vector(id, edit);
                     needs_repaint |= changed;
-                    session_dirty |= match persist {
-                        EditPersist::OnChange => changed,
-                        EditPersist::OnCommit(commit) => commit,
-                    };
+                    if is_persisted {
+                        session_dirty |= match persist {
+                            EditPersist::OnChange => changed,
+                            EditPersist::OnCommit(commit) => commit,
+                        };
+                    }
                 }
                 LayerUiAction::UseVectorAsStacAoi(id) => {
                     self.use_vector_as_stac_aoi(id);
@@ -124,7 +133,7 @@ impl VeldmapApp {
                 LayerUiAction::AnalyzeVectorAoi(id) => {
                     self.panels.analytics.open = true;
                     self.panels.analytics.mode = AnalyticsMode::ZonalAoi;
-                    self.panels.analytics.selected_vector_id = Some(id.raw());
+                    self.panels.analytics.selected_vector_id = Some(id);
                     needs_repaint = true;
                 }
                 LayerUiAction::DrawPolygonAoi => {
@@ -443,6 +452,16 @@ impl VeldmapApp {
                     self.png_export.open_modal(caption);
                     needs_repaint = true;
                 }
+                ToolbarAction::OpenExportGeoTiffModal => {
+                    let aois = self.scene.geotiff_aoi_options();
+                    let layers = self.scene.geotiff_layer_options();
+                    let default_layer = layers.last().map(|l| l.id);
+                    self.scene.clear_geotiff_export_outcome();
+                    self.panels
+                        .export_geotiff
+                        .open_for_layer(default_layer, &aois);
+                    needs_repaint = true;
+                }
                 ToolbarAction::ToggleLayersPanel => {
                     self.toggle_workbench_tab(WorkbenchTab::Layers);
                     needs_repaint = true;
@@ -466,6 +485,9 @@ impl VeldmapApp {
                 }
                 ToolbarAction::ToggleAnalyticsPanel => {
                     self.panels.analytics.open = !self.panels.analytics.open;
+                    if !self.panels.analytics.open {
+                        self.scene.mutate_analytics(|a| a.clear_highlight());
+                    }
                     needs_repaint = true;
                 }
                 ToolbarAction::SaveBookmark(raw_name) => {
@@ -558,12 +580,12 @@ impl VeldmapApp {
             }
             MeasureAction::UseAsZonalAoi => {
                 if let Some(poly) = self.scene.measure().polygon_geometry() {
+                    self.scene.mutate_measure(|m| m.clear());
                     self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                    let name = format!("Drawn AOI #{}", self.scene.vectors().len() + 1);
-                    let (vec_id, _) = self.scene.add_drawn_polygon_aoi(name.clone(), poly);
+                    let (vec_id, name, _) = self.scene.add_drawn_polygon_aoi(poly);
                     self.panels.analytics.open = true;
                     self.panels.analytics.mode = AnalyticsMode::ZonalAoi;
-                    self.panels.analytics.selected_vector_id = Some(vec_id.raw());
+                    self.panels.analytics.selected_vector_id = Some(vec_id);
                     self.set_status_notice(format!("Saved '{name}' for Zonal Stats."));
                 }
                 true
@@ -581,18 +603,21 @@ impl VeldmapApp {
             match action {
                 AnalyticsUiAction::Close => {
                     self.panels.analytics.open = false;
+                    self.scene.mutate_analytics(|a| a.clear_highlight());
                     needs_repaint = true;
+                }
+                AnalyticsUiAction::ModeChanged => {
+                    needs_repaint |= self.scene.mutate_analytics(|a| a.clear_highlight());
                 }
                 AnalyticsUiAction::RunZonal {
                     layer_id,
                     vector_layer_id,
                     weighting,
                 } => {
-                    if let Err(err) = self.scene.start_zonal_analytics(
-                        layer_id,
-                        VectorLayerId::from_raw(vector_layer_id),
-                        weighting,
-                    ) {
+                    if let Err(err) =
+                        self.scene
+                            .start_zonal_analytics(layer_id, vector_layer_id, weighting)
+                    {
                         self.set_status_notice(err);
                     }
                     needs_repaint = true;
@@ -633,7 +658,7 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    pub(super) fn apply_viewport_event(&mut self, ev: ViewportEvent) -> bool {
+    pub(super) fn apply_viewport_event(&mut self, ctx: &egui::Context, ev: ViewportEvent) -> bool {
         match ev {
             ViewportEvent::MeasurePoint(clicked_pt) => {
                 self.scene.mutate_measure(|m| m.add_point(clicked_pt));
@@ -642,13 +667,27 @@ impl VeldmapApp {
             }
             ViewportEvent::MapClick(clicked_pt) => {
                 if !self.panels.analytics.open {
-                    return false;
+                    let vp_h = self.viewport.viewport_height_px().max(1.0);
+                    let tol_m = (self.camera.metres_per_pixel(vp_h) * 8.0).clamp(1.0, 50_000.0);
+                    let excluded = if self.swipe.is_active()
+                        && let Some(cursor_pos) = self.viewport.cursor_screen_pos()
+                        && let Some(rect) = self.viewport.viewport_rect()
+                    {
+                        let vp = super::viewport_pixels(ctx, rect);
+                        let ppp = super::clamped_ppp(ctx);
+                        let cursor_x_px = cursor_pos.x * ppp - vp.left_px as f32;
+                        self.swipe
+                            .excluded_layer_for_cursor(cursor_x_px, vp.width_px)
+                    } else {
+                        None
+                    };
+                    self.scene.start_click_inspect(clicked_pt, tol_m, excluded);
+                    return true;
                 }
                 match self.panels.analytics.mode {
                     AnalyticsMode::PixelSeries => {
                         let layers = self.scene.overlays().layer_list_entries();
-                        let aois = self.scene.vectors().polygon_aoi_options();
-                        self.panels.analytics.reconcile(&layers, &aois);
+                        self.panels.analytics.reconcile_layers(&layers);
                         if let Some(layer_id) = self.panels.analytics.selected_layer {
                             if let Err(err) = self.scene.start_pixel_analytics(layer_id, clicked_pt)
                             {

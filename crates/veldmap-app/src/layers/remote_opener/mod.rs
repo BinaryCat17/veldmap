@@ -35,7 +35,7 @@ use self::band_set::{
 };
 pub(super) use self::single::{
     RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
-    open_range_with_optional_refresh, validate_refreshed_asset_href,
+    fetch_refreshed_range_source, open_range_with_optional_refresh,
 };
 use self::single::{RemoteAssetOpenSpec, spawn_local_band_open, spawn_remote_asset_open};
 

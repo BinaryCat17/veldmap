@@ -155,6 +155,23 @@ pub(crate) fn expand_u8_into_rgba(
     }
 }
 
+/// Mask pixels in an RGBA8 buffer whose RGB channels all equal an integer
+/// `0..=255` [`veldmap_core::tile::NodataOverride`] collar value (setting their
+/// alpha to `0`).
+pub(crate) fn apply_rgba8_collar_nodata(
+    rgba: &mut [u8],
+    nodata_override: veldmap_core::tile::NodataOverride,
+) {
+    let Some(v) = nodata_override.resolve_u8_collar() else {
+        return;
+    };
+    for px in rgba.chunks_exact_mut(4) {
+        if px[0] == v && px[1] == v && px[2] == v {
+            px[3] = 0;
+        }
+    }
+}
+
 /// Expand raw 8-bit samples directly to RGBA8 without stretching or nodata
 /// keying.
 fn to_rgba8(samples: &[u8], pixel: PixelLayout, pixels: usize) -> Vec<u8> {

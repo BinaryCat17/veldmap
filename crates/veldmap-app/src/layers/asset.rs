@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
 use veldmap_core::sync::lock_unpoisoned;
 use veldmap_core::tile::{
-    OverlayCullTree, RASTER_TILE_SIZE, SourceId, StreamKey, TileKey, TileStreamSpec,
+    NodataOverride, OverlayCullTree, RASTER_TILE_SIZE, SourceId, StreamKey, TileKey, TileStreamSpec,
 };
 use veldmap_net::HttpRangeSource;
 use veldmap_raster::{ExternalBandMeta, PyramidMeta, RasterSource};
@@ -265,6 +265,7 @@ pub(super) struct RasterAsset {
     fingerprint_hex: String,
     geo: GeoBinding,
     stream: LayerStream,
+    nodata_override: NodataOverride,
 }
 
 /// Return whether `(scale, offset)` declares a non-identity affine scaling
@@ -294,7 +295,13 @@ impl RasterAsset {
             fingerprint_hex,
             geo,
             stream: LayerStream::new(meta),
+            nodata_override: NodataOverride::Source,
         }
+    }
+
+    pub(super) fn with_nodata_override(mut self, nodata_override: NodataOverride) -> Self {
+        self.nodata_override = nodata_override.sanitized();
+        self
     }
 
     /// Build a sibling [`RasterAsset`] reusing this asset's backing source,
@@ -323,6 +330,7 @@ impl RasterAsset {
             fingerprint_hex: self.fingerprint_hex.clone(),
             geo,
             stream: LayerStream::new(meta),
+            nodata_override: NodataOverride::Source,
         })
     }
 
@@ -433,27 +441,59 @@ impl RasterAsset {
             .and_then(|b| b.units.clone())
     }
 
-    /// Return the integer nodata value declared for this asset's active band,
-    /// if finite and representable as `u32`.
+    pub(super) fn nodata_override(&self) -> NodataOverride {
+        self.nodata_override
+    }
+
+    /// Return the effective integer nodata value for this asset's active band
+    /// after applying [`Self::nodata_override`], if finite, integral, and
+    /// representable as `u32`.
     pub(super) fn categorical_nodata_value(&self) -> Option<u32> {
-        self.source
-            .description()
-            .band_info(self.meta().spec.band)
-            .and_then(|b| b.nodata)
-            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
-            .map(|v| v.round() as u32)
+        let embedded = categorical_nodata_for_source(&*self.source, self.meta().spec.band);
+        self.nodata_override.resolve_u32(embedded)
     }
 
     pub(super) fn set_active_stream(&mut self, spec: TileStreamSpec) -> Result<bool, String> {
-        if self.meta().spec == spec {
+        let base_spec = veldmap_raster::stream_spec_for_band(spec.band, spec.format);
+        let effective =
+            base_spec.with_decode_rev(self.nodata_override.decode_rev(base_spec.decode_rev));
+        if self.meta().spec == effective {
             return Ok(false);
         }
-        let meta = self.source.pyramid_meta(spec).map_err(|e| e.to_string())?;
+        let meta = self
+            .source
+            .pyramid_meta(effective)
+            .map_err(|e| e.to_string())?;
         let desc = self.source.description();
         self.geo
             .rebuild_cull(desc.width, desc.height, meta.max_level());
         self.stream = LayerStream::new(meta);
         Ok(true)
+    }
+
+    /// Apply a decode-time [`NodataOverride`] to this asset, returning
+    /// `Ok(Some((source_id, superseded_spec)))` when `decode_rev` changed.
+    pub(super) fn set_nodata_override(
+        &mut self,
+        nodata_override: NodataOverride,
+    ) -> Result<Option<(SourceId, TileStreamSpec)>, String> {
+        let sanitized = nodata_override.sanitized();
+        let old_spec = self.meta().spec;
+        let base_spec = veldmap_raster::stream_spec_for_band(old_spec.band, old_spec.format);
+        let new_spec = base_spec.with_nodata_override(sanitized);
+        if self.nodata_override == sanitized && old_spec == new_spec {
+            return Ok(None);
+        }
+        let meta = self
+            .source
+            .pyramid_meta(new_spec)
+            .map_err(|e| e.to_string())?;
+        let desc = self.source.description();
+        self.geo
+            .rebuild_cull(desc.width, desc.height, meta.max_level());
+        self.stream = LayerStream::new(meta);
+        self.nodata_override = sanitized;
+        Ok(Some((self.source_id(), old_spec)))
     }
 
     pub(super) fn apply_rebound_frame(
@@ -491,4 +531,18 @@ impl RasterAsset {
     pub(super) fn clear_wanted(&mut self) {
         self.stream.clear_wanted();
     }
+}
+
+/// Return the exact integer nodata value declared for `(source, band)` if
+/// finite, integral (`fract() == 0.0`), and representable as `u32`.
+pub(super) fn categorical_nodata_for_source(
+    source: &dyn RasterSource,
+    band: veldmap_core::tile::BandKey,
+) -> Option<u32> {
+    source
+        .description()
+        .band_info(band)
+        .and_then(|b| b.nodata)
+        .filter(|v| v.is_finite() && v.fract() == 0.0 && *v >= 0.0 && *v <= f64::from(u32::MAX))
+        .map(|v| v as u32)
 }

@@ -16,9 +16,7 @@ use crate::pipeline::{
     RegionChunkPlan, RegionChunkValues, SampleType, chunk_working_bytes,
 };
 
-use super::chunk_convert::{
-    CategoricalFormat, convert_categorical_chunk, for_each_band_sample_f64,
-};
+use super::chunk_convert::{convert_categorical_chunk_to_u16, for_each_band_sample_f64};
 use super::chunk_reader::{ChunkReadMode, TiffChunkReader};
 use super::ifd::{CachedIfd, ChunkDims};
 use super::raw_decode::{RawChunkPayload, decode_raw_chunk};
@@ -150,6 +148,32 @@ fn unpack_cached_categorical_to_u16(bytes: &[u8], format: PixelFormat, pixels: u
     }
 }
 
+fn fetch_region_cached_chunk(
+    view: TiffSourceView<'_>,
+    spec: TileStreamSpec,
+    chunk_index: u32,
+    cache_policy: ChunkCachePolicy,
+    ctx: &DecodeContext<'_>,
+) -> Result<Option<std::sync::Arc<crate::pipeline::DecodedChunk>>, RasterError> {
+    let key = ChunkKey::from_spec(view.source_id, spec, 0, chunk_index);
+    if let Some(cached) = ctx.chunk_cache.get_cached(&key) {
+        return Ok(Some(cached));
+    }
+    if cache_policy == ChunkCachePolicy::ReadWrite {
+        let mut reader = TiffChunkReader::new(
+            view,
+            spec,
+            None,
+            ChunkReadMode::Pointwise {
+                chunk_cache: ctx.chunk_cache,
+                budget_tracker: ctx.budget_tracker,
+            },
+        );
+        return Ok(Some(reader.chunk(0, chunk_index, ctx.cancel)?));
+    }
+    Ok(None)
+}
+
 /// Decode a single base-IFD chunk for `(spec, band_idx)` into physical `f64`
 /// scalar values or raw `u16` categorical class IDs.
 pub(super) fn read_tiff_region_chunk(
@@ -164,68 +188,58 @@ pub(super) fn read_tiff_region_chunk(
     if ctx.cancel.is_cancelled() {
         return Err(RasterError::Cancelled);
     }
+    if !matches!(
+        spec.format,
+        PixelFormat::R32Float | PixelFormat::R8Uint | PixelFormat::R16Uint
+    ) {
+        return Err(RasterError::Decode(
+            "region chunk reader only supports Scientific (R32Float) and Categorical (R8Uint/R16Uint) formats"
+                .to_owned(),
+        ));
+    }
+
     let base = view.base_ifd();
     let (rect, dims) = chunk_rect_for_index(base, chunk_index)?;
     let pixels = (dims.data_w as usize).saturating_mul(dims.data_h as usize);
 
+    // Detect sparse TIFF chunks upfront (before consulting `SharedChunkCache`
+    // or reserving budget) so categorical `is_sparse: true` is never masked by
+    // dense zero/nodata fill from a cached viewport tile.
+    let (chunk_off, chunk_len) = base.chunk_span(base.band_plane(band_idx), chunk_index)?;
+    let is_sparse_chunk = chunk_off == 0 || chunk_len == 0;
+
     match spec.format {
         PixelFormat::R32Float => {
+            if is_sparse_chunk {
+                return Ok(RegionChunk {
+                    chunk_index,
+                    rect,
+                    values: RegionChunkValues::ScalarF64(vec![f64::NAN; pixels]),
+                });
+            }
             // `U32`/`I32`/`F64` exceed `f32`'s 24-bit mantissa, so always
             // decode them natively in `f64` instead of reading `R32Float` cache.
             let lossless_in_f32 = !matches!(
                 base.sample_type,
                 SampleType::U32 | SampleType::I32 | SampleType::F64
             );
-            if lossless_in_f32 {
-                let key = ChunkKey::from_spec(view.source_id, spec, 0, chunk_index);
-                if let Some(cached) = ctx.chunk_cache.get_cached(&key) {
-                    let values = unpack_cached_r32f_to_physical_f64(
-                        &cached.data,
-                        pixels,
-                        scale,
-                        offset,
-                    );
-                    return Ok(RegionChunk {
-                        chunk_index,
-                        rect,
-                        values: RegionChunkValues::ScalarF64(values),
-                    });
-                }
-                if cache_policy == ChunkCachePolicy::ReadWrite {
-                    let mut reader = TiffChunkReader::new(
-                        view,
-                        spec,
-                        None,
-                        ChunkReadMode::Pointwise {
-                            chunk_cache: ctx.chunk_cache,
-                            budget_tracker: ctx.budget_tracker,
-                        },
-                    );
-                    let cached = reader.chunk(0, chunk_index, ctx.cancel)?;
-                    let values = unpack_cached_r32f_to_physical_f64(
-                        &cached.data,
-                        pixels,
-                        scale,
-                        offset,
-                    );
-                    return Ok(RegionChunk {
-                        chunk_index,
-                        rect,
-                        values: RegionChunkValues::ScalarF64(values),
-                    });
-                }
+            if lossless_in_f32
+                && let Some(cached) =
+                    fetch_region_cached_chunk(view, spec, chunk_index, cache_policy, ctx)?
+            {
+                let values =
+                    unpack_cached_r32f_to_physical_f64(&cached.data, pixels, scale, offset);
+                return Ok(RegionChunk {
+                    chunk_index,
+                    rect,
+                    values: RegionChunkValues::ScalarF64(values),
+                });
             }
 
             // Direct native `f64` decode (uncached, FIFO budget-bounded).
-            let est_bytes = chunk_working_bytes(
-                dims.stored_w,
-                dims.stored_h,
-                base.band_raw_pixel_bytes(),
-                8,
-            );
-            let _lease = ctx
-                .budget_tracker
-                .reserve_blocking(est_bytes, ctx.cancel)?;
+            let est_bytes =
+                chunk_working_bytes(dims.stored_w, dims.stored_h, base.band_raw_pixel_bytes(), 8);
+            let _lease = ctx.budget_tracker.reserve_blocking(est_bytes, ctx.cancel)?;
             let (_dw, _dh, payload) = decode_raw_chunk(
                 view.access,
                 base,
@@ -261,32 +275,24 @@ pub(super) fn read_tiff_region_chunk(
         PixelFormat::R8Uint | PixelFormat::R16Uint => {
             let nodata = view
                 .nodata_for_band(band_idx)
-                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
-                .map(|v| v.round() as u32);
-            let key = ChunkKey::from_spec(view.source_id, spec, 0, chunk_index);
-            if let Some(cached) = ctx.chunk_cache.get_cached(&key) {
-                let values = unpack_cached_categorical_to_u16(&cached.data, spec.format, pixels);
+                .filter(|v| {
+                    v.is_finite() && v.fract() == 0.0 && *v >= 0.0 && *v <= f64::from(u32::MAX)
+                })
+                .map(|v| v as u32);
+            if is_sparse_chunk {
                 return Ok(RegionChunk {
                     chunk_index,
                     rect,
                     values: RegionChunkValues::CategoricalU16 {
-                        values,
+                        values: Vec::new(),
                         nodata,
-                        is_sparse: false,
+                        is_sparse: true,
                     },
                 });
             }
-            if cache_policy == ChunkCachePolicy::ReadWrite {
-                let mut reader = TiffChunkReader::new(
-                    view,
-                    spec,
-                    None,
-                    ChunkReadMode::Pointwise {
-                        chunk_cache: ctx.chunk_cache,
-                        budget_tracker: ctx.budget_tracker,
-                    },
-                );
-                let cached = reader.chunk(0, chunk_index, ctx.cancel)?;
+            if let Some(cached) =
+                fetch_region_cached_chunk(view, spec, chunk_index, cache_policy, ctx)?
+            {
                 let values = unpack_cached_categorical_to_u16(&cached.data, spec.format, pixels);
                 return Ok(RegionChunk {
                     chunk_index,
@@ -299,15 +305,9 @@ pub(super) fn read_tiff_region_chunk(
                 });
             }
 
-            let est_bytes = chunk_working_bytes(
-                dims.stored_w,
-                dims.stored_h,
-                base.band_raw_pixel_bytes(),
-                2,
-            );
-            let _lease = ctx
-                .budget_tracker
-                .reserve_blocking(est_bytes, ctx.cancel)?;
+            let est_bytes =
+                chunk_working_bytes(dims.stored_w, dims.stored_h, base.band_raw_pixel_bytes(), 2);
+            let _lease = ctx.budget_tracker.reserve_blocking(est_bytes, ctx.cancel)?;
             let (_dw, _dh, payload) = decode_raw_chunk(
                 view.access,
                 base,
@@ -322,10 +322,7 @@ pub(super) fn read_tiff_region_chunk(
                     is_sparse: true,
                 },
                 RawChunkPayload::Bytes(data) => {
-                    let bytes =
-                        convert_categorical_chunk(data, base, band_idx, pixels, CategoricalFormat::U16)?;
-                    let values =
-                        unpack_cached_categorical_to_u16(&bytes, PixelFormat::R16Uint, pixels);
+                    let values = convert_categorical_chunk_to_u16(&data, base, band_idx, pixels)?;
                     RegionChunkValues::CategoricalU16 {
                         values,
                         nodata,
@@ -339,9 +336,6 @@ pub(super) fn read_tiff_region_chunk(
                 values,
             })
         }
-        PixelFormat::Rgba8UnormSrgb => Err(RasterError::Decode(
-            "region chunk reader only supports Scientific (R32Float) and Categorical (R8Uint/R16Uint) formats"
-                .to_owned(),
-        )),
+        PixelFormat::Rgba8UnormSrgb => unreachable!("rejected at entry"),
     }
 }

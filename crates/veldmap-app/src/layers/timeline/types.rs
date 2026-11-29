@@ -255,4 +255,6 @@ pub(crate) struct TimelineSummary {
     pub(crate) band_math: Option<BandMathSummary>,
     pub(crate) scientific: Option<ScientificSummary>,
     pub(crate) categorical: Option<CategoricalSummary>,
+    pub(crate) nodata_override: veldmap_core::tile::NodataOverride,
+    pub(crate) source_nodata: Option<f64>,
 }

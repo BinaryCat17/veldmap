@@ -36,7 +36,9 @@ pub(crate) use band_math::{
     BandChannelSample, BandMathPreset, BandMathReadout, BandMathStyleSpec, BandMathSummary,
 };
 pub(crate) use crs_override::CrsOverride;
-pub(crate) use cursor::{CursorReadout, CursorReadoutValue, DiffEpochSample};
+pub(crate) use cursor::{
+    ClickInspectLayerEntry, CursorReadout, CursorReadoutValue, DiffEpochSample,
+};
 pub(crate) use manager::{
     BandMathEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, SingleRasterEdit, TimelineEdit,

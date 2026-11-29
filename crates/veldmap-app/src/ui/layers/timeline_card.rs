@@ -14,7 +14,9 @@ use crate::ui::widgets::track_response_drag_commit;
 
 use super::LayerUiAction;
 use super::band_math_card::show_band_math_controls_with_options;
-use super::style_controls::{show_categorical_controls_with, show_scientific_controls_with};
+use super::style_controls::{
+    show_categorical_controls_with, show_nodata_override_controls, show_scientific_controls_with,
+};
 use super::timeline_compare::show_compare_mode_controls;
 
 pub(super) fn show_epoch_load_badge(
@@ -198,17 +200,28 @@ pub(super) fn show_timeline_controls(
         show_band_math_controls_with_options(ui, id, bm, !is_scalar_diff, actions, |edit| {
             OverlayEdit::Timeline(TimelineEdit::BandMath(edit))
         });
-    } else if !is_scalar_diff {
-        // Shared Single-raster scientific / categorical controls for non-BandMath
-        // timelines (e.g. local dated float DEM / SAR / NDVI GeoTIFF folders).
-        if let Some(ref sci) = tl.scientific {
-            show_scientific_controls_with(ui, id, sci, actions, |edit| {
-                OverlayEdit::Timeline(TimelineEdit::SingleRaster(edit))
-            });
-        } else if let Some(cat) = tl.categorical {
-            show_categorical_controls_with(ui, id, cat, actions, |edit| {
-                OverlayEdit::Timeline(TimelineEdit::SingleRaster(edit))
-            });
+    } else {
+        // Shared Single-raster scientific / categorical / NoData controls for
+        // non-BandMath timelines (e.g. local dated float DEM / SAR / NDVI folders).
+        if !is_scalar_diff {
+            if let Some(ref sci) = tl.scientific {
+                show_scientific_controls_with(ui, id, sci, actions, |edit| {
+                    OverlayEdit::Timeline(TimelineEdit::SingleRaster(edit))
+                });
+            } else if let Some(cat) = tl.categorical {
+                show_categorical_controls_with(ui, id, cat, actions, |edit| {
+                    OverlayEdit::Timeline(TimelineEdit::SingleRaster(edit))
+                });
+            }
         }
+        show_nodata_override_controls(
+            ui,
+            id,
+            tl.nodata_override,
+            tl.source_nodata,
+            tl.scientific.is_none() && tl.categorical.is_none(),
+            actions,
+            |edit| OverlayEdit::Timeline(TimelineEdit::SingleRaster(edit)),
+        );
     }
 }

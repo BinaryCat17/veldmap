@@ -138,6 +138,57 @@ wire_enum!(WireBandMathPreset <-> BandMathPreset {
     CustomRgb,
 });
 
+/// Persisted decode-time user NoData / black-collar override.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub(super) enum SavedNodataOverride {
+    Value { value: f64 },
+    Disabled,
+}
+
+#[derive(Deserialize)]
+struct SavedNodataOverrideRaw {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    value: Option<f64>,
+}
+
+fn deserialize_nodata_override_opt<'de, D>(
+    deserializer: D,
+) -> Result<Option<SavedNodataOverride>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<SavedNodataOverrideRaw>::deserialize(deserializer)?;
+    Ok(raw.and_then(|r| match r.mode.as_str() {
+        "value" => r
+            .value
+            .filter(|v| v.is_finite())
+            .map(|value| SavedNodataOverride::Value { value }),
+        "disabled" => Some(SavedNodataOverride::Disabled),
+        _ => None,
+    }))
+}
+
+impl SavedNodataOverride {
+    fn from_domain(nodata: veldmap_core::tile::NodataOverride) -> Option<Self> {
+        match nodata.sanitized() {
+            veldmap_core::tile::NodataOverride::Source => None,
+            veldmap_core::tile::NodataOverride::Value(value) => Some(Self::Value { value }),
+            veldmap_core::tile::NodataOverride::Disabled => Some(Self::Disabled),
+        }
+    }
+
+    fn to_domain(self) -> veldmap_core::tile::NodataOverride {
+        match self {
+            Self::Value { value } => veldmap_core::tile::NodataOverride::value(value)
+                .unwrap_or(veldmap_core::tile::NodataOverride::Source),
+            Self::Disabled => veldmap_core::tile::NodataOverride::Disabled,
+        }
+    }
+}
+
 /// Forward-compatible `session.json` wire proxy for [`LayerStyleSpec`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -156,6 +207,12 @@ pub(super) struct SavedLayerStyle {
     invert_colormap: bool,
     #[serde(deserialize_with = "deserialize_lossy_opt")]
     categorical_palette: Option<WireCategoricalPaletteId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nodata_override_opt"
+    )]
+    nodata_override: Option<SavedNodataOverride>,
 }
 
 impl From<&LayerStyleSpec> for SavedLayerStyle {
@@ -170,6 +227,7 @@ impl From<&LayerStyleSpec> for SavedLayerStyle {
             colormap: spec.colormap.map(WireColormapId::from),
             invert_colormap: spec.invert_colormap,
             categorical_palette: spec.categorical_palette.map(WireCategoricalPaletteId::from),
+            nodata_override: SavedNodataOverride::from_domain(spec.nodata_override),
         }
     }
 }
@@ -186,6 +244,10 @@ impl From<&SavedLayerStyle> for LayerStyleSpec {
             colormap: saved.colormap.map(ColormapId::from),
             invert_colormap: saved.invert_colormap,
             categorical_palette: saved.categorical_palette.map(CategoricalPaletteId::from),
+            nodata_override: saved.nodata_override.map_or(
+                veldmap_core::tile::NodataOverride::Source,
+                SavedNodataOverride::to_domain,
+            ),
         }
     }
 }

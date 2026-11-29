@@ -371,3 +371,95 @@ fn crs_pixel_affine_geographic_handles_pole_touching_pixel_is_point_and_360_doma
     assert!((lat_tl - 90.0).abs() < 1e-12 && (lon_tl - -180.0).abs() < 1e-12);
     assert!((lat_br - -90.0).abs() < 1e-12 && (lon_br - 180.0).abs() < 1e-12);
 }
+
+#[test]
+fn frame_pixel_affine_same_crs_unclamped_and_webmercator_wrap_guard() {
+    use crate::geo::{Datum, HelmertConvention, KRASOVSKY, Projection, System};
+
+    // Identical Pulkovo 1942 datum in CoordinateFrame vs PositionVector must compare equal in `same_crs`.
+    let d_cf = Datum {
+        ellipsoid: KRASOVSKY,
+        shift_m: [23.57, -140.95, -79.8],
+        rotate_sec: [0.0, -0.35, -0.79],
+        scale_ppm: -0.22,
+        convention: HelmertConvention::CoordinateFrame,
+    };
+    let d_pv = Datum::from_towgs84(KRASOVSKY, d_cf.to_towgs84());
+    let p_a = Projection::transverse_named(
+        System {
+            datum: d_cf,
+            central_meridian_deg: 39.0,
+            origin_lat_deg: 0.0,
+            scale: 1.0,
+            false_easting_m: 500_000.0,
+            false_northing_m: 0.0,
+            unit_to_metres: 1.0,
+        },
+        "Label A",
+    );
+    let p_b = Projection::transverse_named(
+        System {
+            datum: d_pv,
+            central_meridian_deg: 39.0,
+            origin_lat_deg: 0.0,
+            scale: 1.0,
+            false_easting_m: 500_000.0,
+            false_northing_m: 0.0,
+            unit_to_metres: 1.0,
+        },
+        "Label B",
+    );
+    assert!(p_a.same_crs(&p_b));
+
+    // Mixed-GSD 10 m -> 20 m UTM frames share CRS: pixel (10.5, 20.5) on 10 m -> (5.25, 10.25) on 20 m.
+    let utm = Projection::from_epsg(32637).expect("UTM 37N");
+    let f10 = Frame::from_pixel_affine(
+        utm.clone(),
+        [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0],
+        100,
+        100,
+    )
+    .expect("10 m frame");
+    let f20 =
+        Frame::from_pixel_affine(utm, [20.0, 0.0, 500_000.0, 0.0, -20.0, 5_250_000.0], 50, 50)
+            .expect("20 m frame");
+    let m = f10
+        .pixel_affine_to(100, 100, &f20, 50, 50)
+        .expect("shared CRS affine");
+    let tx = m[0] * 10.5 + m[1] * 20.5 + m[2];
+    let ty = m[3] * 10.5 + m[4] * 20.5 + m[5];
+    assert!((tx - 5.25).abs() < 1e-12);
+    assert!((ty - 10.25).abs() < 1e-12);
+
+    // Unclamped fraction succeeds outside [0, 1]^2.
+    let (lat_out, lon_out) = f10.geodetic(-0.5, 1.5);
+    let (fx_out, fy_out) = f10
+        .fraction_at_unclamped(lat_out, lon_out)
+        .expect("unclamped inverse");
+    assert!((fx_out - (-0.5)).abs() < 1e-6);
+    assert!((fy_out - 1.5).abs() < 1e-6);
+
+    // Web Mercator frames straddling the antimeridian must fall back to None on direct affine composition.
+    let wm = Projection::from_epsg(3857).expect("EPSG:3857");
+    let half = 0.5 * wm.x_wrap_period_m().expect("periodic");
+    let wm_straddle = Frame::from_pixel_affine(
+        wm.clone(),
+        [10_000.0, 0.0, half - 50_000.0, 0.0, -10_000.0, 500_000.0],
+        20,
+        20,
+    )
+    .expect("straddling WM frame");
+    let wm_west = Frame::from_pixel_affine(
+        wm,
+        [10_000.0, 0.0, -half + 10_000.0, 0.0, -10_000.0, 500_000.0],
+        20,
+        20,
+    )
+    .expect("west WM frame");
+    assert!(
+        wm_straddle
+            .pixel_affine_to(20, 20, &wm_west, 20, 20)
+            .is_none(),
+        "antimeridian-straddling WebMercator frames must not compose an unwrapped direct affine"
+    );
+}

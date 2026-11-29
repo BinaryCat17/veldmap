@@ -4,6 +4,7 @@
 //! multi-asset `BandMath` readouts, and dual-epoch `Timeline` scalar diff
 //! (`Δ = B - A`) readouts.
 
+mod inspect;
 mod resolve;
 mod sample;
 
@@ -17,6 +18,8 @@ use super::band_math::BandMathReadout;
 use super::runtime::OverlayRuntime;
 use super::stack::LayerStack;
 
+pub(crate) use inspect::ClickInspectLayerEntry;
+pub(super) use inspect::ClickInspector;
 use resolve::{ResolvedProbe, resolve_topmost_probe};
 use sample::build_probe_job;
 
@@ -81,6 +84,7 @@ pub(super) enum ProbeKey {
         source: SourceId,
         band: BandKey,
         format: PixelFormat,
+        decode_rev: u32,
         is_scl_palette: bool,
         x: u32,
         y: u32,

@@ -352,6 +352,16 @@ impl PendingUploads {
         self.clear_where(|key| key.source == source);
     }
 
+    /// Discard any queued decoded tiles (including previously pinned roots)
+    /// belonging to `(source, spec)` (exact `decode_rev` match).
+    pub(crate) fn clear_stream_spec(
+        &mut self,
+        source: SourceId,
+        spec: veldmap_core::tile::TileStreamSpec,
+    ) {
+        self.clear_where(|key| key.source == source && key.stream_spec() == spec);
+    }
+
     /// Discard any queued decoded tiles matching `predicate`.
     pub(crate) fn clear_where<F>(&mut self, mut predicate: F)
     where

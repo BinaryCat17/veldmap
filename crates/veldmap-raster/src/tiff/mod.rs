@@ -23,13 +23,14 @@ mod region;
 mod stretch;
 mod tag_ids;
 mod view;
+mod writer;
 mod ycbcr;
 
 use std::sync::Arc;
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::tile::{
-    BandKey, DecodedTile, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec,
+    BandKey, DecodedTile, NodataOverride, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec,
 };
 
 use crate::RasterError;
@@ -58,6 +59,10 @@ const BIG_MAGIC: [&[u8]; 2] = [b"II\x2b\x00", b"MM\x00\x2b"];
 const CLASSIC_MAGIC: [&[u8]; 2] = [b"II\x2a\x00", b"MM\x00\x2a"];
 
 pub use open::read_tiff_datetime;
+pub use writer::{
+    DEFAULT_GEOTIFF_ROWS_PER_STRIP, Float32GeoTiffSpec, Float32GeoTiffWriter, GeoTiffCompression,
+    GeoTiffRasterType,
+};
 
 /// Maximum number of IFD directories scanned during `open` to guard against
 /// malformed or pathological multi-IFD files.
@@ -124,18 +129,20 @@ impl TiffSource {
             stats_ifd: self.stats_ifd_ref(),
             nodata_f64: self.nodata_f64,
             per_band_nodata: &self.per_band_nodata,
+            nodata_override: ctx.nodata_override,
             budget_tracker: ctx.budget_tracker,
             cancel: ctx.cancel,
         }
     }
 
-    fn source_view(&self) -> TiffSourceView<'_> {
+    fn source_view_with(&self, nodata_override: NodataOverride) -> TiffSourceView<'_> {
         TiffSourceView {
             access: &self.access,
             source_id: self.source_id,
             ifds: &self.ifds,
-            nodata_f64: self.nodata_f64,
+            nodata_f64: nodata_override.resolve(self.nodata_f64),
             per_band_nodata: &self.per_band_nodata,
+            nodata_override,
         }
     }
 
@@ -214,9 +221,15 @@ impl TiffSource {
         &'a self,
         spec: TileStreamSpec,
         display_mapping: Option<DisplayMapping>,
+        nodata_override: NodataOverride,
         mode: ChunkReadMode<'a>,
     ) -> TiffChunkReader<'a> {
-        TiffChunkReader::new(self.source_view(), spec, display_mapping, mode)
+        TiffChunkReader::new(
+            self.source_view_with(nodata_override),
+            spec,
+            display_mapping,
+            mode,
+        )
     }
 }
 
@@ -237,8 +250,8 @@ impl RasterSource for TiffSource {
         self.access.byte_source.is_remote()
     }
 
-    fn needs_display_stretch(&self) -> bool {
-        !self.stretch.is_ready()
+    fn needs_display_stretch(&self, nodata: NodataOverride) -> bool {
+        needs_display_stretch(self.base_ifd()) && !self.stretch.is_ready(nodata.cache_key())
     }
 
     fn plan_pointwise_byte_ranges(
@@ -263,8 +276,11 @@ impl RasterSource for TiffSource {
         self.collect_validated_spans(ifd, &planes, &indices)
     }
 
-    fn plan_stretch_byte_ranges(&self) -> Result<Vec<ByteRange>, RasterError> {
-        if self.stretch.is_ready() || !needs_display_stretch(self.base_ifd()) {
+    fn plan_stretch_byte_ranges(
+        &self,
+        nodata: NodataOverride,
+    ) -> Result<Vec<ByteRange>, RasterError> {
+        if self.stretch.is_ready(nodata.cache_key()) || !needs_display_stretch(self.base_ifd()) {
             return Ok(Vec::new());
         }
         let ifd = self.stats_ifd_ref();
@@ -272,11 +288,15 @@ impl RasterSource for TiffSource {
         self.collect_validated_spans(ifd, stretch_planes(ifd), &picks)
     }
 
-    fn plan_band_stats_byte_ranges(&self, band: BandKey) -> Result<Vec<ByteRange>, RasterError> {
+    fn plan_band_stats_byte_ranges(
+        &self,
+        band: BandKey,
+        nodata: NodataOverride,
+    ) -> Result<Vec<ByteRange>, RasterError> {
         let BandKey::Index(b) = band else {
             return Ok(Vec::new());
         };
-        if self.band_stats.is_ready(b) {
+        if self.band_stats.is_ready(b, nodata.cache_key()) {
             return Ok(Vec::new());
         }
         let ifd = self.stats_ifd_ref();
@@ -354,6 +374,7 @@ impl RasterSource for TiffSource {
         let mut reader = self.make_reader(
             spec,
             mapping,
+            ctx.nodata_override,
             ChunkReadMode::Pointwise {
                 chunk_cache: ctx.chunk_cache,
                 budget_tracker: ctx.budget_tracker,
@@ -420,7 +441,12 @@ impl RasterSource for TiffSource {
             .budget_tracker
             .reserve_blocking(pass_peak_bytes, ctx.cancel)?;
 
-        let mut reader = self.make_reader(spec, mapping, ChunkReadMode::SequentialPass);
+        let mut reader = self.make_reader(
+            spec,
+            mapping,
+            ctx.nodata_override,
+            ChunkReadMode::SequentialPass,
+        );
         pass(
             &mut reader,
             &self.grid,
@@ -433,8 +459,7 @@ impl RasterSource for TiffSource {
 
     fn sample_band(
         &self,
-        band: BandKey,
-        format: PixelFormat,
+        spec: TileStreamSpec,
         px: u32,
         py: u32,
         ctx: &DecodeContext<'_>,
@@ -442,22 +467,21 @@ impl RasterSource for TiffSource {
         if px >= self.description.width || py >= self.description.height {
             return Ok(BandSample::Unavailable);
         }
-        let view = self.source_view();
-        if band == BandKey::Display && format == PixelFormat::Rgba8UnormSrgb {
-            return sample_display_rgba(view, px, py, || self.display_mapping(ctx), ctx);
+        let view = self.source_view_with(ctx.nodata_override);
+        if spec.band == BandKey::Display && spec.format == PixelFormat::Rgba8UnormSrgb {
+            return sample_display_rgba(view, spec, px, py, || self.display_mapping(ctx), ctx);
         }
-        let spec = stream_spec_for_band(band, format);
         if self.validate_stream_spec(spec).is_err() {
             return Ok(BandSample::Unavailable);
         }
-        let BandKey::Index(band_u16) = band else {
+        let BandKey::Index(band_u16) = spec.band else {
             return Ok(BandSample::Unavailable);
         };
         sample_indexed_band(
             view,
             spec,
             usize::from(band_u16),
-            self.band_scale_offset(band),
+            self.band_scale_offset(spec.band),
             px,
             py,
             ctx,
@@ -473,7 +497,9 @@ impl RasterSource for TiffSource {
             return Ok(None);
         };
         let (scale, offset) = self.band_scale_offset(band);
-        let band_nodata = self.source_view().nodata_for_band(usize::from(b));
+        let band_nodata = self
+            .source_view_with(ctx.nodata_override)
+            .nodata_for_band(usize::from(b));
         let req = self.stretch_request(ctx);
         self.band_stats
             .get_or_compute(b, scale, offset, band_nodata, &req)
@@ -485,31 +511,32 @@ impl RasterSource for TiffSource {
 
     fn plan_region_chunks(
         &self,
-        band: BandKey,
-        format: PixelFormat,
+        spec: TileStreamSpec,
         rect: PixelRect,
     ) -> Result<Vec<RegionChunkPlan>, RasterError> {
-        let spec = stream_spec_for_band(band, format);
         self.validate_stream_spec(spec)?;
-        plan_tiff_region_chunks(self.source_view(), band, format, rect)
+        plan_tiff_region_chunks(
+            self.source_view_with(NodataOverride::Source),
+            spec.band,
+            spec.format,
+            rect,
+        )
     }
 
     fn read_region_chunk(
         &self,
-        band: BandKey,
-        format: PixelFormat,
+        spec: TileStreamSpec,
         chunk_index: u32,
         cache_policy: ChunkCachePolicy,
         ctx: &DecodeContext<'_>,
     ) -> Result<RegionChunk, RasterError> {
-        let spec = stream_spec_for_band(band, format);
         self.validate_stream_spec(spec)?;
-        let band_idx = resolve_band_index(self.base_ifd(), band)?;
+        let band_idx = resolve_band_index(self.base_ifd(), spec.band)?;
         read_tiff_region_chunk(
-            self.source_view(),
+            self.source_view_with(ctx.nodata_override),
             spec,
             band_idx,
-            self.band_scale_offset(band),
+            self.band_scale_offset(spec.band),
             chunk_index,
             cache_policy,
             ctx,

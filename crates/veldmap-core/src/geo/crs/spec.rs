@@ -64,6 +64,8 @@ pub enum CrsSpec {
     /// Geographic coordinate system on a known static 7-parameter [`Datum`].
     Geographic {
         datum: Datum,
+        /// Standard EPSG code (`<= u16::MAX`, e.g. `4326`, `4284`) if known.
+        epsg: Option<u16>,
         label: String,
         warning: Option<DatumWarning>,
     },
@@ -78,6 +80,7 @@ impl CrsSpec {
         if let Some((datum, label, warning)) = known_geographic_epsg(code) {
             return Ok(Self::Geographic {
                 datum,
+                epsg: u16::try_from(code).ok(),
                 label,
                 warning,
             });

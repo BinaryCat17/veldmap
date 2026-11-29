@@ -9,7 +9,9 @@ use crate::layers::{BandMathEdit, BandMathSummary, LayerId, OverlayEdit};
 use crate::ui::widgets::track_response_drag_commit;
 
 use super::LayerUiAction;
-use super::style_controls::{MinMaxEvent, show_colormap_picker, show_min_max_drag};
+use super::style_controls::{
+    MinMaxEvent, show_colormap_picker, show_min_max_drag, show_min_max_drag_labeled,
+};
 
 /// Quick-toggle ESA Sentinel-2 `SCL` classes `(class_id, compact_label)`.
 const QUICK_SCL_CLASSES: [(u8, &str); 6] = [
@@ -61,6 +63,13 @@ pub(super) fn show_band_math_controls(
     show_band_math_controls_with_options(ui, layer_id, bm, true, actions, OverlayEdit::BandMath);
 }
 
+fn rgb_channels_differ(min: [f64; 3], max: [f64; 3]) -> bool {
+    (min[0] - min[1]).abs() > 1e-12
+        || (min[0] - min[2]).abs() > 1e-12
+        || (max[0] - max[1]).abs() > 1e-12
+        || (max[0] - max[2]).abs() > 1e-12
+}
+
 fn show_rgb_stretch_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
@@ -69,34 +78,113 @@ fn show_rgb_stretch_controls(
     wrap_edit: &mut impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
     let mut gamma = bm.rgb_gamma;
-    match show_min_max_drag(
-        ui,
-        ("bm_rgb_drag", layer_id),
-        bm.rgb_min[0],
-        bm.rgb_max[0],
-        Some("Reset RGB stretch and gamma to default"),
-    ) {
-        MinMaxEvent::None => {}
-        MinMaxEvent::Drag {
-            min: lo,
-            max: hi,
-            commit,
-        } => {
-            actions.push(LayerUiAction::edit_raster_drag(
-                layer_id,
-                wrap_edit(BandMathEdit::SetRgbStretch {
-                    min: [lo; 3],
-                    max: [hi; 3],
-                    gamma,
-                }),
-                commit,
-            ));
+    let channels_differ = rgb_channels_differ(bm.rgb_min, bm.rgb_max);
+    let toggle_id = ui.scope_id().with(("bm_rgb_unlinked", layer_id));
+    let mut unlinked = ui.data_mut(|d| *d.get_temp_mut_or(toggle_id, channels_differ));
+    if channels_differ && !unlinked {
+        unlinked = true;
+        ui.data_mut(|d| d.insert_temp(toggle_id, true));
+    }
+
+    ui.horizontal(|ui| {
+        let resp = ui
+            .checkbox(
+                &mut unlinked,
+                egui::RichText::new("Per-channel R/G/B").small(),
+            )
+            .on_hover_text(
+                "Unlink R, G, and B stretch ranges to adjust each channel independently",
+            );
+        if resp.changed() {
+            ui.data_mut(|d| d.insert_temp(toggle_id, unlinked));
+            if !unlinked && channels_differ {
+                actions.push(LayerUiAction::edit_raster(
+                    layer_id,
+                    wrap_edit(BandMathEdit::SetRgbStretch {
+                        min: [bm.rgb_min[0]; 3],
+                        max: [bm.rgb_max[0]; 3],
+                        gamma,
+                    }),
+                ));
+            }
         }
-        MinMaxEvent::Reset => {
+        if unlinked
+            && ui
+                .small_button("Reset")
+                .on_hover_text("Reset RGB stretch and gamma to default")
+                .clicked()
+        {
             actions.push(LayerUiAction::edit_raster(
                 layer_id,
                 wrap_edit(BandMathEdit::ResetStretch),
             ));
+        }
+    });
+
+    if unlinked {
+        const CHANNELS: [(&str, &str, egui::Color32); 3] = [
+            ("R", "bm_rgb_drag_r", egui::Color32::from_rgb(220, 90, 90)),
+            ("G", "bm_rgb_drag_g", egui::Color32::from_rgb(90, 200, 110)),
+            ("B", "bm_rgb_drag_b", egui::Color32::from_rgb(100, 155, 235)),
+        ];
+        for (ch, (label, salt, color)) in CHANNELS.into_iter().enumerate() {
+            if let MinMaxEvent::Drag {
+                min: lo,
+                max: hi,
+                commit,
+            } = show_min_max_drag_labeled(
+                ui,
+                (salt, layer_id),
+                Some((label, color)),
+                bm.rgb_min[ch],
+                bm.rgb_max[ch],
+                None,
+            ) {
+                let mut next_min = bm.rgb_min;
+                let mut next_max = bm.rgb_max;
+                next_min[ch] = lo;
+                next_max[ch] = hi;
+                actions.push(LayerUiAction::edit_raster_drag(
+                    layer_id,
+                    wrap_edit(BandMathEdit::SetRgbStretch {
+                        min: next_min,
+                        max: next_max,
+                        gamma,
+                    }),
+                    commit,
+                ));
+            }
+        }
+    } else {
+        match show_min_max_drag(
+            ui,
+            ("bm_rgb_drag", layer_id),
+            bm.rgb_min[0],
+            bm.rgb_max[0],
+            Some("Reset RGB stretch and gamma to default"),
+        ) {
+            MinMaxEvent::None => {}
+            MinMaxEvent::Drag {
+                min: lo,
+                max: hi,
+                commit,
+            } => {
+                actions.push(LayerUiAction::edit_raster_drag(
+                    layer_id,
+                    wrap_edit(BandMathEdit::SetRgbStretch {
+                        min: [lo; 3],
+                        max: [hi; 3],
+                        gamma,
+                    }),
+                    commit,
+                ));
+            }
+            MinMaxEvent::Reset => {
+                actions.push(LayerUiAction::edit_raster(
+                    layer_id,
+                    wrap_edit(BandMathEdit::ResetStretch),
+                ));
+            }
         }
     }
     ui.horizontal(|ui| {

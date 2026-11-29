@@ -83,15 +83,30 @@ impl TimelineLayerData {
             build_band_math_summary(style, width, height, ready_bm, self.has_any_scl_source())
         });
 
-        let (scientific, categorical) = if band_math.is_none() {
+        let (scientific, categorical, nodata_override, source_nodata) = if band_math.is_none() {
             match self.any_ready_content() {
                 Some(TimelineEpochContent::Single { asset, style }) => {
-                    build_scientific_categorical_summaries(asset, style)
+                    let (sci, cat) = build_scientific_categorical_summaries(asset, style);
+                    let desc = asset.source().description();
+                    let src_nd = desc
+                        .band_info(asset.meta().spec.band)
+                        .and_then(|b| b.nodata)
+                        .or_else(|| desc.bands.first().and_then(|b| b.nodata));
+                    (sci, cat, asset.nodata_override(), src_nd)
                 }
-                _ => (None, None),
+                _ => (
+                    None,
+                    None,
+                    self.single_style
+                        .as_ref()
+                        .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
+                            s.nodata_override
+                        }),
+                    None,
+                ),
             }
         } else {
-            (None, None)
+            (None, None, veldmap_core::tile::NodataOverride::Source, None)
         };
 
         TimelineSummary {
@@ -112,6 +127,8 @@ impl TimelineLayerData {
             band_math,
             scientific,
             categorical,
+            nodata_override,
+            source_nodata,
         }
     }
 }

@@ -30,20 +30,31 @@ pub(crate) fn normalize_iso8601_utc(sort_key: &str, date_label: &str) -> String 
     if bytes.len() >= 19
         && is_yyyy_mm_dd_bytes(&bytes[..10])
         && matches!(bytes[10], b'T' | b't' | b' ')
+        && is_hh_mm_ss_bytes(&bytes[11..19])
     {
-        let mut s = candidate.to_owned();
-        if s.as_bytes()[10] != b'T' {
-            s.replace_range(10..11, "T");
+        let mut tail = &bytes[19..];
+        // Optional fractional seconds `.<digits>`
+        if tail.first() == Some(&b'.') {
+            let frac_len = tail[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if frac_len == 0 {
+                return candidate.to_owned();
+            }
+            tail = &tail[1 + frac_len..];
         }
-        let has_tz =
-            s.ends_with('Z') || s.ends_with('z') || s[11..].contains('+') || s[11..].contains('-');
-        if !has_tz {
-            s.push('Z');
-        } else if s.ends_with('z') {
-            s.pop();
-            s.push('Z');
+        let valid_tz = tail.is_empty() || matches!(tail, [b'Z' | b'z']) || is_tz_offset_bytes(tail);
+        if valid_tz {
+            let mut s = candidate.to_owned();
+            if s.as_bytes()[10] != b'T' {
+                s.replace_range(10..11, "T");
+            }
+            if tail.is_empty() {
+                s.push('Z');
+            } else if tail == [b'z'] {
+                s.pop();
+                s.push('Z');
+            }
+            return s;
         }
-        return s;
     }
     if is_yyyy_mm_dd_bytes(date_label.trim().as_bytes()) {
         return format!("{}T00:00:00Z", date_label.trim());
@@ -58,6 +69,39 @@ fn is_yyyy_mm_dd_bytes(b: &[u8]) -> bool {
         && b[0..4].iter().all(u8::is_ascii_digit)
         && b[5..7].iter().all(u8::is_ascii_digit)
         && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_hh_mm_ss_bytes(b: &[u8]) -> bool {
+    if b.len() != 8
+        || b[2] != b':'
+        || b[5] != b':'
+        || !b[0..2].iter().all(u8::is_ascii_digit)
+        || !b[3..5].iter().all(u8::is_ascii_digit)
+        || !b[6..8].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let hh = (b[0] - b'0') * 10 + (b[1] - b'0');
+    let mm = (b[3] - b'0') * 10 + (b[4] - b'0');
+    let ss = (b[6] - b'0') * 10 + (b[7] - b'0');
+    hh <= 23 && mm <= 59 && ss <= 60
+}
+
+fn is_tz_offset_bytes(b: &[u8]) -> bool {
+    if !matches!(b.first(), Some(b'+' | b'-')) {
+        return false;
+    }
+    let rest = &b[1..];
+    match rest.len() {
+        2 => rest.iter().all(u8::is_ascii_digit),
+        4 => rest.iter().all(u8::is_ascii_digit),
+        5 => {
+            rest[2] == b':'
+                && rest[0..2].iter().all(u8::is_ascii_digit)
+                && rest[3..5].iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
 }
 
 /// Escape one field per RFC 4180 (quoting fields containing `,`, `"`, `\r`, or
@@ -229,7 +273,11 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
             st.valid_px.to_string(),
             st.scl_masked_px.to_string(),
             st.nodata_px.to_string(),
-            format!("{:.3}", st.area_m2),
+            if st.area_m2.is_finite() {
+                format!("{:.3}", st.area_m2)
+            } else {
+                String::new()
+            },
             weighting.to_owned(),
             if st.quantiles_approx { "true" } else { "false" }.to_owned(),
             fmt_opt_f64(st.mean),
@@ -309,11 +357,25 @@ mod tests {
     }
 
     #[test]
-    fn normalize_iso8601_utc_handles_multibyte_utf8_without_panicking() {
+    fn normalize_iso8601_utc_handles_multibyte_utf8_and_non_time_suffixes() {
         // 1 ASCII byte + 12 two-byte Latin characters (25 UTF-8 bytes; byte index 10
         // lands inside a multi-byte character).
         let label = "a\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}\u{00E9}";
         assert!(!label.is_char_boundary(10));
         assert_eq!(normalize_iso8601_utc(label, label), label);
+
+        // Space-separated timestamps normalize, while non-time labels remain intact.
+        assert_eq!(
+            normalize_iso8601_utc("2025-07-14 10:20:30", "2025-07-14"),
+            "2025-07-14T10:20:30Z"
+        );
+        assert_eq!(
+            normalize_iso8601_utc("2025-07-14 sentinel2", "2025-07-14 sentinel2"),
+            "2025-07-14 sentinel2"
+        );
+        assert_eq!(
+            normalize_iso8601_utc("2025-07-14 North-Plot", "2025-07-14 North-Plot"),
+            "2025-07-14 North-Plot"
+        );
     }
 }

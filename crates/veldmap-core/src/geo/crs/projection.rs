@@ -179,6 +179,30 @@ impl Projection {
         (!proj4.is_geographic()).then(|| Self::Proj4(Arc::new(proj4)))
     }
 
+    /// Standard GeoTIFF-compatible projected EPSG code (`<= u16::MAX`), never
+    /// returning regional pseudo-EPSG codes `> u16::MAX` (such as MSK-61).
+    pub fn standard_epsg(&self) -> Option<u16> {
+        match self {
+            Self::WebMercator => Some(3857),
+            Self::Transverse { system, .. } => system.standard_epsg(),
+            Self::Proj4(proj) => proj.epsg(),
+        }
+    }
+
+    /// Optional WKT1/WKT2 CRS string retained from a `.prj` sidecar or
+    /// synthesized for user-defined Transverse Mercator projections (including
+    /// MSK-61).
+    pub fn wkt(&self) -> Option<String> {
+        match self {
+            Self::WebMercator => None,
+            Self::Transverse { system, name } => system
+                .standard_epsg()
+                .is_none()
+                .then(|| system.to_wkt1(name.as_deref())),
+            Self::Proj4(proj) => proj.wkt().map(str::to_owned),
+        }
+    }
+
     /// Convert WGS84 `(lat_deg, lon_deg)` to projected `(easting, northing)`
     /// in the projection's native linear units.
     pub fn from_geodetic(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
@@ -431,6 +455,99 @@ impl System {
         } else {
             1.0
         }
+    }
+
+    /// Return the standard GeoTIFF-compatible EPSG code (`<= u16::MAX`) for
+    /// this Transverse Mercator system if it matches WGS84 UTM North/South
+    /// (`32601..=32760`) or Pulkovo 1942 Gauss-Kruger (`28402..=28432`).
+    ///
+    /// Regional pseudo-EPSG codes `> u16::MAX` (such as MSK-61 `6336101..=6336103`)
+    /// intentionally return `None` so GeoTIFF export writes user-defined TM
+    /// GeoKeys (`ProjectedCSTypeGeoKey = 32767`) plus a `.prj` WKT sidecar.
+    pub fn standard_epsg(&self) -> Option<u16> {
+        if self.datum.is_wgs84()
+            && self.origin_lat_deg == 0.0
+            && (self.scale - 0.9996).abs() < 1e-12
+            && (self.false_easting_m - UTM_FALSE_EASTING).abs() < 1e-6
+            && (self.safe_unit_to_metres() - 1.0).abs() < 1e-12
+        {
+            let zone_f = (self.central_meridian_deg + 183.0) / 6.0;
+            let zone = zone_f.round() as u32;
+            if UTM_ZONES.contains(&zone) && (zone_f - f64::from(zone)).abs() < 1e-9 {
+                if self.false_northing_m == 0.0 {
+                    return u16::try_from(UTM_NORTH_EPSG_BASE + zone).ok();
+                }
+                if (self.false_northing_m - UTM_FALSE_NORTHING_SOUTH).abs() < 1e-6 {
+                    return u16::try_from(UTM_SOUTH_EPSG_BASE + zone).ok();
+                }
+            }
+        }
+        if self.datum == PULKOVO_1942
+            && self.origin_lat_deg == 0.0
+            && (self.scale - 1.0).abs() < 1e-12
+            && (self.safe_unit_to_metres() - 1.0).abs() < 1e-12
+        {
+            let zone_f = (self.central_meridian_deg + 3.0) / 6.0;
+            let zone = zone_f.round() as u32;
+            if GK_PULKOVO_ZONES.contains(&zone)
+                && (zone_f - f64::from(zone)).abs() < 1e-9
+                && (self.false_easting_m - (f64::from(zone) * 1_000_000.0 + 500_000.0)).abs() < 1e-3
+                && self.false_northing_m.abs() < 1e-3
+            {
+                return u16::try_from(GK_PULKOVO_EPSG_BASE + zone).ok();
+            }
+        }
+        None
+    }
+
+    /// Format this Transverse Mercator system as standard OGC WKT1 (`PROJCS[...]`)
+    /// for `.prj` sidecars alongside user-defined GeoTIFF TM GeoKeys (e.g.,
+    /// MSK-61 or custom local Transverse Mercator grids).
+    pub fn to_wkt1(&self, custom_name: Option<&str>) -> String {
+        let name = custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.label());
+        let unit_m = self.safe_unit_to_metres();
+        let fe_units = self.false_easting_m / unit_m;
+        let fn_units = self.false_northing_m / unit_m;
+        let a = self.datum.ellipsoid.semi_major_m;
+        let inv_f = if self.datum.ellipsoid.flattening > 0.0 {
+            1.0 / self.datum.ellipsoid.flattening
+        } else {
+            0.0
+        };
+        let (geog_name, datum_name, sph_name) = if self.datum.is_wgs84() {
+            ("WGS 84", "WGS_1984", "WGS 84")
+        } else if self.datum == PULKOVO_1942 {
+            ("Pulkovo 1942", "Pulkovo_1942", "Krassowsky 1940")
+        } else {
+            ("User Geographic", "User_Datum", "User_Ellipsoid")
+        };
+        let tw = self.datum.to_towgs84();
+        let towgs = if self.datum.is_wgs84() {
+            String::new()
+        } else {
+            format!(
+                ",TOWGS84[{},{},{},{},{},{},{}]",
+                tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6]
+            )
+        };
+        let (unit_name, unit_auth) = if (unit_m - 1.0).abs() < 1e-12 {
+            ("metre", r#",AUTHORITY["EPSG","9001"]"#)
+        } else if (unit_m - super::datum::LinearUnit::InternationalFoot.to_metres()).abs() < 1e-12 {
+            ("foot", r#",AUTHORITY["EPSG","9002"]"#)
+        } else if (unit_m - super::datum::LinearUnit::UsSurveyFoot.to_metres()).abs() < 1e-12 {
+            ("US survey foot", r#",AUTHORITY["EPSG","9003"]"#)
+        } else {
+            ("user_unit", "")
+        };
+        let clean_name = name.replace('"', "'");
+        format!(
+            r#"PROJCS["{clean_name}",GEOGCS["{geog_name}",DATUM["{datum_name}",SPHEROID["{sph_name}",{a},{inv_f}]{towgs}],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",{}],PARAMETER["central_meridian",{}],PARAMETER["scale_factor",{}],PARAMETER["false_easting",{fe_units}],PARAMETER["false_northing",{fn_units}],UNIT["{unit_name}",{unit_m}{unit_auth}]]"#,
+            self.origin_lat_deg, self.central_meridian_deg, self.scale,
+        )
     }
 
     /// Human-readable description of this Transverse Mercator system.

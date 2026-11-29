@@ -93,6 +93,7 @@ pub(super) fn schedule_asset_rungs(
                         asset.source(),
                         asset.remote_range(),
                         asset.fingerprint_hex(),
+                        asset.nodata_override(),
                         runtime,
                     ) {
                         break;
@@ -118,6 +119,7 @@ pub(super) fn schedule_asset_rungs(
                         source: Arc::clone(asset.source()),
                         meta: asset.meta().clone(),
                         fingerprint_hex: asset.fingerprint_hex().to_owned(),
+                        nodata_override: asset.nodata_override(),
                         runtime: Arc::clone(runtime),
                     });
                 }

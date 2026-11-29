@@ -10,15 +10,14 @@ use std::sync::Arc;
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::io::{BufferedByteReader, ByteSource};
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{
-    BandKey, PixelFormat, SourceFingerprint, SourceId, TileStreamSpec, level_count,
-};
+use veldmap_core::tile::{PixelFormat, SourceFingerprint, SourceId, TileStreamSpec, level_count};
 
 use crate::image_codec::{build_normalized_png_decoder, build_png_decoder, png_u8_to_rgba8};
 use crate::pipeline::{
     BandInfo, BandSample, Cascade, DISPLAY_STREAM_SPEC, DecodeContext, GeoPlacement, LevelPlan,
     PixelLayout, RasterDescription, RasterSource, SampleType, ServeMode, TileEmit,
-    bleed_display_emit, cascade_bytes, check_max_source_side, expand_u8_into_rgba,
+    apply_rgba8_collar_nodata, bleed_display_emit, cascade_bytes, check_max_source_side,
+    expand_u8_into_rgba,
 };
 use crate::{RasterError, map_std_io_error};
 
@@ -163,7 +162,7 @@ impl RasterSource for PngSource {
         ctx: &DecodeContext<'_>,
         emit: TileEmit<'_>,
     ) -> Result<(), RasterError> {
-        if spec != DISPLAY_STREAM_SPEC {
+        if !spec.same_stream(DISPLAY_STREAM_SPEC) {
             return Err(RasterError::Decode(format!(
                 "PngSource only supports Display RGBA8 stream, not {spec:?}"
             )));
@@ -210,8 +209,9 @@ impl RasterSource for PngSource {
                 return Err(RasterError::Cancelled);
             }
             buf.truncate(out.buffer_size());
-            let rgba =
+            let mut rgba =
                 png_u8_to_rgba8(out.color_type, buf, (w as usize).saturating_mul(h as usize));
+            apply_rgba8_collar_nodata(&mut rgba, ctx.nodata_override);
             cascade.push_rows(&rgba, h, &mut bled_emit)?;
             return cascade.finish(&mut bled_emit);
         }
@@ -231,6 +231,7 @@ impl RasterSource for PngSource {
                 return Err(RasterError::Cancelled);
             }
             expand_u8_into_rgba(row.data(), layout, w as usize, &mut row_rgba);
+            apply_rgba8_collar_nodata(&mut row_rgba, ctx.nodata_override);
             cascade.push_rows(&row_rgba, 1, &mut bled_emit)?;
             row_idx = row_idx.saturating_add(1);
         }
@@ -239,14 +240,12 @@ impl RasterSource for PngSource {
 
     fn sample_band(
         &self,
-        band: BandKey,
-        format: PixelFormat,
+        spec: TileStreamSpec,
         px: u32,
         py: u32,
         ctx: &DecodeContext<'_>,
     ) -> Result<BandSample, RasterError> {
-        if band != BandKey::Display
-            || format != PixelFormat::Rgba8UnormSrgb
+        if !spec.same_stream(DISPLAY_STREAM_SPEC)
             || px >= self.description.width
             || py >= self.description.height
         {
@@ -293,7 +292,8 @@ impl RasterSource for PngSource {
                 let Some(px_bytes) = row_rgba.get(idx..idx + 4) else {
                     return Ok(BandSample::Unavailable);
                 };
-                let color = [px_bytes[0], px_bytes[1], px_bytes[2], px_bytes[3]];
+                let mut color = [px_bytes[0], px_bytes[1], px_bytes[2], px_bytes[3]];
+                apply_rgba8_collar_nodata(&mut color, ctx.nodata_override);
                 return Ok(if color[3] > 0 {
                     BandSample::Rgba(color)
                 } else {

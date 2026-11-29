@@ -184,8 +184,8 @@ fn insert_aligned_blocks(ranges: &[ByteRange], block_size: u64, blocks: &mut Has
     }
 }
 
-/// Exact aligned-block byte footprint of `ranges` under a fixed `block_size`
-/// (e.g. `veldmap_net::RANGE_BLOCK_SIZE = 64 KiB`), matching
+/// Conservative aligned-block byte footprint upper bound of `ranges` under a
+/// fixed `block_size` (e.g. `veldmap_net::RANGE_BLOCK_SIZE = 64 KiB`), bounding
 /// `HttpRangeSource::prefetch_ranges_async` budget accounting.
 pub fn aligned_block_footprint_bytes(ranges: &[ByteRange], block_size: usize) -> usize {
     let blk = (block_size as u64).max(1);
@@ -220,17 +220,26 @@ pub fn batch_region_chunk_plans(
         let mut end = start + 1;
         while end < plans.len() {
             let mut probe = Vec::new();
+            let mut exceeded = false;
             for r in &plans[end].byte_ranges {
                 if r.len == 0 {
                     continue;
                 }
                 let first = r.offset / blk;
                 let last = r.offset.saturating_add(r.len - 1) / blk;
+                let span_blocks = last.saturating_sub(first).saturating_add(1);
+                if span_blocks > max_blocks as u64 {
+                    exceeded = true;
+                    break;
+                }
                 for b in first..=last {
                     if !batch_blocks.contains(&b) {
                         probe.push(b);
                     }
                 }
+            }
+            if exceeded {
+                break;
             }
             probe.sort_unstable();
             probe.dedup();

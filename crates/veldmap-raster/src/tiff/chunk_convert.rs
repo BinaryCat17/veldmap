@@ -262,6 +262,47 @@ pub(super) fn convert_categorical_chunk(
     }
 }
 
+/// Convert a decoded raw chunk directly into native `u16` categorical class IDs
+/// without allocating an intermediate byte buffer.
+pub(super) fn convert_categorical_chunk_to_u16(
+    data: &[u8],
+    ifd: &CachedIfd,
+    band: usize,
+    pixels: usize,
+) -> Result<Vec<u16>, RasterError> {
+    if let Some(params) = ifd.ycbcr_band_params(band) {
+        let mut out: Vec<u16> = data
+            .chunks_exact(3)
+            .take(pixels)
+            .map(|px| u16::from(params.convert_u8_pixel_to_rgb(px[0], px[1], px[2])[band]))
+            .collect();
+        out.resize(pixels, 0);
+        return Ok(out);
+    }
+
+    let (stride, ch_offset) = ifd.band_stride_offset(band);
+    match ifd.sample_type {
+        SampleType::U8 => {
+            let mut out = Vec::with_capacity(pixels);
+            for px in 0..pixels {
+                out.push(u16::from(data[px * stride + ch_offset]));
+            }
+            Ok(out)
+        }
+        SampleType::U16 => {
+            let mut out = Vec::with_capacity(pixels);
+            for px in 0..pixels {
+                let off = (px * stride + ch_offset) * 2;
+                out.push(u16::from_ne_bytes([data[off], data[off + 1]]));
+            }
+            Ok(out)
+        }
+        st => Err(RasterError::Decode(format!(
+            "categorical u16 region decode is incompatible with source sample type {st:?}"
+        ))),
+    }
+}
+
 pub(super) fn palette_alpha_mode<'a>(
     ifd: &CachedIfd,
     alpha_plane: Option<&'a [u8]>,

@@ -348,11 +348,17 @@ fn per_band_embedded_scale_offset_precedence_and_nodata_propagation() {
         budget_tracker: &budget_tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
 
     let s0_nodata = opened
         .source
-        .sample_band(BandKey::Index(0), PixelFormat::R32Float, 0, 0, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+            0,
+            0,
+            &ctx,
+        )
         .expect("sample b0 nodata");
     assert_eq!(
         s0_nodata,
@@ -361,7 +367,12 @@ fn per_band_embedded_scale_offset_precedence_and_nodata_propagation() {
     );
     let s0_zero = opened
         .source
-        .sample_band(BandKey::Index(0), PixelFormat::R32Float, 1, 0, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+            1,
+            0,
+            &ctx,
+        )
         .expect("sample b0 zero");
     assert_eq!(
         s0_zero,
@@ -373,7 +384,12 @@ fn per_band_embedded_scale_offset_precedence_and_nodata_propagation() {
 
     let s1_nodata = opened
         .source
-        .sample_band(BandKey::Index(1), PixelFormat::R32Float, 1, 0, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(1), PixelFormat::R32Float),
+            1,
+            0,
+            &ctx,
+        )
         .expect("sample b1 nodata");
     assert_eq!(
         s1_nodata,
@@ -382,7 +398,12 @@ fn per_band_embedded_scale_offset_precedence_and_nodata_propagation() {
     );
     let s1_valid = opened
         .source
-        .sample_band(BandKey::Index(1), PixelFormat::R32Float, 2, 0, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(1), PixelFormat::R32Float),
+            2,
+            0,
+            &ctx,
+        )
         .expect("sample b1 valid");
     match s1_valid {
         BandSample::Scalar { raw, physical } => {
@@ -506,11 +527,17 @@ fn uniform_external_display_nodata_reaches_display_without_polluting_extra_bands
         budget_tracker: &budget_tracker,
         budget: &budget,
         cancel: &cancel,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
     };
     // Band 3 (NIR) with value 0 must remain valid scalar 0.0, not nodata.
     let s3 = opened
         .source
-        .sample_band(BandKey::Index(3), PixelFormat::R32Float, 0, 0, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Index(3), PixelFormat::R32Float),
+            0,
+            0,
+            &ctx,
+        )
         .expect("sample nir");
     assert!(
         matches!(s3, BandSample::Scalar { raw, .. } if raw == 0.0),
@@ -519,7 +546,12 @@ fn uniform_external_display_nodata_reaches_display_without_polluting_extra_bands
     // Display decode treats [0, 0, 0] as transparent nodata.
     let rgba = opened
         .source
-        .sample_band(BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0, 0, &ctx)
+        .sample_band(
+            veldmap_raster::stream_spec_for_band(BandKey::Display, PixelFormat::Rgba8UnormSrgb),
+            0,
+            0,
+            &ctx,
+        )
         .expect("sample display");
     assert_eq!(rgba, BandSample::Nodata);
 }

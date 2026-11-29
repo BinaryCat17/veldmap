@@ -91,6 +91,51 @@ fn corners_within_singleton_limits(
 }
 
 impl TieGrid {
+    /// Recover an exact pixel-space geographic affine `[a0, a1, a2, a3, a4, a5]`
+    /// (`lon = a0*i + a1*j + a2`, `lat = a3*i + a4*j + a5`) from a `2 × 2`
+    /// non-dense tie grid when its four corners form an affine parallelogram.
+    pub fn recover_pixel_affine(&self, width: u32, height: u32) -> Option<[f64; 6]> {
+        if self.is_dense() || width == 0 || height == 0 || self.nodes.len() != 4 {
+            return None;
+        }
+        let fx0 = self.xs[0];
+        let fx1 = self.xs[1];
+        let fy0 = self.ys[0];
+        let fy1 = self.ys[1];
+        let dfx = fx1 - fx0;
+        let dfy = fy1 - fy0;
+        if dfx.abs() < 1e-12 || dfy.abs() < 1e-12 {
+            return None;
+        }
+        let (lat00, lon00) = self.nodes[0];
+        let (lat10, lon10) = self.nodes[1];
+        let (lat01, lon01) = self.nodes[2];
+        let (lat11, lon11) = self.nodes[3];
+        // Parallelogram check: n00 + n11 == n10 + n01 within 1e-6 deg.
+        if ((lat00 + lat11) - (lat10 + lat01)).abs() > 1e-6
+            || ((lon00 + lon11) - (lon10 + lon01)).abs() > 1e-6
+        {
+            return None;
+        }
+        let dlon_dfx = (lon10 - lon00) / dfx;
+        let dlon_dfy = (lon01 - lon00) / dfy;
+        let dlat_dfx = (lat10 - lat00) / dfx;
+        let dlat_dfy = (lat01 - lat00) / dfy;
+        let lon0 = lon00 - dlon_dfx * fx0 - dlon_dfy * fy0;
+        let lat0 = lat00 - dlat_dfx * fx0 - dlat_dfy * fy0;
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let affine = [
+            dlon_dfx / w,
+            dlon_dfy / h,
+            lon0,
+            dlat_dfx / w,
+            dlat_dfy / h,
+            lat0,
+        ];
+        affine.iter().all(|v| v.is_finite()).then_some(affine)
+    }
+
     /// Assemble a rectangular tie-point grid from `ties`.
     ///
     /// Returns `None` if the points do not form a complete `>= 2 x 2` lattice,

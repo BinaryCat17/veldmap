@@ -183,3 +183,40 @@ fn upload_batch_report_isolates_stream_keys_and_tile_format_bytes() {
     cache.set_max_bytes(256 * 1024 * 1024);
     assert_eq!(cache.max_bytes(), 256 * 1024 * 1024);
 }
+
+#[test]
+fn clear_stream_spec_prunes_superseded_decode_rev_roots_and_keeps_new_rev() {
+    use veldmap_core::tile::{NodataOverride, StreamKey, TileScheme, TileStreamSpec};
+
+    let mut pending = PendingUploads::new();
+    let tx = pending.sender().expect("sender");
+    let src = SourceId::from_stable_key("nodata-rev-test");
+    let old_spec = TileStreamSpec::new(BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0, 0);
+    let new_spec = old_spec.with_nodata_override(NodataOverride::Value(0.0));
+    assert_ne!(old_spec.decode_rev, new_spec.decode_rev);
+
+    // Pin the stream key so root tiles would normally survive ordinary eviction.
+    pending.set_pinned_root_streams(&[StreamKey::display(src)]);
+
+    let scheme = TileScheme::RasterPyramid { max_level: 2 };
+    let old_root = TileKey::from_stream(src, old_spec, scheme, 0, 0, 0);
+    let old_child = TileKey::from_stream(src, old_spec, scheme, 1, 0, 0);
+    let new_root = TileKey::from_stream(src, new_spec, scheme, 0, 0, 0);
+
+    tx.send((old_root, tile_1x1())).expect("enqueue old root");
+    tx.send((old_child, tile_1x1())).expect("enqueue old child");
+    tx.send((new_root, tile_1x1())).expect("enqueue new root");
+    assert_eq!(pending.count_for_source(src), 3);
+
+    pending.clear_stream_spec(src, old_spec);
+    assert!(!pending.contains(&old_root), "old-rev root must be pruned");
+    assert!(
+        !pending.contains(&old_child),
+        "old-rev child must be pruned"
+    );
+    assert!(
+        pending.contains(&new_root),
+        "new-rev root must remain queued"
+    );
+    assert_eq!(pending.count_for_source(src), 1);
+}
