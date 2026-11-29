@@ -83,31 +83,41 @@ impl TimelineLayerData {
             build_band_math_summary(style, width, height, ready_bm, self.has_any_scl_source())
         });
 
-        let (scientific, categorical, nodata_override, source_nodata) = if band_math.is_none() {
-            match self.any_ready_content() {
-                Some(TimelineEpochContent::Single { asset, style }) => {
-                    let (sci, cat) = build_scientific_categorical_summaries(asset, style);
-                    let desc = asset.source().description();
-                    let src_nd = desc
-                        .band_info(asset.meta().spec.band)
-                        .and_then(|b| b.nodata)
-                        .or_else(|| desc.bands.first().and_then(|b| b.nodata));
-                    (sci, cat, asset.nodata_override(), src_nd)
+        let (scientific, categorical, is_display, nodata_override, source_nodata) =
+            if band_math.is_none() {
+                match self.any_ready_content() {
+                    Some(TimelineEpochContent::Single { asset, style }) => {
+                        let (sci, cat) = build_scientific_categorical_summaries(asset, style);
+                        let is_display = asset.meta().spec.format
+                            == veldmap_core::tile::PixelFormat::Rgba8UnormSrgb;
+                        let desc = asset.source().description();
+                        let src_nd = desc
+                            .band_info(asset.meta().spec.band)
+                            .and_then(|b| b.nodata)
+                            .or_else(|| desc.bands.first().and_then(|b| b.nodata));
+                        (sci, cat, is_display, asset.nodata_override(), src_nd)
+                    }
+                    _ => (
+                        None,
+                        None,
+                        false,
+                        self.single_style
+                            .as_ref()
+                            .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
+                                s.nodata_override
+                            }),
+                        None,
+                    ),
                 }
-                _ => (
+            } else {
+                (
                     None,
                     None,
-                    self.single_style
-                        .as_ref()
-                        .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
-                            s.nodata_override
-                        }),
+                    false,
+                    veldmap_core::tile::NodataOverride::Source,
                     None,
-                ),
-            }
-        } else {
-            (None, None, veldmap_core::tile::NodataOverride::Source, None)
-        };
+                )
+            };
 
         TimelineSummary {
             width: dims.map(|(w, _)| w),
@@ -127,6 +137,7 @@ impl TimelineLayerData {
             band_math,
             scientific,
             categorical,
+            is_display,
             nodata_override,
             source_nodata,
         }

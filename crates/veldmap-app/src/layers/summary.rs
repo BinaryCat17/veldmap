@@ -1,5 +1,5 @@
 //! Read-only UI and HUD projections (`LayerSummary`, `ScientificSummary`,
-//! `CategoricalSummary`, `ColorbarInfo`) derived from
+//! `CategoricalSummary`, `ReliefSummary`, `ColorbarInfo`) derived from
 //! [`super::layer::OverlayLayer`].
 
 use std::path::{Path, PathBuf};
@@ -62,8 +62,16 @@ pub(crate) struct ReliefSummary {
     pub(crate) slope_max_deg: f32,
     pub(crate) colormap: ColormapId,
     pub(crate) invert_colormap: bool,
+    pub(crate) scale: f64,
+    pub(crate) offset: f64,
     pub(crate) vertical_label: Option<String>,
     pub(crate) gutter_fallback: bool,
+}
+
+impl ReliefSummary {
+    pub(crate) fn has_affine_scaling(&self) -> bool {
+        is_non_identity_affine(self.scale, self.offset)
+    }
 }
 
 /// Read-only `SingleRaster`-specific summary fields inside [`LayerSummaryKind`].
@@ -83,6 +91,9 @@ pub(crate) struct SingleRasterSummary {
     pub(crate) scientific: Option<ScientificSummary>,
     pub(crate) categorical: Option<CategoricalSummary>,
     pub(crate) relief: Option<ReliefSummary>,
+    /// Embedded GeoTIFF vertical datum/unit label (populated only when
+    /// vertical GeoKeys `4096`–`4099` are present on the source).
+    pub(crate) vertical_geokey_label: Option<String>,
 }
 
 /// Tagged kind-specific UI projection embedded in [`LayerSummary`].
@@ -262,6 +273,7 @@ fn single_raster_summary_fields(
     let (scientific, categorical) = build_scientific_categorical_summaries(asset, style);
     let relief = (active_spec.format == PixelFormat::R32Float && style.is_relief()).then(|| {
         let r = style.relief();
+        let (scale, offset) = asset.band_scale_offset();
         ReliefSummary {
             mode: r.mode(),
             blend_mode: r.blend_mode(),
@@ -271,10 +283,15 @@ fn single_raster_summary_fields(
             slope_max_deg: r.slope_max_deg(),
             colormap: r.colormap(),
             invert_colormap: r.invert_colormap(),
+            scale,
+            offset,
             vertical_label: asset.vertical_label(),
             gutter_fallback: active_spec.gutter == 0,
         }
     });
+    let vertical_geokey_label = (desc.vertical_datum.is_some() || desc.vertical_units.is_some())
+        .then(|| asset.vertical_label())
+        .flatten();
     LayerKindSummaryFields {
         is_remote: asset.is_remote(),
         remote_url: asset.remote_url().map(str::to_owned),
@@ -308,6 +325,7 @@ fn single_raster_summary_fields(
             scientific,
             categorical,
             relief,
+            vertical_geokey_label,
         }),
     }
 }

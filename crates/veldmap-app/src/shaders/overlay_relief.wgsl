@@ -128,8 +128,8 @@ fn load_texel_finite(tex: texture_2d<f32>, coord: vec2<i32>, max_coord: vec2<i32
 
 /// Evaluate raw finite-difference derivative along one axis using `±0.5`-texel
 /// bilinear samples (exact central difference at pixel centers and bit-identical
-/// across `gutter = 1` tile seams), with clean one-sided fallback at `NaN` and
-/// outer raster boundaries.
+/// across `gutter = 1` tile seams), with clean one-sided fallback at `NaN`,
+/// `gutter = 0` tile borders, and outer raster boundaries.
 fn axis_derivative_raw(
     tex: texture_2d<f32>,
     uv: vec2<f32>,
@@ -137,13 +137,25 @@ fn axis_derivative_raw(
     center_sample: vec2<f32>,
     center_coord: vec2<i32>,
     axis_step: vec2<i32>,
+    axis_coord_px: f32,
+    axis_dim: f32,
     max_coord: vec2<i32>,
 ) -> f32 {
+    // Reject bilinear taps that step past the outermost texel centers along the
+    // active axis (`0.5..=axis_dim - 0.5`) so `sample_bilinear_r32f` clamping
+    // never halves or flattens slopes along `gutter = 0` tile edges, while a
+    // `1e-4`-texel slack keeps `gutter = 1` interior seams bit-identical.
+    let lo_ok = 0.5 - 1e-4;
+    let hi_ok = axis_dim - 0.5 + 1e-4;
+    let neg_in_bounds = (axis_coord_px - 0.5) >= lo_ok && (axis_coord_px - 0.5) <= hi_ok;
+    let pos_in_bounds = (axis_coord_px + 0.5) >= lo_ok && (axis_coord_px + 0.5) <= hi_ok;
+    let center_in_bounds = axis_coord_px >= lo_ok && axis_coord_px <= hi_ok;
+
     let neg = sample_bilinear_r32f(tex, uv - delta_uv, 0);
     let pos = sample_bilinear_r32f(tex, uv + delta_uv, 0);
-    let neg_pure = neg.y >= 0.999 && is_finite_f32(neg.x);
-    let pos_pure = pos.y >= 0.999 && is_finite_f32(pos.x);
-    let center_pure = center_sample.y >= 0.999 && is_finite_f32(center_sample.x);
+    let neg_pure = neg_in_bounds && neg.y >= 0.999 && is_finite_f32(neg.x);
+    let pos_pure = pos_in_bounds && pos.y >= 0.999 && is_finite_f32(pos.x);
+    let center_pure = center_in_bounds && center_sample.y >= 0.999 && is_finite_f32(center_sample.x);
 
     if neg_pure && pos_pure {
         return pos.x - neg.x;
@@ -156,7 +168,7 @@ fn axis_derivative_raw(
     }
 
     // Integer texel one-sided fallback for outer half-pixel border slivers where
-    // a NaN halo sits immediately next to the first valid pixel.
+    // a NaN halo or `gutter = 0` edge sits immediately next to the first valid pixel.
     let tc = load_texel_finite(tex, center_coord, max_coord);
     let tl = load_texel_finite(tex, center_coord - axis_step, max_coord);
     let tr = load_texel_finite(tex, center_coord + axis_step, max_coord);
@@ -198,11 +210,16 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
     let max_coord = max(dims_i - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let dims = max(vec2<f32>(dims_i), vec2<f32>(1.0));
     let half_step = vec2<f32>(0.5) / dims;
-    let center_coord = clamp(
-        vec2<i32>(floor(clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0)) * dims)),
-        vec2<i32>(0, 0),
-        max_coord,
-    );
+    let clamped_uv = clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let coord_px = clamped_uv * dims;
+    // Clamp `center_coord` to the valid interior texel span of `tile.uv_rect`
+    // so exact right/bottom boundaries (`in.uv == 1.0`) never land on the
+    // outer `NaN` gutter ring during integer one-sided fallback.
+    let rect_lo = vec2<i32>(floor(clamp(tile.uv_rect.xy, vec2<f32>(0.0), vec2<f32>(1.0)) * dims + vec2<f32>(1e-4)));
+    let rect_hi = vec2<i32>(ceil(clamp(tile.uv_rect.xy + tile.uv_rect.zw, vec2<f32>(0.0), vec2<f32>(1.0)) * dims - vec2<f32>(1e-4))) - vec2<i32>(1, 1);
+    let valid_lo = clamp(rect_lo, vec2<i32>(0, 0), max_coord);
+    let valid_hi = clamp(max(rect_hi, valid_lo), vec2<i32>(0, 0), max_coord);
+    let center_coord = clamp(vec2<i32>(floor(coord_px)), valid_lo, valid_hi);
 
     let dz_du_raw = axis_derivative_raw(
         tile_tex,
@@ -211,6 +228,8 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
         center,
         center_coord,
         vec2<i32>(1, 0),
+        coord_px.x,
+        dims.x,
         max_coord,
     );
     let dz_dv_raw = axis_derivative_raw(
@@ -220,6 +239,8 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
         center,
         center_coord,
         vec2<i32>(0, 1),
+        coord_px.y,
+        dims.y,
         max_coord,
     );
 
@@ -231,12 +252,15 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
     let raw_grad = in.tangent_x * dz_dx + in.tangent_y * dz_dy;
     let grad = raw_grad - n * dot(raw_grad, n);
     let grad_mag = length(grad);
+    if !is_finite_f32(grad_mag) {
+        discard;
+    }
 
     // Local geodetic ENU tangent basis derived directly from outward ECEF normal.
     let east_raw = vec3<f32>(-n.y, n.x, 0.0);
     let east_len_sq = dot(east_raw, east_raw);
     let has_enu = east_len_sq > 1e-12;
-    let e_east = select(vec3<f32>(0.0, 1.0, 0.0), east_raw * inverseSqrt(east_len_sq), has_enu);
+    let e_east = select(vec3<f32>(0.0, 1.0, 0.0), east_raw * inverseSqrt(max(east_len_sq, 1e-12)), has_enu);
     let e_north = normalize(cross(n, e_east));
 
     if tile.relief_mode == RELIEF_MODE_SLOPE {

@@ -420,18 +420,6 @@ impl TimelineLayerData {
         })
     }
 
-    pub(super) fn has_source_spec(
-        &self,
-        source_id: SourceId,
-        spec: veldmap_core::tile::TileStreamSpec,
-    ) -> bool {
-        self.epochs.iter().any(|e| {
-            e.ready_content().is_some_and(|c| {
-                c.any_asset(|a| a.source_id() == source_id && a.meta().spec == spec)
-            })
-        })
-    }
-
     pub(super) fn has_remote_source(&self, source_id: SourceId) -> bool {
         self.epochs.iter().any(|epoch| {
             epoch.ready_content().is_some_and(|c| {

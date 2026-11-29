@@ -222,6 +222,7 @@ impl ResolvedProbe<'_> {
                     style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl;
                 ProbeKey::Single {
                     source: asset.source_id(),
+                    relaid: asset.geo().relaid(),
                     band: spec.band,
                     format: spec.format,
                     decode_rev: spec.decode_rev,

@@ -267,7 +267,10 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
                 "mode": "future_multidirectional",
                 "blend_mode": "future_soft_light",
                 "colormap": "future_hypsometric",
-                "sun_azimuth_deg": 180.0
+                "sun_azimuth_deg": 999.0,
+                "sun_altitude_deg": -20.0,
+                "z_factor": -5.0,
+                "slope_max_deg": 500.0
               }
             }
           }]
@@ -289,7 +292,10 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
     assert_eq!(rel.mode, None);
     assert_eq!(rel.blend_mode, None);
     assert_eq!(rel.colormap, None);
-    assert_eq!(rel.sun_azimuth_deg, Some(180.0));
+    assert_eq!(rel.sun_azimuth_deg, Some(360.0));
+    assert_eq!(rel.sun_altitude_deg, Some(0.0));
+    assert_eq!(rel.z_factor, Some(crate::terrain::MIN_Z_FACTOR));
+    assert_eq!(rel.slope_max_deg, Some(crate::terrain::MAX_SLOPE_MAX_DEG));
 }
 
 #[test]

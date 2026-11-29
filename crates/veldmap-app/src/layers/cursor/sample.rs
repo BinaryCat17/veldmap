@@ -14,7 +14,7 @@ use veldmap_core::tile::{NodataOverride, PixelFormat, TileStreamSpec, sample_ter
 use veldmap_net::HttpRangeSource;
 use veldmap_raster::{
     BandSample, ChunkCachePolicy, DecodeJob, DecodeJobKey, PixelRect, RasterSource,
-    RegionChunkValues,
+    RegionChunkValues, SampleType,
 };
 
 use crate::band_math::BandMathFormula;
@@ -344,11 +344,64 @@ fn outcome_to_diff_sample(o: EvalPixelOutcome) -> DiffEpochSample {
     }
 }
 
-/// Read the `3×3` physical elevation neighborhood around `(px, py)` from a
-/// local raster using `plan_region_chunks` + `read_region_chunk` so each
-/// covered chunk is decoded at most once in native `f64` while honoring
-/// `input.nodata_override` across all 9 neighbors.
-fn sample_local_terrain_3x3(
+/// Result of sampling a `3×3` physical elevation neighborhood for analytical
+/// terrain relief cursor / Click-to-Inspect readouts.
+pub(super) enum TerrainWindowOutcome {
+    Window {
+        window: [[Option<f64>; 3]; 3],
+        has_unavailable: bool,
+    },
+    Nodata,
+    Unavailable,
+}
+
+/// Strategy supplying single-pixel band samples and `3×3` elevation windows to
+/// [`eval_layer_probe_job`] (cache-only on hover vs. batched remote fetches on
+/// Click-to-Inspect).
+pub(super) trait ProbeSampler {
+    fn sample_band(&mut self, input: &mut ProbeBandInput) -> ProbeStep<BandSample>;
+    fn sample_terrain_3x3(
+        &mut self,
+        input: &mut ProbeBandInput,
+        px: u32,
+        py: u32,
+        width: u32,
+        height: u32,
+    ) -> ProbeStep<TerrainWindowOutcome>;
+}
+
+/// Return `true` when `SharedChunkCache` (`f32` scientific / `u8|u16`
+/// categorical) preserves the source band's exact numeric precision so warm
+/// cache hits satisfy cursor & Click-to-Inspect probes without native-`f64`
+/// `RegionChunk` re-decoding. `U32`/`I32`/`F64` scientific rasters return
+/// `false` so they decode natively in `f64` via `read_region_chunk`.
+pub(super) fn is_lossless_in_chunk_cache(input: &ProbeBandInput) -> bool {
+    match input.spec.format {
+        PixelFormat::R8Uint | PixelFormat::R16Uint => true,
+        PixelFormat::R32Float => input
+            .source
+            .description()
+            .band_info(input.spec.band)
+            .is_some_and(|b| {
+                matches!(
+                    b.sample_type,
+                    SampleType::U8
+                        | SampleType::I8
+                        | SampleType::U16
+                        | SampleType::I16
+                        | SampleType::F16
+                        | SampleType::F32
+                )
+            }),
+        PixelFormat::Rgba8UnormSrgb => true,
+    }
+}
+
+/// Sample a `3×3` elevation neighborhood via `RasterSource::sample_band`,
+/// probing the center pixel first (short-circuiting on `Nodata` or
+/// `Unavailable`) and setting `has_unavailable` strictly when an in-bounds
+/// neighbor returns `BandSample::Unavailable` (never on `Nodata`).
+pub(super) fn sample_terrain_3x3_via_sample_band(
     rt: &OverlayRuntime,
     input: &ProbeBandInput,
     px: u32,
@@ -356,16 +409,89 @@ fn sample_local_terrain_3x3(
     width: u32,
     height: u32,
     cancel: &CancelToken,
-) -> ProbeStep<Option<[[Option<f64>; 3]; 3]>> {
+) -> ProbeStep<TerrainWindowOutcome> {
+    if px >= width || py >= height {
+        return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
+    }
+    let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
+    let center = match input.source.sample_band(input.spec, px, py, &ctx) {
+        Ok(BandSample::Scalar { physical, .. }) => physical,
+        Ok(BandSample::Nodata) => return ProbeStep::Ok(TerrainWindowOutcome::Nodata),
+        Ok(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
+        Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
+        Err(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
+    };
+    let mut window = [[None; 3]; 3];
+    window[1][1] = Some(center);
+    let mut has_unavailable = false;
+    for dy in -1_i32..=1 {
+        let ny = py as i64 + i64::from(dy);
+        if ny < 0 || ny >= i64::from(height) {
+            continue;
+        }
+        for dx in -1_i32..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = px as i64 + i64::from(dx);
+            if nx < 0 || nx >= i64::from(width) {
+                continue;
+            }
+            match input
+                .source
+                .sample_band(input.spec, nx as u32, ny as u32, &ctx)
+            {
+                Ok(BandSample::Scalar { physical, .. }) => {
+                    window[(dy + 1) as usize][(dx + 1) as usize] = Some(physical);
+                }
+                Ok(BandSample::Nodata) => {}
+                Ok(_) => {
+                    has_unavailable = true;
+                }
+                Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
+                Err(_) => {
+                    has_unavailable = true;
+                }
+            }
+        }
+    }
+    ProbeStep::Ok(TerrainWindowOutcome::Window {
+        window,
+        has_unavailable,
+    })
+}
+
+/// Read the `3×3` physical elevation neighborhood around `(px, py)` from a
+/// local raster while honoring `input.nodata_override` across all 9 neighbors:
+/// - Lossless `SharedChunkCache` types (`U8`/`I8`/`U16`/`I16`/`F16`/`F32`)
+///   sample directly via `sample_band` (zero per-move `Vec<f64>` allocation and
+///   enforces `MAX_CURSOR_CHUNK_BYTES`).
+/// - High-precision `U32`/`I32`/`F64` rasters decode each covered chunk at most
+///   once in native `f64` via `plan_region_chunks` + `read_region_chunk`.
+pub(super) fn sample_local_terrain_3x3(
+    rt: &OverlayRuntime,
+    input: &ProbeBandInput,
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    cancel: &CancelToken,
+) -> ProbeStep<TerrainWindowOutcome> {
+    if px >= width || py >= height {
+        return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
+    }
+    if is_lossless_in_chunk_cache(input) {
+        return sample_terrain_3x3_via_sample_band(rt, input, px, py, width, height, cancel);
+    }
     let x0 = px.saturating_sub(1);
     let y0 = py.saturating_sub(1);
     let x1 = px.saturating_add(1).min(width.saturating_sub(1));
     let y1 = py.saturating_add(1).min(height.saturating_sub(1));
-    let rect = PixelRect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    let rect = PixelRect::from_bounds(x0, y0, x1.saturating_add(1), y1.saturating_add(1));
     let plans = match input.source.plan_region_chunks(input.spec, rect) {
         Ok(plans) => plans,
         Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-        Err(_) => return ProbeStep::Ok(None),
+        Err(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
     };
     let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
     let mut window = [[None; 3]; 3];
@@ -381,10 +507,10 @@ fn sample_local_terrain_3x3(
         ) {
             Ok(chunk) => chunk,
             Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-            Err(_) => return ProbeStep::Ok(None),
+            Err(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
         };
         if !matches!(chunk.values, RegionChunkValues::ScalarF64(_)) {
-            return ProbeStep::Ok(None);
+            return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
         }
         for dy in -1_i32..=1 {
             let ny_i = py as i64 + i64::from(dy);
@@ -402,22 +528,27 @@ fn sample_local_terrain_3x3(
             }
         }
     }
-    ProbeStep::Ok(Some(window))
+    if window[1][1].is_none() {
+        ProbeStep::Ok(TerrainWindowOutcome::Nodata)
+    } else {
+        ProbeStep::Ok(TerrainWindowOutcome::Window {
+            window,
+            has_unavailable: false,
+        })
+    }
 }
 
-/// Evaluate `job` using caller-provided leaf band sampler `sample_band`,
-/// returning `None` if cancelled.
+/// Evaluate `job` using caller-provided [`ProbeSampler`], returning `None` if
+/// cancelled.
 pub(super) fn eval_layer_probe_job(
     job: LayerProbeJob,
-    rt: &OverlayRuntime,
-    cancel: &CancelToken,
-    sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
+    sampler: &mut impl ProbeSampler,
 ) -> Option<CursorReadoutValue> {
     match job {
         LayerProbeJob::Single {
             mut input,
             is_scl_palette,
-        } => match sample_band(&mut input) {
+        } => match sampler.sample_band(&mut input) {
             ProbeStep::Cancelled => None,
             ProbeStep::Ok(BandSample::Rgba(rgba)) => Some(CursorReadoutValue::Rgba(rgba)),
             ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
@@ -444,43 +575,20 @@ pub(super) fn eval_layer_probe_job(
             let Some((px, py)) = input.pixel else {
                 return Some(CursorReadoutValue::Nodata);
             };
-            let window = if !input.source.is_remote() {
-                match sample_local_terrain_3x3(rt, &input, px, py, width, height, cancel) {
+            let (window, has_unavailable) =
+                match sampler.sample_terrain_3x3(&mut input, px, py, width, height) {
                     ProbeStep::Cancelled => return None,
-                    ProbeStep::Ok(Some(win)) => win,
-                    ProbeStep::Ok(None) => return Some(CursorReadoutValue::Unavailable),
-                }
-            } else {
-                let mut win = [[None; 3]; 3];
-                let center_sample = match sample_band(&mut input) {
-                    ProbeStep::Cancelled => return None,
-                    ProbeStep::Ok(BandSample::Scalar { physical, .. }) => physical,
-                    ProbeStep::Ok(BandSample::Nodata) => return Some(CursorReadoutValue::Nodata),
-                    ProbeStep::Ok(_) => return Some(CursorReadoutValue::Unavailable),
-                };
-                win[1][1] = Some(center_sample);
-                for dy in -1_i32..=1 {
-                    for dx in -1_i32..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nx = px as i64 + i64::from(dx);
-                        let ny = py as i64 + i64::from(dy);
-                        if nx < 0 || ny < 0 || nx >= i64::from(width) || ny >= i64::from(height) {
-                            continue;
-                        }
-                        input.pixel = Some((nx as u32, ny as u32));
-                        match sample_band(&mut input) {
-                            ProbeStep::Cancelled => return None,
-                            ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
-                                win[(dy + 1) as usize][(dx + 1) as usize] = Some(physical);
-                            }
-                            ProbeStep::Ok(_) => {}
-                        }
+                    ProbeStep::Ok(TerrainWindowOutcome::Nodata) => {
+                        return Some(CursorReadoutValue::Nodata);
                     }
-                }
-                win
-            };
+                    ProbeStep::Ok(TerrainWindowOutcome::Unavailable) => {
+                        return Some(CursorReadoutValue::Unavailable);
+                    }
+                    ProbeStep::Ok(TerrainWindowOutcome::Window {
+                        window,
+                        has_unavailable,
+                    }) => (window, has_unavailable),
+                };
             let Some(sample) = sample_terrain_from_3x3(&frame, width, height, px, py, window)
             else {
                 return Some(CursorReadoutValue::Nodata);
@@ -490,6 +598,7 @@ pub(super) fn eval_layer_probe_job(
                 slope_deg: sample.slope_deg,
                 aspect_deg: sample.aspect_deg,
                 vertical_label,
+                has_unavailable,
             })
         }
         LayerProbeJob::BandMath {
@@ -503,7 +612,7 @@ pub(super) fn eval_layer_probe_job(
             let mut channels = Vec::with_capacity(bands.len());
             let mut has_unavailable = false;
             for b in &mut bands {
-                match sample_band(b) {
+                match sampler.sample_band(b) {
                     ProbeStep::Cancelled => return None,
                     ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
                         channels.push((b.label.clone(), BandChannelSample::Value(physical)));
@@ -519,7 +628,8 @@ pub(super) fn eval_layer_probe_job(
             }
             // Always sample SCL when present so the readout can display the
             // ESA SCL class name even when cloud masking is toggled off.
-            let ProbeStep::Ok((scl_class, scl_unavail)) = eval_scl_band(scl.as_mut(), sample_band)
+            let ProbeStep::Ok((scl_class, scl_unavail)) =
+                eval_scl_band(scl.as_mut(), &mut |b| sampler.sample_band(b))
             else {
                 return None;
             };
@@ -561,10 +671,14 @@ pub(super) fn eval_layer_probe_job(
             mut epoch_a,
             mut epoch_b,
         } => {
-            let ProbeStep::Ok(outcome_a) = eval_diff_epoch(&mut epoch_a, sample_band) else {
+            let ProbeStep::Ok(outcome_a) =
+                eval_diff_epoch(&mut epoch_a, &mut |b| sampler.sample_band(b))
+            else {
                 return None;
             };
-            let ProbeStep::Ok(outcome_b) = eval_diff_epoch(&mut epoch_b, sample_band) else {
+            let ProbeStep::Ok(outcome_b) =
+                eval_diff_epoch(&mut epoch_b, &mut |b| sampler.sample_band(b))
+            else {
                 return None;
             };
             let sample_a = outcome_to_diff_sample(outcome_a);
@@ -593,19 +707,39 @@ pub(super) fn eval_layer_probe_job(
     }
 }
 
-fn sample_band_cache_only(
-    rt: &OverlayRuntime,
-    input: &mut ProbeBandInput,
-    cancel: &CancelToken,
-) -> ProbeStep<BandSample> {
-    let Some((px, py)) = input.pixel else {
-        return ProbeStep::Ok(BandSample::Nodata);
-    };
-    let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
-    match input.source.sample_band(input.spec, px, py, &ctx) {
-        Ok(sample) => ProbeStep::Ok(sample),
-        Err(err) if err.is_cancelled() => ProbeStep::Cancelled,
-        Err(_) => ProbeStep::Ok(BandSample::Unavailable),
+struct HoverSampler<'a> {
+    rt: &'a OverlayRuntime,
+    cancel: &'a CancelToken,
+}
+
+impl ProbeSampler for HoverSampler<'_> {
+    fn sample_band(&mut self, input: &mut ProbeBandInput) -> ProbeStep<BandSample> {
+        let Some((px, py)) = input.pixel else {
+            return ProbeStep::Ok(BandSample::Nodata);
+        };
+        let ctx = self
+            .rt
+            .decode_context_with_nodata(self.cancel, input.nodata_override);
+        match input.source.sample_band(input.spec, px, py, &ctx) {
+            Ok(sample) => ProbeStep::Ok(sample),
+            Err(err) if err.is_cancelled() => ProbeStep::Cancelled,
+            Err(_) => ProbeStep::Ok(BandSample::Unavailable),
+        }
+    }
+
+    fn sample_terrain_3x3(
+        &mut self,
+        input: &mut ProbeBandInput,
+        px: u32,
+        py: u32,
+        width: u32,
+        height: u32,
+    ) -> ProbeStep<TerrainWindowOutcome> {
+        if !input.source.is_remote() {
+            sample_local_terrain_3x3(self.rt, input, px, py, width, height, self.cancel)
+        } else {
+            sample_terrain_3x3_via_sample_band(self.rt, input, px, py, width, height, self.cancel)
+        }
     }
 }
 
@@ -637,9 +771,11 @@ pub(super) fn build_probe_job(
         queued_bytes,
         cancel,
         work: Box::new(move || {
-            if let Some(val) = eval_layer_probe_job(layer_job, &rt, &job_cancel, &mut |b| {
-                sample_band_cache_only(&rt, b, &job_cancel)
-            }) {
+            let mut sampler = HoverSampler {
+                rt: &rt,
+                cancel: &job_cancel,
+            };
+            if let Some(val) = eval_layer_probe_job(layer_job, &mut sampler) {
                 probe_guard.resolve(val);
             } else {
                 probe_guard.clear_transient();

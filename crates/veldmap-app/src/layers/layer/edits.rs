@@ -46,22 +46,6 @@ impl OverlayLayer {
         }
     }
 
-    pub(in crate::layers) fn has_source_spec(
-        &self,
-        source_id: SourceId,
-        spec: TileStreamSpec,
-    ) -> bool {
-        match &self.kind {
-            LayerKind::SingleRaster { asset, .. } => {
-                asset.source_id() == source_id && asset.meta().spec == spec
-            }
-            LayerKind::BandMath(bm) => bm
-                .assets()
-                .any(|a| a.source_id() == source_id && a.meta().spec == spec),
-            LayerKind::Timeline(tl) => tl.has_source_spec(source_id, spec),
-        }
-    }
-
     pub(in crate::layers) fn needs_band_stats(&self) -> Option<BandKey> {
         if !self.is_active() {
             return None;

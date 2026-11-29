@@ -43,18 +43,42 @@ pub(super) struct ParsedGeoref {
     pub(super) trouble: Option<String>,
 }
 
+/// Resolve a GeoTIFF `VerticalCSTypeGeoKey` (`4096`) code (EPSG VerticalCRS or
+/// legacy GeoTIFF 1.0 ellipsoid vertical CS) to a concise human-readable label.
 fn vertical_cs_label(code: u16) -> Option<&'static str> {
     match code {
-        3855 | 5173 => Some("EGM2008"),
-        5773 | 5171 => Some("EGM96"),
-        5703 | 5103 => Some("NAVD88"),
-        5702 | 5102 => Some("NGVD29"),
-        5714 | 5100 => Some("MSL"),
+        3855 => Some("EGM2008"),
+        5773 => Some("EGM96"),
+        5703 | 6360 => Some("NAVD88"),
+        5702 => Some("NGVD29"),
+        5714 => Some("MSL"),
         5715 => Some("MSL depth"),
         5701 => Some("ODN"),
         5730 => Some("EVRF2000"),
         5621 => Some("EVRF2007"),
         7837 => Some("DHHN2016"),
+        5705 => Some("Baltic 1977"),
+        // Legacy GeoTIFF 1.0 ellipsoid vertical CS codes (not EPSG codes).
+        5030 => Some("WGS84 ellipsoid"),
+        5019 => Some("GRS80 ellipsoid"),
+        _ => None,
+    }
+}
+
+/// Resolve a GeoTIFF `VerticalDatumGeoKey` (`4098`) EPSG VerticalDatum code to
+/// a concise human-readable label.
+fn vertical_datum_label(code: u16) -> Option<&'static str> {
+    match code {
+        1027 => Some("EGM2008"),
+        5171 => Some("EGM96"),
+        5103 => Some("NAVD88"),
+        5102 => Some("NGVD29"),
+        5100 => Some("MSL"),
+        5101 => Some("ODN"),
+        5129 => Some("EVRF2000"),
+        5215 => Some("EVRF2007"),
+        1170 => Some("DHHN2016"),
+        5105 => Some("Baltic 1977"),
         _ => None,
     }
 }
@@ -87,7 +111,7 @@ fn parse_vertical_meta(geo_params: &GeoKeyParams) -> (Option<String>, Option<Str
             geo_params
                 .get_u16(GEOKEY_VERTICAL_DATUM)
                 .filter(|&c| c != GEOKEY_UNDEFINED && c != GEOKEY_USER_DEFINED)
-                .and_then(vertical_cs_label)
+                .and_then(vertical_datum_label)
                 .map(str::to_owned)
         })
         .or_else(|| {

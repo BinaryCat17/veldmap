@@ -18,7 +18,7 @@ use crate::gpu_tiles::{GpuTileCache, PendingUploads};
 use crate::render::{
     DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
     DrawOverlayTrack, DrawScratchBand, DrawScratchMask, OverlayMeshKey, OverlayVertexLayout,
-    WarpPatchSet,
+    ReliefTrackParams, WarpPatchSet,
 };
 
 use super::asset::RasterAsset;
@@ -37,7 +37,7 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
         PixelFormat::R32Float if style.is_relief() => {
             let (scale, offset) = asset.band_scale_offset();
             let relief = style.relief();
-            DrawOverlayTrack::Relief {
+            DrawOverlayTrack::Relief(ReliefTrackParams {
                 scale: scale as f32,
                 offset: offset as f32,
                 mode: relief.mode(),
@@ -48,7 +48,7 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
                 slope_max_deg: relief.slope_max_deg(),
                 colormap: relief.colormap(),
                 invert_colormap: relief.invert_colormap(),
-            }
+            })
         }
         PixelFormat::R32Float => {
             let (scale, offset) = asset.band_scale_offset();
@@ -296,7 +296,7 @@ pub(super) fn build_direct_draw_layer(
         return None;
     }
     let track = build_draw_track(asset, style);
-    if matches!(track, DrawOverlayTrack::Relief { .. }) {
+    if matches!(track, DrawOverlayTrack::Relief(_)) {
         for patch in &mut warp.patches {
             patch.mesh_key.layout = OverlayVertexLayout::Relief;
         }

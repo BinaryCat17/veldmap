@@ -4,7 +4,8 @@
 //! untextured WGS84 ellipsoid shading) in Pass 1 (`Rgba8UnormSrgb` +
 //! `Depth32Float` Reverse-Z), followed by segmented depth-less Pass 2 post-body
 //! rendering in exact painter's order: direct display / scientific (`R32Float`)
-//! / categorical (`R8Uint`/`R16Uint`) raster warp meshes, multi-asset
+//! / categorical (`R8Uint`/`R16Uint`) / analytical terrain relief (`R32Float`
+//! 56 B contravariant-tangent) raster warp meshes, multi-asset
 //! screen-space `BandMath` + `SCL` masking, dual-epoch `TemporalDiff`
 //! (`band_math_reduce.wgsl`) and `TemporalCrossFade` (backed by the lazy shared
 //! `R32Float` + `R8Uint` + `Rgba8UnormSrgb` `ScratchTargetPool` with co-grid
@@ -49,7 +50,8 @@ pub use snapshot::{
     DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
     DrawOverlayTrack, DrawScratchBand, DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer,
     DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, DrawVectorId, DrawVectorLayer,
-    OverlayMeshKey, OverlayVertexLayout, SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
+    OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, SnapshotBuildParams, TileCarrierPolicy,
+    WarpPatchSet,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot::{DrawDisplayEpoch, DrawTile};

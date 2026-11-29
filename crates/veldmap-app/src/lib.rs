@@ -31,6 +31,8 @@
 //!   MGRS-tile timeline grouping, AOI state, and read-only UI DTOs.
 //! - `storage` — `settings.json`, `session.json`, portable `.veldmap.json`
 //!   project files, tagged layer schemas, and `DiskCacheWorker`.
+//! - `terrain` — Dependency-free analytical terrain relief domain types
+//!   (`ReliefMode`, `ReliefBlendMode`) and parameter clamping helpers.
 //! - `ui` — Presentation-only `egui` views emitting typed actions (zero
 //!   `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports).
 //! - `vectors` — Retained GeoJSON vector layers and background tessellation.

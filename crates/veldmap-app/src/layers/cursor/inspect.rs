@@ -12,8 +12,8 @@ use veldmap_core::tile::{PixelFormat, RASTER_TILE_SIZE};
 use veldmap_net::{PrefetchPin, RANGE_BLOCK_SIZE, StacItemFlightCache};
 use veldmap_raster::{
     BandSample, ByteRange, ChunkCachePolicy, DEFAULT_COALESCE_MAX_SPAN_BYTES, DecodeContext,
-    DecodeJob, DecodeJobKey, PixelRect, RegionChunkValues, SampleType,
-    aligned_block_footprint_bytes, coalesce_byte_ranges,
+    DecodeJob, DecodeJobKey, PixelRect, RegionChunkValues, aligned_block_footprint_bytes,
+    coalesce_byte_ranges,
 };
 
 use super::super::LayerId;
@@ -21,7 +21,11 @@ use super::super::eval::refresh_remote_cog_blocking;
 use super::super::runtime::OverlayRuntime;
 use super::super::stack::LayerStack;
 use super::resolve::resolve_all_layer_probes;
-use super::sample::{ProbeBandInput, ProbeStep, build_layer_probe_job, eval_layer_probe_job};
+use super::sample::{
+    ProbeBandInput, ProbeSampler, ProbeStep, TerrainWindowOutcome, build_layer_probe_job,
+    eval_layer_probe_job, is_lossless_in_chunk_cache, sample_local_terrain_3x3,
+    sample_terrain_3x3_via_sample_band,
+};
 use super::{CursorReadout, CursorReadoutValue};
 
 /// One raster layer row inside the Click-to-Inspect popover.
@@ -118,33 +122,6 @@ fn prefetch_ranges_with_retry(
             }
         }
         Err(_) => PrefetchOutcome::Unavailable,
-    }
-}
-
-/// Return `true` when `SharedChunkCache` (`f32` scientific / `u8|u16`
-/// categorical) preserves the source band's exact numeric precision so a warm
-/// cache hit can satisfy Click-to-Inspect without a network round-trip.
-/// `U32`/`I32`/`F64` scientific COGs intentionally return `false` to decode
-/// natively in `f64` via `read_region_chunk`.
-fn is_lossless_in_chunk_cache(input: &ProbeBandInput) -> bool {
-    match input.spec.format {
-        PixelFormat::R8Uint | PixelFormat::R16Uint => true,
-        PixelFormat::R32Float => input
-            .source
-            .description()
-            .band_info(input.spec.band)
-            .is_some_and(|b| {
-                matches!(
-                    b.sample_type,
-                    SampleType::U8
-                        | SampleType::I8
-                        | SampleType::U16
-                        | SampleType::I16
-                        | SampleType::F16
-                        | SampleType::F32
-                )
-            }),
-        PixelFormat::Rgba8UnormSrgb => true,
     }
 }
 
@@ -284,6 +261,186 @@ fn probe_remote_region_single_pixel(
                 return ProbeStep::Ok(BandSample::Unavailable);
             }
             Err(_) => return ProbeStep::Ok(BandSample::Unavailable),
+        }
+    }
+}
+
+struct ClickInspectSampler<'a> {
+    rt: &'a OverlayRuntime,
+    env: &'a InspectRefreshEnv,
+    cancel: &'a CancelToken,
+}
+
+impl ClickInspectSampler<'_> {
+    /// Probe a `3×3` elevation neighborhood on click for a remote COG using a
+    /// single batched `plan_region_chunks` + `prefetch_ranges_with_retry` pass
+    /// (fast-pathing warm lossless `SharedChunkCache` hits with zero HTTP I/O).
+    fn probe_remote_terrain_3x3(
+        &self,
+        input: &mut ProbeBandInput,
+        px: u32,
+        py: u32,
+        width: u32,
+        height: u32,
+    ) -> ProbeStep<TerrainWindowOutcome> {
+        if px >= width || py >= height {
+            return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
+        }
+        if is_lossless_in_chunk_cache(input) {
+            match sample_terrain_3x3_via_sample_band(
+                self.rt,
+                input,
+                px,
+                py,
+                width,
+                height,
+                self.cancel,
+            ) {
+                ProbeStep::Cancelled => return ProbeStep::Cancelled,
+                ProbeStep::Ok(TerrainWindowOutcome::Nodata) => {
+                    return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
+                }
+                ProbeStep::Ok(TerrainWindowOutcome::Window {
+                    window,
+                    has_unavailable: false,
+                }) => {
+                    return ProbeStep::Ok(TerrainWindowOutcome::Window {
+                        window,
+                        has_unavailable: false,
+                    });
+                }
+                ProbeStep::Ok(_) => {}
+            }
+        }
+
+        let x0 = px.saturating_sub(1);
+        let y0 = py.saturating_sub(1);
+        let x1 = px.saturating_add(1).min(width.saturating_sub(1));
+        let y1 = py.saturating_add(1).min(height.saturating_sub(1));
+        let rect = PixelRect::from_bounds(x0, y0, x1.saturating_add(1), y1.saturating_add(1));
+        let ctx = self
+            .rt
+            .decode_context_with_nodata(self.cancel, input.nodata_override);
+
+        let mut refreshed_once = false;
+        'retry: loop {
+            if self.cancel.is_cancelled() {
+                return ProbeStep::Cancelled;
+            }
+            let plans = match input.source.plan_region_chunks(input.spec, rect) {
+                Ok(p) => p,
+                Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
+                Err(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
+            };
+            if plans.is_empty() {
+                return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
+            }
+
+            let mut ranges: Vec<ByteRange> = plans
+                .iter()
+                .flat_map(|p| p.byte_ranges.iter().copied())
+                .collect();
+            let pin = match prefetch_ranges_with_retry(
+                self.rt,
+                self.env,
+                input,
+                &mut ranges,
+                &mut refreshed_once,
+                self.cancel,
+            ) {
+                PrefetchOutcome::Pinned(pin) => pin,
+                PrefetchOutcome::RefreshedRetry => continue 'retry,
+                PrefetchOutcome::Cancelled => return ProbeStep::Cancelled,
+                PrefetchOutcome::Unavailable => {
+                    return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+                }
+            };
+
+            let mut window = [[None; 3]; 3];
+            for plan in &plans {
+                if self.cancel.is_cancelled() {
+                    drop(pin);
+                    return ProbeStep::Cancelled;
+                }
+                let chunk = match input.source.read_region_chunk(
+                    input.spec,
+                    plan.chunk_index,
+                    ChunkCachePolicy::ReadWrite,
+                    &ctx,
+                ) {
+                    Ok(c) => c,
+                    Err(err) if err.is_cancelled() => {
+                        drop(pin);
+                        return ProbeStep::Cancelled;
+                    }
+                    Err(err)
+                        if matches!(err.http_status(), Some(401 | 403))
+                            && !refreshed_once
+                            && input.refresh_remote.is_some() =>
+                    {
+                        drop(pin);
+                        refreshed_once = true;
+                        if try_refresh_inspect_band(self.rt, self.env, input, self.cancel) {
+                            continue 'retry;
+                        }
+                        return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+                    }
+                    Err(_) => {
+                        drop(pin);
+                        return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+                    }
+                };
+                if !matches!(chunk.values, RegionChunkValues::ScalarF64(_)) {
+                    drop(pin);
+                    return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+                }
+                for dy in -1_i32..=1 {
+                    let ny_i = py as i64 + i64::from(dy);
+                    if ny_i < 0 || ny_i >= i64::from(height) {
+                        continue;
+                    }
+                    for dx in -1_i32..=1 {
+                        let nx_i = px as i64 + i64::from(dx);
+                        if nx_i < 0 || nx_i >= i64::from(width) {
+                            continue;
+                        }
+                        if let Some(v) = chunk.sample_f64(nx_i as u32, ny_i as u32) {
+                            window[(dy + 1) as usize][(dx + 1) as usize] = Some(v);
+                        }
+                    }
+                }
+            }
+            drop(pin);
+
+            return if window[1][1].is_none() {
+                ProbeStep::Ok(TerrainWindowOutcome::Nodata)
+            } else {
+                ProbeStep::Ok(TerrainWindowOutcome::Window {
+                    window,
+                    has_unavailable: false,
+                })
+            };
+        }
+    }
+}
+
+impl ProbeSampler for ClickInspectSampler<'_> {
+    fn sample_band(&mut self, input: &mut ProbeBandInput) -> ProbeStep<BandSample> {
+        probe_band_on_click(self.rt, self.env, input, self.cancel)
+    }
+
+    fn sample_terrain_3x3(
+        &mut self,
+        input: &mut ProbeBandInput,
+        px: u32,
+        py: u32,
+        width: u32,
+        height: u32,
+    ) -> ProbeStep<TerrainWindowOutcome> {
+        if !input.source.is_remote() {
+            sample_local_terrain_3x3(self.rt, input, px, py, width, height, self.cancel)
+        } else {
+            self.probe_remote_terrain_3x3(input, px, py, width, height)
         }
     }
 }
@@ -490,9 +647,12 @@ impl ClickInspector {
                 queued_bytes: 8 * 1024,
                 cancel: cancel.clone(),
                 work: Box::new(move || {
-                    if let Some(val) = eval_layer_probe_job(layer_job, &rt, &job_cancel, &mut |b| {
-                        probe_band_on_click(&rt, &env, b, &job_cancel)
-                    }) {
+                    let mut sampler = ClickInspectSampler {
+                        rt: &rt,
+                        env: &env,
+                        cancel: &job_cancel,
+                    };
+                    if let Some(val) = eval_layer_probe_job(layer_job, &mut sampler) {
                         guard.resolve(val);
                     } else {
                         guard.disarmed.store(true, Ordering::Release);

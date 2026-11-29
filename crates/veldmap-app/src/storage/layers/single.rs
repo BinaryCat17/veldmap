@@ -71,6 +71,9 @@ impl SavedLocalRasterEntry {
             return false;
         }
         self.opacity = clamp_opacity(self.opacity);
+        if let Some(style) = &mut self.style {
+            style.sanitize();
+        }
         true
     }
 }
@@ -153,6 +156,9 @@ impl SavedRemoteCogEntry {
             return false;
         }
         self.opacity = clamp_opacity(self.opacity);
+        if let Some(style) = &mut self.style {
+            style.sanitize();
+        }
         if self.title.trim().is_empty() {
             self.title = self.remote.url().to_owned();
         }

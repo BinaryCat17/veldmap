@@ -256,14 +256,18 @@ pub(super) fn resample_f32_window_with_oob(
         for _ in 0..total {
             out.extend_from_slice(&nan);
         }
-        let dx_start = oob.left.max((-off_x).max(0) as u32);
-        let dy_start = oob.top.max((-off_y).max(0) as u32);
+        let dx_start = oob
+            .left
+            .max(off_x.saturating_neg().clamp(0, i64::from(dw)) as u32);
+        let dy_start = oob
+            .top
+            .max(off_y.saturating_neg().clamp(0, i64::from(dh)) as u32);
         let dx_end = dw
             .saturating_sub(oob.right)
-            .min((i64::from(sw) - off_x).max(0) as u32);
+            .min(i64::from(sw).saturating_sub(off_x).clamp(0, i64::from(dw)) as u32);
         let dy_end = dh
             .saturating_sub(oob.bottom)
-            .min((i64::from(sh) - off_y).max(0) as u32);
+            .min(i64::from(sh).saturating_sub(off_y).clamp(0, i64::from(dh)) as u32);
         if dx_start < dx_end && dy_start < dy_end {
             let run_bytes = ((dx_end - dx_start) as usize) * 4;
             let src_stride = (sw as usize) * 4;

@@ -238,9 +238,23 @@ impl RasterDescription {
             .filter(|s| !s.is_empty());
         match (unit, datum) {
             (Some(u), Some(d)) => {
-                let has_unit_token = d
+                let unit_tokens: Vec<&str> = u
                     .split(|c: char| !c.is_alphanumeric())
-                    .any(|tok| tok.eq_ignore_ascii_case(u));
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let datum_tokens: Vec<&str> = d
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let has_unit_token = if unit_tokens.is_empty() {
+                    d.contains(u)
+                } else {
+                    datum_tokens.windows(unit_tokens.len()).any(|win| {
+                        win.iter()
+                            .zip(&unit_tokens)
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    })
+                };
                 if has_unit_token {
                     Some(d.to_owned())
                 } else {

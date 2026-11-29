@@ -14,7 +14,10 @@ use crate::layers::{
     BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, ReliefStyleSpec,
     StacCogAuthMode, StretchPreset, TrackKind,
 };
-use crate::terrain::{ReliefBlendMode, ReliefMode};
+use crate::terrain::{
+    ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
+    clamp_sun_azimuth_deg, clamp_z_factor,
+};
 
 fn deserialize_str_variant<T>(raw: &str) -> Option<T>
 where
@@ -219,6 +222,15 @@ pub(super) struct SavedReliefStyle {
     invert_colormap: bool,
 }
 
+impl SavedReliefStyle {
+    pub(super) fn sanitize(&mut self) {
+        self.sun_azimuth_deg = self.sun_azimuth_deg.map(clamp_sun_azimuth_deg);
+        self.sun_altitude_deg = self.sun_altitude_deg.map(clamp_sun_altitude_deg);
+        self.z_factor = self.z_factor.map(clamp_z_factor);
+        self.slope_max_deg = self.slope_max_deg.map(clamp_slope_max_deg);
+    }
+}
+
 impl From<&ReliefStyleSpec> for SavedReliefStyle {
     fn from(spec: &ReliefStyleSpec) -> Self {
         Self {
@@ -275,6 +287,22 @@ pub(super) struct SavedLayerStyle {
         deserialize_with = "deserialize_nodata_override_opt"
     )]
     nodata_override: Option<SavedNodataOverride>,
+}
+
+impl SavedLayerStyle {
+    pub(super) fn sanitize(&mut self) {
+        self.stretch_min = self.stretch_min.filter(|v| v.is_finite());
+        self.stretch_max = self.stretch_max.filter(|v| v.is_finite());
+        if let Some(relief) = &mut self.relief {
+            relief.sanitize();
+        }
+        if matches!(
+            self.nodata_override,
+            Some(SavedNodataOverride::Value { value }) if !value.is_finite()
+        ) {
+            self.nodata_override = None;
+        }
+    }
 }
 
 impl From<&LayerStyleSpec> for SavedLayerStyle {

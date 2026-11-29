@@ -1,5 +1,6 @@
 //! Per-layer analytical rendering style (`ScientificStyle`, `CategoricalStyle`,
-//! `StretchPreset`, `LayerStyleSpec`) and band/track option descriptors.
+//! `ReliefStyle`, `StretchPreset`, `LayerStyleSpec`) and band/track option
+//! descriptors.
 //!
 //! Kept strictly free of `serde` and `session.json` wire-format concerns;
 //! persistence proxies live in `crate::storage::wire` and
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use veldmap_raster::{
-    BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource,
+    BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource, SampleType,
     relief_stream_spec_for_band, stream_spec_for_band,
 };
 
@@ -21,7 +22,7 @@ use crate::terrain::{
     clamp_sun_azimuth_deg, clamp_z_factor,
 };
 
-use super::manager::SingleRasterEdit;
+use super::manager::{ReliefEdit, SingleRasterEdit};
 
 /// High-level track classification for a selectable raster stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,6 +461,54 @@ impl ReliefStyle {
         self.invert_colormap = saved.invert_colormap;
     }
 
+    pub(super) fn apply_edit(&mut self, edit: ReliefEdit) -> bool {
+        fn set_clamped(slot: &mut f32, value: f32) -> bool {
+            if (*slot - value).abs() <= 1e-4 {
+                false
+            } else {
+                *slot = value;
+                true
+            }
+        }
+        match edit {
+            ReliefEdit::Mode(mode) => {
+                if self.mode == mode {
+                    false
+                } else {
+                    self.mode = mode;
+                    true
+                }
+            }
+            ReliefEdit::BlendMode(blend) => {
+                if self.blend_mode == blend {
+                    false
+                } else {
+                    self.blend_mode = blend;
+                    true
+                }
+            }
+            ReliefEdit::SunAzimuth(az) => {
+                set_clamped(&mut self.sun_azimuth_deg, clamp_sun_azimuth_deg(az))
+            }
+            ReliefEdit::SunAltitude(alt) => {
+                set_clamped(&mut self.sun_altitude_deg, clamp_sun_altitude_deg(alt))
+            }
+            ReliefEdit::ZFactor(z) => set_clamped(&mut self.z_factor, clamp_z_factor(z)),
+            ReliefEdit::SlopeMaxDeg(deg) => {
+                set_clamped(&mut self.slope_max_deg, clamp_slope_max_deg(deg))
+            }
+            ReliefEdit::Colormap { colormap, invert } => {
+                if self.colormap == colormap && self.invert_colormap == invert {
+                    false
+                } else {
+                    self.colormap = colormap;
+                    self.invert_colormap = invert;
+                    true
+                }
+            }
+        }
+    }
+
     pub(super) fn to_spec(self) -> ReliefStyleSpec {
         ReliefStyleSpec {
             mode: Some(self.mode),
@@ -504,16 +553,19 @@ pub(super) struct LayerStyle {
 impl LayerStyle {
     pub(super) fn new(
         source: &dyn RasterSource,
+        requested_spec: TileStreamSpec,
         active_spec: TileStreamSpec,
         saved: Option<&LayerStyleSpec>,
     ) -> Self {
         let band_options = build_band_options(source.description());
         let custom_color_map = source.color_map();
-        let active_track = match saved.and_then(|s| s.track) {
-            Some(TrackKind::Relief) if active_spec.format == PixelFormat::R32Float => {
-                TrackKind::Relief
-            }
-            _ => TrackKind::from_spec(active_spec),
+        let active_track = if requested_spec.gutter > 0
+            && active_spec.format == PixelFormat::R32Float
+            && active_spec.band == requested_spec.band
+        {
+            TrackKind::Relief
+        } else {
+            TrackKind::from_spec(active_spec)
         };
         let mut scientific = ScientificStyle {
             last_scientific_band: (active_spec.format == PixelFormat::R32Float)
@@ -612,67 +664,7 @@ impl LayerStyle {
             SingleRasterEdit::Colormap { colormap, invert } => self.set_colormap(colormap, invert),
             SingleRasterEdit::CategoricalPalette(palette) => self.set_categorical_palette(palette),
             SingleRasterEdit::SetNodataOverride(nodata) => self.set_nodata_override(nodata),
-            SingleRasterEdit::ReliefMode(mode) => {
-                if self.relief.mode == mode {
-                    false
-                } else {
-                    self.relief.mode = mode;
-                    true
-                }
-            }
-            SingleRasterEdit::ReliefBlendMode(blend) => {
-                if self.relief.blend_mode == blend {
-                    false
-                } else {
-                    self.relief.blend_mode = blend;
-                    true
-                }
-            }
-            SingleRasterEdit::ReliefSunAzimuth(az) => {
-                let c = clamp_sun_azimuth_deg(az);
-                if (self.relief.sun_azimuth_deg - c).abs() <= 1e-4 {
-                    false
-                } else {
-                    self.relief.sun_azimuth_deg = c;
-                    true
-                }
-            }
-            SingleRasterEdit::ReliefSunAltitude(alt) => {
-                let c = clamp_sun_altitude_deg(alt);
-                if (self.relief.sun_altitude_deg - c).abs() <= 1e-4 {
-                    false
-                } else {
-                    self.relief.sun_altitude_deg = c;
-                    true
-                }
-            }
-            SingleRasterEdit::ReliefZFactor(z) => {
-                let c = clamp_z_factor(z);
-                if (self.relief.z_factor - c).abs() <= 1e-4 {
-                    false
-                } else {
-                    self.relief.z_factor = c;
-                    true
-                }
-            }
-            SingleRasterEdit::ReliefSlopeMaxDeg(deg) => {
-                let c = clamp_slope_max_deg(deg);
-                if (self.relief.slope_max_deg - c).abs() <= 1e-4 {
-                    false
-                } else {
-                    self.relief.slope_max_deg = c;
-                    true
-                }
-            }
-            SingleRasterEdit::ReliefColormap { colormap, invert } => {
-                if self.relief.colormap == colormap && self.relief.invert_colormap == invert {
-                    false
-                } else {
-                    self.relief.colormap = colormap;
-                    self.relief.invert_colormap = invert;
-                    true
-                }
-            }
+            SingleRasterEdit::Relief(relief_edit) => self.relief.apply_edit(relief_edit),
         }
     }
 
@@ -765,6 +757,8 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
         track: TrackKind::Display,
         spec: DISPLAY_STREAM_SPEC,
     });
+    let indexed_count = desc.indexed_bands().count();
+    let has_vertical_meta = desc.vertical_datum.is_some() || desc.vertical_units.is_some();
     for info in desc.indexed_bands() {
         let base_label = format_band_label(info);
         opts.push(LayerBandOption {
@@ -773,12 +767,21 @@ pub(super) fn build_band_options(desc: &RasterDescription) -> Vec<LayerBandOptio
             track: TrackKind::Scientific,
             spec: stream_spec_for_band(info.band_key, PixelFormat::R32Float),
         });
-        opts.push(LayerBandOption {
-            label: format!("{base_label} · Terrain Relief (DEM)"),
-            short_label: base_label.clone(),
-            track: TrackKind::Relief,
-            spec: relief_stream_spec_for_band(info.band_key),
-        });
+        let allow_relief = info.pixel_format == PixelFormat::R32Float
+            && (indexed_count <= 2
+                || has_vertical_meta
+                || matches!(
+                    info.sample_type,
+                    SampleType::F16 | SampleType::F32 | SampleType::F64
+                ));
+        if allow_relief {
+            opts.push(LayerBandOption {
+                label: format!("{base_label} · Terrain Relief (DEM)"),
+                short_label: base_label.clone(),
+                track: TrackKind::Relief,
+                spec: relief_stream_spec_for_band(info.band_key),
+            });
+        }
         if let Some(cat_fmt) = info.sample_type.categorical_pixel_format() {
             let fmt_tag = match cat_fmt {
                 PixelFormat::R8Uint => "u8",

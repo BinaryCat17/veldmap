@@ -1,5 +1,6 @@
 //! Direct-track post-body warp-mesh overlay uniform preparation and Pass-2
-//! draw recording (`Display`, `Scientific`, and `Categorical` tracks).
+//! draw recording (`Display`, `Scientific`, `Categorical`, and analytical
+//! `Relief` tracks).
 
 use std::sync::Arc;
 
@@ -7,17 +8,23 @@ use veldmap_core::glam::DVec3;
 use veldmap_core::tile::PixelFormat;
 
 use crate::gpu_tiles::GpuTile;
+use crate::terrain::{
+    ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
+    clamp_sun_azimuth_deg, clamp_z_factor,
+};
 
 use super::super::bind_groups::TileBindGroupCache;
 use super::super::palette_cache::PaletteCache;
 use super::super::pipelines::OverlayPipelines;
-use super::super::snapshot::{DrawOverlayPatch, DrawOverlayTrack, WarpPatchSet};
+use super::super::snapshot::{
+    DrawOverlayPatch, DrawOverlayTrack, OverlayVertexLayout, WarpPatchSet,
+};
 use super::super::uniforms::{
-    CategoricalPatchUniform, DynamicUniformArena, OverlayPatchUniform, ScientificPatchUniform,
-    ScientificStretchMode, UniformSlot,
+    CategoricalPatchUniform, DynamicUniformArena, OverlayPatchUniform, ReliefBlendShaderMode,
+    ReliefPatchUniform, ReliefShaderMode, ScientificPatchUniform, ScientificStretchMode,
+    UniformSlot,
 };
 use super::mesh::OverlayMeshPool;
-use super::relief::{ReliefDrawParams, push_relief_uniforms, record_relief_layer};
 use super::{safe_inv_range, sanitize_scale_offset};
 
 type TileTextureLookup =
@@ -37,11 +44,22 @@ fn lookup_r32f_tile<'a>(
     bind_groups.get(tile, PixelFormat::R32Float)
 }
 
-/// Per-layer Pass-2 pipeline, dynamic uniform slot, optional palette LUT, and
-/// tile-format bind-group lookup resolved once per direct overlay layer.
+fn expected_vertex_layout(track: &DrawOverlayTrack) -> OverlayVertexLayout {
+    match track {
+        DrawOverlayTrack::Relief(_) => OverlayVertexLayout::Relief,
+        DrawOverlayTrack::Display
+        | DrawOverlayTrack::Scientific { .. }
+        | DrawOverlayTrack::Categorical { .. } => OverlayVertexLayout::Standard,
+    }
+}
+
+/// Per-layer Pass-2 pipeline, dynamic uniform slot, expected vertex layout,
+/// optional palette LUT, and tile-format bind-group lookup resolved once per
+/// direct overlay layer.
 struct LayerDrawBindings<'a> {
     pipeline: &'a wgpu::RenderPipeline,
     uniform_bg: &'a wgpu::BindGroup,
+    expected_layout: OverlayVertexLayout,
     palette_bg: Option<&'a wgpu::BindGroup>,
     texture_lookup: TileTextureLookup,
 }
@@ -57,22 +75,44 @@ impl<'a> LayerDrawBindings<'a> {
             DrawOverlayTrack::Display => Some(Self {
                 pipeline: &pipelines.display,
                 uniform_bg: arena.bind_group(UniformSlot::Overlay),
+                expected_layout: OverlayVertexLayout::Standard,
                 palette_bg: None,
                 texture_lookup: lookup_rgba8_tile,
             }),
             DrawOverlayTrack::Scientific { .. } => Some(Self {
                 pipeline: &pipelines.scientific,
                 uniform_bg: arena.bind_group(UniformSlot::Scientific),
+                expected_layout: OverlayVertexLayout::Standard,
                 palette_bg: Some(palettes.bind_group(track)?),
                 texture_lookup: lookup_r32f_tile,
             }),
             DrawOverlayTrack::Categorical { .. } => Some(Self {
                 pipeline: &pipelines.categorical,
                 uniform_bg: arena.bind_group(UniformSlot::Categorical),
+                expected_layout: OverlayVertexLayout::Standard,
                 palette_bg: Some(palettes.bind_group(track)?),
                 texture_lookup: TileBindGroupCache::get_uint,
             }),
-            DrawOverlayTrack::Relief { .. } => None,
+            DrawOverlayTrack::Relief(r) => {
+                let pipeline = if r.mode == ReliefMode::Hillshade
+                    && r.blend_mode == ReliefBlendMode::Multiply
+                {
+                    &pipelines.relief_multiply
+                } else {
+                    &pipelines.relief_alpha
+                };
+                Some(Self {
+                    pipeline,
+                    uniform_bg: arena.bind_group(UniformSlot::Relief),
+                    expected_layout: OverlayVertexLayout::Relief,
+                    palette_bg: Some(
+                        palettes
+                            .bind_group(track)
+                            .unwrap_or_else(|| palettes.dummy_bind_group()),
+                    ),
+                    texture_lookup: lookup_r32f_tile,
+                })
+            }
         }
     }
 
@@ -99,6 +139,17 @@ enum PreparedTrackParams {
     Categorical {
         has_nodata: u32,
         nodata_value: u32,
+    },
+    Relief {
+        scale: f32,
+        offset: f32,
+        sun_azimuth_rad: f32,
+        sun_altitude_rad: f32,
+        z_factor: f32,
+        slope_inv_max_deg: f32,
+        relief_mode: u32,
+        blend_mode: u32,
+        invert_colormap: u32,
     },
 }
 
@@ -130,8 +181,24 @@ impl PreparedTrackParams {
                 has_nodata: u32::from(nodata_value.is_some()),
                 nodata_value: nodata_value.unwrap_or(0),
             },
-            DrawOverlayTrack::Relief { .. } => {
-                unreachable!("Relief track is handled by overlay::relief")
+            DrawOverlayTrack::Relief(r) => {
+                let (safe_scale, safe_offset) = sanitize_scale_offset(r.scale, r.offset);
+                let effective_blend = if r.mode == ReliefMode::Hillshade {
+                    r.blend_mode
+                } else {
+                    ReliefBlendMode::Normal
+                };
+                Self::Relief {
+                    scale: safe_scale,
+                    offset: safe_offset,
+                    sun_azimuth_rad: clamp_sun_azimuth_deg(r.sun_azimuth_deg).to_radians(),
+                    sun_altitude_rad: clamp_sun_altitude_deg(r.sun_altitude_deg).to_radians(),
+                    z_factor: clamp_z_factor(r.z_factor),
+                    slope_inv_max_deg: 1.0 / clamp_slope_max_deg(r.slope_max_deg),
+                    relief_mode: ReliefShaderMode::from_mode(r.mode).as_u32(),
+                    blend_mode: ReliefBlendShaderMode::from_blend(effective_blend).as_u32(),
+                    invert_colormap: u32::from(r.invert_colormap),
+                }
             }
         }
     }
@@ -149,14 +216,17 @@ pub(super) fn push_display_patch_uniforms(
 ) -> Vec<Option<u32>> {
     let mut offsets = Vec::with_capacity(patches.len());
     for patch in patches {
-        let off = meshes.peek(&patch.mesh_key).map(|mesh| {
-            let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
-            arena.push(&OverlayPatchUniform {
-                offset_eye,
-                opacity,
-                uv_rect: patch.uv_rect,
-            })
-        });
+        let off = (patch.mesh_key.layout == OverlayVertexLayout::Standard)
+            .then(|| meshes.peek(&patch.mesh_key))
+            .flatten()
+            .map(|mesh| {
+                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
+                arena.push(&OverlayPatchUniform {
+                    offset_eye,
+                    opacity,
+                    uv_rect: patch.uv_rect,
+                })
+            });
         offsets.push(off);
     }
     offsets
@@ -175,83 +245,81 @@ pub(super) fn push_direct_uniforms(
     if opacity <= 0.001 {
         return Vec::new();
     }
-    if let DrawOverlayTrack::Relief {
-        scale,
-        offset,
-        mode,
-        blend_mode,
-        sun_azimuth_deg,
-        sun_altitude_deg,
-        z_factor,
-        slope_max_deg,
-        colormap,
-        invert_colormap,
-    } = *track
-    {
-        return push_relief_uniforms(
-            meshes,
-            arena,
-            eye,
-            ReliefDrawParams {
-                scale,
-                offset,
-                mode,
-                blend_mode,
-                sun_azimuth_deg,
-                sun_altitude_deg,
-                z_factor,
-                slope_max_deg,
-                colormap,
-                invert_colormap,
-            },
-            warp,
-            opacity,
-        );
-    }
+    let expected_layout = expected_vertex_layout(track);
     let params = PreparedTrackParams::from_track(track);
     if matches!(params, PreparedTrackParams::Display) {
         return push_display_patch_uniforms(meshes, arena, eye, &warp.patches, opacity);
     }
     let mut patch_offsets = Vec::with_capacity(warp.patches.len());
     for patch in &warp.patches {
-        let offset = meshes.peek(&patch.mesh_key).map(|mesh| {
-            let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
-            match params {
-                PreparedTrackParams::Display => unreachable!("handled above"),
-                PreparedTrackParams::Scientific {
-                    scale,
-                    offset,
-                    stretch_min,
-                    stretch_inv_range,
-                    stretch_mode,
-                    invert_colormap,
-                } => arena.push(&ScientificPatchUniform {
-                    offset_eye,
-                    opacity,
-                    uv_rect: patch.uv_rect,
-                    scale,
-                    offset,
-                    stretch_min,
-                    stretch_inv_range,
-                    stretch_mode,
-                    invert_colormap,
-                    mip_count: patch.texture.mip_level_count.max(1),
-                    _pad0: 0,
-                }),
-                PreparedTrackParams::Categorical {
-                    has_nodata,
-                    nodata_value,
-                } => arena.push(&CategoricalPatchUniform {
-                    offset_eye,
-                    opacity,
-                    uv_rect: patch.uv_rect,
-                    has_nodata,
-                    nodata_value,
-                    _pad0: 0,
-                    _pad1: 0,
-                }),
-            }
-        });
+        let offset = (patch.mesh_key.layout == expected_layout)
+            .then(|| meshes.peek(&patch.mesh_key))
+            .flatten()
+            .map(|mesh| {
+                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
+                match params {
+                    PreparedTrackParams::Display => unreachable!("handled above"),
+                    PreparedTrackParams::Scientific {
+                        scale,
+                        offset,
+                        stretch_min,
+                        stretch_inv_range,
+                        stretch_mode,
+                        invert_colormap,
+                    } => arena.push(&ScientificPatchUniform {
+                        offset_eye,
+                        opacity,
+                        uv_rect: patch.uv_rect,
+                        scale,
+                        offset,
+                        stretch_min,
+                        stretch_inv_range,
+                        stretch_mode,
+                        invert_colormap,
+                        mip_count: patch.texture.mip_level_count.max(1),
+                        _pad0: 0,
+                    }),
+                    PreparedTrackParams::Categorical {
+                        has_nodata,
+                        nodata_value,
+                    } => arena.push(&CategoricalPatchUniform {
+                        offset_eye,
+                        opacity,
+                        uv_rect: patch.uv_rect,
+                        has_nodata,
+                        nodata_value,
+                        _pad0: 0,
+                        _pad1: 0,
+                    }),
+                    PreparedTrackParams::Relief {
+                        scale,
+                        offset,
+                        sun_azimuth_rad,
+                        sun_altitude_rad,
+                        z_factor,
+                        slope_inv_max_deg,
+                        relief_mode,
+                        blend_mode,
+                        invert_colormap,
+                    } => arena.push(&ReliefPatchUniform {
+                        offset_eye,
+                        opacity,
+                        uv_rect: patch.uv_rect,
+                        scale,
+                        offset,
+                        sun_azimuth_rad,
+                        sun_altitude_rad,
+                        z_factor,
+                        slope_inv_max_deg,
+                        relief_mode,
+                        blend_mode,
+                        carrier_level: u32::from(patch.carrier_level),
+                        invert_colormap,
+                        _pad0: 0,
+                        _pad1: 0,
+                    }),
+                }
+            });
         patch_offsets.push(offset);
     }
     patch_offsets
@@ -275,39 +343,6 @@ pub(super) fn record_direct_layer<'a>(
     patch_offsets: &[Option<u32>],
     ctx: &DirectDrawCtx<'a>,
 ) {
-    if let DrawOverlayTrack::Relief {
-        scale,
-        offset,
-        mode,
-        blend_mode,
-        sun_azimuth_deg,
-        sun_altitude_deg,
-        z_factor,
-        slope_max_deg,
-        colormap,
-        invert_colormap,
-    } = *track
-    {
-        record_relief_layer(
-            pass,
-            ReliefDrawParams {
-                scale,
-                offset,
-                mode,
-                blend_mode,
-                sun_azimuth_deg,
-                sun_altitude_deg,
-                z_factor,
-                slope_max_deg,
-                colormap,
-                invert_colormap,
-            },
-            warp,
-            patch_offsets,
-            ctx,
-        );
-        return;
-    }
     let Some(bindings) = LayerDrawBindings::resolve(track, ctx.pipelines, ctx.arena, ctx.palettes)
     else {
         return;
@@ -318,6 +353,9 @@ pub(super) fn record_direct_layer<'a>(
     let mut last_tex_id: Option<u64> = None;
 
     for (patch, &dyn_offset) in warp.patches.iter().zip(patch_offsets.iter()) {
+        if patch.mesh_key.layout != bindings.expected_layout {
+            continue;
+        }
         let Some(dyn_offset) = dyn_offset else {
             continue;
         };

@@ -117,12 +117,23 @@ fn forward_jacobian_and_normal(
         return (DVec3::ZERO, DVec3::ZERO, DVec3::Z);
     }
 
-    if lat0.abs() <= POLAR_ECEF_FALLBACK_LAT_DEG {
+    let max_abs_lat = lat0
+        .abs()
+        .max(lat_x0.abs())
+        .max(lat_x1.abs())
+        .max(lat_y0.abs())
+        .max(lat_y1.abs());
+    let dlon_x_deg = unwind_lon_deg(0.0, lon_x1 - lon_x0);
+    let dlon_y_deg = unwind_lon_deg(0.0, lon_y1 - lon_y0);
+    let use_ecef_chord = max_abs_lat > POLAR_ECEF_FALLBACK_LAT_DEG
+        || (max_abs_lat > 80.0 && (dlon_x_deg.abs() > 30.0 || dlon_y_deg.abs() > 30.0));
+
+    if !use_ecef_chord {
         let (dp_dlat, dp_dlon, normal) = WGS84.surface_metric_tangents(lat0, lon0);
         let dlat_dx = (lat_x1 - lat_x0).to_radians() / span_x;
-        let dlon_dx = unwind_lon_deg(0.0, lon_x1 - lon_x0).to_radians() / span_x;
+        let dlon_dx = dlon_x_deg.to_radians() / span_x;
         let dlat_dy = (lat_y1 - lat_y0).to_radians() / span_y;
-        let dlon_dy = unwind_lon_deg(0.0, lon_y1 - lon_y0).to_radians() / span_y;
+        let dlon_dy = dlon_y_deg.to_radians() / span_y;
         let j_x = dp_dlat * dlat_dx + dp_dlon * dlon_dx;
         let j_y = dp_dlat * dlat_dy + dp_dlon * dlon_dy;
         (j_x, j_y, normal)
@@ -332,7 +343,8 @@ pub fn sample_terrain_from_3x3(
         let e_north = normal.cross(e_east).normalize();
         let down_east = (-grad).dot(e_east);
         let down_north = (-grad).dot(e_north);
-        Some(down_east.atan2(down_north).to_degrees().rem_euclid(360.0))
+        let deg = down_east.atan2(down_north).to_degrees().rem_euclid(360.0);
+        Some(if deg >= 360.0 { 0.0 } else { deg })
     } else {
         None
     };

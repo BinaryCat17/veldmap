@@ -194,6 +194,7 @@ pub(crate) fn format_cursor_readout(
             slope_deg,
             aspect_deg,
             vertical_label,
+            ..
         } => {
             let vunit = format_unit_suffix(vertical_label.as_deref().or(readout.units.as_deref()));
             let elev_str = format!("{}{vunit}", format::format_scalar(*elevation));
@@ -201,10 +202,13 @@ pub(crate) fn format_cursor_readout(
                 .map(|s| format!(" · Slope {s:.1}°"))
                 .unwrap_or_default();
             let aspect_str = match (slope_deg, aspect_deg) {
-                (_, Some(a)) => format!(
-                    " · Aspect {a:.0}° ({})",
-                    veldmap_core::tile::aspect_compass_label(*a)
-                ),
+                (_, Some(a)) => {
+                    let deg_rounded = (a.rem_euclid(360.0).round() as i32).rem_euclid(360);
+                    format!(
+                        " · Aspect {deg_rounded}° ({})",
+                        veldmap_core::tile::aspect_compass_label(*a)
+                    )
+                }
                 (Some(_), None) => " · Flat".to_owned(),
                 (None, None) => String::new(),
             };
@@ -225,6 +229,9 @@ pub(crate) fn format_cursor_readout(
             CursorReadoutValue::Unavailable => true,
             CursorReadoutValue::BandMath(bm) => bm.has_unavailable,
             CursorReadoutValue::TemporalDiff(td) => td.has_unavailable,
+            CursorReadoutValue::Terrain {
+                has_unavailable, ..
+            } => *has_unavailable,
             _ => false,
         };
     let mut tip = match hover_extra {

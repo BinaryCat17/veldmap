@@ -12,6 +12,19 @@ use super::super::timeline::TimelineCompareMode;
 use super::super::{CrsOverride, LayerId, StretchPreset};
 use super::{OverlayManager, alloc_seq};
 
+/// Kind-specific infallible edits for analytical terrain relief styling
+/// (shared across single-file DEM/DSM layers and upcoming `DemMosaic` layers).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReliefEdit {
+    Mode(ReliefMode),
+    BlendMode(ReliefBlendMode),
+    SunAzimuth(f32),
+    SunAltitude(f32),
+    ZFactor(f32),
+    SlopeMaxDeg(f32),
+    Colormap { colormap: ColormapId, invert: bool },
+}
+
 /// Kind-specific infallible edits for `SingleRaster` overlay layers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SingleRasterEdit {
@@ -25,16 +38,7 @@ pub(crate) enum SingleRasterEdit {
         invert: bool,
     },
     CategoricalPalette(CategoricalPaletteId),
-    ReliefMode(ReliefMode),
-    ReliefBlendMode(ReliefBlendMode),
-    ReliefSunAzimuth(f32),
-    ReliefSunAltitude(f32),
-    ReliefZFactor(f32),
-    ReliefSlopeMaxDeg(f32),
-    ReliefColormap {
-        colormap: ColormapId,
-        invert: bool,
-    },
+    Relief(ReliefEdit),
     /// Decode-time user NoData / black-collar override (commit-only, never
     /// per-frame drag).
     SetNodataOverride(veldmap_core::tile::NodataOverride),
@@ -202,21 +206,7 @@ impl OverlayManager {
         let mut prune_streams = Vec::new();
         for (source_id, old_spec) in superseded {
             self.cursor.invalidate_source(source_id);
-            let still_in_use = self
-                .stack
-                .layers()
-                .iter()
-                .any(|layer| layer.is_active() && layer.has_source_spec(source_id, old_spec));
-            if !still_in_use {
-                let sk = veldmap_core::tile::StreamKey::new(
-                    source_id,
-                    old_spec.band,
-                    old_spec.format,
-                    old_spec.gutter,
-                );
-                self.runtime.cancel_stream_rev(sk, old_spec.decode_rev);
-                prune_streams.push((source_id, old_spec));
-            }
+            self.prune_unused_stream_spec(source_id, old_spec, &mut prune_streams);
         }
         if changed && topology_changed {
             self.click_inspect.clear();
@@ -277,12 +267,15 @@ impl OverlayManager {
         let Some(asset) = layer.single_asset() else {
             return Err("only single-raster layers support per-layer CRS overrides".to_owned());
         };
+        let source_id = asset.source_id();
         let frame = bind_frame_with_override(asset.source().description(), crs_override.as_ref())?;
         let relaid = alloc_seq(&mut self.next_relaid);
         layer.apply_rebound_frame(frame, crs_override, relaid);
+        let footprint = layer.footprint();
+        self.cursor.invalidate_source(source_id);
         self.click_inspect.clear();
         Ok((
-            layer.footprint(),
+            footprint,
             OverlayMutation {
                 changed: true,
                 ..OverlayMutation::default()
@@ -368,7 +361,7 @@ impl OverlayManager {
         id: LayerId,
         spec: TileStreamSpec,
     ) -> Result<OverlayMutation, String> {
-        let (changed, old_stream, source_id) = {
+        let (changed, old_stream, old_spec, source_id) = {
             let Some(layer) = self.stack.get_mut(id) else {
                 return Err("layer no longer exists".to_owned());
             };
@@ -378,14 +371,17 @@ impl OverlayManager {
                 );
             };
             let prev_stream = asset.meta().stream_key();
+            let prev_spec = asset.meta().spec;
             let source_id = asset.source_id();
             let changed = layer.set_active_stream(spec)?;
-            (changed, prev_stream, source_id)
+            (changed, prev_stream, prev_spec, source_id)
         };
         if !changed {
             return Ok(OverlayMutation::default());
         }
         self.cancel_stream_if_unused(old_stream);
+        let mut prune_streams = Vec::new();
+        self.prune_unused_stream_spec(source_id, old_spec, &mut prune_streams);
         self.cursor.invalidate_source(source_id);
         self.click_inspect.clear();
         self.request_band_stats_if_needed(id);
@@ -393,7 +389,8 @@ impl OverlayManager {
         Ok(OverlayMutation {
             changed: true,
             topology_changed: true,
-            ..OverlayMutation::default()
+            purge_sources: Vec::new(),
+            prune_streams,
         })
     }
 }

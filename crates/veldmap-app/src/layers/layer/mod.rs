@@ -170,7 +170,7 @@ pub(super) fn build_single_raster_parts(
             spec: fallback_spec,
             levels: desc.levels.clone(),
         });
-    let layer_style = LayerStyle::new(source.as_ref(), meta.spec, style.as_ref());
+    let layer_style = LayerStyle::new(source.as_ref(), preferred_spec, meta.spec, style.as_ref());
     let geo = GeoBinding::new(
         frame,
         desc.width,

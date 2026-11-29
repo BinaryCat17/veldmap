@@ -125,6 +125,10 @@ pub trait RasterSource: Send + Sync {
     }
 
     /// Scheduler-facing [`PyramidMeta`] for stream `spec`.
+    ///
+    /// Implementations may downgrade `meta.spec.gutter` from `1` to `0`
+    /// stream-wide when oversized chunks would degrade admissibility or
+    /// pointwise eligibility; callers must use the returned `meta.spec`.
     fn pyramid_meta(&self, spec: TileStreamSpec) -> Result<PyramidMeta, RasterError> {
         if spec.same_stream(DISPLAY_STREAM_SPEC) {
             Ok(PyramidMeta {

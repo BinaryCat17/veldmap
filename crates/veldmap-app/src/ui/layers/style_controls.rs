@@ -1,12 +1,13 @@
-//! Scientific (`R32Float` stretch, colormap) and categorical
-//! (`R8Uint`/`R16Uint` palette) styling controls for raster layer cards.
+//! Scientific (`R32Float` stretch, colormap), categorical (`R8Uint`/`R16Uint`
+//! palette), and analytical terrain relief (`Hillshade`, `Slope`, `Aspect`)
+//! styling controls for raster layer cards.
 
 use eframe::egui;
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::layers::{
-    CategoricalSummary, LayerId, OverlayEdit, ReliefSummary, ScientificSummary, SingleRasterEdit,
-    StretchPreset,
+    CategoricalSummary, LayerId, OverlayEdit, ReliefEdit, ReliefSummary, ScientificSummary,
+    SingleRasterEdit, StretchPreset,
 };
 use crate::terrain::{
     MAX_SLOPE_MAX_DEG, MAX_Z_FACTOR, MIN_SLOPE_MAX_DEG, MIN_Z_FACTOR, ReliefBlendMode, ReliefMode,
@@ -221,13 +222,66 @@ pub(super) fn show_categorical_controls_with(
     }
 }
 
+struct ReliefSliderSpec<'a> {
+    label: &'a str,
+    salt: &'a str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    logarithmic: bool,
+    decimals: usize,
+    suffix: &'a str,
+}
+
+fn show_relief_slider(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    mut spec: ReliefSliderSpec<'_>,
+    actions: &mut Vec<LayerUiAction>,
+    make_edit: impl FnOnce(f32) -> ReliefEdit,
+    wrap_edit: &impl Fn(ReliefEdit) -> OverlayEdit,
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(spec.label).small());
+        let resp = ui.add(
+            egui::Slider::new(&mut spec.value, spec.range)
+                .logarithmic(spec.logarithmic)
+                .fixed_decimals(spec.decimals)
+                .suffix(spec.suffix),
+        );
+        if let Some(commit) =
+            track_response_drag_commit(ui, (spec.salt, layer_id), &resp).into_commit()
+        {
+            actions.push(LayerUiAction::edit_raster_drag(
+                layer_id,
+                wrap_edit(make_edit(spec.value)),
+                commit,
+            ));
+        }
+    });
+}
+
 /// Terrain relief (`Hillshade`, `Slope`, `Aspect`) controls for single-file
-/// local DEM/DSM layers.
+/// GeoTIFF/COG DEM/DSM layers.
 pub(super) fn show_relief_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     relief: &ReliefSummary,
     actions: &mut Vec<LayerUiAction>,
+) {
+    show_relief_controls_with(ui, layer_id, relief, actions, |edit| {
+        OverlayEdit::SingleRaster(SingleRasterEdit::Relief(edit))
+    });
+}
+
+/// Reusable terrain relief (`Hillshade`, `Slope`, `Aspect`) controls emitting
+/// [`ReliefEdit`]s wrapped through `wrap_edit` (ready for Slice 5B-1b
+/// `DemMosaic` reuse).
+pub(super) fn show_relief_controls_with(
+    ui: &mut egui::Ui,
+    layer_id: LayerId,
+    relief: &ReliefSummary,
+    actions: &mut Vec<LayerUiAction>,
+    wrap_edit: impl Fn(ReliefEdit) -> OverlayEdit,
 ) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Relief").small());
@@ -240,7 +294,7 @@ pub(super) fn show_relief_controls(
                     if ui.selectable_value(&mut mode, opt, opt.label()).clicked() {
                         actions.push(LayerUiAction::edit_raster(
                             layer_id,
-                            OverlayEdit::SingleRaster(SingleRasterEdit::ReliefMode(opt)),
+                            wrap_edit(ReliefEdit::Mode(opt)),
                         ));
                     }
                 }
@@ -249,61 +303,54 @@ pub(super) fn show_relief_controls(
 
     match relief.mode {
         ReliefMode::Hillshade => {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Azimuth").small());
-                let mut az = relief.sun_azimuth_deg;
-                let resp = ui.add(
-                    egui::Slider::new(&mut az, 0.0..=360.0)
-                        .fixed_decimals(0)
-                        .suffix("°"),
-                );
-                if let Some(commit) =
-                    track_response_drag_commit(ui, ("relief_az", layer_id), &resp).into_commit()
-                {
-                    actions.push(LayerUiAction::edit_raster_drag(
-                        layer_id,
-                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefSunAzimuth(az)),
-                        commit,
-                    ));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Altitude").small());
-                let mut alt = relief.sun_altitude_deg;
-                let resp = ui.add(
-                    egui::Slider::new(&mut alt, 0.0..=90.0)
-                        .fixed_decimals(0)
-                        .suffix("°"),
-                );
-                if let Some(commit) =
-                    track_response_drag_commit(ui, ("relief_alt", layer_id), &resp).into_commit()
-                {
-                    actions.push(LayerUiAction::edit_raster_drag(
-                        layer_id,
-                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefSunAltitude(alt)),
-                        commit,
-                    ));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Z-factor").small());
-                let mut zf = relief.z_factor;
-                let resp = ui.add(
-                    egui::Slider::new(&mut zf, MIN_Z_FACTOR..=MAX_Z_FACTOR)
-                        .logarithmic(true)
-                        .fixed_decimals(2)
-                        .suffix("×"),
-                );
-                if let Some(commit) =
-                    track_response_drag_commit(ui, ("relief_zf", layer_id), &resp).into_commit()
-                {
-                    actions.push(LayerUiAction::edit_raster_drag(
-                        layer_id,
-                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefZFactor(zf)),
-                        commit,
-                    ));
-                }
-            });
+            show_relief_slider(
+                ui,
+                layer_id,
+                ReliefSliderSpec {
+                    label: "Azimuth",
+                    salt: "relief_az",
+                    value: relief.sun_azimuth_deg,
+                    range: 0.0..=360.0,
+                    logarithmic: false,
+                    decimals: 0,
+                    suffix: "°",
+                },
+                actions,
+                ReliefEdit::SunAzimuth,
+                &wrap_edit,
+            );
+            show_relief_slider(
+                ui,
+                layer_id,
+                ReliefSliderSpec {
+                    label: "Altitude",
+                    salt: "relief_alt",
+                    value: relief.sun_altitude_deg,
+                    range: 0.0..=90.0,
+                    logarithmic: false,
+                    decimals: 0,
+                    suffix: "°",
+                },
+                actions,
+                ReliefEdit::SunAltitude,
+                &wrap_edit,
+            );
+            show_relief_slider(
+                ui,
+                layer_id,
+                ReliefSliderSpec {
+                    label: "Z-factor",
+                    salt: "relief_zf",
+                    value: relief.z_factor,
+                    range: MIN_Z_FACTOR..=MAX_Z_FACTOR,
+                    logarithmic: true,
+                    decimals: 2,
+                    suffix: "×",
+                },
+                actions,
+                ReliefEdit::ZFactor,
+                &wrap_edit,
+            );
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Blend").small());
                 let mut blend = relief.blend_mode;
@@ -315,9 +362,7 @@ pub(super) fn show_relief_controls(
                             if ui.selectable_value(&mut blend, opt, opt.label()).clicked() {
                                 actions.push(LayerUiAction::edit_raster(
                                     layer_id,
-                                    OverlayEdit::SingleRaster(SingleRasterEdit::ReliefBlendMode(
-                                        opt,
-                                    )),
+                                    wrap_edit(ReliefEdit::BlendMode(opt)),
                                 ));
                             }
                         }
@@ -325,25 +370,22 @@ pub(super) fn show_relief_controls(
             });
         }
         ReliefMode::Slope => {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Max slope").small());
-                let mut max_deg = relief.slope_max_deg;
-                let resp = ui.add(
-                    egui::Slider::new(&mut max_deg, MIN_SLOPE_MAX_DEG..=MAX_SLOPE_MAX_DEG)
-                        .fixed_decimals(0)
-                        .suffix("°"),
-                );
-                if let Some(commit) =
-                    track_response_drag_commit(ui, ("relief_slope_max", layer_id), &resp)
-                        .into_commit()
-                {
-                    actions.push(LayerUiAction::edit_raster_drag(
-                        layer_id,
-                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefSlopeMaxDeg(max_deg)),
-                        commit,
-                    ));
-                }
-            });
+            show_relief_slider(
+                ui,
+                layer_id,
+                ReliefSliderSpec {
+                    label: "Max slope",
+                    salt: "relief_slope_max",
+                    value: relief.slope_max_deg,
+                    range: MIN_SLOPE_MAX_DEG..=MAX_SLOPE_MAX_DEG,
+                    logarithmic: false,
+                    decimals: 0,
+                    suffix: "°",
+                },
+                actions,
+                ReliefEdit::SlopeMaxDeg,
+                &wrap_edit,
+            );
             show_colormap_picker(
                 ui,
                 ("relief_colormap", layer_id),
@@ -352,10 +394,7 @@ pub(super) fn show_relief_controls(
                 |colormap, invert| {
                     actions.push(LayerUiAction::edit_raster(
                         layer_id,
-                        OverlayEdit::SingleRaster(SingleRasterEdit::ReliefColormap {
-                            colormap,
-                            invert,
-                        }),
+                        wrap_edit(ReliefEdit::Colormap { colormap, invert }),
                     ));
                 },
             );

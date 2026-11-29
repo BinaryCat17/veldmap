@@ -181,16 +181,7 @@ fn cascade_gutter1_preserves_halo_continuity_and_outer_nan_boundaries() {
 
     // Level 0: 4 tiles; Level 1 (350x300): 1 apex tile.
     assert_eq!(tiles.len(), 5);
-
-    let read = |t: &EmittedTile, dx: u32, dy: u32| -> f32 {
-        let idx = ((dy as usize) * (t.width as usize) + (dx as usize)) * 4;
-        f32::from_ne_bytes([
-            t.bytes[idx],
-            t.bytes[idx + 1],
-            t.bytes[idx + 2],
-            t.bytes[idx + 3],
-        ])
-    };
+    let read = read_emitted_f32;
 
     let t00 = &tiles[&(0, 0, 0)];
     let t10 = &tiles[&(0, 1, 0)];
@@ -244,17 +235,19 @@ fn cascade_gutter1_preserves_halo_continuity_and_outer_nan_boundaries() {
     assert!(read(apex, 1, 1).is_finite());
 }
 
+fn read_emitted_f32(t: &EmittedTile, dx: u32, dy: u32) -> f32 {
+    let idx = ((dy as usize) * (t.width as usize) + (dx as usize)) * 4;
+    f32::from_ne_bytes([
+        t.bytes[idx],
+        t.bytes[idx + 1],
+        t.bytes[idx + 2],
+        t.bytes[idx + 3],
+    ])
+}
+
 #[test]
 fn cascade_gutter1_boundary_sizes_exact_tile_odd_mip_and_1x1() {
-    let read = |t: &EmittedTile, dx: u32, dy: u32| -> f32 {
-        let idx = ((dy as usize) * (t.width as usize) + (dx as usize)) * 4;
-        f32::from_ne_bytes([
-            t.bytes[idx],
-            t.bytes[idx + 1],
-            t.bytes[idx + 2],
-            t.bytes[idx + 3],
-        ])
-    };
+    let read = read_emitted_f32;
 
     // 1) 1x1 degenerate raster emits one 3x3 tile with 1x1 valid center and NaN ring.
     {
@@ -330,5 +323,42 @@ fn cascade_gutter1_boundary_sizes_exact_tile_odd_mip_and_1x1() {
             assert_eq!(l1_0.valid_h, 512);
             assert!(read(l1_0, 1, 513).is_nan());
         }
+    }
+
+    // 3) Single-row strips (`nrows = 1`) and exact tile-height strips (`nrows = 512`)
+    //    exercising deferred lookahead flush at the start of the next `push_rows`.
+    for &(h, strip_rows) in &[(514u32, 1u32), (1024u32, 512u32)] {
+        let w = 8u32;
+        let mut c = Cascade::new(0, w, h, PixelFormat::R32Float, 1);
+        let mut tiles = std::collections::BTreeMap::new();
+        let mut buf = Vec::new();
+        let mut y = 0u32;
+        while y < h {
+            let n = (h - y).min(strip_rows);
+            buf.clear();
+            for dy in 0..n {
+                for x in 0..w {
+                    let v = ((y + dy) as f32) * 10.0 + (x as f32);
+                    buf.extend_from_slice(&v.to_ne_bytes());
+                }
+            }
+            c.push_rows(&buf, n, &mut |t| {
+                tiles.insert((t.level, t.x, t.y), t);
+                Ok(())
+            })
+            .expect("push strip");
+            y += n;
+        }
+        c.finish(&mut |t| {
+            tiles.insert((t.level, t.x, t.y), t);
+            Ok(())
+        })
+        .expect("finish strip");
+        let t0 = &tiles[&(0, 0, 0)];
+        let t1 = &tiles[&(0, 0, 1)];
+        assert_eq!(read(t0, 1, 513), 5120.0);
+        assert_eq!(read(t1, 1, 0), 5110.0);
+        assert!(read(t0, 1, 0).is_nan());
+        assert!(read(t1, 1, t1.height - 1).is_nan());
     }
 }

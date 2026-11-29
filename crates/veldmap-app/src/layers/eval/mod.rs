@@ -222,6 +222,23 @@ pub(crate) struct BandInputSpec {
     pub(crate) refresh_remote: Option<RemoteCogSourceSpec>,
 }
 
+/// Resolve physical units for `band` on `desc`, falling back to GeoTIFF
+/// `VerticalUnitsGeoKey` (`4099`) strictly for single-band non-SCL rasters
+/// (so multi-band orthophotos in compound CRSs never tag reflectance as metres).
+fn resolve_eval_band_units(
+    desc: &veldmap_raster::RasterDescription,
+    band: BandKey,
+    is_scl: bool,
+) -> Option<String> {
+    desc.band_info(band)
+        .and_then(|b| b.units.clone())
+        .or_else(|| {
+            (!is_scl && desc.indexed_bands().count() == 1)
+                .then(|| desc.vertical_units.clone())
+                .flatten()
+        })
+}
+
 impl BandInputSpec {
     pub(crate) fn width(&self) -> u32 {
         self.source.description().width
@@ -256,11 +273,7 @@ impl BandInputSpec {
         let nodata_class_lt_32 = is_scl
             .then(|| scl_cpu_maskable_nodata_class(asset))
             .flatten();
-        let units = asset
-            .source()
-            .description()
-            .band_info(band)
-            .and_then(|b| b.units.clone());
+        let units = resolve_eval_band_units(asset.source().description(), band, is_scl);
         let refresh_remote =
             refresh_remote.or_else(|| asset.remote_meta().and_then(|m| m.to_refresh_remote_spec()));
         Self {
@@ -1150,7 +1163,7 @@ fn build_single_epoch_eval_spec(
     let band_label = band_info
         .and_then(|info| info.name.clone())
         .unwrap_or_else(|| "Band 1".to_owned());
-    let units = band_info.and_then(|info| info.units.clone());
+    let units = resolve_eval_band_units(desc, target_band, false);
     let nodata_override = nodata_override.sanitized();
     let spec = veldmap_raster::stream_spec_for_band(target_band, PixelFormat::R32Float)
         .with_nodata_override(nodata_override);
@@ -1225,7 +1238,7 @@ fn open_band_asset_for_eval(
     let nodata_class_lt_32 = is_scl
         .then(|| scl_maskable_nodata_class_for_source(&*source, band))
         .flatten();
-    let units = desc.band_info(band).and_then(|b| b.units.clone());
+    let units = resolve_eval_band_units(desc, band, is_scl);
     let stream_spec = veldmap_raster::stream_spec_for_band(band, format);
 
     Ok(BandInputSpec {

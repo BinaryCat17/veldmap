@@ -62,7 +62,7 @@ impl ReliefBlendMode {
     }
 }
 
-/// Normalize sun azimuth into `[0.0, 360.0]` degrees, falling back to
+/// Clamp sun azimuth into `[0.0, 360.0]` degrees, falling back to
 /// [`DEFAULT_SUN_AZIMUTH_DEG`] for non-finite inputs.
 pub(crate) fn clamp_sun_azimuth_deg(deg: f32) -> f32 {
     if deg.is_finite() {

@@ -43,7 +43,7 @@ use super::{
 };
 
 pub(crate) use edits::{
-    BandMathEdit, OverlayEdit, OverlayMutation, SingleRasterEdit, TimelineEdit,
+    BandMathEdit, OverlayEdit, OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
 
 pub(super) fn alloc_seq(counter: &mut u64) -> u64 {
@@ -272,17 +272,29 @@ impl OverlayManager {
             if purged_sources.contains(&src) {
                 continue;
             }
-            let still_used = self.stack.layers().iter().any(|l| {
-                l.is_active()
-                    && l.streams()
-                        .any(|s| s.meta().source == src && s.meta().spec == spec)
-            });
-            if !still_used {
-                let sk = StreamKey::new(src, spec.band, spec.format, spec.gutter);
-                self.runtime.cancel_stream_rev(sk, spec.decode_rev);
-                if !prune_streams_out.contains(&(src, spec)) {
-                    prune_streams_out.push((src, spec));
-                }
+            self.prune_unused_stream_spec(src, spec, prune_streams_out);
+        }
+    }
+
+    /// Cancel an orphaned `(StreamKey, decode_rev)` and enqueue it for
+    /// `PendingUploads` pruning whenever no active layer still serves
+    /// `(source_id, spec)`.
+    pub(super) fn prune_unused_stream_spec(
+        &self,
+        source_id: SourceId,
+        spec: TileStreamSpec,
+        prune_streams_out: &mut Vec<(SourceId, TileStreamSpec)>,
+    ) {
+        let still_used = self.stack.layers().iter().any(|l| {
+            l.is_active()
+                && l.streams()
+                    .any(|s| s.meta().source == source_id && s.meta().spec == spec)
+        });
+        if !still_used {
+            let sk = StreamKey::new(source_id, spec.band, spec.format, spec.gutter);
+            self.runtime.cancel_stream_rev(sk, spec.decode_rev);
+            if !prune_streams_out.contains(&(source_id, spec)) {
+                prune_streams_out.push((source_id, spec));
             }
         }
     }

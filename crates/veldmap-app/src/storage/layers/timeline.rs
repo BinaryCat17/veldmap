@@ -293,6 +293,9 @@ impl SavedTimelineEntry {
         if let Some(bm) = &mut self.band_math_style {
             bm.sanitize();
         }
+        if let Some(style) = &mut self.single_style {
+            style.sanitize();
+        }
         let required_bm_bands = self
             .band_math_style
             .as_ref()

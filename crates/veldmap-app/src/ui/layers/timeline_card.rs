@@ -219,7 +219,7 @@ pub(super) fn show_timeline_controls(
             id,
             tl.nodata_override,
             tl.source_nodata,
-            tl.width.is_some() && tl.scientific.is_none() && tl.categorical.is_none(),
+            tl.is_display,
             actions,
             |edit| OverlayEdit::Timeline(TimelineEdit::SingleRaster(edit)),
         );

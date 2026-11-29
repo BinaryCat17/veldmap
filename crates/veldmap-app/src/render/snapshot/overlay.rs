@@ -102,6 +102,23 @@ pub(in crate::render) struct WarpPatchSetRef<'a> {
     pub(in crate::render) patches: &'a [DrawOverlayPatch],
 }
 
+/// Parameters for an analytical `R32Float` DEM/DSM terrain relief track
+/// (`Hillshade`, `Slope`, or `Aspect`) rendered over 56 B contravariant-tangent
+/// warp meshes.
+#[derive(Clone, Copy, Debug)]
+pub struct ReliefTrackParams {
+    pub scale: f32,
+    pub offset: f32,
+    pub mode: ReliefMode,
+    pub blend_mode: ReliefBlendMode,
+    pub sun_azimuth_deg: f32,
+    pub sun_altitude_deg: f32,
+    pub z_factor: f32,
+    pub slope_max_deg: f32,
+    pub colormap: ColormapId,
+    pub invert_colormap: bool,
+}
+
 /// Per-layer rendering track configuration for [`DrawOverlayLayer`].
 #[derive(Clone, Debug)]
 pub enum DrawOverlayTrack {
@@ -129,18 +146,7 @@ pub enum DrawOverlayTrack {
     },
     /// Analytical `R32Float` DEM/DSM terrain relief (Hillshade, Slope, or
     /// Aspect) rendered over 56 B contravariant-tangent warp meshes.
-    Relief {
-        scale: f32,
-        offset: f32,
-        mode: ReliefMode,
-        blend_mode: ReliefBlendMode,
-        sun_azimuth_deg: f32,
-        sun_altitude_deg: f32,
-        z_factor: f32,
-        slope_max_deg: f32,
-        colormap: ColormapId,
-        invert_colormap: bool,
-    },
+    Relief(ReliefTrackParams),
 }
 
 /// Single float input band rasterized into a viewport-sized `R32Float` scratch

@@ -302,3 +302,112 @@ fn vertical_geokeys_extract_egm2008_datum_and_units() {
     assert_eq!(parsed.vertical_datum.as_deref(), Some("EGM2008"));
     assert_eq!(parsed.vertical_units.as_deref(), Some("m"));
 }
+
+#[test]
+fn vertical_geokeys_separate_crs_datum_legacy_ellipsoid_and_multi_token_units() {
+    let make = |raw_keys: Vec<u16>, ascii_params: Vec<u8>| {
+        parse_georef(
+            &RawGeoTiffTags {
+                raw_keys,
+                double_params: Vec::new(),
+                ascii_params,
+                points: vec![0.0, 0.0, 0.0, 10.0, 50.0, 0.0],
+                scale: vec![0.001, 0.001, 0.0],
+                matrix: Vec::new(),
+            },
+            16,
+            16,
+        )
+    };
+
+    // VerticalDatumGeoKey (4098) = 1027 -> EGM2008; 4096 = 32767 (UserDefined) falls through.
+    let egm_datum = make(
+        vec![
+            1, 1, 0, 4, 1024, 0, 1, 2, 4096, 0, 1, 32767, 4098, 0, 1, 1027, 4099, 0, 1, 9001,
+        ],
+        Vec::new(),
+    );
+    assert_eq!(egm_datum.vertical_datum.as_deref(), Some("EGM2008"));
+    assert_eq!(egm_datum.vertical_units.as_deref(), Some("m"));
+
+    // EPSG:5173 is Antalya (not EGM2008); unknown datum falls through to citation or None.
+    let antalya = make(
+        vec![1, 1, 0, 2, 1024, 0, 1, 2, 4098, 0, 1, 5173],
+        Vec::new(),
+    );
+    assert_eq!(antalya.vertical_datum, None);
+
+    // Legacy GeoTIFF 1.0 ellipsoid vertical CS codes: 5030 = WGS84, 5019 = GRS80.
+    let wgs84_ellip = make(
+        vec![1, 1, 0, 2, 1024, 0, 1, 2, 4096, 0, 1, 5030],
+        Vec::new(),
+    );
+    assert_eq!(
+        wgs84_ellip.vertical_datum.as_deref(),
+        Some("WGS84 ellipsoid")
+    );
+    let grs80_ellip = make(
+        vec![1, 1, 0, 2, 1024, 0, 1, 2, 4096, 0, 1, 5019],
+        Vec::new(),
+    );
+    assert_eq!(
+        grs80_ellip.vertical_datum.as_deref(),
+        Some("GRS80 ellipsoid")
+    );
+
+    // VerticalCitationGeoKey (4097) + US survey foot (9003) + multi-token dedup.
+    let citation = b"NAVD88 (US ft)|".to_vec();
+    let cit_parsed = make(
+        vec![
+            1,
+            1,
+            0,
+            3,
+            1024,
+            0,
+            1,
+            2,
+            4097,
+            34737,
+            citation.len() as u16,
+            0,
+            4099,
+            0,
+            1,
+            9003,
+        ],
+        citation,
+    );
+    assert_eq!(cit_parsed.vertical_datum.as_deref(), Some("NAVD88 (US ft)"));
+    assert_eq!(cit_parsed.vertical_units.as_deref(), Some("US ft"));
+
+    // Multi-token unit dedup & non-alphanumeric unit safety on RasterDescription.
+    let desc = crate::pipeline::RasterDescription {
+        width: 16,
+        height: 16,
+        bands: Vec::new(),
+        ties: Vec::new(),
+        placement: None,
+        geographic_crs: None,
+        vertical_datum: cit_parsed.vertical_datum,
+        vertical_units: cit_parsed.vertical_units,
+        binding_trouble: None,
+        levels: Vec::new(),
+    };
+    assert_eq!(
+        desc.vertical_label_for_band(veldmap_core::tile::BandKey::Index(0))
+            .as_deref(),
+        Some("NAVD88 (US ft)")
+    );
+    let sym_desc = crate::pipeline::RasterDescription {
+        vertical_datum: Some("Custom".to_owned()),
+        vertical_units: Some("%".to_owned()),
+        ..desc
+    };
+    assert_eq!(
+        sym_desc
+            .vertical_label_for_band(veldmap_core::tile::BandKey::Index(0))
+            .as_deref(),
+        Some("% Custom")
+    );
+}

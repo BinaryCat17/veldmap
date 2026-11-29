@@ -1,6 +1,7 @@
 //! Non-blocking zoom-invariant CPU cursor pixel readout (`CursorProber`)
 //! supporting Display RGBA8, Scientific raw+physical `f64` values with units,
 //! Categorical discrete class IDs (with ESA Sentinel-2 `SCL` class names),
+//! analytical DEM/DSM terrain relief (`Elevation`, `Slope (°)`, `Aspect`),
 //! multi-asset `BandMath` readouts, and dual-epoch `Timeline` scalar diff
 //! (`Δ = B - A`) readouts.
 
@@ -64,6 +65,7 @@ pub(crate) enum CursorReadoutValue {
         slope_deg: Option<f64>,
         aspect_deg: Option<f64>,
         vertical_label: Option<String>,
+        has_unavailable: bool,
     },
     Nodata,
     Pending,
@@ -88,6 +90,7 @@ pub(crate) struct CursorReadout {
 pub(super) enum ProbeKey {
     Single {
         source: SourceId,
+        relaid: u64,
         band: BandKey,
         format: PixelFormat,
         decode_rev: u32,
@@ -272,6 +275,9 @@ impl CursorProber {
                 CursorReadoutValue::Unavailable => true,
                 CursorReadoutValue::BandMath(bm) => bm.has_unavailable,
                 CursorReadoutValue::TemporalDiff(td) => td.has_unavailable,
+                CursorReadoutValue::Terrain {
+                    has_unavailable, ..
+                } => *has_unavailable,
                 _ => false,
             };
         if should_clear {

@@ -1,6 +1,7 @@
 //! Cached 256-entry linear-light GPU palette LUT uniform buffers and bind
 //! groups shared across scientific (`R32Float`), categorical
-//! (`R8Uint`/`R16Uint`), and Band Math composite overlay draws.
+//! (`R8Uint`/`R16Uint`), terrain relief (`Slope`), and Band Math composite
+//! overlay draws.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -32,8 +33,8 @@ fn custom_source_key(source: SourceId, cmap: &Arc<[[u8; 4]]>) -> PaletteKey {
 fn palette_key(track: &DrawOverlayTrack) -> Option<PaletteKey> {
     match track {
         DrawOverlayTrack::Display => None,
-        DrawOverlayTrack::Scientific { colormap, .. }
-        | DrawOverlayTrack::Relief { colormap, .. } => Some(PaletteKey::Scientific(*colormap)),
+        DrawOverlayTrack::Scientific { colormap, .. } => Some(PaletteKey::Scientific(*colormap)),
+        DrawOverlayTrack::Relief(r) => Some(PaletteKey::Scientific(r.colormap)),
         DrawOverlayTrack::Categorical {
             source,
             palette,
@@ -139,8 +140,10 @@ impl PaletteCache {
 
         let (lut, custom_weak) = match track {
             DrawOverlayTrack::Display => return,
-            DrawOverlayTrack::Scientific { colormap, .. }
-            | DrawOverlayTrack::Relief { colormap, .. } => (scientific_lut_linear(*colormap), None),
+            DrawOverlayTrack::Scientific { colormap, .. } => {
+                (scientific_lut_linear(*colormap), None)
+            }
+            DrawOverlayTrack::Relief(r) => (scientific_lut_linear(r.colormap), None),
             DrawOverlayTrack::Categorical {
                 palette,
                 custom_color_map,

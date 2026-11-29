@@ -1,14 +1,15 @@
 //! Depth-less post-body warp-mesh overlay renderer supporting direct `Display`
 //! (`Rgba8UnormSrgb`), `Scientific` (`R32Float` 8-tap nodata-trilinear + live
 //! linear/dB stretch + colormap), `Categorical` (`R8Uint`/`R16Uint`),
-//! multi-asset screen-space `BandMath` (`1..=4` `R32Float` scratch passes with
-//! MRT fast path + optional `R8Uint` `SCL` mask + fullscreen composite), and
-//! dual-epoch `TemporalDiff` / 0%-bleed-through `TemporalCrossFade` layers.
+//! analytical `Relief` (`R32Float` 56 B contravariant-tangent Hillshade /
+//! Slope / Aspect), multi-asset screen-space `BandMath` (`1..=4` `R32Float`
+//! scratch passes with MRT fast path + optional `R8Uint` `SCL` mask +
+//! fullscreen composite), and dual-epoch `TemporalDiff` / 0%-bleed-through
+//! `TemporalCrossFade` layers.
 
 mod band_math;
 mod direct;
 mod mesh;
-mod relief;
 mod scratch_epoch;
 mod temporal;
 

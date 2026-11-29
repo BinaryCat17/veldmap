@@ -51,7 +51,7 @@ fn build_synthetic_window(
 }
 
 #[test]
-fn analytic_slope_and_aspect_accurate_across_latitudes_and_utm() {
+fn analytic_slope_and_aspect_accurate_across_latitudes() {
     let crs = CrsSpec::from_epsg(4326).expect("EPSG:4326");
     for &lat in &[0.0_f64, 60.0, 80.0] {
         // Geographic EPSG:4326 raster (~30 m pixels at equator, narrower in lon at high lat).
@@ -287,4 +287,73 @@ fn build_relief_warp_patch_produces_finite_tangents_for_clipped_cells() {
             .all(|v| v.iter().all(|c| c.is_finite()))
     );
     assert!(patch.tangent_x[0].iter().any(|&c| c.abs() > 0.0));
+}
+
+#[test]
+fn flat_terrain_and_near_north_aspect_wrap_stay_within_range() {
+    let crs = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    let frame = Frame::from_crs_pixel_affine(
+        &crs,
+        [1.0 / 3600.0, 0.0, 10.0, 0.0, -1.0 / 3600.0, 45.0],
+        64,
+        64,
+    )
+    .expect("geographic frame");
+
+    let flat = [[Some(250.0); 3]; 3];
+    let flat_sample = sample_terrain_from_3x3(&frame, 64, 64, 32, 32, flat).expect("flat");
+    assert_eq!(flat_sample.slope_deg, Some(0.0));
+    assert_eq!(flat_sample.aspect_deg, None);
+
+    // Downslope almost due North with a tiny negative East component so
+    // `rem_euclid(360.0)` would round to `360.0` without an explicit wrap guard.
+    let mut near_north = [
+        [Some(0.0), Some(0.0), Some(0.0)],
+        [Some(10.0), Some(10.0), Some(10.0)],
+        [Some(20.0), Some(20.0), Some(20.0)],
+    ];
+    near_north[1][2] = Some(10.0 + 1e-16);
+    let north_sample =
+        sample_terrain_from_3x3(&frame, 64, 64, 32, 32, near_north).expect("near north");
+    let aspect = north_sample.aspect_deg.expect("north aspect");
+    assert!(
+        (0.0..360.0).contains(&aspect),
+        "aspect must stay strictly in [0, 360), got {aspect}"
+    );
+}
+
+#[test]
+fn coarse_polar_stereographic_pole_straddling_stencil_uses_ecef_chord() {
+    // 40 km pixels centered near the North Pole (UPS North, EPSG:32661) so
+    // a pixel 15 km south of the pole has `|lat0| ~ 89.86 deg` (<= 89.9 deg)
+    // while its ±0.5 px stencil crosses the pole.
+    let ups = Projection::from_epsg(32661).expect("UPS North");
+    let px_m = 40_000.0;
+    let frame = Frame::from_pixel_affine(
+        ups,
+        [
+            px_m,
+            0.0,
+            2_000_000.0 - 8.0 * px_m,
+            0.0,
+            -px_m,
+            2_000_000.0 + 8.0 * px_m,
+        ],
+        16,
+        16,
+    )
+    .expect("coarse UPS frame");
+    let (tx, ty) = contravariant_tangents_at(&frame, 16, 16, 8.0, 8.375);
+    assert!(
+        (tx.length() - 1.0 / px_m).abs() < 1e-6,
+        "expected ~{}, got {}",
+        1.0 / px_m,
+        tx.length()
+    );
+    assert!(
+        (ty.length() - 1.0 / px_m).abs() < 1e-6,
+        "expected ~{}, got {}",
+        1.0 / px_m,
+        ty.length()
+    );
 }

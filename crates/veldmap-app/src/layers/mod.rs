@@ -41,7 +41,7 @@ pub(crate) use cursor::{
 };
 pub(crate) use manager::{
     BandMathEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
-    OverlayMutation, SingleRasterEdit, TimelineEdit,
+    OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
 pub(crate) use persist::{
     BandAssetPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo, TimelinePersistEntry,

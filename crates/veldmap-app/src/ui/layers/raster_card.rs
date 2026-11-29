@@ -54,11 +54,20 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                 let is_selected = |opt: &crate::layers::LayerBandOption| {
                     opt.track == single.active_track && opt.spec.band == single.active_spec.band
                 };
-                let current_label = single
-                    .band_options
-                    .iter()
-                    .find(|opt| is_selected(opt))
-                    .map_or("Display (RGB)", |opt| opt.label.as_str());
+                let fallback_label;
+                let current_label = match single.band_options.iter().find(|opt| is_selected(opt)) {
+                    Some(opt) => opt.label.as_str(),
+                    None => {
+                        fallback_label = match (single.active_spec.band, single.active_track) {
+                            (
+                                veldmap_core::tile::BandKey::Index(i),
+                                crate::layers::TrackKind::Relief,
+                            ) => format!("Band {} · Terrain Relief (DEM)", i + 1),
+                            _ => "Display (RGB)".to_owned(),
+                        };
+                        fallback_label.as_str()
+                    }
+                };
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Band").small());
                     egui::ComboBox::from_id_salt(("band_select", layer.id))
@@ -124,13 +133,21 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                     if let Some(ref units) = sci.units {
                         ui.small(format!("Units: {units}"));
                     }
+                    if let Some(ref vlabel) = single.vertical_geokey_label
+                        && sci.units.as_deref() != Some(vlabel.as_str())
+                    {
+                        ui.small(format!("Vertical: {vlabel}"));
+                    }
                     if sci.has_affine_scaling() {
                         ui.small(format!("Scale: {} · Offset: {}", sci.scale, sci.offset));
                     }
                 } else if let Some(ref relief) = single.relief
-                    && let Some(ref label) = relief.vertical_label
+                    && relief.has_affine_scaling()
                 {
-                    ui.small(format!("Vertical: {label}"));
+                    ui.small(format!(
+                        "Scale: {} · Offset: {}",
+                        relief.scale, relief.offset
+                    ));
                 }
             }
             if let Some(ref url) = layer.remote_url {

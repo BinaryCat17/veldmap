@@ -453,8 +453,6 @@ fn remote_cog_opens_in_one_read_plans_ranges_and_keeps_hover_cache_only() {
 #[test]
 fn gutter1_float32_dem_preserves_continuity_chunk_sharing_floor_overview_and_pass_parity() {
     use std::collections::HashMap;
-    use std::io::Cursor;
-    use tiff::encoder::TiffEncoder;
     use veldmap_raster::{
         Float32GeoTiffSpec, Float32GeoTiffWriter, GeoTiffCompression, relief_stream_spec_for_band,
     };
@@ -526,7 +524,7 @@ fn gutter1_float32_dem_preserves_continuity_chunk_sharing_floor_overview_and_pas
         assert_eq!(direct_tile.height(), pass_tile.height);
         assert_eq!(direct_tile.valid_w(), pass_tile.valid_w);
         assert_eq!(direct_tile.valid_h(), pass_tile.valid_h);
-        // Bit-identical interior & halo values (NaNs at matching positions).
+        // Matching interior & halo values (NaNs at matching positions).
         let a: Vec<f32> = direct_tile
             .data()
             .chunks_exact(4)
@@ -550,21 +548,21 @@ fn gutter1_float32_dem_preserves_continuity_chunk_sharing_floor_overview_and_pas
         }
     }
 
-    // 2) Tiled 1026x1026 Float32 DEM with GDAL `floor` 512x512 overview:
+    // 2) 1025x1025 Float32 DEM with GDAL `floor` 512x512 overview (`floor(1025/2) = 512` vs `ceil = 513`):
     //    verify shared ChunkKey reuse between gutter=0 and gutter=1, and OOB NaN halo on floor overview.
-    let mut tiled_bytes = Vec::new();
+    let mut ovr_tiff_bytes = Vec::new();
     {
-        let mut enc = TiffEncoder::new(Cursor::new(&mut tiled_bytes)).expect("encoder");
-        // Base IFD: 1026x1026
-        let base_data: Vec<f32> = (0..(1026 * 1026))
-            .map(|i| 100.0 + (i % 1026) as f32)
+        let mut enc = TiffEncoder::new(Cursor::new(&mut ovr_tiff_bytes)).expect("encoder");
+        // Base IFD: 1025x1025
+        let base_data: Vec<f32> = (0..(1025 * 1025))
+            .map(|i| 100.0 + (i % 1025) as f32)
             .collect();
         let img = enc
-            .new_image::<tiff::encoder::colortype::Gray32Float>(1026, 1026)
+            .new_image::<tiff::encoder::colortype::Gray32Float>(1025, 1025)
             .expect("base image");
         img.write_data(&base_data).expect("write base");
 
-        // Overview IFD (NewSubfileType = 1): GDAL floor 512x512 (while level_size(1026, 1) = 513!).
+        // Overview IFD (NewSubfileType = 1): GDAL floor 512x512 (while level_size(1025, 1) = 513!).
         let ovr_data = vec![250.0_f32; 512 * 512];
         let mut ovr = enc
             .new_image::<tiff::encoder::colortype::Gray32Float>(512, 512)
@@ -576,7 +574,7 @@ fn gutter1_float32_dem_preserves_continuity_chunk_sharing_floor_overview_and_pas
     }
 
     let counting = Arc::new(CountingByteSource::new(Arc::new(
-        MemoryByteSource::from_vec(tiled_bytes),
+        MemoryByteSource::from_vec(ovr_tiff_bytes),
     )));
     let fp = SourceFingerprint::from_digest([0x5B; 32]);
     let dem_src = TiffSource::open(
