@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use veldmap_core::geo::Frame;
 use veldmap_net::{HttpRangeConfig, HttpRangeSource, RangeOpenError};
-use veldmap_raster::{DecodeJob, DecodeJobKey, ExternalBandMeta, RasterSource};
+use veldmap_raster::{ExternalBandMeta, RasterSource};
 
 use super::super::LayerId;
 use super::super::asset::{RemoteAssetMeta, StacCogAuthMode};
 use super::super::dem_mosaic::{GeocellCoord, PendingGeocellLoad};
 use super::super::opener::open_remote_cog_source;
 use super::super::runtime::OverlayRuntime;
-use super::single::{RemoteAssetMetaInput, build_remote_asset_meta};
+use super::single::{OpenCallbackGuard, RemoteAssetMetaInput, build_remote_asset_meta};
 use super::{RemoteOpenResult, RemoteOpenTracker};
 
 /// Opened remote geocell payload boxed inside [`DemMosaicGeocellOutcome::Opened`].
@@ -86,18 +86,27 @@ impl RemoteOpenTracker {
         let rt = Arc::clone(runtime);
         let handle = net.handle().clone();
 
-        let send_outcome = move |outcome: DemMosaicGeocellOutcome| {
-            let _ = tx.send(RemoteOpenResult::DemMosaicGeocell(
-                DemMosaicGeocellOpenPayload {
-                    epoch: workspace_epoch,
-                    layer_id,
-                    coord,
-                    open_seq,
-                    outcome,
-                },
-            ));
-            (wakeup)();
-        };
+        let guard = OpenCallbackGuard::<Option<Box<OpenedDemMosaicGeocell>>>::new(
+            move |res| {
+                let outcome = match res {
+                    Ok(Some(opened)) => DemMosaicGeocellOutcome::Opened(opened),
+                    Ok(None) => DemMosaicGeocellOutcome::NotFound,
+                    Err(err) => DemMosaicGeocellOutcome::Failed(err),
+                };
+                let _ = tx.send(RemoteOpenResult::DemMosaicGeocell(
+                    DemMosaicGeocellOpenPayload {
+                        epoch: workspace_epoch,
+                        layer_id,
+                        coord,
+                        open_seq,
+                        outcome,
+                    },
+                ));
+                (wakeup)();
+            },
+            &cancel,
+            "remote geocell open interrupted before completion",
+        );
 
         handle.spawn(async move {
             let cfg = HttpRangeConfig::default();
@@ -108,15 +117,11 @@ impl RemoteOpenTracker {
                     Ok(src) => src,
                     Err(err) if err.is_cancelled() => return,
                     Err(RangeOpenError::HttpStatus { code: 404, .. }) => {
-                        if !cancel.is_cancelled() {
-                            send_outcome(DemMosaicGeocellOutcome::NotFound);
-                        }
+                        guard.resolve(Ok(None));
                         return;
                     }
                     Err(err) => {
-                        if !cancel.is_cancelled() {
-                            send_outcome(DemMosaicGeocellOutcome::Failed(err.to_string()));
-                        }
+                        guard.resolve(Err(err.to_string()));
                         return;
                     }
                 };
@@ -126,51 +131,29 @@ impl RemoteOpenTracker {
 
             let job_rt = Arc::clone(&rt);
             let job_cancel = cancel.clone();
-            let reject_cancel = cancel.clone();
-            let send_slot = Arc::new(std::sync::Mutex::new(Some(
-                Box::new(send_outcome) as Box<dyn FnOnce(DemMosaicGeocellOutcome) + Send>
-            )));
-            let send_on_work = Arc::clone(&send_slot);
-            let send_on_reject = Arc::clone(&send_slot);
-            let job = DecodeJob {
-                key: DecodeJobKey::Open(open_id),
-                queued_bytes: 64 * 1024,
-                cancel,
-                work: Box::new(move || {
-                    let res = open_remote_cog_source(
+            guard.submit_job(
+                &rt,
+                &rt.remote_pool,
+                open_id,
+                "remote I/O pool is busy or shutting down",
+                move || {
+                    open_remote_cog_source(
                         range_source.clone(),
                         &external_bands,
                         &job_rt.budget,
                         &job_cancel,
-                    );
-                    if job_cancel.is_cancelled() {
-                        return;
-                    }
-                    let outcome = match res {
-                        Ok((source, frame)) => {
-                            DemMosaicGeocellOutcome::Opened(Box::new(OpenedDemMosaicGeocell {
-                                meta,
-                                range_source,
-                                source,
-                                frame,
-                            }))
-                        }
-                        Err(e) => DemMosaicGeocellOutcome::Failed(e.message),
-                    };
-                    if let Some(cb) = veldmap_core::sync::lock_unpoisoned(&send_on_work).take() {
-                        cb(outcome);
-                    }
-                }),
-            };
-            let _ = rt.try_submit_guarded(&rt.remote_pool, job, false, move || {
-                if !reject_cancel.is_cancelled()
-                    && let Some(cb) = veldmap_core::sync::lock_unpoisoned(&send_on_reject).take()
-                {
-                    cb(DemMosaicGeocellOutcome::Failed(
-                        "remote I/O pool is busy or shutting down".to_owned(),
-                    ));
-                }
-            });
+                    )
+                    .map(|(source, frame)| {
+                        Some(Box::new(OpenedDemMosaicGeocell {
+                            meta,
+                            range_source,
+                            source,
+                            frame,
+                        }))
+                    })
+                    .map_err(|e| e.message)
+                },
+            );
         });
 
         Ok(())

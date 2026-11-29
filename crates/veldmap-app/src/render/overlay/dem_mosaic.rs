@@ -9,21 +9,15 @@
 
 use veldmap_core::tile::PixelFormat;
 
-use crate::terrain::{
-    ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
-    clamp_sun_azimuth_deg, clamp_z_factor,
-};
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::super::palette_cache::PaletteCache;
 use super::super::scissor::compute_patch_sets_scissor_rect;
-use super::super::snapshot::{DrawDemMosaicLayer, OverlayVertexLayout};
-use super::super::uniforms::{
-    CompositeShaderMode, DynamicUniformArena, ReliefBlendShaderMode, ReliefPatchUniform,
-    ReliefShaderMode, UniformSlot,
-};
+use super::super::snapshot::DrawDemMosaicLayer;
+use super::super::uniforms::{CompositeShaderMode, DynamicUniformArena, UniformSlot};
 use super::band_math::{CompositeUniformSpec, push_composite_uniform};
+use super::direct::{PreparedReliefParams, push_relief_patch_uniforms};
 use super::mesh::OverlayMeshPool;
-use super::sanitize_scale_offset;
 use super::scratch_epoch::{
     BandMathPassCtx, BandMathUniformCtx, apply_swipe_scissor, begin_color_only_pass,
     color_clear_attachment, record_scratch_single_patches,
@@ -67,53 +61,22 @@ pub(super) fn push_dem_mosaic_uniforms(
         };
     };
 
-    let effective_blend = if multiply_blend {
-        ReliefBlendMode::Multiply
-    } else {
-        ReliefBlendMode::Normal
-    };
-    let sun_azimuth_rad = clamp_sun_azimuth_deg(dm.relief.sun_azimuth_deg).to_radians();
-    let sun_altitude_rad = clamp_sun_altitude_deg(dm.relief.sun_altitude_deg).to_radians();
-    let z_factor = clamp_z_factor(dm.relief.z_factor);
-    let slope_inv_max_deg = 1.0 / clamp_slope_max_deg(dm.relief.slope_max_deg);
-    let relief_mode = ReliefShaderMode::from_mode(dm.relief.mode).as_u32();
-    let blend_mode = ReliefBlendShaderMode::from_blend(effective_blend).as_u32();
-    let invert_colormap = u32::from(dm.relief.invert_colormap);
-
+    let params = PreparedReliefParams::from_track_params(&dm.relief);
     let mut geocell_offsets = Vec::with_capacity(dm.geocells.len());
     for geocell in &dm.geocells {
-        let (scale, offset) = sanitize_scale_offset(geocell.scale, geocell.offset);
-        let mut offsets = Vec::with_capacity(geocell.warp.patches.len());
-        for patch in &geocell.warp.patches {
-            let off = (patch.mesh_key.layout == OverlayVertexLayout::Relief)
-                .then(|| ctx.meshes.peek(&patch.mesh_key))
-                .flatten()
-                .map(|mesh| {
-                    let offset_eye = (mesh.origin_ecef_m - ctx.eye).as_vec3().to_array();
-                    arena.push(&ReliefPatchUniform {
-                        offset_eye,
-                        // Scratch pass writes full-alpha straight color (or linear
-                        // shadow factor when `multiply_blend`); outer layer opacity
-                        // applies once during the fullscreen composite pass.
-                        opacity: 1.0,
-                        uv_rect: patch.uv_rect,
-                        scale,
-                        offset,
-                        sun_azimuth_rad,
-                        sun_altitude_rad,
-                        z_factor,
-                        slope_inv_max_deg,
-                        relief_mode,
-                        blend_mode,
-                        carrier_level: u32::from(patch.carrier_level),
-                        invert_colormap,
-                        _pad0: 0,
-                        _pad1: 0,
-                    })
-                });
-            offsets.push(off);
-        }
-        geocell_offsets.push(offsets);
+        // Scratch pass writes full-alpha straight color (or linear shadow
+        // factor when `multiply_blend`); outer layer opacity applies once
+        // during the fullscreen composite pass.
+        geocell_offsets.push(push_relief_patch_uniforms(
+            ctx.meshes,
+            arena,
+            ctx.eye,
+            &geocell.warp.patches,
+            params,
+            geocell.scale,
+            geocell.offset,
+            1.0,
+        ));
     }
 
     let comp_mode = if multiply_blend {

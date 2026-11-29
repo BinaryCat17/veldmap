@@ -4,7 +4,7 @@ use crate::geo::{CrsSpec, Frame, Projection, WGS84};
 
 use super::{
     aspect_compass_label, build_relief_warp_patch, contravariant_tangents_at,
-    sample_terrain_from_3x3, sample_terrain_from_3x3_scaled, vertical_unit_to_metres,
+    sample_terrain_from_3x3, vertical_unit_to_metres,
 };
 
 fn build_synthetic_window(
@@ -83,7 +83,7 @@ fn analytic_slope_and_aspect_accurate_across_latitudes() {
                 target_slope,
                 target_aspect,
             );
-            let sample = sample_terrain_from_3x3(&frame, width, height, 256, 256, win)
+            let sample = sample_terrain_from_3x3(&frame, width, height, 256, 256, win, 1.0)
                 .expect("valid sample");
             let slope = sample.slope_deg.expect("slope");
             let aspect = sample.aspect_deg.expect("aspect");
@@ -127,7 +127,8 @@ fn cm_scale_drone_dsm_does_not_trip_degeneracy_guard() {
     );
 
     let win = build_synthetic_window(&frame, width, height, 512, 512, 33.0, 215.0);
-    let sample = sample_terrain_from_3x3(&frame, width, height, 512, 512, win).expect("sample");
+    let sample =
+        sample_terrain_from_3x3(&frame, width, height, 512, 512, win, 1.0).expect("sample");
     let slope = sample.slope_deg.expect("cm-scale slope");
     let aspect = sample.aspect_deg.expect("cm-scale aspect");
     let aspect_err = ((aspect - 215.0 + 540.0).rem_euclid(360.0) - 180.0).abs();
@@ -165,7 +166,8 @@ fn rotated_and_mirrored_projected_dem_preserves_slope_and_aspect() {
     .expect("rotated UTM frame");
 
     let win = build_synthetic_window(&frame, width, height, 256, 256, 22.5, 310.0);
-    let sample = sample_terrain_from_3x3(&frame, width, height, 256, 256, win).expect("sample");
+    let sample =
+        sample_terrain_from_3x3(&frame, width, height, 256, 256, win, 1.0).expect("sample");
     let slope = sample.slope_deg.expect("rotated slope");
     let aspect = sample.aspect_deg.expect("rotated aspect");
     let aspect_err = ((aspect - 310.0 + 540.0).rem_euclid(360.0) - 180.0).abs();
@@ -242,8 +244,8 @@ fn nodata_neighbors_fall_back_to_one_sided_and_isolated_pixel_omits_slope() {
     win[1][0] = None;
     win[2][0] = None;
 
-    let sample = sample_terrain_from_3x3(&frame, 64, 64, 0, 32, win).expect("sample");
-    assert_eq!(sample.elevation_m, 10.0);
+    let sample = sample_terrain_from_3x3(&frame, 64, 64, 0, 32, win, 1.0).expect("sample");
+    assert_eq!(sample.elevation, 10.0);
     assert!(
         (sample.slope_deg.expect("one-sided slope") - 45.0).abs() < 0.1,
         "got {:?}",
@@ -262,8 +264,9 @@ fn nodata_neighbors_fall_back_to_one_sided_and_isolated_pixel_omits_slope() {
         [None, Some(123.4), None],
         [None, None, None],
     ];
-    let iso_sample = sample_terrain_from_3x3(&frame, 64, 64, 32, 32, isolated).expect("isolated");
-    assert_eq!(iso_sample.elevation_m, 123.4);
+    let iso_sample =
+        sample_terrain_from_3x3(&frame, 64, 64, 32, 32, isolated, 1.0).expect("isolated");
+    assert_eq!(iso_sample.elevation, 123.4);
     assert_eq!(iso_sample.slope_deg, None);
     assert_eq!(iso_sample.aspect_deg, None);
 }
@@ -301,7 +304,7 @@ fn flat_terrain_and_near_north_aspect_wrap_stay_within_range() {
     .expect("geographic frame");
 
     let flat = [[Some(250.0); 3]; 3];
-    let flat_sample = sample_terrain_from_3x3(&frame, 64, 64, 32, 32, flat).expect("flat");
+    let flat_sample = sample_terrain_from_3x3(&frame, 64, 64, 32, 32, flat, 1.0).expect("flat");
     assert_eq!(flat_sample.slope_deg, Some(0.0));
     assert_eq!(flat_sample.aspect_deg, None);
 
@@ -314,7 +317,7 @@ fn flat_terrain_and_near_north_aspect_wrap_stay_within_range() {
     ];
     near_north[1][2] = Some(10.0 + 1e-16);
     let north_sample =
-        sample_terrain_from_3x3(&frame, 64, 64, 32, 32, near_north).expect("near north");
+        sample_terrain_from_3x3(&frame, 64, 64, 32, 32, near_north, 1.0).expect("near north");
     let aspect = north_sample.aspect_deg.expect("north aspect");
     assert!(
         (0.0..360.0).contains(&aspect),
@@ -365,6 +368,8 @@ fn vertical_unit_to_metres_normalizes_feet_and_metric_units_for_slope() {
     assert_eq!(vertical_unit_to_metres("ft"), Some(0.3048));
     assert_eq!(vertical_unit_to_metres("Linear_Foot"), Some(0.3048));
     assert!((vertical_unit_to_metres("US ft").expect("us ft") - 1200.0 / 3937.0).abs() < 1e-12);
+    assert!((vertical_unit_to_metres("foot_us").expect("foot_us") - 1200.0 / 3937.0).abs() < 1e-12);
+    assert_eq!(vertical_unit_to_metres("Linear_Kilometre"), Some(1000.0));
     assert_eq!(vertical_unit_to_metres("km"), Some(1000.0));
     assert_eq!(vertical_unit_to_metres("cm"), Some(0.01));
     assert_eq!(vertical_unit_to_metres("unknown"), None);
@@ -381,10 +386,10 @@ fn vertical_unit_to_metres_normalizes_feet_and_metric_units_for_slope() {
         [Some(0.0), Some(step_ft), Some(2.0 * step_ft)],
         [Some(0.0), Some(step_ft), Some(2.0 * step_ft)],
     ];
-    let sample = sample_terrain_from_3x3_scaled(&frame, 64, 64, 32, 32, win_ft, 0.3048)
-        .expect("scaled sample");
+    let sample =
+        sample_terrain_from_3x3(&frame, 64, 64, 32, 32, win_ft, 0.3048).expect("scaled sample");
     // Elevation remains in native source units (ft), while slope normalizes to ~45 deg.
-    assert!((sample.elevation_m - step_ft).abs() < 1e-9);
+    assert!((sample.elevation - step_ft).abs() < 1e-9);
     let slope = sample.slope_deg.expect("slope");
     assert!(
         (slope - 45.0).abs() < 0.05,

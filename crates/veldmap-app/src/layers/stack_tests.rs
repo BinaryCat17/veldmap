@@ -30,6 +30,7 @@ impl StubSource {
             geographic_crs: None,
             vertical_datum: None,
             vertical_units: None,
+            vertical_units_explicit: false,
             binding_trouble: None,
             levels: vec![LevelPlan {
                 serve: ServeMode::Pointwise,

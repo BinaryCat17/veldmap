@@ -921,6 +921,56 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     assert!(outcome.valid_pixels > 0);
     assert!(out_tif.exists());
 
+    // Re-open the exported Float32 GeoTIFF and verify CRS, dimensions, and elevation data.
+    let (reopened, pixels) = read_exported_tif(&out_tif);
+    let rdesc = reopened.description();
+    assert_eq!(rdesc.width, outcome.width);
+    assert_eq!(rdesc.height, outcome.height);
+    let rframe = veldmap_raster::frame_from_description(rdesc).expect("reopened frame");
+    let (clat, clon) = rframe.geodetic(0.5, 0.5);
+    assert!(
+        (47.2..=47.8).contains(&clat) && (10.2..=10.8).contains(&clon),
+        "exported single-geocell frame center ({clat}, {clon}) must lie inside AOI"
+    );
+    let center_idx = ((rdesc.height / 2) * rdesc.width + (rdesc.width / 2)) as usize;
+    assert!(
+        (pixels[center_idx] - 1234.5).abs() < 1e-3,
+        "expected exported elevation 1234.5 m, got {}",
+        pixels[center_idx]
+    );
+
+    // 4. Degenerate CurrentViewport (north == south or west == east) must be
+    //    blocked before opening any remote geocell, and 404 ocean must fail cleanly.
+    let degen_lat = preview_geotiff_export(
+        &target,
+        GeoTiffExportBounds::CurrentViewport,
+        None,
+        Some([10.2, 47.5, 10.8, 47.5]),
+    );
+    assert!(!degen_lat.can_export());
+    let degen_lon = preview_geotiff_export(
+        &target,
+        GeoTiffExportBounds::CurrentViewport,
+        None,
+        Some([10.5, 47.2, 10.5, 47.8]),
+    );
+    assert!(!degen_lon.can_export());
+    let ocean_err = run_geotiff_export_job(
+        &target,
+        &h.tmp_dir.join("ocean_404.tif"),
+        GeoTiffExportBounds::CurrentViewport,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        Some([12.2, 47.2, 12.8, 47.8]),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect_err("404 ocean geocell must reject export");
+    assert!(
+        ocean_err.contains("ocean") || ocean_err.contains("no DEM data"),
+        "expected ocean rejection message, got {ocean_err}"
+    );
+
     let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
         .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     let _ = srv.join();

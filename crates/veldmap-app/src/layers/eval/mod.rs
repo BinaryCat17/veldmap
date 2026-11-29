@@ -49,7 +49,7 @@ pub(crate) use batch::{
     partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
     safe_remote_batch_cap_bytes,
 };
-pub(crate) use polygon_mask::{ProjectedPolygonMask, collection_geocells, polygons_geocells};
+pub(crate) use polygon_mask::{ProjectedPolygonMask, collection_geocells};
 
 /// Map WGS84 `(lat_deg, lon_deg)` to integer pixel coordinates `(px, py)` on a
 /// `width × height` raster bound by `frame` (`None` outside the raster footprint).
@@ -231,21 +231,20 @@ pub(crate) struct BandInputSpec {
     pub(crate) refresh_remote: Option<RemoteCogSourceSpec>,
 }
 
-/// Resolve physical units for `band` on `desc`, falling back to GeoTIFF
-/// `VerticalUnitsGeoKey` (`4099`) strictly for single-band non-SCL rasters
-/// (so multi-band orthophotos in compound CRSs never tag reflectance as metres).
+/// Resolve physical units for `band` on `desc`, applying canonical vertical
+/// unit precedence (explicit `4099` > `band.units` > inferred `4096`) strictly
+/// for single-band non-SCL rasters so multi-band orthophotos in compound CRSs
+/// never tag reflectance as metres.
 fn resolve_eval_band_units(
     desc: &veldmap_raster::RasterDescription,
     band: BandKey,
     is_scl: bool,
 ) -> Option<String> {
-    desc.band_info(band)
-        .and_then(|b| b.units.clone())
-        .or_else(|| {
-            (!is_scl && desc.indexed_bands().count() == 1)
-                .then(|| desc.vertical_units.clone())
-                .flatten()
-        })
+    if !is_scl && desc.indexed_bands().count() == 1 {
+        desc.vertical_unit_for_band(band).map(str::to_owned)
+    } else {
+        desc.band_info(band).and_then(|b| b.units.clone())
+    }
 }
 
 impl BandInputSpec {
@@ -1319,27 +1318,24 @@ fn open_band_asset_for_eval(
     })
 }
 
-/// Open a single unopened `1°×1°` `DemMosaic` geocell off the UI thread for
-/// analytics or single-geocell Float32 GeoTIFF export, releasing its initial
-/// HTTP head pin immediately and returning `Ok(None)` when the server responds
-/// with HTTP `404 Not Found` (absent / ocean geocell).
-pub(crate) fn open_dem_mosaic_geocell_for_eval(
-    eval_ctx: &EvalRuntimeCtx,
-    preset: DemMosaicPreset,
-    base_url: &str,
-    coord: GeocellCoord,
+/// Open a single unopened `1°×1°` `DemMosaic` geocell URL off the UI thread
+/// (shared by analytics, GeoTIFF export, and on-click Click-to-Inspect),
+/// releasing its initial HTTP head pin immediately and returning `Ok(None)`
+/// when the server responds with HTTP `404 Not Found` (absent / ocean geocell).
+pub(in crate::layers) fn open_dem_mosaic_geocell_url(
+    rt: &OverlayRuntime,
+    url: &str,
     cancel: &CancelToken,
 ) -> Result<Option<BandInputSpec>, String> {
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let Some(net) = eval_ctx.runtime.net.clone() else {
+    let Some(net) = rt.net.clone() else {
         return Err("network subsystem is unavailable".to_owned());
     };
-    let url = preset.geocell_url(base_url, coord);
     let range_source = match net.handle().block_on(HttpRangeSource::open_async(
         Arc::clone(&net),
-        &url,
+        url,
         HttpRangeConfig::default(),
         cancel,
     )) {
@@ -1359,19 +1355,16 @@ pub(crate) fn open_dem_mosaic_geocell_for_eval(
         nodata: None,
         unit: Some("m".to_owned()),
     }];
-    let (source, frame) = open_remote_cog_source(
-        range_source.clone(),
-        &external_bands,
-        &eval_ctx.runtime.budget,
-        cancel,
-    )
-    .map_err(|e| {
-        if cancel.is_cancelled() {
-            "cancelled".to_owned()
-        } else {
-            e.message
-        }
-    })?;
+    let (source, frame) =
+        open_remote_cog_source(range_source.clone(), &external_bands, &rt.budget, cancel).map_err(
+            |e| {
+                if cancel.is_cancelled() {
+                    "cancelled".to_owned()
+                } else {
+                    e.message
+                }
+            },
+        )?;
 
     let band = BandKey::Index(0);
     let desc = source.description();
@@ -1390,4 +1383,19 @@ pub(crate) fn open_dem_mosaic_geocell_for_eval(
         vertical_to_metres,
         refresh_remote: None,
     }))
+}
+
+/// Open a single unopened `1°×1°` `DemMosaic` geocell off the UI thread for
+/// analytics or single-geocell Float32 GeoTIFF export, releasing its initial
+/// HTTP head pin immediately and returning `Ok(None)` when the server responds
+/// with HTTP `404 Not Found` (absent / ocean geocell).
+pub(crate) fn open_dem_mosaic_geocell_for_eval(
+    eval_ctx: &EvalRuntimeCtx,
+    preset: DemMosaicPreset,
+    base_url: &str,
+    coord: GeocellCoord,
+    cancel: &CancelToken,
+) -> Result<Option<BandInputSpec>, String> {
+    let url = preset.geocell_url(base_url, coord);
+    open_dem_mosaic_geocell_url(&eval_ctx.runtime, &url, cancel)
 }

@@ -2,10 +2,11 @@
 //! (`Rgba8UnormSrgb`), `Scientific` (`R32Float` 8-tap nodata-trilinear + live
 //! linear/dB stretch + colormap), `Categorical` (`R8Uint`/`R16Uint`),
 //! analytical `Relief` (`R32Float` 56 B contravariant-tangent Hillshade /
-//! Slope / Aspect), multi-asset screen-space `BandMath` (`1..=4` `R32Float`
-//! scratch passes with MRT fast path + optional `R8Uint` `SCL` mask +
-//! fullscreen composite), and dual-epoch `TemporalDiff` / 0%-bleed-through
-//! `TemporalCrossFade` layers.
+//! Slope / Aspect), multi-geocell `DemMosaic` (`Rgba8UnormSrgb` `blend: None`
+//! scratch + single fullscreen Multiply/Alpha composite), multi-asset
+//! screen-space `BandMath` (`1..=4` `R32Float` scratch passes with MRT fast
+//! path + optional `R8Uint` `SCL` mask + fullscreen composite), and dual-epoch
+//! `TemporalDiff` / 0%-bleed-through `TemporalCrossFade` layers.
 
 mod band_math;
 mod dem_mosaic;
@@ -563,9 +564,9 @@ impl OverlayRenderer {
     }
 
     /// Record the shared viewport scratch passes for any scratch-backed overlay
-    /// layer (`BandMath`, `TemporalDiff`, or `TemporalCrossFade`), constrained
-    /// to its clamped projected-AABB scissor rect. Returns `true` if the layer
-    /// should proceed to fullscreen composite.
+    /// layer (`BandMath`, `TemporalDiff`, `TemporalCrossFade`, or `DemMosaic`),
+    /// constrained to its clamped projected-AABB scissor rect. Returns `true`
+    /// if the layer should proceed to fullscreen composite.
     pub(super) fn record_scratch_layer_passes<'a>(
         &'a self,
         encoder: &mut wgpu::CommandEncoder,
@@ -607,8 +608,8 @@ impl OverlayRenderer {
     }
 
     /// Record the scissored fullscreen composite draw for a scratch-backed
-    /// layer (`BandMath`, `TemporalDiff`, or `TemporalCrossFade`) inside an
-    /// open depth-less `Rgba8UnormSrgb` color pass, then restore the
+    /// layer (`BandMath`, `TemporalDiff`, `TemporalCrossFade`, or `DemMosaic`)
+    /// inside an open depth-less `Rgba8UnormSrgb` color pass, then restore the
     /// full-viewport scissor rect for subsequent draws.
     pub(super) fn record_scratch_layer_composite<'a>(
         &'a self,

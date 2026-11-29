@@ -1,8 +1,9 @@
 //! Raster overlay subsystem: ordered multi-asset local & remote COG overlay
-//! stack (`SingleRaster`, `BandMath`, and multi-temporal `Timeline`), two-lane
-//! `StreamKey`-scoped scheduling with offloaded QOI + byte-shuffled LZ4 disk
-//! caching, non-blocking local/remote single & multi-asset open/reload I/O,
-//! background band statistics, and typed zoom-invariant CPU cursor readouts.
+//! stack (`SingleRaster`, `BandMath`, multi-temporal `Timeline`, and global
+//! `DemMosaic`), two-lane `StreamKey`-scoped scheduling with offloaded QOI +
+//! byte-shuffled LZ4 disk caching, non-blocking local/remote single &
+//! multi-asset open/reload I/O, background band statistics, and typed
+//! zoom-invariant CPU cursor readouts.
 
 mod asset;
 mod band_math;
@@ -40,10 +41,9 @@ pub(crate) use crs_override::CrsOverride;
 pub(crate) use cursor::{
     ClickInspectLayerEntry, CursorReadout, CursorReadoutValue, DiffEpochSample,
 };
-#[cfg(test)]
-pub(crate) use dem_mosaic::DemMosaicSummary;
 pub(crate) use dem_mosaic::{
     DemMosaicOpenRequest, DemMosaicPersistEntry, DemMosaicPreset, GeocellCoord,
+    sanitize_dem_mosaic_base_url,
 };
 pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,

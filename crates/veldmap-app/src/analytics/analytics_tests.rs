@@ -971,8 +971,9 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
     let c1 = GeocellCoord::new(47, 11).expect("N47E011");
     let p0 = DemMosaicPreset::CopDemGlo30.geocell_url("", c0).to_owned();
     let p1 = DemMosaicPreset::CopDemGlo30.geocell_url("", c1).to_owned();
-    // Constant elevation 500 m in N47E010 and N47E011 (exact 0° slope) so any
-    // double-counting across the shared 11.0°E seam shows up directly in valid_px!
+    // Linear eastward ramp `1000 + (lon - 10) * 100` m across N47E010 and N47E011
+    // so both mean elevation (1121.875 m) and analytical WGS84 geographic slope
+    // (~0.0758° at 47.5°N) verify seam dedup and metric tangents together.
     let b0 =
         build_cop_dem_geocell_tiff_bytes(c0, |_lat, lon| (1000.0 + (lon - 10.0) * 100.0) as f32);
     let b1 =
@@ -1050,9 +1051,181 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
     assert_eq!(mosaic_slope.rows[0].status, EpochRowStatus::Ok);
     assert_eq!(mosaic_slope.unit.as_deref(), Some("°"));
     assert_eq!(mosaic_slope.rows[0].stats.valid_px, 216);
-    assert!(mosaic_slope.rows[0].stats.mean.expect("slope mean") > 0.0);
+    // At 47.5°N, 1° lon ~= 75,300 m, so 100 m / 1° => atan(100 / 75300) ~= 0.0761°.
+    let mosaic_slope_mean = mosaic_slope.rows[0].stats.mean.expect("slope mean");
+    assert!(
+        (mosaic_slope_mean - 0.0761).abs() < 0.005,
+        "expected analytical WGS84 geographic slope ~0.0761°, got {mosaic_slope_mean}°"
+    );
+
+    // > 16 geocells must be rejected cleanly with non-misleading wording.
+    let huge_poly = Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(40.1, 0.1),
+                GeoPoint::new(40.1, 10.9),
+                GeoPoint::new(45.9, 10.9),
+                GeoPoint::new(45.9, 0.1),
+                GeoPoint::new(40.1, 0.1),
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let huge_col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Too Big".into()),
+            GeoJsonGeometry::Polygon(huge_poly),
+        )],
+    };
+    let huge_err = run_zonal_series_job(
+        &dm_target,
+        "huge_aoi",
+        &huge_col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect_err("> 16 geocells must be rejected");
+    assert!(
+        huge_err.contains("more than 16 DEM mosaic geocells"),
+        "expected clear guardrail wording, got {huge_err}"
+    );
 
     let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
         .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     let _ = server_handle.join();
+}
+
+#[test]
+fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighting() {
+    let mut h = TestHarness::new("slope_halo_and_latband", 4 * 1024 * 1024);
+    let cancel = CancelToken::new();
+
+    // Part A: 32×32 DEM with 16×16 tiles (4 tiles -> every tile's 1-px halo
+    // crosses tile boundaries), planar 10 m/px rise in both X and Y (slope =
+    // atan(sqrt(2)) ~= 54.7356°).
+    let multi_tile_path = h.tmp_dir.join("multi_tile_dem.tif");
+    write_tiled_f32_geotiff(
+        &multi_tile_path,
+        32,
+        32,
+        16,
+        10.0,
+        None,
+        Some((1.0, 0.0, "m")),
+        |x, y| ((x as f64) * 10.0 + (y as f64) * 10.0) as f32,
+    )
+    .expect("write 32x32 tiled DEM");
+    let dem_id = h.open_local_sync(&multi_tile_path);
+    let dem_target = h
+        .overlays
+        .snapshot_analytics_target(dem_id)
+        .expect("snapshot multi-tile DEM");
+    let frame = utm37_frame(32, 32, 10.0);
+    let poly = Polygon {
+        exterior: rect_ring_on_frame(&frame, 32, 32, 2.0, 2.0, 30.0, 30.0),
+        holes: Vec::new(),
+    };
+    let col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("4-Tile Slope".into()),
+            GeoJsonGeometry::Polygon(poly),
+        )],
+    };
+    let res = run_zonal_series_job(
+        &dem_target,
+        "multi_tile_aoi",
+        &col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::SlopeDeg,
+        &cancel,
+        |_| {},
+    )
+    .expect("multi-tile cross-chunk zonal slope");
+    assert_eq!(res.rows[0].stats.valid_px, 28 * 28);
+    let expected_deg = 2.0_f64.sqrt().atan().to_degrees();
+    let mean_deg = res.rows[0].stats.mean.expect("mean slope");
+    assert!(
+        (mean_deg - expected_deg).abs() < 0.2,
+        "cross-chunk 4-tile slope expected ~{expected_deg:.2}°, got {mean_deg:.2}°"
+    );
+
+    // Part B: Cross-50°N latitude-band transition (COP-DEM GLO-30 steps lon
+    // resolution at ±50°): south geocell N49E010 has 33×17 pixels (2x finer lon)
+    // at 100 m; north geocell N50E010 has 17×17 pixels at 200 m.
+    // Over a symmetric lat strip [49.75..50.25], ground areas are nearly equal
+    // (~cos(49.875°) vs cos(50.125°)), so WeightMode::CosLat MUST weight by
+    // angular pixel area and yield mean ~150 m (NOT ~133 m biased 2:1 south!).
+    let c_south = GeocellCoord::new(49, 10).expect("N49E010");
+    let c_north = GeocellCoord::new(50, 10).expect("N50E010");
+    let p_south = DemMosaicPreset::CopDemGlo30
+        .geocell_url("", c_south)
+        .to_owned();
+    let p_north = DemMosaicPreset::CopDemGlo30
+        .geocell_url("", c_north)
+        .to_owned();
+    let b_south = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes_rect(
+        49,
+        10,
+        33,
+        17,
+        64,
+        |_, _| 100.0,
+    )
+    .expect("south 33x17 cog");
+    let b_north = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes_rect(
+        50,
+        10,
+        17,
+        17,
+        64,
+        |_, _| 200.0,
+    )
+    .expect("north 17x17 cog");
+    let (base_url, srv) = spawn_mock_cop_dem_server(vec![(p_south, b_south), (p_north, b_north)]);
+    let mut req = DemMosaicOpenRequest::cop_dem_glo30();
+    req.custom_base_url = Some(base_url.clone());
+    let (dm_id, _) = h.overlays.open_dem_mosaic(req).expect("open mosaic");
+    let dm_target = h
+        .overlays
+        .snapshot_analytics_target(dm_id)
+        .expect("snapshot mosaic");
+    let band_poly = Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(49.74, 10.1),
+                GeoPoint::new(49.74, 10.9),
+                GeoPoint::new(50.24, 10.9),
+                GeoPoint::new(50.24, 10.1),
+                GeoPoint::new(49.74, 10.1),
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let band_col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("50N Transition".into()),
+            GeoJsonGeometry::Polygon(band_poly),
+        )],
+    };
+    let coslat_res = run_zonal_series_job(
+        &dm_target,
+        "band_aoi",
+        &band_col,
+        WeightMode::CosLat,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("CosLat cross-50N mosaic stats");
+    let coslat_mean = coslat_res.rows[0].stats.mean.expect("coslat mean");
+    assert!(
+        (coslat_mean - 150.0).abs() < 3.0,
+        "CosLat must scale by per-geocell angular pixel area across 50°N transition (~150 m), got {coslat_mean} m"
+    );
+
+    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
+        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    let _ = srv.join();
 }

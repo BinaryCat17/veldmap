@@ -48,7 +48,8 @@ VeldMap is a strict 3-tier acyclic workspace with zero horizontal dependencies a
      │    │                     ─► Scissored fullscreen BandMath composite into color target
      │    ├─ TemporalDiff layer ─► Epoch A R32Float+SCL ─► band_math_reduce.wgsl ─► Epoch B R32Float+SCL ─► Diff composite
      │    ├─ TemporalCrossFade  ─► Epoch A/B bake into 0..=2 Rgba8UnormSrgb scratch targets (@group(3)) ─► 0%-bleed cross-fade
-     │    ├─ Direct overlays    ─► Swipe-scissored Display / Scientific (R32Float) / Categorical (R8/R16Uint)
+     │    ├─ DemMosaic layer    ─► Visible 1°×1° geocells into rgba_scratch[0] (blend: None) ─► Single Multiply/Alpha composite
+     │    ├─ Direct overlays    ─► Swipe-scissored Display / Scientific (R32Float) / Categorical (R8/R16Uint) / Relief (56 B tangent)
      │    └─ Tail (full vp)     ─► Draped GeoJSON / Measure / STAC ribbon-hatch vectors + fwidth() graticule
      ├─ Optional clean-frame COPY_SRC OffscreenReadback ─► app/png_export.rs + export/ (veldmap-png-export)
      └─ GlobePaintCallback::paint ─► 1:1 FilterMode::Nearest sRGB composite into egui swapchain
@@ -59,7 +60,7 @@ VeldMap is a strict 3-tier acyclic workspace with zero horizontal dependencies a
 
 | Module | Responsibility |
 |---|---|
-| `analytics/` | Off-UI-thread `AnalyticsController` & scan engine (`engine.rs`, `stats.rs`, `csv.rs`, presentation-safe `types.rs`) for multi-polygon AOI zonal stats, 1D pixel & parcel time-series, linked globe highlight, and RFC 4180 CSV export |
+| `analytics/` | Off-UI-thread `AnalyticsController` & scan engine (`engine.rs`, `stats.rs`, `csv.rs`, presentation-safe `types.rs`) for multi-polygon AOI zonal stats (value/elevation & metre-normalized slope), multi-geocell `DemMosaic` scans, 1D pixel & parcel time-series, linked globe highlight, and RFC 4180 CSV export |
 | `app/` | `eframe::App` shell (`VeldmapApp`), keyboard/mouse input, non-blocking `rfd` dialogs (including `.veldmap.json` save/load), split-screen swipe controller (`swipe.rs`), async PNG export controller (`png_export.rs`), `egui_wgpu::CallbackResources` bridge, `session.json` sync & restore tracker |
 | `band_math.rs` | Dependency-free Band Math formula contract and shared RGB gamma bounds |
 | `basemap/` | Bundled NASA Blue Marble & live HTTP basemap policy, tile-carrier selection, and decode/disk adapters |
@@ -67,12 +68,13 @@ VeldMap is a strict 3-tier acyclic workspace with zero horizontal dependencies a
 | `export/` | Off-UI-thread cartographic PNG compositor (`mod.rs`, `skrifa` DejaVu typography in `font.rs`, backed by `veldmap-raster::encode_png_rgba8`) and streaming Float32 GeoTIFF export engine/controller (`geotiff.rs`, presentation-safe `geotiff_types.rs`, backed by `veldmap-raster::Float32GeoTiffWriter`) |
 | `format.rs` | Pure-Rust GIS display formatters (coordinates, MGRS, metric distances, GSD, areas, and 1–2–5 scale bar geometry) |
 | `gpu_tiles/` | Bounded `GpuTileCache` and enqueue-bounded `PendingUploads` coarsest-first uploader |
-| `layers/` | `OverlayManager`, `LayerStack`, `OverlayLayer` (`layer/`), `RasterAsset`, multi-asset `BandMath`, multi-temporal `Timeline` (`timeline/`), shared CPU evaluation / batching / polygon-mask seam (`eval/`), background I/O/decode/tile-write workers, and CPU `CursorProber` / `ClickInspector` (`cursor/`) |
+| `layers/` | `OverlayManager`, `LayerStack`, `OverlayLayer` (`layer/`), `RasterAsset`, multi-asset `BandMath`, multi-temporal `Timeline` (`timeline/`), global virtual `DemMosaic` (`dem_mosaic/`), shared CPU evaluation / batching / polygon-mask seam (`eval/`), background I/O/decode/tile-write workers, and CPU `CursorProber` / `ClickInspector` (`cursor/`) |
 | `measure.rs` | Interactive Karney WGS84 geodesic distance/area measurement session & GeoJSON export |
-| `render/` | Offscreen `GlobeRenderer`, `OverlayRenderer`, `VectorRenderer`, `ScratchTargetPool` (`R32Float`, `R8Uint`, and `Rgba8UnormSrgb` targets), `TemporalDiff`/`TemporalCrossFade` (`band_math_reduce.wgsl`), `SwipeRenderState`/`ResolvedSwipe`, `OffscreenReadback`, `DynamicUniformArena`, `TileBindGroupCache`, and `DrawSnapshot` (`snapshot/`) |
+| `render/` | Offscreen `GlobeRenderer`, `OverlayRenderer`, `VectorRenderer`, `ScratchTargetPool` (`R32Float`, `R8Uint`, and `Rgba8UnormSrgb` targets), analytical `Relief` (`overlay_relief.wgsl`) & `DemMosaic` scratch compositing, `TemporalDiff`/`TemporalCrossFade` (`band_math_reduce.wgsl`), `SwipeRenderState`/`ResolvedSwipe`, `OffscreenReadback`, `DynamicUniformArena`, `TileBindGroupCache`, and `DrawSnapshot` (`snapshot/`) |
 | `scene/` | `SceneState` mediator owning caches, dynamic VRAM accounting (`vram.rs`), per-frame upload/snapshot orchestration (`frame.rs`), decode pool, shared `NetContext`, managers, and deterministic shutdown |
 | `stac/` | `StacSession` async catalog search (`sortby`, bounded `GET`/`POST`+`merge` pagination), named profiles & `401`/`403` refresh policies, MGRS-tile `Timeline` grouping (`timeline.rs`), AOI state, and read-only UI DTOs |
 | `storage/` | `settings.json` (`settings/`), `session.json`, portable `.veldmap.json` (`project.rs`), tagged layer schemas (`layers/`, `wire.rs`), and async `DiskCacheWorker` |
+| `terrain.rs` | Dependency-free analytical terrain relief modes (`Hillshade`, `Slope`, `Aspect`), blend modes, and parameter clampers |
 | `ui/` | Presentation-only `egui` views emitting typed actions (zero `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports) |
 | `vectors.rs` | Retained GeoJSON vector layers and off-UI-thread spherical tessellation |
 | `worker.rs` | Lightweight single-thread background worker primitive |

@@ -1,8 +1,8 @@
 //! Headless offscreen `wgpu` smoke tests for analytical terrain relief
 //! (`Hillshade` Normal + Multiply drape with NaN/opacity handling, `Slope`,
 //! `Aspect`, `carrier_level` scaling, `gutter = 1` seam continuity,
-//! `gutter = 0` border slope preservation, and 32 B / 56 B mesh-cache
-//! non-aliasing).
+//! `gutter = 0` border slope preservation, 32 B / 56 B mesh-cache
+//! non-aliasing, and `DemMosaic` `Rgba8UnormSrgb` scratch compositing).
 
 use std::sync::Arc;
 
@@ -566,7 +566,7 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
     // - North geocell [50°N..51°N, 7°E..8°E]: 33×65 PixelIsPoint (dx = 1/32°, dy = -1/64°)
     //   Top-left corner shifted by -0.5 px => lon_0 = 7.0 - 0.5/32, lat_0 = 51.0 + 0.5/64.
     // Both geocells overlap by ±0.5 px along lat = 50.0°N and share an identical
-    // analytical planar elevation surface z(lat, lon) = 1000 + 25000*(lon - 7) + 25000*(lat - 49).
+    // analytical planar elevation surface z(lat, lon) = 1000 + 30000*(lon - 7) + 30000*(lat - 49).
     let south_w = 65u32;
     let south_h = 65u32;
     let dx_s = 1.0 / 64.0;
@@ -797,7 +797,147 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
         "DemMosaic Slope seam ({slope_seam:?}) must match interior ({slope_north:?})"
     );
 
-    // 3) Swipe curtain clips DemMosaic cleanly before scratch passes (left half untouched ortho).
+    // 3) Hillshade Multiply at partial opacity = 0.5 must match Direct SingleRaster
+    //    Hillshade Multiply numerically (verifying premultiplied linear-light
+    //    composite + sRGB scratch roundtrip) with zero seam double-darkening.
+    let mut snap_half = build_empty_snapshot(cam, width, height, &config);
+    snap_half.overlays = vec![
+        bg_layer.clone(),
+        make_mosaic(ReliefMode::Hillshade, ReliefBlendMode::Multiply, 45.0, 0.5),
+    ];
+    let half_px = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_half),
+    );
+    let tw_s = (south_w + 2) as f32;
+    let th_s = (south_h + 2) as f32;
+    let direct_south_half = single_patch_layer(
+        78,
+        0.5,
+        DrawOverlayTrack::Relief(ReliefTrackParams {
+            scale: 1.0,
+            offset: 0.0,
+            mode: ReliefMode::Hillshade,
+            blend_mode: ReliefBlendMode::Multiply,
+            sun_azimuth_deg: 45.0,
+            sun_altitude_deg: 45.0,
+            z_factor: 1.0,
+            slope_max_deg: 45.0,
+            colormap: ColormapId::Inferno,
+            invert_colormap: false,
+        }),
+        &frame_south,
+        (south_w, south_h),
+        src_s,
+        1,
+        OverlayVertexLayout::Relief,
+        [
+            1.0 / tw_s,
+            1.0 / th_s,
+            (south_w as f32) / tw_s,
+            (south_h as f32) / th_s,
+        ],
+        0,
+        Arc::clone(&tex_s),
+    );
+    let mut snap_direct_half = build_empty_snapshot(cam, width, height, &config);
+    snap_direct_half.overlays = vec![bg_layer.clone(), direct_south_half];
+    let direct_half_px = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_direct_half),
+    );
+    let mosaic_half_south = pixel_at(&half_px, width, mid_x, height / 2 + 12);
+    let direct_half_south = pixel_at(&direct_half_px, width, mid_x, height / 2 + 12);
+    let mosaic_half_seam = pixel_at(&half_px, width, mid_x, height / 2);
+    assert!(
+        mosaic_half_south[0] > south_in[0] + 10 && mosaic_half_south[0] < 215,
+        "opacity=0.5 Multiply ({mosaic_half_south:?}) must sit strictly between opacity=1.0 ({south_in:?}) and unshaded ortho (220)"
+    );
+    assert!(
+        mosaic_half_south[0].abs_diff(direct_half_south[0]) <= 2
+            && mosaic_half_south[1].abs_diff(direct_half_south[1]) <= 2
+            && mosaic_half_south[2].abs_diff(direct_half_south[2]) <= 2,
+        "DemMosaic opacity=0.5 Multiply ({mosaic_half_south:?}) must match Direct SingleRaster ({direct_half_south:?})"
+    );
+    assert!(
+        mosaic_half_seam[0].abs_diff(mosaic_half_south[0]) <= 4,
+        "opacity=0.5 50°N seam ({mosaic_half_seam:?}) must not double-darken vs interior ({mosaic_half_south:?})"
+    );
+
+    // 4) Uncovered / NaN scratch pixels inside the composite scissor rect under
+    //    Rgba0Multiply must discard cleanly and leave the underlying orthophoto
+    //    untouched (never darkening transparent scratch to black).
+    let src_nan = SourceId::from_stable_key("dem-mosaic-n50-e007-nan");
+    let (_, tex_nan) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        src_nan,
+        0,
+        0,
+        0,
+        0,
+        north_w,
+        north_h,
+        1,
+        |_, _| f32::NAN,
+    );
+    let mut snap_nan_hole = build_empty_snapshot(cam, width, height, &config);
+    snap_nan_hole.overlays = vec![
+        bg_layer.clone(),
+        DrawOverlayLayer {
+            layer_id: 79,
+            opacity: 1.0,
+            content: DrawOverlayContent::DemMosaic(Box::new(DrawDemMosaicLayer {
+                relief: ReliefTrackParams {
+                    scale: 1.0,
+                    offset: 0.0,
+                    mode: ReliefMode::Hillshade,
+                    blend_mode: ReliefBlendMode::Multiply,
+                    sun_azimuth_deg: 45.0,
+                    sun_altitude_deg: 45.0,
+                    z_factor: 1.0,
+                    slope_max_deg: 45.0,
+                    colormap: ColormapId::Inferno,
+                    invert_colormap: false,
+                },
+                geocells: vec![
+                    make_geocell(&frame_south, south_w, south_h, src_s, &tex_s),
+                    make_geocell(&frame_north, north_w, north_h, src_nan, &tex_nan),
+                ],
+            })),
+        },
+    ];
+    let nan_hole_px = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_nan_hole),
+    );
+    let north_hole = pixel_at(&nan_hole_px, width, mid_x, height / 2 - 16);
+    let south_valid = pixel_at(&nan_hole_px, width, mid_x, height / 2 + 16);
+    assert!(
+        north_hole[0].abs_diff(220) <= 2
+            && north_hole[1].abs_diff(140) <= 2
+            && north_hole[2].abs_diff(80) <= 2,
+        "NaN/uncovered pixels inside DemMosaic Multiply scissor must preserve orthophoto [220,140,80], got {north_hole:?}"
+    );
+    assert!(
+        south_valid[0] < 185,
+        "valid south geocell must remain shaded alongside NaN north geocell, got {south_valid:?}"
+    );
+
+    // 5) Swipe curtain clips DemMosaic cleanly before scratch passes (left half untouched ortho).
     let mut snap_swipe = build_empty_snapshot(cam, width, height, &config);
     snap_swipe.overlays = vec![
         bg_layer.clone(),

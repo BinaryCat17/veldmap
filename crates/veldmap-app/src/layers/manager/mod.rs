@@ -86,7 +86,7 @@ pub(crate) struct OverlayManager {
     stack: LayerStack,
     next_layer_id: u64,
     next_relaid: u64,
-    next_timeline_open_seq: u64,
+    next_async_open_seq: u64,
     workspace_epoch: u64,
     workspace_cancel: CancelToken,
     runtime: Arc<OverlayRuntime>,
@@ -145,7 +145,7 @@ impl OverlayManager {
             stack: LayerStack::default(),
             next_layer_id: 1,
             next_relaid: 1,
-            next_timeline_open_seq: 1,
+            next_async_open_seq: 1,
             workspace_epoch: 1,
             workspace_cancel,
             runtime,
@@ -202,7 +202,9 @@ impl OverlayManager {
     ) -> u64 {
         let aspect = f64::from(width_px.max(1)) / f64::from(height_px.max(1));
         let frustum = camera.frustum(aspect);
-        self.stack.visible_appetite_weight_bytes(&frustum)
+        let viewport_mpp = camera.metres_per_pixel(f64::from(height_px.max(1)));
+        self.stack
+            .visible_appetite_weight_bytes(&frustum, viewport_mpp)
     }
 
     pub(crate) fn topmost_visible_source_pixel_size_m(&self) -> Option<(f64, f64)> {
@@ -616,7 +618,7 @@ impl OverlayManager {
         self.runtime.cancel_sources(all_sources);
         for layer in self.stack.layers_mut() {
             layer.cancel_stats_job();
-            layer.cancel_timeline_loading();
+            layer.cancel_async_loading();
             if let Some(tok) = layer.take_reload_cancel() {
                 tok.cancel();
             }

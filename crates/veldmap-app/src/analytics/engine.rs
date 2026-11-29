@@ -19,11 +19,11 @@
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    Frame, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, Polygon, polygon_area_m2,
+    Frame, FrameExportGeoref, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, polygon_area_m2,
     resolve_feature_ids,
 };
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::sample_terrain_from_3x3_scaled;
+use veldmap_core::tile::sample_terrain_from_3x3;
 use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RegionChunkPlan};
 
 use crate::colormap::sentinel2_scl_class_name;
@@ -31,9 +31,9 @@ use crate::layers::GeocellCoord;
 use crate::layers::eval::{
     AnalyticsLayerTarget, AnalyticsTargetKind, BandInputSpec, DecodedBandWindow, EvalPixelOutcome,
     MAX_REF_BATCH_DECODED_BYTES, ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig,
-    decode_band_rect_batched, decode_band_rects_batched, eval_scalar_from_samples,
-    map_ref_pixel_to_band, map_ref_rect_to_band_rect, open_dem_mosaic_geocell_for_eval,
-    open_timeline_epoch_for_eval, partition_ref_batches, polygons_geocells,
+    SlidingBandCache, collection_geocells, decode_band_rect_batched, decode_band_rects_batched,
+    eval_scalar_from_samples, map_ref_pixel_to_band, map_ref_rect_to_band_rect,
+    open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval, partition_ref_batches,
     prefetch_band_batch_with_retry, read_region_chunk_with_retry, safe_remote_batch_cap_bytes,
 };
 
@@ -127,17 +127,10 @@ fn eval_pixel_slope_on_band(
         ctx,
     )?;
     let window = gather_3x3_window(px, py, w, h, |nx, ny| win.sample_f64(nx, ny));
-    let slope = sample_terrain_from_3x3_scaled(
-        &input.frame,
-        w,
-        h,
-        px,
-        py,
-        window,
-        input.vertical_to_metres,
-    )
-    .and_then(|t| t.slope_deg)
-    .filter(|v| v.is_finite());
+    let slope =
+        sample_terrain_from_3x3(&input.frame, w, h, px, py, window, input.vertical_to_metres)
+            .and_then(|t| t.slope_deg)
+            .filter(|v| v.is_finite());
     Ok(match slope {
         Some(v) => EvalPixelOutcome::Value(v),
         None => EvalPixelOutcome::Nodata,
@@ -339,16 +332,13 @@ pub(crate) fn run_pixel_series_job(
             } else {
                 open_dem_mosaic_geocell_for_eval(&target.ctx, *preset, base_url, coord, cancel)?
             };
-            let outcome = if let Some(mut band) = band_opt {
+            let outcome = if let Some(band) = band_opt {
                 let mut spec = ScalarEvalSpec::Single {
-                    input: band.clone(),
+                    input: band,
                     band_label: coord.short_label(),
                 };
                 let (o, _) =
                     eval_pixel_on_spec(target, &mut spec, point.lat, point.lon, metric, &ctx)?;
-                drop(spec);
-                // Reassign to silence unused-mut while explicitly dropping temporary handles.
-                let _ = &mut band;
                 o
             } else {
                 EvalPixelOutcome::Nodata
@@ -554,6 +544,115 @@ impl EpochScanError {
     }
 }
 
+/// Soft cap on decoded `f64` chunks retained in [`SlidingBandCache`] during
+/// multi-chunk zonal `Slope (°)` scans (`32 MiB` = 16 `512×512` `f64` tiles,
+/// holding 2 full rows of an 8-column COP-DEM geocell so interior chunks decode
+/// ~1× instead of re-decoding 3×3 halos per chunk).
+const SLOPE_CACHE_MAX_BYTES: usize = 2 * MAX_REF_BATCH_DECODED_BYTES;
+
+struct PreparedZonalGrid {
+    projected: Vec<ProjectedAoiPolygon>,
+    plans: Vec<RegionChunkPlan>,
+}
+
+/// Project all AOI polygons onto `ref_band`'s canonical grid, enforce the
+/// cumulative `MAX_AOI_PIXELS_PER_EPOCH` guardrail, and plan strictly
+/// polygon-intersecting chunks.
+fn prepare_projected_zonal_grid(
+    ref_band: &BandInputSpec,
+    polygons: &[AoiPolygonInfo],
+    cumulative_bbox_px: &mut u64,
+    cancel: &CancelToken,
+) -> Result<Option<PreparedZonalGrid>, EpochScanError> {
+    let ref_frame = &ref_band.frame;
+    let ref_w = ref_band.width();
+    let ref_h = ref_band.height();
+
+    let mut projected: Vec<ProjectedAoiPolygon> = Vec::new();
+    let mut union_x0 = u32::MAX;
+    let mut union_y0 = u32::MAX;
+    let mut union_x1 = 0u32;
+    let mut union_y1 = 0u32;
+
+    for poly in polygons {
+        if let Some(mask) =
+            ProjectedPolygonMask::from_geometry(&poly.geometry, ref_frame, ref_w, ref_h)
+        {
+            let bounds = mask.bounds;
+            let area_px = u64::from(bounds.width).saturating_mul(u64::from(bounds.height));
+            *cumulative_bbox_px = cumulative_bbox_px.saturating_add(area_px);
+            union_x0 = union_x0.min(bounds.x0);
+            union_y0 = union_y0.min(bounds.y0);
+            union_x1 = union_x1.max(bounds.x1());
+            union_y1 = union_y1.max(bounds.y1());
+            projected.push(ProjectedAoiPolygon {
+                polygon_index: poly.polygon_index,
+                bounds,
+                mask,
+            });
+        }
+    }
+
+    if projected.is_empty() {
+        return Ok(None);
+    }
+
+    if *cumulative_bbox_px > MAX_AOI_PIXELS_PER_EPOCH {
+        return Err(EpochScanError::Guardrail(format!(
+            "AOI bounding boxes cover {:.1}M pixels on this raster (exceeding the {:.0}M-pixel safety guardrail); narrow the AOI or select fewer parcels",
+            (*cumulative_bbox_px as f64) / 1e6,
+            (MAX_AOI_PIXELS_PER_EPOCH as f64) / 1e6,
+        )));
+    }
+
+    let union_rect = PixelRect::from_bounds(union_x0, union_y0, union_x1, union_y1);
+    let all_plans = ref_band
+        .source
+        .plan_region_chunks(ref_band.spec, union_rect)
+        .map_err(|e| EpochScanError::from_io_err(e.to_string(), cancel))?;
+    let plans: Vec<RegionChunkPlan> = all_plans
+        .into_iter()
+        .filter(|plan| {
+            projected
+                .iter()
+                .any(|p| rects_intersect(p.bounds, plan.rect))
+        })
+        .collect();
+
+    Ok(Some(PreparedZonalGrid { projected, plans }))
+}
+
+/// Compute a geocell's per-pixel angular area (`deg²/px`) once for unbiased
+/// `WeightMode::CosLat` weighting across COP-DEM latitude-band spacing
+/// transitions (`±50°/60°/70°/75°/80°/85°`).
+fn pixel_angular_area_deg2(frame: &Frame, width: u32, height: u32) -> f64 {
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    if let FrameExportGeoref::Affine {
+        pixel_affine: a, ..
+    } = frame.export_georef(width, height)
+    {
+        let det = (a[0] * a[4] - a[1] * a[3]).abs();
+        if det.is_finite() && det > 0.0 {
+            return det;
+        }
+    }
+    // Interior finite-difference fallback avoiding pole clamping at fy = 0/1.
+    let (_, lon0) = frame.geodetic(0.25, 0.5);
+    let (_, lon1) = frame.geodetic(0.75, 0.5);
+    let (lat0, _) = frame.geodetic(0.5, 0.25);
+    let (lat1, _) = frame.geodetic(0.5, 0.75);
+    let dlon = (((lon1 - lon0 + 540.0).rem_euclid(360.0)) - 180.0).abs() / (0.5 * f64::from(width));
+    let dlat = (lat0 - lat1).abs() / (0.5 * f64::from(height));
+    let area = dlon * dlat;
+    if area.is_finite() && area > 0.0 {
+        area
+    } else {
+        1.0
+    }
+}
+
 /// Accumulate zonal statistics for one single-band raster (either a static
 /// `SingleRaster` / `Timeline` epoch or one `1°×1°` `DemMosaic` geocell) into
 /// `accumulators`, supporting both native scalar values and metre-normalized
@@ -579,64 +678,121 @@ fn scan_zonal_single_band_into(
     let ref_w = ref_band.width();
     let ref_h = ref_band.height();
 
-    let mut projected: Vec<ProjectedAoiPolygon> = Vec::new();
-    let mut union_x0 = u32::MAX;
-    let mut union_y0 = u32::MAX;
-    let mut union_x1 = 0u32;
-    let mut union_y1 = 0u32;
-
-    for poly in polygons {
-        if let Some(mask) =
-            ProjectedPolygonMask::from_geometry(&poly.geometry, &ref_frame, ref_w, ref_h)
-        {
-            let bounds = mask.bounds;
-            let area_px = u64::from(bounds.width).saturating_mul(u64::from(bounds.height));
-            *cumulative_bbox_px = cumulative_bbox_px.saturating_add(area_px);
-            union_x0 = union_x0.min(bounds.x0);
-            union_y0 = union_y0.min(bounds.y0);
-            union_x1 = union_x1.max(bounds.x1());
-            union_y1 = union_y1.max(bounds.y1());
-            projected.push(ProjectedAoiPolygon {
-                polygon_index: poly.polygon_index,
-                bounds,
-                mask,
-            });
-        }
-    }
-
-    if projected.is_empty() {
+    let Some(PreparedZonalGrid { projected, plans }) =
+        prepare_projected_zonal_grid(ref_band, polygons, cumulative_bbox_px, ctx.cancel)?
+    else {
         return Ok(());
-    }
-
-    if *cumulative_bbox_px > MAX_AOI_PIXELS_PER_EPOCH {
-        return Err(EpochScanError::Guardrail(format!(
-            "AOI bounding boxes cover {:.1}M pixels on this raster (exceeding the {:.0}M-pixel safety guardrail); narrow the AOI or select fewer parcels",
-            (*cumulative_bbox_px as f64) / 1e6,
-            (MAX_AOI_PIXELS_PER_EPOCH as f64) / 1e6,
-        )));
-    }
-
-    let union_rect = PixelRect::from_bounds(union_x0, union_y0, union_x1, union_y1);
-    let all_plans = ref_band
-        .source
-        .plan_region_chunks(ref_band.spec, union_rect)
-        .map_err(|e| EpochScanError::from_io_err(e.to_string(), ctx.cancel))?;
-    let plans: Vec<RegionChunkPlan> = all_plans
-        .into_iter()
-        .filter(|plan| {
-            projected
-                .iter()
-                .any(|p| rects_intersect(p.bounds, plan.rect))
-        })
-        .collect();
+    };
     let total_chunks = plans.len().max(1);
-
-    let batch_cap = safe_remote_batch_cap_bytes(ref_band, target.net());
-    let batches = partition_ref_batches(&plans, batch_cap, MAX_REF_BATCH_DECODED_BYTES);
+    let area_scale = if ownership_geocell.is_some() && weighting == WeightMode::CosLat {
+        pixel_angular_area_deg2(&ref_frame, ref_w, ref_h)
+    } else {
+        1.0
+    };
 
     let mut ref_refreshed = false;
     let mut done_chunks = 0usize;
-    let z_to_metres = ref_band.vertical_to_metres;
+
+    if metric == AnalyticsMetric::SlopeDeg {
+        // Use a single row-major budget-aware SlidingBandCache directly over
+        // `plans` so each chunk + 1-px halo neighbor is fetched & decoded at
+        // most once under `SLOPE_CACHE_MAX_BYTES` (eliminating 4x–10x re-decode
+        // amplification across tile/strip boundaries).
+        let z_to_metres = ref_band.vertical_to_metres;
+        let mut halo_cache = SlidingBandCache::new();
+        for plan in &plans {
+            if ctx.cancel.is_cancelled() {
+                return Err(EpochScanError::Cancelled);
+            }
+            on_progress(AnalyticsProgress {
+                completed_epochs: meta.completed_epochs,
+                total_epochs: meta.total_epochs,
+                completed_chunks: done_chunks,
+                total_chunks,
+                current_label: meta.date_label.to_owned(),
+            });
+
+            let mut ax0 = u32::MAX;
+            let mut ay0 = u32::MAX;
+            let mut ax1 = 0u32;
+            let mut ay1 = 0u32;
+            for proj in &projected {
+                if let Some(inter) = intersect_rects(plan.rect, proj.bounds) {
+                    ax0 = ax0.min(inter.x0);
+                    ay0 = ay0.min(inter.y0);
+                    ax1 = ax1.max(inter.x1());
+                    ay1 = ay1.max(inter.y1());
+                }
+            }
+            if ax0 >= ax1 || ay0 >= ay1 {
+                done_chunks += 1;
+                continue;
+            }
+            let halo_rect = PixelRect::from_bounds(
+                ax0.saturating_sub(1),
+                ay0.saturating_sub(1),
+                ax1.saturating_add(1).min(ref_w),
+                ay1.saturating_add(1).min(ref_h),
+            );
+            let keep_x0 = plan.rect.x0.saturating_sub(1);
+            let keep_y0 = plan.rect.y0.saturating_sub(1);
+            halo_cache
+                .update_for_rect_with_retain_budget(
+                    &target.ctx,
+                    ref_band,
+                    halo_rect,
+                    keep_x0,
+                    keep_y0,
+                    SLOPE_CACHE_MAX_BYTES,
+                    ChunkCachePolicy::ReadOnly,
+                    &mut ref_refreshed,
+                    ctx,
+                )
+                .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;
+
+            for proj in &projected {
+                if !rects_intersect(proj.bounds, plan.rect) {
+                    continue;
+                }
+                let acc = &mut accumulators[proj.polygon_index];
+                proj.for_each_covered_pixel(plan.rect, |px, py| {
+                    if let Some(owner) = ownership_geocell
+                        && !pixel_owned_by_geocell(&ref_frame, ref_w, ref_h, px, py, owner)
+                    {
+                        return;
+                    }
+                    let window = gather_3x3_window(px, py, ref_w, ref_h, |nx, ny| {
+                        halo_cache.sample_f64(nx, ny)
+                    });
+                    let slope = sample_terrain_from_3x3(
+                        &ref_frame,
+                        ref_w,
+                        ref_h,
+                        px,
+                        py,
+                        window,
+                        z_to_metres,
+                    )
+                    .and_then(|t| t.slope_deg)
+                    .filter(|v| v.is_finite());
+                    match slope {
+                        Some(s) => {
+                            let w = pixel_weight(
+                                weighting, &ref_frame, ref_w, ref_h, px, py, area_scale,
+                            );
+                            acc.push_valid(s, w);
+                        }
+                        None => acc.push_nodata(),
+                    }
+                });
+            }
+            done_chunks += 1;
+        }
+        return Ok(());
+    }
+
+    let batch_cap = safe_remote_batch_cap_bytes(ref_band, target.net());
+    let batches = partition_ref_batches(&plans, batch_cap, MAX_REF_BATCH_DECODED_BYTES);
 
     for range in batches {
         on_progress(AnalyticsProgress {
@@ -673,108 +829,30 @@ fn scan_zonal_single_band_into(
         drop(_pin);
 
         for chunk in &ref_chunks {
-            if metric == AnalyticsMetric::Default {
-                for proj in &projected {
-                    if !rects_intersect(proj.bounds, chunk.rect) {
-                        continue;
-                    }
-                    let acc = &mut accumulators[proj.polygon_index];
-                    proj.for_each_covered_pixel(chunk.rect, |px, py| {
-                        if let Some(owner) = ownership_geocell
-                            && !pixel_owned_by_geocell(&ref_frame, ref_w, ref_h, px, py, owner)
-                        {
-                            return;
-                        }
-                        match chunk.sample_f64(px, py) {
-                            Some(v) => {
-                                let w = pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py);
-                                acc.push_valid(v, w);
-                            }
-                            None => acc.push_nodata(),
-                        }
-                    });
-                }
-            } else {
-                // Compute tight active rect inside `chunk.rect` across all
-                // intersecting polygons so 1-px halo fetches stay minimal.
-                let mut ax0 = u32::MAX;
-                let mut ay0 = u32::MAX;
-                let mut ax1 = 0u32;
-                let mut ay1 = 0u32;
-                for proj in &projected {
-                    if let Some(inter) = intersect_rects(chunk.rect, proj.bounds) {
-                        ax0 = ax0.min(inter.x0);
-                        ay0 = ay0.min(inter.y0);
-                        ax1 = ax1.max(inter.x1());
-                        ay1 = ay1.max(inter.y1());
-                    }
-                }
-                if ax0 >= ax1 || ay0 >= ay1 {
+            if ctx.cancel.is_cancelled() {
+                return Err(EpochScanError::Cancelled);
+            }
+            for proj in &projected {
+                if !rects_intersect(proj.bounds, chunk.rect) {
                     continue;
                 }
-                let hx0 = ax0.saturating_sub(1);
-                let hy0 = ay0.saturating_sub(1);
-                let hx1 = ax1.saturating_add(1).min(ref_w);
-                let hy1 = ay1.saturating_add(1).min(ref_h);
-                let halo_rect = PixelRect::from_bounds(hx0, hy0, hx1, hy1);
-                let fits_in_chunk = hx0 >= chunk.rect.x0
-                    && hy0 >= chunk.rect.y0
-                    && hx1 <= chunk.rect.x1()
-                    && hy1 <= chunk.rect.y1();
-                let halo_win = if fits_in_chunk {
-                    None
-                } else {
-                    Some(
-                        decode_band_rect_batched(
-                            &target.ctx,
-                            ref_band,
-                            halo_rect,
-                            ChunkCachePolicy::ReadOnly,
-                            &mut ref_refreshed,
-                            ctx,
-                        )
-                        .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?,
-                    )
-                };
-
-                for proj in &projected {
-                    if !rects_intersect(proj.bounds, chunk.rect) {
-                        continue;
+                let acc = &mut accumulators[proj.polygon_index];
+                proj.for_each_covered_pixel(chunk.rect, |px, py| {
+                    if let Some(owner) = ownership_geocell
+                        && !pixel_owned_by_geocell(&ref_frame, ref_w, ref_h, px, py, owner)
+                    {
+                        return;
                     }
-                    let acc = &mut accumulators[proj.polygon_index];
-                    proj.for_each_covered_pixel(chunk.rect, |px, py| {
-                        if let Some(owner) = ownership_geocell
-                            && !pixel_owned_by_geocell(&ref_frame, ref_w, ref_h, px, py, owner)
-                        {
-                            return;
+                    match chunk.sample_f64(px, py) {
+                        Some(v) => {
+                            let w = pixel_weight(
+                                weighting, &ref_frame, ref_w, ref_h, px, py, area_scale,
+                            );
+                            acc.push_valid(v, w);
                         }
-                        let window = if let Some(ref win) = halo_win {
-                            gather_3x3_window(px, py, ref_w, ref_h, |nx, ny| win.sample_f64(nx, ny))
-                        } else {
-                            gather_3x3_window(px, py, ref_w, ref_h, |nx, ny| {
-                                chunk.sample_f64(nx, ny)
-                            })
-                        };
-                        let slope = sample_terrain_from_3x3_scaled(
-                            &ref_frame,
-                            ref_w,
-                            ref_h,
-                            px,
-                            py,
-                            window,
-                            z_to_metres,
-                        )
-                        .and_then(|t| t.slope_deg)
-                        .filter(|v| v.is_finite());
-                        match slope {
-                            Some(s) => {
-                                let w = pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py);
-                                acc.push_valid(s, w);
-                            }
-                            None => acc.push_nodata(),
-                        }
-                    });
-                }
+                        None => acc.push_nodata(),
+                    }
+                });
             }
         }
     }
@@ -823,94 +901,29 @@ fn scan_zonal_epoch(
         })
         .collect();
 
-    if let ScalarEvalSpec::Single { input, .. } = spec {
-        let mut cumulative_bbox_px = 0u64;
-        scan_zonal_single_band_into(
-            target,
-            input,
-            polygons,
-            &mut accumulators,
-            weighting,
-            metric,
-            None,
-            &mut cumulative_bbox_px,
-            &meta,
-            ctx,
-            on_progress,
-        )?;
-        return Ok(finalize_zonal_rows(
-            polygons,
-            accumulators,
-            meta.epoch_index,
-            meta.date_label,
-            meta.timestamp_utc,
-        ));
-    }
-
-    if metric == AnalyticsMetric::SlopeDeg {
-        return Err(EpochScanError::Guardrail(
-            "Slope (°) metric requires a single-band DEM/raster or global DEM mosaic layer"
-                .to_owned(),
-        ));
-    }
-
-    let ref_band_ro = spec.reference_input();
-    let ref_frame = Arc::clone(&ref_band_ro.frame);
-    let ref_w = ref_band_ro.width();
-    let ref_h = ref_band_ro.height();
-
-    // Project all AOI polygons into `bands[0]` pixel space once for this epoch.
-    let mut projected: Vec<ProjectedAoiPolygon> = Vec::new();
-    let mut union_x0 = u32::MAX;
-    let mut union_y0 = u32::MAX;
-    let mut union_x1 = 0u32;
-    let mut union_y1 = 0u32;
-    let mut bbox_px_sum = 0u64;
-
-    for poly in polygons {
-        if let Some(mask) =
-            ProjectedPolygonMask::from_geometry(&poly.geometry, &ref_frame, ref_w, ref_h)
-        {
-            let bounds = mask.bounds;
-            let area_px = u64::from(bounds.width).saturating_mul(u64::from(bounds.height));
-            bbox_px_sum = bbox_px_sum.saturating_add(area_px);
-            union_x0 = union_x0.min(bounds.x0);
-            union_y0 = union_y0.min(bounds.y0);
-            union_x1 = union_x1.max(bounds.x1());
-            union_y1 = union_y1.max(bounds.y1());
-            projected.push(ProjectedAoiPolygon {
-                polygon_index: poly.polygon_index,
-                bounds,
-                mask,
-            });
-        }
-    }
-
-    if projected.is_empty() {
-        return Ok(finalize_zonal_rows(
-            polygons,
-            accumulators,
-            meta.epoch_index,
-            meta.date_label,
-            meta.timestamp_utc,
-        ));
-    }
-
-    if bbox_px_sum > MAX_AOI_PIXELS_PER_EPOCH {
-        return Err(EpochScanError::Guardrail(format!(
-            "AOI bounding boxes cover {:.1}M pixels on this raster (exceeding the {:.0}M-pixel safety guardrail); narrow the AOI or select fewer parcels",
-            (bbox_px_sum as f64) / 1e6,
-            (MAX_AOI_PIXELS_PER_EPOCH as f64) / 1e6,
-        )));
-    }
-
-    let union_rect = PixelRect::from_bounds(union_x0, union_y0, union_x1, union_y1);
-
-    // Unify `Single` (0 secondary bands, no SCL) and `BandMath` through one
-    // chunk-batched evaluation pipeline.
-    let (formula_opt, ref_band, rest_bands, mut scl_opt, scl_mask) = match spec {
+    let (formula, ref_band, rest_bands, mut scl_opt, scl_mask) = match spec {
         ScalarEvalSpec::Single { input, .. } => {
-            (None, input, &mut [][..], None, SclMaskConfig::DISABLED)
+            let mut cumulative_bbox_px = 0u64;
+            scan_zonal_single_band_into(
+                target,
+                input,
+                polygons,
+                &mut accumulators,
+                weighting,
+                metric,
+                None,
+                &mut cumulative_bbox_px,
+                &meta,
+                ctx,
+                on_progress,
+            )?;
+            return Ok(finalize_zonal_rows(
+                polygons,
+                accumulators,
+                meta.epoch_index,
+                meta.date_label,
+                meta.timestamp_utc,
+            ));
         }
         ScalarEvalSpec::BandMath {
             formula,
@@ -919,25 +932,35 @@ fn scan_zonal_epoch(
             scl_mask,
             ..
         } => {
+            if metric == AnalyticsMetric::SlopeDeg {
+                return Err(EpochScanError::Guardrail(
+                    "Slope (°) metric requires a single-band DEM/raster or global DEM mosaic layer"
+                        .to_owned(),
+                ));
+            }
             let (first, rest) = bands.split_first_mut().ok_or_else(|| {
                 EpochScanError::EpochFailed("Band Math spec missing reference band".to_owned())
             })?;
-            (Some(*formula), first, rest, scl.as_mut(), *scl_mask)
+            (*formula, first, rest, scl.as_mut(), *scl_mask)
         }
     };
 
-    let all_plans = ref_band
-        .source
-        .plan_region_chunks(ref_band.spec, union_rect)
-        .map_err(|e| EpochScanError::from_io_err(e.to_string(), ctx.cancel))?;
-    let plans: Vec<RegionChunkPlan> = all_plans
-        .into_iter()
-        .filter(|plan| {
-            projected
-                .iter()
-                .any(|p| rects_intersect(p.bounds, plan.rect))
-        })
-        .collect();
+    let ref_frame = Arc::clone(&ref_band.frame);
+    let ref_w = ref_band.width();
+    let ref_h = ref_band.height();
+
+    let mut bbox_px_sum = 0u64;
+    let Some(PreparedZonalGrid { projected, plans }) =
+        prepare_projected_zonal_grid(ref_band, polygons, &mut bbox_px_sum, ctx.cancel)?
+    else {
+        return Ok(finalize_zonal_rows(
+            polygons,
+            accumulators,
+            meta.epoch_index,
+            meta.date_label,
+            meta.timestamp_utc,
+        ));
+    };
     let total_chunks = plans.len().max(1);
 
     // Compose direct pixel-to-pixel affines once when secondary bands / SCL
@@ -1092,61 +1115,49 @@ fn scan_zonal_epoch(
                     continue;
                 }
                 let acc = &mut accumulators[proj.polygon_index];
-                if formula_opt.is_none() {
-                    proj.for_each_covered_pixel(chunk.rect, |px, py| {
-                        match chunk.sample_f64(px, py) {
-                            Some(v) => {
-                                let w = pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py);
-                                acc.push_valid(v, w);
-                            }
-                            None => acc.push_nodata(),
-                        }
-                    });
-                } else {
-                    proj.for_each_covered_pixel(chunk.rect, |px, py| {
-                        let scl_class = match (&scl_window, scl_opt.as_deref()) {
-                            (Some(win), Some(scl_band)) => map_ref_pixel_to_band(
-                                px, py, &ref_frame, ref_w, ref_h, scl_band, scl_affine,
+                proj.for_each_covered_pixel(chunk.rect, |px, py| {
+                    let scl_class = match (&scl_window, scl_opt.as_deref()) {
+                        (Some(win), Some(scl_band)) => map_ref_pixel_to_band(
+                            px, py, &ref_frame, ref_w, ref_h, scl_band, scl_affine,
+                        )
+                        .and_then(|(sx, sy)| {
+                            win.sample_scl_class(sx, sy, scl_band.nodata_class_lt_32)
+                        }),
+                        _ => None,
+                    };
+                    band_vals[0] = chunk.sample_f64(px, py);
+                    for (i, band) in rest_bands.iter().enumerate() {
+                        band_vals[1 + i] = sec_windows[i].as_ref().and_then(|win| {
+                            map_ref_pixel_to_band(
+                                px,
+                                py,
+                                &ref_frame,
+                                ref_w,
+                                ref_h,
+                                band,
+                                sec_affines[i],
                             )
-                            .and_then(|(sx, sy)| {
-                                win.sample_scl_class(sx, sy, scl_band.nodata_class_lt_32)
-                            }),
-                            _ => None,
-                        };
-                        band_vals[0] = chunk.sample_f64(px, py);
-                        for (i, band) in rest_bands.iter().enumerate() {
-                            band_vals[1 + i] = sec_windows[i].as_ref().and_then(|win| {
-                                map_ref_pixel_to_band(
-                                    px,
-                                    py,
-                                    &ref_frame,
-                                    ref_w,
-                                    ref_h,
-                                    band,
-                                    sec_affines[i],
-                                )
-                                .and_then(|(bx, by)| win.sample_f64(bx, by))
-                            });
+                            .and_then(|(bx, by)| win.sample_f64(bx, by))
+                        });
+                    }
+                    match eval_scalar_from_samples(
+                        Some(formula),
+                        &band_vals,
+                        false,
+                        scl_class,
+                        false,
+                        scl_mask,
+                    ) {
+                        EvalPixelOutcome::Value(v) => {
+                            let w = pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py, 1.0);
+                            acc.push_valid(v, w);
                         }
-                        match eval_scalar_from_samples(
-                            formula_opt,
-                            &band_vals,
-                            false,
-                            scl_class,
-                            false,
-                            scl_mask,
-                        ) {
-                            EvalPixelOutcome::Value(v) => {
-                                let w = pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py);
-                                acc.push_valid(v, w);
-                            }
-                            EvalPixelOutcome::SclMasked(_) => acc.push_scl_masked(),
-                            EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => {
-                                acc.push_nodata();
-                            }
+                        EvalPixelOutcome::SclMasked(_) => acc.push_scl_masked(),
+                        EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => {
+                            acc.push_nodata();
                         }
-                    });
-                }
+                    }
+                });
             }
         }
     }
@@ -1182,6 +1193,7 @@ fn pixel_weight(
     height: u32,
     px: u32,
     py: u32,
+    area_scale: f64,
 ) -> f64 {
     match weighting {
         WeightMode::Unweighted => 1.0,
@@ -1190,7 +1202,7 @@ fn pixel_weight(
             let fy = (f64::from(py) + 0.5) / f64::from(height.max(1));
             let (lat_deg, _) = frame.geodetic(fx, fy);
             if lat_deg.is_finite() {
-                lat_deg.to_radians().cos().max(0.0)
+                lat_deg.to_radians().cos().max(0.0) * area_scale
             } else {
                 0.0
             }
@@ -1329,20 +1341,11 @@ pub(crate) fn run_zonal_series_job(
             negative_ocean,
             ..
         } => {
-            let raw_polys: Vec<&Polygon> = polygons
-                .iter()
-                .flat_map(|p| match &p.geometry {
-                    GeoJsonGeometry::Polygon(poly) => std::slice::from_ref(poly).iter(),
-                    GeoJsonGeometry::MultiPolygon(polys) => polys.iter(),
-                    _ => [].iter(),
-                })
-                .collect();
-            let geocells = polygons_geocells(raw_polys.into_iter(), MAX_AOI_MOSAIC_GEOCELLS)
-                .map_err(|count| {
-                    format!(
-                        "AOI spans {count} DEM mosaic geocells (exceeding the {MAX_AOI_MOSAIC_GEOCELLS}-geocell safety guardrail); narrow the AOI or select fewer parcels"
-                    )
-                })?;
+            let geocells = collection_geocells(collection, MAX_AOI_MOSAIC_GEOCELLS).map_err(|_| {
+                format!(
+                    "AOI spans more than {MAX_AOI_MOSAIC_GEOCELLS} DEM mosaic geocells (exceeding the {MAX_AOI_MOSAIC_GEOCELLS}-geocell safety guardrail); narrow the AOI or select fewer parcels"
+                )
+            })?;
 
             let mut accumulators: Vec<ZonalAccumulator> = polygons
                 .iter()

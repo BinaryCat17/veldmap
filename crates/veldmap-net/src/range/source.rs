@@ -121,6 +121,7 @@ impl RangeInner {
         self.meta.len
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn pinned_head_len(&self) -> u64 {
         self.pinned_head_len.load(Ordering::Acquire)
     }
@@ -135,10 +136,14 @@ impl RangeInner {
     /// Migrate complete `64 KiB` head blocks (plus a shorter final block
     /// strictly when `start + len == file_len`, never partial non-EOF tails)
     /// into [`RangeBlockPool`] **before** clearing the head pin.
+    ///
+    /// Inserts in reverse block order so block `0` (TIFF header / root IFD)
+    /// lands at the MRU end of the pool.
     pub(super) fn release_head_pin(&self) {
         let Some(head) = self.pinned_head_snapshot() else {
             return;
         };
+        let mut migratable: Vec<(u64, usize, usize)> = Vec::new();
         let mut block_idx = 0u64;
         loop {
             let start_u64 = block_idx.saturating_mul(RANGE_BLOCK_SIZE as u64);
@@ -154,9 +159,12 @@ impl RangeInner {
                 // Never insert a partial non-EOF tail into `RangeBlockPool`.
                 break;
             }
-            let slice: Arc<[u8]> = Arc::from(&head[start..start + expected]);
-            self.insert_into_pool(block_idx, &slice);
+            migratable.push((block_idx, start, expected));
             block_idx = block_idx.saturating_add(1);
+        }
+        for (blk, start, expected) in migratable.into_iter().rev() {
+            let slice: Arc<[u8]> = Arc::from(&head[start..start + expected]);
+            self.insert_into_pool(blk, &slice);
         }
         let mut guard = lock_unpoisoned(&self.pinned_head);
         *guard = None;
@@ -507,9 +515,10 @@ impl HttpRangeSource {
     /// never partial non-EOF tails) into the shared bounded `RangeBlockPool`
     /// and release the initial open-time head pin.
     ///
-    /// Call strictly after header/IFD parsing completes and before any
-    /// concurrent tile prefetch begins so [`super::PrefetchPin`] RAM
-    /// guarantees remain intact while bounding open-source head memory.
+    /// Typically called once header/IFD parsing completes to bound per-source
+    /// head memory; safe even if [`super::PrefetchPin`]s already cover head
+    /// blocks because prefetching always pins requested head blocks in
+    /// `active_pins`.
     pub fn release_head_pin(&self) {
         self.inner.release_head_pin();
     }

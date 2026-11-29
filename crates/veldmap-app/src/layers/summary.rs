@@ -438,7 +438,7 @@ fn dem_mosaic_summary_fields(
         is_remote: layer.is_remote(),
         remote_url: layer.remote_url().map(str::to_owned),
         source_pixel_size_m: dm.source_pixel_size_m(),
-        footprint: dm.footprint(),
+        footprint: None,
         crs_label: "EPSG:4326 (WGS84 / EGM2008)".to_owned(),
         datum_warning: None,
         sample_info,

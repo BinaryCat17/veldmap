@@ -133,8 +133,9 @@ impl VeldmapApp {
                     .record_unavailable_vector(saved_vec, err),
             }
         }
-        // Synchronously restored `Timeline` layers may immediately satisfy a
-        // restored split-screen swipe layout without emitting a deferred event.
+        // Synchronously restored `Timeline` and `DemMosaic` layers may
+        // immediately satisfy a restored split-screen swipe layout without
+        // emitting a deferred event.
         self.resolve_pending_swipe_if_ready();
     }
 

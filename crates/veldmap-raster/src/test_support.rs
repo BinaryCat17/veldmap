@@ -205,24 +205,14 @@ fn write_utm37n_geotags_scaled<W: io::Write + io::Seek, K: ::tiff::encoder::Tiff
     .map_err(tiff_io_err)
 }
 
-/// Write a single-band tiled `F32` GeoTIFF (`width x height`, `tile x tile`
-/// tiles, `EPSG:32637`, `pixel_scale_m` m/px anchored at `(500_000, 5_250_000)`)
-/// with per-pixel values produced by `pixel_fn(x, y)` and optional `GDAL_NODATA`
-/// and `GDAL_METADATA` `(scale, offset, units)`.
-#[expect(clippy::too_many_arguments, reason = "synthetic test fixture builder")]
-pub fn write_tiled_f32_geotiff(
-    path: &Path,
+fn write_tiled_f32_body<W: io::Write + io::Seek, K: ::tiff::encoder::TiffKind>(
+    dir: &mut ::tiff::encoder::DirectoryEncoder<'_, W, K>,
     width: u32,
     height: u32,
     tile: u32,
-    pixel_scale_m: f64,
-    nodata: Option<f32>,
-    scale_offset: Option<(f64, f64, &str)>,
+    pad_value: f32,
     mut pixel_fn: impl FnMut(u32, u32) -> f32,
 ) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    let mut enc = TiffEncoder::new(&mut file).map_err(tiff_io_err)?;
-    let mut dir = enc.image_directory().map_err(tiff_io_err)?;
     dir.write_tag(Tag::ImageWidth, width).map_err(tiff_io_err)?;
     dir.write_tag(Tag::ImageLength, height)
         .map_err(tiff_io_err)?;
@@ -254,7 +244,7 @@ pub fn write_tiled_f32_geotiff(
                     let v = if px < width && py < height {
                         pixel_fn(px, py)
                     } else {
-                        nodata.unwrap_or(f32::NAN)
+                        pad_value
                     };
                     buf.extend_from_slice(&v.to_le_bytes());
                 }
@@ -268,6 +258,35 @@ pub fn write_tiled_f32_geotiff(
         .map_err(tiff_io_err)?;
     dir.write_tag(Tag::TileByteCounts, &counts[..])
         .map_err(tiff_io_err)?;
+    Ok(())
+}
+
+/// Write a single-band tiled `F32` GeoTIFF (`width x height`, `tile x tile`
+/// tiles, `EPSG:32637`, `pixel_scale_m` m/px anchored at `(500_000, 5_250_000)`)
+/// with per-pixel values produced by `pixel_fn(x, y)` and optional `GDAL_NODATA`
+/// and `GDAL_METADATA` `(scale, offset, units)`.
+#[expect(clippy::too_many_arguments, reason = "synthetic test fixture builder")]
+pub fn write_tiled_f32_geotiff(
+    path: &Path,
+    width: u32,
+    height: u32,
+    tile: u32,
+    pixel_scale_m: f64,
+    nodata: Option<f32>,
+    scale_offset: Option<(f64, f64, &str)>,
+    pixel_fn: impl FnMut(u32, u32) -> f32,
+) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    let mut enc = TiffEncoder::new(&mut file).map_err(tiff_io_err)?;
+    let mut dir = enc.image_directory().map_err(tiff_io_err)?;
+    write_tiled_f32_body(
+        &mut dir,
+        width,
+        height,
+        tile,
+        nodata.unwrap_or(f32::NAN),
+        pixel_fn,
+    )?;
     write_utm37n_geotags_scaled(&mut dir, pixel_scale_m)?;
     if let Some(nd) = nodata {
         let s = format!("{nd}");
@@ -408,59 +427,33 @@ pub fn build_tiled_f32_epsg4326_point_cog_bytes(
     tile: u32,
     elev_fn: impl Fn(f64, f64) -> f32,
 ) -> io::Result<Vec<u8>> {
+    build_tiled_f32_epsg4326_point_cog_bytes_rect(lat_deg, lon_deg, size, size, tile, elev_fn)
+}
+
+/// Build an in-memory tiled `F32` `EPSG:4326` `PixelIsPoint` `1°×1°` COP-DEM
+/// style COG with independent `(width, height)` (supporting COP-DEM latitude
+/// bands such as `2401×3601` at `≥50°N`).
+pub fn build_tiled_f32_epsg4326_point_cog_bytes_rect(
+    lat_deg: i16,
+    lon_deg: i16,
+    width: u32,
+    height: u32,
+    tile: u32,
+    elev_fn: impl Fn(f64, f64) -> f32,
+) -> io::Result<Vec<u8>> {
     let mut cursor = io::Cursor::new(Vec::new());
     let mut enc = TiffEncoder::new(&mut cursor).map_err(tiff_io_err)?;
     let mut dir = enc.image_directory().map_err(tiff_io_err)?;
-    dir.write_tag(Tag::ImageWidth, size).map_err(tiff_io_err)?;
-    dir.write_tag(Tag::ImageLength, size).map_err(tiff_io_err)?;
-    dir.write_tag(Tag::BitsPerSample, 32u16)
-        .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::SampleFormat, 3u16)
-        .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::Compression, 1u16).map_err(tiff_io_err)?;
-    dir.write_tag(Tag::PhotometricInterpretation, 1u16)
-        .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::SamplesPerPixel, 1u16)
-        .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::PlanarConfiguration, 1u16)
-        .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::TileWidth, tile).map_err(tiff_io_err)?;
-    dir.write_tag(Tag::TileLength, tile).map_err(tiff_io_err)?;
-
-    let step = 1.0 / f64::from(size.saturating_sub(1).max(1));
-    let cols = size.div_ceil(tile);
-    let rows = size.div_ceil(tile);
-    let mut offsets = Vec::with_capacity((cols * rows) as usize);
-    let mut counts = Vec::with_capacity((cols * rows) as usize);
-    for ty in 0..rows {
-        for tx in 0..cols {
-            let mut buf = Vec::with_capacity((tile as usize) * (tile as usize) * 4);
-            for ly in 0..tile {
-                let py = ty * tile + ly;
-                let lat = f64::from(lat_deg + 1) - f64::from(py) * step;
-                for lx in 0..tile {
-                    let px = tx * tile + lx;
-                    let lon = f64::from(lon_deg) + f64::from(px) * step;
-                    let v = if px < size && py < size {
-                        elev_fn(lat, lon)
-                    } else {
-                        f32::NAN
-                    };
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            let off = dir.write_data(&buf[..]).map_err(tiff_io_err)?;
-            offsets.push(off as u32);
-            counts.push(buf.len() as u32);
-        }
-    }
-    dir.write_tag(Tag::TileOffsets, &offsets[..])
-        .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::TileByteCounts, &counts[..])
-        .map_err(tiff_io_err)?;
+    let step_x = 1.0 / f64::from(width.saturating_sub(1).max(1));
+    let step_y = 1.0 / f64::from(height.saturating_sub(1).max(1));
+    write_tiled_f32_body(&mut dir, width, height, tile, f32::NAN, |px, py| {
+        let lat = f64::from(lat_deg + 1) - f64::from(py) * step_y;
+        let lon = f64::from(lon_deg) + f64::from(px) * step_x;
+        elev_fn(lat, lon)
+    })?;
 
     // PixelIsPoint tie-point: pixel (0, 0) center sits at (lon_deg, lat_deg + 1).
-    let scale: [f64; 3] = [step, step, 0.0];
+    let scale: [f64; 3] = [step_x, step_y, 0.0];
     let tie: [f64; 6] = [
         0.0,
         0.0,
@@ -469,9 +462,9 @@ pub fn build_tiled_f32_epsg4326_point_cog_bytes(
         f64::from(lat_deg + 1),
         0.0,
     ];
-    dir.write_tag(Tag::Unknown(33550), &scale[..])
+    dir.write_tag(Tag::ModelPixelScaleTag, &scale[..])
         .map_err(tiff_io_err)?;
-    dir.write_tag(Tag::Unknown(33922), &tie[..])
+    dir.write_tag(Tag::ModelTiepointTag, &tie[..])
         .map_err(tiff_io_err)?;
     // GeoKeyDirectory: GTModelType=Geographic(2), GTRasterType=PixelIsPoint(2),
     // GeographicType=EPSG:4326, VerticalCSType=EGM2008(3855), VerticalUnits=metre(9001).
@@ -483,7 +476,7 @@ pub fn build_tiled_f32_epsg4326_point_cog_bytes(
         4096, 0, 1, 3855, // VerticalCSTypeGeoKey = EGM2008 height
         4099, 0, 1, 9001, // VerticalUnitsGeoKey = Linear_Meter
     ];
-    dir.write_tag(Tag::Unknown(34735), &geo_keys[..])
+    dir.write_tag(Tag::GeoKeyDirectoryTag, &geo_keys[..])
         .map_err(tiff_io_err)?;
     dir.finish().map_err(tiff_io_err)?;
     Ok(cursor.into_inner())

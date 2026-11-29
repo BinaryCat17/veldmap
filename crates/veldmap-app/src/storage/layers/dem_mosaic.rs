@@ -1,10 +1,11 @@
 //! Persisted global virtual DEM mosaic layer entry (`"kind": "dem_mosaic"`).
 
 use serde::{Deserialize, Serialize};
-use veldmap_net::sanitize_url_for_persistence;
 
 use crate::clamp_opacity;
-use crate::layers::{DemMosaicPersistEntry, DemMosaicPreset, ReliefStyleSpec};
+use crate::layers::{
+    DemMosaicPersistEntry, DemMosaicPreset, ReliefStyleSpec, sanitize_dem_mosaic_base_url,
+};
 
 use super::super::wire::{SavedReliefStyle, WireDemMosaicPreset, deserialize_lossy_opt};
 use super::{default_one_f32, default_true};
@@ -42,12 +43,8 @@ impl Default for SavedDemMosaicEntry {
 
 impl SavedDemMosaicEntry {
     pub(crate) fn from_persist(entry: DemMosaicPersistEntry) -> Self {
-        let custom_base_url = entry
-            .custom_base_url
-            .as_deref()
-            .and_then(sanitize_url_for_persistence)
-            .map(|u| u.trim_end_matches('/').to_owned())
-            .filter(|u| !u.is_empty() && u != entry.preset.default_base_url());
+        let custom_base_url =
+            sanitize_dem_mosaic_base_url(entry.custom_base_url.as_deref(), entry.preset);
         Self {
             preset: Some(WireDemMosaicPreset::from(entry.preset)),
             custom_base_url,
@@ -76,12 +73,8 @@ impl SavedDemMosaicEntry {
         if self.title.is_empty() {
             self.title = preset.default_title().to_owned();
         }
-        self.custom_base_url = self
-            .custom_base_url
-            .as_deref()
-            .and_then(sanitize_url_for_persistence)
-            .map(|u| u.trim_end_matches('/').to_owned())
-            .filter(|u| !u.is_empty() && u != preset.default_base_url());
+        self.custom_base_url =
+            sanitize_dem_mosaic_base_url(self.custom_base_url.as_deref(), preset);
         self.relief.sanitize();
         true
     }

@@ -217,12 +217,24 @@ fn resolve_dem_mosaic_single_geocell(
             let [west, south, east, north] = viewport_bbox.ok_or_else(|| {
                 "Current viewport does not intersect the globe.".to_owned()
             })?;
+            let lon_span = if east >= west {
+                east - west
+            } else {
+                (east + 360.0) - west
+            };
+            if !(west.is_finite() && south.is_finite() && east.is_finite() && north.is_finite())
+                || north <= south
+                || lon_span <= 1e-9
+            {
+                return Err("Current viewport covers no valid geocell.".to_owned());
+            }
             match GeocellCoord::geocells_for_bbox(west, south, east, north, 1) {
                 Ok(cells) if cells.len() == 1 => Ok(cells[0]),
                 Ok(_) => Err("Current viewport covers no valid geocell.".to_owned()),
-                Err(count) => Err(format!(
-                    "Multi-geocell DEM mosaic GeoTIFF stitching ({count} geocells) is not supported in v1.0. Zoom into a single 1°×1° geocell or clip to an Active AOI within one 1°×1° geocell."
-                )),
+                Err(_) => Err(
+                    "Multi-geocell DEM mosaic GeoTIFF stitching (more than 1 geocell) is not supported in v1.0. Zoom into a single 1°×1° geocell or clip to an Active AOI within one 1°×1° geocell."
+                        .to_owned(),
+                ),
             }
         }
         GeoTiffExportBounds::ActiveAoi(_) => {
@@ -234,9 +246,10 @@ fn resolve_dem_mosaic_single_geocell(
                 Ok(_) => Err(
                     "Selected AOI vector layer contains no valid polygons.".to_owned(),
                 ),
-                Err(count) => Err(format!(
-                    "Multi-geocell DEM mosaic GeoTIFF stitching ({count} geocells) is not supported in v1.0. Narrow the Active AOI to fit inside a single 1°×1° geocell."
-                )),
+                Err(_) => Err(
+                    "Multi-geocell DEM mosaic GeoTIFF stitching (more than 1 geocell) is not supported in v1.0. Narrow the Active AOI to fit inside a single 1°×1° geocell."
+                        .to_owned(),
+                ),
             }
         }
     }

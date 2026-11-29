@@ -34,7 +34,7 @@ fn wrap_lon_deg(lon: f64) -> f64 {
 /// Enumerate all unique `1°×1°` [`GeocellCoord`]s intersected by `polys`,
 /// unwinding antimeridian-crossing rings cleanly and rejecting sets larger
 /// than `max_cells` with `Err(count)`.
-pub(crate) fn polygons_geocells<'a>(
+fn polygons_geocells<'a>(
     polys: impl Iterator<Item = &'a Polygon>,
     max_cells: usize,
 ) -> Result<Vec<GeocellCoord>, usize> {

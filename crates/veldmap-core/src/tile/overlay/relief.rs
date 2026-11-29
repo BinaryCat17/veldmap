@@ -50,7 +50,7 @@ pub struct ReliefWarpPatch {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainSample {
     /// Physical elevation at the center pixel (in source vertical units).
-    pub elevation_m: f64,
+    pub elevation: f64,
     /// Terrain slope angle in degrees `[0, 90]`, or `None` if isolated/degenerate.
     pub slope_deg: Option<f64>,
     /// Downslope compass azimuth in degrees `[0, 360)` clockwise from geodetic
@@ -271,34 +271,23 @@ pub fn vertical_unit_to_metres(unit: &str) -> Option<f64> {
         | "linear_foot" => Some(0.3048),
         "us ft"
         | "us_ft"
+        | "us-ft"
         | "ft_us"
+        | "ft-us"
         | "ftus"
+        | "foot_us"
+        | "us_survey_foot"
+        | "us_survey_feet"
         | "us survey foot"
         | "us survey feet"
+        | "u.s. survey foot"
         | "linear_foot_us_survey" => Some(1200.0 / 3937.0),
-        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" | "linear_kilometer" => {
-            Some(1000.0)
-        }
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" | "linear_kilometer"
+        | "linear_kilometre" => Some(1000.0),
         "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(0.01),
         "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(0.001),
         _ => None,
     }
-}
-
-/// Evaluate quantitative elevation, slope (degrees), and downslope compass
-/// aspect (degrees clockwise from geodetic North) at base-image pixel
-/// `(px, py)` from a `3×3` physical elevation neighborhood (`window[dy + 1][dx + 1]`).
-///
-/// Equivalent to [`sample_terrain_from_3x3_scaled`] with `z_to_metres = 1.0`.
-pub fn sample_terrain_from_3x3(
-    frame: &Frame,
-    width: u32,
-    height: u32,
-    px: u32,
-    py: u32,
-    window: [[Option<f64>; 3]; 3],
-) -> Option<TerrainSample> {
-    sample_terrain_from_3x3_scaled(frame, width, height, px, py, window, 1.0)
 }
 
 /// Evaluate quantitative elevation (in source vertical units), metre-normalized
@@ -308,13 +297,13 @@ pub fn sample_terrain_from_3x3(
 ///
 /// `z_to_metres` converts vertical elevation units into metres before computing
 /// `dz/dx` and `dz/dy` so non-metre DEMs (e.g. `ft NAVD88`, `US ft`) produce
-/// exact physical slopes while keeping [`TerrainSample::elevation_m`] in the
+/// exact physical slopes while keeping [`TerrainSample::elevation`] in the
 /// raster's native physical units.
 ///
 /// Uses Horn's `3×3` weighted gradient when all 8 outer neighbors are valid,
 /// and falls back cleanly to cardinal central / one-sided differences when any
 /// neighbor is `None` (NoData or raster boundary).
-pub fn sample_terrain_from_3x3_scaled(
+pub fn sample_terrain_from_3x3(
     frame: &Frame,
     width: u32,
     height: u32,
@@ -336,7 +325,7 @@ pub fn sample_terrain_from_3x3_scaled(
     let (t_x, t_y) = invert_jacobian_dual(j_x, j_y);
     if t_x == DVec3::ZERO && t_y == DVec3::ZERO {
         return Some(TerrainSample {
-            elevation_m: center,
+            elevation: center,
             slope_deg: None,
             aspect_deg: None,
         });
@@ -372,7 +361,7 @@ pub fn sample_terrain_from_3x3_scaled(
             match (dx, dy) {
                 (None, None) => {
                     return Some(TerrainSample {
-                        elevation_m: center,
+                        elevation: center,
                         slope_deg: None,
                         aspect_deg: None,
                     });
@@ -387,7 +376,7 @@ pub fn sample_terrain_from_3x3_scaled(
     let grad_mag = grad.length();
     if !grad_mag.is_finite() {
         return Some(TerrainSample {
-            elevation_m: center,
+            elevation: center,
             slope_deg: None,
             aspect_deg: None,
         });
@@ -408,7 +397,7 @@ pub fn sample_terrain_from_3x3_scaled(
     };
 
     Some(TerrainSample {
-        elevation_m: center,
+        elevation: center,
         slope_deg: Some(slope_deg),
         aspect_deg,
     })

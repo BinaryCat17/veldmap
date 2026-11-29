@@ -132,7 +132,7 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
             }
             if dm.failed_geocells > 0 {
                 ui.horizontal(|ui| {
-                    ui.colored_label(
+                    let err_lbl = ui.colored_label(
                         ERROR_TEXT_COLOR,
                         egui::RichText::new(format!(
                             "{} geocell(s) failed to load",
@@ -140,6 +140,9 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                         ))
                         .small(),
                     );
+                    if let Some(ref err) = dm.last_error {
+                        err_lbl.on_hover_text(err);
+                    }
                     if ui
                         .small_button("Retry")
                         .on_hover_text("Retry failed 1°×1° geocell requests")
@@ -195,35 +198,33 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                     ));
                 }
             }
+            match &layer.kind {
+                LayerSummaryKind::BandMath(bm) => {
+                    let inputs = bm
+                        .inputs
+                        .iter()
+                        .map(|i| i.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.small(format!("Sources: {inputs}"));
+                }
+                LayerSummaryKind::Timeline(tl) => {
+                    ui.small(format!("Epochs: {}", tl.epochs.len()));
+                }
+                LayerSummaryKind::DemMosaic(dm) => {
+                    ui.small(format!("Preset: {}", dm.preset.default_title()));
+                    if let Some(ref vlabel) = dm.relief.vertical_label {
+                        ui.small(format!("Vertical: {vlabel}"));
+                    }
+                }
+                LayerSummaryKind::SingleRaster(_) => {}
+            }
             if let Some(ref url) = layer.remote_url {
                 ui.small(format!("URL: {url}"));
-            } else {
-                match &layer.kind {
-                    LayerSummaryKind::SingleRaster(single)
-                        if !single.path.as_os_str().is_empty() =>
-                    {
-                        ui.small(format!("Path: {}", single.path.display()));
-                    }
-                    LayerSummaryKind::BandMath(bm) => {
-                        let inputs = bm
-                            .inputs
-                            .iter()
-                            .map(|i| i.label.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        ui.small(format!("Sources: {inputs}"));
-                    }
-                    LayerSummaryKind::Timeline(tl) => {
-                        ui.small(format!("Epochs: {}", tl.epochs.len()));
-                    }
-                    LayerSummaryKind::DemMosaic(dm) => {
-                        ui.small(format!("Preset: {}", dm.preset.default_title()));
-                        if let Some(ref vlabel) = dm.relief.vertical_label {
-                            ui.small(format!("Vertical: {vlabel}"));
-                        }
-                    }
-                    LayerSummaryKind::SingleRaster(_) => {}
-                }
+            } else if let LayerSummaryKind::SingleRaster(single) = &layer.kind
+                && !single.path.as_os_str().is_empty()
+            {
+                ui.small(format!("Path: {}", single.path.display()));
             }
         });
 }

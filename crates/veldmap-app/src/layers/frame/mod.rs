@@ -43,7 +43,7 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
             let relief = style.relief();
             DrawOverlayTrack::Relief(ReliefTrackParams {
                 scale: (scale * z_to_m) as f32,
-                offset: offset as f32,
+                offset: (offset * z_to_m) as f32,
                 mode: relief.mode(),
                 blend_mode: relief.blend_mode(),
                 sun_azimuth_deg: relief.sun_azimuth_deg(),

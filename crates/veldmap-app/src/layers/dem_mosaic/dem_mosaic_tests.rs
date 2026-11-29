@@ -397,4 +397,22 @@ fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources(
     for src_id in all_created_sources {
         assert!(seen.contains(&src_id));
     }
+
+    // Each of the 17 pan transitions deactivated the previous visible open geocell.
+    assert_eq!(dm.take_deactivated_streams().len(), 17);
+
+    // Transitioning to TooCoarse must queue deactivation for the 1 currently visible
+    // open geocell strictly once (no steady-state re-emissions) while keeping
+    // scratch_requirements topology-driven.
+    dm.update_visible_geocells(VisibleGeocellQuery::TooCoarse);
+    assert_eq!(dm.take_deactivated_streams().len(), 1);
+    dm.update_visible_geocells(VisibleGeocellQuery::TooCoarse);
+    assert!(dm.take_deactivated_streams().is_empty());
+    assert_eq!(dm.scratch_requirements().rgba_targets, 1);
+
+    // Degenerate vertical bbox (`west == east`) must still span all latitude rows
+    // and enforce `max_cells`.
+    let vert = GeocellCoord::geocells_for_bbox(7.5, 45.2, 7.5, 47.8, 16).expect("vertical bbox");
+    assert_eq!(vert.len(), 3);
+    assert!(GeocellCoord::geocells_for_bbox(7.5, 45.2, 7.5, 47.8, 2).is_err());
 }

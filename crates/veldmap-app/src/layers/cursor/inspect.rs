@@ -8,30 +8,25 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use veldmap_core::geo::GeoPoint;
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_core::tile::{
-    BandKey, NodataOverride, PixelFormat, RASTER_TILE_SIZE, sample_terrain_from_3x3_scaled,
-};
-use veldmap_net::{
-    HttpRangeConfig, HttpRangeSource, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError,
-    StacItemFlightCache,
-};
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, RASTER_TILE_SIZE};
+use veldmap_net::{PrefetchPin, RANGE_BLOCK_SIZE, StacItemFlightCache};
 use veldmap_raster::{
     BandSample, ByteRange, ChunkCachePolicy, DEFAULT_COALESCE_MAX_SPAN_BYTES, DecodeContext,
-    DecodeJob, DecodeJobKey, ExternalBandMeta, PixelRect, RegionChunkValues,
-    aligned_block_footprint_bytes, coalesce_byte_ranges, relief_stream_spec_for_band,
+    DecodeJob, DecodeJobKey, PixelRect, RegionChunkValues, aligned_block_footprint_bytes,
+    coalesce_byte_ranges,
 };
 
 use super::super::LayerId;
-use super::super::asset::resolve_vertical_to_metres;
-use super::super::eval::{frame_pixel_at, refresh_remote_cog_blocking};
-use super::super::opener::open_remote_cog_source;
+use super::super::eval::{
+    frame_pixel_at, open_dem_mosaic_geocell_url, refresh_remote_cog_blocking,
+};
 use super::super::runtime::OverlayRuntime;
 use super::super::stack::LayerStack;
 use super::resolve::resolve_all_layer_probes;
 use super::sample::{
     ProbeBandInput, ProbeSampler, ProbeStep, TerrainWindowOutcome, build_layer_probe_job,
     eval_layer_probe_job, is_lossless_in_chunk_cache, sample_local_terrain_3x3,
-    sample_terrain_3x3_via_sample_band,
+    sample_terrain_3x3_via_sample_band, terrain_readout_from_window,
 };
 use super::{CursorReadout, CursorReadoutValue};
 
@@ -45,6 +40,8 @@ struct InspectMsg {
     session_id: u64,
     slot_idx: usize,
     value: CursorReadoutValue,
+    pixel: Option<(u32, u32)>,
+    source_pixel_size_m: Option<(f64, f64)>,
 }
 
 struct InspectSlotGuard {
@@ -54,11 +51,20 @@ struct InspectSlotGuard {
     session_id: u64,
     slot_idx: usize,
     value: Option<CursorReadoutValue>,
+    pixel: Option<(u32, u32)>,
+    source_pixel_size_m: Option<(f64, f64)>,
 }
 
 impl InspectSlotGuard {
-    fn resolve(mut self, value: CursorReadoutValue) {
+    fn resolve(
+        mut self,
+        value: CursorReadoutValue,
+        pixel: Option<(u32, u32)>,
+        source_pixel_size_m: Option<(f64, f64)>,
+    ) {
         self.value = Some(value);
+        self.pixel = pixel;
+        self.source_pixel_size_m = source_pixel_size_m;
     }
 }
 
@@ -72,6 +78,8 @@ impl Drop for InspectSlotGuard {
             session_id: self.session_id,
             slot_idx: self.slot_idx,
             value,
+            pixel: self.pixel,
+            source_pixel_size_m: self.source_pixel_size_m,
         });
         (self.wakeup)();
     }
@@ -276,6 +284,8 @@ struct ClickInspectSampler<'a> {
     rt: &'a OverlayRuntime,
     env: &'a InspectRefreshEnv,
     cancel: &'a CancelToken,
+    resolved_pixel: Option<(u32, u32)>,
+    resolved_pixel_size_m: Option<(f64, f64)>,
 }
 
 impl ClickInspectSampler<'_> {
@@ -458,60 +468,29 @@ impl ProbeSampler for ClickInspectSampler<'_> {
         lon_deg: f64,
         vertical_label: Option<String>,
     ) -> ProbeStep<CursorReadoutValue> {
-        if self.cancel.is_cancelled() {
-            return ProbeStep::Cancelled;
-        }
-        let Some(net) = self.rt.net.clone() else {
-            return ProbeStep::Ok(CursorReadoutValue::Unavailable);
-        };
-        let range_source = match net.handle().block_on(HttpRangeSource::open_async(
-            Arc::clone(&net),
-            url,
-            HttpRangeConfig::default(),
-            self.cancel,
-        )) {
-            Ok(src) => src,
-            Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-            Err(RangeOpenError::HttpStatus { code: 404, .. }) => {
-                return ProbeStep::Ok(CursorReadoutValue::Nodata);
-            }
-            Err(_) => return ProbeStep::Ok(CursorReadoutValue::Unavailable),
-        };
-        if self.cancel.is_cancelled() {
-            return ProbeStep::Cancelled;
-        }
-        let external_bands = [ExternalBandMeta {
-            scale: None,
-            offset: None,
-            nodata: None,
-            unit: Some("m".to_owned()),
-        }];
-        let (source, frame) = match open_remote_cog_source(
-            range_source.clone(),
-            &external_bands,
-            &self.rt.budget,
-            self.cancel,
-        ) {
-            Ok(opened) => opened,
+        let band_spec = match open_dem_mosaic_geocell_url(self.rt, url, self.cancel) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return ProbeStep::Ok(CursorReadoutValue::Nodata),
             Err(_) if self.cancel.is_cancelled() => return ProbeStep::Cancelled,
             Err(_) => return ProbeStep::Ok(CursorReadoutValue::Unavailable),
         };
-        let desc = source.description();
-        let Some((px, py)) = frame_pixel_at(&frame, desc.width, desc.height, lat_deg, lon_deg)
+        let desc = band_spec.source.description();
+        let Some((px, py)) =
+            frame_pixel_at(&band_spec.frame, desc.width, desc.height, lat_deg, lon_deg)
         else {
             return ProbeStep::Ok(CursorReadoutValue::Nodata);
         };
-        let spec = relief_stream_spec_for_band(BandKey::Index(0));
+        self.resolved_pixel = Some((px, py));
+        self.resolved_pixel_size_m = band_spec.frame.pixel_size_m(desc.width, desc.height);
         let scale_offset = desc
             .band_info(BandKey::Index(0))
             .map_or((1.0, 0.0), |b| (b.scale, b.offset));
-        let z_to_metres = resolve_vertical_to_metres(desc, BandKey::Index(0));
         let mut input = ProbeBandInput {
             label: "DEM".to_owned(),
-            source: Arc::clone(&source),
-            spec,
+            source: Arc::clone(&band_spec.source),
+            spec: band_spec.spec,
             nodata_override: NodataOverride::Source,
-            range: Some(range_source),
+            range: band_spec.range,
             refresh_remote: None,
             pixel: Some((px, py)),
             scale_offset,
@@ -531,27 +510,20 @@ impl ProbeSampler for ClickInspectSampler<'_> {
                     has_unavailable,
                 }) => (window, has_unavailable),
             };
-        let Some(sample) = sample_terrain_from_3x3_scaled(
-            &frame,
+        let resolved_vertical_label = desc
+            .vertical_label_for_band(BandKey::Index(0))
+            .or(vertical_label);
+        ProbeStep::Ok(terrain_readout_from_window(
+            &band_spec.frame,
             desc.width,
             desc.height,
             px,
             py,
             window,
-            z_to_metres,
-        ) else {
-            return ProbeStep::Ok(CursorReadoutValue::Nodata);
-        };
-        let resolved_vertical_label = desc
-            .vertical_label_for_band(BandKey::Index(0))
-            .or(vertical_label);
-        ProbeStep::Ok(CursorReadoutValue::Terrain {
-            elevation: sample.elevation_m,
-            slope_deg: sample.slope_deg,
-            aspect_deg: sample.aspect_deg,
-            vertical_label: resolved_vertical_label,
+            band_spec.vertical_to_metres,
+            resolved_vertical_label,
             has_unavailable,
-        })
+        ))
     }
 }
 
@@ -745,6 +717,8 @@ impl ClickInspector {
                 session_id,
                 slot_idx,
                 value: None,
+                pixel: None,
+                source_pixel_size_m: None,
             };
             let rt = Arc::clone(runtime);
             let job_cancel = cancel.clone();
@@ -761,9 +735,11 @@ impl ClickInspector {
                         rt: &rt,
                         env: &env,
                         cancel: &job_cancel,
+                        resolved_pixel: None,
+                        resolved_pixel_size_m: None,
                     };
                     if let Some(val) = eval_layer_probe_job(layer_job, &mut sampler) {
-                        guard.resolve(val);
+                        guard.resolve(val, sampler.resolved_pixel, sampler.resolved_pixel_size_m);
                     } else {
                         guard.disarmed.store(true, Ordering::Release);
                     }
@@ -790,6 +766,12 @@ impl ClickInspector {
             }
             if let Some(entry) = self.entries.get_mut(msg.slot_idx) {
                 entry.readout.value = msg.value;
+                if let Some(px) = msg.pixel {
+                    entry.readout.pixel = Some(px);
+                }
+                if let Some(gsd) = msg.source_pixel_size_m {
+                    entry.readout.source_pixel_size_m = Some(gsd);
+                }
                 changed = true;
             }
         }

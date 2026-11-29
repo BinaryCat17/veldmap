@@ -1,6 +1,6 @@
 //! Georeferenced raster overlay (`OverlayLayer`) with tagged [`LayerKind`]
-//! (`SingleRaster` | `BandMath` | `Timeline`, extensible to Slice 5B
-//! `DemMosaic`) backed by cohesive [`RasterAsset`] units.
+//! (`SingleRaster` | `BandMath` | `Timeline` | `DemMosaic`) backed by cohesive
+//! [`RasterAsset`] units.
 
 mod edits;
 mod reload;
@@ -19,7 +19,7 @@ use crate::{clamp_opacity, display_name_from_path};
 
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathLayerData, BandMathStyle};
-use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest};
+use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_LOAD_MPP};
 use super::style::{LayerStyle, LayerStyleSpec, TrackKind};
 #[cfg(test)]
 use super::timeline::TimelineEpochContent;
@@ -100,8 +100,8 @@ pub(super) struct OverlayLayer {
     name: String,
     kind: LayerKind,
     /// Opt-in flag controlling whether this layer's root tiles stay pinned in
-    /// `PendingUploads` (defaults `true` for local files; remote COGs and future
-    /// DEM mosaics / timelines opt out).
+    /// `PendingUploads` (defaults `true` for local files; remote COGs,
+    /// `DemMosaic`, and `Timeline` layers opt out).
     pin_root: bool,
     last_error: Option<String>,
     visible: bool,
@@ -565,7 +565,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => asset.geo().footprint(),
             LayerKind::BandMath(bm) => bm.footprint(),
             LayerKind::Timeline(tl) => tl.footprint(),
-            LayerKind::DemMosaic(dm) => dm.footprint(),
+            LayerKind::DemMosaic(_) => None,
         }
     }
 
@@ -579,8 +579,9 @@ impl OverlayLayer {
     }
 
     /// Return whether any actively rendered asset of this layer intersects the
-    /// camera `frustum` (O(1) coarsest-level bounding sphere check).
-    pub(super) fn intersects_frustum(&mut self, frustum: &CullFrustum) -> bool {
+    /// camera `frustum` (O(1) coarsest-level bounding sphere check, or current
+    /// `viewport_mpp <= MAX_DEM_MOSAIC_LOAD_MPP` for global `DemMosaic`).
+    pub(super) fn intersects_frustum(&mut self, frustum: &CullFrustum, viewport_mpp: f64) -> bool {
         if !self.is_active() {
             return false;
         }
@@ -597,7 +598,9 @@ impl OverlayLayer {
                 }
                 false
             }
-            LayerKind::DemMosaic(dm) => !dm.too_coarse(),
+            LayerKind::DemMosaic(_) => {
+                viewport_mpp.is_finite() && viewport_mpp <= MAX_DEM_MOSAIC_LOAD_MPP
+            }
         }
     }
 
@@ -654,7 +657,7 @@ impl OverlayLayer {
         }
     }
 
-    pub(super) fn cancel_timeline_loading(&mut self) {
+    pub(super) fn cancel_async_loading(&mut self) {
         match &mut self.kind {
             LayerKind::Timeline(tl) => tl.cancel_all_loading(),
             LayerKind::DemMosaic(dm) => dm.cancel_all_loading(),

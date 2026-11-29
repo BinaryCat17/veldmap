@@ -138,12 +138,12 @@ impl OverlayManager {
 
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
-                layer.cancel_timeline_loading();
+                layer.cancel_async_loading();
                 return;
             }
             if let LayerKind::Timeline(tl) = layer.kind_mut() {
                 let (pending, cancelled) = tl.take_epochs_to_load(&workspace_cancel, || {
-                    alloc_seq(&mut self.next_timeline_open_seq)
+                    alloc_seq(&mut self.next_async_open_seq)
                 });
                 cancelled_streams = cancelled;
                 to_spawn = pending;

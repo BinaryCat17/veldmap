@@ -125,6 +125,87 @@ impl<'a> LayerDrawBindings<'a> {
     }
 }
 
+/// Pre-clamped relief shader parameters shared by direct `Relief` overlays and
+/// `DemMosaic` scratch passes (with per-geocell `(scale, offset)` passed at
+/// uniform push time).
+#[derive(Clone, Copy)]
+pub(super) struct PreparedReliefParams {
+    pub(super) sun_azimuth_rad: f32,
+    pub(super) sun_altitude_rad: f32,
+    pub(super) z_factor: f32,
+    pub(super) slope_inv_max_deg: f32,
+    pub(super) relief_mode: u32,
+    pub(super) blend_mode: u32,
+    pub(super) invert_colormap: u32,
+}
+
+impl PreparedReliefParams {
+    pub(super) fn from_track_params(r: &super::super::snapshot::ReliefTrackParams) -> Self {
+        let effective_blend = if r.mode == ReliefMode::Hillshade {
+            r.blend_mode
+        } else {
+            ReliefBlendMode::Normal
+        };
+        Self {
+            sun_azimuth_rad: clamp_sun_azimuth_deg(r.sun_azimuth_deg).to_radians(),
+            sun_altitude_rad: clamp_sun_altitude_deg(r.sun_altitude_deg).to_radians(),
+            z_factor: clamp_z_factor(r.z_factor),
+            slope_inv_max_deg: 1.0 / clamp_slope_max_deg(r.slope_max_deg),
+            relief_mode: ReliefShaderMode::from_mode(r.mode).as_u32(),
+            blend_mode: ReliefBlendShaderMode::from_blend(effective_blend).as_u32(),
+            invert_colormap: u32::from(r.invert_colormap),
+        }
+    }
+}
+
+/// Push `ReliefPatchUniform` entries for a list of analytical relief (`56 B`
+/// `OverlayVertexLayout::Relief`) warp patches (shared by direct single-file
+/// Relief overlays and `DemMosaic` scratch passes).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal GPU patch uniform staging helper"
+)]
+pub(super) fn push_relief_patch_uniforms(
+    meshes: &OverlayMeshPool,
+    arena: &mut DynamicUniformArena,
+    eye: DVec3,
+    patches: &[DrawOverlayPatch],
+    params: PreparedReliefParams,
+    scale: f32,
+    offset: f32,
+    opacity: f32,
+) -> Vec<Option<u32>> {
+    let (safe_scale, safe_offset) = sanitize_scale_offset(scale, offset);
+    let mut offsets = Vec::with_capacity(patches.len());
+    for patch in patches {
+        let off = (patch.mesh_key.layout == OverlayVertexLayout::Relief)
+            .then(|| meshes.peek(&patch.mesh_key))
+            .flatten()
+            .map(|mesh| {
+                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
+                arena.push(&ReliefPatchUniform {
+                    offset_eye,
+                    opacity,
+                    uv_rect: patch.uv_rect,
+                    scale: safe_scale,
+                    offset: safe_offset,
+                    sun_azimuth_rad: params.sun_azimuth_rad,
+                    sun_altitude_rad: params.sun_altitude_rad,
+                    z_factor: params.z_factor,
+                    slope_inv_max_deg: params.slope_inv_max_deg,
+                    relief_mode: params.relief_mode,
+                    blend_mode: params.blend_mode,
+                    carrier_level: u32::from(patch.carrier_level),
+                    invert_colormap: params.invert_colormap,
+                    _pad0: 0,
+                    _pad1: 0,
+                })
+            });
+        offsets.push(off);
+    }
+    offsets
+}
+
 #[derive(Clone, Copy)]
 enum PreparedTrackParams {
     Display,
@@ -143,13 +224,7 @@ enum PreparedTrackParams {
     Relief {
         scale: f32,
         offset: f32,
-        sun_azimuth_rad: f32,
-        sun_altitude_rad: f32,
-        z_factor: f32,
-        slope_inv_max_deg: f32,
-        relief_mode: u32,
-        blend_mode: u32,
-        invert_colormap: u32,
+        params: PreparedReliefParams,
     },
 }
 
@@ -181,25 +256,11 @@ impl PreparedTrackParams {
                 has_nodata: u32::from(nodata_value.is_some()),
                 nodata_value: nodata_value.unwrap_or(0),
             },
-            DrawOverlayTrack::Relief(r) => {
-                let (safe_scale, safe_offset) = sanitize_scale_offset(r.scale, r.offset);
-                let effective_blend = if r.mode == ReliefMode::Hillshade {
-                    r.blend_mode
-                } else {
-                    ReliefBlendMode::Normal
-                };
-                Self::Relief {
-                    scale: safe_scale,
-                    offset: safe_offset,
-                    sun_azimuth_rad: clamp_sun_azimuth_deg(r.sun_azimuth_deg).to_radians(),
-                    sun_altitude_rad: clamp_sun_altitude_deg(r.sun_altitude_deg).to_radians(),
-                    z_factor: clamp_z_factor(r.z_factor),
-                    slope_inv_max_deg: 1.0 / clamp_slope_max_deg(r.slope_max_deg),
-                    relief_mode: ReliefShaderMode::from_mode(r.mode).as_u32(),
-                    blend_mode: ReliefBlendShaderMode::from_blend(effective_blend).as_u32(),
-                    invert_colormap: u32::from(r.invert_colormap),
-                }
-            }
+            DrawOverlayTrack::Relief(r) => Self::Relief {
+                scale: r.scale,
+                offset: r.offset,
+                params: PreparedReliefParams::from_track_params(r),
+            },
         }
     }
 }
@@ -250,6 +311,23 @@ pub(super) fn push_direct_uniforms(
     if matches!(params, PreparedTrackParams::Display) {
         return push_display_patch_uniforms(meshes, arena, eye, &warp.patches, opacity);
     }
+    if let PreparedTrackParams::Relief {
+        scale,
+        offset,
+        params: relief_params,
+    } = params
+    {
+        return push_relief_patch_uniforms(
+            meshes,
+            arena,
+            eye,
+            &warp.patches,
+            relief_params,
+            scale,
+            offset,
+            opacity,
+        );
+    }
     let mut patch_offsets = Vec::with_capacity(warp.patches.len());
     for patch in &warp.patches {
         let offset = (patch.mesh_key.layout == expected_layout)
@@ -258,7 +336,9 @@ pub(super) fn push_direct_uniforms(
             .map(|mesh| {
                 let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
                 match params {
-                    PreparedTrackParams::Display => unreachable!("handled above"),
+                    PreparedTrackParams::Display | PreparedTrackParams::Relief { .. } => {
+                        unreachable!("handled above")
+                    }
                     PreparedTrackParams::Scientific {
                         scale,
                         offset,
@@ -288,33 +368,6 @@ pub(super) fn push_direct_uniforms(
                         uv_rect: patch.uv_rect,
                         has_nodata,
                         nodata_value,
-                        _pad0: 0,
-                        _pad1: 0,
-                    }),
-                    PreparedTrackParams::Relief {
-                        scale,
-                        offset,
-                        sun_azimuth_rad,
-                        sun_altitude_rad,
-                        z_factor,
-                        slope_inv_max_deg,
-                        relief_mode,
-                        blend_mode,
-                        invert_colormap,
-                    } => arena.push(&ReliefPatchUniform {
-                        offset_eye,
-                        opacity,
-                        uv_rect: patch.uv_rect,
-                        scale,
-                        offset,
-                        sun_azimuth_rad,
-                        sun_altitude_rad,
-                        z_factor,
-                        slope_inv_max_deg,
-                        relief_mode,
-                        blend_mode,
-                        carrier_level: u32::from(patch.carrier_level),
-                        invert_colormap,
                         _pad0: 0,
                         _pad1: 0,
                     }),

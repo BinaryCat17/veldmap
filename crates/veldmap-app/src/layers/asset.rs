@@ -551,21 +551,18 @@ impl RasterAsset {
     }
 }
 
-/// Resolve the metres-per-vertical-unit scale factor for `(desc, band)` across
-/// GeoTIFF vertical GeoKeys (`4099`/`4096`), `GDAL_METADATA UNITTYPE`, and
-/// STAC `raster:bands[].unit`, falling back to `1.0` when absent/unrecognized.
+/// Resolve the metres-per-vertical-unit scale factor for `(desc, band)` using
+/// canonical precedence (explicit GeoKey `4099` > `GDAL_METADATA UNITTYPE` /
+/// STAC `raster:bands[].unit` > inferred GeoKey `4096` default), falling back
+/// to `1.0` when absent or unrecognized.
 pub(super) fn resolve_vertical_to_metres(
     desc: &veldmap_raster::RasterDescription,
     band: veldmap_core::tile::BandKey,
 ) -> f64 {
-    desc.vertical_units
-        .as_deref()
-        .and_then(veldmap_core::tile::vertical_unit_to_metres)
-        .or_else(|| {
-            desc.band_info(band)
-                .and_then(|b| b.units.as_deref())
-                .and_then(veldmap_core::tile::vertical_unit_to_metres)
-        })
+    desc.vertical_unit_candidates_for_band(band)
+        .into_iter()
+        .flatten()
+        .find_map(veldmap_core::tile::vertical_unit_to_metres)
         .unwrap_or(1.0)
 }
 

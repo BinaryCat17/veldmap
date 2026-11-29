@@ -46,7 +46,6 @@ fn plan_prefetch_blocks(
 ) -> Result<(Vec<u64>, usize), IoError> {
     let max_blocks_in_cap = (cap_bytes.div_ceil(RANGE_BLOCK_SIZE) as u64).saturating_add(1);
     let total_len = inner.len();
-    let pinned_head_len = inner.pinned_head_len();
     let mut unique_blocks = BTreeSet::new();
     let mut total_pin_bytes = 0usize;
 
@@ -55,9 +54,6 @@ fn plan_prefetch_blocks(
             continue;
         }
         let clamped_end = offset.saturating_add(len).min(total_len);
-        if clamped_end <= pinned_head_len {
-            continue;
-        }
         let first = offset / RANGE_BLOCK_SIZE as u64;
         let last = (clamped_end - 1) / RANGE_BLOCK_SIZE as u64;
         if last.saturating_sub(first).saturating_add(1) > max_blocks_in_cap {
@@ -66,9 +62,8 @@ fn plan_prefetch_blocks(
             )));
         }
         for blk in first..=last {
-            let start = blk.saturating_mul(RANGE_BLOCK_SIZE as u64);
             let blen = inner.expected_block_len(blk);
-            if start.saturating_add(blen as u64) <= pinned_head_len {
+            if blen == 0 {
                 continue;
             }
             if unique_blocks.insert(blk) {

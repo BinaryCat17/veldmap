@@ -50,23 +50,30 @@ impl OverlayManager {
         }
     }
 
-    /// Reconcile in-flight and pending `1°×1°` geocell opens for `id` against
-    /// its current visible geocell set.
+    /// Reconcile in-flight and pending `1°×1°` geocell opens and off-screen
+    /// open-geocell stream cancellations for `id` against its current visible
+    /// geocell set.
     pub(super) fn sync_dem_mosaic_geocells(&mut self, id: LayerId) {
         let mut to_spawn: Vec<PendingGeocellLoad> = Vec::new();
+        let mut deactivated_streams = Vec::new();
         let workspace_epoch = self.workspace_epoch;
         let workspace_cancel = self.workspace_cancel.clone();
 
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
-                layer.cancel_timeline_loading();
+                layer.cancel_async_loading();
                 return;
             }
             if let LayerKind::DemMosaic(dm) = layer.kind_mut() {
+                deactivated_streams = dm.take_deactivated_streams();
                 to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
-                    alloc_seq(&mut self.next_timeline_open_seq)
+                    alloc_seq(&mut self.next_async_open_seq)
                 });
             }
+        }
+
+        for sk in deactivated_streams {
+            self.cancel_stream_if_unused(sk);
         }
 
         for load in to_spawn {
@@ -80,7 +87,11 @@ impl OverlayManager {
             ) && let Some(layer) = self.stack.get_mut(id)
                 && let LayerKind::DemMosaic(dm) = layer.kind_mut()
             {
-                let _ = dm.mark_geocell_failed(coord, open_seq, err);
+                let _ = dm.complete_geocell_open(
+                    coord,
+                    open_seq,
+                    DemMosaicGeocellComplete::Failed(err),
+                );
             }
         }
     }

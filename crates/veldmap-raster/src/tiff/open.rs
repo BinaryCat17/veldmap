@@ -62,6 +62,7 @@ struct BaseMetadata {
     geographic_crs: Option<CrsSpec>,
     vertical_datum: Option<String>,
     vertical_units: Option<String>,
+    vertical_units_explicit: bool,
     binding_trouble: Option<String>,
 }
 
@@ -93,6 +94,7 @@ fn read_base_metadata_and_georef(
         geographic_crs,
         vertical_datum,
         vertical_units,
+        vertical_units_explicit,
         trouble,
     } = parse_georef(&raw_geotiff_tags, base_ifd.width, base_ifd.height);
 
@@ -112,6 +114,7 @@ fn read_base_metadata_and_georef(
         geographic_crs,
         vertical_datum,
         vertical_units,
+        vertical_units_explicit,
         binding_trouble,
     })
 }
@@ -325,6 +328,7 @@ impl TiffSource {
             geographic_crs: meta.geographic_crs,
             vertical_datum: meta.vertical_datum,
             vertical_units: meta.vertical_units,
+            vertical_units_explicit: meta.vertical_units_explicit,
             binding_trouble: meta.binding_trouble,
             levels,
         };

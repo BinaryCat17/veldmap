@@ -33,8 +33,7 @@ pub use overlay::MIN_WARP_SEGMENTS;
 pub use overlay::{
     MAX_WARP_SEGMENTS, OverlayCullTree, ReliefWarpPatch, TerrainSample, WarpPatch,
     aspect_compass_label, build_relief_warp_patch, build_warp_patch, contravariant_tangents_at,
-    level_segments, sample_terrain_from_3x3, sample_terrain_from_3x3_scaled,
-    vertical_unit_to_metres,
+    level_segments, sample_terrain_from_3x3, vertical_unit_to_metres,
 };
 pub use pyramid::{
     CarrierLayout, RASTER_TILE_SIZE, cell_image_rect, cell_uv_rect, grid_dim, level_count,

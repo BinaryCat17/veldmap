@@ -25,14 +25,14 @@ type OpenCallback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 /// timeline asset open settles its callback even if the async task panics or
 /// the target decode pool evicts the `DecodeJob`, preventing multi-asset
 /// `BandSetCollector` hangs.
-struct OpenCallbackGuard<T> {
+pub(super) struct OpenCallbackGuard<T> {
     done: Arc<Mutex<Option<OpenCallback<T>>>>,
     cancel: CancelToken,
     interrupted_msg: &'static str,
 }
 
 impl<T: Send + 'static> OpenCallbackGuard<T> {
-    fn new<F>(on_done: F, cancel: &CancelToken, interrupted_msg: &'static str) -> Self
+    pub(super) fn new<F>(on_done: F, cancel: &CancelToken, interrupted_msg: &'static str) -> Self
     where
         F: FnOnce(Result<T, String>) + Send + 'static,
     {
@@ -43,7 +43,7 @@ impl<T: Send + 'static> OpenCallbackGuard<T> {
         }
     }
 
-    fn resolve(self, res: Result<T, String>) {
+    pub(super) fn resolve(self, res: Result<T, String>) {
         let cb = lock_unpoisoned(&self.done).take();
         if !self.cancel.is_cancelled()
             && let Some(cb) = cb
@@ -52,7 +52,7 @@ impl<T: Send + 'static> OpenCallbackGuard<T> {
         }
     }
 
-    fn submit_job<W>(
+    pub(super) fn submit_job<W>(
         self,
         rt: &OverlayRuntime,
         pool: &DecodePoolHandle,

@@ -92,15 +92,31 @@ fn builtin_samples_and_recipes_use_https_cog_urls() {
 
     let recipes = builtin_sample_recipe_views();
     assert!(!recipes.is_empty());
+    let mut s2_prefixes = std::collections::HashSet::new();
     for r in recipes {
         assert!(!r.bands.is_empty());
         for b in &r.bands {
             assert!(b.href.as_str().starts_with("https://"));
             assert!(b.href.as_str().ends_with(".tif"));
+            if let Some((prefix, _)) = b.href.as_str().rsplit_once('/')
+                && prefix.contains("sentinel-s2-l2a-cogs")
+            {
+                s2_prefixes.insert(prefix.to_owned());
+            }
         }
         if let Some(scl) = &r.scl {
             assert!(scl.href.as_str().starts_with("https://"));
             assert!(scl.href.as_str().ends_with(".tif"));
+            if let Some((prefix, _)) = scl.href.as_str().rsplit_once('/')
+                && prefix.contains("sentinel-s2-l2a-cogs")
+            {
+                s2_prefixes.insert(prefix.to_owned());
+            }
         }
     }
+    assert_eq!(
+        s2_prefixes.len(),
+        1,
+        "all Alps Sentinel-2 sample recipes should reference one consistent scene: {s2_prefixes:?}"
+    );
 }

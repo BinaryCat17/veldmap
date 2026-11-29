@@ -1,0 +1,328 @@
+//! Deterministic `1°×1°` WGS84 geocell addressing, COP-DEM GLO-30 URL
+//! formatting, half-open `PixelIsPoint` seam ownership, and camera-frustum
+//! visible geocell resolution.
+
+use std::collections::HashSet;
+
+use veldmap_core::geo::{Ball, Camera, CullFrustum, WGS84};
+use veldmap_core::glam::DVec3;
+
+/// Coarse-zoom geocell cutoff: stop opening new `1°×1°` geocells when the
+/// visible viewport covers more than this many geocells.
+pub(crate) const MAX_VISIBLE_GEOCELLS: usize = 16;
+
+/// Coarse-zoom ground resolution cutoff (`m/px`) above which new `1°×1°`
+/// COP-DEM geocell opens pause until the user zooms in.
+pub(crate) const MAX_DEM_MOSAIC_LOAD_MPP: f64 = 650.0;
+
+/// Deterministic `1°×1°` geographic geocell addressed by its southwest integer
+/// degree corner `(lat_deg ∈ -90..=89, lon_deg ∈ -180..=179)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct GeocellCoord {
+    pub(crate) lat_deg: i16,
+    pub(crate) lon_deg: i16,
+}
+
+impl GeocellCoord {
+    #[cfg(test)]
+    pub(crate) fn new(lat_deg: i16, lon_deg: i16) -> Option<Self> {
+        if !(-90..=89).contains(&lat_deg) || !(-180..=179).contains(&lon_deg) {
+            return None;
+        }
+        Some(Self { lat_deg, lon_deg })
+    }
+
+    /// Resolve the covering `1°×1°` geocell for WGS84 `(lat_deg, lon_deg)`.
+    pub(crate) fn from_lat_lon(lat_deg: f64, lon_deg: f64) -> Option<Self> {
+        if !(lat_deg.is_finite() && lon_deg.is_finite()) {
+            return None;
+        }
+        let lat_clamped = lat_deg.clamp(-90.0, 90.0);
+        let lat_i = (lat_clamped.floor() as i16).clamp(-90, 89);
+        let lon_wrapped = ((lon_deg + 180.0).rem_euclid(360.0)) - 180.0;
+        let lon_i = (lon_wrapped.floor() as i16).clamp(-180, 179);
+        Some(Self {
+            lat_deg: lat_i,
+            lon_deg: lon_i,
+        })
+    }
+
+    /// Geographic bounds `(south, west, north, east)` in degrees.
+    pub(crate) fn bounds_deg(self) -> (f64, f64, f64, f64) {
+        let s = f64::from(self.lat_deg);
+        let w = f64::from(self.lon_deg);
+        (s, w, s + 1.0, w + 1.0)
+    }
+
+    /// Half-open geocell ownership predicate (`[west, east) × [south, north)`,
+    /// including `lat == 90.0` in `lat_deg == 89`) preventing double-counting
+    /// across adjacent `PixelIsPoint` `±0.5 px` integer-degree boundaries during
+    /// multi-geocell AOI zonal accumulation.
+    pub(crate) fn owns_point_half_open(self, lat_deg: f64, lon_deg: f64) -> bool {
+        if !(lat_deg.is_finite() && lon_deg.is_finite()) {
+            return false;
+        }
+        // Snap IEEE-754 1-ULP affine drift (~1e-15 deg) within 1e-9 deg (~0.1 mm
+        // on WGS84, 3e5x finer than 30 m pixel spacing) to exact integer degrees
+        // so PixelIsPoint seam rows/columns are neither dropped nor double-counted.
+        let snap_int = |v: f64| -> f64 {
+            let r = v.round();
+            if (v - r).abs() <= 1e-9 { r } else { v }
+        };
+        let lat_s = snap_int(lat_deg);
+        let s = f64::from(self.lat_deg);
+        let n = s + 1.0;
+        let lat_ok = if self.lat_deg == 89 {
+            lat_s >= s && lat_s <= 90.0
+        } else {
+            lat_s >= s && lat_s < n
+        };
+        if !lat_ok {
+            return false;
+        }
+        let lon_w = ((snap_int(lon_deg) + 180.0).rem_euclid(360.0)) - 180.0;
+        let w = f64::from(self.lon_deg);
+        let e = w + 1.0;
+        lon_w >= w && lon_w < e
+    }
+
+    /// Conservative WGS84 ECEF bounding ball covering this `1°×1°` geocell
+    /// for [`CullFrustum::admits`].
+    pub(crate) fn bounding_ball(self) -> Ball {
+        let (s, w, n, e) = self.bounds_deg();
+        let mlat = 0.5 * (s + n);
+        let mlon = 0.5 * (w + e);
+        let samples = [
+            (s, w),
+            (s, mlon),
+            (s, e),
+            (mlat, w),
+            (mlat, mlon),
+            (mlat, e),
+            (n, w),
+            (n, mlon),
+            (n, e),
+        ];
+        let mut low = DVec3::splat(f64::MAX);
+        let mut high = DVec3::splat(f64::MIN);
+        let mut pts = [DVec3::ZERO; 9];
+        for (i, &(lat, lon)) in samples.iter().enumerate() {
+            let (p, _) = WGS84.surface_ecef_and_normal(lat, lon);
+            pts[i] = p;
+            low = low.min(p);
+            high = high.max(p);
+        }
+        let centre = (low + high) * 0.5;
+        let radius = pts.iter().map(|&p| centre.distance(p)).fold(0.0, f64::max) + 500.0;
+        Ball { centre, radius }
+    }
+
+    /// Deterministic AWS Open Data COP-DEM GLO-30 COG URL for this geocell.
+    pub(crate) fn cop_dem_glo30_url(self, base_url: &str) -> String {
+        let base = base_url.trim_end_matches('/');
+        let ns = if self.lat_deg >= 0 {
+            format!("N{:02}_00", self.lat_deg)
+        } else {
+            format!("S{:02}_00", self.lat_deg.unsigned_abs())
+        };
+        let ew = if self.lon_deg >= 0 {
+            format!("E{:03}_00", self.lon_deg)
+        } else {
+            format!("W{:03}_00", self.lon_deg.unsigned_abs())
+        };
+        format!(
+            "{base}/Copernicus_DSM_COG_10_{ns}_{ew}_DEM/Copernicus_DSM_COG_10_{ns}_{ew}_DEM.tif"
+        )
+    }
+
+    /// Concise human-readable geocell identifier (e.g., `"N46 E007"`).
+    pub(crate) fn short_label(self) -> String {
+        let ns = if self.lat_deg >= 0 {
+            format!("N{:02}", self.lat_deg)
+        } else {
+            format!("S{:02}", self.lat_deg.unsigned_abs())
+        };
+        let ew = if self.lon_deg >= 0 {
+            format!("E{:03}", self.lon_deg)
+        } else {
+            format!("W{:03}", self.lon_deg.unsigned_abs())
+        };
+        format!("{ns} {ew}")
+    }
+
+    /// Enumerate all `1°×1°` geocells intersecting a WGS84 bounding box
+    /// `(west, south, east, north)` (handling `west > east` antimeridian wraps),
+    /// returning `Err(estimated_count)` if more than `max_cells` geocells are
+    /// covered.
+    pub(crate) fn geocells_for_bbox(
+        west: f64,
+        south: f64,
+        east: f64,
+        north: f64,
+        max_cells: usize,
+    ) -> Result<Vec<Self>, usize> {
+        if !(west.is_finite() && south.is_finite() && east.is_finite() && north.is_finite()) {
+            return Ok(Vec::new());
+        }
+        let s = south.clamp(-90.0, 90.0);
+        let n = north.clamp(-90.0, 90.0);
+        if n < s {
+            return Ok(Vec::new());
+        }
+        let lat_min = (s.floor() as i32).clamp(-90, 89);
+        // Avoid pulling an adjacent northern geocell when `n` lands strictly on
+        // an integer degree boundary and `n > s`.
+        let n_adj = if n > s && (n - n.floor()).abs() <= 1e-12 {
+            (n.floor() as i32) - 1
+        } else {
+            n.floor() as i32
+        };
+        let lat_max = n_adj.clamp(lat_min, 89);
+
+        let wrap_lon_i = |v: i32| -> i16 { ((v + 180).rem_euclid(360) - 180) as i16 };
+        let lon_span = if east >= west {
+            east - west
+        } else {
+            (east + 360.0) - west
+        };
+
+        let w_wrapped = ((west + 180.0).rem_euclid(360.0)) - 180.0;
+        let lon_start = w_wrapped.floor() as i32;
+        let lon_end = if lon_span <= 0.0 {
+            lon_start
+        } else if lon_span >= 360.0 - 1e-9 {
+            lon_start + 359
+        } else {
+            let e_unwound = w_wrapped + lon_span;
+            let e_adj = if (e_unwound - e_unwound.floor()).abs() <= 1e-12 {
+                (e_unwound.floor() as i32) - 1
+            } else {
+                e_unwound.floor() as i32
+            };
+            e_adj.max(lon_start)
+        };
+
+        let n_lats = (lat_max - lat_min + 1) as usize;
+        let n_lons = (lon_end - lon_start + 1).min(360) as usize;
+        let total = n_lats.saturating_mul(n_lons);
+        if total > max_cells {
+            return Err(total);
+        }
+
+        let mut out = Vec::with_capacity(total);
+        let mut seen = HashSet::with_capacity(total);
+        for lat_i in lat_min..=lat_max {
+            for lon_raw in lon_start..=lon_end {
+                let coord = Self {
+                    lat_deg: lat_i as i16,
+                    lon_deg: wrap_lon_i(lon_raw),
+                };
+                if seen.insert(coord) {
+                    out.push(coord);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Result of resolving visible `1°×1°` geocells for the current camera frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VisibleGeocellQuery {
+    /// Camera is zoomed out past the coarse-zoom cutoff (`viewport_mpp` or
+    /// visible geocell count exceeds budget); pause new opens until zoomed in.
+    TooCoarse,
+    /// Deterministic list of visible geocells sorted closest-to-camera-center first.
+    Geocells(Vec<GeocellCoord>),
+}
+
+/// Resolve all `1°×1°` geocells visible in the current camera frustum,
+/// enforcing [`MAX_DEM_MOSAIC_LOAD_MPP`] and [`MAX_VISIBLE_GEOCELLS`] cutoffs
+/// and sorting closest-to-center first.
+pub(crate) fn visible_geocells_for_camera(
+    camera: &Camera,
+    frustum: &CullFrustum,
+    viewport_mpp: f64,
+    width_px: u32,
+    height_px: u32,
+) -> VisibleGeocellQuery {
+    if !viewport_mpp.is_finite() || viewport_mpp > MAX_DEM_MOSAIC_LOAD_MPP {
+        return VisibleGeocellQuery::TooCoarse;
+    }
+    let aspect = f64::from(width_px.max(1)) / f64::from(height_px.max(1));
+    let (center_lat, center_lon) = camera.center();
+    if !(center_lat.is_finite() && center_lon.is_finite()) {
+        return VisibleGeocellQuery::TooCoarse;
+    }
+
+    let mut min_lat = center_lat;
+    let mut max_lat = center_lat;
+    let mut min_dlon = 0.0_f64;
+    let mut max_dlon = 0.0_f64;
+    let mut missed_any = false;
+
+    const STEPS: u32 = 4;
+    for gy in 0..=STEPS {
+        let ny = f64::from(gy) / f64::from(STEPS);
+        for gx in 0..=STEPS {
+            let nx = f64::from(gx) / f64::from(STEPS);
+            if let Some((lat, lon)) = camera.probe(nx, ny, aspect) {
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+                let dlon = (lon - center_lon + 540.0).rem_euclid(360.0) - 180.0;
+                min_dlon = min_dlon.min(dlon);
+                max_dlon = max_dlon.max(dlon);
+            } else {
+                missed_any = true;
+            }
+        }
+    }
+    if missed_any {
+        return VisibleGeocellQuery::TooCoarse;
+    }
+
+    // Pad slightly so geocell edges between 5×5 probe rays are never missed.
+    let pad = 0.15;
+    let lat_lo = (min_lat - pad).clamp(-90.0, 90.0);
+    let lat_hi = (max_lat + pad).clamp(-90.0, 90.0);
+    let lon_span = (max_dlon - min_dlon) + 2.0 * pad;
+    if (lat_hi - lat_lo) > 8.0 || lon_span > 16.0 {
+        return VisibleGeocellQuery::TooCoarse;
+    }
+
+    let lat_min_i = (lat_lo.floor() as i32).clamp(-90, 89);
+    let lat_max_i = (lat_hi.floor() as i32).clamp(lat_min_i, 89);
+    let lon_start = (center_lon + min_dlon - pad).floor() as i32;
+    let lon_end = (center_lon + max_dlon + pad).floor() as i32;
+    let wrap_lon_i = |v: i32| -> i16 { ((v + 180).rem_euclid(360) - 180) as i16 };
+
+    let mut seen = HashSet::new();
+    let mut visible = Vec::new();
+    for lat_i in lat_min_i..=lat_max_i {
+        for lon_raw in lon_start..=lon_end {
+            let coord = GeocellCoord {
+                lat_deg: lat_i as i16,
+                lon_deg: wrap_lon_i(lon_raw),
+            };
+            if seen.insert(coord) && frustum.admits(&coord.bounding_ball()) {
+                visible.push(coord);
+                if visible.len() > MAX_VISIBLE_GEOCELLS {
+                    return VisibleGeocellQuery::TooCoarse;
+                }
+            }
+        }
+    }
+
+    visible.sort_by(|a, b| {
+        let dist_sq = |c: GeocellCoord| {
+            let dlat = (f64::from(c.lat_deg) + 0.5) - center_lat;
+            let dlon = (((f64::from(c.lon_deg) + 0.5) - center_lon + 540.0).rem_euclid(360.0)
+                - 180.0)
+                * center_lat.to_radians().cos().abs().max(0.05);
+            dlat * dlat + dlon * dlon
+        };
+        dist_sq(*a).total_cmp(&dist_sq(*b)).then_with(|| a.cmp(b))
+    });
+
+    VisibleGeocellQuery::Geocells(visible)
+}

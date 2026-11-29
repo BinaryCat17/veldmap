@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{
-    NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3_scaled,
-};
+use veldmap_core::tile::{NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3};
 use veldmap_net::HttpRangeSource;
 use veldmap_raster::{
     BandSample, ChunkCachePolicy, DecodeJob, DecodeJobKey, PixelRect, RasterSource,
@@ -595,6 +593,38 @@ pub(super) fn sample_local_terrain_3x3(
     }
 }
 
+/// Convert a sampled `3×3` elevation window into a quantitative
+/// [`CursorReadoutValue::Terrain`] (or `Nodata` if center is missing), shared
+/// across hover, open-geocell Click-to-Inspect, and unopened-geocell
+/// Click-to-Inspect.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal terrain readout conversion helper"
+)]
+pub(super) fn terrain_readout_from_window(
+    frame: &Frame,
+    width: u32,
+    height: u32,
+    px: u32,
+    py: u32,
+    window: [[Option<f64>; 3]; 3],
+    z_to_metres: f64,
+    vertical_label: Option<String>,
+    has_unavailable: bool,
+) -> CursorReadoutValue {
+    let Some(sample) = sample_terrain_from_3x3(frame, width, height, px, py, window, z_to_metres)
+    else {
+        return CursorReadoutValue::Nodata;
+    };
+    CursorReadoutValue::Terrain {
+        elevation: sample.elevation,
+        slope_deg: sample.slope_deg,
+        aspect_deg: sample.aspect_deg,
+        vertical_label,
+        has_unavailable,
+    }
+}
+
 /// Evaluate `job` using caller-provided [`ProbeSampler`], returning `None` if
 /// cancelled.
 pub(super) fn eval_layer_probe_job(
@@ -647,18 +677,17 @@ pub(super) fn eval_layer_probe_job(
                         has_unavailable,
                     }) => (window, has_unavailable),
                 };
-            let Some(sample) =
-                sample_terrain_from_3x3_scaled(&frame, width, height, px, py, window, z_to_metres)
-            else {
-                return Some(CursorReadoutValue::Nodata);
-            };
-            Some(CursorReadoutValue::Terrain {
-                elevation: sample.elevation_m,
-                slope_deg: sample.slope_deg,
-                aspect_deg: sample.aspect_deg,
+            Some(terrain_readout_from_window(
+                &frame,
+                width,
+                height,
+                px,
+                py,
+                window,
+                z_to_metres,
                 vertical_label,
                 has_unavailable,
-            })
+            ))
         }
         LayerProbeJob::DemMosaicUnopened {
             url,

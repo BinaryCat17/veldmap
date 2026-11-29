@@ -32,6 +32,13 @@ fn format_band_channel_sample(sample: BandChannelSample) -> String {
     }
 }
 
+fn format_pixel_suffix(pixel: Option<(u32, u32)>) -> String {
+    match pixel {
+        Some((x, y)) => format!(" @ ({x},{y})"),
+        None => String::new(),
+    }
+}
+
 fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (String, String) {
     let detailed_channels = bm
         .channels
@@ -47,8 +54,8 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
         None => String::new(),
     };
     let hover_extra = format!(
-        "{detailed_channels}{detailed_scl} @ ({},{})",
-        readout.pixel.0, readout.pixel.1
+        "{detailed_channels}{detailed_scl}{}",
+        format_pixel_suffix(readout.pixel)
     );
 
     let masked_tag = if bm.scl_masked { " [masked]" } else { "" };
@@ -111,18 +118,13 @@ pub(crate) fn format_cursor_readout(
     show_remote_cache_hint: bool,
 ) -> (String, String) {
     let mut hover_extra: Option<String> = None;
+    let px_suffix = format_pixel_suffix(readout.pixel);
     let val_text = match &readout.value {
         CursorReadoutValue::Rgba([r, g, b, a]) => {
             if *a == 255 {
-                format!(
-                    "RGB({r},{g},{b}) @ ({},{})",
-                    readout.pixel.0, readout.pixel.1
-                )
+                format!("RGB({r},{g},{b}){px_suffix}")
             } else {
-                format!(
-                    "RGBA({r},{g},{b},{a}) @ ({},{})",
-                    readout.pixel.0, readout.pixel.1
-                )
+                format!("RGBA({r},{g},{b},{a}){px_suffix}")
             }
         }
         CursorReadoutValue::Scalar { raw, physical } => {
@@ -138,24 +140,16 @@ pub(crate) fn format_cursor_readout(
                 String::new()
             };
             format!(
-                "Val: {}{unit}{db_part}{raw_part} @ ({},{})",
+                "Val: {}{unit}{db_part}{raw_part}{px_suffix}",
                 format::format_scalar(*physical),
-                readout.pixel.0,
-                readout.pixel.1
             )
         }
         CursorReadoutValue::Categorical {
             class_id,
             class_name,
         } => match class_name {
-            Some(name) => format!(
-                "SCL {class_id}: {name} @ ({},{})",
-                readout.pixel.0, readout.pixel.1
-            ),
-            None => format!(
-                "Class {class_id} @ ({},{})",
-                readout.pixel.0, readout.pixel.1
-            ),
+            Some(name) => format!("SCL {class_id}: {name}{px_suffix}"),
+            None => format!("Class {class_id}{px_suffix}"),
         },
         CursorReadoutValue::BandMath(bm) => {
             let (text, extra) = format_band_math_readout(readout, bm);
@@ -164,13 +158,11 @@ pub(crate) fn format_cursor_readout(
         }
         CursorReadoutValue::TemporalDiff(td) => {
             hover_extra = Some(format!(
-                "A ({}): {}\nB ({}): {} @ ({},{})",
+                "A ({}): {}\nB ({}): {}{px_suffix}",
                 td.label_a,
                 format_diff_epoch_sample(td.sample_a),
                 td.label_b,
                 format_diff_epoch_sample(td.sample_b),
-                readout.pixel.0,
-                readout.pixel.1
             ));
             let any_masked = matches!(td.sample_a, crate::layers::DiffEpochSample::Masked)
                 || matches!(td.sample_b, crate::layers::DiffEpochSample::Masked);
@@ -213,16 +205,13 @@ pub(crate) fn format_cursor_readout(
                 (None, None) => String::new(),
             };
             hover_extra = Some(format!(
-                "Elevation: {elev_str}{slope_str}{aspect_str} @ ({},{})",
-                readout.pixel.0, readout.pixel.1
+                "Elevation: {elev_str}{slope_str}{aspect_str}{px_suffix}",
             ));
             format!("Elev: {elev_str}{slope_str}{aspect_str}")
         }
-        CursorReadoutValue::Pending => format!("… @ ({},{})", readout.pixel.0, readout.pixel.1),
-        CursorReadoutValue::Nodata => format!("nodata @ ({},{})", readout.pixel.0, readout.pixel.1),
-        CursorReadoutValue::Unavailable => {
-            format!("n/a @ ({},{})", readout.pixel.0, readout.pixel.1)
-        }
+        CursorReadoutValue::Pending => format!("…{px_suffix}"),
+        CursorReadoutValue::Nodata => format!("nodata{px_suffix}"),
+        CursorReadoutValue::Unavailable => format!("n/a{px_suffix}"),
     };
     let remote_cache_hint = readout.is_remote
         && match &readout.value {
@@ -364,7 +353,7 @@ mod tests {
         let base = CursorReadout {
             layer_name: "S2 Red".to_owned(),
             is_remote: true,
-            pixel: (10, 20),
+            pixel: Some((10, 20)),
             source_pixel_size_m: Some((10.0, 10.0)),
             units: None,
             has_affine_scaling: false,

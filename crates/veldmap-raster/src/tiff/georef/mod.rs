@@ -40,6 +40,9 @@ pub(super) struct ParsedGeoref {
     pub(super) geographic_crs: Option<CrsSpec>,
     pub(super) vertical_datum: Option<String>,
     pub(super) vertical_units: Option<String>,
+    /// `true` when `vertical_units` came directly from `VerticalUnitsGeoKey`
+    /// (`4099`); `false` when inferred from `VerticalCSTypeGeoKey` (`4096`).
+    pub(super) vertical_units_explicit: bool,
     pub(super) trouble: Option<String>,
 }
 
@@ -102,20 +105,28 @@ fn vertical_unit_label(code: u16) -> Option<&'static str> {
         9002 => Some("ft"),
         9003 => Some("US ft"),
         9036 => Some("km"),
+        1033 => Some("cm"),
+        1025 => Some("mm"),
         _ => None,
     }
 }
 
-fn parse_vertical_meta(geo_params: &GeoKeyParams) -> (Option<String>, Option<String>) {
-    let vertical_units = geo_params
-        .get_u16(GEOKEY_VERTICAL_UNITS)
-        .and_then(vertical_unit_label)
-        .or_else(|| {
+fn parse_vertical_meta(geo_params: &GeoKeyParams) -> (Option<String>, Option<String>, bool) {
+    let (vertical_units, vertical_units_explicit) = match geo_params.get_u16(GEOKEY_VERTICAL_UNITS)
+    {
+        Some(code) if code != GEOKEY_UNDEFINED => {
+            let label = vertical_unit_label(code).map(str::to_owned);
+            let explicit = label.is_some();
+            (label, explicit)
+        }
+        _ => (
             geo_params
                 .get_u16(GEOKEY_VERTICAL_CS_TYPE)
                 .and_then(vertical_cs_default_unit)
-        })
-        .map(str::to_owned);
+                .map(str::to_owned),
+            false,
+        ),
+    };
 
     let datum = geo_params
         .get_u16(GEOKEY_VERTICAL_CS_TYPE)
@@ -143,7 +154,7 @@ fn parse_vertical_meta(geo_params: &GeoKeyParams) -> (Option<String>, Option<Str
             (geo_params.geographic_crs == Some(4979)).then(|| "WGS84 ellipsoid".to_owned())
         });
 
-    (datum, vertical_units)
+    (datum, vertical_units, vertical_units_explicit)
 }
 
 pub(super) fn parse_georef(tags: &RawGeoTiffTags, width: u32, height: u32) -> ParsedGeoref {
@@ -169,7 +180,8 @@ pub(super) fn parse_georef(tags: &RawGeoTiffTags, width: u32, height: u32) -> Pa
     } else {
         None
     };
-    let (vertical_datum, vertical_units) = parse_vertical_meta(&geo_params);
+    let (vertical_datum, vertical_units, vertical_units_explicit) =
+        parse_vertical_meta(&geo_params);
 
     let carries = !points.is_empty() || !scale.is_empty() || !matrix.is_empty();
     let taken = !ties.is_empty() || placement.is_some();
@@ -190,6 +202,7 @@ pub(super) fn parse_georef(tags: &RawGeoTiffTags, width: u32, height: u32) -> Pa
         geographic_crs,
         vertical_datum,
         vertical_units,
+        vertical_units_explicit,
         trouble,
     }
 }

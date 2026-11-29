@@ -147,6 +147,7 @@ fn wide_and_global_pixel_is_point_geographic_geotiffs_bind_without_wrapping_or_r
         geographic_crs: None,
         vertical_datum: None,
         vertical_units: None,
+        vertical_units_explicit: false,
         binding_trouble: None,
         levels: Vec::new(),
     };
@@ -391,6 +392,7 @@ fn vertical_geokeys_separate_crs_datum_legacy_ellipsoid_and_multi_token_units() 
         geographic_crs: None,
         vertical_datum: cit_parsed.vertical_datum,
         vertical_units: cit_parsed.vertical_units,
+        vertical_units_explicit: cit_parsed.vertical_units_explicit,
         binding_trouble: None,
         levels: Vec::new(),
     };
@@ -435,4 +437,32 @@ fn vertical_geokeys_separate_crs_datum_legacy_ellipsoid_and_multi_token_units() 
         Vec::new(),
     );
     assert_eq!(explicit_override.vertical_units.as_deref(), Some("m"));
+    assert!(explicit_override.vertical_units_explicit);
+    assert!(!navd_us_ft.vertical_units_explicit);
+
+    // User-defined (32767) or unrecognized 4099 MUST NOT fabricate 4096's default unit.
+    let user_defined_4099 = make(
+        vec![
+            1, 1, 0, 3, 1024, 0, 1, 2, 4096, 0, 1, 3855, 4099, 0, 1, 32767,
+        ],
+        Vec::new(),
+    );
+    assert_eq!(user_defined_4099.vertical_units, None);
+    assert!(!user_defined_4099.vertical_units_explicit);
+
+    // EPSG linear cm (1033) and mm (1025) resolve explicitly.
+    let cm_units = make(
+        vec![
+            1, 1, 0, 3, 1024, 0, 1, 2, 4096, 0, 1, 3855, 4099, 0, 1, 1033,
+        ],
+        Vec::new(),
+    );
+    assert_eq!(cm_units.vertical_units.as_deref(), Some("cm"));
+    assert!(cm_units.vertical_units_explicit);
+    let mm_units = make(
+        vec![1, 1, 0, 2, 1024, 0, 1, 2, 4099, 0, 1, 1025],
+        Vec::new(),
+    );
+    assert_eq!(mm_units.vertical_units.as_deref(), Some("mm"));
+    assert!(mm_units.vertical_units_explicit);
 }

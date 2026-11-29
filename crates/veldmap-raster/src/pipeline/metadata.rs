@@ -209,28 +209,55 @@ pub struct RasterDescription {
     /// GeoKeys (`4096`–`4098`, e.g. `"EGM2008"`, `"EGM96"`, `"NAVD88"`).
     pub vertical_datum: Option<String>,
     /// Optional vertical linear unit label extracted from GeoTIFF
-    /// `VerticalUnitsGeoKey` (`4099`, e.g. `"m"`, `"ft"`).
+    /// `VerticalUnitsGeoKey` (`4099`, e.g. `"m"`, `"ft"`) or inferred from
+    /// `VerticalCSTypeGeoKey` (`4096`, e.g. EPSG `6360` → `"US ft"`).
     pub vertical_units: Option<String>,
+    /// `true` when [`Self::vertical_units`] came explicitly from
+    /// `VerticalUnitsGeoKey` (`4099`); `false` when inferred from
+    /// `VerticalCSTypeGeoKey` (`4096`) or absent.
+    pub vertical_units_explicit: bool,
     pub binding_trouble: Option<String>,
     pub levels: Vec<LevelPlan>,
 }
 
 impl RasterDescription {
+    /// Return trimmed vertical unit candidates for `band` in canonical
+    /// precedence order:
+    /// 1. Explicit GeoTIFF `VerticalUnitsGeoKey` (`4099`)
+    /// 2. Per-band `GDAL_METADATA UNITTYPE` / STAC `raster:bands[].unit`
+    /// 3. Inferred EPSG `VerticalCSTypeGeoKey` (`4096`) default unit
+    pub fn vertical_unit_candidates_for_band(&self, band: BandKey) -> [Option<&str>; 3] {
+        let geokey_unit = self
+            .vertical_units
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let band_unit = self
+            .band_info(band)
+            .and_then(|b| b.units.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self.vertical_units_explicit {
+            [geokey_unit, band_unit, None]
+        } else {
+            [None, band_unit, geokey_unit]
+        }
+    }
+
+    /// Resolve the canonical vertical unit label for `band` using
+    /// [`Self::vertical_unit_candidates_for_band`].
+    pub fn vertical_unit_for_band(&self, band: BandKey) -> Option<&str> {
+        self.vertical_unit_candidates_for_band(band)
+            .into_iter()
+            .flatten()
+            .next()
+    }
+
     /// Return a concise human-readable vertical elevation unit & datum label
     /// for `band` (e.g., `"m EGM2008"`, `"ft NAVD88"`, `"m"`, or `None` when
     /// neither unit nor vertical datum metadata is embedded).
     pub fn vertical_label_for_band(&self, band: BandKey) -> Option<String> {
-        let unit = self
-            .band_info(band)
-            .and_then(|b| b.units.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.vertical_units
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
+        let unit = self.vertical_unit_for_band(band);
         let datum = self
             .vertical_datum
             .as_deref()
@@ -312,6 +339,7 @@ mod tests {
             geographic_crs: None,
             vertical_datum: datum.map(str::to_owned),
             vertical_units: units.map(str::to_owned),
+            vertical_units_explicit: units.is_some(),
             binding_trouble: None,
             levels: Vec::new(),
         }
@@ -341,6 +369,30 @@ mod tests {
             desc_with_vertical(Some("ft"), Some("NAVD88"))
                 .vertical_label_for_band(BandKey::Index(0)),
             Some("ft NAVD88".to_owned())
+        );
+
+        // Precedence: explicit 4099 > band.units > inferred 4096 default.
+        let mut explicit_beats_band = desc_with_vertical(Some("ft"), Some("NAVD88"));
+        explicit_beats_band.bands[0].units = Some("m".to_owned());
+        assert_eq!(
+            explicit_beats_band.vertical_unit_for_band(BandKey::Index(0)),
+            Some("ft")
+        );
+        assert_eq!(
+            explicit_beats_band.vertical_label_for_band(BandKey::Index(0)),
+            Some("ft NAVD88".to_owned())
+        );
+
+        let mut band_beats_inferred = desc_with_vertical(Some("m"), Some("WGS84 ellipsoid"));
+        band_beats_inferred.vertical_units_explicit = false;
+        band_beats_inferred.bands[0].units = Some("ft".to_owned());
+        assert_eq!(
+            band_beats_inferred.vertical_unit_for_band(BandKey::Index(0)),
+            Some("ft")
+        );
+        assert_eq!(
+            band_beats_inferred.vertical_label_for_band(BandKey::Index(0)),
+            Some("ft WGS84 ellipsoid".to_owned())
         );
     }
 }

@@ -498,6 +498,64 @@ impl SlidingBandCache {
         refreshed_once: &mut bool,
         ctx: &DecodeContext<'_>,
     ) -> Result<(), String> {
+        self.update_for_rect_inner(
+            eval_ctx,
+            band,
+            rect,
+            None,
+            cache_policy,
+            refreshed_once,
+            ctx,
+        )
+    }
+
+    /// Variant of [`Self::update_for_rect`] for row-major sliding-window scans
+    /// (such as multi-chunk zonal `Slope (°)` halos) that retains additional
+    /// already-decoded chunks at or below `(keep_x0, keep_y0)` up to
+    /// `max_bytes` (after subtracting all chunks required for `rect`), avoiding
+    /// redundant re-decodes across adjacent chunk rows/columns while keeping
+    /// decoded memory strictly bounded.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal sliding chunk cache update helper"
+    )]
+    pub(crate) fn update_for_rect_with_retain_budget(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        band: &mut BandInputSpec,
+        rect: PixelRect,
+        keep_x0: u32,
+        keep_y0: u32,
+        max_bytes: usize,
+        cache_policy: ChunkCachePolicy,
+        refreshed_once: &mut bool,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<(), String> {
+        self.update_for_rect_inner(
+            eval_ctx,
+            band,
+            rect,
+            Some((keep_x0, keep_y0, max_bytes)),
+            cache_policy,
+            refreshed_once,
+            ctx,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal sliding chunk cache update helper"
+    )]
+    fn update_for_rect_inner(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        band: &mut BandInputSpec,
+        rect: PixelRect,
+        retain_budget: Option<(u32, u32, usize)>,
+        cache_policy: ChunkCachePolicy,
+        refreshed_once: &mut bool,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<(), String> {
         if rect.is_empty() {
             self.clear();
             return Ok(());
@@ -512,7 +570,45 @@ impl SlidingBandCache {
         }
         let needed: HashSet<u32> = plans.iter().map(|p| p.chunk_index).collect();
         let prev_len = self.chunks.len();
-        self.chunks.retain(|idx, _| needed.contains(idx));
+        if let Some((keep_x0, keep_y0, max_bytes)) = retain_budget {
+            let chunk_f64_bytes = |r: PixelRect| -> usize {
+                (r.width as usize)
+                    .saturating_mul(r.height as usize)
+                    .saturating_mul(8)
+            };
+            let needed_bytes: usize = plans
+                .iter()
+                .map(|p| chunk_f64_bytes(p.rect))
+                .fold(0usize, usize::saturating_add);
+            let extra_budget = max_bytes.saturating_sub(needed_bytes);
+            let mut keep_ids = needed.clone();
+            if extra_budget > 0 {
+                // Sort eligible extra chunks deterministically by `(y0, x0)` so
+                // upcoming chunks in the current and next chunk rows stay warm
+                // while strictly dead above-left chunks drop immediately.
+                let mut extras: Vec<(u32, u32, u32, usize)> = self
+                    .chunks
+                    .iter()
+                    .filter(|(idx, c)| {
+                        let dead_above_left =
+                            c.rect.y1() <= keep_y0.saturating_add(1) && c.rect.x1() <= keep_x0;
+                        !needed.contains(idx) && !dead_above_left && c.rect.y1() > keep_y0
+                    })
+                    .map(|(&idx, c)| (c.rect.y0, c.rect.x0, idx, chunk_f64_bytes(c.rect)))
+                    .collect();
+                extras.sort_unstable();
+                let mut used_extra = 0usize;
+                for (_, _, idx, bytes) in extras {
+                    if used_extra.saturating_add(bytes) <= extra_budget {
+                        keep_ids.insert(idx);
+                        used_extra = used_extra.saturating_add(bytes);
+                    }
+                }
+            }
+            self.chunks.retain(|idx, _| keep_ids.contains(idx));
+        } else {
+            self.chunks.retain(|idx, _| needed.contains(idx));
+        }
         let mut changed = self.chunks.len() != prev_len;
 
         let mut missing: Vec<RegionChunkPlan> = plans

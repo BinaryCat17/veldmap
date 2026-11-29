@@ -1,6 +1,7 @@
-// Fullscreen screen-space physical Band Math, dual-epoch scalar diffing, and
-// 0%-bleed-through dual-epoch RGB cross-fade onto the `Rgba8UnormSrgb` globe
-// buffer (or Epoch A `rgba_scratch[0]` bake target).
+// Fullscreen screen-space physical Band Math, dual-epoch scalar diffing,
+// 0%-bleed-through dual-epoch RGB cross-fade, and `DemMosaic` relief scratch
+// compositing onto the `Rgba8UnormSrgb` globe buffer (or Epoch A
+// `rgba_scratch[0]` bake target).
 //
 // Reads physical `R32Float` band values from `@group(0)` (quiet-NaN =
 // nodata/uncovered; valid `0.0` preserved intact), discrete `R8Uint` `SCL`

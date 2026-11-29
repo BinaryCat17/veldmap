@@ -112,11 +112,15 @@ impl LayerStack {
     /// Sum VRAM appetite weights strictly across active layers whose footprint
     /// intersects the current camera `frustum` so off-screen overlays never
     /// starve the basemap or on-screen layers.
-    pub(super) fn visible_appetite_weight_bytes(&mut self, frustum: &CullFrustum) -> u64 {
+    pub(super) fn visible_appetite_weight_bytes(
+        &mut self,
+        frustum: &CullFrustum,
+        viewport_mpp: f64,
+    ) -> u64 {
         let mut seen: Vec<(StreamKey, u64)> = Vec::new();
         let mut logical_extra = 0u64;
         for layer in &mut self.layers {
-            if layer.intersects_frustum(frustum) {
+            if layer.intersects_frustum(frustum, viewport_mpp) {
                 layer.contribute_appetite(&mut seen, &mut logical_extra);
             }
         }

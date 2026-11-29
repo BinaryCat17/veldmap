@@ -676,4 +676,53 @@ fn release_head_pin_migrates_complete_and_eof_blocks_never_partial_non_eof_tails
         1,
         "exact EOF final block must migrate into RangeBlockPool with 0 extra HTTP GETs"
     );
+
+    // Case 3: Weak/missing ETag (BlockPoolKey::Isolated) + PrefetchPin acquired
+    // BEFORE release_head_pin still pins block 0 safely across head release and
+    // LRU thrashing, while keeping isolated opens separate in RangeBlockPool.
+    let iso_payload = pattern_bytes(384 * 1024);
+    let state3 = MockRangeState::new(iso_payload.clone(), Some("W/\"weak-etag\""));
+    let server3 = MockRangeServer::start(Arc::clone(&state3));
+    let net3 = test_net(2 * RANGE_BLOCK_SIZE);
+    let src3 = HttpRangeSource::open(
+        Arc::clone(&net3),
+        &server3.url,
+        HttpRangeConfig {
+            head_probe_bytes: 128 * 1024,
+            max_readahead_blocks: 0,
+            ..HttpRangeConfig::default()
+        },
+        &cancel,
+    )
+    .expect("open weak-etag");
+    let pre_pin = src3
+        .prefetch_ranges(&[(0, 4096)], &cancel)
+        .expect("prefetch block 0 before head release");
+    assert_eq!(pre_pin.block_count(), 1);
+    assert_eq!(
+        state3.request_count(),
+        1,
+        "prefetching inside pinned head must reuse RAM with 0 HTTP GETs"
+    );
+    src3.release_head_pin();
+    assert_eq!(src3.pinned_head_bytes(), 0);
+    // Thrash the 2-block pool after releasing head pin; block 0 must stay pinned.
+    let mut thrash3 = [0u8; 64];
+    src3.read_exact_at(192 * 1024, &mut thrash3, &cancel)
+        .expect("thrash3 a");
+    src3.read_exact_at(256 * 1024, &mut thrash3, &cancel)
+        .expect("thrash3 b");
+    src3.read_exact_at(320 * 1024, &mut thrash3, &cancel)
+        .expect("thrash3 c");
+    let reqs_before_pinned = state3.request_count();
+    let mut b0_iso = vec![0u8; 4096];
+    src3.read_exact_at(0, &mut b0_iso, &cancel)
+        .expect("pinned weak-etag b0");
+    assert_eq!(b0_iso, iso_payload[..4096]);
+    assert_eq!(
+        state3.request_count(),
+        reqs_before_pinned,
+        "PrefetchPin acquired before release_head_pin must keep block 0 pinned"
+    );
+    drop(pre_pin);
 }

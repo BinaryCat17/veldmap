@@ -16,7 +16,6 @@ use veldmap_core::tile::{BandKey, PixelFormat, SourceId};
 
 use super::LayerId;
 use super::band_math::BandMathReadout;
-use super::dem_mosaic::GeocellCoord;
 use super::runtime::OverlayRuntime;
 use super::stack::LayerStack;
 
@@ -79,7 +78,9 @@ pub(crate) enum CursorReadoutValue {
 pub(crate) struct CursorReadout {
     pub(crate) layer_name: String,
     pub(crate) is_remote: bool,
-    pub(crate) pixel: (u32, u32),
+    /// Base-image pixel coordinates when known (`None` while an unopened
+    /// `DemMosaic` geocell is still opening or returned `404` ocean).
+    pub(crate) pixel: Option<(u32, u32)>,
     pub(crate) source_pixel_size_m: Option<(f64, f64)>,
     pub(crate) units: Option<String>,
     pub(crate) has_affine_scaling: bool,
@@ -114,10 +115,6 @@ pub(super) enum ProbeKey {
         pixels_a: [Option<(u32, u32)>; 4],
         pixels_b: [Option<(u32, u32)>; 4],
     },
-    DemMosaicUnopened {
-        layer_id: LayerId,
-        coord: GeocellCoord,
-    },
 }
 
 impl ProbeKey {
@@ -130,7 +127,6 @@ impl ProbeKey {
                 sources_b,
                 ..
             } => sources_a.contains(&Some(source_id)) || sources_b.contains(&Some(source_id)),
-            Self::DemMosaicUnopened { .. } => false,
         }
     }
 }
@@ -330,7 +326,10 @@ impl CursorProber {
             return None;
         };
 
-        let probe_key = resolved.probe_key();
+        let Some(probe_key) = resolved.probe_key() else {
+            self.cancel();
+            return None;
+        };
         let (submit_cancel, prev_cancel) = {
             let mut state = lock_unpoisoned(&self.cache);
             if state.resolved_key == Some(probe_key) {

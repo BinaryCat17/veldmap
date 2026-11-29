@@ -453,7 +453,7 @@ pub struct DrawDemMosaicGeocell {
     pub warp: WarpPatchSet,
     /// Combined physical elevation-to-metres scale (`band_scale * vertical_to_metres`).
     pub scale: f32,
-    /// Physical elevation offset (`band_offset`).
+    /// Physical elevation-to-metres offset (`band_offset * vertical_to_metres`).
     pub offset: f32,
 }
 
@@ -463,6 +463,8 @@ pub struct DrawDemMosaicGeocell {
 /// double-darkening under Hillshade Multiply.
 #[derive(Clone, Debug)]
 pub struct DrawDemMosaicLayer {
+    /// Shared relief styling across all geocells (`scale` and `offset` are
+    /// overridden per geocell via [`DrawDemMosaicGeocell`]).
     pub relief: ReliefTrackParams,
     pub geocells: Vec<DrawDemMosaicGeocell>,
 }

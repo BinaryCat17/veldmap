@@ -13,7 +13,7 @@ use super::super::{CrsOverride, LayerId, StretchPreset};
 use super::{OverlayManager, alloc_seq};
 
 /// Kind-specific infallible edits for analytical terrain relief styling
-/// (shared across single-file DEM/DSM layers and upcoming `DemMosaic` layers).
+/// (shared across single-file DEM/DSM layers and global `DemMosaic` layers).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ReliefEdit {
     Mode(ReliefMode),
@@ -301,7 +301,7 @@ impl OverlayManager {
         };
         self.click_inspect.clear();
         removed.cancel_stats_job();
-        removed.cancel_timeline_loading();
+        removed.cancel_async_loading();
         if let Some(tok) = removed.take_reload_cancel() {
             tok.cancel();
         }
@@ -329,17 +329,22 @@ impl OverlayManager {
             let Some(layer) = self.stack.get_mut(id) else {
                 return OverlayMutation::default();
             };
-            if !layer.set_visible(visible) {
+            if layer.is_visible() == visible {
                 return OverlayMutation::default();
             }
-            if !visible {
-                layer.cancel_timeline_loading();
-            }
-            (
+            // Capture active stream specs BEFORE `set_visible(false)` clears
+            // `DemMosaic::visible_geocells`, so `prune_unused_stream_spec`
+            // sees every stream that was just hidden.
+            let captured = (
                 layer.all_source_ids(),
                 layer.all_stream_keys(),
                 layer.active_stream_specs(),
-            )
+            );
+            let _ = layer.set_visible(visible);
+            if !visible {
+                layer.cancel_async_loading();
+            }
+            captured
         };
         self.click_inspect.clear();
         let mut prune_streams = Vec::new();
@@ -355,7 +360,10 @@ impl OverlayManager {
             );
         } else {
             self.sync_timeline_epochs(id);
-            self.sync_dem_mosaic_geocells(id);
+            // Defer DemMosaic geocell syncing to `build_and_schedule` so
+            // `visible_geocells` refreshes for the current camera first
+            // (avoiding HTTP opens for stale pre-hide geocells).
+            self.runtime.request_reschedule();
             self.request_band_stats_if_needed(id);
         }
         OverlayMutation {
