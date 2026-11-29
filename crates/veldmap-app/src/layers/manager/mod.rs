@@ -9,6 +9,7 @@
 //! records rather than mutating `GpuTileCache` / `PendingUploads` directly,
 //! matching `BasemapManager`'s clean boundary with `SceneState`.
 
+mod dem_mosaic;
 mod edits;
 mod lifecycle;
 mod timeline;
@@ -43,7 +44,8 @@ use super::{
 };
 
 pub(crate) use edits::{
-    BandMathEdit, OverlayEdit, OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
+    BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayMutation, ReliefEdit, SingleRasterEdit,
+    TimelineEdit,
 };
 
 pub(super) fn alloc_seq(counter: &mut u64) -> u64 {
@@ -382,6 +384,7 @@ impl OverlayManager {
                 id: layer.id(),
                 name: layer.name().to_owned(),
                 visible: layer.is_visible(),
+                supports_slope_metric: layer.supports_slope_metric(),
             })
             .collect()
     }
@@ -485,16 +488,23 @@ impl OverlayManager {
         // Phase 1: compute visible target/ladder rungs and replace `wanted` on
         // every active asset before reconciling so shared `StreamKey`s union.
         let prep_ctx = PrepareFrameCtx {
+            camera: ctx.camera,
+            width_px: ctx.width_px,
+            height_px: ctx.height_px,
             frustum: &frustum,
             viewport_mpp,
             gpu_cache: ctx.gpu_cache,
             total_appetite_weight: ctx.total_appetite_weight,
         };
         let mut stats_needed_ids = Vec::new();
+        let mut dem_mosaic_sync_ids = Vec::new();
         let mut prepared = Vec::with_capacity(self.stack.layers().len());
         for layer in self.stack.layers_mut() {
             if layer.needs_band_stats().is_some() {
                 stats_needed_ids.push(layer.id());
+            }
+            if layer.is_active() && matches!(layer.kind(), super::layer::LayerKind::DemMosaic(_)) {
+                dem_mosaic_sync_ids.push(layer.id());
             }
             prepared.push(prepare_layer_wanted(layer, &prep_ctx));
         }
@@ -521,6 +531,9 @@ impl OverlayManager {
         }
         for id in stats_needed_ids {
             self.request_band_stats_if_needed(id);
+        }
+        for id in dem_mosaic_sync_ids {
+            self.sync_dem_mosaic_geocells(id);
         }
         draw_layers
     }

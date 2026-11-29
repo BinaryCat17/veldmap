@@ -1,0 +1,400 @@
+use veldmap_core::geo::Camera;
+use veldmap_core::sync::CancelToken;
+
+use super::{
+    DEFAULT_COP_DEM_GLO30_BASE_URL, DemMosaicGeocellComplete, DemMosaicLayerData,
+    DemMosaicOpenRequest, GeocellCoord, MAX_NEGATIVE_CACHE_ENTRIES, MAX_OPEN_GEOCELLS,
+    VisibleGeocellQuery, visible_geocells_for_camera,
+};
+
+#[test]
+fn geocell_coord_formats_deterministic_cop_dem_glo30_urls_across_all_hemispheres() {
+    let matterhorn = GeocellCoord::from_lat_lon(46.02, 7.66).expect("matterhorn");
+    assert_eq!(
+        matterhorn,
+        GeocellCoord {
+            lat_deg: 46,
+            lon_deg: 7
+        }
+    );
+    assert_eq!(
+        matterhorn.cop_dem_glo30_url(DEFAULT_COP_DEM_GLO30_BASE_URL),
+        "https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_E007_00_DEM/Copernicus_DSM_COG_10_N46_00_E007_00_DEM.tif"
+    );
+
+    let origin = GeocellCoord::from_lat_lon(0.0, 0.0).expect("origin");
+    assert_eq!(origin.short_label(), "N00 E000");
+    assert!(
+        origin
+            .cop_dem_glo30_url("https://mirror.example/")
+            .ends_with("/Copernicus_DSM_COG_10_N00_00_E000_00_DEM/Copernicus_DSM_COG_10_N00_00_E000_00_DEM.tif")
+    );
+
+    let sw = GeocellCoord::from_lat_lon(-0.2, -0.5).expect("sw");
+    assert_eq!(
+        sw,
+        GeocellCoord {
+            lat_deg: -1,
+            lon_deg: -1
+        }
+    );
+    assert_eq!(sw.short_label(), "S01 W001");
+    assert!(sw.cop_dem_glo30_url("http://127.0.0.1:8080").ends_with(
+        "/Copernicus_DSM_COG_10_S01_00_W001_00_DEM/Copernicus_DSM_COG_10_S01_00_W001_00_DEM.tif"
+    ));
+
+    let antimeridian = GeocellCoord::from_lat_lon(-89.9, 180.0).expect("antimeridian");
+    assert_eq!(
+        antimeridian,
+        GeocellCoord {
+            lat_deg: -90,
+            lon_deg: -180
+        }
+    );
+    assert_eq!(antimeridian.short_label(), "S90 W180");
+
+    let north_pole = GeocellCoord::from_lat_lon(90.0, 179.9).expect("north pole");
+    assert_eq!(
+        north_pole,
+        GeocellCoord {
+            lat_deg: 89,
+            lon_deg: 179
+        }
+    );
+}
+
+#[test]
+fn geocell_half_open_ownership_partitions_integer_degree_seams_without_double_counting() {
+    let g_south = GeocellCoord {
+        lat_deg: 46,
+        lon_deg: 7,
+    };
+    let g_north = GeocellCoord {
+        lat_deg: 47,
+        lon_deg: 7,
+    };
+    let g_east = GeocellCoord {
+        lat_deg: 46,
+        lon_deg: 8,
+    };
+
+    // Exact boundary lat=47.0 belongs strictly to g_north, not g_south.
+    assert!(!g_south.owns_point_half_open(47.0, 7.5));
+    assert!(g_north.owns_point_half_open(47.0, 7.5));
+
+    // Exact boundary lon=8.0 belongs strictly to g_east, not g_south.
+    assert!(!g_south.owns_point_half_open(46.5, 8.0));
+    assert!(g_east.owns_point_half_open(46.5, 8.0));
+
+    // Exact North Pole lat=90.0 belongs to lat_deg=89.
+    let g_pole = GeocellCoord {
+        lat_deg: 89,
+        lon_deg: 0,
+    };
+    assert!(g_pole.owns_point_half_open(90.0, 0.5));
+}
+
+#[test]
+fn geocells_for_bbox_handles_antimeridian_and_cap_guardrail() {
+    // Crossing antimeridian from 179.4E to 179.6W (= -179.6) between 10.2N and 11.4N.
+    let cells =
+        GeocellCoord::geocells_for_bbox(179.4, 10.2, -179.6, 11.4, 16).expect("antimeridian bbox");
+    assert_eq!(cells.len(), 4);
+    assert!(cells.contains(&GeocellCoord {
+        lat_deg: 10,
+        lon_deg: 179
+    }));
+    assert!(cells.contains(&GeocellCoord {
+        lat_deg: 10,
+        lon_deg: -180
+    }));
+    assert!(cells.contains(&GeocellCoord {
+        lat_deg: 11,
+        lon_deg: 179
+    }));
+    assert!(cells.contains(&GeocellCoord {
+        lat_deg: 11,
+        lon_deg: -180
+    }));
+
+    // Exceeding cap returns Err(estimated_count).
+    let err = GeocellCoord::geocells_for_bbox(0.0, 0.0, 10.0, 10.0, 16)
+        .expect_err("100 geocells must exceed cap 16");
+    assert_eq!(err, 100);
+}
+
+#[test]
+fn visible_geocells_enforces_coarse_cutoff_and_sorts_center_first() {
+    let coarse_cam = Camera::at(46.5, 7.5, 5_000_000.0);
+    let frustum_c = coarse_cam.frustum(1.0);
+    let mpp_c = coarse_cam.metres_per_pixel(800.0);
+    assert_eq!(
+        visible_geocells_for_camera(&coarse_cam, &frustum_c, mpp_c, 800, 800),
+        VisibleGeocellQuery::TooCoarse
+    );
+
+    // Zoomed in around (46.5, 7.5) at ~60 km height -> N46 E007 must be first.
+    let fine_cam = Camera::at(46.5, 7.5, 60_000.0);
+    let frustum_f = fine_cam.frustum(1.0);
+    let mpp_f = fine_cam.metres_per_pixel(800.0);
+    let VisibleGeocellQuery::Geocells(cells) =
+        visible_geocells_for_camera(&fine_cam, &frustum_f, mpp_f, 800, 800)
+    else {
+        panic!("expected zoomed-in geocells");
+    };
+    assert!(!cells.is_empty());
+    assert_eq!(
+        cells[0],
+        GeocellCoord {
+            lat_deg: 46,
+            lon_deg: 7
+        }
+    );
+}
+
+#[test]
+fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
+    let mut dm = DemMosaicLayerData::from_request(DemMosaicOpenRequest::cop_dem_glo30());
+    let root_cancel = CancelToken::new();
+    let mut seq = 1u64;
+
+    let c0 = GeocellCoord {
+        lat_deg: 30,
+        lon_deg: -40,
+    }; // mid-Atlantic ocean
+    let c1 = GeocellCoord {
+        lat_deg: 30,
+        lon_deg: -39,
+    };
+    dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![c0, c1]));
+    let batch1 = dm.take_geocells_to_load(&root_cancel, || {
+        let s = seq;
+        seq += 1;
+        s
+    });
+    assert_eq!(batch1.len(), 2);
+    let c0_seq = batch1[0].open_seq;
+    let c1_cancel = batch1[1].cancel.clone();
+
+    // Mark c0 as HTTP 404 (ocean) -> negatively cached.
+    dm.complete_geocell_open(c0, c0_seq, DemMosaicGeocellComplete::NotFound)
+        .expect("c0 404 completed");
+    assert!(dm.is_negative_ocean(c0));
+
+    // Pan away from c1 -> in-flight c1 must cancel immediately!
+    dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![c0]));
+    let batch2 = dm.take_geocells_to_load(&root_cancel, || {
+        let s = seq;
+        seq += 1;
+        s
+    });
+    assert!(
+        c1_cancel.is_cancelled(),
+        "panned-away geocell open must cancel"
+    );
+    assert!(
+        batch2.is_empty(),
+        "404 ocean geocell c0 must not be re-requested"
+    );
+
+    // Negative cache must remain bounded at MAX_NEGATIVE_CACHE_ENTRIES.
+    for i in 0..(MAX_NEGATIVE_CACHE_ENTRIES + 50) {
+        let lat = -40 + (i / 60) as i16;
+        let lon = -100 + (i % 60) as i16;
+        let coord = GeocellCoord {
+            lat_deg: lat,
+            lon_deg: lon,
+        };
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![coord]));
+        let loads = dm.take_geocells_to_load(&root_cancel, || {
+            let s = seq;
+            seq += 1;
+            s
+        });
+        if let Some(load) = loads.first() {
+            let _ =
+                dm.complete_geocell_open(coord, load.open_seq, DemMosaicGeocellComplete::NotFound);
+        }
+    }
+    assert!(dm.to_summary().ocean_geocells_cached <= MAX_NEGATIVE_CACHE_ENTRIES);
+}
+
+#[test]
+fn owns_point_half_open_handles_ieee754_pixel_is_point_seam_drift() {
+    use veldmap_core::geo::{CrsSpec, Frame};
+
+    // Build genuine COP-DEM GLO-30 PixelIsPoint frames across all official
+    // latitude-band widths (3601, 2401, 1801, 721, 361) and verify exact
+    // 1x ownership (never 0x drop, never 2x double-count) at seams prone to
+    // IEEE-754 1-ULP rounding drift (lat = 3, 15, 63; lon = -127, -31, -63, -15, -1, 180).
+    let make_frame = |lat_deg: i16, lon_deg: i16, w: u32, h: u32| -> Frame {
+        let dx = 1.0 / f64::from(w - 1);
+        let dy = 1.0 / f64::from(h - 1);
+        let affine = [
+            dx,
+            0.0,
+            f64::from(lon_deg) - 0.5 * dx,
+            0.0,
+            -dy,
+            f64::from(lat_deg + 1) + 0.5 * dy,
+        ];
+        let crs = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+        Frame::from_crs_pixel_affine(&crs, affine, w, h).expect("4326 frame")
+    };
+
+    // Horizontal latitude seams: south geocell's top row (py=0) vs north geocell's bottom row (py=h-1).
+    for &lat_seam in &[3_i16, 15, 63, -45] {
+        let south_c = GeocellCoord::new(lat_seam - 1, 10).expect("south");
+        let north_c = GeocellCoord::new(lat_seam, 10).expect("north");
+        let south_f = make_frame(south_c.lat_deg, south_c.lon_deg, 3601, 3601);
+        let north_f = make_frame(north_c.lat_deg, north_c.lon_deg, 3601, 3601);
+
+        let (s_lat, s_lon) = south_f.geodetic(0.5 / 3601.0, 0.5 / 3601.0);
+        let (n_lat, n_lon) = north_f.geodetic(0.5 / 3601.0, (3600.0 + 0.5) / 3601.0);
+        let count = usize::from(south_c.owns_point_half_open(s_lat, s_lon))
+            + usize::from(north_c.owns_point_half_open(n_lat, n_lon));
+        assert_eq!(
+            count, 1,
+            "lat seam {lat_seam}° must be owned exactly once (s_lat={s_lat}, n_lat={n_lat})"
+        );
+    }
+
+    // Vertical longitude seams across all COP-DEM latitude-band widths including antimeridian.
+    for &(lon_seam, w) in &[
+        (-127_i16, 3601_u32),
+        (-31, 3601),
+        (-127, 2401),
+        (-63, 1801),
+        (-63, 721),
+        (-127, 361),
+        (-15, 361),
+        (-1, 361),
+        (-180, 3601),
+    ] {
+        let west_lon = if lon_seam == -180 { 179 } else { lon_seam - 1 };
+        let west_c = GeocellCoord::new(47, west_lon).expect("west");
+        let east_c = GeocellCoord::new(47, lon_seam).expect("east");
+        let west_f = make_frame(west_c.lat_deg, west_c.lon_deg, w, 3601);
+        let east_f = make_frame(east_c.lat_deg, east_c.lon_deg, w, 3601);
+
+        let (w_lat, w_lon) = west_f.geodetic((f64::from(w - 1) + 0.5) / f64::from(w), 0.5);
+        let (e_lat, e_lon) = east_f.geodetic(0.5 / f64::from(w), 0.5);
+        let count = usize::from(west_c.owns_point_half_open(w_lat, w_lon))
+            + usize::from(east_c.owns_point_half_open(e_lat, e_lon));
+        assert_eq!(
+            count, 1,
+            "lon seam {lon_seam}° (w={w}) must be owned exactly once (w_lon={w_lon}, e_lon={e_lon})"
+        );
+    }
+}
+
+#[test]
+fn open_geocell_lru_evicts_oldest_non_visible_at_16_and_tracks_all_seen_sources() {
+    use std::sync::Arc;
+    use veldmap_core::budget::MemoryBudget;
+    use veldmap_core::io::testing::MemoryByteSource;
+    use veldmap_core::sync::CancelToken;
+    use veldmap_core::tile::{BandKey, SourceFingerprint};
+    use veldmap_raster::{
+        RasterSource, TiffSource, frame_from_description, relief_stream_spec_for_band,
+        test_support::build_tiled_f32_epsg4326_point_cog_bytes,
+    };
+
+    use super::super::asset::{GeoBinding, LayerOrigin, RasterAsset};
+
+    let budget = MemoryBudget::default();
+    let cancel = CancelToken::new();
+    let mut dm = DemMosaicLayerData::from_request(DemMosaicOpenRequest::cop_dem_glo30());
+    let mut seq = 1u64;
+    let mut total_evicted = 0usize;
+    let mut all_created_sources = Vec::new();
+
+    for i in 0..18_i16 {
+        let coord = GeocellCoord::new(40, i).expect("valid coord");
+        let bytes = build_tiled_f32_epsg4326_point_cog_bytes(40, i, 17, 64, |_, _| 500.0)
+            .expect("build cog");
+        let src: Arc<dyn veldmap_core::io::ByteSource> =
+            Arc::new(MemoryByteSource::new(bytes.into()));
+        let mut digest = [0u8; 32];
+        digest[0] = i as u8;
+        let tiff = Arc::new(
+            TiffSource::open(
+                src,
+                SourceFingerprint::from_digest(digest),
+                &budget,
+                &cancel,
+            )
+            .expect("open tiff"),
+        );
+        let raster_src: Arc<dyn RasterSource> = tiff;
+        all_created_sources.push(raster_src.source_id());
+        let desc = raster_src.description();
+        let frame = frame_from_description(desc).expect("frame");
+        let spec = relief_stream_spec_for_band(BandKey::Index(0));
+        let meta = raster_src.pyramid_meta(spec).expect("meta");
+        let geo = GeoBinding::new(
+            frame,
+            desc.width,
+            desc.height,
+            meta.max_level(),
+            None,
+            (i + 1) as u64,
+        );
+        let asset = RasterAsset::new(
+            coord.short_label(),
+            LayerOrigin::Local {
+                path: std::path::PathBuf::new(),
+            },
+            raster_src,
+            geo,
+            meta,
+        );
+
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![coord]));
+        let loads = dm.take_geocells_to_load(&cancel, || {
+            let s = seq;
+            seq += 1;
+            s
+        });
+        assert_eq!(loads.len(), 1);
+        let done = dm
+            .complete_geocell_open(
+                coord,
+                loads[0].open_seq,
+                DemMosaicGeocellComplete::Opened(Box::new(asset)),
+            )
+            .expect("complete open");
+        total_evicted += done.evicted_streams.len();
+        assert!(
+            dm.to_summary().open_geocells <= MAX_OPEN_GEOCELLS,
+            "open geocell LRU must never exceed {MAX_OPEN_GEOCELLS}"
+        );
+    }
+
+    assert_eq!(dm.to_summary().open_geocells, MAX_OPEN_GEOCELLS);
+    assert_eq!(
+        total_evicted, 2,
+        "opening 18 geocells must evict exactly 2 oldest"
+    );
+    assert!(
+        dm.open_asset(GeocellCoord::new(40, 0).expect("c0"))
+            .is_none(),
+        "oldest geocell 0 must be evicted"
+    );
+    assert!(
+        dm.open_asset(GeocellCoord::new(40, 1).expect("c1"))
+            .is_none(),
+        "second-oldest geocell 1 must be evicted"
+    );
+    assert!(
+        dm.open_asset(GeocellCoord::new(40, 17).expect("c17"))
+            .is_some(),
+        "newest visible geocell 17 must remain open"
+    );
+    // All 18 historically seen SourceIds must remain tracked so layer removal purges everything.
+    let seen = dm.all_source_ids();
+    assert_eq!(seen.len(), 18);
+    for src_id in all_created_sources {
+        assert!(seen.contains(&src_id));
+    }
+}

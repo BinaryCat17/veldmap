@@ -8,6 +8,7 @@
 //! `TemporalCrossFade` layers.
 
 mod band_math;
+mod dem_mosaic;
 mod direct;
 mod mesh;
 mod scratch_epoch;
@@ -31,6 +32,7 @@ use band_math::{
     CompositeDrawSpec, PreparedBandMath, push_band_math_uniforms, record_composite_draw,
     record_scratch_passes,
 };
+use dem_mosaic::{PreparedDemMosaic, push_dem_mosaic_uniforms, record_dem_mosaic_scratch_passes};
 use direct::{DirectDrawCtx, push_direct_uniforms, record_direct_layer};
 use mesh::OverlayMeshPool;
 pub(super) use mesh::{OverlayVertex, ReliefVertex};
@@ -97,6 +99,7 @@ impl LayerMrtPlan {
                 ),
                 DrawTemporalCrossFadeSource::DirectDisplay { .. } => Self::None,
             },
+            DrawOverlayContent::DemMosaic(_) => Self::None,
         }
     }
 
@@ -123,6 +126,7 @@ enum PreparedLayerDraw {
     BandMath(PreparedBandMath),
     TemporalDiff(PreparedTemporalDiff),
     TemporalCrossFade(PreparedTemporalCrossFade),
+    DemMosaic(PreparedDemMosaic),
 }
 
 impl PreparedLayerDraw {
@@ -134,6 +138,7 @@ impl PreparedLayerDraw {
                 composite_offset: p.composite_offset,
                 colormap: Some(p.colormap),
                 use_rgba_scratch: false,
+                multiply_blend: false,
                 viewport,
             }),
             Self::TemporalDiff(p) => Some(CompositeDrawSpec {
@@ -141,6 +146,7 @@ impl PreparedLayerDraw {
                 composite_offset: p.composite_offset,
                 colormap: Some(p.colormap),
                 use_rgba_scratch: false,
+                multiply_blend: false,
                 viewport,
             }),
             Self::TemporalCrossFade(p) => Some(CompositeDrawSpec {
@@ -148,6 +154,15 @@ impl PreparedLayerDraw {
                 composite_offset: p.composite_offset,
                 colormap: None,
                 use_rgba_scratch: true,
+                multiply_blend: false,
+                viewport,
+            }),
+            Self::DemMosaic(p) => Some(CompositeDrawSpec {
+                scissor: p.scissor,
+                composite_offset: p.composite_offset,
+                colormap: None,
+                use_rgba_scratch: true,
+                multiply_blend: p.multiply_blend,
                 viewport,
             }),
         }
@@ -291,6 +306,15 @@ impl OverlayRenderer {
                         );
                     }
                 },
+                DrawOverlayContent::DemMosaic(dm) => {
+                    for set in dm.warp_patch_sets() {
+                        OverlayMeshPool::account_patch_set(
+                            set,
+                            &mut needed_bytes,
+                            &mut self.live_keys,
+                        );
+                    }
+                }
             }
         }
         needed_bytes
@@ -382,6 +406,15 @@ impl OverlayRenderer {
                     self.ensure_patch_set_resources(device, bind_groups, epoch_b.as_ref());
                 }
             },
+            DrawOverlayContent::DemMosaic(dm) => {
+                if dm.relief.mode == crate::terrain::ReliefMode::Slope {
+                    self.palettes
+                        .ensure_colormap(device, palette_layout, dm.relief.colormap);
+                }
+                for set in dm.warp_patch_sets() {
+                    self.ensure_patch_set_resources(device, bind_groups, set);
+                }
+            }
         }
     }
 
@@ -488,6 +521,9 @@ impl OverlayRenderer {
                         opacity,
                     ))
                 }
+                DrawOverlayContent::DemMosaic(dm) => PreparedLayerDraw::DemMosaic(
+                    push_dem_mosaic_uniforms(&uniform_ctx, arena, layer.layer_id, dm, opacity),
+                ),
             };
             self.prepared_layers.push(prepared);
         }
@@ -556,6 +592,16 @@ impl OverlayRenderer {
                 cf,
                 ctx,
             ),
+            (DrawOverlayContent::DemMosaic(dm), Some(PreparedLayerDraw::DemMosaic(prepared))) => {
+                record_dem_mosaic_scratch_passes(
+                    &self.meshes,
+                    &self.palettes,
+                    encoder,
+                    prepared,
+                    dm,
+                    ctx,
+                )
+            }
             _ => false,
         }
     }

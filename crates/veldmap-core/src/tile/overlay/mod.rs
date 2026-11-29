@@ -13,7 +13,8 @@ pub use cull::OverlayCullTree;
 pub use grid::MAX_WARP_SEGMENTS;
 pub use relief::{
     ReliefWarpPatch, TerrainSample, aspect_compass_label, build_relief_warp_patch,
-    contravariant_tangents_at, sample_terrain_from_3x3,
+    contravariant_tangents_at, sample_terrain_from_3x3, sample_terrain_from_3x3_scaled,
+    vertical_unit_to_metres,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use warp::MIN_WARP_SEGMENTS;

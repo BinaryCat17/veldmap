@@ -447,6 +447,39 @@ pub struct DrawTemporalCrossFadeLayer {
     pub source: DrawTemporalCrossFadeSource,
 }
 
+/// One visible `1°×1°` DEM geocell warp-patch set inside [`DrawDemMosaicLayer`].
+#[derive(Clone, Debug)]
+pub struct DrawDemMosaicGeocell {
+    pub warp: WarpPatchSet,
+    /// Combined physical elevation-to-metres scale (`band_scale * vertical_to_metres`).
+    pub scale: f32,
+    /// Physical elevation offset (`band_offset`).
+    pub offset: f32,
+}
+
+/// Multi-geocell analytical DEM mosaic draw payload rendered into `rgba_scratch[0]`
+/// (`blend: None`, `+4 B/px`) and composited in one fullscreen pass so natural
+/// `PixelIsPoint` `±0.5 px` geocell overlap stays crack-free without
+/// double-darkening under Hillshade Multiply.
+#[derive(Clone, Debug)]
+pub struct DrawDemMosaicLayer {
+    pub relief: ReliefTrackParams,
+    pub geocells: Vec<DrawDemMosaicGeocell>,
+}
+
+impl DrawDemMosaicLayer {
+    pub(in crate::render) fn has_patches(&self) -> bool {
+        self.geocells.iter().any(|g| !g.warp.is_empty())
+    }
+
+    pub(in crate::render) fn warp_patch_sets(&self) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
+        self.geocells
+            .iter()
+            .filter(|g| !g.warp.is_empty())
+            .map(|g| g.warp.as_ref())
+    }
+}
+
 /// Direct single-asset or multi-asset scratch-backed overlay draw content.
 #[derive(Clone, Debug)]
 pub enum DrawOverlayContent {
@@ -457,13 +490,17 @@ pub enum DrawOverlayContent {
     BandMath(Box<DrawBandMathLayer>),
     TemporalDiff(Box<DrawTemporalDiffLayer>),
     TemporalCrossFade(Box<DrawTemporalCrossFadeLayer>),
+    DemMosaic(Box<DrawDemMosaicLayer>),
 }
 
 impl DrawOverlayContent {
     pub(in crate::render) fn direct_warp_patch_set(&self) -> Option<WarpPatchSetRef<'_>> {
         match self {
             Self::Direct { warp, .. } => Some(warp.as_ref()),
-            Self::BandMath(_) | Self::TemporalDiff(_) | Self::TemporalCrossFade(_) => None,
+            Self::BandMath(_)
+            | Self::TemporalDiff(_)
+            | Self::TemporalCrossFade(_)
+            | Self::DemMosaic(_) => None,
         }
     }
 
@@ -539,6 +576,16 @@ impl DrawOverlayLayer {
                     }
                 }
             },
+            DrawOverlayContent::DemMosaic(dm) => {
+                if !dm.has_patches() {
+                    return ScratchDemand::NONE;
+                }
+                ScratchDemand {
+                    float_bands: 0,
+                    needs_u8_mask: false,
+                    rgba_targets: 1,
+                }
+            }
         }
     }
 }

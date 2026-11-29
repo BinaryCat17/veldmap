@@ -563,3 +563,117 @@ fn custom_auth_headers_refuse_cross_origin_redirect() {
     assert!(!msg.contains("secret-token"), "secret leaked: {msg}");
     assert!(matches!(err, RangeOpenError::Network(_)));
 }
+
+#[test]
+fn release_head_pin_migrates_complete_and_eof_blocks_never_partial_non_eof_tails() {
+    let cancel = CancelToken::new();
+
+    // Case 1: Large file (512 KiB) with non-block-aligned 100 KiB head probe.
+    // Block 0 (64 KiB) is complete -> migrated to RangeBlockPool.
+    // Block 1 has only 36 KiB of 64 KiB (not EOF!) -> MUST NOT be migrated.
+    let large_payload = pattern_bytes(512 * 1024);
+    let state1 = MockRangeState::new(large_payload.clone(), Some("\"head-rel-v1\""));
+    let server1 = MockRangeServer::start(Arc::clone(&state1));
+    let net1 = test_net(2 * RANGE_BLOCK_SIZE);
+    let src1 = HttpRangeSource::open(
+        Arc::clone(&net1),
+        &server1.url,
+        HttpRangeConfig {
+            head_probe_bytes: 100 * 1024,
+            max_readahead_blocks: 0,
+            ..HttpRangeConfig::default()
+        },
+        &cancel,
+    )
+    .expect("open large");
+    assert_eq!(src1.pinned_head_bytes(), 100 * 1024);
+    assert_eq!(state1.request_count(), 1);
+
+    src1.release_head_pin();
+    assert_eq!(src1.pinned_head_bytes(), 0);
+    // Idempotent second call.
+    src1.release_head_pin();
+
+    // Reading block 0 hits the migrated block in RangeBlockPool (0 extra HTTP GETs).
+    let mut b0 = vec![0u8; 4096];
+    src1.read_exact_at(0, &mut b0, &cancel).expect("read b0");
+    assert_eq!(b0, large_payload[..4096]);
+    assert_eq!(
+        state1.request_count(),
+        1,
+        "migrated complete block 0 must hit RangeBlockPool without HTTP"
+    );
+
+    // Reading into block 1 (even within the original 100 KiB probe window) MUST
+    // fetch the complete 64 KiB block 1 from the server (never returning truncated data).
+    let mut b1 = vec![0u8; 4096];
+    src1.read_exact_at((64 * 1024) as u64, &mut b1, &cancel)
+        .expect("read b1");
+    assert_eq!(b1, large_payload[64 * 1024..64 * 1024 + 4096]);
+    assert_eq!(
+        state1.request_count(),
+        2,
+        "partial non-EOF tail block 1 must not be migrated and must fetch full block"
+    );
+
+    // PrefetchPin on block 0 after head-pin release must actually pin block 0
+    // so it survives RangeBlockPool LRU thrashing.
+    let pin = src1
+        .prefetch_ranges(&[(0, 4096)], &cancel)
+        .expect("prefetch b0 after release");
+    assert_eq!(pin.block_count(), 1);
+    let mut thrash = [0u8; 64];
+    src1.read_exact_at(256 * 1024, &mut thrash, &cancel)
+        .expect("thrash 1");
+    src1.read_exact_at(320 * 1024, &mut thrash, &cancel)
+        .expect("thrash 2");
+    src1.read_exact_at(384 * 1024, &mut thrash, &cancel)
+        .expect("thrash 3");
+    let reqs_before = state1.request_count();
+    src1.read_exact_at(0, &mut b0, &cancel)
+        .expect("pinned b0 read");
+    assert_eq!(b0, large_payload[..4096]);
+    assert_eq!(
+        state1.request_count(),
+        reqs_before,
+        "block 0 pinned after release_head_pin must survive LRU eviction"
+    );
+    drop(pin);
+
+    // Case 2: Smaller file (100 KiB total) where the 256 KiB head probe reaches exact EOF.
+    // Both block 0 (64 KiB) and shorter final EOF block 1 (36 KiB) MUST be migrated.
+    let small_payload = pattern_bytes(100 * 1024);
+    let state2 = MockRangeState::new(small_payload.clone(), Some("\"head-eof-v1\""));
+    let server2 = MockRangeServer::start(Arc::clone(&state2));
+    let net2 = test_net(4 * RANGE_BLOCK_SIZE);
+    let src2 = HttpRangeSource::open(
+        Arc::clone(&net2),
+        &server2.url,
+        HttpRangeConfig {
+            head_probe_bytes: 256 * 1024,
+            max_readahead_blocks: 0,
+            ..HttpRangeConfig::default()
+        },
+        &cancel,
+    )
+    .expect("open small");
+    assert_eq!(src2.pinned_head_bytes(), 100 * 1024);
+    assert_eq!(state2.request_count(), 1);
+
+    src2.release_head_pin();
+    assert_eq!(src2.pinned_head_bytes(), 0);
+
+    let mut tail = vec![0u8; 4096];
+    let tail_off = (96 * 1024) as u64;
+    src2.read_exact_at(tail_off, &mut tail, &cancel)
+        .expect("read eof tail");
+    assert_eq!(
+        tail,
+        small_payload[tail_off as usize..tail_off as usize + 4096]
+    );
+    assert_eq!(
+        state2.request_count(),
+        1,
+        "exact EOF final block must migrate into RangeBlockPool with 0 extra HTTP GETs"
+    );
+}

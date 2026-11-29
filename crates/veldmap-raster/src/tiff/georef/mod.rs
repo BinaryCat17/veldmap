@@ -49,7 +49,7 @@ fn vertical_cs_label(code: u16) -> Option<&'static str> {
     match code {
         3855 => Some("EGM2008"),
         5773 => Some("EGM96"),
-        5703 | 6360 => Some("NAVD88"),
+        5703 | 6360 | 8228 => Some("NAVD88"),
         5702 => Some("NGVD29"),
         5714 => Some("MSL"),
         5715 => Some("MSL depth"),
@@ -61,6 +61,19 @@ fn vertical_cs_label(code: u16) -> Option<&'static str> {
         // Legacy GeoTIFF 1.0 ellipsoid vertical CS codes (not EPSG codes).
         5030 => Some("WGS84 ellipsoid"),
         5019 => Some("GRS80 ellipsoid"),
+        _ => None,
+    }
+}
+
+/// Infer canonical vertical units defined by an EPSG `VerticalCSTypeGeoKey`
+/// (`4096`) when `VerticalUnitsGeoKey` (`4099`) is omitted.
+fn vertical_cs_default_unit(code: u16) -> Option<&'static str> {
+    match code {
+        6360 | 5702 => Some("US ft"),
+        8228 => Some("ft"),
+        3855 | 5773 | 5703 | 5714 | 5715 | 5701 | 5730 | 5621 | 7837 | 5705 | 5030 | 5019 => {
+            Some("m")
+        }
         _ => None,
     }
 }
@@ -97,6 +110,11 @@ fn parse_vertical_meta(geo_params: &GeoKeyParams) -> (Option<String>, Option<Str
     let vertical_units = geo_params
         .get_u16(GEOKEY_VERTICAL_UNITS)
         .and_then(vertical_unit_label)
+        .or_else(|| {
+            geo_params
+                .get_u16(GEOKEY_VERTICAL_CS_TYPE)
+                .and_then(vertical_cs_default_unit)
+        })
         .map(str::to_owned);
 
     let datum = geo_params

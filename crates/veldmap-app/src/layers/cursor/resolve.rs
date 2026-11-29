@@ -8,6 +8,7 @@ use crate::colormap::CategoricalPaletteId;
 use super::super::LayerId;
 use super::super::asset::{RasterAsset, has_affine_scaling};
 use super::super::band_math::BandMathLayerData;
+use super::super::dem_mosaic::GeocellCoord;
 pub(super) use super::super::eval::asset_pixel_at;
 use super::super::layer::{LayerKind, OverlayLayer};
 use super::super::stack::LayerStack;
@@ -41,6 +42,15 @@ pub(super) enum ResolvedProbeTarget<'a> {
         style_rev: u64,
         source_pixel_size_m: Option<(f64, f64)>,
     },
+    DemMosaicOpen {
+        asset: &'a RasterAsset,
+        vertical_label: &'static str,
+    },
+    DemMosaicUnopened {
+        coord: GeocellCoord,
+        url: String,
+        vertical_label: &'static str,
+    },
 }
 
 pub(super) struct ResolvedProbe<'a> {
@@ -73,6 +83,7 @@ fn resolve_layer_probe(
     layer: &OverlayLayer,
     lat_deg: f64,
     lon_deg: f64,
+    allow_unopened_mosaic: bool,
 ) -> Option<ResolvedProbe<'_>> {
     let layer_id = layer.id();
     match layer.kind() {
@@ -158,6 +169,45 @@ fn resolve_layer_probe(
                 kind,
             })
         }
+        LayerKind::DemMosaic(dm) => {
+            let coord = GeocellCoord::from_lat_lon(lat_deg, lon_deg)?;
+            let display_name = format!("{} [{}]", layer.name(), coord.short_label());
+            if let Some(asset) = dm.open_asset(coord) {
+                let pixel = asset_pixel_at(asset, lat_deg, lon_deg)?;
+                return Some(ResolvedProbe {
+                    layer_id,
+                    display_name,
+                    is_remote: true,
+                    target: ProbeTarget {
+                        pixel,
+                        lat_deg,
+                        lon_deg,
+                    },
+                    kind: ResolvedProbeTarget::DemMosaicOpen {
+                        asset,
+                        vertical_label: dm.vertical_label(),
+                    },
+                });
+            }
+            if !allow_unopened_mosaic || dm.is_negative_ocean(coord) {
+                return None;
+            }
+            Some(ResolvedProbe {
+                layer_id,
+                display_name,
+                is_remote: true,
+                target: ProbeTarget {
+                    pixel: (0, 0),
+                    lat_deg,
+                    lon_deg,
+                },
+                kind: ResolvedProbeTarget::DemMosaicUnopened {
+                    coord,
+                    url: dm.geocell_url(coord),
+                    vertical_label: dm.vertical_label(),
+                },
+            })
+        }
     }
 }
 
@@ -171,7 +221,7 @@ pub(super) fn resolve_topmost_probe(
         if !layer.is_active() || excluded_layer == Some(layer.id()) {
             return None;
         }
-        resolve_layer_probe(layer, lat_deg, lon_deg)
+        resolve_layer_probe(layer, lat_deg, lon_deg, false)
     })
 }
 
@@ -192,7 +242,7 @@ pub(super) fn resolve_all_layer_probes(
             if !layer.is_active() || excluded_layer == Some(layer.id()) {
                 return None;
             }
-            resolve_layer_probe(layer, lat_deg, lon_deg)
+            resolve_layer_probe(layer, lat_deg, lon_deg, true)
         })
         .collect()
 }
@@ -215,7 +265,7 @@ fn fill_epoch_key_slots(content: &TimelineEpochContent, target: ProbeTarget) -> 
 
 impl ResolvedProbe<'_> {
     pub(super) fn probe_key(&self) -> ProbeKey {
-        match self.kind {
+        match &self.kind {
             ResolvedProbeTarget::Single { asset, style } => {
                 let spec = asset.meta().spec;
                 let is_scl_palette =
@@ -260,18 +310,36 @@ impl ResolvedProbe<'_> {
                 let (sources_b, pixels_b) = fill_epoch_key_slots(content_b, self.target);
                 ProbeKey::TemporalDiff {
                     layer_id: self.layer_id,
-                    style_rev,
+                    style_rev: *style_rev,
                     sources_a,
                     sources_b,
                     pixels_a,
                     pixels_b,
                 }
             }
+            ResolvedProbeTarget::DemMosaicOpen { asset, .. } => {
+                let spec = asset.meta().spec;
+                ProbeKey::Single {
+                    source: asset.source_id(),
+                    relaid: asset.geo().relaid(),
+                    band: spec.band,
+                    format: spec.format,
+                    decode_rev: spec.decode_rev,
+                    is_scl_palette: false,
+                    is_relief: true,
+                    x: self.target.pixel.0,
+                    y: self.target.pixel.1,
+                }
+            }
+            ResolvedProbeTarget::DemMosaicUnopened { coord, .. } => ProbeKey::DemMosaicUnopened {
+                layer_id: self.layer_id,
+                coord: *coord,
+            },
         }
     }
 
     pub(super) fn build_readout(&self, value: CursorReadoutValue) -> CursorReadout {
-        match self.kind {
+        match &self.kind {
             ResolvedProbeTarget::Single { asset, style } => {
                 let spec = asset.meta().spec;
                 let band_info = asset.source().description().band_info(spec.band);
@@ -310,13 +378,33 @@ impl ResolvedProbe<'_> {
                     layer_name: self.display_name.clone(),
                     is_remote: self.is_remote,
                     pixel: self.target.pixel,
-                    source_pixel_size_m,
+                    source_pixel_size_m: *source_pixel_size_m,
                     units,
                     has_affine_scaling: false,
                     log10_db: false,
                     value,
                 }
             }
+            ResolvedProbeTarget::DemMosaicOpen { asset, .. } => CursorReadout {
+                layer_name: self.display_name.clone(),
+                is_remote: true,
+                pixel: self.target.pixel,
+                source_pixel_size_m: asset.geo().source_pixel_size_m(),
+                units: Some("m".to_owned()),
+                has_affine_scaling: false,
+                log10_db: false,
+                value,
+            },
+            ResolvedProbeTarget::DemMosaicUnopened { .. } => CursorReadout {
+                layer_name: self.display_name.clone(),
+                is_remote: true,
+                pixel: self.target.pixel,
+                source_pixel_size_m: None,
+                units: Some("m".to_owned()),
+                has_affine_scaling: false,
+                log10_db: false,
+                value,
+            },
         }
     }
 }

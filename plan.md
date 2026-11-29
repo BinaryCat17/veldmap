@@ -8,13 +8,13 @@ Build VeldMap as a fast, purely native Rust desktop **Analytical Earth-Observati
 
 A simplified browser/mobile companion is intentionally deferred to a separate project later (enabled by keeping `veldmap-core` permanently UI/GPU/network-free).
 
-> **Document lifecycle:** `plan.md` is the vertical-slice roadmap and exit-criteria tracker (update `Next Step` as each slice closes). Upcoming slices (`5B-1b`, `4B-1`–`3B-2`) are **working design hypotheses**—revise them freely as real code and benchmarks prove better designs. Settled "why not X" decisions and hard cross-slice invariants live in [docs/decisions.md](docs/decisions.md) once implemented; module details live in Rust `//!` docstrings (`cargo doc --document-private-items`).
+> **Document lifecycle:** `plan.md` is the vertical-slice roadmap and exit-criteria tracker (update `Next Step` as each slice closes). Upcoming slices (`v1.0` Release Readiness Gate, `4B-1`–`3B-2`) are **working design hypotheses**—revise them freely as real code and benchmarks prove better designs. Settled "why not X" decisions and hard cross-slice invariants live in [docs/decisions.md](docs/decisions.md) once implemented; module details live in Rust `//!` docstrings (`cargo doc --document-private-items`).
 
 ---
 
 ## Working Cross-Slice Principles
 
-Implemented decisions and hard cross-slice invariants are maintained in [docs/decisions.md](docs/decisions.md) (§1–§17). Working principles for upcoming slices:
+Implemented decisions and hard cross-slice invariants are maintained in [docs/decisions.md](docs/decisions.md) (§1–§18). Working principles for upcoming slices:
 
 1. **Natural workspace crate boundaries (CI-enforced):**
    - Keep `veldmap-core` a permanently pure leaf (`geo`, `tile` keys/LRU, std-only `sync`/`io` traits/`MemoryBudget`, `#![forbid(unsafe_code)]`, zero OS probing or `tokio`/`reqwest`/`image`/`tiff`/`rusqlite`/`egui`/`wgpu`/`rfd`/`directories`; `serde_json` stays confined to `veldmap-core` GeoJSON interop / `veldmap-net` / `veldmap-storage` and out of `veldmap-app`).
@@ -40,7 +40,7 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 
 ## Completed Foundation `[x]`
 
-*(Settled rationale and cross-slice invariants live in [docs/decisions.md](docs/decisions.md) §1–§17.)*
+*(Settled rationale and cross-slice invariants live in [docs/decisions.md](docs/decisions.md) §1–§18.)*
 
 | Milestone / Slice | Scope Delivered | Decisions |
 |---|---|---|
@@ -58,34 +58,19 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 | **v1.0 — Slice 5B-2b** `[x]` | Shared CPU evaluation seam (`layers::eval` powering both `CursorProber` & analytics), `RasterSource` chunk/tile region reader (`ChunkCachePolicy::{ReadOnly, ReadWrite}`, native-`f64` bypass for `U32`/`I32`/`F64`, `chunk_working_bytes` budgeting), `<= cap / 2` single-pin remote COG chunk batching + structured `IoError::HttpStatus` 1-retry mid-scan `401`/`403` refresh, workspace-epoch off-UI `Timeline` epoch streaming without GPU LRU thrash, RFC 7946 `Feature.id` + combined multi-polygon STAC AOI + `"Draw Polygon AOI"` / `"Use as Zonal AOI"`, canonical `bands[0]` pixel-center scanline rasterizer (holes + direct same-CRS pixel-to-pixel affines), bounded weighted West-Welford + deterministic A-Res reservoir quantiles (`MAX_AOI_PIXELS_PER_EPOCH` guardrail), presentation-only `egui::Painter` 1D time-series & box-and-whisker charts with linked globe highlight, progress/cancel/partial-failure resilience, and RFC 4180 CRLF CSV export | §15 |
 | **v1.0 — Slice 5B-2c** `[x]` | Per-channel R/G/B stretch toggle shared across `BandMath` & `Timeline` cards, decode-time per-layer user `NodataOverride` (`Source`/`Value`/`Disabled` + deterministic `TileStreamSpec::decode_rev`, Categorical shader-nodata alignment, `TileScheduler::cancel_stream_rev`, `PendingUploads::clear_stream_spec`, commit-only UI & forward-compatible persistence), multi-layer Click-to-Inspect popover (covering raster stack with `veldmap-remote-io` single-chunk native-`f64` probing + `veldmap-core` formatted GeoJSON `properties` while keeping hover cache-only), DejaVu `skrifa` anti-aliased Unicode PNG export typography, CRS provenance (`ExportCrs`/`FrameExportGeoref` with MSK-61 `> u16::MAX` user-defined TM + `.prj` WKT & explicit `DenseTieGrid` handling), self-contained native striped Float32 GeoTIFF writer (`veldmap-raster::Float32GeoTiffWriter`, `Deflate`+`Predictor=3` default, `Zstd`/`None`, checked Classic TIFF `u32` bounds, `tiff` dev-only) + `veldmap-storage::write_file_atomic_durable`, hoisted `layers::eval/{batch.rs,polygon_mask.rs}` (CI-enforced zero `export -> analytics` coupling), and off-UI streaming Float32 GeoTIFF export engine/modal (`ActiveAoi`/`CurrentViewport`/`FullExtent` defaults & guardrails, Epoch B canonical cross-CRS diff export, Phase 3 shutdown join before `NetContext::shutdown()`) | §16 |
 | **v1.0 — Slice 5B-1a** `[x]` | Structured `EmittedTile`, `gutter = 1` 1-mip (`514×514`) `R32Float` tile pipeline (non-flush chunk span, `Cascade` 1-row overlap, `floor`-overview `NaN` halo guards, stream-wide `gutter = 0` fallback, exact 1-mip VRAM sizing), GeoTIFF vertical GeoKeys (`4096`–`4099`) & datum/unit labels, `veldmap-core` 56 B contravariant ECEF tangent warp meshes (polar- & cm-DSM-safe), analytical GPU `overlay_relief.wgsl` (`Hillshade` Normal / linear-light Multiply drape, `Slope`, `Aspect` within `<= 4` bind groups), 3×3 CPU cursor & Click-to-Inspect `Elevation`/`Slope`/`Aspect` readouts honoring `NodataOverride`, reusable `ReliefEdit` UI controls, and sanitized forward-compatible relief persistence | §17 |
+| **v1.0 — Slice 5B-1b** `[x]` | Releasable `HttpRangeSource` initial head pin (complete `64 KiB` + exact-EOF block migration into `RangeBlockPool` before clearing, invoked post-IFD-open across all remote COGs), automatic vertical-unit normalization to metres (`4099`/`4096`/`GDAL_METADATA UNITTYPE`/STAC `unit` -> `1.0`) shared across GPU relief, CPU inspect, and zonal slope, crack-/double-multiply-free `Rgba8UnormSrgb` relief scratch compositing (`+4 B/px`, `blend: None` overwrite + single fullscreen Multiply/Alpha composite with pre-scratch swipe scissor within `<= 4` bind groups), 1-click zero-auth global COP-DEM GLO-30 `DemMosaicLayer` (`1°×1°` deterministic geocell resolution, bounded `16`-geocell LRU, bounded `1,024`-entry `404` ocean negative cache, coarse-zoom cutoff, `1` logical pyramid appetite, `pin_root = false`, historical `SourceId` purge, tagged `dem_mosaic` persistence, excluded from Band Math builder), multi-geocell hover/Click-to-Inspect, half-open 1-ULP-safe multi-geocell AOI zonal elevation & slope (`°`) stats, and single-geocell Float32 GeoTIFF export (explicitly rejecting multi-geocell stitching) | §18 |
 
 ---
 
 ## Upcoming Vertical Slices (`v1.0` → `v1.1`)
 
-> **Execution order:** Slices are grouped into shippable milestones (`v1.0` → `v1.1`). Slice IDs (`5B-1a/b`, `4B-1`, `3C-1`, `6`, `3B-2`) are retained from original roadmap tracks for git-history continuity.
+> **Execution order:** Slices are grouped into shippable milestones (`v1.0` → `v1.1`). Slice IDs (`4B-1`, `3C-1`, `6`, `3B-2`) are retained from original roadmap tracks for git-history continuity.
 >
-> In **v1.0**, the EO analytical loop (`5B-2a` → `5B-2b` → `5B-2c`) is complete (`Discover → Band Math → Temporal Diff → Zonal Stats/Time-Series → CSV & Float32 GeoTIFF Export`). Single-file terrain relief (`5B-1a`) now plugs raw elevation into Click-to-Inspect, AOI zonal elevation stats, and GeoTIFF export, while `5B-1b` adds multi-geocell COP-DEM GLO-30 mosaics, AOI zonal slope stats, and shared `Rgba8UnormSrgb` scratch compositing.
+> All **v1.0** analytical EO (`5B-2a`–`5B-2c`) and analytical terrain relief (`5B-1a`–`5B-1b`) slices are complete; only the **v1.0 Release Readiness Gate** remains before tagging `1.0.0`.
 
 ---
 
-### Milestone v1.0 — Analytical Terrain Relief & Release Readiness
-
-#### Slice 5B-1b — Global COP-DEM GLO-30 Virtual Mosaic (`DemMosaicLayer`) `[ ]`
-- [ ] **Multi-file virtual mosaic & 1-click COP-DEM GLO-30:**
-  - Implement `DemMosaicLayer` resolving visible `1°×1°` `PixelIsPoint` (`3601×3601`) geocell COGs deterministically under one Layer Manager entry with:
-    - Bounded LRU of open remote `ByteSource`s and negative caching of absent/404 ocean geocells;
-    - Coarse-zoom geocell cutoff (or coarse global overview fallback);
-    - **1 logical pyramid** appetite accounting in `GpuTileCache`, `pin_root = false` (zero per-geocell pinned roots in `PendingUploads`), and tagged `dem_mosaic` persistence in `session.json` / `.veldmap.json`;
-    - Extend `ClickInspector` / `CursorProber` and `layers::eval` (`AnalyticsLayerTarget`) to resolve covering geocell(s) for multi-geocell elevation/slope readouts and AOI zonal elevation/slope stats (normalizing vertical units across `4099`/`4096`/`GDAL_METADATA UNITTYPE`/STAC `unit` to metres for slope gradients, and explicitly scoping multi-geocell mosaic GeoTIFF stitching out of `5B-1b` unless an AOI falls inside a single geocell).
-  - Make `HttpRangeSource`'s initial head pin releasable after `TiffSource::open` completes: migrate complete `64 KiB` blocks (plus a shorter final block strictly when `start + len == file_len`, never partial non-EOF tails) into the bounded `RangeBlockPool` **before** clearing the pin, invoked strictly after open and before any concurrent tile prefetch begins (preserving `PrefetchPin` RAM guarantees and bounding open-geocell head RAM globally for all remote COGs).
-- [ ] **Crack-free & double-multiply-free relief scratch compositing:**
-  - Reuse `ScratchTargetPool`'s `blend: None` `Rgba8UnormSrgb` scratch target (`+4 B/px`, keeping `DemMosaic` excluded from the Band Math builder) preserving natural `PixelIsPoint` `±0.5 px` overlap across adjacent geocells (avoiding artificial cracks at COP-DEM's `±50°/60°/70°/75°/80°/85°` latitude-band T-junctions while guaranteeing zero double-darkening via overwrite).
-  - Composite via a single fullscreen pass (intersecting swipe scissor before scratch, staying within `<= 4` bind groups), matching `5B-1a`'s shadow-calibrated `1×` linear-light Multiply contract (or upgrading both `5B-1a` and `5B-1b` together to `Modulate2X` if sun-facing brightening `> 1.0×` is desired) for hillshade, and standard alpha blend for colormapped slope/aspect.
-- [ ] **Docs:** Update `docs/decisions.md`, `docs/limitations.md`, and `README.md`.
-- **Exit criteria:**
-  - *Automated CI:* `1°×1°` border non-double-multiply & zero-crack check, `DemMosaicLayer` geocell resolution / 404 negative cache / head-pin release / eviction (`0` per-geocell pinned roots) / `dem_mosaic` persistence, `naga`, and headless GPU smoke tests pass.
-  - *Manual QA:* 1-click COP-DEM GLO-30 hillshade/slope/aspect renders cleanly over optical imagery across latitude-band transitions and ocean coastlines with accurate elevation/slope/aspect readouts and AOI zonal elevation/slope stats.
+### Milestone v1.0 — Release Readiness
 
 #### v1.0 Release Readiness Gate `[ ]`
 - [ ] **Versioning, schema freeze & release packaging:**
@@ -154,5 +139,5 @@ Audited safety, correctness, and architecture hazards preserved from retired `ol
 
 ## Next Step
 
-- **Current state:** Milestones **v0.2** (`1`–`3A-2`), **v0.5** (`3B`, `4A`, `5A-1`, `5A-2`), and **v1.0 Pre-5B + EO Analytical Loop (`5B-2a`–`5B-2c`) + Single-File DEM/DSM Terrain Relief (`5B-1a`)** are complete (see **Completed Foundation** above and [docs/decisions.md](docs/decisions.md) §1–§17).
-- **Immediate task:** Start **Slice 5B-1b** (Global COP-DEM GLO-30 Virtual Mosaic `DemMosaicLayer`: multi-geocell resolution, bounded LRU + 404 negative cache, `HttpRangeSource` releasable head pin, crack-free & double-multiply-free `Rgba8UnormSrgb` relief scratch compositing, and multi-geocell Click-to-Inspect / AOI zonal elevation & slope stats).
+- **Current state:** Milestones **v0.2** (`1`–`3A-2`), **v0.5** (`3B`, `4A`, `5A-1`, `5A-2`), and **v1.0 Pre-5B + EO Analytical Loop (`5B-2a`–`5B-2c`) + Analytical Terrain Relief (`5B-1a`–`5B-1b`)** are complete (see **Completed Foundation** above and [docs/decisions.md](docs/decisions.md) §1–§18).
+- **Immediate task:** Execute the **v1.0 Release Readiness Gate** (`0.5.0` → `1.0.0` version bump, `CHANGELOG.md`, locked v1.0 session/project schema contract, cross-OS release packaging workflows with bundled `LICENSE`/`THIRD_PARTY_NOTICES.md`/`UFL.txt`, and in-app keyboard-shortcuts / quick-start help popover).

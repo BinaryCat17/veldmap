@@ -19,6 +19,7 @@ pub(super) enum RestoredEntryKind {
     RemoteCog,
     BandMath,
     Timeline,
+    DemMosaic,
     Vector,
 }
 
@@ -29,6 +30,7 @@ impl RestoredEntryKind {
             Self::RemoteCog => "remote COG",
             Self::BandMath => "band-math recipe",
             Self::Timeline => "timeline",
+            Self::DemMosaic => "global DEM mosaic",
             Self::Vector => "GeoJSON vector",
         }
     }
@@ -39,6 +41,7 @@ impl RestoredEntryKind {
             Self::RemoteCog => "Cloud COG",
             Self::BandMath => "Band Math",
             Self::Timeline => "Timeline",
+            Self::DemMosaic => "Global DEM",
             Self::Vector => "Vector",
         }
     }
@@ -58,6 +61,7 @@ impl SavedEntry {
                 SavedLayerEntry::RemoteCog(_) => RestoredEntryKind::RemoteCog,
                 SavedLayerEntry::BandMath(_) => RestoredEntryKind::BandMath,
                 SavedLayerEntry::Timeline(_) => RestoredEntryKind::Timeline,
+                SavedLayerEntry::DemMosaic(_) => RestoredEntryKind::DemMosaic,
             },
             Self::Vector(_) => RestoredEntryKind::Vector,
         }
@@ -69,7 +73,8 @@ impl SavedEntry {
                 SavedLayerEntry::LocalRaster(e) => Some(&e.path),
                 SavedLayerEntry::RemoteCog(_)
                 | SavedLayerEntry::BandMath(_)
-                | SavedLayerEntry::Timeline(_) => None,
+                | SavedLayerEntry::Timeline(_)
+                | SavedLayerEntry::DemMosaic(_) => None,
             },
             Self::Vector(e) => Some(&e.path),
         }

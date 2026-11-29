@@ -319,6 +319,12 @@ impl OverlayManager {
                     }
                     self.handle_timeline_epoch_result(payload, &mut events, &mut mutation);
                 }
+                RemoteOpenResult::DemMosaicGeocell(payload) => {
+                    if payload.epoch != self.workspace_epoch {
+                        continue;
+                    }
+                    self.handle_dem_mosaic_geocell_result(payload, &mut mutation);
+                }
             }
         }
 

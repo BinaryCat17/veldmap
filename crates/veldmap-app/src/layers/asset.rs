@@ -447,6 +447,14 @@ impl RasterAsset {
             .vertical_label_for_band(self.meta().spec.band)
     }
 
+    /// Resolve the metres-per-vertical-unit scale factor for slope/hillshade
+    /// gradients from GeoTIFF `VerticalUnitsGeoKey` (`4099`) /
+    /// `VerticalCSTypeGeoKey` (`4096`), `GDAL_METADATA UNITTYPE`, or STAC
+    /// `raster:bands[].unit` (falling back to `1.0` when unspecified).
+    pub(super) fn vertical_to_metres(&self) -> f64 {
+        resolve_vertical_to_metres(self.source.description(), self.meta().spec.band)
+    }
+
     pub(super) fn nodata_override(&self) -> NodataOverride {
         self.nodata_override
     }
@@ -541,6 +549,24 @@ impl RasterAsset {
     pub(super) fn clear_wanted(&mut self) {
         self.stream.clear_wanted();
     }
+}
+
+/// Resolve the metres-per-vertical-unit scale factor for `(desc, band)` across
+/// GeoTIFF vertical GeoKeys (`4099`/`4096`), `GDAL_METADATA UNITTYPE`, and
+/// STAC `raster:bands[].unit`, falling back to `1.0` when absent/unrecognized.
+pub(super) fn resolve_vertical_to_metres(
+    desc: &veldmap_raster::RasterDescription,
+    band: veldmap_core::tile::BandKey,
+) -> f64 {
+    desc.vertical_units
+        .as_deref()
+        .and_then(veldmap_core::tile::vertical_unit_to_metres)
+        .or_else(|| {
+            desc.band_info(band)
+                .and_then(|b| b.units.as_deref())
+                .and_then(veldmap_core::tile::vertical_unit_to_metres)
+        })
+        .unwrap_or(1.0)
 }
 
 /// Return the exact integer nodata value declared for `(source, band)` if

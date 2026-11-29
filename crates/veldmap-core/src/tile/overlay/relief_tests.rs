@@ -4,7 +4,7 @@ use crate::geo::{CrsSpec, Frame, Projection, WGS84};
 
 use super::{
     aspect_compass_label, build_relief_warp_patch, contravariant_tangents_at,
-    sample_terrain_from_3x3,
+    sample_terrain_from_3x3, sample_terrain_from_3x3_scaled, vertical_unit_to_metres,
 };
 
 fn build_synthetic_window(
@@ -355,5 +355,39 @@ fn coarse_polar_stereographic_pole_straddling_stencil_uses_ecef_chord() {
         "expected ~{}, got {}",
         1.0 / px_m,
         ty.length()
+    );
+}
+
+#[test]
+fn vertical_unit_to_metres_normalizes_feet_and_metric_units_for_slope() {
+    assert_eq!(vertical_unit_to_metres("m"), Some(1.0));
+    assert_eq!(vertical_unit_to_metres("METRES"), Some(1.0));
+    assert_eq!(vertical_unit_to_metres("ft"), Some(0.3048));
+    assert_eq!(vertical_unit_to_metres("Linear_Foot"), Some(0.3048));
+    assert!((vertical_unit_to_metres("US ft").expect("us ft") - 1200.0 / 3937.0).abs() < 1e-12);
+    assert_eq!(vertical_unit_to_metres("km"), Some(1000.0));
+    assert_eq!(vertical_unit_to_metres("cm"), Some(0.01));
+    assert_eq!(vertical_unit_to_metres("unknown"), None);
+
+    // 10 m/px UTM grid with a 10 m/px rise (= 45 deg slope), stored in international feet
+    // (10 / 0.3048 ft per pixel).
+    let utm = Projection::from_epsg(32637).expect("UTM 37N");
+    let frame =
+        Frame::from_pixel_affine(utm, [10.0, 0.0, 500_000.0, 0.0, -10.0, 4_500_000.0], 64, 64)
+            .expect("utm frame");
+    let step_ft = 10.0 / 0.3048;
+    let win_ft = [
+        [Some(0.0), Some(step_ft), Some(2.0 * step_ft)],
+        [Some(0.0), Some(step_ft), Some(2.0 * step_ft)],
+        [Some(0.0), Some(step_ft), Some(2.0 * step_ft)],
+    ];
+    let sample = sample_terrain_from_3x3_scaled(&frame, 64, 64, 32, 32, win_ft, 0.3048)
+        .expect("scaled sample");
+    // Elevation remains in native source units (ft), while slope normalizes to ~45 deg.
+    assert!((sample.elevation_m - step_ft).abs() < 1e-9);
+    let slope = sample.slope_deg.expect("slope");
+    assert!(
+        (slope - 45.0).abs() < 0.05,
+        "expected ~45 deg slope after ft->m normalization, got {slope}"
     );
 }

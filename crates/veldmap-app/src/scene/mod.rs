@@ -338,9 +338,10 @@ impl SceneState {
         &mut self,
         layer_id: LayerId,
         point: veldmap_core::geo::GeoPoint,
+        metric: crate::analytics::AnalyticsMetric,
     ) -> Result<(), String> {
         let target = self.overlays.snapshot_analytics_target(layer_id)?;
-        self.mutate_analytics(|a| a.start_pixel_series(target, point));
+        self.mutate_analytics(|a| a.start_pixel_series(target, point, metric));
         Ok(())
     }
 
@@ -351,6 +352,7 @@ impl SceneState {
         layer_id: LayerId,
         vector_id: VectorLayerId,
         weighting: WeightMode,
+        metric: crate::analytics::AnalyticsMetric,
     ) -> Result<(), String> {
         let target = self.overlays.snapshot_analytics_target(layer_id)?;
         let aoi_name = self
@@ -363,7 +365,7 @@ impl SceneState {
             .collection(vector_id)
             .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?;
         self.mutate_analytics(|a| {
-            a.start_zonal_series(target, vector_id, aoi_name, collection, weighting)
+            a.start_zonal_series(target, vector_id, aoi_name, collection, weighting, metric)
         });
         Ok(())
     }
@@ -521,6 +523,17 @@ impl SceneState {
         request: crate::layers::TimelineOpenRequest,
     ) -> Result<LayerId, String> {
         let (id, mutation) = self.overlays.open_timeline(request)?;
+        let _ = self.apply_overlay_mutation(mutation);
+        Ok(id)
+    }
+
+    /// Create and insert a global virtual DEM mosaic (`DemMosaic`) overlay
+    /// layer (`pin_root = false`, streaming `1°×1°` geocells on demand).
+    pub(crate) fn open_dem_mosaic(
+        &mut self,
+        request: crate::layers::DemMosaicOpenRequest,
+    ) -> Result<LayerId, String> {
+        let (id, mutation) = self.overlays.open_dem_mosaic(request)?;
         let _ = self.apply_overlay_mutation(mutation);
         Ok(id)
     }

@@ -80,6 +80,13 @@ pub(crate) enum TimelineEdit {
     BandMath(BandMathEdit),
 }
 
+/// Kind-specific infallible edits for global `DemMosaic` overlay layers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DemMosaicEdit {
+    Relief(ReliefEdit),
+    RetryFailed,
+}
+
 /// Typed infallible edit operation applied to an overlay layer via
 /// [`OverlayManager::edit_layer`] / `SceneState::edit_overlay`.
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +99,7 @@ pub(crate) enum OverlayEdit {
     SingleRaster(SingleRasterEdit),
     BandMath(BandMathEdit),
     Timeline(TimelineEdit),
+    DemMosaic(DemMosaicEdit),
 }
 
 /// Cache-purge side effects returned by [`OverlayManager`] mutations for
@@ -172,6 +180,7 @@ impl OverlayManager {
             OverlayEdit::SingleRaster(sr_edit) => self.edit_single_raster_layer(id, sr_edit),
             OverlayEdit::BandMath(bm_edit) => self.edit_band_math_layer(id, bm_edit),
             OverlayEdit::Timeline(tl_edit) => self.edit_timeline_layer(id, tl_edit),
+            OverlayEdit::DemMosaic(dm_edit) => self.edit_dem_mosaic_layer(id, dm_edit),
         }
     }
 
@@ -346,6 +355,7 @@ impl OverlayManager {
             );
         } else {
             self.sync_timeline_epochs(id);
+            self.sync_dem_mosaic_geocells(id);
             self.request_band_stats_if_needed(id);
         }
         OverlayMutation {

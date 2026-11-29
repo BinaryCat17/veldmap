@@ -16,6 +16,7 @@ use veldmap_core::tile::{BandKey, PixelFormat, SourceId};
 
 use super::LayerId;
 use super::band_math::BandMathReadout;
+use super::dem_mosaic::GeocellCoord;
 use super::runtime::OverlayRuntime;
 use super::stack::LayerStack;
 
@@ -113,6 +114,10 @@ pub(super) enum ProbeKey {
         pixels_a: [Option<(u32, u32)>; 4],
         pixels_b: [Option<(u32, u32)>; 4],
     },
+    DemMosaicUnopened {
+        layer_id: LayerId,
+        coord: GeocellCoord,
+    },
 }
 
 impl ProbeKey {
@@ -125,6 +130,7 @@ impl ProbeKey {
                 sources_b,
                 ..
             } => sources_a.contains(&Some(source_id)) || sources_b.contains(&Some(source_id)),
+            Self::DemMosaicUnopened { .. } => false,
         }
     }
 }
@@ -298,7 +304,9 @@ impl CursorProber {
             probe_key,
             Arc::clone(&runtime.wakeup),
         );
-        let (job, is_remote) = build_probe_job(resolved, cancel, rt, probe_guard);
+        let Some((job, is_remote)) = build_probe_job(resolved, cancel, rt, probe_guard) else {
+            return false;
+        };
         let pool = runtime.pool_for_source(is_remote);
         runtime.try_submit_guarded(pool, job, false, || {
             let mut state = lock_unpoisoned(&self.cache);

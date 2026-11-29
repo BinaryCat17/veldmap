@@ -57,6 +57,7 @@ pub(crate) enum StacUiAction {
         group_key: String,
         mode: StacTimelineMode,
     },
+    OpenGlobalDemMosaic,
     OpenStacSettings,
 }
 
@@ -118,6 +119,32 @@ fn show_sample_scenes_section(
         .id_salt("stac_sample_scenes")
         .default_open(true)
         .show(ui, |ui| {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        BADGE_RECIPE_COLOR,
+                        egui::RichText::new("Global DEM").small().strong(),
+                    );
+                    ui.strong("COP-DEM GLO-30 (30 m)");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Add Global DEM")
+                            .on_hover_text(
+                                "Add global zero-auth Copernicus 30 m DEM virtual mosaic (streams 1°×1° tiles on demand)",
+                            )
+                            .clicked()
+                        {
+                            actions.push(StacUiAction::OpenGlobalDemMosaic);
+                        }
+                    });
+                });
+                ui.weak(
+                    egui::RichText::new(
+                        "Seamless worldwide 30 m hillshade, slope, aspect, elevation probe & AOI zonal stats (AWS public S3, zero auth).",
+                    )
+                    .small(),
+                );
+            });
             for recipe in recipes {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {

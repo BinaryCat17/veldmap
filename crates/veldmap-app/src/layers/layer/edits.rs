@@ -12,7 +12,7 @@ use crate::clamp_opacity;
 
 use super::super::CrsOverride;
 use super::super::asset::RasterAsset;
-use super::super::manager::{BandMathEdit, SingleRasterEdit};
+use super::super::manager::{BandMathEdit, DemMosaicEdit, SingleRasterEdit};
 use super::super::style::{LayerStyle, ScientificStyle};
 use super::super::timeline::TimelineEpochContent;
 use super::{LayerKind, OverlayLayer};
@@ -28,7 +28,7 @@ impl OverlayLayer {
                 Some(TimelineEpochContent::Single { asset, .. }) => Some(asset),
                 _ => None,
             },
-            LayerKind::BandMath(_) => None,
+            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => None,
         }
     }
 
@@ -42,7 +42,7 @@ impl OverlayLayer {
                 asset.source_id() == source_id && asset.meta().spec.decode_rev == decode_rev
             }
             LayerKind::Timeline(tl) => tl.has_single_source_rev(source_id, decode_rev),
-            LayerKind::BandMath(_) => false,
+            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => false,
         }
     }
 
@@ -63,7 +63,7 @@ impl OverlayLayer {
                 Some(TimelineEpochContent::Single { asset, style }) => check(asset, style),
                 _ => None,
             },
-            LayerKind::BandMath(_) => None,
+            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => None,
         }
     }
 
@@ -73,7 +73,7 @@ impl OverlayLayer {
                 style.scientific_mut().begin_loading(job_id, cancel);
             }
             LayerKind::Timeline(tl) => tl.begin_active_stats_job(job_id, cancel),
-            LayerKind::BandMath(_) => {}
+            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {}
         }
     }
 
@@ -83,7 +83,7 @@ impl OverlayLayer {
                 style.scientific_mut().cancel_loading();
             }
             LayerKind::Timeline(tl) => tl.cancel_stats_jobs(),
-            LayerKind::BandMath(_) => {}
+            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {}
         }
     }
 
@@ -105,7 +105,7 @@ impl OverlayLayer {
                 }
             }
             LayerKind::Timeline(tl) => tl.apply_scientific_stats_for_source(source_id, band, apply),
-            LayerKind::BandMath(_) => false,
+            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => false,
         }
     }
 
@@ -215,12 +215,14 @@ impl OverlayLayer {
                     (style.apply_edit(edit), Vec::new())
                 }
             }
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => (false, Vec::new()),
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => {
+                (false, Vec::new())
+            }
         }
     }
 
     /// Apply a `BandMath` style edit strictly to `BandMath` layers, rejecting
-    /// `SingleRaster` and `Timeline` layers cleanly.
+    /// `SingleRaster`, `Timeline`, and `DemMosaic` layers cleanly.
     /// Returns `(changed, disabled_scl_streams)`.
     pub(in crate::layers) fn apply_band_math_edit(
         &mut self,
@@ -239,7 +241,9 @@ impl OverlayLayer {
                 }
                 (true, disabled)
             }
-            LayerKind::SingleRaster { .. } | LayerKind::Timeline(_) => (false, Vec::new()),
+            LayerKind::SingleRaster { .. } | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => {
+                (false, Vec::new())
+            }
         }
     }
 
@@ -250,7 +254,9 @@ impl OverlayLayer {
     ) -> (bool, Vec<(SourceId, TileStreamSpec)>) {
         match &mut self.kind {
             LayerKind::Timeline(tl) => tl.apply_single_raster_edit(edit),
-            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) => (false, Vec::new()),
+            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {
+                (false, Vec::new())
+            }
         }
     }
 
@@ -262,7 +268,20 @@ impl OverlayLayer {
     ) -> (bool, Vec<StreamKey>) {
         match &mut self.kind {
             LayerKind::Timeline(tl) => tl.apply_band_math_style_edit(|s| s.apply_edit(edit)),
-            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) => (false, Vec::new()),
+            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {
+                (false, Vec::new())
+            }
+        }
+    }
+
+    /// Apply a [`DemMosaicEdit`] strictly to `DemMosaic` layers.
+    pub(in crate::layers) fn apply_dem_mosaic_edit(&mut self, edit: DemMosaicEdit) -> bool {
+        let LayerKind::DemMosaic(dm) = &mut self.kind else {
+            return false;
+        };
+        match edit {
+            DemMosaicEdit::Relief(relief_edit) => dm.apply_relief_edit(relief_edit),
+            DemMosaicEdit::RetryFailed => dm.retry_failed(),
         }
     }
 

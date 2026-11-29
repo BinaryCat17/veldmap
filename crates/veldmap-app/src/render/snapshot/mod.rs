@@ -16,10 +16,10 @@ use super::graticule::adaptive_grid_step_deg;
 pub(super) use overlay::WarpPatchSetRef;
 pub(super) use overlay::active_rgb_cross_fade_patch_sets;
 pub use overlay::{
-    DrawBandEpoch, DrawBandMathLayer, DrawDisplayEpoch, DrawOverlayContent, DrawOverlayLayer,
-    DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand, DrawScratchMask,
-    DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, OverlayMeshKey,
-    OverlayVertexLayout, ReliefTrackParams, WarpPatchSet,
+    DrawBandEpoch, DrawBandMathLayer, DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawDisplayEpoch,
+    DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand,
+    DrawScratchMask, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
+    DrawTemporalDiffLayer, OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, WarpPatchSet,
 };
 
 /// Strategy resolving the finest cached GPU carrier tile and composed UV

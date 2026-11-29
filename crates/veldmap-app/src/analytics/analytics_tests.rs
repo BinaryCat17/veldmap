@@ -31,14 +31,15 @@ use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 use crate::band_math::BandMathFormula;
 use crate::gpu_tiles::PendingUploads;
 use crate::layers::{
-    LayerId, LocalBandMathInput, LocalBandMathSpec, OpenOverlayRequest, OverlayManager,
-    OverlayManagerDeps, RemoteCogSourceSpec, StacCogAuthMode, StacItemRefreshPolicy,
-    TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+    DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord, LayerId, LocalBandMathInput,
+    LocalBandMathSpec, OpenOverlayRequest, OverlayManager, OverlayManagerDeps, RemoteCogSourceSpec,
+    StacCogAuthMode, StacItemRefreshPolicy, TimelineEpochSourceSpec, TimelineEpochSpec,
+    TimelineOpenRequest,
 };
 
 use super::{
-    AnalyticsController, AnalyticsResult, EpochRowStatus, WeightMode, export_pixel_series_csv,
-    export_zonal_series_csv, run_pixel_series_job, run_zonal_series_job,
+    AnalyticsController, AnalyticsMetric, AnalyticsResult, EpochRowStatus, WeightMode,
+    export_pixel_series_csv, export_zonal_series_csv, run_pixel_series_job, run_zonal_series_job,
 };
 
 struct TestHarness {
@@ -250,6 +251,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
         "test_parcels.geojson",
         &collection,
         WeightMode::Unweighted,
+        AnalyticsMetric::Default,
         &cancel,
         |_| {},
     )
@@ -299,6 +301,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
         "grad",
         &grad_col,
         WeightMode::Unweighted,
+        AnalyticsMetric::Default,
         &cancel,
         |_| {},
     )
@@ -308,6 +311,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
         "grad",
         &grad_col,
         WeightMode::CosLat,
+        AnalyticsMetric::Default,
         &cancel,
         |_| {},
     )
@@ -421,7 +425,8 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
 
     // 1. Partial-failure resilience on 1D pixel series.
     let cancel = CancelToken::new();
-    let px_res = run_pixel_series_job(&target, pt, &cancel, |_| {}).expect("pixel series");
+    let px_res = run_pixel_series_job(&target, pt, AnalyticsMetric::Default, &cancel, |_| {})
+        .expect("pixel series");
     assert_eq!(px_res.points.len(), 3);
     assert_eq!(px_res.points[0].status, EpochRowStatus::Ok);
     assert!((px_res.points[0].value.expect("ep0") - 10.0).abs() < 1e-6);
@@ -451,6 +456,7 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
         "blocks.geojson",
         &col,
         WeightMode::Unweighted,
+        AnalyticsMetric::Default,
         &cancel,
         |_| {},
     )
@@ -467,6 +473,7 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
         "blocks.geojson",
         &col,
         WeightMode::Unweighted,
+        AnalyticsMetric::Default,
         &cancel,
         |_| {},
     )
@@ -484,6 +491,7 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
         "blocks.geojson".to_owned(),
         Arc::clone(&col),
         WeightMode::Unweighted,
+        AnalyticsMetric::Default,
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     while ctrl.is_running() {
@@ -700,6 +708,7 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
         "remote_aoi.geojson",
         &col,
         WeightMode::Unweighted,
+        AnalyticsMetric::Default,
         &cancel,
         |_| {},
     )
@@ -765,6 +774,7 @@ fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
         "Drawn AOI #1".to_owned(),
         Arc::clone(&col),
         WeightMode::Unweighted,
+        AnalyticsMetric::Default,
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while ctrl.is_running() && Instant::now() < deadline {
@@ -787,7 +797,11 @@ fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
     // Starting a pixel click while a prior Zonal result is cached immediately
     // renders the picked point marker instead of hiding it.
     let (lat, lon) = frame.geodetic(0.5, 0.5);
-    ctrl.start_pixel_series(target_pixel, GeoPoint::new(lat, lon));
+    ctrl.start_pixel_series(
+        target_pixel,
+        GeoPoint::new(lat, lon),
+        AnalyticsMetric::Default,
+    );
     assert!(ctrl.draw_highlight_layer().is_some());
     let deadline = Instant::now() + Duration::from_secs(5);
     while ctrl.is_running() && Instant::now() < deadline {
@@ -800,4 +814,245 @@ fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
     assert!(ctrl.invalidate_raster_layer(layer_id));
     assert!(ctrl.result().is_none());
     assert!(ctrl.draw_highlight_layer().is_none());
+}
+
+fn build_cop_dem_geocell_tiff_bytes(
+    coord: GeocellCoord,
+    elev_fn: impl Fn(f64, f64) -> f32,
+) -> Vec<u8> {
+    veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
+        coord.lat_deg,
+        coord.lon_deg,
+        17,
+        64,
+        elev_fn,
+    )
+    .expect("build tiled cop-dem cog")
+}
+
+fn spawn_mock_cop_dem_server(
+    cells: Vec<(String, Vec<u8>)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cop-dem server");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let map: std::collections::HashMap<String, Vec<u8>> = cells.into_iter().collect();
+
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut req_buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut req_buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            if path == "/shutdown" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+            if let Some(bytes) = map.get(path) {
+                let total = bytes.len();
+                let mut start = 0usize;
+                let mut end = total.saturating_sub(1);
+                for line in req.lines() {
+                    if let Some(rest) = line
+                        .strip_prefix("Range: bytes=")
+                        .or_else(|| line.strip_prefix("range: bytes="))
+                    {
+                        let parts: Vec<&str> = rest.trim().split('-').collect();
+                        if parts.len() == 2 {
+                            if let Ok(s) = parts[0].parse::<usize>() {
+                                start = s;
+                            }
+                            if let Ok(e) = parts[1].parse::<usize>() {
+                                end = e.min(total.saturating_sub(1));
+                            }
+                        }
+                    }
+                }
+                let slice = &bytes[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"copdem-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(slice);
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                );
+            }
+        }
+    });
+    (base_url, handle)
+}
+
+#[test]
+fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_geocell_without_double_count()
+ {
+    let mut h = TestHarness::new("slope_and_dem_mosaic", 2 * 1024 * 1024);
+
+    // Part A: Synthetic planar UTM 37N DEM (10 m spacing) with vertical units
+    // declared in feet ("ft"): dz/dx = (10.0 / 0.3048) ft per 10 m pixel
+    // => true physical slope is exact 45.0° (unnormalized would be ~73.0°).
+    let ft_dem_path = h.tmp_dir.join("planar_feet_dem.tif");
+    write_tiled_f32_geotiff(
+        &ft_dem_path,
+        16,
+        16,
+        16,
+        10.0,
+        None,
+        Some((1.0, 0.0, "ft")),
+        |x, _y| ((x as f64) * (10.0 / 0.3048)) as f32,
+    )
+    .expect("write feet DEM");
+    let ft_id = h.open_local_sync(&ft_dem_path);
+    let ft_target = h
+        .overlays
+        .snapshot_analytics_target(ft_id)
+        .expect("snapshot feet DEM");
+    let frame = utm37_frame(16, 16, 10.0);
+    let inner_poly = Polygon {
+        exterior: rect_ring_on_frame(&frame, 16, 16, 2.0, 2.0, 14.0, 14.0),
+        holes: Vec::new(),
+    };
+    let ft_col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Slope Plot".into()),
+            GeoJsonGeometry::Polygon(inner_poly),
+        )],
+    };
+    let cancel = CancelToken::new();
+    let slope_res = run_zonal_series_job(
+        &ft_target,
+        "slope_aoi",
+        &ft_col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::SlopeDeg,
+        &cancel,
+        |_| {},
+    )
+    .expect("zonal slope on feet DEM");
+    assert_eq!(slope_res.unit.as_deref(), Some("°"));
+    assert_eq!(slope_res.formula_or_band, "Slope");
+    let mean_slope = slope_res.rows[0].stats.mean.expect("mean slope");
+    assert!(
+        (mean_slope - 45.0).abs() < 0.2,
+        "expected ~45° slope after ft->m normalization, got {mean_slope}°"
+    );
+
+    // 1D pixel slope on the same feet DEM also normalizes to ~45°.
+    let (lat_c, lon_c) = frame.geodetic(0.5, 0.5);
+    let px_slope = run_pixel_series_job(
+        &ft_target,
+        GeoPoint::new(lat_c, lon_c),
+        AnalyticsMetric::SlopeDeg,
+        &cancel,
+        |_| {},
+    )
+    .expect("pixel slope");
+    assert!(
+        (px_slope.points[0].value.expect("px slope") - 45.0).abs() < 0.2,
+        "expected ~45° pixel slope, got {:?}",
+        px_slope.points[0].value
+    );
+
+    // Part B: Multi-geocell DemMosaic spanning 2 adjacent PixelIsPoint geocells
+    // (N47E010 & N47E011) + a 404 ocean sibling (N47E012).
+    let c0 = GeocellCoord::new(47, 10).expect("N47E010");
+    let c1 = GeocellCoord::new(47, 11).expect("N47E011");
+    let p0 = DemMosaicPreset::CopDemGlo30.geocell_url("", c0).to_owned();
+    let p1 = DemMosaicPreset::CopDemGlo30.geocell_url("", c1).to_owned();
+    // Constant elevation 500 m in N47E010 and N47E011 (exact 0° slope) so any
+    // double-counting across the shared 11.0°E seam shows up directly in valid_px!
+    let b0 =
+        build_cop_dem_geocell_tiff_bytes(c0, |_lat, lon| (1000.0 + (lon - 10.0) * 100.0) as f32);
+    let b1 =
+        build_cop_dem_geocell_tiff_bytes(c1, |_lat, lon| (1000.0 + (lon - 10.0) * 100.0) as f32);
+    let (base_url, server_handle) = spawn_mock_cop_dem_server(vec![(p0, b0), (p1, b1)]);
+
+    let mut req = DemMosaicOpenRequest::cop_dem_glo30();
+    req.custom_base_url = Some(base_url.clone());
+    let (dm_id, _) = h.overlays.open_dem_mosaic(req).expect("open dem mosaic");
+    let dm_target = h
+        .overlays
+        .snapshot_analytics_target(dm_id)
+        .expect("snapshot dem mosaic");
+
+    // Polygon spanning lon [10.46875 .. 12.2] (x=8..=16 in E010, all x=0..=16 in E011, plus ocean E012)
+    // and lat [47.21875 .. 47.78125] (y=4..=12 -> 9 rows).
+    // Half-open ownership:
+    //   E010 owns x=8..=15 (8 cols; x=16 at lon=11.0 belongs to E011)
+    //   E011 owns x=0..=15 (16 cols; x=16 at lon=12.0 belongs to ocean E012)
+    //   E012 returns 404 (0 cols)
+    // Total unique columns = 8 + 16 = 24; rows = 9 -> exact 216 valid pixels!
+    // (Without half-open seam dedup, E010's x=16 and E011's x=16 would give 26*9 = 234!)
+    let mosaic_poly = Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(47.21875, 10.46875),
+                GeoPoint::new(47.21875, 12.2),
+                GeoPoint::new(47.78125, 12.2),
+                GeoPoint::new(47.78125, 10.46875),
+                GeoPoint::new(47.21875, 10.46875),
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let mosaic_col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Alpine Seam".into()),
+            GeoJsonGeometry::Polygon(mosaic_poly),
+        )],
+    };
+
+    let elev_res = run_zonal_series_job(
+        &dm_target,
+        "mosaic_aoi",
+        &mosaic_col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("multi-geocell mosaic elevation zonal stats");
+    assert_eq!(elev_res.rows[0].status, EpochRowStatus::Ok);
+    assert_eq!(elev_res.unit.as_deref(), Some("m"));
+    assert_eq!(
+        elev_res.rows[0].stats.valid_px, 216,
+        "shared PixelIsPoint 11.0°E/12.0°E boundary columns must never be double-counted"
+    );
+    // 24 evenly spaced longitudes from 10.5000 to 11.9375 -> mean lon = 11.21875 -> 1121.875 m.
+    let mean_elev = elev_res.rows[0].stats.mean.expect("mean elev");
+    assert!(
+        (mean_elev - 1121.875).abs() < 1e-3,
+        "expected mean elevation 1121.875 m across seam, got {mean_elev}"
+    );
+
+    let mosaic_slope = run_zonal_series_job(
+        &dm_target,
+        "mosaic_aoi",
+        &mosaic_col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::SlopeDeg,
+        &cancel,
+        |_| {},
+    )
+    .expect("multi-geocell mosaic slope zonal stats");
+    assert_eq!(mosaic_slope.rows[0].status, EpochRowStatus::Ok);
+    assert_eq!(mosaic_slope.unit.as_deref(), Some("°"));
+    assert_eq!(mosaic_slope.rows[0].stats.valid_px, 216);
+    assert!(mosaic_slope.rows[0].stats.mean.expect("slope mean") > 0.0);
+
+    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
+        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    let _ = server_handle.join();
 }

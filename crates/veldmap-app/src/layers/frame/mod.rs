@@ -3,12 +3,13 @@
 //! `SingleRaster`, multi-asset `BandMath`, and multi-temporal `Timeline`
 //! layers.
 
+mod dem_mosaic;
 mod timeline;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use veldmap_core::geo::CullFrustum;
+use veldmap_core::geo::{Camera, CullFrustum};
 use veldmap_core::tile::{
     CarrierLayout, PixelFormat, TileKey, cell_image_rect, cell_uv_rect, grid_dim, level_segments,
     level_size,
@@ -23,11 +24,13 @@ use crate::render::{
 
 use super::asset::RasterAsset;
 use super::band_math::{BandMathLayerData, BandMathStyle, scl_gpu_nodata_value};
+use super::dem_mosaic::GeocellCoord;
 use super::jobs::schedule_asset_rungs;
 use super::layer::{LayerKind, OverlayLayer};
 use super::runtime::OverlayRuntime;
 use super::style::LayerStyle;
 
+use dem_mosaic::{finish_dem_mosaic_layer, prepare_dem_mosaic_layer};
 use timeline::{finish_timeline_layer, prepare_timeline_layer};
 
 fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack {
@@ -36,9 +39,10 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
         PixelFormat::Rgba8UnormSrgb => DrawOverlayTrack::Display,
         PixelFormat::R32Float if style.is_relief() => {
             let (scale, offset) = asset.band_scale_offset();
+            let z_to_m = asset.vertical_to_metres();
             let relief = style.relief();
             DrawOverlayTrack::Relief(ReliefTrackParams {
-                scale: scale as f32,
+                scale: (scale * z_to_m) as f32,
                 offset: offset as f32,
                 mode: relief.mode(),
                 blend_mode: relief.blend_mode(),
@@ -75,6 +79,9 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
 /// Shared read-only inputs for Phase 1 (`prepare_layer_wanted`), before the
 /// frame-wide unioned `reconcile_pointwise_streams` pass runs.
 pub(super) struct PrepareFrameCtx<'a> {
+    pub(super) camera: &'a Camera,
+    pub(super) width_px: u32,
+    pub(super) height_px: u32,
     pub(super) frustum: &'a CullFrustum,
     pub(super) viewport_mpp: f64,
     pub(super) gpu_cache: &'a GpuTileCache,
@@ -112,6 +119,7 @@ pub(super) enum PreparedLayerPlan {
         ref_epoch: Option<(usize, PreparedEpochPlan)>,
         prefetch: Vec<(usize, PreparedEpochPlan)>,
     },
+    DemMosaic(Vec<(GeocellCoord, PreparedAssetPlan)>),
 }
 
 /// Select the finest fitting pyramid rung whose visible cells fit within
@@ -357,6 +365,9 @@ pub(super) fn prepare_layer_wanted(
             }))
         }
         LayerKind::Timeline(tl) => Some(prepare_timeline_layer(tl, ctx)),
+        LayerKind::DemMosaic(dm) => Some(PreparedLayerPlan::DemMosaic(prepare_dem_mosaic_layer(
+            dm, ctx,
+        ))),
     }
 }
 
@@ -395,6 +406,9 @@ pub(super) fn finish_scheduled_layer(
                 prefetch,
             },
         ) => finish_timeline_layer(layer, tl, active, ref_epoch, prefetch, ctx),
+        (LayerKind::DemMosaic(dm), PreparedLayerPlan::DemMosaic(plans)) => {
+            finish_dem_mosaic_layer(layer_id, opacity, dm, plans, ctx)
+        }
         _ => None,
     }
 }

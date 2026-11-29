@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -93,7 +92,8 @@ pub(super) struct RangeInner {
     range_pool: Arc<RangeBlockPool>,
     prefetch_budget: Arc<PrefetchBudget>,
     meta: RangeMeta,
-    pinned_head: Arc<[u8]>,
+    pinned_head: Mutex<Option<Arc<[u8]>>>,
+    pinned_head_len: AtomicU64,
     singleflight: Arc<SingleflightTable>,
     active_pins: Mutex<ActivePinMap>,
     readahead: Mutex<ReadaheadTracker>,
@@ -122,7 +122,45 @@ impl RangeInner {
     }
 
     pub(super) fn pinned_head_len(&self) -> u64 {
-        self.pinned_head.len() as u64
+        self.pinned_head_len.load(Ordering::Acquire)
+    }
+
+    fn pinned_head_snapshot(&self) -> Option<Arc<[u8]>> {
+        if self.pinned_head_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        lock_unpoisoned(&self.pinned_head).as_ref().map(Arc::clone)
+    }
+
+    /// Migrate complete `64 KiB` head blocks (plus a shorter final block
+    /// strictly when `start + len == file_len`, never partial non-EOF tails)
+    /// into [`RangeBlockPool`] **before** clearing the head pin.
+    pub(super) fn release_head_pin(&self) {
+        let Some(head) = self.pinned_head_snapshot() else {
+            return;
+        };
+        let mut block_idx = 0u64;
+        loop {
+            let start_u64 = block_idx.saturating_mul(RANGE_BLOCK_SIZE as u64);
+            let Ok(start) = usize::try_from(start_u64) else {
+                break;
+            };
+            if start >= head.len() {
+                break;
+            }
+            let expected = self.expected_block_len(block_idx);
+            let avail = head.len() - start;
+            if expected == 0 || avail < expected {
+                // Never insert a partial non-EOF tail into `RangeBlockPool`.
+                break;
+            }
+            let slice: Arc<[u8]> = Arc::from(&head[start..start + expected]);
+            self.insert_into_pool(block_idx, &slice);
+            block_idx = block_idx.saturating_add(1);
+        }
+        let mut guard = lock_unpoisoned(&self.pinned_head);
+        *guard = None;
+        self.pinned_head_len.store(0, Ordering::Release);
     }
 
     fn pool_key(&self, block_idx: u64) -> BlockPoolKey {
@@ -157,9 +195,11 @@ impl RangeInner {
         if expected_len == 0 {
             return None;
         }
-        if start.saturating_add(expected_len as u64) <= self.pinned_head_len() {
+        if let Some(head) = self.pinned_head_snapshot()
+            && start.saturating_add(expected_len as u64) <= head.len() as u64
+        {
             let s = start as usize;
-            return Some(Arc::from(&self.pinned_head[s..s + expected_len]));
+            return Some(Arc::from(&head[s..s + expected_len]));
         }
         if let Some((_, data)) = lock_unpoisoned(&self.active_pins).get(&block_idx) {
             return Some(Arc::clone(data));
@@ -395,6 +435,10 @@ impl HttpRangeSource {
             max_retries: config.max_retries,
         };
 
+        let head_len = resp.body.len() as u64;
+        let head_arc: Arc<[u8]> = Arc::from(resp.body);
+        let pinned_head = if head_len > 0 { Some(head_arc) } else { None };
+
         let inner = Arc::new(RangeInner {
             handle: net.handle().clone(),
             shutdown: net.shutdown_token().clone(),
@@ -403,7 +447,8 @@ impl HttpRangeSource {
             range_pool: net.range_pool(),
             prefetch_budget: net.prefetch_budget(),
             meta,
-            pinned_head: Arc::from(resp.body),
+            pinned_head: Mutex::new(pinned_head),
+            pinned_head_len: AtomicU64::new(head_len),
             singleflight: Arc::new(SingleflightTable::new()),
             active_pins: Mutex::new(HashMap::new()),
             readahead: Mutex::new(ReadaheadTracker::default()),
@@ -456,6 +501,24 @@ impl HttpRangeSource {
     /// shared [`NetContext`] backing this source (`>= RANGE_BLOCK_SIZE`).
     pub fn prefetch_budget_cap_bytes(&self) -> usize {
         self.inner.prefetch_budget().cap_bytes()
+    }
+
+    /// Migrate complete `64 KiB` head blocks (and any exact EOF final block,
+    /// never partial non-EOF tails) into the shared bounded `RangeBlockPool`
+    /// and release the initial open-time head pin.
+    ///
+    /// Call strictly after header/IFD parsing completes and before any
+    /// concurrent tile prefetch begins so [`super::PrefetchPin`] RAM
+    /// guarantees remain intact while bounding open-source head memory.
+    pub fn release_head_pin(&self) {
+        self.inner.release_head_pin();
+    }
+
+    /// Currently pinned initial-head bytes held outside the shared LRU pool
+    /// (`0` after [`Self::release_head_pin`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pinned_head_bytes(&self) -> usize {
+        self.inner.pinned_head_len() as usize
     }
 
     /// Total HTTP GET requests issued by this source (including open probe).
@@ -525,9 +588,11 @@ impl ByteSource for HttpRangeSource {
         let end = offset + avail as u64;
 
         // Fast path 1: completely inside pinned head window.
-        if end <= self.inner.pinned_head_len() {
+        if let Some(head) = self.inner.pinned_head_snapshot()
+            && end <= head.len() as u64
+        {
             let s = offset as usize;
-            buf[..avail].copy_from_slice(&self.inner.pinned_head[s..s + avail]);
+            buf[..avail].copy_from_slice(&head[s..s + avail]);
             return Ok(avail);
         }
 

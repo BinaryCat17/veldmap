@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::{GpuTile, GpuTileCache};
 use veldmap_app::render::{
-    ColormapId, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack,
-    OverlayMeshKey, OverlayVertexLayout, ReliefBlendMode, ReliefMode, ReliefTrackParams,
-    WarpPatchSet,
+    ColormapId, DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
+    DrawOverlayPatch, DrawOverlayTrack, OverlayMeshKey, OverlayVertexLayout, ReliefBlendMode,
+    ReliefMode, ReliefTrackParams, RenderParams, SwipeRenderState, WarpPatchSet,
 };
-use veldmap_core::geo::{Camera, Frame, Projection};
+use veldmap_core::geo::{Camera, CrsSpec, Frame, Projection};
 use veldmap_core::tile::{
     BandKey, CarrierLayout, DecodedTile, MIN_WARP_SEGMENTS, PixelFormat, QuadtreeConfig, SourceId,
     TileKey, TileScheme, cell_image_rect, cell_uv_rect,
@@ -545,4 +545,300 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
         l1_c[0].abs_diff(lit_c[0]) <= 3,
         "carrier_level=1 hillshade ({l1_c:?}) must match carrier_level=0 ({lit_c:?})"
     );
+}
+
+#[test]
+fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut cache = GpuTileCache::new(32 * 1024 * 1024);
+    let crs4326 = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    let (width, height) = (128u32, 128u32);
+    let config = QuadtreeConfig::default();
+
+    // Two adjacent 1°×1° PixelIsPoint geocells straddling COP-DEM's 50°N
+    // latitude-band resolution transition:
+    // - South geocell [49°N..50°N, 7°E..8°E]: 65×65 PixelIsPoint (dx = 1/64°, dy = -1/64°)
+    //   Top-left corner shifted by -0.5 px => lon_0 = 7.0 - 0.5/64, lat_0 = 50.0 + 0.5/64.
+    // - North geocell [50°N..51°N, 7°E..8°E]: 33×65 PixelIsPoint (dx = 1/32°, dy = -1/64°)
+    //   Top-left corner shifted by -0.5 px => lon_0 = 7.0 - 0.5/32, lat_0 = 51.0 + 0.5/64.
+    // Both geocells overlap by ±0.5 px along lat = 50.0°N and share an identical
+    // analytical planar elevation surface z(lat, lon) = 1000 + 25000*(lon - 7) + 25000*(lat - 49).
+    let south_w = 65u32;
+    let south_h = 65u32;
+    let dx_s = 1.0 / 64.0;
+    let dy_s = 1.0 / 64.0;
+    let frame_south = Arc::new(
+        Frame::from_crs_pixel_affine(
+            &crs4326,
+            [dx_s, 0.0, 7.0 - 0.5 * dx_s, 0.0, -dy_s, 50.0 + 0.5 * dy_s],
+            south_w,
+            south_h,
+        )
+        .expect("south geocell frame"),
+    );
+
+    let north_w = 33u32;
+    let north_h = 65u32;
+    let dx_n = 1.0 / 32.0;
+    let dy_n = 1.0 / 64.0;
+    let frame_north = Arc::new(
+        Frame::from_crs_pixel_affine(
+            &crs4326,
+            [dx_n, 0.0, 7.0 - 0.5 * dx_n, 0.0, -dy_n, 51.0 + 0.5 * dy_n],
+            north_w,
+            north_h,
+        )
+        .expect("north geocell frame"),
+    );
+
+    let elev_at = |lat: f64, lon: f64| -> f32 {
+        (1000.0 + 30_000.0 * (lon - 7.0) + 30_000.0 * (lat - 49.0)) as f32
+    };
+
+    let src_s = SourceId::from_stable_key("dem-mosaic-n49-e007");
+    let (_, tex_s) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        src_s,
+        0,
+        0,
+        0,
+        0,
+        south_w,
+        south_h,
+        1,
+        |x, y| {
+            if !(0..south_w as i32).contains(&x) || !(0..south_h as i32).contains(&y) {
+                f32::NAN
+            } else {
+                let lon = 7.0 + f64::from(x) * dx_s;
+                let lat = 50.0 - f64::from(y) * dy_s;
+                elev_at(lat, lon)
+            }
+        },
+    );
+
+    let src_n = SourceId::from_stable_key("dem-mosaic-n50-e007");
+    let (_, tex_n) = upload_r32f_tile(
+        device,
+        queue,
+        &mut cache,
+        src_n,
+        0,
+        0,
+        0,
+        0,
+        north_w,
+        north_h,
+        1,
+        |x, y| {
+            if !(0..north_w as i32).contains(&x) || !(0..north_h as i32).contains(&y) {
+                f32::NAN
+            } else {
+                let lon = 7.0 + f64::from(x) * dx_n;
+                let lat = 51.0 - f64::from(y) * dy_n;
+                elev_at(lat, lon)
+            }
+        },
+    );
+
+    // Uniform bright warm orthophoto covering [49..51, 7..8].
+    let frame_bg = Arc::new(
+        Frame::from_crs_pixel_affine(
+            &crs4326,
+            [1.0 / 64.0, 0.0, 7.0, 0.0, -2.0 / 64.0, 51.0],
+            64,
+            64,
+        )
+        .expect("bg ortho frame"),
+    );
+    let src_bg = SourceId::from_stable_key("dem-mosaic-bg-ortho");
+    let (_, tex_bg) = upload_overlay_tile(device, queue, &mut cache, src_bg, 8, 8, |_, _| {
+        [220, 140, 80, 255]
+    });
+    let bg_layer = single_patch_layer(
+        1,
+        1.0,
+        DrawOverlayTrack::Display,
+        &frame_bg,
+        (64, 64),
+        src_bg,
+        1,
+        OverlayVertexLayout::Standard,
+        [0.0, 0.0, 1.0, 1.0],
+        0,
+        tex_bg,
+    );
+
+    let make_geocell = |frame: &Arc<Frame>,
+                        w: u32,
+                        h: u32,
+                        src: SourceId,
+                        tex: &Arc<GpuTile>|
+     -> DrawDemMosaicGeocell {
+        let tw = (w + 2) as f32;
+        let th = (h + 2) as f32;
+        DrawDemMosaicGeocell {
+            warp: WarpPatchSet {
+                frame: Arc::clone(frame),
+                image_width: w,
+                image_height: h,
+                segments: MIN_WARP_SEGMENTS,
+                patches: vec![DrawOverlayPatch {
+                    mesh_key: OverlayMeshKey {
+                        source: src,
+                        relaid: 1,
+                        level: 0,
+                        x: 0,
+                        y: 0,
+                        layout: OverlayVertexLayout::Relief,
+                    },
+                    cell_rect: [0.0, 0.0, f64::from(w), f64::from(h)],
+                    uv_rect: [1.0 / tw, 1.0 / th, (w as f32) / tw, (h as f32) / th],
+                    carrier_level: 0,
+                    texture: Arc::clone(tex),
+                }],
+            },
+            scale: 1.0,
+            offset: 0.0,
+        }
+    };
+
+    // Camera centered directly on the 50.0°N latitude-band seam (7.5°E, 50.0°N).
+    let cam = Camera::at(50.0, 7.5, 40_000.0);
+    let make_mosaic =
+        |mode: ReliefMode, blend: ReliefBlendMode, azimuth: f32, opacity: f32| DrawOverlayLayer {
+            layer_id: 77,
+            opacity,
+            content: DrawOverlayContent::DemMosaic(Box::new(DrawDemMosaicLayer {
+                relief: ReliefTrackParams {
+                    scale: 1.0,
+                    offset: 0.0,
+                    mode,
+                    blend_mode: blend,
+                    sun_azimuth_deg: azimuth,
+                    sun_altitude_deg: 45.0,
+                    z_factor: 1.0,
+                    slope_max_deg: 45.0,
+                    colormap: ColormapId::Inferno,
+                    invert_colormap: false,
+                },
+                geocells: vec![
+                    make_geocell(&frame_south, south_w, south_h, src_s, &tex_s),
+                    make_geocell(&frame_north, north_w, north_h, src_n, &tex_n),
+                ],
+            })),
+        };
+
+    // 1) Hillshade Multiply over bright orthophoto across the 50°N overlap seam:
+    //    Sun from NE (45 deg) puts the SW-facing ramp into deep shadow.
+    //    If double-multiply happened in the ±0.5 px overlap band, seam pixels would
+    //    darken noticeably below both north and south interiors; if a crack happened,
+    //    seam pixels would jump up to bright unshaded ortho (220).
+    let mut snap_mul = build_empty_snapshot(cam, width, height, &config);
+    snap_mul.overlays = vec![
+        bg_layer.clone(),
+        make_mosaic(ReliefMode::Hillshade, ReliefBlendMode::Multiply, 45.0, 1.0),
+    ];
+    let mul_px = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_mul),
+    );
+    assert_eq!(
+        globe.renderer.scratch_vram_bytes(),
+        (width * height * 4) as usize,
+        "DemMosaic must allocate strictly 1 Rgba8UnormSrgb scratch slot (+4 B/px)"
+    );
+    let mid_x = width / 2;
+    let north_in = pixel_at(&mul_px, width, mid_x, height / 2 - 12);
+    let south_in = pixel_at(&mul_px, width, mid_x, height / 2 + 12);
+    assert!(
+        north_in[0] < 185 && south_in[0] < 185,
+        "shadowed Multiply must darken orthophoto: north={north_in:?}, south={south_in:?}"
+    );
+    let min_in = north_in[0].min(south_in[0]);
+    let max_in = north_in[0].max(south_in[0]);
+    for dy in -4_i32..=4 {
+        let py = (height as i32 / 2 + dy) as u32;
+        let p = pixel_at(&mul_px, width, mid_x, py);
+        assert!(
+            p[0] + 4 >= min_in && p[0] <= max_in + 4,
+            "50°N PixelIsPoint seam row {py} ({p:?}) must show zero double-multiply darkening and zero bright crack vs interior [{min_in}..={max_in}]"
+        );
+    }
+
+    // 2) Slope mode alpha-blends cleanly via Rgba0Passthrough.
+    let mut snap_slope = build_empty_snapshot(cam, width, height, &config);
+    snap_slope.overlays = vec![
+        bg_layer.clone(),
+        make_mosaic(ReliefMode::Slope, ReliefBlendMode::Normal, 315.0, 1.0),
+    ];
+    let slope_px = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_slope),
+    );
+    let slope_seam = pixel_at(&slope_px, width, mid_x, height / 2);
+    let slope_north = pixel_at(&slope_px, width, mid_x, height / 2 - 12);
+    assert!(
+        slope_seam[0].abs_diff(slope_north[0]) <= 5 && slope_seam[1].abs_diff(slope_north[1]) <= 5,
+        "DemMosaic Slope seam ({slope_seam:?}) must match interior ({slope_north:?})"
+    );
+
+    // 3) Swipe curtain clips DemMosaic cleanly before scratch passes (left half untouched ortho).
+    let mut snap_swipe = build_empty_snapshot(cam, width, height, &config);
+    snap_swipe.overlays = vec![
+        bg_layer.clone(),
+        make_mosaic(ReliefMode::Hillshade, ReliefBlendMode::Multiply, 45.0, 1.0),
+    ];
+    let swipe = SwipeRenderState {
+        split_t: 0.5,
+        left_layer: None,
+        right_layer: Some(77),
+    };
+    let snap_swipe_arc = Arc::new(snap_swipe);
+    let swipe_px = crate::common::render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &snap_swipe_arc,
+            swipe: Some(swipe),
+        },
+        true,
+    );
+    let left_half = pixel_at(&swipe_px, width, width / 4, height / 2);
+    let right_half = pixel_at(&swipe_px, width, (3 * width) / 4, height / 2);
+    assert!(
+        left_half[0].abs_diff(220) <= 2 && right_half[0] < 185,
+        "Swipe must clip DemMosaic off left half ({left_half:?}) and keep right half shaded ({right_half:?})"
+    );
+
+    // 4) Removing DemMosaic releases scratch VRAM immediately back to 0.
+    let mut snap_clear = build_empty_snapshot(cam, width, height, &config);
+    snap_clear.overlays = vec![bg_layer];
+    let _ = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_clear),
+    );
+    assert_eq!(globe.renderer.scratch_vram_bytes(), 0);
 }

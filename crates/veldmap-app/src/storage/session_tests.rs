@@ -639,3 +639,82 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
         NodataOverride::Source
     );
 }
+
+#[test]
+fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknown_preset() {
+    use crate::layers::{
+        DemMosaicPersistEntry, DemMosaicPreset, OverlayPersistEntry, ReliefStyleSpec,
+    };
+    use crate::storage::project::ProjectFile;
+    use crate::terrain::{ReliefBlendMode, ReliefMode};
+
+    let tmp = TestTempDir::new("veldmap-dem-mosaic-persist");
+    let paths = StoragePaths::with_root(tmp.path());
+    let entry =
+        SavedLayerEntry::from_persist(OverlayPersistEntry::DemMosaic(DemMosaicPersistEntry {
+            title: "COP-DEM GLO-30".to_owned(),
+            preset: DemMosaicPreset::CopDemGlo30,
+            custom_base_url: Some(
+                "https://user:secret@mirror.example.org/copdem/?token=leak#frag".to_owned(),
+            ),
+            visible: true,
+            opacity: 0.85,
+            relief: ReliefStyleSpec {
+                mode: Some(ReliefMode::Slope),
+                blend_mode: Some(ReliefBlendMode::Normal),
+                sun_azimuth_deg: Some(315.0),
+                sun_altitude_deg: Some(45.0),
+                z_factor: Some(2.0),
+                slope_max_deg: Some(50.0),
+                colormap: Some(crate::colormap::ColormapId::Turbo),
+                invert_colormap: false,
+            },
+        }));
+
+    let mut session = AppSession::default();
+    session.open_layers.push(entry.clone());
+    session.save(&paths).expect("save session");
+    let raw = std::fs::read_to_string(paths.session_path()).expect("read session json");
+    assert!(raw.contains(r#""kind": "dem_mosaic""#));
+    assert!(!raw.contains("secret"));
+    assert!(!raw.contains("token=leak"));
+    assert!(raw.contains("https://mirror.example.org/copdem"));
+
+    let reloaded = AppSession::load_or_default(&paths);
+    assert_eq!(reloaded.open_layers.len(), 1);
+    let SavedLayerEntry::DemMosaic(dm) = &reloaded.open_layers[0] else {
+        panic!("expected DemMosaic entry");
+    };
+    assert_eq!(dm.preset(), DemMosaicPreset::CopDemGlo30);
+    assert_eq!(
+        dm.custom_base_url.as_deref(),
+        Some("https://mirror.example.org/copdem")
+    );
+    assert!((dm.opacity - 0.85).abs() < 1e-6);
+    assert_eq!(dm.relief().mode, Some(ReliefMode::Slope));
+    assert_eq!(dm.relief().slope_max_deg, Some(50.0));
+
+    // Forward-compatibility: unknown future preset degrades cleanly to CopDemGlo30.
+    let proj_path = tmp.path().join("future_mosaic.veldmap.json");
+    std::fs::write(
+        &proj_path,
+        r#"{
+            "schema_version": 2,
+            "open_layers": [{
+                "kind": "dem_mosaic",
+                "preset": "future_fabdem_10m",
+                "title": "   ",
+                "visible": true,
+                "opacity": 2.5
+            }]
+        }"#,
+    )
+    .expect("write future project");
+    let loaded_proj = ProjectFile::load_from(&proj_path).expect("load future project");
+    let SavedLayerEntry::DemMosaic(dm_fut) = &loaded_proj.open_layers[0] else {
+        panic!("expected DemMosaic");
+    };
+    assert_eq!(dm_fut.preset(), DemMosaicPreset::CopDemGlo30);
+    assert_eq!(dm_fut.title, DemMosaicPreset::CopDemGlo30.default_title());
+    assert!((dm_fut.opacity - 1.0).abs() < 1e-6);
+}

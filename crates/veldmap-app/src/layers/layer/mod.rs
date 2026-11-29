@@ -19,6 +19,7 @@ use crate::{clamp_opacity, display_name_from_path};
 
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathLayerData, BandMathStyle};
+use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest};
 use super::style::{LayerStyle, LayerStyleSpec, TrackKind};
 #[cfg(test)]
 use super::timeline::TimelineEpochContent;
@@ -37,6 +38,7 @@ pub(super) enum ActiveStreams<'a> {
         scl: Option<&'a LayerStream>,
     },
     Timeline(std::vec::IntoIter<&'a LayerStream>),
+    DemMosaic(std::vec::IntoIter<&'a LayerStream>),
 }
 
 impl<'a> Iterator for ActiveStreams<'a> {
@@ -48,7 +50,7 @@ impl<'a> Iterator for ActiveStreams<'a> {
             Self::BandMath { bands, scl } => {
                 bands.next().map(RasterAsset::stream).or_else(|| scl.take())
             }
-            Self::Timeline(iter) => iter.next(),
+            Self::Timeline(iter) | Self::DemMosaic(iter) => iter.next(),
         }
     }
 }
@@ -80,8 +82,8 @@ pub(super) struct RemoteLayerSpec {
 }
 
 /// Tagged overlay kind distinguishing single-asset rasters, multi-asset GPU
-/// band-math / RGB composites, and multi-temporal timelines (extensible to
-/// future `DemMosaic`).
+/// band-math / RGB composites, multi-temporal timelines, and global virtual
+/// `1°×1°` DEM mosaics.
 pub(super) enum LayerKind {
     SingleRaster {
         asset: Box<RasterAsset>,
@@ -89,6 +91,7 @@ pub(super) enum LayerKind {
     },
     BandMath(Box<BandMathLayerData>),
     Timeline(Box<TimelineLayerData>),
+    DemMosaic(Box<DemMosaicLayerData>),
 }
 
 /// Georeferenced raster overlay inside [`super::stack::LayerStack`].
@@ -319,12 +322,50 @@ impl OverlayLayer {
         }
     }
 
+    /// Construct a global virtual DEM mosaic overlay layer (`pin_root = false`,
+    /// single-logical-pyramid VRAM appetite).
+    pub(super) fn from_dem_mosaic(id: LayerId, req: DemMosaicOpenRequest) -> Self {
+        let name = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| req.preset.default_title().to_owned(), str::to_owned);
+        let visible = req.visible;
+        let opacity = clamp_opacity(req.opacity);
+        let data = DemMosaicLayerData::from_request(req);
+        Self {
+            id,
+            name,
+            kind: LayerKind::DemMosaic(Box::new(data)),
+            pin_root: false,
+            last_error: None,
+            visible,
+            opacity,
+            reload: ReloadState::default(),
+        }
+    }
+
     pub(super) fn id(&self) -> LayerId {
         self.id
     }
 
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(in crate::layers) fn supports_slope_metric(&self) -> bool {
+        match &self.kind {
+            LayerKind::DemMosaic(_) => true,
+            LayerKind::SingleRaster { asset, .. } => asset
+                .source()
+                .description()
+                .indexed_bands()
+                .next()
+                .is_some(),
+            LayerKind::BandMath(_) => false,
+            LayerKind::Timeline(tl) => tl.band_math_style().is_none(),
+        }
     }
 
     pub(super) fn kind(&self) -> &LayerKind {
@@ -338,7 +379,7 @@ impl OverlayLayer {
     pub(super) fn single_asset(&self) -> Option<&RasterAsset> {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => Some(asset),
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => None,
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => None,
         }
     }
 
@@ -355,6 +396,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => asset.is_remote(),
             LayerKind::BandMath(bm) => bm.assets().any(RasterAsset::is_remote),
             LayerKind::Timeline(tl) => tl.is_remote(),
+            LayerKind::DemMosaic(_) => true,
         }
     }
 
@@ -363,6 +405,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => asset.remote_url(),
             LayerKind::BandMath(bm) => bm.assets().find_map(RasterAsset::remote_url),
             LayerKind::Timeline(tl) => tl.remote_url(),
+            LayerKind::DemMosaic(dm) => Some(dm.base_url()),
         }
     }
 
@@ -380,6 +423,7 @@ impl OverlayLayer {
                 }
             }
             LayerKind::Timeline(tl) => out = tl.all_source_ids(),
+            LayerKind::DemMosaic(dm) => out = dm.all_source_ids(),
         }
         out
     }
@@ -389,6 +433,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => asset.source_id() == source_id,
             LayerKind::BandMath(bm) => bm.assets().any(|a| a.source_id() == source_id),
             LayerKind::Timeline(tl) => tl.has_source(source_id),
+            LayerKind::DemMosaic(dm) => dm.has_source(source_id),
         }
     }
 
@@ -401,6 +446,7 @@ impl OverlayLayer {
                 .assets()
                 .any(|a| a.source_id() == source_id && a.source().is_remote()),
             LayerKind::Timeline(tl) => tl.has_remote_source(source_id),
+            LayerKind::DemMosaic(dm) => dm.has_source(source_id),
         }
     }
 
@@ -419,6 +465,7 @@ impl OverlayLayer {
                     .flatten(),
             },
             LayerKind::Timeline(tl) => ActiveStreams::Timeline(tl.active_streams().into_iter()),
+            LayerKind::DemMosaic(dm) => ActiveStreams::DemMosaic(dm.active_streams().into_iter()),
         }
     }
 
@@ -428,12 +475,14 @@ impl OverlayLayer {
             LayerKind::SingleRaster { .. } => 1,
             LayerKind::BandMath(bm) => bm.active_stream_count(),
             LayerKind::Timeline(tl) => tl.active_stream_count(),
+            LayerKind::DemMosaic(dm) => dm.active_stream_count(),
         }
     }
 
     /// Collect every [`StreamKey`] owned by this layer (including disabled
-    /// `SCL` and inactive open timeline epochs), used for cancelling orphaned
-    /// jobs when hiding or removing.
+    /// `SCL`, inactive open timeline epochs, and historically opened DEM
+    /// mosaic geocells), used for cancelling orphaned jobs when hiding or
+    /// removing.
     pub(super) fn all_stream_keys(&self) -> Vec<StreamKey> {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => vec![asset.meta().stream_key()],
@@ -448,6 +497,7 @@ impl OverlayLayer {
                 keys
             }
             LayerKind::Timeline(tl) => tl.all_stream_keys(),
+            LayerKind::DemMosaic(dm) => dm.all_stream_keys(),
         }
     }
 
@@ -491,6 +541,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { .. } => ScratchDemand::NONE,
             LayerKind::BandMath(bm) => bm.scratch_requirements(),
             LayerKind::Timeline(tl) => tl.scratch_requirements(),
+            LayerKind::DemMosaic(dm) => dm.scratch_requirements(),
         }
     }
 
@@ -505,6 +556,7 @@ impl OverlayLayer {
                 }
             }
             LayerKind::Timeline(tl) => tl.observe_stream_tile_bytes(stream, bytes),
+            LayerKind::DemMosaic(dm) => dm.observe_stream_tile_bytes(stream, bytes),
         }
     }
 
@@ -513,6 +565,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => asset.geo().footprint(),
             LayerKind::BandMath(bm) => bm.footprint(),
             LayerKind::Timeline(tl) => tl.footprint(),
+            LayerKind::DemMosaic(dm) => dm.footprint(),
         }
     }
 
@@ -521,6 +574,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => asset.geo().source_pixel_size_m(),
             LayerKind::BandMath(bm) => bm.source_pixel_size_m(),
             LayerKind::Timeline(tl) => tl.source_pixel_size_m(),
+            LayerKind::DemMosaic(dm) => dm.source_pixel_size_m(),
         }
     }
 
@@ -543,16 +597,17 @@ impl OverlayLayer {
                 }
                 false
             }
+            LayerKind::DemMosaic(dm) => !dm.too_coarse(),
         }
     }
 
     /// Contribute this active layer's VRAM appetite weights into `seen_streams`
     /// (deduplicating shared `StreamKey`s across layers) or `logical_extra`
-    /// (for future logical-pyramid layers such as `DemMosaic` with `N` geocells).
+    /// (for logical-pyramid layers such as `DemMosaic` with `N` geocells).
     pub(super) fn contribute_appetite(
         &self,
         seen_streams: &mut Vec<(StreamKey, u64)>,
-        _logical_extra: &mut u64,
+        logical_extra: &mut u64,
     ) {
         if !self.is_active() {
             return;
@@ -569,11 +624,16 @@ impl OverlayLayer {
         // For Timeline layers, only count actively rendered epochs (`active` +
         // comparison `ref`) in full appetite so adjacent prefetch streams stay
         // lightly capped and never reduce the active epoch's LOD budget.
+        // For DemMosaic layers, contribute strictly 1 logical pyramid weight
+        // regardless of how many 1°×1° geocells are open.
         match &self.kind {
             LayerKind::Timeline(tl) => {
                 for s in tl.render_streams() {
                     record_stream_appetite(seen_streams, s);
                 }
+            }
+            LayerKind::DemMosaic(dm) => {
+                *logical_extra = logical_extra.saturating_add(dm.logical_appetite_weight_bytes());
             }
             _ => {
                 for s in self.streams() {
@@ -590,12 +650,15 @@ impl OverlayLayer {
             }
             LayerKind::BandMath(bm) => bm.clear_wanted(),
             LayerKind::Timeline(tl) => tl.clear_all_wanted(),
+            LayerKind::DemMosaic(dm) => dm.clear_all_wanted(),
         }
     }
 
     pub(super) fn cancel_timeline_loading(&mut self) {
-        if let LayerKind::Timeline(tl) = &mut self.kind {
-            tl.cancel_all_loading();
+        match &mut self.kind {
+            LayerKind::Timeline(tl) => tl.cancel_all_loading(),
+            LayerKind::DemMosaic(dm) => dm.cancel_all_loading(),
+            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) => {}
         }
     }
 }
@@ -628,7 +691,7 @@ impl OverlayLayer {
     pub(super) fn style(&self) -> &LayerStyle {
         match &self.kind {
             LayerKind::SingleRaster { style, .. } => style,
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => {
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => {
                 panic!("style() called on non-SingleRaster layer")
             }
         }
@@ -637,7 +700,7 @@ impl OverlayLayer {
     pub(super) fn style_mut(&mut self) -> &mut LayerStyle {
         match &mut self.kind {
             LayerKind::SingleRaster { style, .. } => style,
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => {
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => {
                 panic!("style_mut() called on non-SingleRaster layer")
             }
         }
@@ -693,6 +756,7 @@ impl OverlayLayer {
                     }
                 }
             }
+            LayerKind::DemMosaic(_) => {}
         }
     }
 }

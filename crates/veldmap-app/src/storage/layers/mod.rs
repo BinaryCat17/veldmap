@@ -3,6 +3,7 @@
 //! `.veldmap.json` project files.
 
 mod band_math;
+mod dem_mosaic;
 mod remote;
 mod single;
 mod timeline;
@@ -19,6 +20,7 @@ use crate::layers::{OverlayPersistEntry, StacCogAuthMode};
 use super::wire::{SavedCrsOverride, SavedLayerStyle};
 
 pub(crate) use band_math::{SavedBandAssetSource, SavedBandMathEntry};
+pub(crate) use dem_mosaic::SavedDemMosaicEntry;
 pub(crate) use remote::SavedRemoteAssetRef;
 pub(crate) use single::{SavedLocalRasterEntry, SavedRemoteCogEntry};
 pub(crate) use timeline::{SavedTimelineEntry, SavedTimelineEpochSource};
@@ -42,6 +44,7 @@ pub(crate) enum SavedLayerEntry {
     RemoteCog(SavedRemoteCogEntry),
     BandMath(SavedBandMathEntry),
     Timeline(Box<SavedTimelineEntry>),
+    DemMosaic(SavedDemMosaicEntry),
 }
 
 #[derive(Serialize)]
@@ -51,6 +54,7 @@ enum SavedLayerEntryRef<'a> {
     RemoteCog(&'a SavedRemoteCogEntry),
     BandMath(&'a SavedBandMathEntry),
     Timeline(&'a SavedTimelineEntry),
+    DemMosaic(&'a SavedDemMosaicEntry),
 }
 
 #[derive(Deserialize)]
@@ -60,6 +64,7 @@ enum SavedLayerEntryTagged {
     RemoteCog(SavedRemoteCogEntry),
     BandMath(SavedBandMathEntry),
     Timeline(Box<SavedTimelineEntry>),
+    DemMosaic(SavedDemMosaicEntry),
 }
 
 #[derive(Deserialize)]
@@ -76,6 +81,7 @@ impl Serialize for SavedLayerEntry {
             Self::RemoteCog(e) => SavedLayerEntryRef::RemoteCog(e),
             Self::BandMath(e) => SavedLayerEntryRef::BandMath(e),
             Self::Timeline(e) => SavedLayerEntryRef::Timeline(e),
+            Self::DemMosaic(e) => SavedLayerEntryRef::DemMosaic(e),
         };
         tagged.serialize(serializer)
     }
@@ -90,6 +96,7 @@ impl<'de> Deserialize<'de> for SavedLayerEntry {
             SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::RemoteCog(e)) => Self::RemoteCog(e),
             SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::BandMath(e)) => Self::BandMath(e),
             SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::Timeline(e)) => Self::Timeline(e),
+            SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::DemMosaic(e)) => Self::DemMosaic(e),
         })
     }
 }
@@ -165,6 +172,9 @@ impl SavedLayerEntry {
             OverlayPersistEntry::Timeline(entry) => {
                 Self::Timeline(Box::new(SavedTimelineEntry::from_persist(*entry)))
             }
+            OverlayPersistEntry::DemMosaic(entry) => {
+                Self::DemMosaic(SavedDemMosaicEntry::from_persist(entry))
+            }
         }
     }
 
@@ -174,6 +184,7 @@ impl SavedLayerEntry {
             Self::RemoteCog(e) => e.title.clone(),
             Self::BandMath(e) => e.title.clone(),
             Self::Timeline(e) => e.title.clone(),
+            Self::DemMosaic(e) => e.title.clone(),
         }
     }
 
@@ -187,6 +198,7 @@ impl SavedLayerEntry {
                 format!("Band Math ({n} bands{scl_part})")
             }
             Self::Timeline(e) => format!("Timeline ({} epochs)", e.epochs.len()),
+            Self::DemMosaic(e) => format!("Global DEM ({})", e.preset().default_title()),
         }
     }
 
@@ -194,7 +206,7 @@ impl SavedLayerEntry {
     pub(crate) fn crs_override(&self) -> Option<CrsOverride> {
         match self {
             Self::LocalRaster(e) => e.crs_override(),
-            Self::RemoteCog(_) | Self::BandMath(_) | Self::Timeline(_) => None,
+            Self::RemoteCog(_) | Self::BandMath(_) | Self::Timeline(_) | Self::DemMosaic(_) => None,
         }
     }
 
@@ -203,7 +215,7 @@ impl SavedLayerEntry {
         match self {
             Self::LocalRaster(e) => e.style(),
             Self::RemoteCog(e) => e.style(),
-            Self::BandMath(_) | Self::Timeline(_) => None,
+            Self::BandMath(_) | Self::Timeline(_) | Self::DemMosaic(_) => None,
         }
     }
 
@@ -213,6 +225,7 @@ impl SavedLayerEntry {
             Self::RemoteCog(e) => e.sanitize(),
             Self::BandMath(e) => e.sanitize(),
             Self::Timeline(e) => e.sanitize(),
+            Self::DemMosaic(e) => e.sanitize(),
         }
     }
 
@@ -221,7 +234,7 @@ impl SavedLayerEntry {
     pub(super) fn visit_local_paths_mut(&mut self, mut f: impl FnMut(&mut PathBuf)) {
         match self {
             Self::LocalRaster(e) => f(&mut e.path),
-            Self::RemoteCog(_) => {}
+            Self::RemoteCog(_) | Self::DemMosaic(_) => {}
             Self::BandMath(e) => {
                 e.for_each_band_asset_mut(|src| src.visit_local_path_mut(&mut f));
             }
@@ -237,7 +250,7 @@ impl SavedLayerEntry {
         mut map_mode: impl FnMut(&str, StacCogAuthMode) -> StacCogAuthMode,
     ) {
         match self {
-            Self::LocalRaster(_) => {}
+            Self::LocalRaster(_) | Self::DemMosaic(_) => {}
             Self::RemoteCog(e) => {
                 e.remote.map_auth_mode(&mut map_mode);
             }

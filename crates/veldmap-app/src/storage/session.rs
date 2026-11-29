@@ -13,8 +13,9 @@ use veldmap_storage::{
 use crate::{clamp_opacity, clamp_unit_ratio};
 
 pub(crate) use super::layers::{
-    SavedBandAssetSource, SavedBandMathEntry, SavedLayerEntry, SavedLocalRasterEntry,
-    SavedRemoteAssetRef, SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpochSource,
+    SavedBandAssetSource, SavedBandMathEntry, SavedDemMosaicEntry, SavedLayerEntry,
+    SavedLocalRasterEntry, SavedRemoteAssetRef, SavedRemoteCogEntry, SavedTimelineEntry,
+    SavedTimelineEpochSource,
 };
 use super::layers::{default_one_f32, default_true};
 

@@ -255,13 +255,41 @@ fn finite_opt(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite())
 }
 
+/// Convert a vertical unit string (from GeoTIFF `VerticalUnitsGeoKey` `4099`,
+/// `VerticalCSTypeGeoKey` `4096`, `GDAL_METADATA UNITTYPE`, or STAC
+/// `raster:bands[].unit`) into its exact scale factor to metres (`m / unit`).
+///
+/// Returns `None` for empty or unrecognized unit labels (callers fall back to
+/// `1.0`).
+pub fn vertical_unit_to_metres(unit: &str) -> Option<f64> {
+    let norm = unit.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" | "linear_meter" | "linear_metre" => {
+            Some(1.0)
+        }
+        "ft" | "foot" | "feet" | "int ft" | "international foot" | "international feet"
+        | "linear_foot" => Some(0.3048),
+        "us ft"
+        | "us_ft"
+        | "ft_us"
+        | "ftus"
+        | "us survey foot"
+        | "us survey feet"
+        | "linear_foot_us_survey" => Some(1200.0 / 3937.0),
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" | "linear_kilometer" => {
+            Some(1000.0)
+        }
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Some(0.01),
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Some(0.001),
+        _ => None,
+    }
+}
+
 /// Evaluate quantitative elevation, slope (degrees), and downslope compass
 /// aspect (degrees clockwise from geodetic North) at base-image pixel
 /// `(px, py)` from a `3×3` physical elevation neighborhood (`window[dy + 1][dx + 1]`).
 ///
-/// Uses Horn's `3×3` weighted gradient when all 8 outer neighbors are valid,
-/// and falls back cleanly to cardinal central / one-sided differences when any
-/// neighbor is `None` (NoData or raster boundary).
+/// Equivalent to [`sample_terrain_from_3x3_scaled`] with `z_to_metres = 1.0`.
 pub fn sample_terrain_from_3x3(
     frame: &Frame,
     width: u32,
@@ -270,7 +298,37 @@ pub fn sample_terrain_from_3x3(
     py: u32,
     window: [[Option<f64>; 3]; 3],
 ) -> Option<TerrainSample> {
+    sample_terrain_from_3x3_scaled(frame, width, height, px, py, window, 1.0)
+}
+
+/// Evaluate quantitative elevation (in source vertical units), metre-normalized
+/// slope (degrees), and downslope compass aspect (degrees clockwise from
+/// geodetic North) at base-image pixel `(px, py)` from a `3×3` physical
+/// elevation neighborhood (`window[dy + 1][dx + 1]`).
+///
+/// `z_to_metres` converts vertical elevation units into metres before computing
+/// `dz/dx` and `dz/dy` so non-metre DEMs (e.g. `ft NAVD88`, `US ft`) produce
+/// exact physical slopes while keeping [`TerrainSample::elevation_m`] in the
+/// raster's native physical units.
+///
+/// Uses Horn's `3×3` weighted gradient when all 8 outer neighbors are valid,
+/// and falls back cleanly to cardinal central / one-sided differences when any
+/// neighbor is `None` (NoData or raster boundary).
+pub fn sample_terrain_from_3x3_scaled(
+    frame: &Frame,
+    width: u32,
+    height: u32,
+    px: u32,
+    py: u32,
+    window: [[Option<f64>; 3]; 3],
+    z_to_metres: f64,
+) -> Option<TerrainSample> {
     let center = finite_opt(window[1][1])?;
+    let z_scale = if z_to_metres.is_finite() && z_to_metres > 0.0 {
+        z_to_metres
+    } else {
+        1.0
+    };
     let x_px = f64::from(px) + 0.5;
     let y_px = f64::from(py) + 0.5;
 
@@ -324,7 +382,7 @@ pub fn sample_terrain_from_3x3(
         }
     };
 
-    let raw_grad = t_x * dz_dx + t_y * dz_dy;
+    let raw_grad = t_x * (dz_dx * z_scale) + t_y * (dz_dy * z_scale);
     let grad = raw_grad - normal * raw_grad.dot(normal);
     let grad_mag = grad.length();
     if !grad_mag.is_finite() {

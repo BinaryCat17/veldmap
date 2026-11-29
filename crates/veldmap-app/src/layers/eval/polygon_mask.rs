@@ -6,8 +6,12 @@
 //! apply identical pixel-center inclusion and hole-subtraction rules with zero
 //! `export -> analytics` coupling.
 
+use std::collections::HashSet;
+
 use veldmap_core::geo::{Frame, GeoJsonFeatureCollection, GeoJsonGeometry, Polygon, Ring};
 use veldmap_raster::PixelRect;
+
+use super::super::dem_mosaic::GeocellCoord;
 
 /// Maximum angular step (degrees) when densifying polygon edges before
 /// projecting into pixel space so curved projections stay accurate.
@@ -19,6 +23,75 @@ const MAX_EDGE_SUBDIVISIONS: usize = 64;
 #[inline]
 fn unwind_lon_deg(reference: f64, lon: f64) -> f64 {
     reference + ((lon - reference + 180.0).rem_euclid(360.0) - 180.0)
+}
+
+#[inline]
+fn wrap_lon_deg(lon: f64) -> f64 {
+    let w = (lon + 180.0).rem_euclid(360.0) - 180.0;
+    if w == -180.0 && lon > 0.0 { 180.0 } else { w }
+}
+
+/// Enumerate all unique `1°×1°` [`GeocellCoord`]s intersected by `polys`,
+/// unwinding antimeridian-crossing rings cleanly and rejecting sets larger
+/// than `max_cells` with `Err(count)`.
+pub(crate) fn polygons_geocells<'a>(
+    polys: impl Iterator<Item = &'a Polygon>,
+    max_cells: usize,
+) -> Result<Vec<GeocellCoord>, usize> {
+    let mut seen: HashSet<GeocellCoord> = HashSet::new();
+    let mut out: Vec<GeocellCoord> = Vec::new();
+    for poly in polys {
+        let pts = &poly.exterior.points;
+        let Some(first) = pts.iter().copied().find(|p| p.is_finite()) else {
+            continue;
+        };
+        let mut min_lat = first.lat;
+        let mut max_lat = first.lat;
+        let mut cur_lon = first.lon;
+        let mut min_lon = cur_lon;
+        let mut max_lon = cur_lon;
+        for &pt in pts {
+            if !pt.is_finite() {
+                continue;
+            }
+            min_lat = min_lat.min(pt.lat);
+            max_lat = max_lat.max(pt.lat);
+            cur_lon = unwind_lon_deg(cur_lon, pt.lon);
+            min_lon = min_lon.min(cur_lon);
+            max_lon = max_lon.max(cur_lon);
+        }
+        let span = max_lon - min_lon;
+        let (west, east) = if span >= 360.0 - 1e-9 {
+            (-180.0, 180.0)
+        } else {
+            (wrap_lon_deg(min_lon), wrap_lon_deg(max_lon))
+        };
+        let cells = GeocellCoord::geocells_for_bbox(west, min_lat, east, max_lat, max_cells)?;
+        for c in cells {
+            if seen.insert(c) {
+                out.push(c);
+                if out.len() > max_cells {
+                    return Err(out.len());
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Enumerate all unique `1°×1°` [`GeocellCoord`]s intersected by polygon /
+/// multi-polygon features in `collection`.
+pub(crate) fn collection_geocells(
+    collection: &GeoJsonFeatureCollection,
+    max_cells: usize,
+) -> Result<Vec<GeocellCoord>, usize> {
+    let polys = collection.features.iter().flat_map(|f| match &f.geometry {
+        GeoJsonGeometry::Polygon(p) => std::slice::from_ref(p).iter(),
+        GeoJsonGeometry::MultiPolygon(ps) => ps.iter(),
+        _ => [].iter(),
+    });
+    polygons_geocells(polys, max_cells)
 }
 
 /// A closed 2D ring in continuous reference-grid pixel coordinates.

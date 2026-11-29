@@ -94,6 +94,12 @@ pub(super) enum CompositeShaderMode {
     BandMathRgbCrossFade = 5,
     /// Dual-epoch Direct Display RGB cross-fade (`rgba0` vs `rgba1`).
     DirectDisplayCrossFade = 6,
+    /// Single-slot `rgba0` scratch passthrough (alpha blend; used by `DemMosaic`
+    /// Hillshade Normal, Slope, and Aspect).
+    Rgba0Passthrough = 7,
+    /// Single-slot `rgba0` shadow-calibrated linear-light Multiply drape (used
+    /// by `DemMosaic` Hillshade Multiply with `composite_multiply`).
+    Rgba0Multiply = 8,
 }
 
 impl CompositeShaderMode {

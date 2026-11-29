@@ -11,8 +11,8 @@ use veldmap_raster::ExternalBandMeta;
 use crate::band_math::{BandMathFormula, clamp_rgb_gamma};
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::layers::{
-    BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, ReliefStyleSpec,
-    StacCogAuthMode, StretchPreset, TrackKind,
+    BandMathPreset, BandMathStyleSpec, CrsOverride, DemMosaicPreset, LayerStyleSpec,
+    ReliefStyleSpec, StacCogAuthMode, StretchPreset, TrackKind,
 };
 use crate::terrain::{
     ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
@@ -100,6 +100,10 @@ wire_enum!(WireReliefMode <-> ReliefMode {
 wire_enum!(WireReliefBlendMode <-> ReliefBlendMode {
     Normal,
     Multiply,
+});
+
+wire_enum!(WireDemMosaicPreset <-> DemMosaicPreset {
+    CopDemGlo30,
 });
 
 wire_enum!(WireStretchPreset <-> StretchPreset {

@@ -12,6 +12,7 @@ use crate::colormap::ColormapId;
 use super::asset::{LayerOrigin, RasterAsset, StacCogAuthMode};
 use super::band_math::{BandMathPreset, BandMathStyleSpec};
 use super::crs_override::CrsOverride;
+use super::dem_mosaic::DemMosaicPersistEntry;
 use super::layer::{LayerKind, OverlayLayer};
 use super::style::LayerStyleSpec;
 use super::timeline::{TimelineCompareMode, TimelineEpochPersistEntry};
@@ -95,6 +96,7 @@ pub(crate) enum OverlayPersistEntry {
         style: BandMathStyleSpec,
     },
     Timeline(Box<TimelinePersistEntry>),
+    DemMosaic(DemMosaicPersistEntry),
 }
 
 impl OverlayLayer {
@@ -103,7 +105,7 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, style, .. } => {
                 style.saved_style(asset.source().as_ref(), asset.meta().spec)
             }
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) => None,
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => None,
         }
     }
 
@@ -141,6 +143,11 @@ impl OverlayLayer {
             LayerKind::Timeline(tl) => {
                 tl.to_persist_entry(self.name().to_owned(), self.is_visible(), self.opacity())
             }
+            LayerKind::DemMosaic(dm) => OverlayPersistEntry::DemMosaic(dm.to_persist_entry(
+                self.name().to_owned(),
+                self.is_visible(),
+                self.opacity(),
+            )),
         }
     }
 }

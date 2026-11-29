@@ -410,4 +410,29 @@ fn vertical_geokeys_separate_crs_datum_legacy_ellipsoid_and_multi_token_units() 
             .as_deref(),
         Some("% Custom")
     );
+
+    // VerticalCSTypeGeoKey (4096) without VerticalUnitsGeoKey (4099) infers
+    // EPSG-defined units (6360 -> "US ft", 8228 -> "ft", 3855 -> "m").
+    let navd_us_ft = make(
+        vec![1, 1, 0, 2, 1024, 0, 1, 2, 4096, 0, 1, 6360],
+        Vec::new(),
+    );
+    assert_eq!(navd_us_ft.vertical_datum.as_deref(), Some("NAVD88"));
+    assert_eq!(navd_us_ft.vertical_units.as_deref(), Some("US ft"));
+
+    let navd_ft = make(
+        vec![1, 1, 0, 2, 1024, 0, 1, 2, 4096, 0, 1, 8228],
+        Vec::new(),
+    );
+    assert_eq!(navd_ft.vertical_datum.as_deref(), Some("NAVD88"));
+    assert_eq!(navd_ft.vertical_units.as_deref(), Some("ft"));
+
+    // Explicit 4099 overrides 4096's default unit.
+    let explicit_override = make(
+        vec![
+            1, 1, 0, 3, 1024, 0, 1, 2, 4096, 0, 1, 6360, 4099, 0, 1, 9001,
+        ],
+        Vec::new(),
+    );
+    assert_eq!(explicit_override.vertical_units.as_deref(), Some("m"));
 }

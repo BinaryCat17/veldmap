@@ -1,0 +1,160 @@
+//! Global virtual DEM mosaic (`DemMosaicLayer`) open, edit dispatch, visible
+//! geocell synchronization, and asynchronous geocell completion handling for
+//! [`OverlayManager`].
+
+use veldmap_core::tile::BandKey;
+use veldmap_raster::relief_stream_spec_for_band;
+
+use super::super::LayerId;
+use super::super::asset::{GeoBinding, LayerOrigin, RasterAsset};
+use super::super::dem_mosaic::{
+    DemMosaicGeocellComplete, DemMosaicOpenRequest, PendingGeocellLoad,
+};
+use super::super::layer::LayerKind;
+use super::super::remote_opener::{DemMosaicGeocellOpenPayload, DemMosaicGeocellOutcome};
+use super::super::stack::OverlayLayer;
+use super::{DemMosaicEdit, OverlayManager, OverlayMutation, alloc_seq};
+
+impl OverlayManager {
+    /// Create and insert a global `LayerKind::DemMosaic` layer immediately
+    /// (`pin_root = false`, single-logical-pyramid VRAM appetite). Visible
+    /// `1°×1°` geocells stream on demand on the next frame pass.
+    pub(crate) fn open_dem_mosaic(
+        &mut self,
+        request: DemMosaicOpenRequest,
+    ) -> Result<(LayerId, OverlayMutation), String> {
+        let id = LayerId(alloc_seq(&mut self.next_layer_id));
+        let layer = OverlayLayer::from_dem_mosaic(id, request);
+        let mut mutation = OverlayMutation::default();
+        let _ = self.insert_opened_layer(layer, &mut mutation);
+        self.runtime.request_reschedule();
+        Ok((id, mutation))
+    }
+
+    pub(super) fn edit_dem_mosaic_layer(
+        &mut self,
+        id: LayerId,
+        edit: DemMosaicEdit,
+    ) -> OverlayMutation {
+        let changed = self
+            .stack
+            .get_mut(id)
+            .is_some_and(|layer| layer.apply_dem_mosaic_edit(edit));
+        if changed && matches!(edit, DemMosaicEdit::RetryFailed) {
+            self.sync_dem_mosaic_geocells(id);
+            self.runtime.request_reschedule();
+        }
+        OverlayMutation {
+            changed,
+            ..OverlayMutation::default()
+        }
+    }
+
+    /// Reconcile in-flight and pending `1°×1°` geocell opens for `id` against
+    /// its current visible geocell set.
+    pub(super) fn sync_dem_mosaic_geocells(&mut self, id: LayerId) {
+        let mut to_spawn: Vec<PendingGeocellLoad> = Vec::new();
+        let workspace_epoch = self.workspace_epoch;
+        let workspace_cancel = self.workspace_cancel.clone();
+
+        if let Some(layer) = self.stack.get_mut(id) {
+            if !layer.is_visible() {
+                layer.cancel_timeline_loading();
+                return;
+            }
+            if let LayerKind::DemMosaic(dm) = layer.kind_mut() {
+                to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
+                    alloc_seq(&mut self.next_timeline_open_seq)
+                });
+            }
+        }
+
+        for load in to_spawn {
+            let coord = load.coord;
+            let open_seq = load.open_seq;
+            if let Err(err) = self.remote_opener.begin_open_dem_mosaic_geocell(
+                &self.runtime,
+                workspace_epoch,
+                id,
+                load,
+            ) && let Some(layer) = self.stack.get_mut(id)
+                && let LayerKind::DemMosaic(dm) = layer.kind_mut()
+            {
+                let _ = dm.mark_geocell_failed(coord, open_seq, err);
+            }
+        }
+    }
+
+    pub(super) fn handle_dem_mosaic_geocell_result(
+        &mut self,
+        payload: DemMosaicGeocellOpenPayload,
+        mutation: &mut OverlayMutation,
+    ) {
+        let DemMosaicGeocellOpenPayload {
+            layer_id,
+            coord,
+            open_seq,
+            outcome,
+            ..
+        } = payload;
+
+        let still_expected = self.stack.get(layer_id).is_some_and(|layer| {
+            matches!(layer.kind(), LayerKind::DemMosaic(dm) if dm.has_loading_seq(coord, open_seq))
+        });
+        if !still_expected {
+            return;
+        }
+
+        let complete = match outcome {
+            DemMosaicGeocellOutcome::Opened(opened) => {
+                let relaid = alloc_seq(&mut self.next_relaid);
+                let relief_spec = relief_stream_spec_for_band(BandKey::Index(0));
+                match opened.source.pyramid_meta(relief_spec) {
+                    Ok(pyramid_meta) => {
+                        let desc = opened.source.description();
+                        let geo = GeoBinding::new(
+                            opened.frame,
+                            desc.width,
+                            desc.height,
+                            pyramid_meta.max_level(),
+                            None,
+                            relaid,
+                        );
+                        let asset = RasterAsset::new(
+                            coord.short_label(),
+                            LayerOrigin::Remote {
+                                meta: opened.meta,
+                                range: opened.range_source,
+                            },
+                            opened.source,
+                            geo,
+                            pyramid_meta,
+                        );
+                        DemMosaicGeocellComplete::Opened(Box::new(asset))
+                    }
+                    Err(err) => DemMosaicGeocellComplete::Failed(err.to_string()),
+                }
+            }
+            DemMosaicGeocellOutcome::NotFound => DemMosaicGeocellComplete::NotFound,
+            DemMosaicGeocellOutcome::Failed(err) => DemMosaicGeocellComplete::Failed(err),
+        };
+
+        let completed = self.stack.get_mut(layer_id).and_then(|layer| {
+            let LayerKind::DemMosaic(dm) = layer.kind_mut() else {
+                return None;
+            };
+            dm.complete_geocell_open(coord, open_seq, complete)
+        });
+        let Some(completed) = completed else {
+            return;
+        };
+
+        for sk in completed.evicted_streams {
+            self.cancel_stream_if_unused(sk);
+        }
+        mutation.changed = true;
+        mutation.topology_changed = true;
+        self.sync_dem_mosaic_geocells(layer_id);
+        self.runtime.request_reschedule();
+    }
+}

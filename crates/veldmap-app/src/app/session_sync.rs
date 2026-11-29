@@ -13,8 +13,8 @@ use crate::storage::session::{
 
 use super::VeldmapApp;
 use super::restore_requests::{
-    build_local_open_request, build_remote_band_math_request, build_remote_cog_request,
-    build_timeline_open_request,
+    build_dem_mosaic_open_request, build_local_open_request, build_remote_band_math_request,
+    build_remote_cog_request, build_timeline_open_request,
 };
 
 impl VeldmapApp {
@@ -79,6 +79,21 @@ impl VeldmapApp {
                 SavedLayerEntry::Timeline(entry) => {
                     let req = build_timeline_open_request(entry, trust, &stac_settings);
                     match self.scene.open_timeline(req) {
+                        Ok(id) => {
+                            let saved_slot =
+                                self.restore_tracker.record_opened_layer(layer_idx, id);
+                            self.place_restored_layer_in_order(id, saved_slot);
+                        }
+                        Err(err) => {
+                            self.restore_tracker
+                                .record_unavailable_layer(layer_idx, saved, err);
+                        }
+                    }
+                    continue;
+                }
+                SavedLayerEntry::DemMosaic(entry) => {
+                    let req = build_dem_mosaic_open_request(entry);
+                    match self.scene.open_dem_mosaic(req) {
                         Ok(id) => {
                             let saved_slot =
                                 self.restore_tracker.record_opened_layer(layer_idx, id);

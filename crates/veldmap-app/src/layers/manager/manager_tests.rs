@@ -1532,3 +1532,244 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
     pool.shutdown();
     mgr.finish_shutdown();
 }
+
+#[test]
+fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_purges_all_sources() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use veldmap_net::{NetConfig, NetContext};
+
+    use super::super::layer::LayerKind;
+    use super::super::{
+        DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord, LayerSummaryKind, OverlayEdit,
+    };
+
+    let build_geocell = |coord: GeocellCoord, base_elev: f32| -> Vec<u8> {
+        veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
+            coord.lat_deg,
+            coord.lon_deg,
+            17,
+            64,
+            |_lat, _lon| base_elev,
+        )
+        .expect("build tiled cop-dem cog")
+    };
+
+    let c0 = GeocellCoord::new(47, 10).expect("N47E010");
+    let c1 = GeocellCoord::new(47, 11).expect("N47E011");
+    let p0 = DemMosaicPreset::CopDemGlo30.geocell_url("", c0);
+    let p1 = DemMosaicPreset::CopDemGlo30.geocell_url("", c1);
+    let mut files = std::collections::HashMap::new();
+    files.insert(p0, build_geocell(c0, 1500.0));
+    files.insert(p1, build_geocell(c1, 2100.0));
+
+    let not_found_hits = Arc::new(AtomicUsize::new(0));
+    let nf_srv = Arc::clone(&not_found_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let srv = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut req_buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut req_buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/");
+            if path == "/shutdown" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+            if let Some(bytes) = files.get(path) {
+                let total = bytes.len();
+                let mut start = 0usize;
+                let mut end = total.saturating_sub(1);
+                for line in req.lines() {
+                    if let Some(rest) = line
+                        .strip_prefix("Range: bytes=")
+                        .or_else(|| line.strip_prefix("range: bytes="))
+                    {
+                        let parts: Vec<&str> = rest.trim().split('-').collect();
+                        if parts.len() == 2 {
+                            if let Ok(s) = parts[0].parse::<usize>() {
+                                start = s;
+                            }
+                            if let Ok(e) = parts[1].parse::<usize>() {
+                                end = e.min(total.saturating_sub(1));
+                            }
+                        }
+                    }
+                }
+                let slice = &bytes[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"dm-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(slice);
+            } else {
+                nf_srv.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                );
+            }
+        }
+    });
+
+    let budget = MemoryBudget::default();
+    let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
+    let shutdown = CancelToken::new();
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: Some(Arc::clone(&net)),
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    let mut req = DemMosaicOpenRequest::cop_dem_glo30();
+    req.custom_base_url = Some(base_url.clone());
+    let (layer_id, _) = mgr.open_dem_mosaic(req).expect("open dem mosaic");
+
+    // 1 logical pyramid appetite even before geocells open; 0 pinned roots.
+    let initial_appetite = mgr.total_appetite_weight_bytes();
+    assert!(initial_appetite > 0);
+    let mut pinned = Vec::new();
+    mgr.extend_pinned_root_streams(&mut pinned);
+    assert!(pinned.is_empty(), "DemMosaic must have pin_root = false");
+
+    // Camera focused at the 47.5°N, 11.0°E seam (distance ~45 km => viewport_mpp ~100 m < 650 m)
+    // covers both N47E010 & N47E011 (and neighboring 404 ocean/absent cells).
+    let mut gpu_cache = GpuTileCache::new(budget.gpu_tile_cache_bytes);
+    let cam = Camera::at(47.5, 11.0, 45_000.0);
+    let mut carriers = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let total_w = mgr.total_appetite_weight_bytes().max(1);
+        let _ = mgr.build_and_schedule(&mut OverlayFrameCtx {
+            camera: &cam,
+            width_px: 1024,
+            height_px: 1024,
+            gpu_cache: &mut gpu_cache,
+            pending: &pending,
+            total_appetite_weight: total_w,
+            carrier_keys: &mut carriers,
+        });
+        let _ = mgr.poll_io_events();
+        let summaries = mgr.layer_summaries();
+        if let LayerSummaryKind::DemMosaic(ref dm) = summaries[0].kind
+            && dm.open_geocells >= 2
+            && dm.loading_geocells == 0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for geocells: {:?}",
+            summaries[0].kind
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Invariant 1: 0 per-geocell pinned roots even with >= 2 open geocells.
+    pinned.clear();
+    mgr.extend_pinned_root_streams(&mut pinned);
+    assert!(
+        pinned.is_empty(),
+        "DemMosaic must never pin roots in PendingUploads"
+    );
+
+    // Invariant 2: Appetite stays strictly 1 logical pyramid (not multiplied by open geocell count).
+    assert_eq!(mgr.total_appetite_weight_bytes(), initial_appetite);
+
+    // Invariant 3: Every open geocell's HttpRangeSource released its initial head pin (0 bytes).
+    if let LayerKind::DemMosaic(dm) = mgr.stack.layers()[0].kind() {
+        for (_coord, asset) in dm.open_assets_iter() {
+            let range = asset.remote_range().expect("remote geocell range");
+            assert_eq!(
+                range.pinned_head_bytes(),
+                0,
+                "initial head pin must be released immediately after IFD parse"
+            );
+        }
+    } else {
+        panic!("expected DemMosaic layer");
+    }
+
+    // Invariant 4: 404 geocells are negatively cached and NOT re-fetched on subsequent frames.
+    let nf_after_settle = not_found_hits.load(Ordering::Relaxed);
+    let total_w = mgr.total_appetite_weight_bytes().max(1);
+    let _ = mgr.build_and_schedule(&mut OverlayFrameCtx {
+        camera: &cam,
+        width_px: 1024,
+        height_px: 1024,
+        gpu_cache: &mut gpu_cache,
+        pending: &pending,
+        total_appetite_weight: total_w,
+        carrier_keys: &mut carriers,
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = mgr.poll_io_events();
+    assert_eq!(
+        not_found_hits.load(Ordering::Relaxed),
+        nf_after_settle,
+        "404 ocean geocells must be served from negative cache without re-requesting"
+    );
+
+    // Invariant 5: Click-to-Inspect at (47.5, 10.5) returns exact Terrain elevation 1500 m.
+    mgr.start_click_inspect(veldmap_core::geo::GeoPoint::new(47.5, 10.5), None);
+    let inspect_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = mgr.poll_io_events();
+        if let Some(entry) = mgr.click_inspect_entries().first()
+            && entry.readout.value != CursorReadoutValue::Pending
+        {
+            match &entry.readout.value {
+                CursorReadoutValue::Terrain { elevation, .. } => {
+                    assert!((elevation - 1500.0).abs() < 1e-2, "got {elevation}");
+                }
+                other => panic!("expected Terrain click inspect readout, got {other:?}"),
+            }
+            break;
+        }
+        assert!(Instant::now() < inspect_deadline, "click inspect timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Invariant 6: Layer removal purges ALL historically seen geocell SourceIds.
+    let remove_mut = mgr.edit_layer(layer_id, OverlayEdit::Remove);
+    assert!(remove_mut.purge_sources.len() >= 2);
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+
+    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
+        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    let _ = srv.join();
+}

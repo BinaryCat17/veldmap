@@ -6,7 +6,7 @@ use eframe::egui;
 
 use crate::analytics::AnalyticsMode;
 use crate::format;
-use crate::layers::{LayerId, OverlayEdit};
+use crate::layers::{DemMosaicOpenRequest, LayerId, OverlayEdit};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
 use crate::storage::session::SavedCameraPose;
@@ -335,6 +335,26 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
+                StacUiAction::OpenGlobalDemMosaic => {
+                    match self
+                        .scene
+                        .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
+                    {
+                        Ok(_) => {
+                            self.scene.mutate_stac(StacSession::clear_error);
+                            self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.persist_session_snapshot(false, &[]);
+                            self.set_status_notice(
+                                "Added COP-DEM GLO-30 Global DEM. Zoom in to stream 30 m terrain tiles."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            self.scene.mutate_stac(|s| s.set_error(err));
+                        }
+                    }
+                    needs_repaint = true;
+                }
                 StacUiAction::OpenStacSettings => {
                     self.open_settings_tab(SettingsTab::StacCloud);
                     needs_repaint = true;
@@ -621,18 +641,21 @@ impl VeldmapApp {
                     layer_id,
                     vector_layer_id,
                     weighting,
+                    metric,
                 } => {
-                    if let Err(err) =
-                        self.scene
-                            .start_zonal_analytics(layer_id, vector_layer_id, weighting)
-                    {
+                    if let Err(err) = self.scene.start_zonal_analytics(
+                        layer_id,
+                        vector_layer_id,
+                        weighting,
+                        metric,
+                    ) {
                         self.set_status_notice(err);
                     }
                     needs_repaint = true;
                 }
-                AnalyticsUiAction::RunPixel { layer_id } => {
+                AnalyticsUiAction::RunPixel { layer_id, metric } => {
                     if let Some(pt) = self.scene.analytics().picked_point()
-                        && let Err(err) = self.scene.start_pixel_analytics(layer_id, pt)
+                        && let Err(err) = self.scene.start_pixel_analytics(layer_id, pt, metric)
                     {
                         self.set_status_notice(err);
                     }
@@ -705,7 +728,10 @@ impl VeldmapApp {
                         let layers = self.scene.overlays().layer_list_entries();
                         self.panels.analytics.reconcile_layers(&layers);
                         if let Some(layer_id) = self.panels.analytics.selected_layer {
-                            if let Err(err) = self.scene.start_pixel_analytics(layer_id, clicked_pt)
+                            let metric = self.panels.analytics.metric;
+                            if let Err(err) = self
+                                .scene
+                                .start_pixel_analytics(layer_id, clicked_pt, metric)
                             {
                                 self.set_status_notice(err);
                             }

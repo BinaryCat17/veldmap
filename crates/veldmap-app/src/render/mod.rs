@@ -47,11 +47,11 @@ pub use readback::OffscreenReadback;
 pub use scissor::compute_band_math_scissor_rect;
 pub(crate) use scratch::{ScratchDemand, estimate_viewport_target_vram_bytes};
 pub use snapshot::{
-    DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
-    DrawOverlayTrack, DrawScratchBand, DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer,
-    DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, DrawVectorId, DrawVectorLayer,
-    OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, SnapshotBuildParams, TileCarrierPolicy,
-    WarpPatchSet,
+    DrawBandEpoch, DrawBandMathLayer, DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawOverlayContent,
+    DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand, DrawScratchMask,
+    DrawSnapshot, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer,
+    DrawVectorId, DrawVectorLayer, OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams,
+    SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot::{DrawDisplayEpoch, DrawTile};

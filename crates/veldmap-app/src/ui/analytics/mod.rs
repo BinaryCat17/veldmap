@@ -10,8 +10,8 @@ mod charts;
 use eframe::egui;
 
 use crate::analytics::{
-    AnalyticsAoiOption, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
-    WeightMode,
+    AnalyticsAoiOption, AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult,
+    EpochRowStatus, WeightMode,
 };
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry};
@@ -27,6 +27,7 @@ pub(crate) struct AnalyticsPanelState {
     pub(crate) selected_layer: Option<LayerId>,
     pub(crate) selected_vector_id: Option<VectorLayerId>,
     pub(crate) weighting: WeightMode,
+    pub(crate) metric: AnalyticsMetric,
 }
 
 impl AnalyticsPanelState {
@@ -38,6 +39,13 @@ impl AnalyticsPanelState {
             .is_none_or(|id| !layers.iter().any(|l| l.id == id))
         {
             self.selected_layer = layers.last().map(|l| l.id);
+        }
+        let supports_slope = self
+            .selected_layer
+            .and_then(|id| layers.iter().find(|l| l.id == id))
+            .is_some_and(|l| l.supports_slope_metric);
+        if !supports_slope {
+            self.metric = AnalyticsMetric::Default;
         }
     }
 
@@ -76,9 +84,11 @@ pub(crate) enum AnalyticsUiAction {
         layer_id: LayerId,
         vector_layer_id: VectorLayerId,
         weighting: WeightMode,
+        metric: AnalyticsMetric,
     },
     RunPixel {
         layer_id: LayerId,
+        metric: AnalyticsMetric,
     },
     Cancel,
     DrawPolygonAoi,
@@ -186,10 +196,12 @@ fn show_header_controls(
         }
 
         ui.separator();
-        let selected_layer_name = state
+        let selected_layer_entry = state
             .selected_layer
-            .and_then(|id| inputs.layers.iter().find(|l| l.id == id))
-            .map_or("No raster layer", |l| l.name.as_str());
+            .and_then(|id| inputs.layers.iter().find(|l| l.id == id));
+        let selected_layer_name =
+            selected_layer_entry.map_or("No raster layer", |l| l.name.as_str());
+        let supports_slope = selected_layer_entry.is_some_and(|l| l.supports_slope_metric);
         egui::ComboBox::from_id_salt("analytics_layer_combo")
             .selected_text(selected_layer_name)
             .width(170.0)
@@ -198,6 +210,26 @@ fn show_header_controls(
                     ui.selectable_value(&mut state.selected_layer, Some(l.id), &l.name);
                 }
             });
+
+        if supports_slope {
+            egui::ComboBox::from_id_salt("analytics_metric_combo")
+                .selected_text(state.metric.label())
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut state.metric,
+                        AnalyticsMetric::Default,
+                        AnalyticsMetric::Default.label(),
+                    )
+                    .on_hover_text("Native band / elevation values");
+                    ui.selectable_value(
+                        &mut state.metric,
+                        AnalyticsMetric::SlopeDeg,
+                        AnalyticsMetric::SlopeDeg.label(),
+                    )
+                    .on_hover_text("Horn 3×3 terrain slope in degrees (normalised to metres)");
+                });
+        }
 
         if state.mode == AnalyticsMode::ZonalAoi {
             let selected_aoi_label = state
@@ -267,6 +299,7 @@ fn show_header_controls(
                             layer_id,
                             vector_layer_id,
                             weighting: state.weighting,
+                            metric: state.metric,
                         });
                     }
                 }
@@ -278,7 +311,10 @@ fn show_header_controls(
                         .clicked()
                         && let Some(layer_id) = state.selected_layer
                     {
-                        actions.push(AnalyticsUiAction::RunPixel { layer_id });
+                        actions.push(AnalyticsUiAction::RunPixel {
+                            layer_id,
+                            metric: state.metric,
+                        });
                     }
                 }
             }

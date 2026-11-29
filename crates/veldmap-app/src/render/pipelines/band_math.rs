@@ -11,8 +11,8 @@ use super::super::{
 };
 use super::{
     MeshPipelineSpec, SharedLayouts, color_target, create_fullscreen_pipeline,
-    create_mesh_pipeline, pipeline_layout, srgb_target, texture_2d_layout_entry,
-    uniform_buffer_layout, wgsl_module,
+    create_mesh_pipeline, pipeline_layout, relief_multiply_blend_state, srgb_target,
+    texture_2d_layout_entry, uniform_buffer_layout, wgsl_module,
 };
 
 /// Owned Band Math & dual-epoch temporal scratch-clear, single-band/MRT float
@@ -28,11 +28,18 @@ pub(in crate::render) struct BandMathPipelines {
     /// `blend: None` Display pipeline targeting `Rgba8UnormSrgb` scratch slots
     /// for 0%-bleed-through dual-epoch Display RGB cross-fade.
     pub(in crate::render) display_scratch: wgpu::RenderPipeline,
+    /// `blend: None` analytical Relief pipeline targeting `rgba_scratch[0]`
+    /// (`Rgba8UnormSrgb`) for crack-free, double-multiply-free `DemMosaic`
+    /// geocell compositing.
+    pub(in crate::render) relief_scratch: wgpu::RenderPipeline,
     pub(in crate::render) reduce_scratch_layout: wgpu::BindGroupLayout,
     pub(in crate::render) reduce: wgpu::RenderPipeline,
     pub(in crate::render) composite_scratch_layout: wgpu::BindGroupLayout,
     pub(in crate::render) rgba_scratch_layout: wgpu::BindGroupLayout,
     pub(in crate::render) composite: wgpu::RenderPipeline,
+    /// Shadow-calibrated linear-light Multiply variant of [`Self::composite`]
+    /// for draping `DemMosaic` hillshades from `rgba_scratch[0]`.
+    pub(in crate::render) composite_multiply: wgpu::RenderPipeline,
     /// `blend: None` variant of [`Self::composite`] for baking Epoch A's
     /// 3-band RGB composite into `rgba_scratch[0]`.
     pub(in crate::render) composite_rgba_bake: wgpu::RenderPipeline,
@@ -248,15 +255,18 @@ fn create_reduce_pipeline(
     (reduce_scratch_layout, reduce)
 }
 
+struct CompositePipelinesSet {
+    composite_scratch_layout: wgpu::BindGroupLayout,
+    rgba_scratch_layout: wgpu::BindGroupLayout,
+    composite: wgpu::RenderPipeline,
+    composite_multiply: wgpu::RenderPipeline,
+    composite_rgba_bake: wgpu::RenderPipeline,
+}
+
 fn create_band_math_composite_pipelines(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
-) -> (
-    wgpu::BindGroupLayout,
-    wgpu::BindGroupLayout,
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-) {
+) -> CompositePipelinesSet {
     let composite_entries: [wgpu::BindGroupLayoutEntry; 5] = std::array::from_fn(|binding| {
         let sample_type = if binding < 4 {
             wgpu::TextureSampleType::Float { filterable: false }
@@ -303,6 +313,14 @@ fn create_band_math_composite_pipelines(
         "fs_composite",
         &[srgb_target(wgpu::BlendState::ALPHA_BLENDING)],
     );
+    let composite_multiply = create_fullscreen_pipeline(
+        device,
+        "band-math fullscreen composite multiply pipeline (depth-less)",
+        &composite_pipeline_layout,
+        &composite_shader,
+        "fs_composite",
+        &[srgb_target(relief_multiply_blend_state())],
+    );
     let composite_rgba_bake = create_fullscreen_pipeline(
         device,
         "band-math fullscreen RGB scratch bake pipeline (blend: None)",
@@ -311,12 +329,13 @@ fn create_band_math_composite_pipelines(
         "fs_composite",
         &[color_target(wgpu::TextureFormat::Rgba8UnormSrgb, None)],
     );
-    (
+    CompositePipelinesSet {
         composite_scratch_layout,
         rgba_scratch_layout,
         composite,
+        composite_multiply,
         composite_rgba_bake,
-    )
+    }
 }
 
 pub(super) fn create_band_math_pipelines(
@@ -324,6 +343,7 @@ pub(super) fn create_band_math_pipelines(
     layouts: &SharedLayouts,
     tile_bind_groups: &TileBindGroupCache,
     display_scratch: wgpu::RenderPipeline,
+    relief_scratch: wgpu::RenderPipeline,
 ) -> BandMathPipelines {
     let r32f_target = color_target(wgpu::TextureFormat::R32Float, None);
     let (clear_layout, clear) = create_nan_clear_pipelines(device, &r32f_target);
@@ -331,8 +351,7 @@ pub(super) fn create_band_math_pipelines(
         create_scratch_band_pipelines(device, layouts, tile_bind_groups, &r32f_target);
     let mask_u8 = create_mask_pipeline(device, layouts, tile_bind_groups);
     let (reduce_scratch_layout, reduce) = create_reduce_pipeline(device, layouts, &r32f_target);
-    let (composite_scratch_layout, rgba_scratch_layout, composite, composite_rgba_bake) =
-        create_band_math_composite_pipelines(device, layouts);
+    let comp = create_band_math_composite_pipelines(device, layouts);
 
     BandMathPipelines {
         clear_layout,
@@ -341,11 +360,13 @@ pub(super) fn create_band_math_pipelines(
         band_mrt,
         mask_u8,
         display_scratch,
+        relief_scratch,
         reduce_scratch_layout,
         reduce,
-        composite_scratch_layout,
-        rgba_scratch_layout,
-        composite,
-        composite_rgba_bake,
+        composite_scratch_layout: comp.composite_scratch_layout,
+        rgba_scratch_layout: comp.rgba_scratch_layout,
+        composite: comp.composite,
+        composite_multiply: comp.composite_multiply,
+        composite_rgba_bake: comp.composite_rgba_bake,
     }
 }

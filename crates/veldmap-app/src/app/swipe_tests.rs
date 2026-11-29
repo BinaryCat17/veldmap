@@ -5,6 +5,7 @@ fn test_layer(raw_id: u64, visible: bool) -> LayerListEntry {
         id: LayerId::from_raw_for_test(raw_id),
         name: format!("Layer {raw_id}"),
         visible,
+        supports_slope_metric: false,
     }
 }
 

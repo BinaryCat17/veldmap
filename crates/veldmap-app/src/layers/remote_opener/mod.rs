@@ -7,6 +7,7 @@
 //! execute on `fast_pool` so slow remote HTTP never stalls local SSD work.
 
 mod band_set;
+mod dem_mosaic;
 mod single;
 mod timeline;
 
@@ -33,6 +34,7 @@ use self::band_set::{
     BandSetCollector, BandSetOpenSpec, BandSetOutcome, ValidatedBandAsset, ValidatedBandSet,
     validate_band_set_inputs,
 };
+pub(super) use self::dem_mosaic::{DemMosaicGeocellOpenPayload, DemMosaicGeocellOutcome};
 pub(super) use self::single::{
     RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
     fetch_refreshed_range_source, open_range_with_optional_refresh,
@@ -115,11 +117,13 @@ pub(super) struct TimelineEpochOpenPayload {
     pub(super) outcome: Result<TimelineEpochOpenedData, String>,
 }
 
-/// Completed outcome of a background remote COG, Band Math, or Timeline epoch open.
+/// Completed outcome of a background remote COG, Band Math, Timeline epoch, or
+/// `DemMosaic` geocell open.
 pub(super) enum RemoteOpenResult {
     Single(RemoteSingleOpenPayload),
     BandMath(RemoteBandMathOpenPayload),
     TimelineEpoch(TimelineEpochOpenPayload),
+    DemMosaicGeocell(DemMosaicGeocellOpenPayload),
 }
 
 /// Manages non-blocking remote COG, multi-asset Band Math, and `Timeline` epoch

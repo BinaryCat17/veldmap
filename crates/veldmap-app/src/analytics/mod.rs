@@ -31,8 +31,8 @@ pub(crate) use csv::{export_pixel_series_csv, export_zonal_series_csv};
 #[cfg(test)]
 pub(crate) use engine::{run_pixel_series_job, run_zonal_series_job};
 pub(crate) use types::{
-    AnalyticsAoiOption, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
-    PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
+    AnalyticsAoiOption, AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult,
+    EpochRowStatus, PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
 };
 
 const ANALYTICS_HIGHLIGHT_FILL: [f32; 4] = [0.18, 0.85, 0.98, 0.28];
@@ -52,6 +52,7 @@ enum AnalyticsCmd {
         job_id: u64,
         target: Box<AnalyticsLayerTarget>,
         point: GeoPoint,
+        metric: AnalyticsMetric,
         cancel: CancelToken,
     },
     ZonalSeries {
@@ -60,6 +61,7 @@ enum AnalyticsCmd {
         aoi_name: String,
         collection: Arc<GeoJsonFeatureCollection>,
         weighting: WeightMode,
+        metric: AnalyticsMetric,
         cancel: CancelToken,
     },
 }
@@ -111,17 +113,23 @@ impl AnalyticsController {
                         job_id,
                         target,
                         point,
+                        metric,
                         cancel,
                     } => {
                         if cancel.is_cancelled() {
                             continue;
                         }
-                        let res =
-                            engine::run_pixel_series_job(&target, point, &cancel, |progress| {
+                        let res = engine::run_pixel_series_job(
+                            &target,
+                            point,
+                            metric,
+                            &cancel,
+                            |progress| {
                                 let _ = tx.send(AnalyticsEvent::Progress { job_id, progress });
                                 (wake_prog)();
-                            })
-                            .map(AnalyticsResult::Pixel);
+                            },
+                        )
+                        .map(AnalyticsResult::Pixel);
                         let _ = tx.send(AnalyticsEvent::Finished {
                             job_id,
                             outcome: res,
@@ -134,6 +142,7 @@ impl AnalyticsController {
                         aoi_name,
                         collection,
                         weighting,
+                        metric,
                         cancel,
                     } => {
                         if cancel.is_cancelled() {
@@ -144,6 +153,7 @@ impl AnalyticsController {
                             &aoi_name,
                             &collection,
                             weighting,
+                            metric,
                             &cancel,
                             |progress| {
                                 let _ = tx.send(AnalyticsEvent::Progress { job_id, progress });
@@ -327,7 +337,12 @@ impl AnalyticsController {
     }
 
     /// Queue a 1D pixel time-series scan at `point`.
-    pub(crate) fn start_pixel_series(&mut self, target: AnalyticsLayerTarget, point: GeoPoint) {
+    pub(crate) fn start_pixel_series(
+        &mut self,
+        target: AnalyticsLayerTarget,
+        point: GeoPoint,
+        metric: AnalyticsMetric,
+    ) {
         let (job_id, cancel) =
             self.prepare_job(target.layer_id, None, &target.layer_name, Some(point));
         self.rebuild_highlight_geometry();
@@ -335,6 +350,7 @@ impl AnalyticsController {
             job_id,
             target: Box::new(target),
             point,
+            metric,
             cancel,
         }) {
             self.active_job_id = None;
@@ -352,6 +368,7 @@ impl AnalyticsController {
         aoi_name: String,
         collection: Arc<GeoJsonFeatureCollection>,
         weighting: WeightMode,
+        metric: AnalyticsMetric,
     ) {
         let (job_id, cancel) = self.prepare_job(
             target.layer_id,
@@ -366,6 +383,7 @@ impl AnalyticsController {
             aoi_name,
             collection,
             weighting,
+            metric,
             cancel,
         }) {
             self.active_job_id = None;

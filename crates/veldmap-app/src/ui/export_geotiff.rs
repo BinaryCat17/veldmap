@@ -308,6 +308,8 @@ pub(crate) fn show_export_geotiff_modal(
                                     preview.output_height,
                                     format_bytes_human(preview.estimated_uncompressed_bytes)
                                 ));
+                            } else if preview.deferred_dimensions {
+                                ui.weak("Determined on stream");
                             } else {
                                 ui.weak("—");
                             }

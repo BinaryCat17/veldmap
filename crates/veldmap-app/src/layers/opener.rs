@@ -168,7 +168,7 @@ pub(super) fn open_remote_cog_source(
     cancel: &CancelToken,
 ) -> Result<(Arc<dyn RasterSource>, Frame), OpenRasterError> {
     let fingerprint = range_source.fingerprint();
-    let byte_source: Arc<dyn ByteSource> = Arc::new(range_source);
+    let byte_source: Arc<dyn ByteSource> = Arc::new(range_source.clone());
     let OpenedRaster { source, .. } = open_raster_with_options(
         byte_source,
         fingerprint,
@@ -190,5 +190,9 @@ pub(super) fn open_remote_cog_source(
     })?;
     let frame = frame_from_description_with_override(source.description(), None)
         .map_err(|e| OpenRasterError::other(format!("remote COG georeference error: {e}")))?;
+    // Migrate complete 64 KiB head blocks (plus any exact EOF final block)
+    // into `RangeBlockPool` and drop the per-source head pin strictly after
+    // open completes and before any concurrent tile prefetch begins.
+    range_source.release_head_pin();
     Ok((source, frame))
 }

@@ -359,6 +359,8 @@ pub fn write_tiled_scl_u8_geotiff(
         .map_err(tiff_io_err)?;
     dir.write_tag(Tag::SamplesPerPixel, 1u16)
         .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::PlanarConfiguration, 1u16)
+        .map_err(tiff_io_err)?;
     dir.write_tag(Tag::TileWidth, tile).map_err(tiff_io_err)?;
     dir.write_tag(Tag::TileLength, tile).map_err(tiff_io_err)?;
 
@@ -393,4 +395,96 @@ pub fn write_tiled_scl_u8_geotiff(
     dir.write_tag(Tag::Unknown(42113), "0")
         .map_err(tiff_io_err)?;
     dir.finish().map_err(tiff_io_err)
+}
+
+/// Build an in-memory tiled `F32` `EPSG:4326` `PixelIsPoint` `1°×1°` COP-DEM
+/// style COG (`size × size` pixels with `tile × tile` tiles, `step = 1.0 / (size - 1)`
+/// so pixel `0` lies on `lon_deg` / `lat_deg + 1` and pixel `size - 1` lies on
+/// `lon_deg + 1` / `lat_deg`, matching COP-DEM GLO-30's `±0.5 px` overlap).
+pub fn build_tiled_f32_epsg4326_point_cog_bytes(
+    lat_deg: i16,
+    lon_deg: i16,
+    size: u32,
+    tile: u32,
+    elev_fn: impl Fn(f64, f64) -> f32,
+) -> io::Result<Vec<u8>> {
+    let mut cursor = io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut cursor).map_err(tiff_io_err)?;
+    let mut dir = enc.image_directory().map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageWidth, size).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ImageLength, size).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::BitsPerSample, 32u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::SampleFormat, 3u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::Compression, 1u16).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::PhotometricInterpretation, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::SamplesPerPixel, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::PlanarConfiguration, 1u16)
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileWidth, tile).map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileLength, tile).map_err(tiff_io_err)?;
+
+    let step = 1.0 / f64::from(size.saturating_sub(1).max(1));
+    let cols = size.div_ceil(tile);
+    let rows = size.div_ceil(tile);
+    let mut offsets = Vec::with_capacity((cols * rows) as usize);
+    let mut counts = Vec::with_capacity((cols * rows) as usize);
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let mut buf = Vec::with_capacity((tile as usize) * (tile as usize) * 4);
+            for ly in 0..tile {
+                let py = ty * tile + ly;
+                let lat = f64::from(lat_deg + 1) - f64::from(py) * step;
+                for lx in 0..tile {
+                    let px = tx * tile + lx;
+                    let lon = f64::from(lon_deg) + f64::from(px) * step;
+                    let v = if px < size && py < size {
+                        elev_fn(lat, lon)
+                    } else {
+                        f32::NAN
+                    };
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let off = dir.write_data(&buf[..]).map_err(tiff_io_err)?;
+            offsets.push(off as u32);
+            counts.push(buf.len() as u32);
+        }
+    }
+    dir.write_tag(Tag::TileOffsets, &offsets[..])
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::TileByteCounts, &counts[..])
+        .map_err(tiff_io_err)?;
+
+    // PixelIsPoint tie-point: pixel (0, 0) center sits at (lon_deg, lat_deg + 1).
+    let scale: [f64; 3] = [step, step, 0.0];
+    let tie: [f64; 6] = [
+        0.0,
+        0.0,
+        0.0,
+        f64::from(lon_deg),
+        f64::from(lat_deg + 1),
+        0.0,
+    ];
+    dir.write_tag(Tag::Unknown(33550), &scale[..])
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::Unknown(33922), &tie[..])
+        .map_err(tiff_io_err)?;
+    // GeoKeyDirectory: GTModelType=Geographic(2), GTRasterType=PixelIsPoint(2),
+    // GeographicType=EPSG:4326, VerticalCSType=EGM2008(3855), VerticalUnits=metre(9001).
+    let geo_keys: [u16; 24] = [
+        1, 1, 0, 5, // header: version 1.1.0, 5 keys
+        1024, 0, 1, 2, // GTModelTypeGeoKey = ModelTypeGeographic
+        1025, 0, 1, 2, // GTRasterTypeGeoKey = RasterPixelIsPoint
+        2048, 0, 1, 4326, // GeographicTypeGeoKey = WGS84
+        4096, 0, 1, 3855, // VerticalCSTypeGeoKey = EGM2008 height
+        4099, 0, 1, 9001, // VerticalUnitsGeoKey = Linear_Meter
+    ];
+    dir.write_tag(Tag::Unknown(34735), &geo_keys[..])
+        .map_err(tiff_io_err)?;
+    dir.finish().map_err(tiff_io_err)?;
+    Ok(cursor.into_inner())
 }

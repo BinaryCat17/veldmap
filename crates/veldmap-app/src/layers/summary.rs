@@ -16,6 +16,7 @@ use crate::terrain::{ReliefBlendMode, ReliefMode};
 use super::LayerId;
 use super::asset::{RasterAsset, is_non_identity_affine};
 use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary};
+use super::dem_mosaic::{DemMosaicLayerData, DemMosaicSummary};
 use super::layer::{LayerKind, OverlayLayer};
 use super::style::{LayerBandOption, LayerStyle, StretchPreset, TrackKind, format_band_label};
 use super::timeline::{
@@ -102,6 +103,7 @@ pub(crate) enum LayerSummaryKind {
     SingleRaster(SingleRasterSummary),
     BandMath(BandMathSummary),
     Timeline(Box<TimelineSummary>),
+    DemMosaic(Box<DemMosaicSummary>),
 }
 
 /// Read-only summary of an overlay layer rendered in the Layer List UI.
@@ -131,7 +133,9 @@ impl LayerSummary {
     pub(crate) fn is_reloading(&self) -> bool {
         match &self.kind {
             LayerSummaryKind::SingleRaster(s) => s.reloading,
-            LayerSummaryKind::BandMath(_) | LayerSummaryKind::Timeline(_) => false,
+            LayerSummaryKind::BandMath(_)
+            | LayerSummaryKind::Timeline(_)
+            | LayerSummaryKind::DemMosaic(_) => false,
         }
     }
 
@@ -140,6 +144,7 @@ impl LayerSummary {
             LayerSummaryKind::SingleRaster(s) => Some((s.width, s.height)),
             LayerSummaryKind::BandMath(bm) => Some((bm.width, bm.height)),
             LayerSummaryKind::Timeline(tl) => tl.width.zip(tl.height),
+            LayerSummaryKind::DemMosaic(_) => None,
         }
     }
 }
@@ -418,6 +423,30 @@ fn timeline_summary_fields(layer: &OverlayLayer, tl: &TimelineLayerData) -> Laye
     }
 }
 
+fn dem_mosaic_summary_fields(
+    layer: &OverlayLayer,
+    dm: &DemMosaicLayerData,
+) -> LayerKindSummaryFields {
+    let summary = dm.to_summary();
+    let sample_info = format!(
+        "Global 1°×1° DEM Mosaic · {} · {}/{} open",
+        dm.vertical_label(),
+        summary.open_geocells,
+        summary.max_open_geocells
+    );
+    LayerKindSummaryFields {
+        is_remote: layer.is_remote(),
+        remote_url: layer.remote_url().map(str::to_owned),
+        source_pixel_size_m: dm.source_pixel_size_m(),
+        footprint: dm.footprint(),
+        crs_label: "EPSG:4326 (WGS84 / EGM2008)".to_owned(),
+        datum_warning: None,
+        sample_info,
+        detail_limit_level: 0,
+        kind: LayerSummaryKind::DemMosaic(Box::new(summary)),
+    }
+}
+
 fn single_colorbar_info(
     title: String,
     asset: &RasterAsset,
@@ -516,6 +545,18 @@ impl OverlayLayer {
                 }
                 TimelineCompareMode::CrossFade { .. } => None,
             },
+            LayerKind::DemMosaic(dm) => {
+                let r = dm.style();
+                (r.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
+                    title: format!("{} · Slope", self.name()),
+                    units: Some("°".to_owned()),
+                    min: 0.0,
+                    max: f64::from(r.slope_max_deg()),
+                    log10_db: false,
+                    colormap: r.colormap(),
+                    invert_colormap: r.invert_colormap(),
+                })
+            }
         }
     }
 
@@ -533,6 +574,7 @@ impl OverlayLayer {
             }
             LayerKind::BandMath(bm) => band_math_summary_fields(self, bm),
             LayerKind::Timeline(tl) => timeline_summary_fields(self, tl),
+            LayerKind::DemMosaic(dm) => dem_mosaic_summary_fields(self, dm),
         };
 
         LayerSummary {

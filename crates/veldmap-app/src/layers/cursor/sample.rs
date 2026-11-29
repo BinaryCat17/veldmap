@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3};
+use veldmap_core::tile::{
+    NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3_scaled,
+};
 use veldmap_net::HttpRangeSource;
 use veldmap_raster::{
     BandSample, ChunkCachePolicy, DecodeJob, DecodeJobKey, PixelRect, RasterSource,
@@ -113,6 +115,13 @@ pub(super) enum LayerProbeJob {
         width: u32,
         height: u32,
         vertical_label: Option<String>,
+        z_to_metres: f64,
+    },
+    DemMosaicUnopened {
+        url: String,
+        lat_deg: f64,
+        lon_deg: f64,
+        vertical_label: Option<String>,
     },
     BandMath {
         formula: BandMathFormula,
@@ -197,7 +206,7 @@ pub(super) fn build_layer_probe_job(
     resolved: &ResolvedProbe<'_>,
     capture_remote_refresh: bool,
 ) -> (LayerProbeJob, bool) {
-    match resolved.kind {
+    match &resolved.kind {
         ResolvedProbeTarget::Single { asset, style } => {
             let input = ProbeBandInput::from_asset(
                 asset,
@@ -215,6 +224,7 @@ pub(super) fn build_layer_probe_job(
                         width: desc.width,
                         height: desc.height,
                         vertical_label: asset.vertical_label(),
+                        z_to_metres: asset.vertical_to_metres(),
                     },
                     is_remote,
                 )
@@ -259,8 +269,8 @@ pub(super) fn build_layer_probe_job(
             (
                 LayerProbeJob::TemporalDiff {
                     formula_label,
-                    label_a: label_a.to_owned(),
-                    label_b: label_b.to_owned(),
+                    label_a: (*label_a).to_owned(),
+                    label_b: (*label_b).to_owned(),
                     epoch_a: Box::new(make_diff_epoch(
                         content_a,
                         resolved.target,
@@ -275,6 +285,44 @@ pub(super) fn build_layer_probe_job(
                 any_remote,
             )
         }
+        ResolvedProbeTarget::DemMosaicOpen {
+            asset,
+            vertical_label,
+        } => {
+            let input = ProbeBandInput::from_asset(
+                asset,
+                Some(resolved.target.pixel),
+                false,
+                capture_remote_refresh,
+            );
+            let desc = asset.source().description();
+            (
+                LayerProbeJob::Terrain {
+                    input,
+                    frame: Arc::clone(asset.geo().frame()),
+                    width: desc.width,
+                    height: desc.height,
+                    vertical_label: asset
+                        .vertical_label()
+                        .or_else(|| Some((*vertical_label).to_owned())),
+                    z_to_metres: asset.vertical_to_metres(),
+                },
+                true,
+            )
+        }
+        ResolvedProbeTarget::DemMosaicUnopened {
+            url,
+            vertical_label,
+            ..
+        } => (
+            LayerProbeJob::DemMosaicUnopened {
+                url: url.clone(),
+                lat_deg: resolved.target.lat_deg,
+                lon_deg: resolved.target.lon_deg,
+                vertical_label: Some((*vertical_label).to_owned()),
+            },
+            true,
+        ),
     }
 }
 
@@ -368,6 +416,15 @@ pub(super) trait ProbeSampler {
         width: u32,
         height: u32,
     ) -> ProbeStep<TerrainWindowOutcome>;
+    fn probe_unopened_dem_geocell(
+        &mut self,
+        _url: &str,
+        _lat_deg: f64,
+        _lon_deg: f64,
+        _vertical_label: Option<String>,
+    ) -> ProbeStep<CursorReadoutValue> {
+        ProbeStep::Ok(CursorReadoutValue::Unavailable)
+    }
 }
 
 /// Return `true` when `SharedChunkCache` (`f32` scientific / `u8|u16`
@@ -571,6 +628,7 @@ pub(super) fn eval_layer_probe_job(
             width,
             height,
             vertical_label,
+            z_to_metres,
         } => {
             let Some((px, py)) = input.pixel else {
                 return Some(CursorReadoutValue::Nodata);
@@ -589,7 +647,8 @@ pub(super) fn eval_layer_probe_job(
                         has_unavailable,
                     }) => (window, has_unavailable),
                 };
-            let Some(sample) = sample_terrain_from_3x3(&frame, width, height, px, py, window)
+            let Some(sample) =
+                sample_terrain_from_3x3_scaled(&frame, width, height, px, py, window, z_to_metres)
             else {
                 return Some(CursorReadoutValue::Nodata);
             };
@@ -601,6 +660,15 @@ pub(super) fn eval_layer_probe_job(
                 has_unavailable,
             })
         }
+        LayerProbeJob::DemMosaicUnopened {
+            url,
+            lat_deg,
+            lon_deg,
+            vertical_label,
+        } => match sampler.probe_unopened_dem_geocell(&url, lat_deg, lon_deg, vertical_label) {
+            ProbeStep::Cancelled => None,
+            ProbeStep::Ok(val) => Some(val),
+        },
         LayerProbeJob::BandMath {
             formula,
             formula_label,
@@ -748,15 +816,17 @@ pub(super) fn build_probe_job(
     cancel: CancelToken,
     rt: Arc<OverlayRuntime>,
     probe_guard: CursorProbeGuard,
-) -> (DecodeJob, bool) {
-    let (layer_job, is_remote) = build_layer_probe_job(resolved, false);
-    let (ref_asset, queued_bytes) = match resolved.kind {
-        ResolvedProbeTarget::Single { asset, .. } => (asset, 4096),
+) -> Option<(DecodeJob, bool)> {
+    let (ref_asset, queued_bytes) = match &resolved.kind {
+        ResolvedProbeTarget::Single { asset, .. }
+        | ResolvedProbeTarget::DemMosaicOpen { asset, .. } => (*asset, 4096),
         ResolvedProbeTarget::BandMath(bm) => (bm.reference_asset(), 8192),
         ResolvedProbeTarget::TemporalDiff { content_b, .. } => {
             (content_b.reference_asset(), 12_288)
         }
+        ResolvedProbeTarget::DemMosaicUnopened { .. } => return None,
     };
+    let (layer_job, is_remote) = build_layer_probe_job(resolved, false);
     let ref_spec = ref_asset.meta().spec;
     let job_cancel = cancel.clone();
     let job = DecodeJob {
@@ -782,5 +852,5 @@ pub(super) fn build_probe_job(
             }
         }),
     };
-    (job, is_remote)
+    Some((job, is_remote))
 }

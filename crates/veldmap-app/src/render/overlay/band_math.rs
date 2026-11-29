@@ -175,9 +175,12 @@ pub(super) struct CompositeDrawSpec {
     pub(super) scissor: Option<[u32; 4]>,
     pub(super) composite_offset: Option<u32>,
     /// Scientific colormap LUT bound on `@group(2)`, or `None` to bind the
-    /// immutable dummy palette LUT for RGB-only cross-fade modes.
+    /// immutable dummy palette LUT for RGB-only cross-fade / DEM mosaic modes.
     pub(super) colormap: Option<ColormapId>,
     pub(super) use_rgba_scratch: bool,
+    /// When `true`, composite using shadow-calibrated linear-light Multiply
+    /// (`composite_multiply`) instead of standard alpha blending (`composite`).
+    pub(super) multiply_blend: bool,
     pub(super) viewport: [u32; 2],
 }
 
@@ -243,10 +246,15 @@ pub(super) fn record_composite_draw<'a>(
         ctx.scratch.dummy_rgba_bind_group()
     };
 
+    let pipeline = if spec.multiply_blend {
+        &ctx.pipelines.composite_multiply
+    } else {
+        &ctx.pipelines.composite
+    };
     record_composite_fullscreen_draw(
         pass,
         CompositeFullscreenDraw {
-            pipeline: &ctx.pipelines.composite,
+            pipeline,
             scissor,
             scratch_bg,
             arena: ctx.arena,

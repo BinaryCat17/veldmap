@@ -8,6 +8,7 @@ mod asset;
 mod band_math;
 mod crs_override;
 mod cursor;
+mod dem_mosaic;
 mod disk_cache;
 pub(crate) mod eval;
 mod frame;
@@ -39,8 +40,13 @@ pub(crate) use crs_override::CrsOverride;
 pub(crate) use cursor::{
     ClickInspectLayerEntry, CursorReadout, CursorReadoutValue, DiffEpochSample,
 };
+#[cfg(test)]
+pub(crate) use dem_mosaic::DemMosaicSummary;
+pub(crate) use dem_mosaic::{
+    DemMosaicOpenRequest, DemMosaicPersistEntry, DemMosaicPreset, GeocellCoord,
+};
 pub(crate) use manager::{
-    BandMathEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
+    BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
 pub(crate) use persist::{
@@ -68,6 +74,9 @@ pub(crate) struct LayerListEntry {
     pub(crate) id: LayerId,
     pub(crate) name: String,
     pub(crate) visible: bool,
+    /// True when this layer supports terrain slope (°) analytics (single-band
+    /// numeric rasters / DEMs and global `DemMosaic` layers).
+    pub(crate) supports_slope_metric: bool,
 }
 
 /// Unique identifier for a loaded overlay layer in [`stack::LayerStack`].

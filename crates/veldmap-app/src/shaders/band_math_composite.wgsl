@@ -12,7 +12,9 @@ struct BandMathCompositeUniform {
     opacity: f32,
     /// 0 = (A-B)/(A+B), 1 = A-B, 2 = A/B, 3 = 3-band RGB, 4 = 1-band passthrough,
     /// 5 = BandMath RGB cross-fade (rgba0 vs live band0..2 + mask),
-    /// 6 = Direct Display RGB cross-fade (rgba0 vs rgba1).
+    /// 6 = Direct Display RGB cross-fade (rgba0 vs rgba1),
+    /// 7 = RGBA0 scratch passthrough (alpha blend),
+    /// 8 = RGBA0 scratch shadow-calibrated Multiply drape (`composite_multiply`).
     mode: u32,
     stretch_min: f32,
     stretch_inv_range: f32,
@@ -111,10 +113,25 @@ fn fs_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32
         discard;
     }
 
+    // Shadow-calibrated linear-light Multiply drape from `rgba0_tex` (`blend: None`
+    // DEM mosaic relief scratch): hardware blend `src = Dst, dst = OneMinusSrcAlpha`
+    // computes `dst * mix(1.0, c0.rgb, alpha)` with zero seam double-darkening.
+    if params.mode == COMPOSITE_MODE_RGBA0_MULTIPLY {
+        let c0 = load_rgba_safe(rgba0_tex, px);
+        let alpha = c0.a * opacity;
+        if alpha <= 0.001 {
+            discard;
+        }
+        let premul = c0.rgb * alpha;
+        return vec4<f32>(premul, alpha);
+    }
+
     var out_color: vec4<f32>;
 
-    // Direct Display dual-epoch RGB cross-fade (`rgba0_tex` vs `rgba1_tex`).
-    if params.mode == COMPOSITE_MODE_DIRECT_DISPLAY_CROSS_FADE {
+    if params.mode == COMPOSITE_MODE_RGBA0_PASSTHROUGH {
+        out_color = load_rgba_safe(rgba0_tex, px);
+    } else if params.mode == COMPOSITE_MODE_DIRECT_DISPLAY_CROSS_FADE {
+        // Direct Display dual-epoch RGB cross-fade (`rgba0_tex` vs `rgba1_tex`).
         let c0 = load_rgba_safe(rgba0_tex, px);
         let c1 = load_rgba_safe(rgba1_tex, px);
         out_color = cross_fade_straight(c0, c1, params.rgb_inv_range.w);

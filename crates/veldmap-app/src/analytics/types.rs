@@ -21,6 +21,26 @@ pub(crate) enum AnalyticsMode {
     ZonalAoi,
 }
 
+/// Quantitative metric evaluated during analytics scans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AnalyticsMetric {
+    /// Native band or Band Math formula value (e.g. Elevation, NDVI, reflectance).
+    #[default]
+    Default,
+    /// Horn 3×3 terrain slope in degrees (`0°–90°`), normalized to metres via
+    /// vertical-unit metadata (`4099`/`4096`/`GDAL_METADATA UNITTYPE`/STAC `unit`).
+    SlopeDeg,
+}
+
+impl AnalyticsMetric {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Value / Elevation",
+            Self::SlopeDeg => "Slope (°)",
+        }
+    }
+}
+
 /// Spatial pixel weighting mode for zonal statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WeightMode {

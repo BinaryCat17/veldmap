@@ -3,7 +3,7 @@
 use eframe::egui;
 
 use crate::format;
-use crate::layers::{LayerSummary, LayerSummaryKind, OverlayEdit};
+use crate::layers::{DemMosaicEdit, LayerSummary, LayerSummaryKind, OverlayEdit};
 use crate::ui::widgets::{paint_loading_shimmer, show_opacity_slider};
 use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
@@ -11,7 +11,7 @@ use super::LayerUiAction;
 use super::band_math_card::show_band_math_controls;
 use super::style_controls::{
     show_categorical_controls, show_nodata_override_controls, show_relief_controls,
-    show_scientific_controls,
+    show_relief_controls_with, show_scientific_controls,
 };
 use super::timeline_card::show_timeline_controls;
 
@@ -111,6 +111,51 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
         LayerSummaryKind::Timeline(tl) => {
             show_timeline_controls(ui, layer.id, tl, actions);
         }
+        LayerSummaryKind::DemMosaic(dm) => {
+            if dm.too_coarse {
+                ui.colored_label(
+                    WARN_TEXT_COLOR,
+                    egui::RichText::new("Zoom in to load 30 m COP-DEM tiles").small(),
+                );
+            } else {
+                let mut parts = vec![format!(
+                    "{} visible · {}/{} open",
+                    dm.visible_geocells, dm.open_geocells, dm.max_open_geocells
+                )];
+                if dm.loading_geocells > 0 {
+                    parts.push(format!("{} loading", dm.loading_geocells));
+                }
+                if dm.ocean_geocells_cached > 0 {
+                    parts.push(format!("{} ocean", dm.ocean_geocells_cached));
+                }
+                ui.weak(egui::RichText::new(parts.join(" · ")).small());
+            }
+            if dm.failed_geocells > 0 {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ERROR_TEXT_COLOR,
+                        egui::RichText::new(format!(
+                            "{} geocell(s) failed to load",
+                            dm.failed_geocells
+                        ))
+                        .small(),
+                    );
+                    if ui
+                        .small_button("Retry")
+                        .on_hover_text("Retry failed 1°×1° geocell requests")
+                        .clicked()
+                    {
+                        actions.push(LayerUiAction::edit_raster(
+                            layer.id,
+                            OverlayEdit::DemMosaic(DemMosaicEdit::RetryFailed),
+                        ));
+                    }
+                });
+            }
+            show_relief_controls_with(ui, layer.id, &dm.relief, actions, |e| {
+                OverlayEdit::DemMosaic(DemMosaicEdit::Relief(e))
+            });
+        }
     }
 
     egui::CollapsingHeader::new(egui::RichText::new("CRS & Metadata").small())
@@ -170,6 +215,12 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                     }
                     LayerSummaryKind::Timeline(tl) => {
                         ui.small(format!("Epochs: {}", tl.epochs.len()));
+                    }
+                    LayerSummaryKind::DemMosaic(dm) => {
+                        ui.small(format!("Preset: {}", dm.preset.default_title()));
+                        if let Some(ref vlabel) = dm.relief.vertical_label {
+                            ui.small(format!("Vertical: {vlabel}"));
+                        }
                     }
                     LayerSummaryKind::SingleRaster(_) => {}
                 }
@@ -277,8 +328,12 @@ pub(super) fn show_raster_card(
                 (None, None) => String::new(),
             };
             let reloading = layer.is_reloading();
-            let is_loading =
-                reloading || (layer.visible && (layer.pass_active || layer.in_flight > 0));
+            let mosaic_loading = matches!(
+                &layer.kind,
+                LayerSummaryKind::DemMosaic(dm) if dm.loading_geocells > 0
+            );
+            let is_loading = reloading
+                || (layer.visible && (layer.pass_active || layer.in_flight > 0 || mosaic_loading));
             ui.horizontal(|ui| {
                 if let LayerSummaryKind::BandMath(ref bm) = layer.kind {
                     ui.colored_label(
@@ -291,6 +346,11 @@ pub(super) fn show_raster_card(
                         egui::RichText::new(format!("Timeline ({})", tl.epochs.len()))
                             .small()
                             .strong(),
+                    );
+                } else if matches!(layer.kind, LayerSummaryKind::DemMosaic(_)) {
+                    ui.colored_label(
+                        BADGE_RECIPE_COLOR,
+                        egui::RichText::new("Global DEM").small().strong(),
                     );
                 }
                 if layer.is_remote {

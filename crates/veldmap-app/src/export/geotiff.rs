@@ -23,11 +23,12 @@ use veldmap_raster::{
 };
 use veldmap_storage::{StorageError, write_atomic_durable, write_file_atomic_durable};
 
+use crate::layers::GeocellCoord;
 use crate::layers::eval::{
     BandInputSpec, EvalPixelOutcome, EvalRuntimeCtx, GeoTiffExportKind, GeoTiffExportTarget,
-    ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig, SlidingBandCache,
+    ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig, SlidingBandCache, collection_geocells,
     eval_scalar_from_samples, eval_temporal_delta, map_ref_pixel_to_band,
-    map_ref_rect_to_band_rect,
+    map_ref_rect_to_band_rect, open_dem_mosaic_geocell_for_eval,
 };
 use crate::worker::SingleThreadWorker;
 
@@ -202,20 +203,72 @@ impl ExportPlanError {
     }
 }
 
+fn resolve_dem_mosaic_single_geocell(
+    bounds: GeoTiffExportBounds,
+    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    viewport_bbox: Option<[f64; 4]>,
+) -> Result<GeocellCoord, String> {
+    match bounds {
+        GeoTiffExportBounds::FullExtent => Err(
+            "Global DEM mosaics cannot be exported at Full Extent. Select an Active AOI inside one 1°×1° geocell or zoom into a single 1°×1° geocell and choose Current Viewport."
+                .to_owned(),
+        ),
+        GeoTiffExportBounds::CurrentViewport => {
+            let [west, south, east, north] = viewport_bbox.ok_or_else(|| {
+                "Current viewport does not intersect the globe.".to_owned()
+            })?;
+            match GeocellCoord::geocells_for_bbox(west, south, east, north, 1) {
+                Ok(cells) if cells.len() == 1 => Ok(cells[0]),
+                Ok(_) => Err("Current viewport covers no valid geocell.".to_owned()),
+                Err(count) => Err(format!(
+                    "Multi-geocell DEM mosaic GeoTIFF stitching ({count} geocells) is not supported in v1.0. Zoom into a single 1°×1° geocell or clip to an Active AOI within one 1°×1° geocell."
+                )),
+            }
+        }
+        GeoTiffExportBounds::ActiveAoi(_) => {
+            let col = aoi_collection.ok_or_else(|| {
+                "Selected AOI vector layer is unavailable or contains no polygons.".to_owned()
+            })?;
+            match collection_geocells(col, 1) {
+                Ok(cells) if cells.len() == 1 => Ok(cells[0]),
+                Ok(_) => Err(
+                    "Selected AOI vector layer contains no valid polygons.".to_owned(),
+                ),
+                Err(count) => Err(format!(
+                    "Multi-geocell DEM mosaic GeoTIFF stitching ({count} geocells) is not supported in v1.0. Narrow the Active AOI to fit inside a single 1°×1° geocell."
+                )),
+            }
+        }
+    }
+}
+
 fn resolve_export_plan(
     target: &GeoTiffExportTarget,
     bounds: GeoTiffExportBounds,
     aoi_collection: Option<&GeoJsonFeatureCollection>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> Result<ResolvedExportPlan, ExportPlanError> {
-    let (width, height) = target.dimensions();
-    let frame = target.frame();
+    let Some((width, height)) = target.dimensions() else {
+        return Err(ExportPlanError::WithoutRect(
+            "Export target does not have a single resolved raster grid.".to_owned(),
+        ));
+    };
+    let Some(frame) = target.frame() else {
+        return Err(ExportPlanError::WithoutRect(
+            "Export target does not have a single resolved georeference frame.".to_owned(),
+        ));
+    };
     let (crs, pixel_affine) = match target.export_georef() {
-        FrameExportGeoref::Affine { crs, pixel_affine } => (crs, pixel_affine),
-        FrameExportGeoref::DenseTieGrid { label } => {
+        Some(FrameExportGeoref::Affine { crs, pixel_affine }) => (crs, pixel_affine),
+        Some(FrameExportGeoref::DenseTieGrid { label }) => {
             return Err(ExportPlanError::WithoutRect(format!(
                 "'{label}' uses a dense curvilinear tie-point grid that cannot be represented as a single GeoTIFF affine transform without resampling."
             )));
+        }
+        None => {
+            return Err(ExportPlanError::WithoutRect(
+                "Export target does not have an exportable georeference.".to_owned(),
+            ));
         }
     };
     if !crs.is_geotiff_exportable() {
@@ -305,13 +358,92 @@ pub(crate) fn preview_geotiff_export(
     aoi_collection: Option<&GeoJsonFeatureCollection>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> GeoTiffExportPreview {
+    if let GeoTiffExportKind::DemMosaic {
+        open_geocells,
+        negative_ocean,
+        ..
+    } = &target.kind
+    {
+        let description = target.kind.description();
+        return match resolve_dem_mosaic_single_geocell(bounds, aoi_collection, viewport_bbox) {
+            Err(message) => GeoTiffExportPreview {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                description,
+                crs_label: "EPSG:4326".to_owned(),
+                is_remote: true,
+                will_write_prj: false,
+                output_width: 0,
+                output_height: 0,
+                estimated_uncompressed_bytes: 0,
+                deferred_dimensions: false,
+                guardrail_warning: None,
+                blocking_error: Some(message),
+            },
+            Ok(coord) if negative_ocean.contains(&coord) => GeoTiffExportPreview {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                description: format!("{description} [{}]", coord.short_label()),
+                crs_label: "EPSG:4326".to_owned(),
+                is_remote: true,
+                will_write_prj: false,
+                output_width: 0,
+                output_height: 0,
+                estimated_uncompressed_bytes: 0,
+                deferred_dimensions: false,
+                guardrail_warning: None,
+                blocking_error: Some(format!(
+                    "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
+                    coord.short_label()
+                )),
+            },
+            Ok(coord) => {
+                if let Some(band) = open_geocells.get(&coord) {
+                    let single_target = GeoTiffExportTarget {
+                        layer_id: target.layer_id,
+                        layer_name: target.layer_name.clone(),
+                        ctx: target.ctx.clone(),
+                        kind: GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::Single {
+                            input: band.clone(),
+                            band_label: format!("{description} [{}]", coord.short_label()),
+                        })),
+                    };
+                    return preview_geotiff_export(
+                        &single_target,
+                        bounds,
+                        aoi_collection,
+                        viewport_bbox,
+                    );
+                }
+                GeoTiffExportPreview {
+                    layer_id: target.layer_id,
+                    layer_name: target.layer_name.clone(),
+                    description: format!("{description} [{}]", coord.short_label()),
+                    crs_label: "EPSG:4326".to_owned(),
+                    is_remote: true,
+                    will_write_prj: false,
+                    output_width: 0,
+                    output_height: 0,
+                    estimated_uncompressed_bytes: 0,
+                    deferred_dimensions: true,
+                    guardrail_warning: Some(format!(
+                        "Geocell {} is not yet loaded and will be streamed on export.",
+                        coord.short_label()
+                    )),
+                    blocking_error: None,
+                }
+            }
+        };
+    }
+
     let is_remote = target.is_remote();
     let description = target.kind.description();
     let (crs_label, will_write_prj) = match target.export_georef() {
-        FrameExportGeoref::Affine { crs, .. } => {
+        Some(FrameExportGeoref::Affine { crs, .. }) => {
             (crs.label().to_owned(), crs.companion_wkt().is_some())
         }
-        FrameExportGeoref::DenseTieGrid { label } => (label, false),
+        Some(FrameExportGeoref::DenseTieGrid { label }) => (label, false),
+        None => ("Unknown".to_owned(), false),
     };
 
     match resolve_export_plan(target, bounds, aoi_collection, viewport_bbox) {
@@ -341,6 +473,7 @@ pub(crate) fn preview_geotiff_export(
                 output_width: plan.rect.width,
                 output_height: plan.rect.height,
                 estimated_uncompressed_bytes: est_bytes,
+                deferred_dimensions: false,
                 guardrail_warning: warning,
                 blocking_error: None,
             }
@@ -357,6 +490,7 @@ pub(crate) fn preview_geotiff_export(
             estimated_uncompressed_bytes: u64::from(rect.width)
                 .saturating_mul(u64::from(rect.height))
                 .saturating_mul(4),
+            deferred_dimensions: false,
             guardrail_warning: None,
             blocking_error: Some(message),
         },
@@ -370,6 +504,7 @@ pub(crate) fn preview_geotiff_export(
             output_width: 0,
             output_height: 0,
             estimated_uncompressed_bytes: 0,
+            deferred_dimensions: false,
             guardrail_warning: None,
             blocking_error: Some(message),
         },
@@ -589,10 +724,62 @@ pub(crate) fn run_geotiff_export_job(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
+    if let GeoTiffExportKind::DemMosaic {
+        preset,
+        base_url,
+        open_geocells,
+        negative_ocean,
+    } = &target.kind
+    {
+        let coord = resolve_dem_mosaic_single_geocell(bounds, aoi_collection, viewport_bbox)?;
+        if negative_ocean.contains(&coord) {
+            return Err(format!(
+                "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
+                coord.short_label()
+            ));
+        }
+        let band = if let Some(open) = open_geocells.get(&coord) {
+            open.clone()
+        } else {
+            open_dem_mosaic_geocell_for_eval(&target.ctx, *preset, base_url, coord, cancel)?
+                .ok_or_else(|| {
+                    format!(
+                        "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
+                        coord.short_label()
+                    )
+                })?
+        };
+        let resolved_target = GeoTiffExportTarget {
+            layer_id: target.layer_id,
+            layer_name: target.layer_name.clone(),
+            ctx: target.ctx.clone(),
+            kind: GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::Single {
+                input: band,
+                band_label: format!("{} [{}]", target.kind.description(), coord.short_label()),
+            })),
+        };
+        return run_geotiff_export_job(
+            &resolved_target,
+            output_path,
+            bounds,
+            compression_choice,
+            aoi_collection,
+            viewport_bbox,
+            cancel,
+            on_progress,
+        );
+    }
+
     let plan = resolve_export_plan(target, bounds, aoi_collection, viewport_bbox)
         .map_err(ExportPlanError::into_message)?;
-    let (out_w_full, out_h_full) = target.dimensions();
-    let out_frame = Arc::clone(target.frame());
+    let (out_w_full, out_h_full) = target
+        .dimensions()
+        .ok_or_else(|| "Export target missing raster dimensions.".to_owned())?;
+    let out_frame = Arc::clone(
+        target
+            .frame()
+            .ok_or_else(|| "Export target missing georeference frame.".to_owned())?,
+    );
     let (compression, use_predictor3) = compression_choice.into_raster_codec();
     let companion_wkt = plan.crs.companion_wkt().map(str::to_owned);
 
@@ -626,6 +813,9 @@ pub(crate) fn run_geotiff_export_job(
                 *epoch_a, &out_frame, out_w_full, out_h_full, false,
             )),
         ),
+        GeoTiffExportKind::DemMosaic { .. } => {
+            return Err("Unresolved DEM mosaic export target.".to_owned());
+        }
     };
 
     let decode_ctx = target.ctx.decode_context(cancel);

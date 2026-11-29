@@ -47,6 +47,25 @@ fn color_target(
     })
 }
 
+/// Shadow-calibrated linear-light Multiply blend state shared between direct
+/// `relief_multiply` and scratch-composited `composite_multiply`:
+/// shader outputs `(factor * alpha, alpha)` -> hardware computes
+/// `dst.rgb * (factor * alpha) + dst.rgb * (1 - alpha) = dst.rgb * mix(1, factor, alpha)`.
+pub(super) const fn relief_multiply_blend_state() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Dst,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    }
+}
+
 fn srgb_target(blend: wgpu::BlendState) -> Option<wgpu::ColorTargetState> {
     color_target(wgpu::TextureFormat::Rgba8UnormSrgb, Some(blend))
 }
@@ -383,7 +402,7 @@ fn create_overlay_pipelines(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
     tile_bind_groups: &TileBindGroupCache,
-) -> (OverlayPipelines, wgpu::RenderPipeline) {
+) -> (OverlayPipelines, wgpu::RenderPipeline, wgpu::RenderPipeline) {
     let display_shader = wgsl_module(device, "overlay warp-mesh wgsl", OVERLAY_WGSL);
     let display_layout = pipeline_layout(
         device,
@@ -478,22 +497,7 @@ fn create_overlay_pipelines(
             depth_stencil: None,
         },
     );
-    // Linear-light opacity-interpolated Multiply blend:
-    // shader outputs `(factor * opacity, opacity)` -> hardware computes
-    // `dst.rgb * (factor * opacity) + dst.rgb * (1 - opacity) = dst.rgb * mix(1, factor, opacity)`.
-    let multiply_blend = wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Dst,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        },
-    };
-    let multiply_targets = [srgb_target(multiply_blend)];
+    let multiply_targets = [srgb_target(relief_multiply_blend_state())];
     let relief_multiply = create_mesh_pipeline(
         device,
         &relief_shader,
@@ -508,6 +512,20 @@ fn create_overlay_pipelines(
             depth_stencil: None,
         },
     );
+    let relief_scratch = create_mesh_pipeline(
+        device,
+        &relief_shader,
+        &relief_layout,
+        MeshPipelineSpec {
+            label: "overlay terrain relief scratch pipeline (blend: None)",
+            vertex_entry: "vs_relief",
+            vertex_layout: ReliefVertex::LAYOUT,
+            fragment_entry: "fs_relief",
+            targets: &no_blend,
+            cull_mode: Some(wgpu::Face::Back),
+            depth_stencil: None,
+        },
+    );
 
     (
         OverlayPipelines {
@@ -518,6 +536,7 @@ fn create_overlay_pipelines(
             relief_multiply,
         },
         display_scratch,
+        relief_scratch,
     )
 }
 
@@ -616,10 +635,15 @@ impl GlobePipelines {
     ) -> Self {
         let layouts = create_shared_layouts(device);
         let body = create_body_pipelines(device, &layouts, tile_bind_groups.rgba8_layout());
-        let (overlay, display_scratch) =
+        let (overlay, display_scratch, relief_scratch) =
             create_overlay_pipelines(device, &layouts, tile_bind_groups);
-        let band_math =
-            create_band_math_pipelines(device, &layouts, tile_bind_groups, display_scratch);
+        let band_math = create_band_math_pipelines(
+            device,
+            &layouts,
+            tile_bind_groups,
+            display_scratch,
+            relief_scratch,
+        );
         let vector = create_vector_pipelines(device, &layouts);
         let composite = create_composite_pipelines(device, target_format);
 

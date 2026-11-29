@@ -12,13 +12,17 @@
 mod batch;
 mod polygon_mask;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use veldmap_core::geo::{Frame, FrameExportGeoref};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, PixelFormat};
-use veldmap_net::{HttpRangeSource, NetContext, StacItemFlightCache, sanitize_url_for_persistence};
-use veldmap_raster::{DecodeContext, RasterSource};
+use veldmap_net::{
+    HttpRangeConfig, HttpRangeSource, NetContext, RangeOpenError, StacItemFlightCache,
+    sanitize_url_for_persistence,
+};
+use veldmap_raster::{DecodeContext, ExternalBandMeta, RasterSource};
 
 use crate::band_math::BandMathFormula;
 
@@ -26,6 +30,7 @@ use super::asset::RasterAsset;
 use super::band_math::{
     BandMathLayerData, BandMathStyleSpec, is_scl_class_masked, scl_cpu_maskable_nodata_class,
 };
+use super::dem_mosaic::{DemMosaicLayerData, DemMosaicPreset, GeocellCoord};
 use super::layer::{LayerKind, OverlayLayer};
 use super::opener::{open_local_raster, open_remote_cog_source};
 use super::remote_opener::{
@@ -44,7 +49,7 @@ pub(crate) use batch::{
     partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
     safe_remote_batch_cap_bytes,
 };
-pub(crate) use polygon_mask::ProjectedPolygonMask;
+pub(crate) use polygon_mask::{ProjectedPolygonMask, collection_geocells, polygons_geocells};
 
 /// Map WGS84 `(lat_deg, lon_deg)` to integer pixel coordinates `(px, py)` on a
 /// `width × height` raster bound by `frame` (`None` outside the raster footprint).
@@ -217,6 +222,10 @@ pub(crate) struct BandInputSpec {
     pub(crate) range: Option<HttpRangeSource>,
     pub(crate) nodata_class_lt_32: Option<u16>,
     pub(crate) units: Option<String>,
+    /// Metres-per-vertical-unit scale factor for quantitative slope gradients
+    /// (resolved from GeoTIFF `4099`/`4096`, `GDAL_METADATA UNITTYPE`, or STAC
+    /// `raster:bands[].unit`, defaulting to `1.0`).
+    pub(crate) vertical_to_metres: f64,
     /// Optional remote reopen/refresh descriptor so mid-scan `401`/`403` errors
     /// on already-open remote assets can perform a 1-retry STAC URL refresh.
     pub(crate) refresh_remote: Option<RemoteCogSourceSpec>,
@@ -274,6 +283,8 @@ impl BandInputSpec {
             .then(|| scl_cpu_maskable_nodata_class(asset))
             .flatten();
         let units = resolve_eval_band_units(asset.source().description(), band, is_scl);
+        let vertical_to_metres =
+            super::asset::resolve_vertical_to_metres(asset.source().description(), band);
         let refresh_remote =
             refresh_remote.or_else(|| asset.remote_meta().and_then(|m| m.to_refresh_remote_spec()));
         Self {
@@ -284,6 +295,7 @@ impl BandInputSpec {
             range: asset.remote_range().cloned(),
             nodata_class_lt_32,
             units,
+            vertical_to_metres,
             refresh_remote,
         }
     }
@@ -508,6 +520,12 @@ pub(crate) enum AnalyticsTargetKind {
         preferred_band_index: Option<u16>,
         single_nodata_override: veldmap_core::tile::NodataOverride,
     },
+    DemMosaic {
+        preset: DemMosaicPreset,
+        base_url: String,
+        open_geocells: HashMap<GeocellCoord, BandInputSpec>,
+        negative_ocean: HashSet<GeocellCoord>,
+    },
 }
 
 /// Shared off-UI-thread runtime context handed to analytical scan and Float32
@@ -574,15 +592,26 @@ pub(crate) enum GeoTiffExportKind {
         label_a: String,
         label_b: String,
     },
+    /// Global virtual DEM mosaic (`LayerKind::DemMosaic`) — supports
+    /// single-geocell Float32 GeoTIFF export (AOI or viewport strictly inside
+    /// one `1°×1°` geocell); rejects multi-geocell stitching explicitly.
+    DemMosaic {
+        preset: DemMosaicPreset,
+        base_url: String,
+        open_geocells: HashMap<GeocellCoord, BandInputSpec>,
+        negative_ocean: HashSet<GeocellCoord>,
+    },
 }
 
 impl GeoTiffExportKind {
     /// Canonical output reference band (`bands[0]` of the exported grid: for
-    /// [`Self::TemporalDiff`], this is always Epoch B's reference band).
-    pub(crate) fn canonical_reference(&self) -> &BandInputSpec {
+    /// [`Self::TemporalDiff`], this is always Epoch B's reference band; `None`
+    /// for unresolved [`Self::DemMosaic`]).
+    pub(crate) fn canonical_reference(&self) -> Option<&BandInputSpec> {
         match self {
-            Self::Single(spec) => spec.reference_input(),
-            Self::TemporalDiff { epoch_b, .. } => epoch_b.reference_input(),
+            Self::Single(spec) => Some(spec.reference_input()),
+            Self::TemporalDiff { epoch_b, .. } => Some(epoch_b.reference_input()),
+            Self::DemMosaic { .. } => None,
         }
     }
 
@@ -592,6 +621,7 @@ impl GeoTiffExportKind {
             Self::TemporalDiff {
                 epoch_a, epoch_b, ..
             } => epoch_a.is_remote() || epoch_b.is_remote(),
+            Self::DemMosaic { .. } => true,
         }
     }
 
@@ -599,6 +629,7 @@ impl GeoTiffExportKind {
         match self {
             Self::Single(spec) => spec.output_units(),
             Self::TemporalDiff { epoch_b, .. } => epoch_b.output_units(),
+            Self::DemMosaic { .. } => Some("m".to_owned()),
         }
     }
 
@@ -614,6 +645,7 @@ impl GeoTiffExportKind {
                 "{} delta ({label_b} - {label_a})",
                 epoch_b.formula_or_band_label()
             ),
+            Self::DemMosaic { preset, .. } => preset.default_title().to_owned(),
         }
     }
 }
@@ -629,22 +661,23 @@ pub(crate) struct GeoTiffExportTarget {
 }
 
 impl GeoTiffExportTarget {
-    /// Canonical output raster dimensions `(width, height)` in pixels.
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
-        let r = self.kind.canonical_reference();
-        (r.width(), r.height())
+    /// Canonical output raster dimensions `(width, height)` in pixels (`None`
+    /// for unresolved `DemMosaic`).
+    pub(crate) fn dimensions(&self) -> Option<(u32, u32)> {
+        let r = self.kind.canonical_reference()?;
+        Some((r.width(), r.height()))
     }
 
-    /// Canonical output georeference frame.
-    pub(crate) fn frame(&self) -> &Arc<Frame> {
-        &self.kind.canonical_reference().frame
+    /// Canonical output georeference frame (`None` for unresolved `DemMosaic`).
+    pub(crate) fn frame(&self) -> Option<&Arc<Frame>> {
+        Some(&self.kind.canonical_reference()?.frame)
     }
 
     /// Extract exportable CRS provenance & top-left `PixelIsArea` affine (or
     /// [`FrameExportGeoref::DenseTieGrid`] for curvilinear swaths).
-    pub(crate) fn export_georef(&self) -> FrameExportGeoref {
-        let (w, h) = self.dimensions();
-        self.frame().export_georef(w, h)
+    pub(crate) fn export_georef(&self) -> Option<FrameExportGeoref> {
+        let (w, h) = self.dimensions()?;
+        Some(self.frame()?.export_georef(w, h))
     }
 
     /// Whether any source band involved in this export is backed by a remote
@@ -652,6 +685,23 @@ impl GeoTiffExportTarget {
     pub(crate) fn is_remote(&self) -> bool {
         self.kind.is_remote()
     }
+}
+
+fn snapshot_dem_mosaic_open_geocells(
+    dm: &DemMosaicLayerData,
+) -> HashMap<GeocellCoord, BandInputSpec> {
+    dm.open_assets_iter()
+        .map(|(coord, asset)| {
+            let input = BandInputSpec::from_asset(
+                asset,
+                BandKey::Index(0),
+                PixelFormat::R32Float,
+                false,
+                None,
+            );
+            (coord, input)
+        })
+        .collect()
 }
 
 /// Snapshot an [`OverlayLayer`] into an immutable [`GeoTiffExportTarget`] for
@@ -670,6 +720,12 @@ pub(super) fn snapshot_layer_for_geotiff_export(
             GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::from_band_math(bm, &[], None)?))
         }
         LayerKind::Timeline(tl) => snapshot_timeline_for_geotiff_export(tl)?,
+        LayerKind::DemMosaic(dm) => GeoTiffExportKind::DemMosaic {
+            preset: dm.preset(),
+            base_url: dm.base_url().to_owned(),
+            open_geocells: snapshot_dem_mosaic_open_geocells(dm),
+            negative_ocean: dm.negative_ocean_snapshot(),
+        },
     };
     Ok(GeoTiffExportTarget {
         layer_id: layer.id(),
@@ -749,6 +805,12 @@ pub(super) fn snapshot_layer_for_analytics(
             AnalyticsTargetKind::Static(ScalarEvalSpec::from_band_math(bm, &[], None)?)
         }
         LayerKind::Timeline(tl) => snapshot_timeline_for_analytics(tl)?,
+        LayerKind::DemMosaic(dm) => AnalyticsTargetKind::DemMosaic {
+            preset: dm.preset(),
+            base_url: dm.base_url().to_owned(),
+            open_geocells: snapshot_dem_mosaic_open_geocells(dm),
+            negative_ocean: dm.negative_ocean_snapshot(),
+        },
     };
     Ok(AnalyticsLayerTarget {
         layer_id: layer.id(),
@@ -1164,6 +1226,7 @@ fn build_single_epoch_eval_spec(
         .and_then(|info| info.name.clone())
         .unwrap_or_else(|| "Band 1".to_owned());
     let units = resolve_eval_band_units(desc, target_band, false);
+    let vertical_to_metres = super::asset::resolve_vertical_to_metres(desc, target_band);
     let nodata_override = nodata_override.sanitized();
     let spec = veldmap_raster::stream_spec_for_band(target_band, PixelFormat::R32Float)
         .with_nodata_override(nodata_override);
@@ -1176,6 +1239,7 @@ fn build_single_epoch_eval_spec(
             range,
             nodata_class_lt_32: None,
             units,
+            vertical_to_metres,
             refresh_remote,
         },
         band_label,
@@ -1239,6 +1303,7 @@ fn open_band_asset_for_eval(
         .then(|| scl_maskable_nodata_class_for_source(&*source, band))
         .flatten();
     let units = resolve_eval_band_units(desc, band, is_scl);
+    let vertical_to_metres = super::asset::resolve_vertical_to_metres(desc, band);
     let stream_spec = veldmap_raster::stream_spec_for_band(band, format);
 
     Ok(BandInputSpec {
@@ -1249,6 +1314,80 @@ fn open_band_asset_for_eval(
         range,
         nodata_class_lt_32,
         units,
+        vertical_to_metres,
         refresh_remote,
     })
+}
+
+/// Open a single unopened `1°×1°` `DemMosaic` geocell off the UI thread for
+/// analytics or single-geocell Float32 GeoTIFF export, releasing its initial
+/// HTTP head pin immediately and returning `Ok(None)` when the server responds
+/// with HTTP `404 Not Found` (absent / ocean geocell).
+pub(crate) fn open_dem_mosaic_geocell_for_eval(
+    eval_ctx: &EvalRuntimeCtx,
+    preset: DemMosaicPreset,
+    base_url: &str,
+    coord: GeocellCoord,
+    cancel: &CancelToken,
+) -> Result<Option<BandInputSpec>, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let Some(net) = eval_ctx.runtime.net.clone() else {
+        return Err("network subsystem is unavailable".to_owned());
+    };
+    let url = preset.geocell_url(base_url, coord);
+    let range_source = match net.handle().block_on(HttpRangeSource::open_async(
+        Arc::clone(&net),
+        &url,
+        HttpRangeConfig::default(),
+        cancel,
+    )) {
+        Ok(src) => src,
+        Err(err) if err.is_cancelled() || cancel.is_cancelled() => {
+            return Err("cancelled".to_owned());
+        }
+        Err(RangeOpenError::HttpStatus { code: 404, .. }) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let external_bands = [ExternalBandMeta {
+        scale: None,
+        offset: None,
+        nodata: None,
+        unit: Some("m".to_owned()),
+    }];
+    let (source, frame) = open_remote_cog_source(
+        range_source.clone(),
+        &external_bands,
+        &eval_ctx.runtime.budget,
+        cancel,
+    )
+    .map_err(|e| {
+        if cancel.is_cancelled() {
+            "cancelled".to_owned()
+        } else {
+            e.message
+        }
+    })?;
+
+    let band = BandKey::Index(0);
+    let desc = source.description();
+    let units = resolve_eval_band_units(desc, band, false).or_else(|| Some("m".to_owned()));
+    let vertical_to_metres = super::asset::resolve_vertical_to_metres(desc, band);
+    let stream_spec = veldmap_raster::stream_spec_for_band(band, PixelFormat::R32Float);
+
+    Ok(Some(BandInputSpec {
+        source,
+        frame: Arc::new(frame),
+        spec: stream_spec,
+        nodata_override: veldmap_core::tile::NodataOverride::Source,
+        range: Some(range_source),
+        nodata_class_lt_32: None,
+        units,
+        vertical_to_metres,
+        refresh_remote: None,
+    }))
 }

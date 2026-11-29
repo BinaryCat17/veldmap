@@ -2,14 +2,14 @@
 //! / `SavedTimelineEntry` records into live layer-open request structs.
 
 use crate::layers::{
-    BandMathAssetOpenSpec, OpenOverlayRequest, RemoteBandMathRequest, RemoteCogRequest,
-    RemoteCogSourceSpec, TimelineCompareMode, TimelineEpochSourceSpec, TimelineEpochSpec,
-    TimelineOpenRequest,
+    BandMathAssetOpenSpec, DemMosaicOpenRequest, OpenOverlayRequest, RemoteBandMathRequest,
+    RemoteCogRequest, RemoteCogSourceSpec, TimelineCompareMode, TimelineEpochSourceSpec,
+    TimelineEpochSpec, TimelineOpenRequest,
 };
 use crate::stac::{AuthTrust, build_stac_item_refresh_policy, resolve_persisted_cog_auth};
 use crate::storage::session::{
-    SavedBandAssetSource, SavedBandMathEntry, SavedLocalRasterEntry, SavedRemoteAssetRef,
-    SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpochSource,
+    SavedBandAssetSource, SavedBandMathEntry, SavedDemMosaicEntry, SavedLocalRasterEntry,
+    SavedRemoteAssetRef, SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpochSource,
 };
 use crate::storage::settings::StacSettings;
 
@@ -188,5 +188,16 @@ pub(super) fn build_timeline_open_request(
         diff_stretch_min: Some(entry.diff_stretch_min),
         diff_stretch_max: Some(entry.diff_stretch_max),
         fly_to: false,
+    }
+}
+
+pub(super) fn build_dem_mosaic_open_request(entry: &SavedDemMosaicEntry) -> DemMosaicOpenRequest {
+    DemMosaicOpenRequest {
+        preset: entry.preset(),
+        custom_base_url: entry.custom_base_url.clone(),
+        title: Some(entry.title.clone()),
+        visible: entry.visible,
+        opacity: entry.opacity,
+        relief: Some(entry.relief()),
     }
 }
