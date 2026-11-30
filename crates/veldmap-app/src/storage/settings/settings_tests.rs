@@ -11,7 +11,7 @@ fn settings_round_trip_and_redact_api_key_userinfo_and_query_in_debug() {
     let mut settings = AppSettings {
         active_basemap: BasemapSelection::CustomXyz,
         gibs_date: " 2024-08-15 ".to_owned(),
-        custom_xyz: CustomXyzSettings {
+        xyz: XyzSettings::from_single_profile(XyzProfile {
             name: "My Tile Server".to_owned(),
             url_template:
                 "https://alice:pw@tiles.example.com/{z}/{x}/{y}.png?inline=leak-me&key={key}"
@@ -20,7 +20,7 @@ fn settings_round_trip_and_redact_api_key_userinfo_and_query_in_debug() {
             tms_flip_y: true,
             max_level: 99, // clamped to CUSTOM_MAX_LEVEL_MAX (20)
             attribution: "Example".to_owned(),
-        },
+        }),
         disk_cache_max_mb: 256,
         show_graticule: false,
         ..AppSettings::default()
@@ -37,7 +37,14 @@ fn settings_round_trip_and_redact_api_key_userinfo_and_query_in_debug() {
     settings.normalize();
     assert_eq!(loaded, settings);
     assert_eq!(loaded.gibs_date, "2024-08-15");
-    assert_eq!(loaded.custom_xyz.max_level, *CUSTOM_MAX_LEVEL_RANGE.end());
+    assert_eq!(
+        loaded
+            .xyz
+            .active_profile()
+            .expect("active profile")
+            .max_level,
+        *CUSTOM_MAX_LEVEL_RANGE.end()
+    );
 }
 
 #[test]
@@ -106,27 +113,41 @@ fn basemap_draft_preserves_unrelated_app_settings_and_validates_partial_edits() 
     assert_eq!(settings.gibs_date, prev_date);
     assert_eq!(settings.disk_cache_max_mb, 2048);
 
-    // Saving a valid Custom XYZ URL while CustomXyz is inactive persists it.
-    draft.custom_xyz.url_template = "https://tiles.example.org/{z}/{x}/{y}.png".to_owned();
+    // Saving a valid named BYOK XYZ profile while CustomXyz is inactive persists it.
+    draft.xyz.add_profile();
+    draft.xyz.ensure_active_profile_mut().url_template =
+        "https://tiles.example.org/{z}/{x}/{y}.png".to_owned();
     draft.apply_into(&mut settings);
     assert_eq!(
-        settings.custom_xyz.url_template,
+        settings
+            .xyz
+            .active_profile()
+            .expect("saved profile")
+            .url_template,
         "https://tiles.example.org/{z}/{x}/{y}.png"
     );
 
     // A half-typed invalid URL while CustomXyz is inactive must preserve
-    // the existing saved Custom XYZ configuration.
-    let saved_custom = settings.custom_xyz.clone();
-    draft.custom_xyz.url_template = "https://incomplete-no-placeholders".to_owned();
-    draft.custom_xyz.name = "Half-typed".to_owned();
+    // the existing saved BYOK XYZ profiles.
+    let saved_xyz = settings.xyz.clone();
+    draft.xyz.ensure_active_profile_mut().url_template =
+        "https://incomplete-no-placeholders".to_owned();
+    draft.xyz.ensure_active_profile_mut().name = "Half-typed".to_owned();
     draft.apply_into(&mut settings);
-    assert_eq!(settings.custom_xyz, saved_custom);
+    assert_eq!(settings.xyz, saved_xyz);
 
     // Intentionally clearing the URL to empty while CustomXyz is inactive
-    // IS applied so the user can clear a saved Custom XYZ source.
-    draft.custom_xyz.url_template = "   ".to_owned();
+    // IS applied (trimmed) so the user can clear a saved profile.
+    draft.xyz.ensure_active_profile_mut().url_template = "   ".to_owned();
     draft.apply_into(&mut settings);
-    assert_eq!(settings.custom_xyz.url_template, "   ");
+    assert!(
+        settings
+            .xyz
+            .active_profile()
+            .expect("cleared profile")
+            .url_template
+            .is_empty()
+    );
 }
 
 #[test]
@@ -326,4 +347,67 @@ fn offline_mode_setting_round_trips_defaults_false_and_eox_label_marks_non_comme
         "expected EOX label to clearly note Non-Commercial license, got: {}",
         BasemapSelection::EoxSentinel2Cloudless.label()
     );
+}
+
+#[test]
+fn byok_xyz_profile_origin_fencing_blocks_cross_origin_key_exfiltration() {
+    let xyz = XyzSettings {
+        profiles: vec![XyzProfile {
+            name: "Cadastral".to_owned(),
+            url_template: "https://{s}.cad.example.org/{z}/{x}/{y}.webp?key={key}".to_owned(),
+            api_key: "private-byok-key-999".to_owned(),
+            tms_flip_y: false,
+            max_level: 18,
+            attribution: "Cadastre".to_owned(),
+        }],
+        active_profile: 0,
+    };
+
+    // Matching name + matching origin attaches the private BYOK key.
+    assert_eq!(
+        resolve_xyz_overlay_api_key(
+            "https://{s}.cad.example.org/{z}/{x}/{y}.webp?layers=parcels&key={key}",
+            Some("Cadastral"),
+            &xyz,
+        ),
+        "private-byok-key-999"
+    );
+
+    // Matching name with DIFFERENT origin (attacker .veldmap.json) MUST NOT attach key.
+    assert_eq!(
+        resolve_xyz_overlay_api_key(
+            "https://evil.attacker.test/{z}/{x}/{y}.png?key={key}",
+            Some("Cadastral"),
+            &xyz,
+        ),
+        ""
+    );
+
+    // HTTP downgrade on same hostname MUST NOT attach key.
+    assert_eq!(
+        resolve_xyz_overlay_api_key(
+            "http://{s}.cad.example.org/{z}/{x}/{y}.webp?key={key}",
+            Some("Cadastral"),
+            &xyz,
+        ),
+        ""
+    );
+
+    // Imported project fencing strips untrusted `profile_name` when origin mismatches,
+    // while preserving it when both name and origin match local settings.
+    let mut untrusted_name = Some("Cadastral".to_owned());
+    sanitize_imported_xyz_overlay_profile(
+        "https://evil.attacker.test/{z}/{x}/{y}.png?key={key}",
+        &mut untrusted_name,
+        &xyz,
+    );
+    assert_eq!(untrusted_name, None);
+
+    let mut trusted_name = Some("Cadastral".to_owned());
+    sanitize_imported_xyz_overlay_profile(
+        "https://a.cad.example.org/{z}/{x}/{y}.webp?layers=labels&key={key}",
+        &mut trusted_name,
+        &xyz,
+    );
+    assert_eq!(trusted_name.as_deref(), Some("Cadastral"));
 }

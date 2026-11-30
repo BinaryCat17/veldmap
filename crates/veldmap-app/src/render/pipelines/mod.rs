@@ -11,7 +11,7 @@ use super::uniforms::{CameraUniform, PaletteUniform, UNIFORM_SLOT_COUNT, Uniform
 use super::vector_pack::{GpuRibbonSegment, GpuVectorVertex};
 use super::{
     COMPOSITE_WGSL, GLOBE_WGSL, OVERLAY_CATEGORICAL_WGSL, OVERLAY_RELIEF_WGSL,
-    OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, VECTOR_WGSL,
+    OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, VECTOR_WGSL, XYZ_OVERLAY_WGSL,
 };
 
 pub(super) use scratch::ScratchPipelines;
@@ -145,10 +145,12 @@ fn create_fullscreen_pipeline(
     })
 }
 
-/// Owned globe body (Pass 1) and procedural graticule (Pass 2) pipelines.
+/// Owned globe body (Pass 1), Pass-2 transparent XYZ overlay, and procedural
+/// graticule (Pass 2) pipelines.
 pub(super) struct BodyPipelines {
     pub(super) ellipsoid: wgpu::RenderPipeline,
     pub(super) textured: wgpu::RenderPipeline,
+    pub(super) xyz_overlay: wgpu::RenderPipeline,
     pub(super) grid: wgpu::RenderPipeline,
 }
 
@@ -363,9 +365,38 @@ fn create_body_pipelines(
         },
     );
 
+    // Pass-2 transparent WebMercator XYZ tile overlays: premultiplied alpha
+    // blending over `Rgba8UnormSrgb`, depth-less, skirt-free `surface_indices`.
+    let xyz_shader = wgsl_module(device, "xyz overlay wgsl", XYZ_OVERLAY_WGSL);
+    let xyz_pipeline_layout = pipeline_layout(
+        device,
+        "xyz overlay pipeline layout",
+        &[
+            Some(&layouts.camera_layout),
+            Some(layouts.dynamic_uniform_layout(UniformSlot::XyzOverlay)),
+            Some(rgba8_tile_layout),
+        ],
+    );
+    let premul_alpha = [srgb_target(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)];
+    let xyz_overlay = create_mesh_pipeline(
+        device,
+        &xyz_shader,
+        &xyz_pipeline_layout,
+        MeshPipelineSpec {
+            label: "pass-2 transparent xyz overlay pipeline (depth-less, premul)",
+            vertex_entry: "vs_main",
+            vertex_layout: TileVertex::LAYOUT,
+            fragment_entry: "fs_xyz_overlay",
+            targets: &premul_alpha,
+            cull_mode: Some(wgpu::Face::Back),
+            depth_stencil: None,
+        },
+    );
+
     BodyPipelines {
         ellipsoid,
         textured,
+        xyz_overlay,
         grid,
     }
 }

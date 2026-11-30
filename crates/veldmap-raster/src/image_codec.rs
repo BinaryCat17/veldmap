@@ -73,6 +73,12 @@ pub fn has_jpeg_magic(head: &[u8]) -> bool {
     head.starts_with(&JPEG_MAGIC)
 }
 
+/// Return whether `head` begins with a RIFF/WEBP container signature
+/// (`RIFF....WEBP`).
+pub fn has_webp_magic(head: &[u8]) -> bool {
+    head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP"
+}
+
 /// Build a hardened [`png::Decoder`] bounded by `max_bytes` with ancillary
 /// text and iCCP chunks ignored, without enabling `normalize_to_color8()` so
 /// callers can inspect raw `info.color_type` and `info.trns` metadata.

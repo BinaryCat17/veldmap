@@ -247,3 +247,156 @@ fn jpeg_handles_grayscale_rgb8_in_place_truncation_and_progressive_budget() {
         })
     ));
 }
+
+fn encode_lossless_webp(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: image_webp::ColorType,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    image_webp::WebPEncoder::new(&mut out)
+        .encode(data, width, height, color)
+        .expect("encode webp");
+    out
+}
+
+#[test]
+fn decodes_webp_rgb_and_rgba_enforces_limits_and_rejects_animated_webp() {
+    // 1. RGB WebP expands to opaque RGBA8 and decodes in-place to RGB8.
+    let rgb_px = [10u8, 120, 220, 200, 60, 40, 15, 25, 35, 90, 180, 240];
+    let rgb_webp = encode_lossless_webp(&rgb_px, 2, 2, image_webp::ColorType::Rgb8);
+    assert!(has_webp_magic(&rgb_webp));
+    assert!(!has_webp_magic(b"RIFF\x00\x00\x00\x00WAVE"));
+    assert!(!has_webp_magic(b"RIFF\x00\x00"));
+
+    let decoded_rgb = decode_map_tile_with_mipmaps(&rgb_webp).expect("decode rgb webp");
+    assert_eq!((decoded_rgb.width(), decoded_rgb.height()), (2, 2));
+    assert_eq!(decoded_rgb.mip_level_count(), 2);
+    assert_eq!(&decoded_rgb.data()[0..4], &[10, 120, 220, 255]);
+    assert_eq!(&decoded_rgb.data()[4..8], &[200, 60, 40, 255]);
+
+    // 2. RGBA WebP preserves alpha and enforces dimension & peak-byte limits before read_image.
+    let rgba_px = [
+        255u8, 0, 0, 255, 0, 255, 0, 128, //
+        0, 0, 255, 0, 255, 255, 255, 64,
+    ];
+    let rgba_webp = encode_lossless_webp(&rgba_px, 2, 2, image_webp::ColorType::Rgba8);
+    let decoded_rgba = decode_map_tile_with_mipmaps(&rgba_webp).expect("decode rgba webp");
+    assert_eq!(
+        &decoded_rgba.data()[0..8],
+        &[255, 0, 0, 255, 0, 255, 0, 128]
+    );
+    assert_eq!(&decoded_rgba.data()[12..16], &[255, 255, 255, 64]);
+
+    // Dimension limit rejected before read_image.
+    assert!(matches!(
+        decode_rgba8_limited(&rgba_webp, 1, MAX_MAP_TILE_ALLOC_BYTES),
+        Err(RasterError::LimitExceeded {
+            width: 2,
+            height: 2,
+            ..
+        })
+    ));
+    // Peak allocation limit rejected before read_image (2x2 RGBA = 16 B).
+    assert!(matches!(
+        decode_rgba8_limited(&rgba_webp, MAX_MAP_TILE_DIM, 15),
+        Err(RasterError::LimitExceeded {
+            width: 2,
+            height: 2,
+            estimated_bytes: 16,
+            limit_bytes: 15,
+        })
+    ));
+
+    // 3. Synthetic animated WebP (VP8X animation bit 0x02 + ANIM + ANMF wrapping a valid 1x1 VP8L frame).
+    let frame_1x1 = encode_lossless_webp(&[10, 20, 30], 1, 1, image_webp::ColorType::Rgb8);
+    // Extract the VP8L chunk (starts at byte 12 of a simple lossless WebP).
+    let vp8l_chunk = &frame_1x1[12..];
+    let anmf_payload_len = 16u32 + vp8l_chunk.len() as u32;
+    let anmf_padded_len = anmf_payload_len + (anmf_payload_len & 1);
+    let riff_payload_len = 4u32 + (8 + 10) + (8 + 6) + (8 + anmf_padded_len);
+    let mut anim_webp = Vec::new();
+    anim_webp.extend_from_slice(b"RIFF");
+    anim_webp.extend_from_slice(&riff_payload_len.to_le_bytes());
+    anim_webp.extend_from_slice(b"WEBP");
+    anim_webp.extend_from_slice(b"VP8X");
+    anim_webp.extend_from_slice(&10u32.to_le_bytes());
+    anim_webp.extend_from_slice(&[0x02, 0, 0, 0]); // flags: animation bit set
+    anim_webp.extend_from_slice(&[0, 0, 0]); // canvas_width - 1 = 0 (1 px)
+    anim_webp.extend_from_slice(&[0, 0, 0]); // canvas_height - 1 = 0 (1 px)
+    anim_webp.extend_from_slice(b"ANIM");
+    anim_webp.extend_from_slice(&6u32.to_le_bytes());
+    anim_webp.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    anim_webp.extend_from_slice(b"ANMF");
+    anim_webp.extend_from_slice(&anmf_payload_len.to_le_bytes());
+    anim_webp.extend_from_slice(&[
+        0, 0, 0, // frame X / 2
+        0, 0, 0, // frame Y / 2
+        0, 0, 0, // frame width - 1
+        0, 0, 0, // frame height - 1
+        10, 0, 0, // frame duration ms
+        0, // flags
+    ]);
+    anim_webp.extend_from_slice(vp8l_chunk);
+    if anmf_payload_len & 1 == 1 {
+        anim_webp.push(0);
+    }
+    assert!(has_webp_magic(&anim_webp));
+    assert!(matches!(
+        decode_map_tile_with_mipmaps(&anim_webp),
+        Err(RasterError::UnsupportedFormat)
+    ));
+}
+
+#[test]
+fn premultiplied_decode_premultiplies_in_linear_light_and_builds_fringe_free_mips() {
+    // 2x2 RGBA PNG:
+    // (0,0): opaque white [255,255,255,255]
+    // (1,0): 50% alpha white [255,255,255,128] -> linear 0.502 -> sRGB ~188
+    // (0,1): fully transparent red [255,0,0,0] -> must zero RGB to [0,0,0,0]
+    // (1,1): fully transparent black [0,0,0,0]
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("header");
+        writer
+            .write_image_data(&[
+                255, 255, 255, 255, //
+                255, 255, 255, 128, //
+                255, 0, 0, 0, //
+                0, 0, 0, 0,
+            ])
+            .expect("write");
+    }
+
+    // Straight-alpha decode leaves semi-transparent RGB un-premultiplied.
+    let straight = decode_map_tile_with_mipmaps(&png_bytes).expect("straight");
+    assert_eq!(&straight.data()[4..8], &[255, 255, 255, 128]);
+    assert_eq!(&straight.data()[8..12], &[255, 0, 0, 0]);
+
+    // Premultiplied decode zeroes transparent RGB and premultiplies in linear light.
+    let premul = decode_map_tile_premultiplied_with_mipmaps(&png_bytes).expect("premul");
+    assert_eq!(&premul.data()[0..4], &[255, 255, 255, 255]);
+    assert!(
+        premul.data()[4].abs_diff(188) <= 2 && premul.data()[7] == 128,
+        "expected linear premul sRGB ~188 at alpha=128, got {:?}",
+        &premul.data()[4..8]
+    );
+    assert_eq!(&premul.data()[8..12], &[0, 0, 0, 0]);
+    assert_eq!(&premul.data()[12..16], &[0, 0, 0, 0]);
+
+    // Mip 1 (1x1): average linear premul RGB = (1.0 + 128/255 + 0 + 0) / 4 = 0.3755 -> sRGB ~165;
+    // average alpha = (255 + 128 + 0 + 0) / 4 = 96.
+    // Dividing linear premul RGB by alpha recovers pure white (1.0) with zero darkening!
+    let mip1 = premul.mip_data(1).expect("mip1");
+    let to_lin = crate::color::srgb_to_linear_lut();
+    let lin_r = to_lin[usize::from(mip1[0])];
+    let a = f32::from(mip1[3]) / 255.0;
+    assert!(
+        (lin_r / a - 1.0).abs() < 0.03,
+        "premul mip must preserve pure white energy without dark fringe: mip1={mip1:?}, lin_r={lin_r}, a={a}"
+    );
+}

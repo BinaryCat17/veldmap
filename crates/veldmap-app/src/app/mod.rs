@@ -72,6 +72,7 @@ const PNG_GPU_POLL_INTERVAL: Duration = Duration::from_millis(8);
 struct DeferredStartupSession {
     open_layers: Vec<SavedLayerEntry>,
     open_vectors: Vec<SavedVectorEntry>,
+    xyz_overlays: Vec<crate::storage::session::SavedXyzOverlayEntry>,
     swipe: Option<SavedSwipeState>,
     scene_clock: Option<veldmap_storage::wire::SceneClockWire>,
 }
@@ -407,6 +408,7 @@ impl VeldmapApp {
             app.deferred_startup_session = Some(DeferredStartupSession {
                 open_layers: restored_session.workspace.open_layers,
                 open_vectors: restored_session.workspace.open_vectors,
+                xyz_overlays: restored_session.workspace.xyz_overlays,
                 swipe: restored_session.workspace.swipe,
                 scene_clock: restored_session.workspace.scene_clock,
             });
@@ -414,6 +416,7 @@ impl VeldmapApp {
             app.queue_restored_session(
                 restored_session.workspace.open_layers,
                 restored_session.workspace.open_vectors,
+                restored_session.workspace.xyz_overlays,
                 restored_session.workspace.swipe,
                 restored_session.workspace.scene_clock,
                 AuthTrust::LocalSession,

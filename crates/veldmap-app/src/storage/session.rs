@@ -20,6 +20,7 @@ pub(crate) use super::layers::{
     SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
 };
 use super::layers::{default_one_f32, default_true};
+use super::settings::CUSTOM_MAX_LEVEL_RANGE;
 use super::wire::SceneClockWire;
 
 /// Current on-disk schema version for both `session.json` and portable
@@ -51,6 +52,79 @@ where
         Err(serde::de::Error::custom(format!(
             "unsupported workspace schema version {v} (requires v{WORKSPACE_SCHEMA_VERSION})"
         )))
+    }
+}
+
+/// Secret-free Pass-2 transparent XYZ tile overlay reference persisted inside
+/// `session.json` and portable `.veldmap.json` project files.
+///
+/// Never persists private API keys: BYOK credentials live strictly in `0600`
+/// `settings.json` (`AppSettings::xyz`) and are resolved at runtime with
+/// origin/profile fencing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedXyzOverlayEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile_name: Option<String>,
+    pub(crate) name: String,
+    pub(crate) url_template: String,
+    pub(crate) tms_flip_y: bool,
+    pub(crate) max_level: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) attribution: String,
+    #[serde(default = "default_true")]
+    pub(crate) visible: bool,
+    #[serde(default = "default_one_f32")]
+    pub(crate) opacity: f32,
+}
+
+impl Default for SavedXyzOverlayEntry {
+    fn default() -> Self {
+        Self {
+            profile_name: None,
+            name: "XYZ Overlay".to_owned(),
+            url_template: String::new(),
+            tms_flip_y: false,
+            max_level: 14,
+            attribution: String::new(),
+            visible: true,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl SavedXyzOverlayEntry {
+    /// Validate and template-sanitize `url_template` (preserving `{key}` /
+    /// `{api_key}` and benign query parameters while stripping `user:pass@`,
+    /// `#fragment`, and literal query secrets), clamping bounds. Returns
+    /// `false` if `url_template` is invalid and the entry should be dropped.
+    pub(crate) fn sanitize(&mut self) -> bool {
+        let Some(clean) =
+            veldmap_net::sanitize_xyz_url_template_for_persistence(&self.url_template)
+        else {
+            return false;
+        };
+        self.url_template = clean;
+        self.profile_name = self
+            .profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
+            self.name = self
+                .profile_name
+                .clone()
+                .unwrap_or_else(|| "XYZ Overlay".to_owned());
+        }
+        self.attribution = self.attribution.trim().to_owned();
+        self.max_level = self.max_level.clamp(
+            *CUSTOM_MAX_LEVEL_RANGE.start(),
+            *CUSTOM_MAX_LEVEL_RANGE.end(),
+        );
+        self.opacity = clamp_opacity(self.opacity);
+        true
     }
 }
 
@@ -171,6 +245,8 @@ pub(crate) struct CameraBookmark {
 pub(crate) struct WorkspaceSnapshot {
     pub(crate) open_layers: Vec<SavedLayerEntry>,
     pub(crate) open_vectors: Vec<SavedVectorEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) xyz_overlays: Vec<SavedXyzOverlayEntry>,
     pub(crate) bookmarks: Vec<CameraBookmark>,
     pub(crate) last_camera: Option<SavedCameraPose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +263,7 @@ impl WorkspaceSnapshot {
         for vec_layer in &mut self.open_vectors {
             vec_layer.opacity = clamp_opacity(vec_layer.opacity);
         }
+        self.xyz_overlays.retain_mut(SavedXyzOverlayEntry::sanitize);
         self.bookmarks
             .retain(|b| !b.name.trim().is_empty() && b.pose.is_valid());
         self.bookmarks.truncate(MAX_BOOKMARKS);

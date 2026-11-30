@@ -97,6 +97,26 @@ pub struct DrawVectorLayer {
     pub mesh: Arc<VectorMesh>,
 }
 
+/// Single Pass-2 transparent WebMercator XYZ overlay tile draw entry carrying a
+/// premultiplied-alpha GPU carrier texture.
+#[derive(Clone, Debug)]
+pub struct DrawXyzOverlayTile {
+    pub visible: VisibleTile,
+    pub texture: Arc<GpuTile>,
+    /// Final UV sub-rectangle `(u_offset, v_offset, u_scale, v_scale)` in
+    /// `texture`'s coordinate space.
+    pub uv_rect: [f32; 4],
+}
+
+/// Ordered Pass-2 transparent WebMercator XYZ tile overlay layer rendered above
+/// analytical raster overlays and below draped vectors & graticule (unclipped
+/// across split-screen swipe halves as a reference layer).
+#[derive(Clone, Debug)]
+pub struct DrawXyzOverlayLayer {
+    pub opacity: f32,
+    pub tiles: Vec<DrawXyzOverlayTile>,
+}
+
 /// Immutable per-frame draw snapshot built on the app thread (cached by
 /// `(camera_key, scene_generation)` so 120 Hz mouse hover never rebuilds tile
 /// lists) and handed to `GlobePaintCallback`.
@@ -105,12 +125,16 @@ pub struct DrawSnapshot {
     pub camera: Camera,
     pub tiles: Vec<DrawTile>,
     /// Ordered post-body draped raster overlays rendered bottom-to-top inside
-    /// Pass 2 (`depth_stencil_attachment: None`) before the procedural
-    /// graticule.
+    /// Pass 2 (`depth_stencil_attachment: None`) before Pass-2 XYZ overlays,
+    /// vectors, and the procedural graticule.
     pub overlays: Vec<DrawOverlayLayer>,
+    /// Ordered Pass-2 transparent WebMercator XYZ tile overlays rendered above
+    /// analytical rasters and below vectors & graticule (unclipped across
+    /// split-screen swipe halves).
+    pub xyz_overlays: Vec<DrawXyzOverlayLayer>,
     /// Ordered draped vector overlays (GeoJSON, geodesic measurements, and
-    /// STAC AOI / footprints / highlights) rendered in Pass 2 above raster
-    /// overlays and below the procedural graticule.
+    /// STAC AOI / footprints / highlights) rendered in Pass 2 above raster &
+    /// XYZ overlays and below the procedural graticule.
     pub vectors: Vec<DrawVectorLayer>,
     pub grid_cells: u32,
     pub show_graticule: bool,
@@ -177,6 +201,7 @@ impl DrawSnapshot {
             camera: params.camera,
             tiles,
             overlays: Vec::new(),
+            xyz_overlays: Vec::new(),
             vectors: Vec::new(),
             grid_cells: params.config.grid_cells.max(1),
             show_graticule: params.show_graticule,

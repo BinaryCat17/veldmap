@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
-use veldmap_core::tile::TileKey;
+use veldmap_core::tile::{SourceId, TileKey};
 
 use crate::basemap::LiveBasemapSpec;
 use crate::context::{NetContext, NetworkGate};
@@ -140,13 +140,14 @@ impl LiveTilePipeline {
         Self { shared }
     }
 
-    /// Switch the active live basemap specification (or `None` when viewing
-    /// offline / ellipsoid-only), immediately cancelling all in-flight HTTP
-    /// and queued CPU decode jobs from any previous source.
-    pub fn set_active_spec(&self, spec: Option<LiveBasemapSpec>) {
+    /// Replace the full set of active live tile sources (1 optional Pass-1
+    /// basemap + zero or more Pass-2 transparent XYZ overlays), cancelling
+    /// in-flight HTTP and queued CPU decode jobs strictly for removed or
+    /// modified sources without disturbing unchanged active streams.
+    pub fn set_active_specs(&self, specs: impl IntoIterator<Item = LiveBasemapSpec>) {
         let to_cancel = {
             let mut st = lock_unpoisoned(&self.shared.state);
-            let Some((tokens, hosts)) = st.set_active_spec(spec) else {
+            let Some((tokens, hosts)) = st.set_active_specs(specs) else {
                 return;
             };
             self.shared
@@ -159,6 +160,13 @@ impl LiveTilePipeline {
             tok.cancel();
         }
         self.shared.notify.notify_one();
+    }
+
+    /// Switch to a single active live basemap specification (or `None` when
+    /// viewing offline / ellipsoid-only), cancelling all in-flight HTTP and
+    /// queued CPU decode jobs from any previous source.
+    pub fn set_active_spec(&self, spec: Option<LiveBasemapSpec>) {
+        self.set_active_specs(spec);
     }
 
     /// Replace the visible-first fetch queue with `wanted`, immediately
@@ -187,13 +195,27 @@ impl LiveTilePipeline {
         self.shared.notify.notify_one();
     }
 
-    /// Clear failure / offline markers and per-host cooldowns strictly for the
-    /// active basemap's hosts, immediately re-queueing any previously failed
-    /// keys still in `last_wanted`.
+    /// Clear failure / offline markers and per-host cooldowns across all
+    /// active sources, immediately re-queueing any previously failed keys
+    /// still in `last_wanted`.
     pub fn retry_failed(&self) {
         {
             let mut st = lock_unpoisoned(&self.shared.state);
             let hosts = st.retry_failed();
+            self.shared
+                .host_limiters
+                .clear_cooldowns_for(hosts.iter().map(String::as_str));
+        }
+        self.shared.notify.notify_one();
+    }
+
+    /// Clear failure / offline markers and per-host cooldowns strictly for
+    /// `source`, immediately re-queueing any previously failed keys of
+    /// `source` still in `last_wanted`.
+    pub fn retry_failed_source(&self, source: SourceId) {
+        {
+            let mut st = lock_unpoisoned(&self.shared.state);
+            let hosts = st.retry_failed_source(source);
             self.shared
                 .host_limiters
                 .clear_cooldowns_for(hosts.iter().map(String::as_str));
@@ -207,9 +229,19 @@ impl LiveTilePipeline {
         self.shared.notify.notify_one();
     }
 
-    /// Snapshot observable status counters for the GIS UI.
+    /// Snapshot observable status counters aggregated across all active sources.
     pub fn status(&self) -> NetworkStatus {
         let mut status = lock_unpoisoned(&self.shared.state).status();
+        if self.shared.network_gate.is_offline() {
+            status.offline = true;
+        }
+        status
+    }
+
+    /// Snapshot isolated observable status counters strictly for `source` so
+    /// one failing Pass-2 overlay never marks the Pass-1 basemap offline.
+    pub fn status_for_source(&self, source: SourceId) -> NetworkStatus {
+        let mut status = lock_unpoisoned(&self.shared.state).status_for_source(source);
         if self.shared.network_gate.is_offline() {
             status.offline = true;
         }

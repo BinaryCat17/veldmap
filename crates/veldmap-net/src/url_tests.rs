@@ -180,3 +180,56 @@ fn canonical_endpoint_origin_and_query_fragment_helpers_work() {
     ));
     assert!(!url_has_presigned_query("https://example.com/a.tif"));
 }
+
+#[test]
+fn xyz_template_sanitization_preserves_placeholders_and_benign_params_and_strips_secrets() {
+    // Preserves {s}/{z}/{x}/{y}/{key}/{api_key} and benign query params while
+    // stripping user:pass@, #fragment, and literal secret query params.
+    assert_eq!(
+        sanitize_xyz_url_template_for_persistence(
+            "  HTTPS://alice:pw@tiles.example.com/{z}/{x}/{y}.webp?layers=cadastral&key={key}&token=literal_secret&style=light#frag  "
+        )
+        .as_deref(),
+        Some("https://tiles.example.com/{z}/{x}/{y}.webp?layers=cadastral&key={key}&style=light")
+    );
+    assert_eq!(
+        sanitize_xyz_url_template_for_persistence(
+            "https://{s}.tiles.example.com/{z}/{x}/{-y}.png?api_key={api_key}&access_token=topsecret"
+        )
+        .as_deref(),
+        Some("https://{s}.tiles.example.com/{z}/{x}/{-y}.png?api_key={api_key}")
+    );
+    assert_eq!(
+        sanitize_xyz_url_template_for_persistence(
+            "https://tiles.example.com/{z}/{x}/{y}.png?key=hardcoded_key_123"
+        )
+        .as_deref(),
+        Some("https://tiles.example.com/{z}/{x}/{y}.png")
+    );
+    assert!(sanitize_xyz_url_template_for_persistence("ftp://host/{z}/{x}/{y}.png").is_none());
+    assert!(
+        sanitize_xyz_url_template_for_persistence("https://host/no-placeholders.png").is_none()
+    );
+
+    // Origin matching across exact hosts, default ports, and {s} subdomains.
+    assert!(same_xyz_template_origin(
+        "https://tiles.example.com:443/{z}/{x}/{y}.png?key={key}",
+        "HTTPS://TILES.EXAMPLE.COM/{z}/{x}/{y}.webp?key={key}"
+    ));
+    assert!(same_xyz_template_origin(
+        "https://{s}.tiles.example.com/{z}/{x}/{y}.png",
+        "https://{s}.tiles.example.com/{z}/{x}/{y}.webp"
+    ));
+    assert!(same_xyz_template_origin(
+        "https://a.tiles.example.com/{z}/{x}/{y}.png",
+        "https://{s}.tiles.example.com/{z}/{x}/{y}.png"
+    ));
+    assert!(!same_xyz_template_origin(
+        "http://tiles.example.com/{z}/{x}/{y}.png",
+        "https://tiles.example.com/{z}/{x}/{y}.png"
+    ));
+    assert!(!same_xyz_template_origin(
+        "https://evil.example.com/{z}/{x}/{y}.png",
+        "https://tiles.example.com/{z}/{x}/{y}.png"
+    ));
+}

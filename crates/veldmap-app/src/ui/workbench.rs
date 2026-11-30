@@ -3,6 +3,7 @@
 
 use eframe::egui;
 
+use crate::basemap::XyzOverlaySummary;
 use crate::layers::LayerSummary;
 use crate::stac::StacViewSnapshot;
 use crate::vectors::VectorLayerSummary;
@@ -45,6 +46,8 @@ pub(crate) struct WorkbenchFrameOutput {
 pub(crate) enum WorkbenchTabInputs<'a> {
     Layers {
         layer_summaries: &'a [LayerSummary],
+        xyz_overlays: &'a [XyzOverlaySummary],
+        xyz_profile_names: &'a [String],
         unavailable_notices: &'a [UnavailableLayerNotice],
         state: &'a mut LayersPanelState,
     },
@@ -109,6 +112,8 @@ pub(crate) fn show_workbench_panel(
             match inputs.tab {
                 WorkbenchTabInputs::Layers {
                     layer_summaries,
+                    xyz_overlays,
+                    xyz_profile_names,
                     unavailable_notices,
                     state,
                 } => {
@@ -116,6 +121,8 @@ pub(crate) fn show_workbench_panel(
                         ui,
                         layer_summaries,
                         inputs.vector_summaries,
+                        xyz_overlays,
+                        xyz_profile_names,
                         unavailable_notices,
                         state,
                     );

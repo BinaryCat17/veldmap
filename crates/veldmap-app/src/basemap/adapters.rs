@@ -8,7 +8,10 @@ use veldmap_core::tile::QuadTileId;
 use veldmap_net::{
     BlobLease, BlobStoreError, DecodeFailure, DecodeRequest, TileBlobStore, TileDecodeExecutor,
 };
-use veldmap_raster::{DecodeJob, DecodeJobKey, DecodePoolHandle, decode_map_tile_with_mipmaps};
+use veldmap_raster::{
+    DecodeJob, DecodeJobKey, DecodePoolHandle, decode_map_tile_premultiplied_with_mipmaps,
+    decode_map_tile_with_mipmaps,
+};
 use veldmap_storage::{DiskTileEntry, DiskTileKey, StorageError, TileBlobEncoding, TileDiskCache};
 
 use crate::gpu_tiles::UploadSender;
@@ -96,6 +99,7 @@ pub(super) struct RasterDecodeExecutor {
 impl TileDecodeExecutor for RasterDecodeExecutor {
     fn submit(&self, req: DecodeRequest) -> bool {
         let key = req.key;
+        let premultiplied_alpha = req.premultiplied_alpha;
         let queued_bytes = req.bytes.len();
         let cancel = req.cancel.clone();
         let done_tx = self.done_tx.clone();
@@ -109,32 +113,42 @@ impl TileDecodeExecutor for RasterDecodeExecutor {
             key: DecodeJobKey::Tile(key),
             queued_bytes,
             cancel: req.cancel,
-            work: Box::new(move || match decode_map_tile_with_mipmaps(&bytes) {
-                Ok(tile) => {
-                    if shutdown.is_cancelled() || cancel.is_cancelled() {
-                        on_decoded.complete(Err(DecodeFailure::Aborted));
-                        return;
-                    }
-                    if let Some(quad_id) = key.quad_id() {
-                        polar_rim.ingest_live_tile(key.source, quad_id, &tile);
-                    }
-                    match done_tx.send_if_uncancelled((key, tile), &cancel) {
-                        Ok(true) => {
-                            on_decoded.complete(Ok(()));
-                            (wakeup)();
-                        }
-                        Ok(false) | Err(_) => {
+            work: Box::new(move || {
+                let decoded = if premultiplied_alpha {
+                    decode_map_tile_premultiplied_with_mipmaps(&bytes)
+                } else {
+                    decode_map_tile_with_mipmaps(&bytes)
+                };
+                match decoded {
+                    Ok(tile) => {
+                        if shutdown.is_cancelled() || cancel.is_cancelled() {
                             on_decoded.complete(Err(DecodeFailure::Aborted));
+                            return;
+                        }
+                        // Skip polar-rim ingestion for Pass-2 transparent XYZ
+                        // overlays (only Pass-1 opaque basemaps synthesize
+                        // harmonic polar caps).
+                        if !premultiplied_alpha && let Some(quad_id) = key.quad_id() {
+                            polar_rim.ingest_live_tile(key.source, quad_id, &tile);
+                        }
+                        match done_tx.send_if_uncancelled((key, tile), &cancel) {
+                            Ok(true) => {
+                                on_decoded.complete(Ok(()));
+                                (wakeup)();
+                            }
+                            Ok(false) | Err(_) => {
+                                on_decoded.complete(Err(DecodeFailure::Aborted));
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        ?key,
-                        error = %err,
-                        "Failed to decode map tile payload"
-                    );
-                    on_decoded.complete(Err(DecodeFailure::InvalidPayload(err.to_string())));
+                    Err(err) => {
+                        tracing::debug!(
+                            ?key,
+                            error = %err,
+                            "Failed to decode map tile payload"
+                        );
+                        on_decoded.complete(Err(DecodeFailure::InvalidPayload(err.to_string())));
+                    }
                 }
             }),
         })

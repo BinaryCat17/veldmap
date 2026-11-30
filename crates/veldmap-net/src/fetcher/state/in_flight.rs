@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::TileKey;
+use veldmap_core::tile::{SourceId, TileKey};
 
 #[derive(Default)]
 pub(super) struct InFlightTable {
@@ -15,6 +15,10 @@ pub(super) struct InFlightTable {
 impl InFlightTable {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(super) fn count_for_source(&self, source: SourceId) -> usize {
+        self.entries.keys().filter(|k| k.source == source).count()
     }
 
     pub(super) fn contains(&self, key: &TileKey) -> bool {

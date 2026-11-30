@@ -6,6 +6,7 @@
 //! the exact same per-tile vertex buffer and shared static index buffer (`full`
 //! range for body + skirts, `surface` range for graticule).
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
@@ -19,7 +20,7 @@ use wgpu::util::DeviceExt;
 
 use super::graticule::TileGridAnchor;
 use super::mesh_cache::{DEFAULT_MESH_CACHE_BYTES, ElasticMeshCache, push_grid_quad_indices};
-use super::snapshot::DrawTile;
+use super::snapshot::{DrawTile, DrawXyzOverlayLayer};
 
 pub(super) struct CachedTileMesh {
     pub(super) buffer: wgpu::Buffer,
@@ -87,29 +88,47 @@ impl TileMeshCache {
         self.meshes.clear_and_reset_cap();
     }
 
-    /// Ensure every tile in `tiles` has an uploaded vertex buffer without
-    /// evicting earlier tiles of the current frame, while relaxing the cache
-    /// ceiling back toward [`DEFAULT_MESH_CACHE_BYTES`] once demand subsides.
+    /// Ensure every tile in the deduplicated Pass-1 + Pass-2 union has an
+    /// uploaded vertex buffer without evicting earlier tiles of the current
+    /// frame, while relaxing the cache ceiling back toward
+    /// [`DEFAULT_MESH_CACHE_BYTES`] once demand subsides.
     pub(super) fn prepare_for_tiles(
         &mut self,
         device: &wgpu::Device,
         grid_cells: u32,
         tiles: &[DrawTile],
+        xyz_overlays: &[DrawXyzOverlayLayer],
     ) {
         self.ensure_grid_cells(device, grid_cells);
+        let extra_cap: usize = xyz_overlays.iter().map(|l| l.tiles.len()).sum();
+        let mut seen: HashSet<QuadTileId> = HashSet::with_capacity(tiles.len() + extra_cap);
+        let mut unique_tiles: Vec<&VisibleTile> = Vec::with_capacity(tiles.len() + extra_cap);
+        for draw in tiles {
+            if seen.insert(draw.visible.id) {
+                unique_tiles.push(&draw.visible);
+            }
+        }
+        for layer in xyz_overlays {
+            for draw in &layer.tiles {
+                if seen.insert(draw.visible.id) {
+                    unique_tiles.push(&draw.visible);
+                }
+            }
+        }
+
         let stride = (self.grid_cells + 1) as usize;
         let single_tile_bytes = (stride * stride + 4 * stride) * std::mem::size_of::<TileVertex>();
-        let needed_bytes = tiles.len().saturating_mul(single_tile_bytes);
+        let needed_bytes = unique_tiles.len().saturating_mul(single_tile_bytes);
 
         self.meshes
-            .begin_frame(needed_bytes, tiles.iter().map(|draw| &draw.visible.id));
+            .begin_frame(needed_bytes, unique_tiles.iter().map(|vis| &vis.id));
 
-        for draw in tiles {
-            let id = draw.visible.id;
+        for vis in &unique_tiles {
+            let id = vis.id;
             if self.meshes.peek(&id).is_some() {
                 continue;
             }
-            let (verts, grid_anchor) = build_tile_mesh_data(&draw.visible, self.grid_cells);
+            let (verts, grid_anchor) = build_tile_mesh_data(vis, self.grid_cells);
             let byte_size = std::mem::size_of_val(verts.as_slice());
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("quadtree tile RTC vertex buffer"),

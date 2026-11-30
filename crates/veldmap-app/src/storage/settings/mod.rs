@@ -22,8 +22,8 @@ use super::wire::deserialize_lossy_str_default;
 
 use basemap::DEFAULT_GIBS_DATE;
 pub(crate) use basemap::{
-    BasemapConfigView, BasemapSelection, CUSTOM_MAX_LEVEL_RANGE, CustomXyzSettings,
-    validate_custom_url_template, validate_gibs_date,
+    BasemapConfigView, BasemapSelection, CUSTOM_MAX_LEVEL_RANGE, XyzProfile, XyzSettings,
+    resolve_xyz_overlay_api_key, sanitize_imported_xyz_overlay_profile, validate_gibs_date,
 };
 pub(crate) use stac::{StacAuthKind, StacProfile, StacSettings};
 
@@ -67,7 +67,7 @@ const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub(crate) struct AppSettingsDraft {
     pub(crate) active_basemap: BasemapSelection,
     pub(crate) gibs_date: String,
-    pub(crate) custom_xyz: CustomXyzSettings,
+    pub(crate) xyz: XyzSettings,
     pub(crate) disk_cache_max_mb: u64,
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
     pub(crate) offline_mode: bool,
@@ -79,7 +79,7 @@ impl AppSettingsDraft {
         Self {
             active_basemap: settings.active_basemap,
             gibs_date: settings.gibs_date.clone(),
-            custom_xyz: settings.custom_xyz.clone(),
+            xyz: settings.xyz.clone(),
             disk_cache_max_mb: settings.disk_cache_max_mb,
             gpu_tile_cache_max_mb: settings.gpu_tile_cache_max_mb,
             offline_mode: settings.offline_mode,
@@ -96,14 +96,12 @@ impl AppSettingsDraft {
         {
             target.gibs_date = self.gibs_date.clone();
         }
-        // Never overwrite a valid persisted Custom XYZ configuration with a
-        // half-typed invalid URL when saving unrelated settings, while still
-        // allowing an intentionally cleared empty URL to be persisted.
-        if self.active_basemap == BasemapSelection::CustomXyz
-            || self.custom_xyz.url_template.trim().is_empty()
-            || validate_custom_url_template(&self.custom_xyz.url_template).is_ok()
-        {
-            target.custom_xyz = self.custom_xyz.clone();
+        // Never overwrite valid persisted BYOK XYZ profiles with half-typed
+        // invalid URL templates when saving unrelated settings.
+        if self.xyz.validation_error().is_none() {
+            let mut xyz = self.xyz.clone();
+            xyz.normalize();
+            target.xyz = xyz;
         }
         target.disk_cache_max_mb = self.disk_cache_max_mb;
         target.gpu_tile_cache_max_mb = self.gpu_tile_cache_max_mb;
@@ -124,7 +122,7 @@ pub(crate) struct AppSettings {
     #[serde(deserialize_with = "deserialize_lossy_str_default")]
     pub(crate) active_basemap: BasemapSelection,
     pub(crate) gibs_date: String,
-    pub(crate) custom_xyz: CustomXyzSettings,
+    pub(crate) xyz: XyzSettings,
     pub(crate) disk_cache_max_mb: u64,
     /// Optional user GPU tile cache cap in MiB (`None` = host-RAM-scaled auto cap).
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
@@ -141,7 +139,7 @@ impl Default for AppSettings {
             version: SETTINGS_SCHEMA_VERSION,
             active_basemap: BasemapSelection::BundledBlueMarble,
             gibs_date: DEFAULT_GIBS_DATE.to_owned(),
-            custom_xyz: CustomXyzSettings::default(),
+            xyz: XyzSettings::default(),
             disk_cache_max_mb: DEFAULT_DISK_CACHE_MAX_MB,
             gpu_tile_cache_max_mb: None,
             show_graticule: true,
@@ -152,19 +150,19 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    /// Borrow the basemap-specific subset of settings for `BasemapManager`.
+    /// Borrow the basemap-specific subset of settings for `TileStreamManager`.
     pub(crate) fn basemap_config(&self) -> BasemapConfigView<'_> {
         BasemapConfigView {
             active_basemap: self.active_basemap,
             gibs_date: &self.gibs_date,
-            custom_xyz: &self.custom_xyz,
+            xyz: &self.xyz,
         }
     }
 
     /// Clamp numeric settings and sanitize fields loaded from disk.
     pub(super) fn normalize(&mut self) {
         self.version = SETTINGS_SCHEMA_VERSION;
-        self.custom_xyz.normalize();
+        self.xyz.normalize();
         self.disk_cache_max_mb = self
             .disk_cache_max_mb
             .clamp(MIN_DISK_CACHE_MAX_MB, MAX_DISK_CACHE_MAX_MB);

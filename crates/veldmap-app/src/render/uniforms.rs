@@ -129,6 +129,14 @@ pub(super) struct TileUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct XyzOverlayUniform {
+    pub(super) offset_eye: [f32; 3],
+    pub(super) opacity: f32,
+    pub(super) uv_rect: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct OverlayPatchUniform {
     pub(super) offset_eye: [f32; 3],
     pub(super) opacity: f32,
@@ -436,6 +444,15 @@ define_uniforms! {
             tile_kind => 12,
             uv_rect => 16,
             grid_anchor => 32,
+        },
+        XyzOverlay => XyzOverlayUniform (
+            32,
+            "xyz overlay per-tile dynamic uniform layout",
+            "arena xyz overlay dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            opacity => 12,
+            uv_rect => 16,
         },
         Overlay => OverlayPatchUniform (
             32,

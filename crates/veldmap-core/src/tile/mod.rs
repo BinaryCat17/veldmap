@@ -41,7 +41,7 @@ pub use pyramid::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use quadtree::describe_tile;
-pub use quadtree::{DEFAULT_GRID_CELLS, QuadtreeConfig, VisibleTile, traverse};
+pub use quadtree::{DEFAULT_GRID_CELLS, QuadtreeConfig, VisibleTile, traverse, traverse_non_polar};
 pub use scheme::{GlobeScheme, PlanetaryScheme, TileScheme};
 
 #[cfg(test)]

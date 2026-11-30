@@ -1,19 +1,21 @@
-//! Memory-bounded PNG/JPEG map-tile decoding and equirectangular image
-//! decoding built directly on `png` and `jpeg-decoder` with explicit
-//! dimension and peak-allocation caps.
+//! Memory-bounded PNG/JPEG/WebP map-tile decoding and equirectangular image
+//! decoding built directly on `png`, `jpeg-decoder`, and `image-webp` with
+//! explicit dimension and peak-allocation caps.
 
 use std::io::Cursor;
 
 use veldmap_core::tile::{DecodedTile, PixelFormat};
 
 use crate::RasterError;
+use crate::color::premultiply_srgb_rgba8_in_place;
 use crate::image_codec::{
     build_jpeg_decoder, build_normalized_png_decoder, decode_jpeg_pixels_to_rgb8,
-    decode_jpeg_pixels_to_rgba8, has_jpeg_magic, has_png_magic, jpeg_codec_working_bytes,
-    jpeg_pixel_format_bpp, jpeg_pixel_format_channels, png_u8_to_rgb8, png_u8_to_rgba8,
+    decode_jpeg_pixels_to_rgba8, has_jpeg_magic, has_png_magic, has_webp_magic,
+    jpeg_codec_working_bytes, jpeg_pixel_format_bpp, jpeg_pixel_format_channels, png_u8_to_rgb8,
+    png_u8_to_rgba8, rgb_to_rgba8, rgba_to_rgb8,
 };
 
-use crate::mipmap::generate_tile_mipmaps;
+use crate::mipmap::{generate_premultiplied_linear_mipmaps, generate_tile_mipmaps};
 
 /// Maximum single map-tile dimension accepted by [`decode_map_tile`].
 const MAX_MAP_TILE_DIM: u32 = 2048;
@@ -37,17 +39,46 @@ impl TargetFormat {
     }
 }
 
-/// Decode raw PNG or JPEG map-tile bytes into tightly packed `Rgba8UnormSrgb`
-/// pixels under explicit dimension and peak-allocation limits.
+/// Decode raw PNG, JPEG, or WebP map-tile bytes into tightly packed
+/// `Rgba8UnormSrgb` pixels under explicit dimension and peak-allocation limits.
 fn decode_map_tile(bytes: &[u8]) -> Result<DecodedTile, RasterError> {
     decode_rgba8_limited(bytes, MAX_MAP_TILE_DIM, MAX_MAP_TILE_ALLOC_BYTES)
 }
 
-/// Decode raw PNG or JPEG map-tile bytes into tightly packed `Rgba8UnormSrgb`
-/// pixels and populate a complete CPU linear-light mipmap chain.
+/// Decode raw PNG, JPEG, or WebP map-tile bytes into tightly packed straight-
+/// alpha `Rgba8UnormSrgb` pixels and populate a complete CPU linear-light
+/// mipmap chain.
 pub fn decode_map_tile_with_mipmaps(bytes: &[u8]) -> Result<DecodedTile, RasterError> {
     let mut tile = decode_map_tile(bytes)?;
     generate_tile_mipmaps(&mut tile);
+    Ok(tile)
+}
+
+/// Decode raw PNG, JPEG, or WebP map-tile bytes into **linear-light
+/// premultiplied-alpha** `Rgba8UnormSrgb` pixels and populate a matching CPU
+/// premultiplied linear-light mipmap chain for Pass-2 transparent XYZ overlays.
+///
+/// Premultiplying RGB in linear light before sRGB encoding and averaging
+/// premultiplied channels directly across mip levels ensures GPU
+/// `FilterMode::Linear` sampling produces zero dark fringes around transparent
+/// lines and labels without affecting straight-alpha `Display` GeoTIFFs.
+pub fn decode_map_tile_premultiplied_with_mipmaps(
+    bytes: &[u8],
+) -> Result<DecodedTile, RasterError> {
+    let (w, h, mut data) = decode_limited_for_target(
+        bytes,
+        MAX_MAP_TILE_DIM,
+        MAX_MAP_TILE_ALLOC_BYTES,
+        TargetFormat::Rgba8,
+    )?;
+    premultiply_srgb_rgba8_in_place(&mut data);
+    let mut tile = DecodedTile::try_new(w, h, PixelFormat::Rgba8UnormSrgb, data).map_err(|_| {
+        RasterError::InvalidDimensions {
+            width: w,
+            height: h,
+        }
+    })?;
+    generate_premultiplied_linear_mipmaps(&mut tile);
     Ok(tile)
 }
 
@@ -217,6 +248,65 @@ fn decode_jpeg_limited(
     Ok((width, height, data))
 }
 
+fn decode_webp_limited(
+    bytes: &[u8],
+    max_dim: u32,
+    max_alloc_bytes: u64,
+    target: TargetFormat,
+) -> Result<(u32, u32, Vec<u8>), RasterError> {
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
+        .map_err(|err| RasterError::Decode(err.to_string()))?;
+    if decoder.is_animated() {
+        return Err(RasterError::UnsupportedFormat);
+    }
+    let (width, height) = decoder.dimensions();
+    let has_alpha = decoder.has_alpha();
+    let src_bpp = if has_alpha { 4 } else { 3 };
+    let src_matches_target = matches!(
+        (has_alpha, target),
+        (true, TargetFormat::Rgba8) | (false, TargetFormat::Rgb8)
+    );
+    let (conversion_bytes, _estimated_peak) = checked_peak_bytes(
+        width,
+        height,
+        src_bpp,
+        src_matches_target,
+        target,
+        0,
+        DecodeLimits {
+            max_dim,
+            max_alloc_bytes,
+        },
+    )?;
+
+    let buf_len = decoder
+        .output_buffer_size()
+        .ok_or(RasterError::InvalidDimensions { width, height })?;
+    let frame_peak = (buf_len as u64).saturating_add(conversion_bytes);
+    if frame_peak > max_alloc_bytes {
+        return Err(RasterError::LimitExceeded {
+            width,
+            height,
+            estimated_bytes: frame_peak,
+            limit_bytes: max_alloc_bytes,
+        });
+    }
+
+    let mut buf = vec![0u8; buf_len];
+    decoder
+        .read_image(&mut buf)
+        .map_err(|err| RasterError::Decode(err.to_string()))?;
+    drop(decoder);
+
+    let px_count = (width as usize).saturating_mul(height as usize);
+    let data = match (has_alpha, target) {
+        (true, TargetFormat::Rgba8) | (false, TargetFormat::Rgb8) => buf,
+        (false, TargetFormat::Rgba8) => rgb_to_rgba8(&buf, px_count),
+        (true, TargetFormat::Rgb8) => rgba_to_rgb8(&buf, px_count),
+    };
+    Ok((width, height, data))
+}
+
 fn decode_limited_for_target(
     bytes: &[u8],
     max_dim: u32,
@@ -227,6 +317,8 @@ fn decode_limited_for_target(
         decode_png_limited(bytes, max_dim, max_alloc_bytes, target)
     } else if has_jpeg_magic(bytes) {
         decode_jpeg_limited(bytes, max_dim, max_alloc_bytes, target)
+    } else if has_webp_magic(bytes) {
+        decode_webp_limited(bytes, max_dim, max_alloc_bytes, target)
     } else {
         Err(RasterError::UnsupportedFormat)
     }

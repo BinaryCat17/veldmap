@@ -52,8 +52,8 @@ pub use snapshot::{
     DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScratchBand, DrawScratchBandPiece,
     DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
     DrawTemporalDiffLayer, DrawTemporalEpochSwipeLayer, DrawVectorId, DrawVectorLayer,
-    OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, SnapshotBuildParams, TileCarrierPolicy,
-    WarpPatchSet,
+    DrawXyzOverlayLayer, DrawXyzOverlayTile, OverlayMeshKey, OverlayVertexLayout,
+    ReliefTrackParams, SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
 };
 pub use swipe::{SwipeRenderState, snap_split_x};
 pub(crate) use swipe::{SwipeSide, swipe_excluded_side_at_divider};
@@ -93,6 +93,13 @@ pub const GLOBE_WGSL: &str = concat!(
     include_str!("../shaders/camera_common.wgsl"),
     "\n",
     include_str!("../shaders/globe.wgsl"),
+);
+/// Embedded WGSL source for depth-less Pass-2 transparent WebMercator XYZ tile
+/// overlays (premultiplied alpha, skirt-free `surface_indices`).
+pub const XYZ_OVERLAY_WGSL: &str = concat!(
+    include_str!("../shaders/camera_common.wgsl"),
+    "\n",
+    include_str!("../shaders/xyz_overlay.wgsl"),
 );
 /// Embedded WGSL source for depth-less post-body display raster overlay warp meshes.
 pub const OVERLAY_WGSL: &str = concat!(
@@ -224,6 +231,7 @@ pub const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
 #[cfg(any(test, feature = "test-support"))]
 pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("globe.wgsl", GLOBE_WGSL),
+    ("xyz_overlay.wgsl", XYZ_OVERLAY_WGSL),
     ("overlay.wgsl", OVERLAY_WGSL),
     ("overlay_scientific.wgsl", OVERLAY_SCIENTIFIC_WGSL),
     ("overlay_categorical.wgsl", OVERLAY_CATEGORICAL_WGSL),

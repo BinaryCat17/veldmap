@@ -124,6 +124,13 @@ pub struct LiveBasemapSpec {
     hosts: Vec<String>,
     tms_flip_y: bool,
     api_key: Option<EncodedSecret>,
+    /// Whether coarsest `z = 0` root tiles stay pinned across `reconcile_wanted`
+    /// (`true` for Pass-1 basemaps; `false` for Pass-2 regional overlays).
+    pin_root: bool,
+    /// Whether decoded tiles should be premultiplied in linear light before
+    /// sRGB encoding (`false` for Pass-1 opaque basemaps; `true` for Pass-2
+    /// transparent XYZ overlays).
+    premultiplied_alpha: bool,
 }
 
 impl fmt::Debug for LiveBasemapSpec {
@@ -142,6 +149,8 @@ impl fmt::Debug for LiveBasemapSpec {
                 "api_key",
                 &redact_secret_label(self.api_key.as_ref().map(EncodedSecret::raw), "<none>"),
             )
+            .field("pin_root", &self.pin_root)
+            .field("premultiplied_alpha", &self.premultiplied_alpha)
             .finish()
     }
 }
@@ -227,6 +236,32 @@ impl LiveBasemapSpec {
         self.max_level
     }
 
+    /// Whether coarsest `z = 0` root tiles stay pinned across queue
+    /// reconciliation (`true` for Pass-1 basemaps; `false` for Pass-2 regional
+    /// overlays).
+    pub const fn pin_root(&self) -> bool {
+        self.pin_root
+    }
+
+    /// Return a copy of this spec with an explicit root-pinning policy.
+    pub const fn with_pin_root(mut self, pin_root: bool) -> Self {
+        self.pin_root = pin_root;
+        self
+    }
+
+    /// Whether decoded map tiles should use linear-light premultiplied alpha
+    /// (`false` for Pass-1 basemaps; `true` for Pass-2 transparent overlays).
+    pub const fn premultiplied_alpha(&self) -> bool {
+        self.premultiplied_alpha
+    }
+
+    /// Return a copy of this spec with an explicit premultiplied-alpha decode
+    /// mode.
+    pub const fn with_premultiplied_alpha(mut self, premultiplied_alpha: bool) -> Self {
+        self.premultiplied_alpha = premultiplied_alpha;
+        self
+    }
+
     /// Precomputed lowercased `host[:port]` key for `id` (zero allocations).
     pub(crate) fn host_for(&self, id: QuadTileId) -> &str {
         if self.hosts.len() == 1 {
@@ -236,14 +271,26 @@ impl LiveBasemapSpec {
         }
     }
 
-    /// Number of distinct precomputed host entries (1 normally, or 3 for `{s}`).
-    pub(crate) fn host_count(&self) -> usize {
-        self.hosts.len()
-    }
-
     /// Precomputed lowercased `host[:port]` entries owned by this basemap spec.
     pub(crate) fn hosts(&self) -> &[String] {
         &self.hosts
+    }
+
+    /// Merge two active specs that share the exact same [`SourceId`] (e.g. the
+    /// same XYZ template configured as both Pass-1 basemap and a Pass-2
+    /// transparent overlay): takes the higher `max_level`, keeps `pin_root`
+    /// enabled if either spec requires root pinning, and preserves straight-
+    /// alpha default for `decode_rev == 0` when mixed with Pass-1 (Pass-2
+    /// keys carry `decode_rev != 0` to force premultiplied decode).
+    pub(crate) fn merge_same_source(mut self, other: Self) -> Self {
+        debug_assert_eq!(self.source_id, other.source_id);
+        self.max_level = self.max_level.max(other.max_level);
+        self.pin_root |= other.pin_root;
+        self.premultiplied_alpha &= other.premultiplied_alpha;
+        if self.api_key.is_none() {
+            self.api_key = other.api_key;
+        }
+        self
     }
 
     fn preset(cache_key: String, attribution: String, max_level: u8, url_template: String) -> Self {
@@ -258,6 +305,8 @@ impl LiveBasemapSpec {
             hosts,
             tms_flip_y: false,
             api_key: None,
+            pin_root: true,
+            premultiplied_alpha: false,
         }
     }
 
@@ -337,6 +386,8 @@ impl LiveBasemapSpec {
             hosts,
             tms_flip_y: cfg.tms_flip_y,
             api_key,
+            pin_root: true,
+            premultiplied_alpha: false,
         })
     }
 

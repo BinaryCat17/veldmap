@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use veldmap_core::clock::SceneClock;
 use veldmap_storage::wire::SceneClockWire;
 
+use crate::basemap::XyzOverlayOpenSpec;
 use crate::display_name_from_path;
 use crate::layers::LayerId;
 use crate::scene::OpenLayerOutcome;
@@ -13,7 +14,9 @@ use crate::stac::{AuthTrust, sanitize_imported_auth_mode};
 use crate::storage::project::ProjectFile;
 use crate::storage::session::{
     CameraBookmark, SavedCameraPose, SavedLayerEntry, SavedSwipeState, SavedVectorEntry,
+    SavedXyzOverlayEntry,
 };
+use crate::storage::settings::sanitize_imported_xyz_overlay_profile;
 
 use super::VeldmapApp;
 use super::restore_requests::build_layer_open_spec;
@@ -28,6 +31,7 @@ impl VeldmapApp {
         &mut self,
         open_layers: Vec<SavedLayerEntry>,
         open_vectors: Vec<SavedVectorEntry>,
+        xyz_overlays: Vec<SavedXyzOverlayEntry>,
         swipe: Option<SavedSwipeState>,
         scene_clock: Option<SceneClockWire>,
         trust: AuthTrust,
@@ -36,6 +40,18 @@ impl VeldmapApp {
             self.scene
                 .restore_scene_clock(SceneClock::from(&clock_wire));
             self.clock_anchor_date = self.scene.scene_clock().active_date();
+        }
+        let xyz_settings = self.storage.settings().xyz.clone();
+        for mut saved_xyz in xyz_overlays {
+            if trust == AuthTrust::ImportedProject {
+                sanitize_imported_xyz_overlay_profile(
+                    &saved_xyz.url_template,
+                    &mut saved_xyz.profile_name,
+                    &xyz_settings,
+                );
+            }
+            self.scene
+                .add_xyz_overlay(XyzOverlayOpenSpec::from_saved(&saved_xyz), &xyz_settings);
         }
         self.restore_tracker.begin_session_restore(swipe, trust);
         let indexed_layers: Vec<(Option<usize>, SavedLayerEntry)> = open_layers
@@ -121,6 +137,7 @@ impl VeldmapApp {
         let mut project = ProjectFile::default();
         project.open_layers = open_layers;
         project.open_vectors = open_vectors;
+        project.xyz_overlays = self.scene.basemap().saved_xyz_overlays();
         project.bookmarks = self.storage.session().bookmarks.clone();
         project.last_camera = Some(SavedCameraPose::from_camera(&self.camera));
         project.swipe = swipe;
@@ -135,10 +152,18 @@ impl VeldmapApp {
         // Downgrade untrusted cross-origin auth modes before queuing or
         // persisting into `session.json`.
         let stac_settings = self.storage.settings().stac.clone();
+        let xyz_settings = self.storage.settings().xyz.clone();
         for entry in &mut project.open_layers {
             entry.map_remote_auth_modes(|url, mode| {
                 sanitize_imported_auth_mode(url, mode, &stac_settings)
             });
+        }
+        for entry in &mut project.xyz_overlays {
+            sanitize_imported_xyz_overlay_profile(
+                &entry.url_template,
+                &mut entry.profile_name,
+                &xyz_settings,
+            );
         }
 
         // Reset transient tools, UI error/picker state, and in-flight opens
@@ -146,6 +171,10 @@ impl VeldmapApp {
         self.reset_transient_tools();
 
         let _ = self.scene.clear_workspace_layers();
+        for entry in &project.workspace.xyz_overlays {
+            self.scene
+                .add_xyz_overlay(XyzOverlayOpenSpec::from_saved(entry), &xyz_settings);
+        }
         if let Some(clock_wire) = &project.scene_clock {
             self.scene.restore_scene_clock(SceneClock::from(clock_wire));
             self.clock_anchor_date = self.scene.scene_clock().active_date();
@@ -232,9 +261,11 @@ impl VeldmapApp {
             self.storage.session().last_camera
         };
         let scene_clock = Some(SceneClockWire::from(&self.scene.scene_clock()));
+        let xyz_overlays = self.scene.basemap().saved_xyz_overlays();
         let _ = self.storage.mutate_session(|s| {
             s.open_layers = open_layers;
             s.open_vectors = open_vectors;
+            s.xyz_overlays = xyz_overlays;
             if let Some(bookmarks) = replace_bookmarks {
                 s.bookmarks = bookmarks;
             }

@@ -76,6 +76,7 @@ async fn submit_and_await_decode(
     ctx: &PipelineContext,
     key: TileKey,
     bytes: Arc<[u8]>,
+    premultiplied_alpha: bool,
     cancel: &CancelToken,
     guard: InFlightGuard,
     retry_disk: bool,
@@ -84,6 +85,7 @@ async fn submit_and_await_decode(
     let req = DecodeRequest {
         key,
         bytes,
+        premultiplied_alpha,
         cancel: cancel.clone(),
         on_decoded,
     };
@@ -155,8 +157,10 @@ pub(super) async fn run_disk_lookup(
     match read_outcome {
         DiskReadOutcome::Cancelled => {}
         DiskReadOutcome::Hit(bytes, lease) => {
+            let premul = spec.premultiplied_alpha() || key.decode_rev != 0;
             let Some((guard, outcome)) =
-                submit_and_await_decode(&ctx, key, Arc::from(bytes), &cancel, guard, true).await
+                submit_and_await_decode(&ctx, key, Arc::from(bytes), premul, &cancel, guard, true)
+                    .await
             else {
                 return;
             };
@@ -195,8 +199,9 @@ async fn handle_http_payload(
 ) {
     let shared_bytes: Arc<[u8]> = Arc::from(bytes);
     let bytes_for_cache = Arc::clone(&shared_bytes);
+    let premul = spec.premultiplied_alpha() || key.decode_rev != 0;
     let Some((guard, outcome)) =
-        submit_and_await_decode(ctx, key, shared_bytes, cancel, guard, false).await
+        submit_and_await_decode(ctx, key, shared_bytes, premul, cancel, guard, false).await
     else {
         return;
     };

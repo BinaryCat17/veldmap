@@ -29,7 +29,7 @@ use super::readback::{OffscreenReadback, encode_offscreen_readback};
 use super::scratch::ScratchDemand;
 use super::snapshot::{DrawOverlayContent, DrawSnapshot};
 use super::swipe::ResolvedSwipe;
-use super::uniforms::{CameraUniform, TileUniform, UniformSlot};
+use super::uniforms::{CameraUniform, TileUniform, UniformSlot, XyzOverlayUniform};
 use super::vector::VectorRenderer;
 use super::viewport::{RenderParams, ViewportState};
 
@@ -46,6 +46,9 @@ pub struct GlobeRenderer {
     vector: VectorRenderer,
     /// Per-frame dynamic uniform byte offsets for `snapshot.tiles`.
     tile_uniform_offsets: Vec<u32>,
+    /// Per-frame dynamic uniform byte offsets for all tiles across
+    /// `snapshot.xyz_overlays` in draw order.
+    xyz_overlay_uniform_offsets: Vec<u32>,
     viewport: ViewportState,
 }
 
@@ -70,6 +73,7 @@ impl GlobeRenderer {
             overlay,
             vector,
             tile_uniform_offsets: Vec::new(),
+            xyz_overlay_uniform_offsets: Vec::new(),
             viewport,
         }
     }
@@ -178,13 +182,22 @@ impl GlobeRenderer {
         bind_groups: &mut TileBindGroupCache,
         snapshot: &DrawSnapshot,
     ) {
-        self.meshes
-            .prepare_for_tiles(device, snapshot.grid_cells, &snapshot.tiles);
+        self.meshes.prepare_for_tiles(
+            device,
+            snapshot.grid_cells,
+            &snapshot.tiles,
+            &snapshot.xyz_overlays,
+        );
         bind_groups.begin_mrt_frame();
 
         for draw in &snapshot.tiles {
             if let Some(gpu_tile) = &draw.texture {
                 bind_groups.ensure(device, gpu_tile);
+            }
+        }
+        for layer in &snapshot.xyz_overlays {
+            for draw in &layer.tiles {
+                bind_groups.ensure(device, &draw.texture);
             }
         }
 
@@ -226,6 +239,7 @@ impl GlobeRenderer {
         let arena = self.viewport.uniform_arena_mut();
         arena.reset();
         self.tile_uniform_offsets.clear();
+        self.xyz_overlay_uniform_offsets.clear();
 
         let step_deg = snapshot.grid_step_deg.max(1e-6);
         for draw in &snapshot.tiles {
@@ -244,6 +258,19 @@ impl GlobeRenderer {
                 grid_anchor,
             };
             self.tile_uniform_offsets.push(arena.push(&u));
+        }
+
+        for layer in &snapshot.xyz_overlays {
+            let opacity = layer.opacity.clamp(0.0, 1.0);
+            for draw in &layer.tiles {
+                let offset_eye = (draw.visible.origin_ecef_m - eye).as_vec3().to_array();
+                let u = XyzOverlayUniform {
+                    offset_eye,
+                    opacity,
+                    uv_rect: draw.uv_rect,
+                };
+                self.xyz_overlay_uniform_offsets.push(arena.push(&u));
+            }
         }
 
         self.overlay
@@ -315,11 +342,59 @@ impl GlobeRenderer {
         }
     }
 
+    fn record_xyz_overlays_pass<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        bind_groups: &'a TileBindGroupCache,
+        snapshot: &'a DrawSnapshot,
+    ) {
+        if snapshot.xyz_overlays.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipelines.body.xyz_overlay);
+        pass.set_index_buffer(
+            self.meshes.index_buffer().slice(..),
+            wgpu::IndexFormat::Uint32,
+        );
+        // Use skirt-free `surface_indices` so transparent tiles never overlap
+        // along downward perimeter skirts and create dark alpha seams.
+        let surface_indices = self.meshes.surface_indices();
+        let arena = self.viewport.uniform_arena();
+        let mut last_tex_id: Option<u64> = None;
+        let mut offset_cursor = 0usize;
+
+        for layer in &snapshot.xyz_overlays {
+            for draw in &layer.tiles {
+                let dyn_offset = self.xyz_overlay_uniform_offsets[offset_cursor];
+                offset_cursor += 1;
+                let Some(mesh) = self.meshes.peek(&draw.visible.id) else {
+                    continue;
+                };
+                let Some(tex_bg) = bind_groups.get(&draw.texture, PixelFormat::Rgba8UnormSrgb)
+                else {
+                    continue;
+                };
+                pass.set_vertex_buffer(0, mesh.buffer.slice(..));
+                pass.set_bind_group(1, arena.bind_group(UniformSlot::XyzOverlay), &[dyn_offset]);
+                if last_tex_id != Some(draw.texture.tile_id) {
+                    pass.set_bind_group(2, tex_bg, &[]);
+                    last_tex_id = Some(draw.texture.tile_id);
+                }
+                pass.draw_indexed(surface_indices.clone(), 0, 0..1);
+            }
+        }
+    }
+
     fn record_vector_and_graticule_tail<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
+        bind_groups: &'a TileBindGroupCache,
         snapshot: &'a DrawSnapshot,
     ) {
+        // Pass-2 transparent XYZ reference overlays render above analytical
+        // rasters (unclipped across split-screen swipe halves) and below
+        // draped vectors and the procedural graticule.
+        self.record_xyz_overlays_pass(pass, bind_groups, snapshot);
         self.vector.record_pass(
             pass,
             &self.pipelines.vector,
@@ -424,7 +499,9 @@ impl GlobeRenderer {
                 store: wgpu::StoreOp::Store,
             },
         })];
-        let has_tail = !snapshot.vectors.is_empty() || snapshot.show_graticule;
+        let has_tail = !snapshot.xyz_overlays.is_empty()
+            || !snapshot.vectors.is_empty()
+            || snapshot.show_graticule;
         let mut tail_drawn = false;
         let mut layer_cursor = 0usize;
         let overlay_len = snapshot.overlays.len();
@@ -573,13 +650,13 @@ impl GlobeRenderer {
                 bind_groups,
             );
             if draw_tail_here {
-                self.record_vector_and_graticule_tail(&mut post_pass, snapshot);
+                self.record_vector_and_graticule_tail(&mut post_pass, bind_groups, snapshot);
                 tail_drawn = true;
             }
         }
 
         // If no overlay color pass reached the tail (zero overlays, or trailing
-        // skipped/off-screen BandMath layers), record vectors & graticule once.
+        // skipped/off-screen BandMath layers), record XYZ overlays, vectors & graticule once.
         if has_tail && !tail_drawn {
             let mut post_pass = begin_color_only_pass(
                 encoder,
@@ -587,7 +664,7 @@ impl GlobeRenderer {
                 &color_load_attachment,
             );
             post_pass.set_bind_group(0, self.viewport.camera_bind_group(), &[]);
-            self.record_vector_and_graticule_tail(&mut post_pass, snapshot);
+            self.record_vector_and_graticule_tail(&mut post_pass, bind_groups, snapshot);
         }
     }
 
@@ -606,8 +683,10 @@ impl GlobeRenderer {
         self.record_opaque_body_pass(encoder, target, bind_groups, snapshot);
 
         // Pass 2: Segmented depth-less (`depth_stencil_attachment: None`,
-        // `LoadOp::Load`) post-body overlays, vectors, and procedural graticule.
+        // `LoadOp::Load`) post-body overlays, Pass-2 XYZ overlays, vectors, and
+        // procedural graticule.
         let has_post_work = !snapshot.overlays.is_empty()
+            || !snapshot.xyz_overlays.is_empty()
             || !snapshot.vectors.is_empty()
             || snapshot.show_graticule;
         if has_post_work {

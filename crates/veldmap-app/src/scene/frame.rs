@@ -201,7 +201,18 @@ impl SceneState {
             carrier,
         );
 
-        let raw_basemap_weight = if textured {
+        let (xyz_overlay_draws, pass2_live_candidates) = self.basemap.build_xyz_overlay_draws(
+            &camera,
+            width_px,
+            height_px,
+            snapshot_inner.grid_cells,
+            &mut self.gpu_tile_cache,
+            &mut carrier_keys,
+        );
+        snapshot_inner.xyz_overlays = xyz_overlay_draws;
+
+        let has_stream_tiles = self.basemap.has_any_active_tiles();
+        let raw_basemap_weight = if has_stream_tiles {
             self.basemap.appetite_weight_bytes()
         } else {
             0
@@ -210,10 +221,10 @@ impl SceneState {
             .overlays
             .visible_appetite_weight_bytes(&camera, width_px, height_px);
         // Reserve at least 25% of the combined `< 50%` VRAM appetite ceiling for
-        // the basemap whenever overlays are on screen (and 100% when all
-        // overlays are off-screen) so multi-band overlay stacks never starve
-        // visible basemap tiles into permanent low-LOD mosaics.
-        let basemap_weight = if textured {
+        // planetary basemap + Pass-2 XYZ tile streams whenever overlays are on
+        // screen (including when Pass-1 is `EllipsoidOnly` with active Pass-2
+        // XYZ overlays) so multi-band overlay stacks never starve them.
+        let basemap_weight = if has_stream_tiles {
             raw_basemap_weight.max(overlay_weight.div_ceil(3))
         } else {
             0
@@ -247,6 +258,7 @@ impl SceneState {
             .proportional_pyramid_byte_cap(basemap_weight, total_weight);
         self.basemap.schedule_for_prioritized_tiles(
             snapshot.visible_tex_priorities(),
+            pass2_live_candidates,
             &self.gpu_tile_cache,
             &self.pending_uploads,
             basemap_appetite_bytes,

@@ -56,7 +56,10 @@ impl VeldmapApp {
             ui,
             ToolbarInputs {
                 active_basemap: settings.active_basemap,
-                custom_xyz_configured: !settings.custom_xyz.url_template.trim().is_empty(),
+                custom_xyz_configured: settings
+                    .xyz
+                    .active_profile()
+                    .is_some_and(crate::storage::settings::XyzProfile::is_configured),
                 show_graticule: settings.show_graticule,
                 offline_mode: self.scene.is_offline(),
                 offline_locked: self.scene.is_offline_locked(),
@@ -248,6 +251,8 @@ impl VeldmapApp {
         let wb_out = match self.panels.workbench_tab {
             WorkbenchTab::Layers => {
                 let layer_summaries = self.scene.overlays().layer_summaries_arc();
+                let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
+                let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
                 let visible_notices = self.restore_tracker.visible_notices();
                 show_workbench_panel(
                     ui,
@@ -256,6 +261,8 @@ impl VeldmapApp {
                         vector_summaries: &vector_summaries,
                         tab: WorkbenchTabInputs::Layers {
                             layer_summaries: &layer_summaries,
+                            xyz_overlays: &xyz_overlays,
+                            xyz_profile_names: &xyz_profile_names,
                             unavailable_notices: &visible_notices,
                             state: &mut self.panels.layers,
                         },
@@ -471,7 +478,7 @@ impl VeldmapApp {
                         .scene
                         .basemap()
                         .attribution()
-                        .and_then(|attr| hud::paint_attribution_badge(&painter, rect, attr));
+                        .and_then(|attr| hud::paint_attribution_badge(&painter, rect, &attr));
                     let colorbar_rect = self
                         .scene
                         .overlays()

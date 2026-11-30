@@ -1,12 +1,12 @@
-//! Pure synchronous queue, in-flight tracking, dispatch planning, and
-//! failure/backoff state machine for [`crate::LiveTilePipeline`].
+//! Pure synchronous multi-source queue, in-flight tracking, dispatch planning,
+//! and per-source failure/backoff state machine for [`crate::LiveTilePipeline`].
 
 mod failures;
 mod in_flight;
 mod plan;
 mod queue;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,8 @@ use self::in_flight::InFlightTable;
 pub(in crate::fetcher) use self::plan::TileTarget;
 use self::queue::PendingQueues;
 
-/// Observable status snapshot of the live tile pipeline for the GIS HUD / UI.
+/// Observable status snapshot of the live tile pipeline (aggregate or
+/// per-source) for the GIS HUD / UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkStatus {
     pub in_flight: usize,
@@ -33,15 +34,23 @@ pub struct NetworkStatus {
 }
 
 /// Returns `true` when `key` is currently requested in `wanted` or is a pinned
-/// coarsest root tile of `active_source`.
-fn is_wanted_or_root(wanted: &HashSet<TileKey>, key: &TileKey, active_source: SourceId) -> bool {
-    wanted.contains(key) || key.is_root_of(active_source)
+/// coarsest `decode_rev == 0` root tile of an active spec with `pin_root()`.
+pub(super) fn is_wanted_or_pinned_root(
+    wanted: &HashSet<TileKey>,
+    specs: &HashMap<SourceId, Arc<LiveBasemapSpec>>,
+    key: &TileKey,
+) -> bool {
+    wanted.contains(key)
+        || (key.decode_rev == 0
+            && specs
+                .get(&key.source)
+                .is_some_and(|spec| spec.pin_root() && key.is_root_of(key.source)))
 }
 
 /// Explicit side-effect summary returned by in-flight state transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::fetcher) enum Transition {
-    /// The tile's generation was already removed or no longer belonged to the
+    /// The tile's generation was already removed or no longer belonged to an
     /// active source; no state mutation or side effect applies.
     Stale,
     /// The tile's active generation was removed and the dispatcher loop should
@@ -93,31 +102,31 @@ impl StatusCounters {
 }
 
 fn is_key_eligible(
+    specs: &HashMap<SourceId, Arc<LiveBasemapSpec>>,
     in_flight: &InFlightTable,
     failures: &FailureTracker,
     key: &TileKey,
-    active_source: SourceId,
 ) -> bool {
-    key.source == active_source && !in_flight.contains(key) && !failures.is_suppressed(key)
+    specs.contains_key(&key.source) && !in_flight.contains(key) && !failures.is_suppressed(key)
 }
 
 fn is_pending_eligible(
+    specs: &HashMap<SourceId, Arc<LiveBasemapSpec>>,
     in_flight: &InFlightTable,
     failures: &FailureTracker,
     last_wanted: &HashSet<TileKey>,
     key: &TileKey,
-    active_source: SourceId,
     is_ready: &impl Fn(&TileKey) -> bool,
 ) -> bool {
-    is_key_eligible(in_flight, failures, key, active_source)
-        && is_wanted_or_root(last_wanted, key, active_source)
+    is_key_eligible(specs, in_flight, failures, key)
+        && is_wanted_or_pinned_root(last_wanted, specs, key)
         && !is_ready(key)
 }
 
 #[derive(Default)]
 pub(in crate::fetcher) struct PipelineState {
     has_disk_cache: bool,
-    active_spec: Option<Arc<LiveBasemapSpec>>,
+    specs: HashMap<SourceId, Arc<LiveBasemapSpec>>,
     /// Unready, active-source, contract-valid keys from the most recent
     /// `reconcile_wanted`, used by idle backoff retries and `retry_failed`.
     last_wanted: HashSet<TileKey>,
@@ -125,7 +134,9 @@ pub(in crate::fetcher) struct PipelineState {
     in_flight: InFlightTable,
     disk_in_flight: usize,
     failures: FailureTracker,
-    counters: StatusCounters,
+    /// Per-source observable status counters so one failing Pass-2 overlay
+    /// never marks the Pass-1 basemap offline.
+    counters: HashMap<SourceId, StatusCounters>,
 }
 
 impl PipelineState {
@@ -137,13 +148,11 @@ impl PipelineState {
     }
 
     fn is_active_source(&self, source: SourceId) -> bool {
-        self.active_spec
-            .as_ref()
-            .is_some_and(|s| s.source_id() == source)
+        self.specs.contains_key(&source)
     }
 
-    fn is_queue_eligible(&self, key: &TileKey, active_source: SourceId) -> bool {
-        is_key_eligible(&self.in_flight, &self.failures, key, active_source)
+    fn is_queue_eligible(&self, key: &TileKey) -> bool {
+        is_key_eligible(&self.specs, &self.in_flight, &self.failures, key)
     }
 
     fn finish_in_flight(&mut self, key: &TileKey, expected_gen: u64) -> bool {
@@ -156,18 +165,17 @@ impl PipelineState {
 
     fn requeue_eligible_entries(
         &mut self,
-        active_source: SourceId,
         entries: impl IntoIterator<Item = (TileKey, bool)>,
         is_ready: impl Fn(&TileKey) -> bool,
     ) {
         let has_disk_cache = self.has_disk_cache;
         for (key, retry_disk) in entries {
             if is_pending_eligible(
+                &self.specs,
                 &self.in_flight,
                 &self.failures,
                 &self.last_wanted,
                 &key,
-                active_source,
                 &is_ready,
             ) && !self.pending.contains(&key)
             {
@@ -177,30 +185,100 @@ impl PipelineState {
         }
     }
 
-    pub(in crate::fetcher) fn set_active_spec(
+    /// Replace the active source set, cancelling in-flight tasks and clearing
+    /// queues/failures/counters **strictly for removed or changed sources** so
+    /// adding or removing a Pass-2 overlay never disrupts an active Pass-1
+    /// basemap stream.
+    pub(in crate::fetcher) fn set_active_specs(
         &mut self,
-        spec: Option<LiveBasemapSpec>,
+        next_specs: impl IntoIterator<Item = LiveBasemapSpec>,
     ) -> Option<(Vec<CancelToken>, Vec<String>)> {
-        if self.active_spec.as_deref() == spec.as_ref() {
+        let mut merged: HashMap<SourceId, LiveBasemapSpec> = HashMap::new();
+        for spec in next_specs {
+            let id = spec.source_id();
+            match merged.remove(&id) {
+                Some(prev) => {
+                    merged.insert(id, prev.merge_same_source(spec));
+                }
+                None => {
+                    merged.insert(id, spec);
+                }
+            }
+        }
+
+        let mut removed_or_changed: HashSet<SourceId> = HashSet::new();
+        let mut added_or_changed: HashSet<SourceId> = HashSet::new();
+        for (&id, old) in &self.specs {
+            match merged.get(&id) {
+                Some(new) if old.as_ref() == new => {}
+                Some(_) => {
+                    removed_or_changed.insert(id);
+                    added_or_changed.insert(id);
+                }
+                None => {
+                    removed_or_changed.insert(id);
+                }
+            }
+        }
+        for &id in merged.keys() {
+            if !self.specs.contains_key(&id) {
+                added_or_changed.insert(id);
+            }
+        }
+
+        if removed_or_changed.is_empty() && added_or_changed.is_empty() {
             return None;
         }
-        let mut hosts = Vec::new();
-        if let Some(old) = &self.active_spec {
-            hosts.extend(old.hosts().iter().cloned());
-        }
-        if let Some(new) = &spec {
-            for h in new.hosts() {
+
+        let mut hosts: Vec<String> = Vec::new();
+        let mut push_hosts = |src_hosts: &[String]| {
+            for h in src_hosts {
                 if !hosts.contains(h) {
                     hosts.push(h.clone());
                 }
             }
+        };
+        for id in &removed_or_changed {
+            if let Some(old) = self.specs.get(id) {
+                push_hosts(old.hosts());
+            }
         }
-        self.active_spec = spec.map(Arc::new);
-        self.last_wanted.clear();
-        self.pending.clear();
-        self.failures.clear();
-        self.counters.reset_errors();
-        Some((self.in_flight.drain_tokens(), hosts))
+        for id in &added_or_changed {
+            if let Some(new) = merged.get(id) {
+                push_hosts(new.hosts());
+            }
+        }
+
+        let cancelled = self
+            .in_flight
+            .retain_and_collect_cancelled(|k| !removed_or_changed.contains(&k.source));
+        self.last_wanted
+            .retain(|k| !removed_or_changed.contains(&k.source));
+        self.pending
+            .retain(|k| !removed_or_changed.contains(&k.source));
+        self.failures
+            .retain_sources(|src| !removed_or_changed.contains(src));
+        for id in &removed_or_changed {
+            self.counters.remove(id);
+        }
+
+        self.specs = merged
+            .into_iter()
+            .map(|(id, spec)| {
+                self.counters.entry(id).or_default();
+                (id, Arc::new(spec))
+            })
+            .collect();
+
+        Some((cancelled, hosts))
+    }
+
+    #[cfg(test)]
+    pub(in crate::fetcher) fn set_active_spec(
+        &mut self,
+        spec: Option<LiveBasemapSpec>,
+    ) -> Option<(Vec<CancelToken>, Vec<String>)> {
+        self.set_active_specs(spec)
     }
 
     pub(in crate::fetcher) fn reconcile_wanted<F>(
@@ -212,22 +290,22 @@ impl PipelineState {
     where
         F: Fn(&TileKey) -> bool,
     {
-        let Some(spec) = self.active_spec.clone() else {
+        if self.specs.is_empty() {
             self.last_wanted.clear();
             self.pending.clear();
             return None;
-        };
-        let active_source = spec.source_id();
+        }
 
+        let specs = &self.specs;
         let cancelled = self.in_flight.retain_and_collect_cancelled(|key| {
-            key.source == active_source
+            specs.contains_key(&key.source)
                 && !is_ready(key)
-                && is_wanted_or_root(wanted, key, active_source)
+                && is_wanted_or_pinned_root(wanted, specs, key)
         });
 
         self.last_wanted.clear();
         for &key in wanted {
-            if key.source == active_source
+            if let Some(spec) = self.specs.get(&key.source)
                 && !is_ready(&key)
                 && key
                     .quad_id()
@@ -237,30 +315,24 @@ impl PipelineState {
             }
         }
 
-        // Retain still-wanted / active-root entries in place: keep `http`
-        // entries out of `disk` so disk misses never bounce back.
+        // Retain still-wanted / active-pinned-root entries in place: keep
+        // `http` entries out of `disk` so disk misses never bounce back.
+        let specs = &self.specs;
         let in_flight = &self.in_flight;
         let failures = &self.failures;
         let last_wanted = &self.last_wanted;
         self.pending.retain(|key| {
-            is_pending_eligible(
-                in_flight,
-                failures,
-                last_wanted,
-                key,
-                active_source,
-                is_ready,
-            )
+            is_pending_eligible(specs, in_flight, failures, last_wanted, key, is_ready)
         });
 
         // Drain expired backoffs (`until <= now`), routing `retry_disk: false`
         // (or all entries when no disk cache is configured) directly to `http`.
         let expired = self.failures.drain_expired_backoffs(now);
-        self.requeue_eligible_entries(active_source, expired, is_ready);
+        self.requeue_eligible_entries(expired, is_ready);
 
         let has_disk_cache = self.has_disk_cache;
         for &key in &self.last_wanted {
-            if self.is_queue_eligible(&key, active_source) {
+            if self.is_queue_eligible(&key) {
                 self.pending.insert_unique(key, has_disk_cache);
             }
         }
@@ -269,28 +341,69 @@ impl PipelineState {
     }
 
     pub(in crate::fetcher) fn retry_failed(&mut self) -> Vec<String> {
-        let entries = self.failures.drain_for_retry();
-        self.counters.reset_errors();
-
-        let Some(spec) = self.active_spec.as_ref() else {
-            return Vec::new();
-        };
-        let hosts = spec.hosts().to_vec();
-        let active_source = spec.source_id();
-        self.requeue_eligible_entries(active_source, entries, |_| false);
+        let entries = self.failures.drain_for_retry(None);
+        for c in self.counters.values_mut() {
+            c.reset_errors();
+        }
+        let mut hosts = Vec::new();
+        for spec in self.specs.values() {
+            for h in spec.hosts() {
+                if !hosts.contains(h) {
+                    hosts.push(h.clone());
+                }
+            }
+        }
+        self.requeue_eligible_entries(entries, |_| false);
         hosts
     }
 
-    pub(in crate::fetcher) fn status(&self) -> NetworkStatus {
+    pub(in crate::fetcher) fn retry_failed_source(&mut self, source: SourceId) -> Vec<String> {
+        let entries = self.failures.drain_for_retry(Some(source));
+        if let Some(c) = self.counters.get_mut(&source) {
+            c.reset_errors();
+        }
+        let hosts = self
+            .specs
+            .get(&source)
+            .map(|spec| spec.hosts().to_vec())
+            .unwrap_or_default();
+        self.requeue_eligible_entries(entries, |_| false);
+        hosts
+    }
+
+    pub(in crate::fetcher) fn status_for_source(&self, source: SourceId) -> NetworkStatus {
+        let counters = self.counters.get(&source);
         NetworkStatus {
+            in_flight: self.in_flight.count_for_source(source),
+            queued: self.pending.count_for_source(source),
+            completed_from_disk: counters.map_or(0, |c| c.completed_from_disk),
+            completed_from_net: counters.map_or(0, |c| c.completed_from_net),
+            failed_count: counters.map_or(0, |c| c.failed_count),
+            offline: counters.is_some_and(|c| c.offline),
+            last_error: counters.and_then(|c| c.last_error.clone()),
+        }
+    }
+
+    pub(in crate::fetcher) fn status(&self) -> NetworkStatus {
+        let mut agg = NetworkStatus {
             in_flight: self.in_flight.len(),
             queued: self.pending.len(),
-            completed_from_disk: self.counters.completed_from_disk,
-            completed_from_net: self.counters.completed_from_net,
-            failed_count: self.counters.failed_count,
-            offline: self.counters.offline,
-            last_error: self.counters.last_error.clone(),
+            ..NetworkStatus::default()
+        };
+        for c in self.counters.values() {
+            agg.completed_from_disk = agg
+                .completed_from_disk
+                .saturating_add(c.completed_from_disk);
+            agg.completed_from_net = agg.completed_from_net.saturating_add(c.completed_from_net);
+            agg.failed_count = agg.failed_count.saturating_add(c.failed_count);
+            agg.offline |= c.offline;
+            if agg.last_error.is_none()
+                && let Some(err) = &c.last_error
+            {
+                agg.last_error = Some(err.clone());
+            }
         }
+        agg
     }
 
     pub(in crate::fetcher) fn signal_shutdown(&mut self) -> Vec<CancelToken> {
@@ -339,10 +452,7 @@ impl PipelineState {
         if !self.finish_in_flight(&key, generation) {
             return Transition::Stale;
         }
-        let Some(spec) = self.active_spec.as_ref() else {
-            return Transition::APPLIED_SILENT;
-        };
-        if is_wanted_or_root(&self.last_wanted, &key, spec.source_id())
+        if is_wanted_or_pinned_root(&self.last_wanted, &self.specs, &key)
             && !self.failures.is_suppressed(&key)
         {
             self.pending.insert_http(key);
@@ -364,12 +474,13 @@ impl PipelineState {
             return Transition::Stale;
         }
         self.last_wanted.remove(&key);
+        let counters = self.counters.entry(key.source).or_default();
         if from_disk {
-            self.counters.completed_from_disk = self.counters.completed_from_disk.saturating_add(1);
+            counters.completed_from_disk = counters.completed_from_disk.saturating_add(1);
         } else {
-            self.counters.completed_from_net = self.counters.completed_from_net.saturating_add(1);
-            self.counters.offline = false;
-            self.counters.last_error = None;
+            counters.completed_from_net = counters.completed_from_net.saturating_add(1);
+            counters.offline = false;
+            counters.last_error = None;
         }
         Transition::APPLIED_SILENT
     }
@@ -385,7 +496,7 @@ impl PipelineState {
         self.last_wanted.remove(&key);
         self.failures
             .insert_failure(key, FailureMarker::Empty, &self.last_wanted);
-        self.counters.offline = false;
+        self.counters.entry(key.source).or_default().offline = false;
         Transition::APPLIED_WAKEUP
     }
 
@@ -400,7 +511,10 @@ impl PipelineState {
         }
         self.failures
             .insert_failure(key, FailureMarker::Terminal, &self.last_wanted);
-        self.counters.record_failure(false, error_msg);
+        self.counters
+            .entry(key.source)
+            .or_default()
+            .record_failure(false, error_msg);
         Transition::APPLIED_WAKEUP
     }
 
@@ -422,7 +536,10 @@ impl PipelineState {
                 retry_disk: false,
             },
         );
-        self.counters.record_failure(offline, error_msg);
+        self.counters
+            .entry(key.source)
+            .or_default()
+            .record_failure(offline, error_msg);
         Transition::APPLIED_WAKEUP
     }
 
@@ -437,9 +554,8 @@ impl PipelineState {
         if !self.finish_in_flight(&key, generation) {
             return Transition::Stale;
         }
-        let active_source = key.source;
-        if self.is_queue_eligible(&key, active_source)
-            && is_wanted_or_root(&self.last_wanted, &key, active_source)
+        if self.is_queue_eligible(&key)
+            && is_wanted_or_pinned_root(&self.last_wanted, &self.specs, &key)
         {
             self.failures.insert_backoff(
                 key,
@@ -461,13 +577,12 @@ impl PipelineState {
     /// that are still wanted or pinned active-source roots into `pending.disk`
     /// or `pending.http`.
     fn prune_expired_backoffs(&mut self, now: Instant) {
-        let Some(spec) = self.active_spec.as_ref() else {
+        if self.specs.is_empty() {
             self.failures.clear_backoffs();
             return;
-        };
-        let active_source = spec.source_id();
+        }
         let expired = self.failures.drain_expired_backoffs(now);
-        self.requeue_eligible_entries(active_source, expired, |_| false);
+        self.requeue_eligible_entries(expired, |_| false);
     }
 }
 

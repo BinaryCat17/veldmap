@@ -192,7 +192,7 @@ jobs:
           ui_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|wgpu|egui_wgpu|rfd|"
               r"reqwest|tokio|rusqlite|serde_json|OverlayManager|VectorManager|"
-              r"BasemapManager|StacSession|MeasureSession|SceneState|GlobeRenderer|"
+              r"TileStreamManager|StacSession|MeasureSession|SceneState|GlobeRenderer|"
               r"AppStorage|DiskCacheWorker|LayerStack|OverlayRuntime|RemoteOpenTracker|"
               r"CursorProber|TileWriteWorker|SingleThreadWorker|VeldmapApp|SwipeState|"
               r"PngExportController|AnalyticsController|GeoTiffExportController|"
@@ -228,7 +228,7 @@ jobs:
 
           analytics_forbidden = re.compile(
               r"\b(egui|eframe|wgpu|egui_wgpu|rfd|veldmap_storage|VeldmapApp|SceneState|"
-              r"GlobeRenderer|StacSession|BasemapManager|VectorManager|AppStorage)\b|"
+              r"GlobeRenderer|StacSession|TileStreamManager|VectorManager|AppStorage)\b|"
               r"\bcrate::(app|ui|scene|stac|storage|basemap|export|measure)\b"
           )
           analytics_prod_only_forbidden = re.compile(
@@ -253,7 +253,7 @@ jobs:
 
           export_forbidden = re.compile(
               r"\b(egui|eframe|wgpu|egui_wgpu|rfd|VeldmapApp|SceneState|"
-              r"GlobeRenderer|StacSession|BasemapManager|VectorManager|AppStorage)\b|"
+              r"GlobeRenderer|StacSession|TileStreamManager|VectorManager|AppStorage)\b|"
               r"\bcrate::(app|ui|scene|stac|storage|basemap|analytics|measure)\b"
           )
           export_prod_only_forbidden = re.compile(

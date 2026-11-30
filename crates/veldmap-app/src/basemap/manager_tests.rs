@@ -21,7 +21,7 @@ struct BasemapTestHarness {
     tx: UploadSender,
     decode_shutdown: CancelToken,
     decode_pool: Option<TwoLaneDecodePool>,
-    manager: BasemapManager,
+    manager: TileStreamManager,
 }
 
 impl BasemapTestHarness {
@@ -43,7 +43,7 @@ impl BasemapTestHarness {
             TwoLaneDecodePoolConfig::from_budget(&MemoryBudget::default()),
             decode_shutdown.clone(),
         );
-        let manager = BasemapManager::new(BasemapManagerDeps {
+        let manager = TileStreamManager::new(TileStreamManagerDeps {
             config: storage.settings().basemap_config(),
             disk_cache: storage.disk_cache(),
             net: Some(Arc::clone(&net)),
@@ -76,7 +76,7 @@ impl BasemapTestHarness {
             TwoLaneDecodePoolConfig::from_budget(&MemoryBudget::default()),
             decode_shutdown.clone(),
         );
-        let manager = BasemapManager::new(BasemapManagerDeps {
+        let manager = TileStreamManager::new(TileStreamManagerDeps {
             config: settings.basemap_config(),
             disk_cache: None,
             net: Some(Arc::clone(&net)),
@@ -158,12 +158,18 @@ fn ellipsoid_only_avoids_bundled_decode_and_invalid_configs_fall_back() {
     assert_eq!(outcome.evict_source, None);
     assert!(h.manager.status_snapshot().config_error.is_some());
     assert_eq!(h.manager.active_source(), SourceId::BUNDLED_BASEMAP);
-    assert_eq!(h.manager.attribution(), Some(BUNDLED_ATTRIBUTION));
+    assert_eq!(
+        h.manager.attribution().as_deref(),
+        Some(BUNDLED_ATTRIBUTION)
+    );
 
     storage.mutate_settings(|s| {
         *s = initial;
         s.active_basemap = BasemapSelection::CustomXyz;
-        s.custom_xyz.url_template = "ftp://bad/{z}/{x}/{y}".to_owned();
+        s.xyz = XyzSettings::from_single_profile(XyzProfile {
+            url_template: "ftp://bad/{z}/{x}/{y}".to_owned(),
+            ..XyzProfile::default()
+        });
     });
     let outcome = h.manager.sync_settings(storage.settings().basemap_config());
     assert!(outcome.changed);
@@ -191,7 +197,7 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
         decode_shutdown.clone(),
         Arc::clone(&polar_rim),
     );
-    let mut manager = BasemapManager {
+    let mut manager = TileStreamManager {
         active_basemap: BasemapSelection::EoxSentinel2Cloudless,
         bundled_provider,
         live_pipeline: None,
@@ -202,6 +208,8 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
         pending_live_spec: None,
         config_error: None,
         observed_live_tile_bytes: 0,
+        xyz_overlays: Vec::new(),
+        next_xyz_overlay_id: 1,
         polar_rim,
         polar_revs: [0, 0],
         polar_fallback_revs: [0, 0],
@@ -213,7 +221,7 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
     manager.sync_active_spec(settings.basemap_config());
 
     assert_eq!(manager.active_source(), SourceId::BUNDLED_BASEMAP);
-    assert_eq!(manager.attribution(), Some(BUNDLED_ATTRIBUTION));
+    assert_eq!(manager.attribution().as_deref(), Some(BUNDLED_ATTRIBUTION));
     let qcfg = manager.quadtree_config();
     assert_eq!(qcfg.scheme, GlobeScheme::Geodetic);
     assert_eq!(qcfg.max_tex_level, BUNDLED_MAX_LEVEL);
@@ -347,6 +355,7 @@ fn rejected_or_cancelled_decode_request_signals_aborted() {
     let accepted = executor.submit(DecodeRequest {
         key,
         bytes: Arc::from([0u8; 4]),
+        premultiplied_alpha: false,
         cancel,
         on_decoded,
     });
@@ -363,14 +372,14 @@ fn rejected_or_cancelled_decode_request_signals_aborted() {
 #[test]
 fn in_place_custom_xyz_spec_edit_marks_changed_without_evicting_source() {
     let mut settings = settings_with_basemap(BasemapSelection::CustomXyz);
-    settings.custom_xyz = crate::storage::settings::CustomXyzSettings {
+    settings.xyz = XyzSettings::from_single_profile(XyzProfile {
         name: "Custom Test".to_string(),
         url_template: "https://tiles.example.test/{z}/{x}/{y}.png?key={key}".to_string(),
         max_level: 10,
         api_key: "old-secret".to_string(),
         attribution: "Example v1".to_string(),
         tms_flip_y: false,
-    };
+    });
 
     let mut h = BasemapTestHarness::without_storage(&settings);
     let initial_source = h.manager.active_source();
@@ -380,9 +389,10 @@ fn in_place_custom_xyz_spec_edit_marks_changed_without_evicting_source() {
     // from template + tms_flip_y) while mutating `LiveBasemapSpec`. Sync must
     // report `changed = true` so `SceneState` invalidates its cached snapshot
     // and re-schedules tiles, without evicting cached tiles for the same source.
-    settings.custom_xyz.max_level = 14;
-    settings.custom_xyz.api_key = "new-secret".to_string();
-    settings.custom_xyz.attribution = "Example v2".to_string();
+    let prof = settings.xyz.ensure_active_profile_mut();
+    prof.max_level = 14;
+    prof.api_key = "new-secret".to_string();
+    prof.attribution = "Example v2".to_string();
     let outcome = h.manager.sync_settings(settings.basemap_config());
     assert_eq!(h.manager.active_source(), initial_source);
     assert!(
@@ -424,9 +434,10 @@ fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev(
         x: 16,
         y: 16,
     };
-    let tile_bytes = BasemapManager::bundled_tile_byte_size();
+    let tile_bytes = TileStreamManager::bundled_tile_byte_size();
     h.manager.schedule_for_prioritized_tiles(
         [(horizon_coarse, 1e12), (center_fine, 10.0)],
+        Vec::new(),
         &gpu_cache,
         &h.pending,
         tile_bytes * 4,
@@ -530,7 +541,7 @@ fn offline_startup_holds_pending_live_spec_and_attaches_net_without_evicting_war
         decode_shutdown.clone(),
     );
 
-    let mut manager = BasemapManager::new(BasemapManagerDeps {
+    let mut manager = TileStreamManager::new(TileStreamManagerDeps {
         config: settings.basemap_config(),
         disk_cache: None,
         net: None,
@@ -569,4 +580,161 @@ fn offline_startup_holds_pending_live_spec_and_attaches_net_without_evicting_war
     decode_pool.shutdown();
     manager.finish_shutdown();
     net.shutdown();
+}
+
+#[test]
+fn ellipsoid_only_schedules_pass2_xyz_overlays_with_independent_high_zoom_and_premul_partition() {
+    let settings = settings_with_basemap(BasemapSelection::EllipsoidOnly);
+    let mut h = BasemapTestHarness::without_storage(&settings);
+    let mut gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+
+    assert!(!h.manager.is_textured());
+    assert!(!h.manager.has_any_active_tiles());
+    assert_eq!(h.manager.appetite_weight_bytes(), 0);
+
+    let xyz_settings = XyzSettings::from_single_profile(XyzProfile {
+        name: "Cadastral".to_owned(),
+        url_template: "https://cad.example.test/{z}/{x}/{y}.webp?layers=parcels&key={key}"
+            .to_owned(),
+        api_key: "secret-key".to_owned(),
+        tms_flip_y: false,
+        max_level: 18,
+        attribution: "Cadastre Overlay".to_owned(),
+    });
+    let ov_id = h.manager.add_xyz_overlay(
+        XyzOverlayOpenSpec::from_profile(xyz_settings.active_profile().expect("profile")),
+        &xyz_settings,
+    );
+
+    assert!(!h.manager.is_textured());
+    assert!(h.manager.has_active_xyz_overlays());
+    assert!(h.manager.has_any_active_tiles());
+    assert!(
+        h.manager.appetite_weight_bytes() > 0,
+        "EllipsoidOnly with active Pass-2 XYZ overlay must report non-zero VRAM appetite"
+    );
+    assert_eq!(h.manager.attribution().as_deref(), Some("Cadastre Overlay"));
+
+    // Zoomed-in nadir camera (~300 m altitude): independent WebMercator
+    // traversal must reach high zoom (> 14, unconstrained by Geodetic z=0..3),
+    // skip PolarCap completely, and partition keys with PASS2_XYZ_DECODE_REV.
+    let cam = Camera::at(50.0, 10.0, 300.0);
+    let mut carrier_keys = HashSet::new();
+    let (_draws, pass2_candidates) =
+        h.manager
+            .build_xyz_overlay_draws(&cam, 1280, 720, 16, &mut gpu_cache, &mut carrier_keys);
+    assert!(!pass2_candidates.is_empty());
+    assert!(
+        pass2_candidates.iter().all(|(k, _)| {
+            k.scheme == TileScheme::WebMercator
+                && k.decode_rev == super::super::PASS2_XYZ_DECODE_REV
+                && k.level <= 18
+        }),
+        "Pass-2 candidates must be non-polar WebMercator with PASS2_XYZ_DECODE_REV"
+    );
+    assert!(
+        pass2_candidates.iter().any(|(k, _)| k.level >= 15),
+        "Pass-2 WebMercator traversal must reach fine cadastral zoom independent of Pass-1"
+    );
+
+    let appetite = gpu_cache.proportional_pyramid_byte_cap(
+        h.manager.appetite_weight_bytes(),
+        h.manager.appetite_weight_bytes(),
+    );
+    h.manager.schedule_for_prioritized_tiles(
+        std::iter::empty(),
+        pass2_candidates,
+        &gpu_cache,
+        &h.pending,
+        appetite,
+    );
+    assert!(
+        !h.manager.wanted_live.is_empty(),
+        "EllipsoidOnly must NOT early-return before admitting Pass-2 live candidates"
+    );
+    assert!(
+        h.manager.wanted_bundled.is_empty(),
+        "Pass-2 XYZ overlays must never request BundledBlueMarble fallback"
+    );
+
+    // Removing the Pass-2 overlay returns its SourceId for Pass-2 eviction.
+    let mut_out = h.manager.edit_xyz_overlay(ov_id, XyzOverlayEdit::Remove);
+    assert!(mut_out.changed);
+    assert!(mut_out.evict_pass2_source.is_some());
+    assert!(!h.manager.has_active_xyz_overlays());
+    assert_eq!(h.manager.appetite_weight_bytes(), 0);
+}
+
+#[test]
+fn pass2_premultiplied_decode_skips_polar_rim_and_preserves_decode_rev_partition() {
+    let png_bytes = veldmap_raster::encode_png_rgba8(
+        2,
+        2,
+        &[255, 255, 255, 128, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0],
+    )
+    .expect("encode png");
+
+    let uploads = PendingUploads::new();
+    let done_tx = uploads.sender().expect("sender");
+    let shutdown = CancelToken::new();
+    let pool = DecodePool::spawn(
+        DecodePoolConfig {
+            worker_count: 1,
+            ..DecodePoolConfig::default()
+        },
+        shutdown.clone(),
+    );
+    let polar_rim = Arc::new(PolarRimTracker::new());
+    let src = SourceId::from_stable_key("test-pass2-src");
+    polar_rim.reset_for_source(Some(src));
+    let executor = RasterDecodeExecutor {
+        pool: pool.handle(),
+        done_tx,
+        wakeup: Arc::new(|| {}),
+        shutdown: shutdown.clone(),
+        polar_rim: Arc::clone(&polar_rim),
+    };
+
+    let rim_id = QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 2,
+        x: 1,
+        y: 3, // south polar rim row
+    };
+    let key = super::super::policy::pass2_xyz_tile_key(src, rim_id);
+    assert_eq!(key.decode_rev, super::super::PASS2_XYZ_DECODE_REV);
+    let (on_decoded, mut rx) = decode_completion_channel();
+    assert!(executor.submit(DecodeRequest {
+        key,
+        bytes: Arc::from(png_bytes),
+        premultiplied_alpha: true,
+        cancel: CancelToken::new(),
+        on_decoded,
+    }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(res) = rx.try_recv() {
+            assert_eq!(res, Ok(()));
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for decode");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        polar_rim.poll_revision(false, Instant::now()),
+        0,
+        "Pass-2 premultiplied tiles must never ingest into PolarRimTracker"
+    );
+    assert!(
+        uploads.contains(&key),
+        "decoded Pass-2 tile must enqueue under its PASS2_XYZ_DECODE_REV key"
+    );
+    assert!(
+        !uploads.contains(&source_tile_key(src, rim_id)),
+        "Pass-2 decode must not collide with Pass-1 decode_rev=0 key"
+    );
+
+    shutdown.cancel();
+    pool.shutdown();
 }

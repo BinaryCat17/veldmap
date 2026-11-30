@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use veldmap_core::tile::TileKey;
+use veldmap_core::tile::{SourceId, TileKey};
 
 /// Total-ordering wrapper over [`TileKey`] ordered strictly coarsest-first
 /// via [`TileKey::coarsest_first_key`] (which is injective with `Eq`).
@@ -39,6 +39,10 @@ impl CoarsestTileQueue {
 
     fn len(&self) -> usize {
         self.items.len()
+    }
+
+    fn count_for_source(&self, source: SourceId) -> usize {
+        self.items.iter().filter(|e| e.0.source == source).count()
     }
 
     fn clear(&mut self) {
@@ -87,6 +91,12 @@ impl PendingQueues {
 
     pub(super) fn len(&self) -> usize {
         self.disk.len().saturating_add(self.http.len())
+    }
+
+    pub(super) fn count_for_source(&self, source: SourceId) -> usize {
+        self.disk
+            .count_for_source(source)
+            .saturating_add(self.http.count_for_source(source))
     }
 
     pub(super) fn contains(&self, key: &TileKey) -> bool {

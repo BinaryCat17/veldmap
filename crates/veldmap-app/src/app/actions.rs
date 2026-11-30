@@ -198,6 +198,29 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
+                LayerUiAction::EditXyzOverlay { id, edit, persist } => {
+                    let changed = self.scene.edit_xyz_overlay(id, edit);
+                    needs_repaint |= changed;
+                    session_dirty |= match persist {
+                        EditPersist::OnChange => changed,
+                        EditPersist::OnCommit(commit) => commit,
+                    };
+                }
+                LayerUiAction::AddXyzOverlayFromProfile(profile_name) => {
+                    let xyz_settings = self.storage.settings().xyz.clone();
+                    if let Some(profile) = xyz_settings.profile_by_name(&profile_name) {
+                        self.scene.add_xyz_overlay(
+                            crate::basemap::XyzOverlayOpenSpec::from_profile(profile),
+                            &xyz_settings,
+                        );
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
+                }
+                LayerUiAction::OpenXyzOverlaySettings => {
+                    self.open_settings_tab(SettingsTab::Basemap);
+                    needs_repaint = true;
+                }
             }
         }
         if session_dirty {
@@ -460,6 +483,21 @@ impl VeldmapApp {
                 self.panels
                     .settings
                     .sync_from_settings(self.storage.settings());
+            }
+            SettingsAction::AddActiveXyzAsOverlay { draft, profile } => {
+                let _ = self.storage.mutate_settings(|s| draft.apply_into(s));
+                let _ = self.sync_scene_settings();
+                let xyz_settings = self.storage.settings().xyz.clone();
+                self.scene.add_xyz_overlay(
+                    crate::basemap::XyzOverlayOpenSpec::from_profile(&profile),
+                    &xyz_settings,
+                );
+                self.persist_session_snapshot(false, &[]);
+                self.panels
+                    .settings
+                    .sync_from_settings(self.storage.settings());
+                self.open_workbench_tab(WorkbenchTab::Layers);
+                needs_repaint = true;
             }
             SettingsAction::ClearDiskCache => {
                 self.storage.request_clear_disk_cache();

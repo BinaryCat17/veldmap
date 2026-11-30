@@ -117,6 +117,20 @@ impl TileCarrierPolicy for BasemapCarrierPolicy {
     }
 }
 
+/// Dedicated `TileKey::decode_rev` partitioning Pass-2 premultiplied-alpha
+/// GPU textures from Pass-1 straight-alpha basemap textures (`decode_rev == 0`)
+/// while allowing both passes to share raw `TileBlobEncoding::EncodedImage`
+/// payloads in `tiles.sqlite3`.
+pub(crate) const PASS2_XYZ_DECODE_REV: u32 = 1;
+
+/// Build the canonical display `TileKey` for a Pass-2 transparent XYZ overlay
+/// tile belonging to `source` (premultiplied-alpha VRAM partition).
+pub const fn pass2_xyz_tile_key(source: SourceId, id: QuadTileId) -> TileKey {
+    let mut key = TileKey::display_quad(source, id);
+    key.decode_rev = PASS2_XYZ_DECODE_REV;
+    key
+}
+
 /// Build the canonical display `TileKey` for a tile belonging to `source`.
 pub const fn source_tile_key(source: SourceId, id: QuadTileId) -> TileKey {
     TileKey::display_quad(source, id)

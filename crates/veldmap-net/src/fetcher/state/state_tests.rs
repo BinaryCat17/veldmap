@@ -9,7 +9,8 @@ use super::*;
 
 fn active_state(spec: &Arc<LiveBasemapSpec>, has_disk_cache: bool) -> PipelineState {
     let mut st = PipelineState::new(has_disk_cache);
-    st.active_spec = Some(Arc::clone(spec));
+    st.specs.insert(spec.source_id(), Arc::clone(spec));
+    st.counters.entry(spec.source_id()).or_default();
     st
 }
 
@@ -166,7 +167,7 @@ fn mark_empty_204_wakes_ui_and_clears_offline_status() {
     let key = spec.wm_key(3, 1, 2);
     let shutdown = CancelToken::new();
 
-    st.counters.offline = true;
+    st.counters.entry(spec.source_id()).or_default().offline = true;
     st.last_wanted.insert(key);
     let (gen_id, _) = st.register_in_flight_for_test(key, &shutdown);
 
@@ -174,14 +175,14 @@ fn mark_empty_204_wakes_ui_and_clears_offline_status() {
     assert_eq!(stale, Transition::Stale);
     assert!(!stale.is_applied());
     assert!(!stale.should_wakeup());
-    assert!(st.counters.offline);
+    assert!(st.status_for_source(spec.source_id()).offline);
     assert_eq!(st.status().in_flight, 1);
 
     let applied = st.mark_empty_204(key, gen_id);
     assert_eq!(applied, Transition::Applied { wakeup: true });
     assert!(applied.is_applied());
     assert!(applied.should_wakeup());
-    assert!(!st.counters.offline);
+    assert!(!st.status_for_source(spec.source_id()).offline);
     assert_eq!(st.status().in_flight, 0);
     assert_eq!(st.failures.failure_marker(&key), Some(FailureMarker::Empty));
 }
@@ -320,4 +321,104 @@ fn plan_dispatch_carries_quad_id_and_defers_cooled_down_hosts() {
     assert_eq!(http_batch.http_tasks[0].target.id, id1);
     assert_eq!(http_batch.http_tasks[0].permit, 42u8);
     assert_eq!(http_st.status().in_flight, 1);
+}
+
+#[test]
+fn multi_source_isolates_status_cross_spec_cooldowns_pin_root_and_incremental_updates() {
+    use crate::basemap::CustomBasemapConfig;
+
+    let base_spec = LiveBasemapSpec::nasa_gibs_blue_marble(); // pin_root = true
+    let overlay_spec = LiveBasemapSpec::custom(CustomBasemapConfig {
+        name: "Cadastral Overlay",
+        url_template: "https://overlay.example.test/{z}/{x}/{y}.png",
+        api_key: "",
+        tms_flip_y: false,
+        max_level: 18,
+        attribution: "Cadastral",
+    })
+    .expect("valid overlay spec")
+    .with_pin_root(false)
+    .with_premultiplied_alpha(true);
+
+    let now = Instant::now();
+    let shutdown = CancelToken::new();
+    let mut st = PipelineState::new(false);
+    st.set_active_specs([base_spec.clone(), overlay_spec.clone()]);
+
+    let base_root = base_spec.wm_key(0, 0, 0);
+    let base_tile = base_spec.wm_key(2, 1, 1);
+    let overlay_root = overlay_spec.wm_key(0, 0, 0);
+    let mut overlay_tile = overlay_spec.wm_key(1, 0, 0);
+    overlay_tile.decode_rev = 1;
+
+    // 1. pin_root = false: overlay root is NOT pinned across reconcile_wanted,
+    //    whereas base_spec's pin_root = true keeps base_root pinned.
+    st.reconcile_wanted(&HashSet::from([base_root, overlay_root]), &|_| false, now);
+    assert!(st.pending.contains_http(&base_root));
+    assert!(st.pending.contains_http(&overlay_root));
+    st.reconcile_wanted(&HashSet::new(), &|_| false, now);
+    assert!(
+        st.pending.contains_http(&base_root),
+        "Pass-1 pin_root=true must stay pinned"
+    );
+    assert!(
+        !st.pending.contains_http(&overlay_root),
+        "Pass-2 pin_root=false must not stay pinned when dropped from wanted"
+    );
+
+    // 2. Cross-spec total_hosts: overlay_tile (coarser z=1) hits a 429 cooldown
+    //    on overlay.example.test, yet base_tile (finer z=2) on gibs.earthdata.nasa.gov
+    //    MUST still dispatch in the exact same plan_dispatch batch!
+    st.reconcile_wanted(&HashSet::from([overlay_tile, base_tile]), &|_| false, now);
+    let cooldown_until = now + Duration::from_secs(30);
+    let batch = st.plan_dispatch(4, &shutdown, &shutdown, false, now, |host| {
+        if host == "overlay.example.test" {
+            Err(PermitDenied::Cooldown(cooldown_until))
+        } else {
+            Ok(host.to_owned())
+        }
+    });
+    assert!(
+        batch.http_tasks.iter().any(|t| t.target.key == base_tile),
+        "healthy Pass-1 host must not be stalled by cooled-down Pass-2 overlay host"
+    );
+    assert!(
+        st.pending.contains_http(&overlay_tile),
+        "cooled-down overlay tile remains deferred in pending.http"
+    );
+
+    // 3. Per-source status isolation: failing overlay_tile offline must NEVER
+    //    mark base_spec offline or increment base_spec.failed_count!
+    let (ov_gen, _ov_tok) = st.register_in_flight_for_test(overlay_tile, &shutdown);
+    assert_eq!(
+        st.mark_transient_backoff(
+            overlay_tile,
+            ov_gen,
+            now + Duration::from_secs(15),
+            true,
+            Some("overlay unreachable".to_owned()),
+        ),
+        Transition::APPLIED_WAKEUP
+    );
+    let base_status = st.status_for_source(base_spec.source_id());
+    let ov_status = st.status_for_source(overlay_spec.source_id());
+    assert!(!base_status.offline);
+    assert_eq!(base_status.failed_count, 0);
+    assert_eq!(base_status.last_error, None);
+    assert!(ov_status.offline);
+    assert_eq!(ov_status.failed_count, 1);
+    assert_eq!(ov_status.last_error.as_deref(), Some("overlay unreachable"));
+
+    // 4. Incremental set_active_specs: removing overlay_spec keeps in-flight
+    //    Pass-1 tiles untouched and cancels zero Pass-1 tokens.
+    let (cancelled, hosts) = st
+        .set_active_specs([base_spec.clone()])
+        .expect("removing overlay must produce diff");
+    assert!(
+        cancelled.is_empty(),
+        "Pass-1 in-flight tasks must not be cancelled"
+    );
+    assert!(hosts.contains(&"overlay.example.test".to_owned()));
+    assert!(!hosts.contains(&"gibs.earthdata.nasa.gov".to_owned()));
+    assert!(st.status_for_source(base_spec.source_id()).in_flight >= 1);
 }

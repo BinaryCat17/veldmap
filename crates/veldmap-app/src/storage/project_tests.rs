@@ -189,3 +189,50 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
         other => panic!("expected RemoteCog, got {other:?}"),
     }
 }
+
+#[test]
+fn project_file_sanitizes_xyz_overlays_preserving_placeholders_and_benign_query_without_api_key() {
+    use super::super::session::SavedXyzOverlayEntry;
+
+    let tmp = TestTempDir::new("project-xyz-overlays");
+    let proj_path = tmp.path().join("cadastral.veldmap.json");
+
+    let mut proj = ProjectFile::default();
+    proj.xyz_overlays.push(SavedXyzOverlayEntry {
+        profile_name: Some("  Cadastre  ".to_owned()),
+        name: "  Parcels  ".to_owned(),
+        url_template: "HTTPS://alice:secretpw@tiles.cad.example/{z}/{x}/{y}.webp?layers=cadastral&key={key}&token=inline_leak#frag".to_owned(),
+        tms_flip_y: false,
+        max_level: 25, // clamped to 20
+        attribution: "  Municipal Cadastre  ".to_owned(),
+        visible: true,
+        opacity: 1.5, // clamped to 1.0
+    });
+    // Invalid URL template must be dropped on normalize/save.
+    proj.xyz_overlays.push(SavedXyzOverlayEntry {
+        profile_name: None,
+        name: "Bad".to_owned(),
+        url_template: "ftp://bad/{z}/{x}/{y}.png".to_owned(),
+        ..SavedXyzOverlayEntry::default()
+    });
+
+    proj.save_to(&proj_path).expect("save project");
+    let raw = std::fs::read_to_string(&proj_path).expect("read raw project");
+    assert!(!raw.contains("alice"));
+    assert!(!raw.contains("secretpw"));
+    assert!(!raw.contains("inline_leak"));
+    assert!(!raw.contains("api_key"));
+    assert!(raw.contains("layers=cadastral&key={key}"));
+
+    let loaded = ProjectFile::load_from(&proj_path).expect("load project");
+    assert_eq!(loaded.xyz_overlays.len(), 1);
+    let ov = &loaded.xyz_overlays[0];
+    assert_eq!(ov.profile_name.as_deref(), Some("Cadastre"));
+    assert_eq!(ov.name, "Parcels");
+    assert_eq!(
+        ov.url_template,
+        "https://tiles.cad.example/{z}/{x}/{y}.webp?layers=cadastral&key={key}"
+    );
+    assert_eq!(ov.max_level, 20);
+    assert!((ov.opacity - 1.0).abs() < 1e-6);
+}

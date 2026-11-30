@@ -7,14 +7,17 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::GpuTileCache;
 use veldmap_app::render::{
-    CategoricalPaletteId, ColormapId, DrawOverlayContent, DrawOverlayTrack, RenderParams,
+    CategoricalPaletteId, ColormapId, DrawOverlayContent, DrawOverlayTrack, DrawXyzOverlayLayer,
+    DrawXyzOverlayTile, RenderParams, SwipeRenderState,
 };
 use veldmap_core::geo::{Camera, Frame, Projection};
 use veldmap_core::tile::{
     BandKey, DecodedTile, MIN_WARP_SEGMENTS, PixelFormat, QuadtreeConfig, SourceId, TileKey,
-    TileScheme, build_warp_patch, level_segments,
+    TileScheme, build_warp_patch, level_segments, traverse_non_polar,
 };
-use veldmap_raster::generate_tile_mipmaps;
+use veldmap_raster::{
+    decode_map_tile_premultiplied_with_mipmaps, encode_png_rgba8, generate_tile_mipmaps,
+};
 
 use crate::common::{
     TestGlobe, build_empty_snapshot, is_clear_background, pixel_at, render_srgb, render_with,
@@ -634,4 +637,181 @@ fn categorical_r8uint_and_r16uint_render_and_sweep_cleanly() {
     gpu_cache.remove_source(src_cat16);
     globe.bind_groups.sweep_stale();
     assert_eq!(globe.bind_groups.len(), 0);
+}
+
+#[test]
+fn pass2_transparent_xyz_overlay_renders_skirt_free_premul_alpha_over_ellipsoid_and_unclipped_across_swipe()
+ {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (128u32, 128u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(16 * 1024 * 1024);
+
+    // Nadir view centered on equator/prime meridian with Geodetic Pass-1 (EllipsoidOnly)
+    // and independent non-polar WebMercator Pass-2 traversal.
+    let cam = Camera::at(0.0, 0.0, 4_000_000.0);
+    let pass1_cfg = QuadtreeConfig::default();
+    let pass2_cfg = QuadtreeConfig::web_mercator(2);
+    let visible_wm = traverse_non_polar(&cam, width, height, &pass2_cfg);
+    assert!(!visible_wm.is_empty());
+    assert!(
+        visible_wm
+            .iter()
+            .all(|v| v.id.scheme == veldmap_core::tile::PlanetaryScheme::WebMercator),
+        "traverse_non_polar must emit zero PolarCap tiles"
+    );
+
+    // Baseline EllipsoidOnly frame (no Pass-2 XYZ overlay).
+    let base_snap = Arc::new(build_empty_snapshot(cam, width, height, &pass1_cfg));
+    let base_pixels = render_srgb(&mut globe, device, queue, width, height, &base_snap);
+    let base_center = pixel_at(&base_pixels, width, width / 2, height / 2);
+
+    // Build a 256x256 premultiplied-alpha transparent red PNG tile (50% alpha red over
+    // left half, fully transparent over right half — encoded via PNG and decoded
+    // through `decode_map_tile_premultiplied_with_mipmaps`).
+    let mut rgba = Vec::with_capacity(256 * 256 * 4);
+    for _y in 0..256 {
+        for x in 0..256 {
+            if x < 128 {
+                rgba.extend_from_slice(&[255, 0, 0, 128]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    let png_bytes = encode_png_rgba8(256, 256, &rgba).expect("encode png");
+    let premul_tile =
+        decode_map_tile_premultiplied_with_mipmaps(&png_bytes).expect("premul decode");
+    let pass2_src = SourceId::from_stable_key("test-pass2-xyz");
+    let pass2_key = TileKey {
+        source: pass2_src,
+        band: BandKey::Display,
+        scheme: TileScheme::WebMercator,
+        format: PixelFormat::Rgba8UnormSrgb,
+        gutter: 0,
+        decode_rev: 1,
+        level: 0,
+        x: 0,
+        y: 0,
+    };
+    let (gpu_tile, _) = gpu_cache
+        .upload_and_insert(device, queue, pass2_key, &premul_tile)
+        .expect("upload premul xyz tile");
+
+    let mut snap = build_empty_snapshot(cam, width, height, &pass1_cfg);
+    let tiles = visible_wm
+        .iter()
+        .map(|&vis| {
+            let (_, uv_rect) = vis.id.clamp_to_level(0);
+            DrawXyzOverlayTile {
+                visible: vis,
+                texture: Arc::clone(&gpu_tile),
+                uv_rect,
+            }
+        })
+        .collect();
+    snap.xyz_overlays.push(DrawXyzOverlayLayer {
+        opacity: 1.0,
+        tiles,
+    });
+    let snap = Arc::new(snap);
+
+    // Render even with an active split-screen swipe curtain: Pass-2 XYZ
+    // reference overlays must stay unclipped across both halves.
+    let swipe = SwipeRenderState::between_layers(0.5, Some(10), Some(20));
+    let pixels = render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &snap,
+            swipe: Some(swipe),
+        },
+        true,
+    );
+
+    // West of prime meridian (`x < width / 2`, where tile u < 0.5 is 50% alpha red):
+    // must blend clearly toward red relative to the untextured ellipsoid baseline.
+    let west_base = pixel_at(&base_pixels, width, width / 2 - 20, height / 2);
+    let west_xyz = pixel_at(&pixels, width, width / 2 - 20, height / 2);
+    assert!(
+        west_xyz[0] > west_base[0].saturating_sub(5)
+            && west_xyz[1] + 25 < west_base[1]
+            && west_xyz[2] + 25 < west_base[2],
+        "50% alpha red premul Pass-2 overlay must tint ellipsoid red: base={west_base:?}, xyz={west_xyz:?}"
+    );
+
+    // East of prime meridian (`x > width / 2`, where tile u >= 0.5 has alpha = 0):
+    // must match the underlying ellipsoid pixel cleanly with zero dark fringe or seam.
+    let east_base = pixel_at(&base_pixels, width, width / 2 + 20, height / 2);
+    let east_xyz = pixel_at(&pixels, width, width / 2 + 20, height / 2);
+    assert!(
+        east_xyz[0].abs_diff(east_base[0]) <= 3
+            && east_xyz[1].abs_diff(east_base[1]) <= 3
+            && east_xyz[2].abs_diff(east_base[2]) <= 3,
+        "alpha=0 Pass-2 region must preserve underlying ellipsoid without darkening: base={east_base:?}, xyz={east_xyz:?}"
+    );
+
+    // Also test a 100%-coverage solid semi-transparent tile across the prime
+    // meridian tile boundary (between z=1 x=0 and z=1 x=1) WITH an active
+    // split-screen swipe curtain to verify:
+    //  1) Pass-2 XYZ reference overlays remain unclipped across both swipe halves, and
+    //  2) skirt-free `surface_indices` produce uniform alpha with ZERO dark overlap seam.
+    let solid_50_rgba = [0u8, 255, 0, 128].repeat(16 * 16);
+    let solid_png = encode_png_rgba8(16, 16, &solid_50_rgba).expect("encode solid png");
+    let solid_premul =
+        decode_map_tile_premultiplied_with_mipmaps(&solid_png).expect("premul decode");
+    let solid_key = TileKey { x: 1, ..pass2_key };
+    let (solid_gpu, _) = gpu_cache
+        .upload_and_insert(device, queue, solid_key, &solid_premul)
+        .expect("upload solid premul");
+    let mut seam_snap = build_empty_snapshot(cam, width, height, &pass1_cfg);
+    seam_snap.xyz_overlays.push(DrawXyzOverlayLayer {
+        opacity: 1.0,
+        tiles: visible_wm
+            .iter()
+            .map(|&vis| DrawXyzOverlayTile {
+                visible: vis,
+                texture: Arc::clone(&solid_gpu),
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+            })
+            .collect(),
+    });
+    let seam_snap = Arc::new(seam_snap);
+    let seam_pixels = render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &seam_snap,
+            swipe: Some(swipe),
+        },
+        true,
+    );
+    let seam_left = pixel_at(&seam_pixels, width, width / 2 - 20, height / 2);
+    let seam_right = pixel_at(&seam_pixels, width, width / 2 + 20, height / 2);
+    assert!(
+        seam_left[1] > west_base[1].saturating_sub(5)
+            && seam_left[0] + 25 < west_base[0]
+            && seam_right[1] > east_base[1].saturating_sub(5)
+            && seam_right[0] + 25 < east_base[0],
+        "Pass-2 XYZ overlay must render unclipped on BOTH sides of active swipe curtain: left={seam_left:?}, right={seam_right:?}, west_base={west_base:?}, east_base={east_base:?}"
+    );
+    let seam_mid = pixel_at(&seam_pixels, width, width / 2, height / 2);
+    let seam_off = pixel_at(&seam_pixels, width, width / 2 - 4, height / 2);
+    assert!(
+        seam_mid[0].abs_diff(seam_off[0]) <= 6
+            && seam_mid[1].abs_diff(seam_off[1]) <= 6
+            && seam_mid[2].abs_diff(seam_off[2]) <= 6,
+        "skirt-free Pass-2 tile seam must not double-blend at tile boundary: mid={seam_mid:?}, off={seam_off:?}, base={base_center:?}"
+    );
 }

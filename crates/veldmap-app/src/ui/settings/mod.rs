@@ -12,8 +12,7 @@ use eframe::egui;
 use super::ERROR_TEXT_COLOR;
 use crate::storage::DiskCacheStatus;
 use crate::storage::settings::{
-    AppSettings, AppSettingsDraft, BasemapSelection, validate_custom_url_template,
-    validate_gibs_date,
+    AppSettings, AppSettingsDraft, BasemapSelection, XyzProfile, validate_gibs_date,
 };
 
 use basemap_tab::show_basemap_tab;
@@ -34,6 +33,12 @@ pub(crate) enum SettingsTab {
 pub(crate) enum SettingsAction {
     /// Commit edited basemap, cache/GPU, and STAC settings from the Settings window.
     ApplyDraft(Box<AppSettingsDraft>),
+    /// Save the current draft and add the active BYOK XYZ profile as a Pass-2
+    /// transparent XYZ tile overlay.
+    AddActiveXyzAsOverlay {
+        draft: Box<AppSettingsDraft>,
+        profile: XyzProfile,
+    },
     /// Request an asynchronous SQLite disk cache clear off the UI thread.
     ClearDiskCache,
 }
@@ -44,7 +49,6 @@ pub(crate) struct SettingsWindowState {
     open: bool,
     active_tab: SettingsTab,
     draft: AppSettingsDraft,
-    cached_custom_validation: Option<(String, Result<(), String>)>,
 }
 
 impl SettingsWindowState {
@@ -53,7 +57,6 @@ impl SettingsWindowState {
             open: false,
             active_tab: SettingsTab::Basemap,
             draft: AppSettingsDraft::from_settings(initial),
-            cached_custom_validation: None,
         }
     }
 
@@ -86,6 +89,9 @@ impl SettingsWindowState {
     /// edits in an open Settings window).
     pub(crate) fn set_draft_active_basemap(&mut self, selection: BasemapSelection) {
         self.draft.active_basemap = selection;
+        if selection == BasemapSelection::CustomXyz && self.draft.xyz.profiles.is_empty() {
+            self.draft.xyz.add_profile();
+        }
     }
 
     /// Update only the draft's `offline_mode` toggle (preserving unsaved edits
@@ -105,29 +111,27 @@ impl SettingsWindowState {
         self.draft.offline_mode
     }
 
-    /// Synchronize the Settings draft from persisted [`AppSettings`] and clear
-    /// cached URL validation.
+    /// Synchronize the Settings draft from persisted [`AppSettings`].
     pub(crate) fn sync_from_settings(&mut self, settings: &AppSettings) {
         self.draft = AppSettingsDraft::from_settings(settings);
-        self.cached_custom_validation = None;
     }
 
-    /// Return cached validation result for `draft.custom_xyz.url_template`,
-    /// recomputing only when the URL template changes.
-    fn custom_validation(&mut self) -> Result<(), &str> {
-        let needs_recompute = self
-            .cached_custom_validation
-            .as_ref()
-            .is_none_or(|(prev, _)| prev != &self.draft.custom_xyz.url_template);
-        if needs_recompute {
-            let res = validate_custom_url_template(&self.draft.custom_xyz.url_template);
-            self.cached_custom_validation = Some((self.draft.custom_xyz.url_template.clone(), res));
+    /// Validate all configured BYOK XYZ profiles and (when `CustomXyz` is
+    /// selected as Pass-1 basemap) require the active profile to be configured.
+    fn custom_validation(&self) -> Result<(), String> {
+        if let Some(err) = self.draft.xyz.validation_error() {
+            return Err(err);
         }
-        match self.cached_custom_validation.as_ref() {
-            Some((_, Ok(()))) => Ok(()),
-            Some((_, Err(err))) => Err(err.as_str()),
-            None => Ok(()),
+        if self.draft.active_basemap == BasemapSelection::CustomXyz
+            && !self
+                .draft
+                .xyz
+                .active_profile()
+                .is_some_and(XyzProfile::is_configured)
+        {
+            return Err("URL template must not be empty".to_owned());
         }
+        Ok(())
     }
 }
 
@@ -150,7 +154,7 @@ pub(crate) fn show_settings_window(
     egui::Window::new("Settings")
         .open(&mut open)
         .resizable(false)
-        .default_width(450.0)
+        .default_width(470.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut state.active_tab, SettingsTab::Basemap, "Basemap");
@@ -163,12 +167,14 @@ pub(crate) fn show_settings_window(
             });
             ui.separator();
 
-            let (date_valid, custom_valid, stac_valid) = match state.active_tab {
+            let (date_valid, custom_valid, active_custom_ready, stac_valid) = match state.active_tab
+            {
                 SettingsTab::Basemap => {
                     let v = show_basemap_tab(ui, settings, offline_locked, state);
                     (
                         v.date_valid,
                         v.custom_valid,
+                        v.active_custom_configured,
                         state.draft.stac.validation_error().is_none(),
                     )
                 }
@@ -180,17 +186,33 @@ pub(crate) fn show_settings_window(
                         &mut state.draft.gpu_tile_cache_max_mb,
                         &mut actions,
                     );
+                    let custom_ok = state.custom_validation().is_ok();
+                    let active_ready = custom_ok
+                        && state
+                            .draft
+                            .xyz
+                            .active_profile()
+                            .is_some_and(XyzProfile::is_configured);
                     (
                         validate_gibs_date(&state.draft.gibs_date),
-                        state.custom_validation().is_ok(),
+                        custom_ok,
+                        active_ready,
                         state.draft.stac.validation_error().is_none(),
                     )
                 }
                 SettingsTab::StacCloud => {
                     let stac_valid = show_stac_tab(ui, &mut state.draft.stac);
+                    let custom_ok = state.custom_validation().is_ok();
+                    let active_ready = custom_ok
+                        && state
+                            .draft
+                            .xyz
+                            .active_profile()
+                            .is_some_and(XyzProfile::is_configured);
                     (
                         validate_gibs_date(&state.draft.gibs_date),
-                        state.custom_validation().is_ok(),
+                        custom_ok,
+                        active_ready,
                         stac_valid,
                     )
                 }
@@ -198,7 +220,7 @@ pub(crate) fn show_settings_window(
 
             let basemap_valid = (state.draft.active_basemap != BasemapSelection::NasaGibsViirs
                 || date_valid)
-                && (state.draft.active_basemap != BasemapSelection::CustomXyz || custom_valid);
+                && custom_valid;
             let can_apply = basemap_valid && stac_valid;
 
             ui.separator();
@@ -212,7 +234,7 @@ pub(crate) fn show_settings_window(
                 if state.active_tab == SettingsTab::Basemap
                     && ui
                         .add_enabled(
-                            custom_valid && stac_valid,
+                            active_custom_ready && stac_valid,
                             egui::Button::new("Use Custom XYZ"),
                         )
                         .clicked()
@@ -220,6 +242,23 @@ pub(crate) fn show_settings_window(
                     let mut next = state.draft.clone();
                     next.active_basemap = BasemapSelection::CustomXyz;
                     actions.push(SettingsAction::ApplyDraft(Box::new(next)));
+                }
+                if state.active_tab == SettingsTab::Basemap
+                    && let Some(profile) = state.draft.xyz.active_profile().cloned()
+                    && ui
+                        .add_enabled(
+                            active_custom_ready && stac_valid,
+                            egui::Button::new("+ Add as Overlay"),
+                        )
+                        .on_hover_text(
+                            "Save BYOK profiles and add this profile as a Pass-2 transparent XYZ overlay",
+                        )
+                        .clicked()
+                {
+                    actions.push(SettingsAction::AddActiveXyzAsOverlay {
+                        draft: Box::new(state.draft.clone()),
+                        profile,
+                    });
                 }
                 if !basemap_valid && state.active_tab != SettingsTab::Basemap {
                     ui.colored_label(
@@ -245,12 +284,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn custom_validation_caches_and_recomputes_on_url_change() {
-        let settings = AppSettings::default();
+    fn custom_validation_checks_profiles_and_active_custom_basemap() {
+        let mut settings = AppSettings::default();
+        settings.active_basemap = BasemapSelection::CustomXyz;
         let mut state = SettingsWindowState::new(&settings);
 
         assert!(state.custom_validation().is_err());
-        state.draft.custom_xyz.url_template =
+        state.draft.xyz.add_profile();
+        state.draft.xyz.ensure_active_profile_mut().url_template =
             "https://tiles.example.org/{z}/{x}/{y}.png".to_owned();
         assert!(state.custom_validation().is_ok());
     }

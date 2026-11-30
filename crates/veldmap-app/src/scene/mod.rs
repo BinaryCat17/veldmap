@@ -1,7 +1,7 @@
 //! Scene, tile-upload, and two-lane decode-pool orchestration (`SceneState`).
 //!
 //! Owns the GPU tile cache, bounded upload queue, shared two-lane CPU decode
-//! pool (`TwoLaneDecodePool`), shared [`NetContext`], [`BasemapManager`],
+//! pool (`TwoLaneDecodePool`), shared [`NetContext`], [`TileStreamManager`],
 //! raster [`OverlayManager`], GeoJSON [`VectorManager`], interactive geodesic
 //! [`MeasureSession`], Cloud/STAC [`StacSession`], off-UI-thread
 //! [`AnalyticsController`], cached immutable `DrawSnapshot`, and monotonic
@@ -27,7 +27,10 @@ use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 use veldmap_storage::{CatalogDiskCache, TileDiskCache};
 
 use crate::analytics::{AnalyticsController, WeightMode};
-use crate::basemap::{BasemapManager, BasemapManagerDeps};
+use crate::basemap::{
+    PASS2_XYZ_DECODE_REV, TileStreamManager, TileStreamManagerDeps, XyzOverlayEdit, XyzOverlayId,
+    XyzOverlayOpenSpec,
+};
 use crate::export::{
     GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportController, GeoTiffExportOutcome,
     GeoTiffExportPreview, preview_geotiff_export,
@@ -40,7 +43,7 @@ use crate::layers::{
 };
 use crate::measure::MeasureSession;
 use crate::stac::{SqliteCatalogCacheStore, StacSession};
-use crate::storage::settings::BasemapConfigView;
+use crate::storage::settings::{BasemapConfigView, XyzSettings};
 use crate::vectors::{VectorEdit, VectorIoEvent, VectorLayerId, VectorManager, is_geojson_path};
 
 pub(crate) use self::frame::SceneRepaintHint;
@@ -136,7 +139,7 @@ pub(crate) struct SceneState {
     net: Option<Arc<NetContext>>,
     catalog_cache_store: Option<Arc<dyn CatalogCacheStore>>,
     catalog_provider: Option<Arc<dyn CatalogProvider>>,
-    basemap: BasemapManager,
+    basemap: TileStreamManager,
     overlays: OverlayManager,
     vectors: VectorManager,
     measure: MeasureSession,
@@ -194,7 +197,7 @@ impl SceneState {
             .clamp(2, 4);
         let decode_pool = TwoLaneDecodePool::spawn(decode_cfg, decode_shutdown.clone());
 
-        let basemap = BasemapManager::new(BasemapManagerDeps {
+        let basemap = TileStreamManager::new(TileStreamManagerDeps {
             config: basemap_config,
             disk_cache: disk_cache.clone(),
             net: net.clone(),
@@ -351,7 +354,10 @@ impl SceneState {
 
         if let Some(outcome) = basemap_outcome {
             if let Some(evict) = outcome.evict_source {
-                self.purge_source_caches(evict);
+                self.purge_source_decode_rev(evict, 0);
+            }
+            for src in outcome.evict_pass2_sources {
+                self.purge_source_decode_rev(src, PASS2_XYZ_DECODE_REV);
             }
             if outcome.evict_polar_revs {
                 self.purge_stale_polar_caches();
@@ -375,7 +381,7 @@ impl SceneState {
     ///   cancelling in-flight HTTP jobs while continuing to serve warm SQLite
     ///   caches.
     /// - Switching Offline → Online lazily constructs [`NetContext`] and calls
-    ///   `attach_net(Arc<NetContext>)` on `BasemapManager`, `OverlayManager`,
+    ///   `attach_net(Arc<NetContext>)` on `TileStreamManager`, `OverlayManager`,
     ///   and `StacSession` if it was deferred at startup, or flips the gate
     ///   back online if already constructed (provided `Pause / Metered` is not
     ///   also active).
@@ -426,7 +432,7 @@ impl SceneState {
         let iso = self.scene_clock.active_date_iso();
         let basemap_outcome = self.basemap.sync_gibs_date(&iso);
         if let Some(evict) = basemap_outcome.evict_source {
-            self.purge_source_caches(evict);
+            self.purge_source_decode_rev(evict, 0);
         }
         if basemap_outcome.evict_polar_revs {
             self.purge_stale_polar_caches();
@@ -595,6 +601,15 @@ impl SceneState {
         self.pending_uploads.clear_source(src);
     }
 
+    /// Purge strictly one `decode_rev` partition of `src` (so Pass-1 basemap
+    /// eviction at `decode_rev == 0` never evicts Pass-2 premultiplied-alpha
+    /// tiles at `PASS2_XYZ_DECODE_REV`, and vice versa).
+    fn purge_source_decode_rev(&mut self, src: SourceId, decode_rev: u32) {
+        let pred = |k: &veldmap_core::tile::TileKey| k.source == src && k.decode_rev == decode_rev;
+        self.gpu_tile_cache.remove_where(pred);
+        self.pending_uploads.clear_where(pred);
+    }
+
     /// Re-sync pinned root streams and bump `scene_generation` after basemap or
     /// overlay topology changes.
     fn mark_topology_changed(&mut self) {
@@ -607,10 +622,40 @@ impl SceneState {
         self.scene_generation
     }
 
-    /// Read-only access to the basemap coordinator (all mutations stay on
-    /// `SceneState` to preserve `scene_generation` and cache invariants).
-    pub(crate) fn basemap(&self) -> &BasemapManager {
+    /// Read-only access to the planetary tile-stream coordinator (all mutations
+    /// stay on `SceneState` to preserve `scene_generation` and cache invariants).
+    pub(crate) fn basemap(&self) -> &TileStreamManager {
         &self.basemap
+    }
+
+    /// Add a Pass-2 transparent XYZ tile overlay and mark the scene dirty.
+    pub(crate) fn add_xyz_overlay(
+        &mut self,
+        open: XyzOverlayOpenSpec,
+        xyz_settings: &XyzSettings,
+    ) -> XyzOverlayId {
+        let id = self.basemap.add_xyz_overlay(open, xyz_settings);
+        self.mark_topology_changed();
+        id
+    }
+
+    /// Apply a UI edit to a Pass-2 transparent XYZ overlay, purging any
+    /// removed Pass-2 source partition and bumping `scene_generation`.
+    pub(crate) fn edit_xyz_overlay(&mut self, id: XyzOverlayId, edit: XyzOverlayEdit) -> bool {
+        let mutation = self.basemap.edit_xyz_overlay(id, edit);
+        if let Some(src) = mutation.evict_pass2_source {
+            self.purge_source_decode_rev(src, PASS2_XYZ_DECODE_REV);
+        }
+        if mutation.changed {
+            if matches!(
+                edit,
+                XyzOverlayEdit::SetVisible(_) | XyzOverlayEdit::Remove | XyzOverlayEdit::Retry
+            ) {
+                self.reconcile_providers();
+            }
+            self.mark_dirty();
+        }
+        mutation.changed
     }
 
     /// Read-only access to the raster overlay manager.
@@ -837,9 +882,9 @@ impl SceneState {
         self.mark_dirty_if(self.measure.rev() != rev_before)
     }
 
-    /// Total count of loaded raster + vector layers (O(1), lock-free).
+    /// Total count of loaded raster + vector + Pass-2 XYZ overlay layers (O(1), lock-free).
     pub(crate) fn total_layer_count(&self) -> usize {
-        self.overlays.layer_count() + self.vectors.len()
+        self.overlays.layer_count() + self.vectors.len() + self.basemap.xyz_overlay_count()
     }
 
     /// Update the zoom-invariant CPU cursor readout for `cursor_geo`, cancelling
@@ -933,16 +978,21 @@ impl SceneState {
             .begin_open(path, fly_to, visible, opacity, outline_only, restore_id)
     }
 
-    /// Clear all loaded raster overlays and vector layers (used when replacing
-    /// the workspace via Load `.veldmap.json` project).
+    /// Clear all loaded raster overlays, Pass-2 XYZ overlays, and vector layers
+    /// (used when replacing the workspace via Load `.veldmap.json` project).
     pub(crate) fn clear_workspace_layers(&mut self) -> bool {
         let overlay_mutation = self.overlays.clear_all();
         let mut changed = self.apply_overlay_mutation(overlay_mutation);
+        let removed_xyz = self.basemap.clear_xyz_overlays();
+        let xyz_changed = !removed_xyz.is_empty();
+        for src in removed_xyz {
+            self.purge_source_decode_rev(src, PASS2_XYZ_DECODE_REV);
+        }
         self.inspect_vectors.clear();
         self.geotiff_export.clear_last_outcome();
         let vec_changed = self.vectors.clear();
         let analytics_changed = self.analytics.clear();
-        if vec_changed || analytics_changed {
+        if xyz_changed || vec_changed || analytics_changed {
             self.mark_dirty();
             changed = true;
         }
@@ -1134,7 +1184,10 @@ impl SceneState {
             timelines_changed = self.overlays.sync_timelines_to_scene_date(date);
         }
         if let Some(evict) = outcome.evict_source {
-            self.purge_source_caches(evict);
+            self.purge_source_decode_rev(evict, 0);
+        }
+        for src in outcome.evict_pass2_sources {
+            self.purge_source_decode_rev(src, PASS2_XYZ_DECODE_REV);
         }
         if outcome.evict_polar_revs {
             self.purge_stale_polar_caches();

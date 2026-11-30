@@ -407,6 +407,28 @@ pub fn traverse(
     height_px: u32,
     config: &QuadtreeConfig,
 ) -> Vec<VisibleTile> {
+    traverse_impl(camera, width_px, height_px, config, true)
+}
+
+/// Traverse only the main planetary quadtree (`config.scheme`, skipping both
+/// `PolarCap` roots) for independent Pass-2 transparent `WebMercator` XYZ
+/// overlay scheduling and rendering.
+pub fn traverse_non_polar(
+    camera: &Camera,
+    width_px: u32,
+    height_px: u32,
+    config: &QuadtreeConfig,
+) -> Vec<VisibleTile> {
+    traverse_impl(camera, width_px, height_px, config, false)
+}
+
+fn traverse_impl(
+    camera: &Camera,
+    width_px: u32,
+    height_px: u32,
+    config: &QuadtreeConfig,
+    include_polar_caps: bool,
+) -> Vec<VisibleTile> {
     if width_px == 0 || height_px == 0 {
         return Vec::new();
     }
@@ -420,8 +442,8 @@ pub fn traverse(
 
     let mut leaves: HashMap<QuadTileId, VisibleTile> = HashMap::new();
 
-    // Seed roots: main planetary scheme (`Geodetic` or `WebMercator`) + North &
-    // South Polar Stereographic caps.
+    // Seed roots: main planetary scheme (`Geodetic` or `WebMercator`) plus
+    // optional North & South Polar Stereographic caps.
     let mut stack: Vec<QuadTileId> = Vec::with_capacity(64);
     let main_scheme = config.scheme.into_planetary();
     if let Some((cols, rows)) = main_scheme.grid_dims(0) {
@@ -436,13 +458,15 @@ pub fn traverse(
             }
         }
     }
-    for north in [true, false] {
-        stack.push(QuadTileId {
-            scheme: PlanetaryScheme::PolarCap { north },
-            level: 0,
-            x: 0,
-            y: 0,
-        });
+    if include_polar_caps {
+        for north in [true, false] {
+            stack.push(QuadTileId {
+                scheme: PlanetaryScheme::PolarCap { north },
+                level: 0,
+                x: 0,
+                y: 0,
+            });
+        }
     }
 
     while let Some(id) = stack.pop() {

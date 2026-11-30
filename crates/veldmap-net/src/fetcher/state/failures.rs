@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use veldmap_core::tile::TileKey;
+use veldmap_core::tile::{SourceId, TileKey};
 
 /// Upper bound on retained permanent/empty per-tile markers to prevent
 /// unbounded memory growth on sparse 404/204 layers over long sessions.
@@ -32,9 +32,9 @@ pub(super) struct FailureTracker {
 }
 
 impl FailureTracker {
-    pub(super) fn clear(&mut self) {
-        self.failures.clear();
-        self.backoffs.clear();
+    pub(super) fn retain_sources(&mut self, mut keep: impl FnMut(&SourceId) -> bool) {
+        self.failures.retain(|k, _| keep(&k.source));
+        self.backoffs.retain(|k, _| keep(&k.source));
     }
 
     pub(super) fn clear_backoffs(&mut self) {
@@ -93,23 +93,35 @@ impl FailureTracker {
         expired
     }
 
-    /// Clear all `Terminal` failures and active backoffs for manual retry,
-    /// preserving valid `204 Empty` markers and returning `(key, retry_disk)`
-    /// candidates to re-queue.
-    pub(super) fn drain_for_retry(&mut self) -> Vec<(TileKey, bool)> {
+    /// Clear all `Terminal` failures and active backoffs for manual retry
+    /// (optionally filtered to `only_source`), preserving valid `204 Empty`
+    /// markers and returning `(key, retry_disk)` candidates to re-queue.
+    pub(super) fn drain_for_retry(
+        &mut self,
+        only_source: Option<SourceId>,
+    ) -> Vec<(TileKey, bool)> {
+        let matches = |k: &TileKey| only_source.is_none_or(|src| k.source == src);
         let mut entries: Vec<(TileKey, bool)> = Vec::new();
-        self.failures.retain(|&key, marker| match marker {
-            FailureMarker::Empty => true,
-            FailureMarker::Terminal => {
-                entries.push((key, true));
-                false
+        self.failures.retain(|&key, marker| {
+            if !matches(&key) {
+                return true;
+            }
+            match marker {
+                FailureMarker::Empty => true,
+                FailureMarker::Terminal => {
+                    entries.push((key, true));
+                    false
+                }
             }
         });
-        entries.extend(
-            self.backoffs
-                .drain()
-                .map(|(key, entry)| (key, entry.retry_disk)),
-        );
+        self.backoffs.retain(|&key, entry| {
+            if matches(&key) {
+                entries.push((key, entry.retry_disk));
+                false
+            } else {
+                true
+            }
+        });
         entries
     }
 

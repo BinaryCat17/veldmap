@@ -157,6 +157,9 @@ pub mod test_support {
 pub struct DecodeRequest {
     pub key: TileKey,
     pub bytes: Arc<[u8]>,
+    /// Whether the executor should premultiply RGB by alpha in linear light
+    /// (true for Pass-2 transparent XYZ overlays, false for Pass-1 basemaps).
+    pub premultiplied_alpha: bool,
     pub cancel: CancelToken,
     pub on_decoded: DecodeCompletion,
 }

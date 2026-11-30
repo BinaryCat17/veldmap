@@ -101,6 +101,58 @@ pub(crate) fn average_srgb_rgba8_block(
     out[3] = ((a_sum / count) * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
+/// Premultiply straight-alpha `Rgba8UnormSrgb` pixels in-place in linear light
+/// before sRGB re-encoding so hardware `FilterMode::Linear` interpolation over
+/// `Rgba8UnormSrgb` textures never bleeds dark fringes around transparent edges.
+pub(crate) fn premultiply_srgb_rgba8_in_place(data: &mut [u8]) {
+    let to_lin = srgb_to_linear_lut();
+    let to_srgb = linear_to_srgb_lut();
+    for px in data.chunks_exact_mut(4) {
+        let a_u8 = px[3];
+        if a_u8 == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a_u8 < 255 {
+            let a = f32::from(a_u8) / 255.0;
+            for ch in px.iter_mut().take(3) {
+                let lin = to_lin[usize::from(*ch)] * a;
+                *ch = linear_to_srgb_u8(lin, to_srgb);
+            }
+        }
+    }
+}
+
+/// Linear-light block average across `count <= 9` **already premultiplied**
+/// `Rgba8UnormSrgb` pixel byte offsets in `src`, writing premultiplied
+/// `Rgba8UnormSrgb` to `out`.
+#[inline]
+pub(crate) fn average_premul_srgb_rgba8_block(
+    src: &[u8],
+    offsets: &[usize],
+    to_lin: &[f32; 256],
+    to_srgb: &[u8; LINEAR_TO_SRGB_LUT_LEN],
+    out: &mut [u8],
+) {
+    let mut a_sum = 0.0_f64;
+    let mut lin_rgb = [0.0_f64; 3];
+    for &off in offsets {
+        a_sum += f64::from(src[off + 3]) / 255.0;
+        for (ch, acc) in lin_rgb.iter_mut().enumerate() {
+            *acc += f64::from(to_lin[usize::from(src[off + ch])]);
+        }
+    }
+    if a_sum <= 1e-9 {
+        out[..4].copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    let count = offsets.len().max(1) as f64;
+    for (ch, acc) in lin_rgb.iter().enumerate() {
+        out[ch] = linear_to_srgb_u8((*acc / count) as f32, to_srgb);
+    }
+    out[3] = ((a_sum / count) * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

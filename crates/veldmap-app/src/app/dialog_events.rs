@@ -52,6 +52,7 @@ impl VeldmapApp {
             self.queue_restored_session(
                 deferred.open_layers,
                 deferred.open_vectors,
+                deferred.xyz_overlays,
                 deferred.swipe,
                 deferred.scene_clock,
                 AuthTrust::LocalSession,
