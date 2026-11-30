@@ -1560,7 +1560,9 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
     assert_eq!(mgr.total_appetite_weight_bytes(), initial_appetite);
 
     // Invariant 3: Every open geocell's RemotePrefetcher released its initial head pin (0 bytes).
-    if let LayerKind::DemMosaic(dm) = mgr.stack.layers()[0].kind() {
+    if let LayerKind::DynamicMosaic(mosaic) = mgr.stack.layers()[0].kind()
+        && let Some(dm) = mosaic.as_static_grid()
+    {
         for (_coord, asset) in dm.open_assets_iter() {
             let prefetcher = asset
                 .remote_prefetcher()
@@ -1873,7 +1875,9 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
         meta_60n,
     );
 
-    if let LayerKind::DemMosaic(dm) = mgr.stack.layers_mut()[0].kind_mut() {
+    if let LayerKind::DynamicMosaic(mosaic) = mgr.stack.layers_mut()[0].kind_mut()
+        && let Some(dm) = mosaic.as_static_grid_mut()
+    {
         let mut seq = 1u64;
         dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_open]));
         let loads = dm.take_geocells_to_load(&shutdown, || {
@@ -2035,6 +2039,236 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
     let s_open_idle_1 = mgr.layer_summaries_arc();
     let s_open_idle_2 = mgr.layer_summaries_arc();
     assert!(Arc::ptr_eq(&s_open_idle_1, &s_open_idle_2));
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+}
+
+#[test]
+fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenance_and_intra_layer_swipe()
+ {
+    use crate::layers::{
+        BandMathPreset, CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
+        CatalogMosaicOpenRequest, CursorEpochSide, CursorSwipeFilter, OverlayEdit, SceneProvenance,
+    };
+    use veldmap_core::clock::{SceneClock, SceneEpochComparison, UtcDate};
+    use veldmap_core::geo::{Frame, GeoPoint, Projection};
+    use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
+
+    let dir = TestTempDir::new("catalog-mosaic-provenance");
+    let budget = MemoryBudget::default();
+    let shutdown = CancelToken::new();
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: None,
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    // Write 16x16 UTM 37N GeoTIFFs (10 m spacing, matching write_tiled_f32_geotiff's origin):
+    // - Scene 1 (underneath, Epoch B fallback): NIR=0.75, Red=0.25 -> NDVI = +0.5, clear.
+    // - Scene 2 (topmost, Epoch B primary): NIR=0.25, Red=0.75 -> NDVI = -0.5,
+    //   SCL=9 (Cloud High) on left half (x < 8), SCL=4 (Vegetation) on right half (x >= 8).
+    // - Scene A (Epoch A for intra-layer swipe): NIR=0.90, Red=0.10 -> NDVI = +0.8, clear.
+    let s1_nir = dir.path().join("s1_nir.tif");
+    let s1_red = dir.path().join("s1_red.tif");
+    let s2_nir = dir.path().join("s2_nir.tif");
+    let s2_red = dir.path().join("s2_red.tif");
+    let s2_scl = dir.path().join("s2_scl.tif");
+    let sa_nir = dir.path().join("sa_nir.tif");
+    let sa_red = dir.path().join("sa_red.tif");
+
+    write_tiled_f32_geotiff(&s1_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("s1_nir");
+    write_tiled_f32_geotiff(&s1_red, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("s1_red");
+    write_tiled_f32_geotiff(&s2_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("s2_nir");
+    write_tiled_f32_geotiff(&s2_red, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("s2_red");
+    write_tiled_scl_u8_geotiff(&s2_scl, 16, 16, 16, 10.0, |x, _| if x < 8 { 9 } else { 4 })
+        .expect("s2_scl");
+    write_tiled_f32_geotiff(&sa_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.90).expect("sa_nir");
+    write_tiled_f32_geotiff(&sa_red, 16, 16, 16, 10.0, None, None, |_, _| 0.10).expect("sa_red");
+
+    let date_a = UtcDate::new(2025, 6, 15).expect("date_a");
+    let date_b = UtcDate::new(2025, 7, 15).expect("date_b");
+    let mut clock = SceneClock::from_utc_date(date_b);
+    clock.pin_comparison(SceneEpochComparison::from_dates(date_a, date_b));
+
+    let (layer_id, _) = mgr
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 Live NDVI".to_owned(),
+                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+                scl_mask_enabled: true,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open catalog mosaic");
+    let _ = mgr.edit_layer(
+        layer_id,
+        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+            CatalogMosaicCompareMode::EpochSwipe,
+        )),
+    );
+
+    // Seed back-to-front: Scene 1 first (underneath), Scene 2 second (topmost).
+    mgr.seed_test_catalog_mosaic_bandset_scene(
+        layer_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2A_37TCN_20250710".to_owned(),
+            acquisition_utc: Some("2025-07-10T10:15:00Z".to_owned()),
+            date_label: "2025-07-10".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(2.0),
+        },
+        &[("NIR", &s1_nir), ("Red", &s1_red)],
+        None,
+    );
+    mgr.seed_test_catalog_mosaic_bandset_scene(
+        layer_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2B_37TCN_20250715".to_owned(),
+            acquisition_utc: Some("2025-07-15T10:20:30Z".to_owned()),
+            date_label: "2025-07-15".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(40.0),
+        },
+        &[("NIR", &s2_nir), ("Red", &s2_red)],
+        Some(&s2_scl),
+    );
+    mgr.seed_test_catalog_mosaic_bandset_scene(
+        layer_id,
+        true,
+        SceneProvenance {
+            scene_id: "S2A_37TCN_20250615".to_owned(),
+            acquisition_utc: Some("2025-06-15T10:10:00Z".to_owned()),
+            date_label: "2025-06-15".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(0.0),
+        },
+        &[("NIR", &sa_nir), ("Red", &sa_red)],
+        None,
+    );
+
+    let frame = Frame::from_pixel_affine(
+        Projection::from_epsg(32637).expect("utm37"),
+        [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0],
+        16,
+        16,
+    )
+    .expect("frame");
+    let (left_lat, left_lon) = frame.geodetic(0.25, 0.5);
+    let (right_lat, right_lon) = frame.geodetic(0.75, 0.5);
+
+    let poll_cursor = |mgr: &OverlayManager,
+                       lat: f64,
+                       lon: f64,
+                       filter: Option<CursorSwipeFilter>|
+     -> CursorReadout {
+        let _ = mgr.query_cursor_readout(lat, lon, filter);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(r) = mgr.query_cursor_readout(lat, lon, filter)
+                && r.value != CursorReadoutValue::Pending
+            {
+                return r;
+            }
+            assert!(Instant::now() < deadline, "cursor probe timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 1. Right half (clear on Scene 2): Scene 2 wins with NDVI = -0.5 and exact provenance.
+    let r_right = poll_cursor(&mgr, right_lat, right_lon, None);
+    match &r_right.value {
+        CursorReadoutValue::BandMath(bm) => {
+            assert!(!bm.scl_masked);
+            assert!((bm.computed.expect("ndvi") - (-0.5)).abs() < 1e-4);
+        }
+        other => panic!("expected BandMath readout on right half, got {other:?}"),
+    }
+    let prov_r = r_right.provenance.as_ref().expect("right provenance");
+    assert_eq!(prov_r.scene_id, "S2B_37TCN_20250715");
+    assert_eq!(
+        prov_r.acquisition_utc.as_deref(),
+        Some("2025-07-15T10:20:30Z")
+    );
+
+    // 2. Left half (SCL=9 cloud on Scene 2): falls through to Scene 1 (+0.5) with Scene 1 provenance!
+    let r_left = poll_cursor(&mgr, left_lat, left_lon, None);
+    match &r_left.value {
+        CursorReadoutValue::BandMath(bm) => {
+            assert!(!bm.scl_masked);
+            assert!((bm.computed.expect("ndvi") - 0.5).abs() < 1e-4);
+        }
+        other => panic!("expected BandMath fallback readout on left half, got {other:?}"),
+    }
+    let prov_l = r_left.provenance.as_ref().expect("left provenance");
+    assert_eq!(prov_l.scene_id, "S2A_37TCN_20250710");
+    assert_eq!(
+        prov_l.acquisition_utc.as_deref(),
+        Some("2025-07-10T10:15:00Z")
+    );
+
+    // 3. Per-side intra-layer swipe probing on the exact same coordinate:
+    //    EpochA filter returns Scene A (+0.8), EpochB filter returns Scene 2 (-0.5).
+    let r_swipe_a = poll_cursor(
+        &mgr,
+        right_lat,
+        right_lon,
+        Some(CursorSwipeFilter::IntraLayerEpoch {
+            layer_id,
+            side: CursorEpochSide::EpochA,
+        }),
+    );
+    match &r_swipe_a.value {
+        CursorReadoutValue::BandMath(bm) => {
+            assert!((bm.computed.expect("epoch a ndvi") - 0.8).abs() < 1e-4);
+        }
+        other => panic!("expected Epoch A BandMath readout, got {other:?}"),
+    }
+    assert_eq!(
+        r_swipe_a.provenance.as_ref().map(|p| p.scene_id.as_str()),
+        Some("S2A_37TCN_20250615")
+    );
+
+    // 4. Click-to-Inspect at left half also resolves Scene 1 provenance via cloud-hole fallback.
+    mgr.start_click_inspect(GeoPoint::new(left_lat, left_lon), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = mgr.poll_io_events();
+        if let Some(entry) = mgr.click_inspect_entries().first()
+            && entry.readout.value != CursorReadoutValue::Pending
+        {
+            assert_eq!(
+                entry
+                    .readout
+                    .provenance
+                    .as_ref()
+                    .map(|p| p.scene_id.as_str()),
+                Some("S2A_37TCN_20250710")
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "click inspect timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     mgr.begin_shutdown();
     shutdown.cancel();

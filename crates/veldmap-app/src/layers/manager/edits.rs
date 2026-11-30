@@ -7,6 +7,7 @@ use veldmap_core::tile::{SourceId, TileStreamSpec};
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::terrain::{ReliefBlendMode, ReliefMode};
 
+use super::super::mosaic::CatalogMosaicEdit;
 use super::super::opener::bind_frame_with_override;
 use super::super::timeline::TimelineCompareMode;
 use super::super::{CrsOverride, LayerId, StretchPreset};
@@ -100,6 +101,7 @@ pub(crate) enum OverlayEdit {
     BandMath(BandMathEdit),
     Timeline(TimelineEdit),
     DemMosaic(DemMosaicEdit),
+    CatalogMosaic(CatalogMosaicEdit),
 }
 
 /// Cache-purge side effects returned by [`OverlayManager`] mutations for
@@ -187,6 +189,7 @@ impl OverlayManager {
             OverlayEdit::BandMath(bm_edit) => self.edit_band_math_layer(id, bm_edit),
             OverlayEdit::Timeline(tl_edit) => self.edit_timeline_layer(id, tl_edit),
             OverlayEdit::DemMosaic(dm_edit) => self.edit_dem_mosaic_layer(id, dm_edit),
+            OverlayEdit::CatalogMosaic(cm_edit) => self.edit_catalog_mosaic_layer(id, cm_edit),
         }
     }
 

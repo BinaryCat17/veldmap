@@ -25,9 +25,9 @@ use veldmap_storage::{StorageError, write_atomic_durable, write_file_atomic_dura
 
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
-    DemMosaicTarget, EvalLayerTarget, EvalPixelOutcome, GeoTiffExportKind, PreparedScalarEvaluator,
-    ProjectedPolygonMask, ScalarEvalSpec, collection_geocells, eval_temporal_delta,
-    open_dem_mosaic_geocell_for_eval,
+    CatalogMosaicEvalScene, CatalogMosaicEvalTarget, DemMosaicTarget, EvalLayerTarget,
+    EvalPixelOutcome, GeoTiffExportKind, PreparedScalarEvaluator, ProjectedPolygonMask,
+    ScalarEvalSpec, collection_geocells, eval_temporal_delta, open_dem_mosaic_geocell_for_eval,
 };
 use crate::worker::JobController;
 
@@ -362,6 +362,114 @@ fn resolve_export_plan(
     })
 }
 
+fn catalog_scene_intersects_bounds(
+    scene: &CatalogMosaicEvalScene,
+    bounds: GeoTiffExportBounds,
+    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    viewport_bbox: Option<[f64; 4]>,
+) -> bool {
+    let r = scene.spec.reference_input();
+    match bounds {
+        GeoTiffExportBounds::FullExtent => true,
+        GeoTiffExportBounds::CurrentViewport => viewport_bbox
+            .and_then(|bbox| viewport_bbox_to_pixel_rect(bbox, &r.frame, r.width(), r.height()))
+            .is_some(),
+        GeoTiffExportBounds::ActiveAoi(_) => aoi_collection
+            .and_then(|col| {
+                ProjectedPolygonMask::from_collection(col, &r.frame, r.width(), r.height())
+            })
+            .is_some(),
+    }
+}
+
+fn resolve_catalog_mosaic_export_target(
+    target: &EvalLayerTarget<GeoTiffExportKind>,
+    mosaic: &CatalogMosaicEvalTarget,
+    bounds: GeoTiffExportBounds,
+    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    viewport_bbox: Option<[f64; 4]>,
+) -> Result<EvalLayerTarget<GeoTiffExportKind>, String> {
+    if matches!(bounds, GeoTiffExportBounds::FullExtent) {
+        return Err(
+            "Live catalog mosaics cannot be exported at Full Extent. Select an Active AOI inside one scene or zoom into a single scene and choose Current Viewport."
+                .to_owned(),
+        );
+    }
+    if matches!(bounds, GeoTiffExportBounds::CurrentViewport) && viewport_bbox.is_none() {
+        return Err("Current viewport does not intersect the globe.".to_owned());
+    }
+    if matches!(bounds, GeoTiffExportBounds::ActiveAoi(_)) && aoi_collection.is_none() {
+        return Err("Selected AOI vector layer is unavailable or contains no polygons.".to_owned());
+    }
+
+    let matching_b: Vec<&CatalogMosaicEvalScene> = mosaic
+        .scenes_b
+        .iter()
+        .filter(|s| catalog_scene_intersects_bounds(s, bounds, aoi_collection, viewport_bbox))
+        .collect();
+    if matching_b.is_empty() {
+        return Err(
+            "No open catalog mosaic scenes intersect the selected export bounds.".to_owned(),
+        );
+    }
+    if matching_b.len() > 1 {
+        return Err(format!(
+            "Multi-scene catalog mosaic GeoTIFF stitching ({} scenes) is not supported in v1.0. Switch to Single Pass mode or narrow the Active AOI / Current Viewport to a single scene.",
+            matching_b.len()
+        ));
+    }
+    let scene_b = matching_b[0];
+
+    let kind = if mosaic.is_scalar_diff {
+        let matching_a: Vec<&CatalogMosaicEvalScene> = mosaic
+            .scenes_a
+            .iter()
+            .filter(|s| catalog_scene_intersects_bounds(s, bounds, aoi_collection, viewport_bbox))
+            .collect();
+        if matching_a.is_empty() {
+            return Err(
+                "No open Epoch A catalog mosaic scenes intersect the selected export bounds."
+                    .to_owned(),
+            );
+        }
+        if matching_a.len() > 1 {
+            return Err(format!(
+                "Multi-scene catalog mosaic Epoch A GeoTIFF stitching ({} scenes) is not supported in v1.0. Switch to Single Pass mode or narrow bounds to a single scene.",
+                matching_a.len()
+            ));
+        }
+        let scene_a = matching_a[0];
+        GeoTiffExportKind::TemporalDiff {
+            epoch_a: Box::new(scene_a.spec.clone()),
+            epoch_b: Box::new(scene_b.spec.clone()),
+            label_a: format!(
+                "{} ({})",
+                scene_a.provenance.date_label, scene_a.provenance.scene_id
+            ),
+            label_b: format!(
+                "{} ({})",
+                scene_b.provenance.date_label, scene_b.provenance.scene_id
+            ),
+        }
+    } else {
+        let mut spec_b = scene_b.spec.clone();
+        if let ScalarEvalSpec::BandMath { formula_label, .. } = &mut spec_b {
+            *formula_label = format!(
+                "{formula_label} ({}, {})",
+                scene_b.provenance.date_label, scene_b.provenance.scene_id
+            );
+        }
+        GeoTiffExportKind::Single(Box::new(spec_b))
+    };
+
+    Ok(EvalLayerTarget {
+        layer_id: target.layer_id,
+        layer_name: target.layer_name.clone(),
+        ctx: target.ctx.clone(),
+        kind,
+    })
+}
+
 /// Build an upfront presentation preview (dimensions, estimated Float32 bytes,
 /// CRS/PRJ note, warnings, or blocking guardrail errors) before saving.
 pub(crate) fn preview_geotiff_export(
@@ -445,6 +553,39 @@ pub(crate) fn preview_geotiff_export(
                     blocking_error: None,
                 }
             }
+        };
+    }
+
+    if let GeoTiffExportKind::CatalogMosaic(mosaic) = &target.kind {
+        let description = target.kind.description();
+        let is_remote = target.is_remote();
+        return match resolve_catalog_mosaic_export_target(
+            target,
+            mosaic,
+            bounds,
+            aoi_collection,
+            viewport_bbox,
+        ) {
+            Ok(resolved) => {
+                preview_geotiff_export(&resolved, bounds, aoi_collection, viewport_bbox)
+            }
+            Err(message) => GeoTiffExportPreview {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                description,
+                crs_label: mosaic
+                    .scenes_b
+                    .first()
+                    .map_or_else(|| "Unknown".to_owned(), |s| s.spec.crs_label()),
+                is_remote,
+                will_write_prj: false,
+                output_width: 0,
+                output_height: 0,
+                estimated_uncompressed_bytes: 0,
+                deferred_dimensions: false,
+                guardrail_warning: None,
+                blocking_error: Some(message),
+            },
         };
     }
 
@@ -597,6 +738,26 @@ pub(crate) fn run_geotiff_export_job(
         );
     }
 
+    if let GeoTiffExportKind::CatalogMosaic(mosaic) = &target.kind {
+        let resolved_target = resolve_catalog_mosaic_export_target(
+            target,
+            mosaic,
+            bounds,
+            aoi_collection,
+            viewport_bbox,
+        )?;
+        return run_geotiff_export_job(
+            &resolved_target,
+            output_path,
+            bounds,
+            compression_choice,
+            aoi_collection,
+            viewport_bbox,
+            cancel,
+            on_progress,
+        );
+    }
+
     let plan = resolve_export_plan(target, bounds, aoi_collection, viewport_bbox)
         .map_err(ExportPlanError::into_message)?;
     let (out_w_full, out_h_full) = target
@@ -646,8 +807,8 @@ pub(crate) fn run_geotiff_export_job(
                 *epoch_a, out_frame, out_w_full, out_h_full, false,
             )),
         ),
-        GeoTiffExportKind::DemMosaic(_) => {
-            return Err("Unresolved DEM mosaic export target.".to_owned());
+        GeoTiffExportKind::DemMosaic(_) | GeoTiffExportKind::CatalogMosaic(_) => {
+            return Err("Unresolved mosaic export target.".to_owned());
         }
     };
 

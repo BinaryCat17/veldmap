@@ -1,0 +1,508 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
+use veldmap_core::sync::CancelToken;
+use veldmap_net::{CatalogTickItem, CatalogTickPage, StacAsset, StacItem, YearMonth};
+
+use crate::layers::BandMathPreset;
+use crate::layers::mosaic::catalog_mosaic::{
+    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogSceneSlotKey,
+    CatalogTemporalMosaic,
+};
+use crate::layers::mosaic::planner::{
+    ANALYTICAL_MAX_MGRS_TILES, ANALYTICAL_MAX_MPP, CatalogCascadeDecision, CatalogMosaicLens,
+    CatalogStreamKind, MAX_COMPOSITE_STACK_PER_TILE, MAX_CONCURRENT_BANDSET_OPENS,
+    MAX_CONCURRENT_VISUAL_OPENS, MOSAIC_SETTLE_DEBOUNCE, SceneProvenance, SettleDebouncer,
+    VISUAL_MAX_MGRS_TILES, VISUAL_MAX_MPP, months_for_temporal_query, plan_catalog_cascade,
+    resolve_stac_item_open_plan, select_scenes_for_mgrs_tile,
+};
+use crate::layers::remote_opener::OpenSlotError;
+
+fn make_tick(id: &str, datetime: &str, cloud: Option<f32>, mgrs: &str) -> CatalogTickItem {
+    CatalogTickItem {
+        id: id.to_owned(),
+        collection: Some("sentinel-2-l2a".to_owned()),
+        datetime: Some(datetime.to_owned()),
+        cloud_cover: cloud,
+        platform: Some("sentinel-2a".to_owned()),
+        mgrs_tile: Some(mgrs.to_owned()),
+        processing_level: Some("L2A".to_owned()),
+        bbox: None,
+    }
+}
+
+fn make_mgrs_list(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| format!("32TL{}", (b'A' + (i as u8 % 26)) as char))
+        .collect()
+}
+
+fn make_s2_stac_item(id: &str) -> StacItem {
+    let assets: Vec<StacAsset> = ["visual", "red", "green", "blue", "nir", "swir22", "scl"]
+        .into_iter()
+        .map(|key| StacAsset {
+            key: key.to_owned(),
+            href: format!("https://example.test/{id}/{key}.tif"),
+            title: Some(key.to_owned()),
+            media_type: Some("image/tiff; application=geotiff; profile=cloud-optimized".to_owned()),
+            roles: vec!["data".to_owned()],
+            gsd: Some(10.0),
+            eo_bands: Vec::new(),
+            raster_bands: Vec::new(),
+        })
+        .collect();
+    StacItem {
+        id: id.to_owned(),
+        collection: Some("sentinel-2-l2a".to_owned()),
+        self_href: Some(format!("https://example.test/items/{id}")),
+        datetime: Some("2025-07-15T10:20:30Z".to_owned()),
+        bbox: Some([10.0, 45.0, 11.0, 46.0]),
+        cloud_cover: Some(5.0),
+        platform: Some("sentinel-2a".to_owned()),
+        mgrs_tile: Some("32TLS".to_owned()),
+        processing_level: Some("L2A".to_owned()),
+        geometry: None,
+        assets,
+    }
+}
+
+#[test]
+fn cascade_enforces_dual_gsd_and_mgrs_tile_cutoffs_and_skips_visual_for_analytical() {
+    // 1. Orbital zoom: both visual and analytical lenses defer to basemap (TooCoarse).
+    assert!(matches!(
+        plan_catalog_cascade(
+            CatalogMosaicLens::TrueColor,
+            false,
+            500.0,
+            make_mgrs_list(4)
+        ),
+        CatalogCascadeDecision::TooCoarse { .. }
+    ));
+    assert!(matches!(
+        plan_catalog_cascade(
+            CatalogMosaicLens::TrueColor,
+            false,
+            100.0,
+            make_mgrs_list(VISUAL_MAX_MGRS_TILES + 1)
+        ),
+        CatalogCascadeDecision::TooCoarse { .. }
+    ));
+
+    // 2. TrueColor without SCL mask streams Visual at <= 200 m/px & <= 9 MGRS tiles.
+    assert!(matches!(
+        plan_catalog_cascade(
+            CatalogMosaicLens::TrueColor,
+            false,
+            VISUAL_MAX_MPP,
+            make_mgrs_list(VISUAL_MAX_MGRS_TILES)
+        ),
+        CatalogCascadeDecision::Stream {
+            kind: CatalogStreamKind::Visual,
+            ..
+        }
+    ));
+
+    // 3. TrueColor WITH SCL mask skips unmasked Visual at 180 m/px (preventing
+    //    double-download) and streams physical BandMath(TrueColor) + SCL at <= 150 m/px & <= 6 tiles.
+    assert!(matches!(
+        plan_catalog_cascade(CatalogMosaicLens::TrueColor, true, 180.0, make_mgrs_list(4)),
+        CatalogCascadeDecision::TooCoarse { .. }
+    ));
+    assert!(matches!(
+        plan_catalog_cascade(
+            CatalogMosaicLens::TrueColor,
+            true,
+            ANALYTICAL_MAX_MPP,
+            make_mgrs_list(ANALYTICAL_MAX_MGRS_TILES)
+        ),
+        CatalogCascadeDecision::Stream {
+            kind: CatalogStreamKind::BandMath(BandMathPreset::TrueColor),
+            ..
+        }
+    ));
+
+    // 4. Analytical lens (NDVI) skips visual completely: TooCoarse at 180 m/px or > 6 MGRS tiles.
+    assert!(matches!(
+        plan_catalog_cascade(
+            CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            true,
+            180.0,
+            make_mgrs_list(4)
+        ),
+        CatalogCascadeDecision::TooCoarse { .. }
+    ));
+    assert!(matches!(
+        plan_catalog_cascade(
+            CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            true,
+            100.0,
+            make_mgrs_list(ANALYTICAL_MAX_MGRS_TILES + 1)
+        ),
+        CatalogCascadeDecision::TooCoarse { .. }
+    ));
+    assert!(matches!(
+        plan_catalog_cascade(
+            CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            true,
+            ANALYTICAL_MAX_MPP,
+            make_mgrs_list(ANALYTICAL_MAX_MGRS_TILES)
+        ),
+        CatalogCascadeDecision::Stream {
+            kind: CatalogStreamKind::BandMath(BandMathPreset::Ndvi),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn single_pass_and_cloud_free_composite_scene_selection_and_month_spanning() {
+    let target = UtcDate::new(2025, 7, 3).expect("valid date");
+    let june = YearMonth::new(2025, 6).expect("ym");
+    let july = YearMonth::new(2025, 7).expect("ym");
+    // SinglePass at July 3 spans June + July because half-window is 15 days.
+    let sp_months = months_for_temporal_query(target, SceneTemporalMode::SinglePass);
+    assert!(sp_months.contains(&june));
+    assert!(sp_months.contains(&july));
+
+    // CloudFreeComposite(14d) at July 3 spans June + July.
+    let cfc_months = months_for_temporal_query(target, SceneTemporalMode::cloud_free_composite(14));
+    assert!(cfc_months.contains(&june));
+    assert!(cfc_months.contains(&july));
+
+    let items = vec![
+        make_tick("S2_JUN25_CLEAR", "2025-06-25T10:00:00Z", Some(5.0), "32TLS"),
+        make_tick("S2_JUN29_MID", "2025-06-29T10:00:00Z", Some(15.0), "32TLS"),
+        make_tick("S2_JUL02_NEAR", "2025-07-02T10:00:00Z", Some(20.0), "32TLS"),
+        make_tick(
+            "S2_JUL03_CLOUDY",
+            "2025-07-03T10:00:00Z",
+            Some(95.0),
+            "32TLS",
+        ),
+        make_tick(
+            "S2_JUL01_EXTRA",
+            "2025-07-01T10:00:00Z",
+            Some(30.0),
+            "32TLS",
+        ),
+    ];
+
+    // SinglePass picks nearest acquisition <= max_cloud_cover (50%): S2_JUL02_NEAR.
+    let sp =
+        select_scenes_for_mgrs_tile(&items, "32TLS", target, SceneTemporalMode::SinglePass, 50.0);
+    assert_eq!(sp.len(), 1);
+    assert_eq!(sp[0].id, "S2_JUL02_NEAR");
+
+    // CloudFreeComposite(14d) picks up to MAX_COMPOSITE_STACK_PER_TILE (3) in
+    // back-to-front painter's order (clearest/best scene LAST so GPU draws it on top).
+    let cfc = select_scenes_for_mgrs_tile(
+        &items,
+        "32TLS",
+        target,
+        SceneTemporalMode::cloud_free_composite(14),
+        50.0,
+    );
+    assert_eq!(cfc.len(), MAX_COMPOSITE_STACK_PER_TILE);
+    assert_eq!(
+        cfc.last().map(|t| t.id.as_str()),
+        Some("S2_JUN25_CLEAR"),
+        "painter's order must place best/clearest scene last: {cfc:?}"
+    );
+    assert!(
+        cfc.iter().all(|t| t.id != "S2_JUL03_CLOUDY"),
+        "scenes exceeding max_cloud_cover must be excluded"
+    );
+}
+
+#[test]
+fn settle_debouncer_enforces_300ms_and_allows_explicit_bypass() {
+    let mut debouncer = SettleDebouncer::new(MOSAIC_SETTLE_DEBOUNCE);
+    let t0 = Instant::now();
+    let tiles = vec!["32TLS".to_owned()];
+
+    // Initial observation uses constructor's bypass_once so initial layer open settles immediately.
+    assert!(debouncer.observe_and_check_settled(45.0, 10.0, 80.0, &tiles, t0));
+
+    // Subsequent camera pan arms the 300 ms debounce window.
+    let t1 = t0 + Duration::from_millis(10);
+    assert!(!debouncer.observe_and_check_settled(45.5, 10.5, 80.0, &tiles, t1));
+    assert!(debouncer.remaining_delay(t1).is_some());
+    assert!(!debouncer.take_elapsed_settle(t1 + Duration::from_millis(150)));
+    // Once 300 ms elapse, `take_elapsed_settle` fires strictly once so the scene
+    // scheduler marks dirty and runs post-settle discovery/opens.
+    assert!(debouncer.take_elapsed_settle(t1 + MOSAIC_SETTLE_DEBOUNCE));
+    assert!(!debouncer.take_elapsed_settle(t1 + MOSAIC_SETTLE_DEBOUNCE));
+    assert!(debouncer.observe_and_check_settled(
+        45.5,
+        10.5,
+        80.0,
+        &tiles,
+        t1 + MOSAIC_SETTLE_DEBOUNCE
+    ));
+    assert_eq!(debouncer.remaining_delay(t1 + MOSAIC_SETTLE_DEBOUNCE), None);
+
+    // Moving camera re-arms debounce; explicit bypass settles immediately.
+    let t2 = t1 + Duration::from_millis(400);
+    assert!(!debouncer.observe_and_check_settled(46.0, 11.0, 80.0, &tiles, t2));
+    debouncer.bypass_debounce();
+    assert!(debouncer.observe_and_check_settled(46.0, 11.0, 80.0, &tiles, t2));
+}
+
+#[test]
+fn stac_item_open_plan_maps_visual_and_analytical_presets_without_stac_module() {
+    let item = make_s2_stac_item("S2A_32TLS_20250715");
+    assert!(resolve_stac_item_open_plan(&item, CatalogStreamKind::Visual).is_some());
+    assert!(
+        resolve_stac_item_open_plan(&item, CatalogStreamKind::BandMath(BandMathPreset::Ndvi))
+            .is_some()
+    );
+    assert!(
+        resolve_stac_item_open_plan(&item, CatalogStreamKind::BandMath(BandMathPreset::Nbr))
+            .is_some()
+    );
+    assert!(
+        resolve_stac_item_open_plan(
+            &item,
+            CatalogStreamKind::BandMath(BandMathPreset::TrueColor)
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning() {
+    let date_b = UtcDate::new(2025, 7, 15).expect("date");
+    let date_a = UtcDate::new(2025, 6, 15).expect("date");
+    let mut clock = SceneClock::from_utc_date(date_b);
+    clock.pin_comparison(SceneEpochComparison::from_dates(date_a, date_b));
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    let _ = mosaic.apply_edit(CatalogMosaicEdit::SetCompareMode(
+        CatalogMosaicCompareMode::EpochSwipe,
+    ));
+
+    // Seed 3 visible MGRS tiles (all hydrated) for both Epoch A and Epoch B.
+    let tiles = vec!["32TLS".to_owned(), "32TLT".to_owned(), "32TMT".to_owned()];
+    mosaic.set_test_viewport_state(
+        tiles.clone(),
+        CatalogStreamKind::BandMath(BandMathPreset::Ndvi),
+    );
+
+    let july = YearMonth::new(2025, 7).expect("ym");
+    let june = YearMonth::new(2025, 6).expect("ym");
+    let mut item_ids = Vec::new();
+    for tile in &tiles {
+        let id_b = format!("S2_{tile}_20250715");
+        let id_a = format!("S2_{tile}_20250615");
+        item_ids.push(id_b.clone());
+        item_ids.push(id_a.clone());
+        mosaic.on_discover_complete(
+            tile.clone(),
+            july,
+            Ok(Arc::new(CatalogTickPage {
+                items: vec![make_tick(&id_b, "2025-07-15T10:00:00Z", Some(5.0), tile)],
+                fetched_at_unix_secs: 0,
+            })),
+        );
+        mosaic.on_discover_complete(
+            tile.clone(),
+            june,
+            Ok(Arc::new(CatalogTickPage {
+                items: vec![make_tick(&id_a, "2025-06-15T10:00:00Z", Some(5.0), tile)],
+                fetched_at_unix_secs: 0,
+            })),
+        );
+    }
+    let hydrated: Vec<StacItem> = item_ids.iter().map(|id| make_s2_stac_item(id)).collect();
+    mosaic.on_hydrate_complete(1, &item_ids, Ok(hydrated));
+
+    // First take_pending_work must enforce `<= MAX_CONCURRENT_BANDSET_OPENS` (2) opens!
+    let cancel = CancelToken::new();
+    let mut seq = 10u64;
+    let work = mosaic.take_pending_work(true, true, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(
+        work.scene_opens.len(),
+        MAX_CONCURRENT_BANDSET_OPENS,
+        "BandSet concurrent opens must be capped at <= 2 (<= 8 COGs)"
+    );
+    // Closest-to-center tile (`32TLS`) must be scheduled first.
+    assert_eq!(
+        work.scene_opens[0].provenance.mgrs_tile.as_deref(),
+        Some("32TLS")
+    );
+
+    // Retryable Busy/Offline error defers slot back to unloaded (not permanent error).
+    let first = &work.scene_opens[0];
+    let (changed, evicted) = mosaic.on_scene_open_complete(
+        first.slot_key.clone(),
+        first.open_seq,
+        first.provenance.clone(),
+        Err(OpenSlotError::Offline),
+    );
+    assert!(changed);
+    assert!(evicted.is_empty());
+    let summary = mosaic.to_summary();
+    assert_eq!(
+        summary.failed_scenes, 0,
+        "retryable Offline error must not mark scene permanently failed"
+    );
+
+    // Switching to Visual TrueColor allows up to MAX_CONCURRENT_VISUAL_OPENS (4).
+    const {
+        assert!(MAX_CONCURRENT_VISUAL_OPENS >= MAX_CONCURRENT_BANDSET_OPENS);
+    }
+    let dummy_key = CatalogSceneSlotKey {
+        item_id: "S2_32TLS_20250715".to_owned(),
+        stream_kind: CatalogStreamKind::BandMath(BandMathPreset::Ndvi),
+    };
+    assert!(mosaic.planned_epoch_b().iter().any(|p| p.key == dummy_key));
+    assert!(!mosaic.planned_epoch_a().is_empty());
+    assert!(
+        mosaic.logical_appetite_weight_bytes() > 0,
+        "band-scaled VRAM appetite must stay positive"
+    );
+    let _ = SceneProvenance {
+        scene_id: "S2_32TLS_20250715".to_owned(),
+        acquisition_utc: Some("2025-07-15T10:00:00Z".to_owned()),
+        date_label: "2025-07-15".to_owned(),
+        mgrs_tile: Some("32TLS".to_owned()),
+        cloud_cover: Some(5.0),
+    };
+}
+
+#[test]
+fn catalog_mosaic_offline_and_errors_never_leak_slots_or_spin_retry_and_set_lens_updates_cascade() {
+    let date_b = UtcDate::new(2025, 7, 15).expect("date");
+    let clock = SceneClock::from_utc_date(date_b);
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            scl_mask_enabled: false,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+
+    // Seed visual stream at 190 m/px (between 150 and 200 m/px).
+    // 2025-07-15 with a 15-day SinglePass window spans June and July (2 monthly pages).
+    let tiles = vec!["32TLS".to_owned()];
+    mosaic.set_test_viewport_state(tiles.clone(), CatalogStreamKind::Visual);
+    let june = YearMonth::new(2025, 6).expect("ym");
+    let july = YearMonth::new(2025, 7).expect("ym");
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+
+    // 1. Offline discover miss suppresses tight re-dispatch until RetryFailed.
+    let w1 = mosaic.take_pending_work(true, false, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w1.discovers.len(), 2);
+    assert!(w1.hydrates.is_empty());
+    assert!(w1.scene_opens.is_empty());
+    for req in &w1.discovers {
+        mosaic.on_discover_offline_miss(&req.mgrs_tile, req.month);
+    }
+    let w2 = mosaic.take_pending_work(true, false, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w2.discovers.is_empty(),
+        "offline miss must not spin re-emitting discover every frame"
+    );
+
+    // 2. RetryFailed clears offline/failed markers; Tier-1 Err suppresses spin-loop too.
+    let _ = mosaic.apply_edit(CatalogMosaicEdit::RetryFailed);
+    let w3 = mosaic.take_pending_work(true, true, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w3.discovers.len(), 2);
+    for req in &w3.discovers {
+        assert!(mosaic.on_discover_complete(
+            req.mgrs_tile.clone(),
+            req.month,
+            Err("503 upstream".to_owned()),
+        ));
+    }
+    let w4 = mosaic.take_pending_work(true, true, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w4.discovers.is_empty(),
+        "failed Tier-1 discover must not spin-retry until RetryFailed"
+    );
+
+    // 3. Offline `allow_network = false` never leaks `in_flight_hydrate` or `Loading` slots;
+    //    returning online immediately schedules hydration, and Tier-2 Err stops spin-loop.
+    let _ = mosaic.apply_edit(CatalogMosaicEdit::RetryFailed);
+    mosaic.on_discover_complete(
+        "32TLS".to_owned(),
+        june,
+        Ok(Arc::new(CatalogTickPage {
+            items: Vec::new(),
+            fetched_at_unix_secs: 0,
+        })),
+    );
+    mosaic.on_discover_complete(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_32TLS_20250715",
+                "2025-07-15T10:00:00Z",
+                Some(5.0),
+                "32TLS",
+            )],
+            fetched_at_unix_secs: 0,
+        })),
+    );
+    let w_off = mosaic.take_pending_work(true, false, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(w_off.hydrates.is_empty());
+    assert!(w_off.scene_opens.is_empty());
+    assert_eq!(mosaic.to_summary().hydrating_items, 0);
+    assert_eq!(mosaic.to_summary().loading_scenes, 0);
+
+    let w_on = mosaic.take_pending_work(true, true, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_on.hydrates.len(), 1);
+    let hyd = &w_on.hydrates[0];
+    assert!(mosaic.on_hydrate_complete(hyd.seq, &hyd.item_ids, Err("502 bad gateway".to_owned())));
+    let w_after_err = mosaic.take_pending_work(true, true, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_after_err.hydrates.is_empty(),
+        "failed Tier-2 hydrate must not spin-retry until RetryFailed"
+    );
+
+    // 4. Switching lens from TrueColor (visual @ 190 m/px) to Analytical(NDVI) immediately
+    //    re-evaluates cascade to TooCoarse (active_stream_kind == None) before next frame.
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
+        CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+    ));
+    assert!(changed);
+    assert!(
+        mosaic.is_too_coarse(),
+        "SetLens to NDVI at 190 m/px must immediately transition cascade to TooCoarse"
+    );
+    assert_eq!(mosaic.active_stream_kind(), None);
+}

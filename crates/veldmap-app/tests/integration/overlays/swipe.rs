@@ -6,7 +6,8 @@ use std::sync::Arc;
 use veldmap_app::gpu_tiles::GpuTileCache;
 use veldmap_app::render::{
     BandMathFormula, ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent,
-    DrawOverlayLayer, DrawOverlayTrack, RenderParams, SwipeRenderState,
+    DrawOverlayLayer, DrawOverlayTrack, DrawTemporalEpochSwipeLayer, RenderParams,
+    SwipeRenderState,
 };
 use veldmap_core::geo::{Camera, Frame};
 use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
@@ -115,11 +116,7 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
 
     // 1. Mid-split (`split_t = 0.43` on odd width `161`): verify exact physical
     //    seam pixel (`split_x - 1` is cyan Direct, `split_x` is orange BandMath).
-    let mid_swipe = SwipeRenderState {
-        split_t: 0.43,
-        left_layer: Some(101),
-        right_layer: Some(202),
-    };
+    let mid_swipe = SwipeRenderState::between_layers(0.43, Some(101), Some(202));
     let split_x = veldmap_app::render::snap_split_x(mid_swipe.split_t, width);
     let px_mid = render_with(
         &mut globe,
@@ -190,11 +187,7 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
             width,
             height,
             snapshot: &snap,
-            swipe: Some(SwipeRenderState {
-                split_t: 1.0,
-                left_layer: Some(101),
-                right_layer: Some(202),
-            }),
+            swipe: Some(SwipeRenderState::between_layers(1.0, Some(101), Some(202))),
         },
         true,
     );
@@ -215,11 +208,7 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
             width,
             height,
             snapshot: &snap,
-            swipe: Some(SwipeRenderState {
-                split_t: 0.0,
-                left_layer: Some(101),
-                right_layer: Some(202),
-            }),
+            swipe: Some(SwipeRenderState::between_layers(0.0, Some(101), Some(202))),
         },
         true,
     );
@@ -227,5 +216,213 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
     assert!(
         left_at_0[0] > 230 && left_at_0[1] > 110 && left_at_0[1] < 145 && left_at_0[2] < 20,
         "at split_t=0.0 left side must show orange BandMath layer (Direct skipped), got {left_at_0:?}"
+    );
+}
+
+#[test]
+fn intra_layer_epoch_swipe_zero_extra_vram_and_instant_drag_without_rebuilding_snapshot() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (161, 120);
+    let config = QuadtreeConfig::geodetic(2);
+    let frame = Arc::new(
+        Frame::quad([(45.3, 10.0), (45.3, 10.6), (44.7, 10.6), (44.7, 10.0)]).expect("frame"),
+    );
+    let cam = Camera::at(45.0, 10.3, 30_000.0);
+    let mut gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+
+    let (src_one, src_half, src_zero) =
+        (SourceId::new(990), SourceId::new(991), SourceId::new(992));
+    let (_, tex_one) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_one,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 1.0,
+    );
+    let (_, tex_half) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_half,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.5,
+    );
+    let (_, tex_zero) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_zero,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.0,
+    );
+
+    // Epoch A = cyan (0.0, 1.0, 1.0), Epoch B = orange (1.0, 0.5, 0.0).
+    let make_rgb_bm = |r: Arc<_>, g: Arc<_>, b: Arc<_>, base_relaid: u64| {
+        DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            formula: BandMathFormula::RgbComposite,
+            colormap: ColormapId::Grayscale,
+            invert_colormap: false,
+            stretch_min: 0.0,
+            stretch_max: 1.0,
+            rgb_min: [0.0; 3],
+            rgb_max: [1.0; 3],
+            rgb_gamma: 1.0,
+            scl_mask_enabled: false,
+            scl_mask_bits: 0,
+            epochs: vec![DrawBandEpoch {
+                bands: vec![
+                    scratch_band(&frame, src_one, base_relaid, 512, 512, 1.0, 0.0, r),
+                    scratch_band(&frame, src_half, base_relaid + 1, 512, 512, 1.0, 0.0, g),
+                    scratch_band(&frame, src_zero, base_relaid + 2, 512, 512, 1.0, 0.0, b),
+                ],
+                scl: None,
+            }],
+        }))
+    };
+
+    let swipe_layer = DrawOverlayLayer {
+        layer_id: 777,
+        opacity: 1.0,
+        content: DrawOverlayContent::TemporalEpochSwipe(Box::new(DrawTemporalEpochSwipeLayer {
+            epoch_a: make_rgb_bm(
+                Arc::clone(&tex_zero),
+                Arc::clone(&tex_one),
+                Arc::clone(&tex_one),
+                10,
+            ),
+            epoch_b: make_rgb_bm(
+                Arc::clone(&tex_one),
+                Arc::clone(&tex_half),
+                Arc::clone(&tex_zero),
+                20,
+            ),
+        })),
+    };
+
+    let mut snap = build_empty_snapshot(cam, width, height, &config);
+    snap.overlays.push(swipe_layer);
+    let snap = Arc::new(snap);
+    let mut globe = TestGlobe::new_srgb(device);
+    let probe_y = height / 2 + 12;
+
+    // 1. Mid-split (`split_t = 0.43`, normal): Left = Epoch A (cyan), Right = Epoch B (orange).
+    let mid = SwipeRenderState::intra_layer_epochs(0.43, 777, false);
+    let split_x = veldmap_app::render::snap_split_x(mid.split_t, width);
+    let px_mid = render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &snap,
+            swipe: Some(mid),
+        },
+        true,
+    );
+    // Zero extra VRAM: reuses the exact single-epoch `3x R32Float` (12 B/px) scratch pool!
+    assert_eq!(
+        globe.renderer.scratch_vram_bytes(),
+        (width * height * 12) as usize,
+        "intra-layer Epoch A<->B swipe must allocate 0 extra VRAM beyond single-epoch scratch (12 B/px)"
+    );
+    let left_seam = pixel_at(&px_mid, width, split_x - 1, probe_y);
+    let right_seam = pixel_at(&px_mid, width, split_x, probe_y);
+    assert!(
+        left_seam[0] < 20 && left_seam[1] > 230 && left_seam[2] > 230,
+        "split_x-1 must show Epoch A cyan, got {left_seam:?}"
+    );
+    assert!(
+        right_seam[0] > 230 && right_seam[1] > 110 && right_seam[1] < 145 && right_seam[2] < 20,
+        "split_x must show Epoch B orange, got {right_seam:?}"
+    );
+
+    // 2. Identical snapshot + swipe -> 0 idle re-renders.
+    let _ = render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &snap,
+            swipe: Some(mid),
+        },
+        false,
+    );
+
+    // 3. Swapped on the SAME `Arc<DrawSnapshot>`: Left = Epoch B (orange), Right = Epoch A (cyan).
+    let px_swapped = render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &snap,
+            swipe: Some(SwipeRenderState::intra_layer_epochs(0.43, 777, true)),
+        },
+        true,
+    );
+    let left_swapped = pixel_at(&px_swapped, width, split_x - 1, probe_y);
+    let right_swapped = pixel_at(&px_swapped, width, split_x, probe_y);
+    assert!(
+        left_swapped[0] > 230 && left_swapped[1] > 110 && left_swapped[2] < 20,
+        "swapped split_x-1 must show Epoch B orange, got {left_swapped:?}"
+    );
+    assert!(
+        right_swapped[0] < 20 && right_swapped[1] > 230 && right_swapped[2] > 230,
+        "swapped split_x must show Epoch A cyan, got {right_swapped:?}"
+    );
+
+    // 4. Edge splits `split_t = 0.0` and `split_t = 1.0` on SAME `Arc<DrawSnapshot>` (zero wgpu errors).
+    let px_0 = render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &snap,
+            swipe: Some(SwipeRenderState::intra_layer_epochs(0.0, 777, false)),
+        },
+        true,
+    );
+    let left_0 = pixel_at(&px_0, width, width / 4, probe_y);
+    assert!(
+        left_0[0] > 230 && left_0[2] < 20,
+        "at split_t=0.0 full width must show Epoch B orange, got {left_0:?}"
+    );
+    let px_1 = render_with(
+        &mut globe,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        RenderParams {
+            width,
+            height,
+            snapshot: &snap,
+            swipe: Some(SwipeRenderState::intra_layer_epochs(1.0, 777, false)),
+        },
+        true,
+    );
+    let right_1 = pixel_at(&px_1, width, (width * 3) / 4, probe_y);
+    assert!(
+        right_1[0] < 20 && right_1[1] > 230 && right_1[2] > 230,
+        "at split_t=1.0 full width must show Epoch A cyan, got {right_1:?}"
     );
 }

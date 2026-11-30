@@ -179,6 +179,7 @@ pub(crate) fn export_pixel_series_csv(res: &PixelSeriesResult) -> String {
         "crs",
         "scl_mask_bits",
         "error",
+        "scene_id",
     ];
     write_csv_row(
         &mut out,
@@ -216,6 +217,7 @@ pub(crate) fn export_pixel_series_csv(res: &PixelSeriesResult) -> String {
             res.crs.clone(),
             scl_bits.clone(),
             pt.error.clone().unwrap_or_default(),
+            pt.scene_id.clone().unwrap_or_default(),
         ];
         write_csv_row(&mut out, &fields);
     }
@@ -252,6 +254,7 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
         "crs",
         "scl_mask_bits",
         "error",
+        "scene_id",
     ];
     write_csv_row(
         &mut out,
@@ -295,6 +298,7 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
             res.crs.clone(),
             scl_bits.clone(),
             row.error.clone().unwrap_or_default(),
+            row.scene_id.clone().unwrap_or_default(),
         ];
         write_csv_row(&mut out, &fields);
     }
@@ -336,6 +340,7 @@ mod tests {
                 epoch_index: 0,
                 date_label: "2025-07-14".to_owned(),
                 timestamp_utc: "2025-07-14T00:00:00Z".to_owned(),
+                scene_id: None,
                 status: EpochRowStatus::SclMasked,
                 stats: PolygonZonalStats {
                     valid_px: 0,

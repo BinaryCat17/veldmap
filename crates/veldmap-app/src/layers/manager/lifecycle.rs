@@ -322,6 +322,24 @@ impl OverlayManager {
                     }
                     self.handle_dem_mosaic_geocell_result(payload, &mut mutation);
                 }
+                RemoteOpenResult::CatalogDiscover(payload) => {
+                    if payload.epoch != self.workspace_epoch {
+                        continue;
+                    }
+                    self.handle_catalog_discover_result(payload, &mut mutation);
+                }
+                RemoteOpenResult::CatalogHydrate(payload) => {
+                    if payload.epoch != self.workspace_epoch {
+                        continue;
+                    }
+                    self.handle_catalog_hydrate_result(payload, &mut mutation);
+                }
+                RemoteOpenResult::CatalogSceneOpen(payload) => {
+                    if payload.epoch != self.workspace_epoch {
+                        continue;
+                    }
+                    self.handle_catalog_scene_open_result(payload, &mut mutation);
+                }
             }
         }
 

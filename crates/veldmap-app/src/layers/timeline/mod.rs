@@ -110,6 +110,9 @@ fn normalize_initial_compare_mode(
                 }
             }
         }
+        TimelineCompareMode::EpochSwipe { ref_idx } => TimelineCompareMode::EpochSwipe {
+            ref_idx: ref_idx.min(len - 1),
+        },
     }
 }
 

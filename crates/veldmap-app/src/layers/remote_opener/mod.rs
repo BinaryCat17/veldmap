@@ -7,6 +7,7 @@
 //! execute on `fast_pool` so slow remote HTTP never stalls local SSD work.
 
 mod band_set;
+mod catalog_mosaic;
 mod dem_mosaic;
 mod single;
 mod timeline;
@@ -34,6 +35,9 @@ use super::{
 use self::band_set::{
     BandSetCollector, BandSetOpenSpec, BandSetOutcome, ValidatedBandAsset, ValidatedBandSet,
     validate_band_set_inputs,
+};
+pub(super) use self::catalog_mosaic::{
+    CatalogDiscoverPayload, CatalogHydratePayload, CatalogSceneOpenPayload,
 };
 pub(super) use self::dem_mosaic::{DemMosaicGeocellOpenPayload, DemMosaicGeocellOutcome};
 pub(super) use self::single::{
@@ -118,13 +122,16 @@ pub(super) struct TimelineEpochOpenPayload {
     pub(super) outcome: Result<TimelineEpochOpenedData, OpenSlotError>,
 }
 
-/// Completed outcome of a background remote COG, Band Math, Timeline epoch, or
-/// `DemMosaic` geocell open.
+/// Completed outcome of a background remote COG, Band Math, Timeline epoch,
+/// `DemMosaic` geocell, or `CatalogTemporalMosaic` discovery/hydration/scene open.
 pub(super) enum RemoteOpenResult {
     Single(RemoteSingleOpenPayload),
     BandMath(RemoteBandMathOpenPayload),
     TimelineEpoch(TimelineEpochOpenPayload),
     DemMosaicGeocell(DemMosaicGeocellOpenPayload),
+    CatalogDiscover(CatalogDiscoverPayload),
+    CatalogHydrate(CatalogHydratePayload),
+    CatalogSceneOpen(CatalogSceneOpenPayload),
 }
 
 /// Manages non-blocking remote COG, multi-asset Band Math, and `Timeline` epoch

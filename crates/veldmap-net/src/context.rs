@@ -11,9 +11,11 @@ use veldmap_core::budget::MemoryBudget;
 use veldmap_core::sync::{CancelGuard, CancelToken, lock_unpoisoned};
 
 use crate::NetError;
+use crate::catalog::{CatalogCell, CatalogProvider, CatalogTickPage, YearMonth};
 use crate::http::{HttpClientConfig, build_http_client, default_user_agent, link_cancel_token};
 use crate::limiter::HostLimiters;
 use crate::range::{PrefetchBudget, RangeBlockPool};
+use crate::stac::{StacError, StacItem};
 
 /// Shared runtime online/offline network gate owned by [`NetContext`] and
 /// cloned as `Arc<NetworkGate>` into [`crate::LiveTilePipeline`],
@@ -311,6 +313,70 @@ impl NetContext {
     /// Borrow the Tokio runtime [`tokio::runtime::Handle`] for spawning async tasks.
     pub fn handle(&self) -> &tokio::runtime::Handle {
         &self.handle
+    }
+
+    /// Spawn a Tier-1 catalog month-tick discovery future on this context's
+    /// Tokio runtime, delivering the result to `on_done` without retaining
+    /// `Arc<NetContext>` inside the spawned task.
+    pub fn spawn_catalog_discover(
+        &self,
+        provider: Arc<dyn CatalogProvider>,
+        cell: CatalogCell,
+        month: YearMonth,
+        cancel: CancelToken,
+        on_done: impl FnOnce(Result<Arc<CatalogTickPage>, StacError>) + Send + 'static,
+    ) {
+        let shutdown = self.shutdown.clone();
+        self.handle.spawn(async move {
+            let (linked, _guard) = link_cancel_token(&shutdown, &cancel);
+            let result = provider.discover_month_ticks(cell, month, &linked).await;
+            on_done(result);
+        });
+    }
+
+    /// Spawn a Tier-2 batched item hydration future on this context's Tokio
+    /// runtime, delivering the result to `on_done` without retaining
+    /// `Arc<NetContext>` inside the spawned task.
+    pub fn spawn_catalog_hydrate(
+        &self,
+        provider: Arc<dyn CatalogProvider>,
+        item_ids: Vec<String>,
+        cancel: CancelToken,
+        on_done: impl FnOnce(Result<Vec<StacItem>, StacError>) + Send + 'static,
+    ) {
+        let shutdown = self.shutdown.clone();
+        self.handle.spawn(async move {
+            let (linked, _guard) = link_cancel_token(&shutdown, &cancel);
+            let result = provider.hydrate_items(&item_ids, &linked).await;
+            on_done(result);
+        });
+    }
+
+    /// Execute a Tier-1 catalog month-tick discovery synchronously on a
+    /// non-Tokio worker thread via `Handle::block_on`.
+    pub fn discover_catalog_blocking(
+        &self,
+        provider: &dyn CatalogProvider,
+        cell: CatalogCell,
+        month: YearMonth,
+        cancel: &CancelToken,
+    ) -> Result<Arc<CatalogTickPage>, StacError> {
+        let (linked, _guard) = link_cancel_token(&self.shutdown, cancel);
+        self.handle
+            .block_on(provider.discover_month_ticks(cell, month, &linked))
+    }
+
+    /// Execute a Tier-2 batched item hydration synchronously on a non-Tokio
+    /// worker thread via `Handle::block_on`.
+    pub fn hydrate_catalog_blocking(
+        &self,
+        provider: &dyn CatalogProvider,
+        item_ids: &[String],
+        cancel: &CancelToken,
+    ) -> Result<Vec<StacItem>, StacError> {
+        let (linked, _guard) = link_cancel_token(&self.shutdown, cancel);
+        self.handle
+            .block_on(provider.hydrate_items(item_ids, &linked))
     }
 
     /// Borrow the root shutdown [`CancelToken`] for all network subsystems.

@@ -432,6 +432,67 @@ impl GlobeRenderer {
         let full_scissor = [0, 0, target.width, target.height];
 
         while layer_cursor < overlay_len {
+            // Zero-extra-VRAM intra-layer Epoch A <-> B swipe: composite Half A
+            // (clipped to its half-plane) first, then reuse the exact same
+            // scratch targets for Half B in a reopened `LoadOp::Load` pass.
+            if let DrawOverlayContent::TemporalEpochSwipe(es) =
+                &snapshot.overlays[layer_cursor].content
+            {
+                let swipe_idx = layer_cursor;
+                layer_cursor += 1;
+                for (half_idx, half_content) in [(0usize, &es.epoch_a), (1usize, &es.epoch_b)] {
+                    if !self.overlay.swipe_half_has_work(swipe_idx, half_idx) {
+                        continue;
+                    }
+                    let bm_ctx = if half_content.uses_scratch_passes() {
+                        let Some(scratch) = self.viewport.scratch() else {
+                            continue;
+                        };
+                        let ctx = BandMathPassCtx {
+                            camera_bg: self.viewport.camera_bind_group(),
+                            pipelines: &self.pipelines.band_math,
+                            scratch,
+                            arena: self.viewport.uniform_arena(),
+                            bind_groups,
+                        };
+                        if !self.overlay.record_swipe_half_scratch(
+                            encoder,
+                            swipe_idx,
+                            half_idx,
+                            half_content,
+                            &ctx,
+                        ) {
+                            continue;
+                        }
+                        Some(ctx)
+                    } else {
+                        None
+                    };
+                    let mut post_pass = begin_color_only_pass(
+                        encoder,
+                        if half_idx == 0 {
+                            "globe intra-layer swipe Epoch A pass"
+                        } else {
+                            "globe intra-layer swipe Epoch B pass"
+                        },
+                        &color_load_attachment,
+                    );
+                    post_pass.set_bind_group(0, self.viewport.camera_bind_group(), &[]);
+                    self.overlay.record_swipe_half_color(
+                        &mut post_pass,
+                        swipe_idx,
+                        half_idx,
+                        half_content,
+                        target_dims,
+                        &self.pipelines.overlay,
+                        bm_ctx.as_ref(),
+                        self.viewport.uniform_arena(),
+                        bind_groups,
+                    );
+                }
+                continue;
+            }
+
             let scratch_to_composite = if snapshot.overlays[layer_cursor]
                 .content
                 .uses_scratch_passes()

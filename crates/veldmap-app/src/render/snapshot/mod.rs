@@ -15,9 +15,10 @@ use super::graticule::adaptive_grid_step_deg;
 
 pub use overlay::{
     DrawBandEpoch, DrawBandMathLayer, DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawDisplayEpoch,
-    DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchBand,
-    DrawScratchMask, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
-    DrawTemporalDiffLayer, OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, WarpPatchSet,
+    DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
+    DrawOverlayTrack, DrawScratchBand, DrawScratchMask, DrawTemporalCrossFadeLayer,
+    DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, DrawTemporalEpochSwipeLayer,
+    OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, WarpPatchSet,
 };
 pub(super) use overlay::{OverlayPatchSet, WarpPatchSetRef, active_rgb_cross_fade_patch_sets};
 

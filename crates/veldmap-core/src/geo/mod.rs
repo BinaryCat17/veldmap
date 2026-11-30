@@ -41,7 +41,7 @@ pub use geojson::{
     export_geojson_feature_collection, export_geojson_geometry, export_wkt_geometry,
     geojson_geometry_to_value, parse_geojson, parse_geojson_geometry_value, resolve_feature_ids,
 };
-pub use mgrs::format_wgs84_to_mgrs;
+pub use mgrs::{format_wgs84_to_mgrs, mgrs_tile_geo_bounds, wgs84_to_mgrs_tile};
 pub use shapes::{GeoPoint, Polygon, Ring};
 
 /// Local WGS84 surface distance approximation in metres for unit test error assertions.

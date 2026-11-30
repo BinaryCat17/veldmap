@@ -470,9 +470,31 @@ pub enum DrawTemporalCrossFadeSource {
     /// Direct `Display` (`Rgba8UnormSrgb`) cross-fade (`float_bands = 0`,
     /// `needs_u8_mask = false`, `rgba_targets = 2`).
     DirectDisplay {
-        epoch_a: DrawDisplayEpoch,
-        epoch_b: DrawDisplayEpoch,
+        epoch_a: Vec<DrawDisplayEpoch>,
+        epoch_b: Vec<DrawDisplayEpoch>,
     },
+}
+
+/// Multi-scene `Rgba8UnormSrgb` display mosaic draw payload rendered into
+/// `rgba_scratch[0]` (`blend: None`, `+4 B/px`) and composited in one
+/// fullscreen pass so overlapping scenes (such as Sentinel-2 `visual` MGRS
+/// tiles) never double-blend at `opacity < 1.0`.
+#[derive(Clone, Debug)]
+pub struct DrawDisplayMosaicLayer {
+    pub scenes: Vec<DrawDisplayEpoch>,
+}
+
+impl DrawDisplayMosaicLayer {
+    pub(in crate::render) fn has_patches(&self) -> bool {
+        self.scenes.iter().any(|s| !s.is_empty())
+    }
+
+    pub(in crate::render) fn warp_patch_sets(&self) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
+        self.scenes
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(WarpPatchSet::as_ref)
+    }
 }
 
 /// Iterate active warp-mesh patch sets across both epochs of a 3-band
@@ -535,6 +557,16 @@ impl DrawDemMosaicLayer {
     }
 }
 
+/// Dual-epoch intra-layer split-screen swipe payload (`Epoch A` vs `Epoch B`),
+/// reusing the exact same shared viewport scratch targets across both halves
+/// (`0` extra VRAM, half fill cost per half, 120 Hz drag outside
+/// [`super::DrawSnapshot`]).
+#[derive(Clone, Debug)]
+pub struct DrawTemporalEpochSwipeLayer {
+    pub epoch_a: DrawOverlayContent,
+    pub epoch_b: DrawOverlayContent,
+}
+
 /// Direct single-asset or multi-asset scratch-backed overlay draw content.
 #[derive(Clone, Debug)]
 pub enum DrawOverlayContent {
@@ -542,9 +574,11 @@ pub enum DrawOverlayContent {
         track: DrawOverlayTrack,
         warp: WarpPatchSet,
     },
+    DisplayMosaic(Box<DrawDisplayMosaicLayer>),
     BandMath(Box<DrawBandMathLayer>),
     TemporalDiff(Box<DrawTemporalDiffLayer>),
     TemporalCrossFade(Box<DrawTemporalCrossFadeLayer>),
+    TemporalEpochSwipe(Box<DrawTemporalEpochSwipeLayer>),
     DemMosaic(Box<DrawDemMosaicLayer>),
 }
 
@@ -558,6 +592,15 @@ impl DrawOverlayContent {
         mrt_a: &[bool],
         mrt_b: &[bool],
         mut visit: impl FnMut(OverlayPatchSet<'a>),
+    ) {
+        self.for_each_patch_set_dyn(mrt_a, mrt_b, &mut visit);
+    }
+
+    fn for_each_patch_set_dyn<'a>(
+        &'a self,
+        mrt_a: &[bool],
+        mrt_b: &[bool],
+        visit: &mut dyn FnMut(OverlayPatchSet<'a>),
     ) {
         let visit_epochs = |epochs: &'a [DrawBandEpoch],
                             band_count: usize,
@@ -574,20 +617,25 @@ impl DrawOverlayContent {
         };
         match self {
             Self::Direct { warp, .. } => visit(OverlayPatchSet::Single(warp.as_ref())),
+            Self::DisplayMosaic(dm) => {
+                for set in dm.warp_patch_sets() {
+                    visit(OverlayPatchSet::Single(set));
+                }
+            }
             Self::BandMath(bm) => {
                 visit_epochs(
                     &bm.epochs,
                     bm.formula.required_bands(),
                     mrt_a,
                     bm.scl_mask_enabled,
-                    &mut visit,
+                    visit,
                 );
             }
             Self::TemporalDiff(diff) => {
                 if diff.is_ready() {
                     let n = diff.required_input_bands();
-                    visit_epochs(&diff.epoch_a, n, mrt_a, diff.scl_mask_enabled, &mut visit);
-                    visit_epochs(&diff.epoch_b, n, mrt_b, diff.scl_mask_enabled, &mut visit);
+                    visit_epochs(&diff.epoch_a, n, mrt_a, diff.scl_mask_enabled, visit);
+                    visit_epochs(&diff.epoch_b, n, mrt_b, diff.scl_mask_enabled, visit);
                 }
             }
             Self::TemporalCrossFade(cf) => match &cf.source {
@@ -597,17 +645,123 @@ impl DrawOverlayContent {
                     epoch_b,
                     ..
                 } => {
-                    visit_epochs(epoch_a, 3, mrt_a, *scl_mask_enabled, &mut visit);
-                    visit_epochs(epoch_b, 3, mrt_b, *scl_mask_enabled, &mut visit);
+                    visit_epochs(epoch_a, 3, mrt_a, *scl_mask_enabled, visit);
+                    visit_epochs(epoch_b, 3, mrt_b, *scl_mask_enabled, visit);
                 }
                 DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
-                    visit(OverlayPatchSet::Single(epoch_a.as_ref()));
-                    visit(OverlayPatchSet::Single(epoch_b.as_ref()));
+                    for set in epoch_a.iter().chain(epoch_b.iter()) {
+                        if !set.is_empty() {
+                            visit(OverlayPatchSet::Single(set.as_ref()));
+                        }
+                    }
                 }
             },
+            Self::TemporalEpochSwipe(es) => {
+                es.epoch_a.for_each_patch_set_dyn(mrt_a, &[], visit);
+                es.epoch_b.for_each_patch_set_dyn(mrt_b, &[], visit);
+            }
             Self::DemMosaic(dm) => {
                 for set in dm.warp_patch_sets() {
                     visit(OverlayPatchSet::Single(set));
+                }
+            }
+        }
+    }
+
+    /// Return the shared viewport [`ScratchDemand`] required for this content
+    /// (`ScratchDemand::NONE` for direct overlays).
+    pub(in crate::render) fn scratch_requirements(&self) -> ScratchDemand {
+        match self {
+            Self::Direct { .. } => ScratchDemand::NONE,
+            Self::TemporalEpochSwipe(es) => es
+                .epoch_a
+                .scratch_requirements()
+                .merge(es.epoch_b.scratch_requirements()),
+            Self::DisplayMosaic(dm) => {
+                if !dm.has_patches() {
+                    return ScratchDemand::NONE;
+                }
+                ScratchDemand {
+                    float_bands: 0,
+                    needs_u8_mask: false,
+                    rgba_targets: 1,
+                }
+            }
+            Self::BandMath(bm) => {
+                let n = bm.formula.required_bands();
+                let ready_count = bm.epochs.iter().filter(|e| e.has_bands(n)).count();
+                if ready_count == 0 {
+                    return ScratchDemand::NONE;
+                }
+                ScratchDemand {
+                    float_bands: n.min(4),
+                    needs_u8_mask: bm
+                        .epochs
+                        .iter()
+                        .any(|e| e.has_bands(n) && e.has_active_scl(bm.scl_mask_enabled)),
+                    rgba_targets: usize::from(ready_count > 1),
+                }
+            }
+            Self::TemporalDiff(diff) => {
+                if !diff.is_ready() {
+                    return ScratchDemand::NONE;
+                }
+                let n = diff.required_input_bands();
+                let ready_b_count = diff.epoch_b.iter().filter(|e| e.has_bands(n)).count();
+                let needs_u8_mask = diff
+                    .epoch_a
+                    .iter()
+                    .chain(diff.epoch_b.iter())
+                    .any(|e| e.has_bands(n) && e.has_active_scl(diff.scl_mask_enabled));
+                ScratchDemand {
+                    float_bands: (n + 1).min(4),
+                    needs_u8_mask,
+                    rgba_targets: usize::from(ready_b_count > 1),
+                }
+            }
+            Self::TemporalCrossFade(cf) => match &cf.source {
+                DrawTemporalCrossFadeSource::BandMathRgb {
+                    scl_mask_enabled,
+                    epoch_a,
+                    epoch_b,
+                    ..
+                } => {
+                    let ready_a = epoch_a.iter().filter(|e| e.has_bands(3)).count();
+                    let ready_b = epoch_b.iter().filter(|e| e.has_bands(3)).count();
+                    if ready_a == 0 && ready_b == 0 {
+                        return ScratchDemand::NONE;
+                    }
+                    let needs_u8_mask = epoch_a
+                        .iter()
+                        .chain(epoch_b.iter())
+                        .any(|e| e.has_bands(3) && e.has_active_scl(*scl_mask_enabled));
+                    ScratchDemand {
+                        float_bands: 3,
+                        needs_u8_mask,
+                        rgba_targets: if ready_b > 1 { 2 } else { 1 },
+                    }
+                }
+                DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
+                    if epoch_a.iter().all(WarpPatchSet::is_empty)
+                        && epoch_b.iter().all(WarpPatchSet::is_empty)
+                    {
+                        return ScratchDemand::NONE;
+                    }
+                    ScratchDemand {
+                        float_bands: 0,
+                        needs_u8_mask: false,
+                        rgba_targets: 2,
+                    }
+                }
+            },
+            Self::DemMosaic(dm) => {
+                if !dm.has_patches() {
+                    return ScratchDemand::NONE;
+                }
+                ScratchDemand {
+                    float_bands: 0,
+                    needs_u8_mask: false,
+                    rgba_targets: 1,
                 }
             }
         }
@@ -627,81 +781,6 @@ impl DrawOverlayLayer {
     /// Return the shared viewport [`ScratchDemand`] required for this layer
     /// (`ScratchDemand::NONE` for direct overlays).
     pub(in crate::render) fn scratch_requirements(&self) -> ScratchDemand {
-        match &self.content {
-            DrawOverlayContent::Direct { .. } => ScratchDemand::NONE,
-            DrawOverlayContent::BandMath(bm) => {
-                if !bm.is_ready() {
-                    return ScratchDemand::NONE;
-                }
-                let n = bm.formula.required_bands();
-                ScratchDemand {
-                    float_bands: n.min(4),
-                    needs_u8_mask: bm
-                        .epochs
-                        .iter()
-                        .any(|e| e.has_bands(n) && e.has_active_scl(bm.scl_mask_enabled)),
-                    rgba_targets: 0,
-                }
-            }
-            DrawOverlayContent::TemporalDiff(diff) => {
-                if !diff.is_ready() {
-                    return ScratchDemand::NONE;
-                }
-                let n = diff.required_input_bands();
-                let needs_u8_mask = diff
-                    .epoch_a
-                    .iter()
-                    .chain(diff.epoch_b.iter())
-                    .any(|e| e.has_bands(n) && e.has_active_scl(diff.scl_mask_enabled));
-                ScratchDemand {
-                    float_bands: (n + 1).min(4),
-                    needs_u8_mask,
-                    rgba_targets: 0,
-                }
-            }
-            DrawOverlayContent::TemporalCrossFade(cf) => match &cf.source {
-                DrawTemporalCrossFadeSource::BandMathRgb {
-                    scl_mask_enabled,
-                    epoch_a,
-                    epoch_b,
-                    ..
-                } => {
-                    if !epoch_a.iter().any(|e| e.has_bands(3))
-                        && !epoch_b.iter().any(|e| e.has_bands(3))
-                    {
-                        return ScratchDemand::NONE;
-                    }
-                    let needs_u8_mask = epoch_a
-                        .iter()
-                        .chain(epoch_b.iter())
-                        .any(|e| e.has_bands(3) && e.has_active_scl(*scl_mask_enabled));
-                    ScratchDemand {
-                        float_bands: 3,
-                        needs_u8_mask,
-                        rgba_targets: 1,
-                    }
-                }
-                DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
-                    if epoch_a.is_empty() && epoch_b.is_empty() {
-                        return ScratchDemand::NONE;
-                    }
-                    ScratchDemand {
-                        float_bands: 0,
-                        needs_u8_mask: false,
-                        rgba_targets: 2,
-                    }
-                }
-            },
-            DrawOverlayContent::DemMosaic(dm) => {
-                if !dm.has_patches() {
-                    return ScratchDemand::NONE;
-                }
-                ScratchDemand {
-                    float_bands: 0,
-                    needs_u8_mask: false,
-                    rgba_targets: 1,
-                }
-            }
-        }
+        self.content.scratch_requirements()
     }
 }

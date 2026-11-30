@@ -29,13 +29,34 @@ use super::super::eval::{
     EvalPixelOutcome, SclMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
     gather_3x3_window,
 };
+use super::super::mosaic::SceneProvenance;
 use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
 use super::super::scene_content::SceneContent;
 use super::resolve::{
-    ProbeTarget, ResolvedProbe, ResolvedProbeTarget, asset_pixel_at, content_is_remote,
+    CatalogCoveringScene, ProbeTarget, ResolvedProbe, ResolvedProbeTarget, asset_pixel_at,
+    content_is_remote,
 };
 use super::{CursorProbeGuard, CursorReadoutValue, DiffEpochSample, TemporalDiffReadout};
+
+/// Evaluated pixel readout together with optional winning scene provenance and
+/// base-image pixel coordinates (for multi-scene catalog mosaics where
+/// cloud-hole fallback selects an underlying scene).
+pub(super) struct EvaluatedProbe {
+    pub(super) value: CursorReadoutValue,
+    pub(super) provenance: Option<SceneProvenance>,
+    pub(super) pixel: Option<(u32, u32)>,
+}
+
+impl EvaluatedProbe {
+    fn value_only(value: CursorReadoutValue) -> Self {
+        Self {
+            value,
+            provenance: None,
+            pixel: None,
+        }
+    }
+}
 
 pub(super) enum ProbeStep<T> {
     Ok(T),
@@ -103,6 +124,30 @@ pub(super) struct DiffEpochProbeSpec {
     pub(super) scl: Option<ProbeBandInput>,
 }
 
+pub(super) enum CatalogSceneProbeContent {
+    Visual(ProbeBandInput),
+    BandMath {
+        formula: BandMathFormula,
+        formula_label: String,
+        scl_mask_enabled: bool,
+        scl_mask_bits: u32,
+        bands: Vec<ProbeBandInput>,
+        scl: Option<ProbeBandInput>,
+    },
+}
+
+pub(super) struct CatalogSceneProbeJob {
+    pub(super) provenance: SceneProvenance,
+    pub(super) pixel: (u32, u32),
+    pub(super) content: CatalogSceneProbeContent,
+}
+
+pub(super) struct CatalogDiffSceneJob {
+    pub(super) provenance: SceneProvenance,
+    pub(super) pixel: (u32, u32),
+    pub(super) spec: DiffEpochProbeSpec,
+}
+
 pub(super) enum LayerProbeJob {
     Single {
         input: ProbeBandInput,
@@ -137,6 +182,17 @@ pub(super) enum LayerProbeJob {
         epoch_a: Box<DiffEpochProbeSpec>,
         epoch_b: Box<DiffEpochProbeSpec>,
     },
+    CatalogMosaic {
+        /// Ordered topmost-first (matching GPU fragment-`discard` precedence).
+        scenes: Vec<CatalogSceneProbeJob>,
+    },
+    CatalogMosaicDiff {
+        formula_label: String,
+        label_a: String,
+        label_b: String,
+        scenes_a: Vec<CatalogDiffSceneJob>,
+        scenes_b: Vec<CatalogDiffSceneJob>,
+    },
 }
 
 fn make_bm_inputs(
@@ -165,6 +221,54 @@ fn make_bm_inputs(
         )
     });
     (band_inputs, scl_input)
+}
+
+fn build_catalog_scene_job(
+    scene: &CatalogCoveringScene<'_>,
+    style: &BandMathStyle,
+    target: ProbeTarget,
+    capture_remote_refresh: bool,
+) -> CatalogSceneProbeJob {
+    let content = match &scene.slot.content {
+        SceneContent::Single(asset) => CatalogSceneProbeContent::Visual(
+            ProbeBandInput::from_asset(asset, Some(scene.pixel), false, capture_remote_refresh),
+        ),
+        SceneContent::BandSet { bands, scl } => {
+            let (band_inputs, scl_input) =
+                make_bm_inputs(bands, scl.as_deref(), target, capture_remote_refresh);
+            CatalogSceneProbeContent::BandMath {
+                formula: style.formula(),
+                formula_label: style.recipe_label().to_owned(),
+                scl_mask_enabled: style.scl_mask_enabled(),
+                scl_mask_bits: style.scl_mask_bits(),
+                bands: band_inputs,
+                scl: scl_input,
+            }
+        }
+    };
+    CatalogSceneProbeJob {
+        provenance: scene.slot.provenance.clone(),
+        pixel: scene.pixel,
+        content,
+    }
+}
+
+fn build_catalog_diff_scene_job(
+    scene: &CatalogCoveringScene<'_>,
+    style: &BandMathStyle,
+    target: ProbeTarget,
+    capture_remote_refresh: bool,
+) -> CatalogDiffSceneJob {
+    CatalogDiffSceneJob {
+        provenance: scene.slot.provenance.clone(),
+        pixel: scene.pixel,
+        spec: make_diff_epoch(
+            &scene.slot.content,
+            Some(style),
+            target,
+            capture_remote_refresh,
+        ),
+    }
 }
 
 fn make_diff_epoch(
@@ -333,6 +437,71 @@ pub(super) fn build_layer_probe_job(
             },
             true,
         ),
+        ResolvedProbeTarget::CatalogMosaic {
+            scenes,
+            band_math_style,
+            ..
+        } => {
+            let any_remote = scenes.iter().any(|s| content_is_remote(&s.slot.content));
+            let jobs = scenes
+                .iter()
+                .map(|s| {
+                    build_catalog_scene_job(
+                        s,
+                        band_math_style,
+                        resolved.target,
+                        capture_remote_refresh,
+                    )
+                })
+                .collect();
+            (LayerProbeJob::CatalogMosaic { scenes: jobs }, any_remote)
+        }
+        ResolvedProbeTarget::CatalogMosaicDiff {
+            label_a,
+            label_b,
+            scenes_a,
+            scenes_b,
+            band_math_style,
+            ..
+        } => {
+            let any_remote = scenes_a
+                .iter()
+                .chain(scenes_b.iter())
+                .any(|s| content_is_remote(&s.slot.content));
+            let formula_label = format!("Δ{}", band_math_style.recipe_label());
+            let jobs_a = scenes_a
+                .iter()
+                .map(|s| {
+                    build_catalog_diff_scene_job(
+                        s,
+                        band_math_style,
+                        resolved.target,
+                        capture_remote_refresh,
+                    )
+                })
+                .collect();
+            let jobs_b = scenes_b
+                .iter()
+                .map(|s| {
+                    build_catalog_diff_scene_job(
+                        s,
+                        band_math_style,
+                        resolved.target,
+                        capture_remote_refresh,
+                    )
+                })
+                .collect();
+            (
+                LayerProbeJob::CatalogMosaicDiff {
+                    formula_label,
+                    label_a: label_a.clone(),
+                    label_b: label_b.clone(),
+                    scenes_a: jobs_a,
+                    scenes_b: jobs_b,
+                },
+                any_remote,
+            )
+        }
     }
 }
 
@@ -626,32 +795,149 @@ pub(super) fn terrain_readout_from_window(
     }
 }
 
+fn eval_band_math_inputs(
+    formula: BandMathFormula,
+    formula_label: String,
+    scl_mask_enabled: bool,
+    scl_mask_bits: u32,
+    bands: &mut [ProbeBandInput],
+    scl: Option<&mut ProbeBandInput>,
+    sampler: &mut impl ProbeSampler,
+) -> ProbeStep<CursorReadoutValue> {
+    let mut channels = Vec::with_capacity(bands.len());
+    let mut has_unavailable = false;
+    for b in bands {
+        match sampler.sample_band(b) {
+            ProbeStep::Cancelled => return ProbeStep::Cancelled,
+            ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
+                channels.push((b.label.clone(), BandChannelSample::Value(physical)));
+            }
+            ProbeStep::Ok(BandSample::Nodata) => {
+                channels.push((b.label.clone(), BandChannelSample::Nodata));
+            }
+            ProbeStep::Ok(_) => {
+                has_unavailable = true;
+                channels.push((b.label.clone(), BandChannelSample::Unavailable));
+            }
+        }
+    }
+    // Always sample SCL when present so the readout can display the
+    // ESA SCL class name even when cloud masking is toggled off.
+    let ProbeStep::Ok((scl_class, scl_unavail)) =
+        eval_scl_band(scl, &mut |b| sampler.sample_band(b))
+    else {
+        return ProbeStep::Cancelled;
+    };
+    if scl_unavail && scl_mask_enabled {
+        has_unavailable = true;
+    }
+    if channels
+        .iter()
+        .all(|(_, v)| matches!(v, BandChannelSample::Unavailable))
+        && scl_class.is_none()
+    {
+        return ProbeStep::Ok(CursorReadoutValue::Unavailable);
+    }
+    let scl_masked =
+        scl_class.is_some_and(|c| is_scl_class_masked(scl_mask_enabled, scl_mask_bits, c));
+    let computed = if formula.is_scalar() && channels.len() >= 2 {
+        match (channels[0].1.value(), channels[1].1.value()) {
+            (Some(a), Some(b)) => formula.evaluate_scalar(a, b),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    ProbeStep::Ok(CursorReadoutValue::BandMath(BandMathReadout {
+        formula_label,
+        is_scalar: formula.is_scalar(),
+        computed,
+        channels,
+        scl_class,
+        scl_class_name: scl_class.and_then(sentinel2_scl_class_name),
+        scl_masked,
+        has_unavailable,
+    }))
+}
+
+struct CatalogDiffStackEval {
+    outcome: EvalPixelOutcome,
+    provenance: Option<SceneProvenance>,
+    pixel: Option<(u32, u32)>,
+}
+
+fn eval_catalog_diff_stack(
+    scenes: &mut [CatalogDiffSceneJob],
+    sampler: &mut impl ProbeSampler,
+) -> ProbeStep<CatalogDiffStackEval> {
+    let mut fallback: Option<CatalogDiffStackEval> = None;
+    for scene in scenes {
+        let ProbeStep::Ok(outcome) =
+            eval_diff_epoch(&mut scene.spec, &mut |b| sampler.sample_band(b))
+        else {
+            return ProbeStep::Cancelled;
+        };
+        match outcome {
+            EvalPixelOutcome::Value(_) | EvalPixelOutcome::Unavailable => {
+                return ProbeStep::Ok(CatalogDiffStackEval {
+                    outcome,
+                    provenance: Some(scene.provenance.clone()),
+                    pixel: Some(scene.pixel),
+                });
+            }
+            EvalPixelOutcome::SclMasked(_) | EvalPixelOutcome::Nodata => {
+                if fallback.is_none() {
+                    fallback = Some(CatalogDiffStackEval {
+                        outcome,
+                        provenance: Some(scene.provenance.clone()),
+                        pixel: Some(scene.pixel),
+                    });
+                }
+            }
+        }
+    }
+    ProbeStep::Ok(fallback.unwrap_or(CatalogDiffStackEval {
+        outcome: EvalPixelOutcome::Nodata,
+        provenance: None,
+        pixel: None,
+    }))
+}
+
 /// Evaluate `job` using caller-provided [`ProbeSampler`], returning `None` if
 /// cancelled.
 pub(super) fn eval_layer_probe_job(
     job: LayerProbeJob,
     sampler: &mut impl ProbeSampler,
-) -> Option<CursorReadoutValue> {
+) -> Option<EvaluatedProbe> {
     match job {
         LayerProbeJob::Single {
             mut input,
             is_scl_palette,
         } => match sampler.sample_band(&mut input) {
             ProbeStep::Cancelled => None,
-            ProbeStep::Ok(BandSample::Rgba(rgba)) => Some(CursorReadoutValue::Rgba(rgba)),
-            ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
-                Some(CursorReadoutValue::Scalar { raw, physical })
+            ProbeStep::Ok(BandSample::Rgba(rgba)) => {
+                Some(EvaluatedProbe::value_only(CursorReadoutValue::Rgba(rgba)))
             }
-            ProbeStep::Ok(BandSample::Categorical(class_id)) => {
-                Some(CursorReadoutValue::Categorical {
+            ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
+                Some(EvaluatedProbe::value_only(CursorReadoutValue::Scalar {
+                    raw,
+                    physical,
+                }))
+            }
+            ProbeStep::Ok(BandSample::Categorical(class_id)) => Some(EvaluatedProbe::value_only(
+                CursorReadoutValue::Categorical {
                     class_id,
                     class_name: is_scl_palette
                         .then(|| sentinel2_scl_class_name(class_id))
                         .flatten(),
-                })
+                },
+            )),
+            ProbeStep::Ok(BandSample::Nodata) => {
+                Some(EvaluatedProbe::value_only(CursorReadoutValue::Nodata))
             }
-            ProbeStep::Ok(BandSample::Nodata) => Some(CursorReadoutValue::Nodata),
-            ProbeStep::Ok(BandSample::Unavailable) => Some(CursorReadoutValue::Unavailable),
+            ProbeStep::Ok(BandSample::Unavailable) => {
+                Some(EvaluatedProbe::value_only(CursorReadoutValue::Unavailable))
+            }
         },
         LayerProbeJob::Terrain {
             mut input,
@@ -662,23 +948,23 @@ pub(super) fn eval_layer_probe_job(
             z_to_metres,
         } => {
             let Some((px, py)) = input.pixel else {
-                return Some(CursorReadoutValue::Nodata);
+                return Some(EvaluatedProbe::value_only(CursorReadoutValue::Nodata));
             };
             let (window, has_unavailable) =
                 match sampler.sample_terrain_3x3(&mut input, px, py, width, height) {
                     ProbeStep::Cancelled => return None,
                     ProbeStep::Ok(TerrainWindowOutcome::Nodata) => {
-                        return Some(CursorReadoutValue::Nodata);
+                        return Some(EvaluatedProbe::value_only(CursorReadoutValue::Nodata));
                     }
                     ProbeStep::Ok(TerrainWindowOutcome::Unavailable) => {
-                        return Some(CursorReadoutValue::Unavailable);
+                        return Some(EvaluatedProbe::value_only(CursorReadoutValue::Unavailable));
                     }
                     ProbeStep::Ok(TerrainWindowOutcome::Window {
                         window,
                         has_unavailable,
                     }) => (window, has_unavailable),
                 };
-            Some(terrain_readout_from_window(
+            Some(EvaluatedProbe::value_only(terrain_readout_from_window(
                 &frame,
                 width,
                 height,
@@ -688,7 +974,7 @@ pub(super) fn eval_layer_probe_job(
                 z_to_metres,
                 vertical_label,
                 has_unavailable,
-            ))
+            )))
         }
         LayerProbeJob::DemMosaicUnopened {
             url,
@@ -697,7 +983,7 @@ pub(super) fn eval_layer_probe_job(
             vertical_label,
         } => match sampler.probe_unopened_dem_geocell(&url, lat_deg, lon_deg, vertical_label) {
             ProbeStep::Cancelled => None,
-            ProbeStep::Ok(val) => Some(val),
+            ProbeStep::Ok(val) => Some(EvaluatedProbe::value_only(val)),
         },
         LayerProbeJob::BandMath {
             formula,
@@ -706,62 +992,18 @@ pub(super) fn eval_layer_probe_job(
             scl_mask_bits,
             mut bands,
             mut scl,
-        } => {
-            let mut channels = Vec::with_capacity(bands.len());
-            let mut has_unavailable = false;
-            for b in &mut bands {
-                match sampler.sample_band(b) {
-                    ProbeStep::Cancelled => return None,
-                    ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
-                        channels.push((b.label.clone(), BandChannelSample::Value(physical)));
-                    }
-                    ProbeStep::Ok(BandSample::Nodata) => {
-                        channels.push((b.label.clone(), BandChannelSample::Nodata));
-                    }
-                    ProbeStep::Ok(_) => {
-                        has_unavailable = true;
-                        channels.push((b.label.clone(), BandChannelSample::Unavailable));
-                    }
-                }
-            }
-            // Always sample SCL when present so the readout can display the
-            // ESA SCL class name even when cloud masking is toggled off.
-            let ProbeStep::Ok((scl_class, scl_unavail)) =
-                eval_scl_band(scl.as_mut(), &mut |b| sampler.sample_band(b))
-            else {
-                return None;
-            };
-            if scl_unavail && scl_mask_enabled {
-                has_unavailable = true;
-            }
-            if channels
-                .iter()
-                .all(|(_, v)| matches!(v, BandChannelSample::Unavailable))
-                && scl_class.is_none()
-            {
-                return Some(CursorReadoutValue::Unavailable);
-            }
-            let scl_masked =
-                scl_class.is_some_and(|c| is_scl_class_masked(scl_mask_enabled, scl_mask_bits, c));
-            let computed = if formula.is_scalar() && channels.len() >= 2 {
-                match (channels[0].1.value(), channels[1].1.value()) {
-                    (Some(a), Some(b)) => formula.evaluate_scalar(a, b),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            Some(CursorReadoutValue::BandMath(BandMathReadout {
-                formula_label,
-                is_scalar: formula.is_scalar(),
-                computed,
-                channels,
-                scl_class,
-                scl_class_name: scl_class.and_then(sentinel2_scl_class_name),
-                scl_masked,
-                has_unavailable,
-            }))
-        }
+        } => match eval_band_math_inputs(
+            formula,
+            formula_label,
+            scl_mask_enabled,
+            scl_mask_bits,
+            &mut bands,
+            scl.as_mut(),
+            sampler,
+        ) {
+            ProbeStep::Cancelled => None,
+            ProbeStep::Ok(val) => Some(EvaluatedProbe::value_only(val)),
+        },
         LayerProbeJob::TemporalDiff {
             formula_label,
             label_a,
@@ -786,21 +1028,178 @@ pub(super) fn eval_layer_probe_job(
             if matches!(sample_a, DiffEpochSample::Unavailable)
                 && matches!(sample_b, DiffEpochSample::Unavailable)
             {
-                return Some(CursorReadoutValue::Unavailable);
+                return Some(EvaluatedProbe::value_only(CursorReadoutValue::Unavailable));
             }
             let delta = match eval_temporal_delta(outcome_a, outcome_b) {
                 EvalPixelOutcome::Value(d) => Some(d),
                 _ => None,
             };
-            Some(CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
-                formula_label,
-                label_a,
-                label_b,
-                sample_a,
-                sample_b,
-                delta,
-                has_unavailable,
-            }))
+            Some(EvaluatedProbe::value_only(
+                CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
+                    formula_label,
+                    label_a,
+                    label_b,
+                    sample_a,
+                    sample_b,
+                    delta,
+                    has_unavailable,
+                }),
+            ))
+        }
+        LayerProbeJob::CatalogMosaic { mut scenes } => {
+            let mut fallback: Option<EvaluatedProbe> = None;
+            for scene in &mut scenes {
+                let val = match &mut scene.content {
+                    CatalogSceneProbeContent::Visual(input) => match sampler.sample_band(input) {
+                        ProbeStep::Cancelled => return None,
+                        ProbeStep::Ok(BandSample::Rgba(rgba)) if rgba[3] > 0 => {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Rgba(rgba),
+                                provenance: Some(scene.provenance.clone()),
+                                pixel: Some(scene.pixel),
+                            });
+                        }
+                        ProbeStep::Ok(BandSample::Rgba(_)) | ProbeStep::Ok(BandSample::Nodata) => {
+                            CursorReadoutValue::Nodata
+                        }
+                        ProbeStep::Ok(BandSample::Unavailable) => {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Unavailable,
+                                provenance: Some(scene.provenance.clone()),
+                                pixel: Some(scene.pixel),
+                            });
+                        }
+                        ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Scalar { raw, physical },
+                                provenance: Some(scene.provenance.clone()),
+                                pixel: Some(scene.pixel),
+                            });
+                        }
+                        ProbeStep::Ok(BandSample::Categorical(class_id)) => {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Categorical {
+                                    class_id,
+                                    class_name: None,
+                                },
+                                provenance: Some(scene.provenance.clone()),
+                                pixel: Some(scene.pixel),
+                            });
+                        }
+                    },
+                    CatalogSceneProbeContent::BandMath {
+                        formula,
+                        formula_label,
+                        scl_mask_enabled,
+                        scl_mask_bits,
+                        bands,
+                        scl,
+                    } => {
+                        let ProbeStep::Ok(val) = eval_band_math_inputs(
+                            *formula,
+                            formula_label.clone(),
+                            *scl_mask_enabled,
+                            *scl_mask_bits,
+                            bands,
+                            scl.as_mut(),
+                            sampler,
+                        ) else {
+                            return None;
+                        };
+                        match &val {
+                            CursorReadoutValue::Unavailable => {
+                                return Some(EvaluatedProbe {
+                                    value: val,
+                                    provenance: Some(scene.provenance.clone()),
+                                    pixel: Some(scene.pixel),
+                                });
+                            }
+                            CursorReadoutValue::BandMath(bm) => {
+                                if bm.has_unavailable {
+                                    return Some(EvaluatedProbe {
+                                        value: val,
+                                        provenance: Some(scene.provenance.clone()),
+                                        pixel: Some(scene.pixel),
+                                    });
+                                }
+                                let is_valid_unmasked = !bm.scl_masked
+                                    && if bm.is_scalar {
+                                        bm.computed.is_some()
+                                    } else {
+                                        !bm.channels.is_empty()
+                                            && bm.channels.iter().all(|(_, s)| s.value().is_some())
+                                    };
+                                if is_valid_unmasked {
+                                    return Some(EvaluatedProbe {
+                                        value: val,
+                                        provenance: Some(scene.provenance.clone()),
+                                        pixel: Some(scene.pixel),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                        val
+                    }
+                };
+                if fallback.is_none() {
+                    fallback = Some(EvaluatedProbe {
+                        value: val,
+                        provenance: Some(scene.provenance.clone()),
+                        pixel: Some(scene.pixel),
+                    });
+                }
+            }
+            Some(fallback.unwrap_or_else(|| EvaluatedProbe::value_only(CursorReadoutValue::Nodata)))
+        }
+        LayerProbeJob::CatalogMosaicDiff {
+            formula_label,
+            label_a,
+            label_b,
+            mut scenes_a,
+            mut scenes_b,
+        } => {
+            let ProbeStep::Ok(eval_a) = eval_catalog_diff_stack(&mut scenes_a, sampler) else {
+                return None;
+            };
+            let ProbeStep::Ok(eval_b) = eval_catalog_diff_stack(&mut scenes_b, sampler) else {
+                return None;
+            };
+            let (outcome_a, prov_a) = (eval_a.outcome, eval_a.provenance);
+            let (outcome_b, prov_b, px_b) = (eval_b.outcome, eval_b.provenance, eval_b.pixel);
+            let sample_a = outcome_to_diff_sample(outcome_a);
+            let sample_b = outcome_to_diff_sample(outcome_b);
+            let has_unavailable = matches!(sample_a, DiffEpochSample::Unavailable)
+                || matches!(sample_b, DiffEpochSample::Unavailable);
+            let provenance = prov_b.clone().or_else(|| prov_a.clone());
+            if matches!(sample_a, DiffEpochSample::Unavailable)
+                && matches!(sample_b, DiffEpochSample::Unavailable)
+            {
+                return Some(EvaluatedProbe {
+                    value: CursorReadoutValue::Unavailable,
+                    provenance,
+                    pixel: px_b,
+                });
+            }
+            let delta = match eval_temporal_delta(outcome_a, outcome_b) {
+                EvalPixelOutcome::Value(d) => Some(d),
+                _ => None,
+            };
+            let eff_label_a = prov_a.map_or(label_a, |p| p.date_label);
+            let eff_label_b = prov_b.map_or(label_b, |p| p.date_label);
+            Some(EvaluatedProbe {
+                value: CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
+                    formula_label,
+                    label_a: eff_label_a,
+                    label_b: eff_label_b,
+                    sample_a,
+                    sample_b,
+                    delta,
+                    has_unavailable,
+                }),
+                provenance,
+                pixel: px_b,
+            })
         }
     }
 }
@@ -854,6 +1253,15 @@ pub(super) fn build_probe_job(
         ResolvedProbeTarget::TemporalDiff { content_b, .. } => {
             (content_b.reference_asset(), 12_288)
         }
+        ResolvedProbeTarget::CatalogMosaic { scenes, .. } => {
+            (scenes.first()?.slot.content.reference_asset(), 12_288)
+        }
+        ResolvedProbeTarget::CatalogMosaicDiff {
+            scenes_a, scenes_b, ..
+        } => {
+            let first = scenes_b.first().or_else(|| scenes_a.first())?;
+            (first.slot.content.reference_asset(), 16_384)
+        }
         ResolvedProbeTarget::DemMosaicUnopened { .. } => return None,
     };
     let (layer_job, is_remote) = build_layer_probe_job(resolved, false);
@@ -875,8 +1283,8 @@ pub(super) fn build_probe_job(
                 rt: &rt,
                 cancel: &job_cancel,
             };
-            if let Some(val) = eval_layer_probe_job(layer_job, &mut sampler) {
-                probe_guard.resolve(val);
+            if let Some(evaluated) = eval_layer_probe_job(layer_job, &mut sampler) {
+                probe_guard.resolve(evaluated.value, evaluated.provenance, evaluated.pixel);
             } else {
                 probe_guard.clear_transient();
             }

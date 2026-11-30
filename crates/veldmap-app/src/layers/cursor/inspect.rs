@@ -16,11 +16,11 @@ use veldmap_raster::{
     RegionChunk, RegionChunkValues,
 };
 
-use super::super::LayerId;
 use super::super::eval::{
     EvalRemoteError, RemoteRetryFailure, frame_pixel_at, gather_3x3_window,
     open_dem_mosaic_geocell_url, refresh_remote_cog_blocking, with_remote_retry,
 };
+use super::super::mosaic::SceneProvenance;
 use super::super::runtime::OverlayRuntime;
 use super::super::stack::LayerStack;
 use super::resolve::resolve_all_layer_probes;
@@ -29,7 +29,7 @@ use super::sample::{
     eval_layer_probe_job, is_lossless_in_chunk_cache, sample_local_terrain_3x3,
     sample_terrain_3x3_via_sample_band, terrain_readout_from_window,
 };
-use super::{CursorReadout, CursorReadoutValue};
+use super::{CursorReadout, CursorReadoutValue, CursorSwipeFilter};
 
 /// One raster layer row inside the Click-to-Inspect popover.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +43,7 @@ struct InspectMsg {
     value: CursorReadoutValue,
     pixel: Option<(u32, u32)>,
     source_pixel_size_m: Option<(f64, f64)>,
+    provenance: Option<SceneProvenance>,
 }
 
 struct InspectSlotGuard {
@@ -54,6 +55,7 @@ struct InspectSlotGuard {
     value: Option<CursorReadoutValue>,
     pixel: Option<(u32, u32)>,
     source_pixel_size_m: Option<(f64, f64)>,
+    provenance: Option<SceneProvenance>,
 }
 
 impl InspectSlotGuard {
@@ -62,10 +64,12 @@ impl InspectSlotGuard {
         value: CursorReadoutValue,
         pixel: Option<(u32, u32)>,
         source_pixel_size_m: Option<(f64, f64)>,
+        provenance: Option<SceneProvenance>,
     ) {
         self.value = Some(value);
         self.pixel = pixel;
         self.source_pixel_size_m = source_pixel_size_m;
+        self.provenance = provenance;
     }
 }
 
@@ -81,6 +85,7 @@ impl Drop for InspectSlotGuard {
             value,
             pixel: self.pixel,
             source_pixel_size_m: self.source_pixel_size_m,
+            provenance: self.provenance.take(),
         });
         (self.wakeup)();
     }
@@ -578,7 +583,7 @@ impl ClickInspector {
         runtime: &Arc<OverlayRuntime>,
         workspace_epoch: u64,
         flight_cache: StacItemFlightCache,
-        excluded_layer: Option<LayerId>,
+        swipe_filter: Option<CursorSwipeFilter>,
     ) {
         self.clear();
         let session_id = self.next_session_id;
@@ -588,7 +593,7 @@ impl ClickInspector {
         self.active_cancel = Some(cancel.clone());
         self.active_point = Some(pt);
 
-        let probes = resolve_all_layer_probes(stack, pt.lat, pt.lon, excluded_layer);
+        let probes = resolve_all_layer_probes(stack, pt.lat, pt.lon, swipe_filter);
         self.entries = probes
             .iter()
             .map(|p| ClickInspectLayerEntry {
@@ -610,6 +615,7 @@ impl ClickInspector {
                 value: None,
                 pixel: None,
                 source_pixel_size_m: None,
+                provenance: None,
             };
             let rt = Arc::clone(runtime);
             let job_cancel = cancel.clone();
@@ -629,8 +635,13 @@ impl ClickInspector {
                         resolved_pixel: None,
                         resolved_pixel_size_m: None,
                     };
-                    if let Some(val) = eval_layer_probe_job(layer_job, &mut sampler) {
-                        guard.resolve(val, sampler.resolved_pixel, sampler.resolved_pixel_size_m);
+                    if let Some(evaluated) = eval_layer_probe_job(layer_job, &mut sampler) {
+                        guard.resolve(
+                            evaluated.value,
+                            evaluated.pixel.or(sampler.resolved_pixel),
+                            sampler.resolved_pixel_size_m,
+                            evaluated.provenance,
+                        );
                     } else {
                         guard.disarmed.store(true, Ordering::Release);
                     }
@@ -662,6 +673,9 @@ impl ClickInspector {
                 }
                 if let Some(gsd) = msg.source_pixel_size_m {
                     entry.readout.source_pixel_size_m = Some(gsd);
+                }
+                if let Some(prov) = msg.provenance {
+                    entry.readout.provenance = Some(prov);
                 }
                 changed = true;
             }

@@ -3,6 +3,7 @@
 //! `SingleRaster`, multi-asset `BandMath`, and multi-temporal `Timeline`
 //! layers.
 
+mod catalog_mosaic;
 mod dem_mosaic;
 mod timeline;
 
@@ -27,8 +28,12 @@ use super::band_math::{BandMathStyle, scl_gpu_nodata_value};
 use super::dem_mosaic::GeocellCoord;
 use super::jobs::ScheduledAssetWork;
 use super::layer::{LayerKind, OverlayLayer};
+use super::mosaic::DynamicSceneMosaic;
 use super::style::LayerStyle;
 
+use catalog_mosaic::{
+    PreparedCatalogMosaicPlan, finish_catalog_mosaic_layer, prepare_catalog_mosaic_layer,
+};
 use dem_mosaic::{finish_dem_mosaic_layer, prepare_dem_mosaic_layer};
 use timeline::{finish_timeline_layer, prepare_timeline_layer};
 
@@ -118,6 +123,16 @@ pub(super) enum PreparedLayerPlan {
         prefetch: Vec<(usize, PreparedEpochPlan)>,
     },
     DemMosaic(Vec<(GeocellCoord, PreparedAssetPlan)>),
+    CatalogMosaic(PreparedCatalogMosaicPlan),
+}
+
+impl PreparedLayerPlan {
+    pub(super) const fn catalog_mosaic_settled(&self) -> Option<bool> {
+        match self {
+            Self::CatalogMosaic(plan) => Some(plan.settled),
+            _ => None,
+        }
+    }
 }
 
 /// Select the finest fitting pyramid rung whose visible cells fit within
@@ -365,9 +380,14 @@ pub(super) fn prepare_layer_wanted(
             }))
         }
         LayerKind::Timeline(tl) => Some(prepare_timeline_layer(tl, ctx)),
-        LayerKind::DemMosaic(dm) => Some(PreparedLayerPlan::DemMosaic(prepare_dem_mosaic_layer(
-            dm, ctx,
-        ))),
+        LayerKind::DynamicMosaic(mosaic) => match mosaic.as_mut() {
+            DynamicSceneMosaic::StaticGrid(dm) => Some(PreparedLayerPlan::DemMosaic(
+                prepare_dem_mosaic_layer(dm, ctx),
+            )),
+            DynamicSceneMosaic::CatalogTemporal(cm) => Some(PreparedLayerPlan::CatalogMosaic(
+                prepare_catalog_mosaic_layer(cm, ctx),
+            )),
+        },
     }
 }
 
@@ -408,9 +428,12 @@ pub(super) fn finish_scheduled_layer<'layers>(
                 prefetch,
             },
         ) => finish_timeline_layer(layer, tl, active, ref_epoch, prefetch, ctx),
-        (LayerKind::DemMosaic(dm), PreparedLayerPlan::DemMosaic(plans)) => {
-            finish_dem_mosaic_layer(layer_id, opacity, dm, plans, ctx)
-        }
+        (LayerKind::DynamicMosaic(mosaic), PreparedLayerPlan::DemMosaic(plans)) => mosaic
+            .as_static_grid()
+            .and_then(|dm| finish_dem_mosaic_layer(layer_id, opacity, dm, plans, ctx)),
+        (LayerKind::DynamicMosaic(mosaic), PreparedLayerPlan::CatalogMosaic(plan)) => mosaic
+            .as_catalog()
+            .and_then(|cm| finish_catalog_mosaic_layer(layer_id, opacity, cm, plan, ctx)),
         _ => None,
     }
 }

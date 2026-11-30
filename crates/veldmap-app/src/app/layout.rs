@@ -449,7 +449,8 @@ impl VeldmapApp {
                     ));
 
                     // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
-                    if self.swipe.is_active() {
+                    let swipe_hud_mode = self.swipe.is_active().then(|| self.swipe_hud_mode());
+                    if let Some(ref mode) = swipe_hud_mode {
                         let div_x = vp.swipe_divider_x(self.swipe.split_t(), ppp);
                         let hovered_or_drag = self.viewport.is_swipe_dragging()
                             || self.viewport.is_hovering_swipe_divider(&response, div_x);
@@ -458,7 +459,7 @@ impl VeldmapApp {
                             rect,
                             div_x,
                             &swipe_entries,
-                            (self.swipe.left_layer(), self.swipe.right_layer()),
+                            mode,
                             hovered_or_drag,
                         );
                     }
@@ -486,13 +487,9 @@ impl VeldmapApp {
         if let Some(rect) = viewport_rect
             && self.swipe.is_active()
         {
-            let (action, bar_rect) = hud::show_swipe_controls(
-                ctx,
-                rect,
-                &swipe_entries,
-                self.swipe.left_layer(),
-                self.swipe.right_layer(),
-            );
+            let swipe_hud_mode = self.swipe_hud_mode();
+            let (action, bar_rect) =
+                hud::show_swipe_controls(ctx, rect, &swipe_entries, &swipe_hud_mode);
             self.viewport.set_swipe_bar_rect(Some(bar_rect));
             if let Some(act) = action {
                 viewport_needs_repaint |= self.apply_swipe_action(act);
@@ -502,6 +499,56 @@ impl VeldmapApp {
         }
 
         (viewport_rect, viewport_needs_repaint)
+    }
+
+    fn swipe_hud_mode(&self) -> hud::SwipeHudMode {
+        match self.swipe.target() {
+            super::swipe::AppSwipeTarget::BetweenLayers {
+                left_layer,
+                right_layer,
+            } => hud::SwipeHudMode::BetweenLayers {
+                left: left_layer,
+                right: right_layer,
+            },
+            super::swipe::AppSwipeTarget::IntraLayerEpochs { layer_id, swapped } => {
+                let summaries = self.scene.overlays().layer_summaries_arc();
+                let mut layer_name = "Epochs".to_owned();
+                let mut a_label = "Epoch A".to_owned();
+                let mut b_label = "Epoch B".to_owned();
+                if let Some(summary) = summaries.iter().find(|s| s.id == layer_id) {
+                    layer_name = summary.name.clone();
+                    match &summary.kind {
+                        crate::layers::LayerSummaryKind::Timeline(tl) => {
+                            if let Some(ref_idx) = tl.compare.ref_idx()
+                                && let Some(ep_a) = tl.epochs.get(ref_idx)
+                            {
+                                a_label = ep_a.date_label.clone();
+                            }
+                            if let Some(ep_b) = tl.epochs.get(tl.active_idx) {
+                                b_label = ep_b.date_label.clone();
+                            }
+                        }
+                        crate::layers::LayerSummaryKind::CatalogMosaic(cm) => {
+                            if let Some(ref d) = cm.epoch_a_date {
+                                a_label = d.clone();
+                            }
+                            b_label = cm.epoch_b_date.clone();
+                        }
+                        _ => {}
+                    }
+                }
+                let (left_label, right_label) = if swapped {
+                    (b_label, a_label)
+                } else {
+                    (a_label, b_label)
+                };
+                hud::SwipeHudMode::IntraLayerEpochs {
+                    layer_name,
+                    left_label,
+                    right_label,
+                }
+            }
+        }
     }
 
     pub(super) fn handle_global_input_and_drops(&mut self, ctx: &egui::Context) -> bool {

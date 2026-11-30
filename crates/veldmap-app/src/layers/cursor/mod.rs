@@ -16,6 +16,7 @@ use veldmap_core::tile::{BandKey, PixelFormat, SourceId};
 
 use super::LayerId;
 use super::band_math::BandMathReadout;
+use super::mosaic::SceneProvenance;
 use super::runtime::OverlayRuntime;
 use super::stack::LayerStack;
 
@@ -23,6 +24,27 @@ pub(crate) use inspect::ClickInspectLayerEntry;
 pub(super) use inspect::ClickInspector;
 use resolve::{ResolvedProbe, resolve_topmost_probe};
 use sample::build_probe_job;
+
+/// Which epoch side of an intra-layer `Epoch A <-> B` swipe is visible under
+/// the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorEpochSide {
+    EpochA,
+    EpochB,
+}
+
+/// Cursor and Click-to-Inspect swipe filter matching the visible side of
+/// between-layer and intra-layer `Epoch A <-> B` swipe curtains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorSwipeFilter {
+    /// Between-layers swipe: skip the layer clipped away on this half-plane.
+    ExcludeLayer(LayerId),
+    /// Intra-layer `Epoch A <-> B` swipe: probe strictly `side` on `layer_id`.
+    IntraLayerEpoch {
+        layer_id: LayerId,
+        side: CursorEpochSide,
+    },
+}
 
 /// Per-epoch scalar sample state inside [`TemporalDiffReadout`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,10 +107,25 @@ pub(crate) struct CursorReadout {
     pub(crate) units: Option<String>,
     pub(crate) has_affine_scaling: bool,
     pub(crate) log10_db: bool,
+    /// Exact winning scene provenance (`scene_id`, UTC acquisition timestamp,
+    /// MGRS tile, cloud cover) for catalog mosaics and dated epochs.
+    pub(crate) provenance: Option<SceneProvenance>,
     pub(crate) value: CursorReadoutValue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CatalogSceneProbeKey {
+    pub(super) sources: [Option<SourceId>; 5],
+    pub(super) pixels: [Option<(u32, u32)>; 5],
+}
+
+impl CatalogSceneProbeKey {
+    fn involves_source(self, source_id: SourceId) -> bool {
+        self.sources.contains(&Some(source_id))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProbeKey {
     Single {
         source: SourceId,
@@ -115,18 +152,31 @@ pub(super) enum ProbeKey {
         pixels_a: [Option<(u32, u32)>; 4],
         pixels_b: [Option<(u32, u32)>; 4],
     },
+    CatalogMosaic {
+        layer_id: LayerId,
+        style_rev: u64,
+        is_scalar_diff: bool,
+        scenes_b: Vec<CatalogSceneProbeKey>,
+        scenes_a: Vec<CatalogSceneProbeKey>,
+    },
 }
 
 impl ProbeKey {
-    fn involves_source(self, source_id: SourceId) -> bool {
+    fn involves_source(&self, source_id: SourceId) -> bool {
         match self {
-            Self::Single { source, .. } => source == source_id,
+            Self::Single { source, .. } => *source == source_id,
             Self::BandMath { sources, .. } => sources.contains(&Some(source_id)),
             Self::TemporalDiff {
                 sources_a,
                 sources_b,
                 ..
             } => sources_a.contains(&Some(source_id)) || sources_b.contains(&Some(source_id)),
+            Self::CatalogMosaic {
+                scenes_b, scenes_a, ..
+            } => {
+                scenes_b.iter().any(|s| s.involves_source(source_id))
+                    || scenes_a.iter().any(|s| s.involves_source(source_id))
+            }
         }
     }
 }
@@ -150,13 +200,20 @@ impl CursorProbeGuard {
         }
     }
 
-    pub(super) fn resolve(mut self, value: CursorReadoutValue) {
+    pub(super) fn resolve(
+        mut self,
+        value: CursorReadoutValue,
+        provenance: Option<SceneProvenance>,
+        pixel: Option<(u32, u32)>,
+    ) {
         self.settled = true;
         let should_wake = {
             let mut guard = lock_unpoisoned(&self.cache);
-            if guard.active_key == Some(self.probe_key) {
-                guard.resolved_key = Some(self.probe_key);
+            if guard.active_key.as_ref() == Some(&self.probe_key) {
+                guard.resolved_key = Some(self.probe_key.clone());
                 guard.resolved_value = value;
+                guard.resolved_provenance = provenance;
+                guard.resolved_pixel = pixel;
                 guard.active_key = None;
                 guard.active_cancel = None;
                 true
@@ -177,7 +234,7 @@ impl CursorProbeGuard {
     fn cleanup_if_active(&self) {
         let should_wake = {
             let mut guard = lock_unpoisoned(&self.cache);
-            if guard.active_key == Some(self.probe_key) {
+            if guard.active_key.as_ref() == Some(&self.probe_key) {
                 guard.active_key = None;
                 guard.active_cancel = None;
                 true
@@ -204,6 +261,8 @@ struct CursorProbeCache {
     active_cancel: Option<CancelToken>,
     resolved_key: Option<ProbeKey>,
     resolved_value: CursorReadoutValue,
+    resolved_provenance: Option<SceneProvenance>,
+    resolved_pixel: Option<(u32, u32)>,
 }
 
 impl Default for CursorProbeCache {
@@ -213,6 +272,8 @@ impl Default for CursorProbeCache {
             active_cancel: None,
             resolved_key: None,
             resolved_value: CursorReadoutValue::Unavailable,
+            resolved_provenance: None,
+            resolved_pixel: None,
         }
     }
 }
@@ -247,9 +308,11 @@ impl CursorProber {
             let mut state = lock_unpoisoned(&self.cache);
             let matches = state
                 .active_key
+                .as_ref()
                 .is_some_and(|k| k.involves_source(source_id))
                 || state
                     .resolved_key
+                    .as_ref()
                     .is_some_and(|k| k.involves_source(source_id));
             if matches {
                 let tok = state.active_cancel.take();
@@ -272,6 +335,7 @@ impl CursorProber {
         let mut state = lock_unpoisoned(&self.cache);
         let should_clear = state
             .resolved_key
+            .as_ref()
             .is_some_and(|k| k.involves_source(source_id))
             && match &state.resolved_value {
                 CursorReadoutValue::Unavailable => true,
@@ -297,16 +361,16 @@ impl CursorProber {
         let rt = Arc::clone(runtime);
         let probe_guard = CursorProbeGuard::new(
             Arc::clone(&self.cache),
-            probe_key,
+            probe_key.clone(),
             Arc::clone(&runtime.wakeup),
         );
         let Some((job, is_remote)) = build_probe_job(resolved, cancel, rt, probe_guard) else {
             return false;
         };
         let pool = runtime.pool_for_source(is_remote);
-        runtime.try_submit_guarded(pool, job, false, || {
+        runtime.try_submit_guarded(pool, job, false, move || {
             let mut state = lock_unpoisoned(&self.cache);
-            if state.active_key == Some(probe_key) {
+            if state.active_key.as_ref() == Some(&probe_key) {
                 state.active_key = None;
                 state.active_cancel = None;
             }
@@ -319,9 +383,9 @@ impl CursorProber {
         runtime: &Arc<OverlayRuntime>,
         lat_deg: f64,
         lon_deg: f64,
-        excluded_layer: Option<LayerId>,
+        swipe_filter: Option<CursorSwipeFilter>,
     ) -> Option<CursorReadout> {
-        let Some(resolved) = resolve_topmost_probe(stack, lat_deg, lon_deg, excluded_layer) else {
+        let Some(resolved) = resolve_topmost_probe(stack, lat_deg, lon_deg, swipe_filter) else {
             self.cancel();
             return None;
         };
@@ -332,13 +396,20 @@ impl CursorProber {
         };
         let (submit_cancel, prev_cancel) = {
             let mut state = lock_unpoisoned(&self.cache);
-            if state.resolved_key == Some(probe_key) {
-                return Some(resolved.build_readout(state.resolved_value.clone()));
+            if state.resolved_key.as_ref() == Some(&probe_key) {
+                let mut readout = resolved.build_readout(state.resolved_value.clone());
+                if let Some(prov) = &state.resolved_provenance {
+                    readout.provenance = Some(prov.clone());
+                }
+                if let Some(px) = state.resolved_pixel {
+                    readout.pixel = Some(px);
+                }
+                return Some(readout);
             }
-            if state.active_key != Some(probe_key) {
+            if state.active_key.as_ref() != Some(&probe_key) {
                 let prev = state.active_cancel.take();
                 let cancel = runtime.shutdown.child_token();
-                state.active_key = Some(probe_key);
+                state.active_key = Some(probe_key.clone());
                 state.active_cancel = Some(cancel.clone());
                 (Some(cancel), prev)
             } else {

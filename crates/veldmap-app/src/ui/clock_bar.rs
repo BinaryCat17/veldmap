@@ -30,6 +30,7 @@ pub(crate) enum ClockBarAction {
     SetDate(UtcDate),
     StepDays(i64),
     SetMode(SceneTemporalMode),
+    ToggleCompare,
     SetAutoStreamPaused(bool),
 }
 
@@ -118,6 +119,27 @@ pub(crate) fn show_clock_bar(ui: &mut egui::Ui, inputs: ClockBarInputs) -> Vec<C
                         };
                         if ui.small_button(mode_label).on_hover_text(mode_tip).clicked() {
                             left.push(ClockBarAction::SetMode(next_mode));
+                        }
+                        let cmp_active = inputs.clock.comparison().is_some();
+                        let cmp_label = if let Some(cmp) = inputs.clock.comparison() {
+                            format!(
+                                "A↔B: {} / {}",
+                                cmp.epoch_a_date().format_iso(),
+                                cmp.epoch_b_date().format_iso()
+                            )
+                        } else {
+                            "Compare A↔B".to_owned()
+                        };
+                        if ui
+                            .selectable_label(cmp_active, egui::RichText::new(cmp_label).small())
+                            .on_hover_text(if cmp_active {
+                                "Clear pinned Epoch A <-> B comparison on SceneClock"
+                            } else {
+                                "Pin an Epoch A <-> B comparison (active date vs 30 days prior) for live mosaics"
+                            })
+                            .clicked()
+                        {
+                            left.push(ClockBarAction::ToggleCompare);
                         }
                         left
                     },

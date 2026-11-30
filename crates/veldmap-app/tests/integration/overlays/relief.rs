@@ -943,11 +943,7 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
         bg_layer.clone(),
         make_mosaic(ReliefMode::Hillshade, ReliefBlendMode::Multiply, 45.0, 1.0),
     ];
-    let swipe = SwipeRenderState {
-        split_t: 0.5,
-        left_layer: None,
-        right_layer: Some(77),
-    };
+    let swipe = SwipeRenderState::between_layers(0.5, None, Some(77));
     let snap_swipe_arc = Arc::new(snap_swipe);
     let swipe_px = crate::common::render_with(
         &mut globe,

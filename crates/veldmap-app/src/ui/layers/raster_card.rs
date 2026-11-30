@@ -8,7 +8,7 @@ use crate::ui::widgets::{paint_loading_shimmer, show_opacity_slider};
 use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use super::LayerUiAction;
-use super::band_math_card::show_band_math_controls;
+use super::band_math_card::{show_band_math_controls, show_band_math_controls_with_options};
 use super::style_controls::{
     show_categorical_controls, show_nodata_override_controls, show_relief_controls,
     show_relief_controls_with, show_scientific_controls,
@@ -159,6 +159,210 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                 OverlayEdit::DemMosaic(DemMosaicEdit::Relief(e))
             });
         }
+        LayerSummaryKind::CatalogMosaic(cm) => {
+            use crate::layers::{
+                BandMathPreset, CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
+            };
+            if cm.too_coarse {
+                ui.colored_label(
+                    WARN_TEXT_COLOR,
+                    egui::RichText::new(format!(
+                        "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
+                        cm.required_mpp,
+                        cm.max_tiles,
+                        cm.lens.label()
+                    ))
+                    .small(),
+                );
+            } else {
+                let mut parts = vec![format!(
+                    "{} open · {} MGRS",
+                    cm.visible_open_scenes, cm.visible_mgrs_count
+                )];
+                if cm.discovering_pages > 0 {
+                    parts.push(format!("{} catalog", cm.discovering_pages));
+                }
+                if cm.hydrating_items > 0 {
+                    parts.push(format!("{} hydrating", cm.hydrating_items));
+                }
+                if cm.loading_scenes > 0 {
+                    parts.push(format!("{} loading", cm.loading_scenes));
+                }
+                ui.weak(egui::RichText::new(parts.join(" · ")).small());
+            }
+            if let Some(ref err) = cm.last_error {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        ERROR_TEXT_COLOR,
+                        egui::RichText::new("Catalog error").small(),
+                    )
+                    .on_hover_text(err);
+                    if ui.small_button("Retry").clicked() {
+                        actions.push(LayerUiAction::edit_raster(
+                            layer.id,
+                            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::RetryFailed),
+                        ));
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Lens").small());
+                for lens in [
+                    CatalogMosaicLens::TrueColor,
+                    CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+                    CatalogMosaicLens::Analytical(BandMathPreset::Ndwi),
+                    CatalogMosaicLens::Analytical(BandMathPreset::Nbr),
+                    CatalogMosaicLens::Analytical(BandMathPreset::Ndsi),
+                    CatalogMosaicLens::Analytical(BandMathPreset::FalseColorNir),
+                ] {
+                    let active = cm.lens == lens;
+                    if ui
+                        .selectable_label(active, egui::RichText::new(lens.label()).small())
+                        .clicked()
+                        && !active
+                    {
+                        actions.push(LayerUiAction::edit_raster(
+                            layer.id,
+                            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(lens)),
+                        ));
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Max cloud").small());
+                let mut max_cc = cm.max_cloud_cover;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut max_cc, 0.0..=100.0)
+                            .step_by(5.0)
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    )
+                    .changed()
+                {
+                    actions.push(LayerUiAction::edit_raster(
+                        layer.id,
+                        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetMaxCloudCover(max_cc)),
+                    ));
+                }
+            });
+            if cm.has_clock_comparison {
+                let is_scalar_lens = cm.lens.is_analytical() && cm.band_math.formula.is_scalar();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Compare").small());
+                    let modes: &[(&str, CatalogMosaicCompareMode)] = if is_scalar_lens {
+                        &[
+                            ("Single", CatalogMosaicCompareMode::Single),
+                            ("Swipe A↔B", CatalogMosaicCompareMode::EpochSwipe),
+                            ("Diff (B−A)", CatalogMosaicCompareMode::ScalarDiff),
+                        ]
+                    } else {
+                        &[
+                            ("Single", CatalogMosaicCompareMode::Single),
+                            ("Swipe A↔B", CatalogMosaicCompareMode::EpochSwipe),
+                            (
+                                "Fade A↔B",
+                                CatalogMosaicCompareMode::CrossFade { blend_t: 0.5 },
+                            ),
+                        ]
+                    };
+                    for &(label, mode) in modes {
+                        let active =
+                            std::mem::discriminant(&cm.compare) == std::mem::discriminant(&mode);
+                        if ui
+                            .selectable_label(active, egui::RichText::new(label).small())
+                            .clicked()
+                            && !active
+                        {
+                            actions.push(LayerUiAction::edit_raster(
+                                layer.id,
+                                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(mode)),
+                            ));
+                        }
+                    }
+                });
+                if let CatalogMosaicCompareMode::CrossFade { mut blend_t } = cm.compare {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Fade").small());
+                        if ui
+                            .add(egui::Slider::new(&mut blend_t, 0.0..=1.0).fixed_decimals(2))
+                            .changed()
+                        {
+                            actions.push(LayerUiAction::edit_raster(
+                                layer.id,
+                                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetBlendT(blend_t)),
+                            ));
+                        }
+                    });
+                } else if matches!(cm.compare, CatalogMosaicCompareMode::ScalarDiff) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Δ Ramp").small());
+                        egui::ComboBox::from_id_salt(("cm_diff_cmap", layer.id))
+                            .width(108.0)
+                            .selected_text(cm.diff_colormap.label())
+                            .show_ui(ui, |ui| {
+                                for cmap in crate::colormap::ColormapId::ALL {
+                                    if ui
+                                        .selectable_label(cm.diff_colormap == cmap, cmap.label())
+                                        .clicked()
+                                        && cm.diff_colormap != cmap
+                                    {
+                                        actions.push(LayerUiAction::edit_raster(
+                                            layer.id,
+                                            OverlayEdit::CatalogMosaic(
+                                                CatalogMosaicEdit::SetDiffColormap {
+                                                    colormap: cmap,
+                                                    invert: cm.diff_invert_colormap,
+                                                },
+                                            ),
+                                        ));
+                                    }
+                                }
+                            });
+                        let mut inv = cm.diff_invert_colormap;
+                        if ui.checkbox(&mut inv, "Inv").changed() {
+                            actions.push(LayerUiAction::edit_raster(
+                                layer.id,
+                                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetDiffColormap {
+                                    colormap: cm.diff_colormap,
+                                    invert: inv,
+                                }),
+                            ));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Δ Range").small());
+                        let mut min = cm.diff_stretch_min;
+                        let mut max = cm.diff_stretch_max;
+                        let min_changed = ui
+                            .add(egui::DragValue::new(&mut min).speed(0.02).fixed_decimals(2))
+                            .changed();
+                        ui.label("..");
+                        let max_changed = ui
+                            .add(egui::DragValue::new(&mut max).speed(0.02).fixed_decimals(2))
+                            .changed();
+                        if (min_changed || max_changed) && max > min {
+                            actions.push(LayerUiAction::edit_raster(
+                                layer.id,
+                                OverlayEdit::CatalogMosaic(
+                                    CatalogMosaicEdit::SetDiffStretchRange { min, max },
+                                ),
+                            ));
+                        }
+                    });
+                }
+            }
+            if cm.lens.is_analytical() || cm.band_math.scl_mask_enabled {
+                show_band_math_controls_with_options(
+                    ui,
+                    layer.id,
+                    &cm.band_math,
+                    false,
+                    actions,
+                    |e| OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(e)),
+                );
+            }
+        }
     }
 
     egui::CollapsingHeader::new(egui::RichText::new("CRS & Metadata").small())
@@ -216,6 +420,31 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                     if let Some(ref vlabel) = dm.relief.vertical_label {
                         ui.small(format!("Vertical: {vlabel}"));
                     }
+                }
+                LayerSummaryKind::CatalogMosaic(cm) => {
+                    ui.small(format!("Lens: {}", cm.lens.label()));
+                    let stream_label = match cm.active_stream_kind {
+                        Some(crate::layers::CatalogStreamKind::Visual) => "Visual TCI (1 COG)",
+                        Some(crate::layers::CatalogStreamKind::BandMath(_)) => {
+                            "Physical BandSet + SCL"
+                        }
+                        None => "Deferred to basemap (coarse zoom)",
+                    };
+                    ui.small(format!("Stream: {stream_label}"));
+                    let mode_label = match cm.temporal_mode {
+                        veldmap_core::clock::SceneTemporalMode::SinglePass => {
+                            "Single Pass".to_owned()
+                        }
+                        veldmap_core::clock::SceneTemporalMode::CloudFreeComposite {
+                            window_days,
+                        } => format!("Cloud-Free Composite ({window_days} d)"),
+                    };
+                    ui.small(format!("Temporal mode: {mode_label}"));
+                    ui.small(format!("Active date: {}", cm.epoch_b_date));
+                    if let Some(ref a) = cm.epoch_a_date {
+                        ui.small(format!("Reference date (A): {a}"));
+                    }
+                    ui.small(format!("Max cloud cover: {:.0}%", cm.max_cloud_cover));
                 }
                 LayerSummaryKind::SingleRaster(_) => {}
             }
@@ -332,6 +561,10 @@ pub(super) fn show_raster_card(
             let mosaic_loading = matches!(
                 &layer.kind,
                 LayerSummaryKind::DemMosaic(dm) if dm.loading_geocells > 0
+            ) || matches!(
+                &layer.kind,
+                LayerSummaryKind::CatalogMosaic(cm)
+                    if cm.loading_scenes > 0 || cm.discovering_pages > 0 || cm.hydrating_items > 0
             );
             let is_loading = reloading
                 || (layer.visible && (layer.pass_active || layer.in_flight > 0 || mosaic_loading));
@@ -352,6 +585,13 @@ pub(super) fn show_raster_card(
                     ui.colored_label(
                         BADGE_RECIPE_COLOR,
                         egui::RichText::new("Global DEM").small().strong(),
+                    );
+                } else if let LayerSummaryKind::CatalogMosaic(ref cm) = layer.kind {
+                    ui.colored_label(
+                        BADGE_RECIPE_COLOR,
+                        egui::RichText::new(format!("Live S2 · {}", cm.lens.label()))
+                            .small()
+                            .strong(),
                     );
                 }
                 if layer.is_remote {

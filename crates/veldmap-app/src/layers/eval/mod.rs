@@ -30,6 +30,9 @@ use super::band_math::{
 };
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicPreset, GeocellCoord};
 use super::layer::{LayerKind, OverlayLayer};
+use super::mosaic::{
+    CatalogMosaicCompareMode, CatalogTemporalMosaic, DynamicSceneMosaic, SceneProvenance,
+};
 use super::opener::{open_local_raster, open_remote_cog_source};
 use super::prefetch::RemotePrefetcher;
 use super::remote_opener::{
@@ -855,6 +858,29 @@ pub(crate) struct DemMosaicTarget {
     pub(crate) negative_ocean: HashSet<GeocellCoord>,
 }
 
+/// One ready scene inside [`CatalogMosaicEvalTarget`] paired with exact
+/// provenance (`scene_id`, UTC acquisition timestamp, MGRS tile, cloud cover).
+#[derive(Clone)]
+pub(crate) struct CatalogMosaicEvalScene {
+    pub(crate) provenance: SceneProvenance,
+    pub(crate) spec: ScalarEvalSpec,
+}
+
+/// Shared live `CatalogTemporalMosaic` evaluation target snapshot (used by both
+/// Analytics and Float32 GeoTIFF export), with scenes ordered **topmost-first**
+/// matching GPU fragment-`discard` precedence.
+#[derive(Clone)]
+pub(crate) struct CatalogMosaicEvalTarget {
+    /// Ready scenes for Epoch B (or active single date), ordered topmost-first.
+    pub(crate) scenes_b: Vec<CatalogMosaicEvalScene>,
+    /// Ready scenes for Epoch A (when comparing), ordered topmost-first.
+    pub(crate) scenes_a: Vec<CatalogMosaicEvalScene>,
+    pub(crate) is_scalar_diff: bool,
+    pub(crate) epoch_a_label: Option<String>,
+    pub(crate) epoch_b_label: String,
+    pub(crate) formula_label: String,
+}
+
 /// Target evaluation topology snapshotted from [`super::OverlayManager`] for
 /// analytics.
 #[derive(Clone)]
@@ -868,6 +894,7 @@ pub(crate) enum AnalyticsTargetKind {
         single_nodata_override: veldmap_core::tile::NodataOverride,
     },
     DemMosaic(DemMosaicTarget),
+    CatalogMosaic(CatalogMosaicEvalTarget),
 }
 
 /// Shared off-UI-thread runtime context handed to analytical scan and Float32
@@ -935,21 +962,26 @@ pub(crate) enum GeoTiffExportKind {
         label_a: String,
         label_b: String,
     },
-    /// Global virtual DEM mosaic (`LayerKind::DemMosaic`) — supports
-    /// single-geocell Float32 GeoTIFF export (AOI or viewport strictly inside
-    /// one `1°×1°` geocell); rejects multi-geocell stitching explicitly.
+    /// Global virtual DEM mosaic (`LayerKind::DynamicMosaic(StaticGrid)`) —
+    /// supports single-geocell Float32 GeoTIFF export (AOI or viewport strictly
+    /// inside one `1°×1°` geocell); rejects multi-geocell stitching explicitly.
     DemMosaic(DemMosaicTarget),
+    /// Live Sentinel-2 L2A catalog mosaic (`LayerKind::DynamicMosaic(CatalogTemporal)`)
+    /// — supports single-scene (or single-scene `ScalarDiff`) Float32 GeoTIFF
+    /// export clipped to Active AOI or Current Viewport; rejects multi-scene
+    /// stitching explicitly.
+    CatalogMosaic(CatalogMosaicEvalTarget),
 }
 
 impl GeoTiffExportKind {
     /// Canonical output reference band (`bands[0]` of the exported grid: for
     /// [`Self::TemporalDiff`], this is always Epoch B's reference band; `None`
-    /// for unresolved [`Self::DemMosaic`]).
+    /// for unresolved [`Self::DemMosaic`] or [`Self::CatalogMosaic`]).
     pub(crate) fn canonical_reference(&self) -> Option<&BandInputSpec> {
         match self {
             Self::Single(spec) => Some(spec.reference_input()),
             Self::TemporalDiff { epoch_b, .. } => Some(epoch_b.reference_input()),
-            Self::DemMosaic(_) => None,
+            Self::DemMosaic(_) | Self::CatalogMosaic(_) => None,
         }
     }
 
@@ -960,6 +992,11 @@ impl GeoTiffExportKind {
                 epoch_a, epoch_b, ..
             } => epoch_a.is_remote() || epoch_b.is_remote(),
             Self::DemMosaic(_) => true,
+            Self::CatalogMosaic(cm) => cm
+                .scenes_b
+                .iter()
+                .chain(cm.scenes_a.iter())
+                .any(|s| s.spec.is_remote()),
         }
     }
 
@@ -968,6 +1005,7 @@ impl GeoTiffExportKind {
             Self::Single(spec) => spec.output_units(),
             Self::TemporalDiff { epoch_b, .. } => epoch_b.output_units(),
             Self::DemMosaic(_) => Some("m".to_owned()),
+            Self::CatalogMosaic(cm) => cm.scenes_b.first().and_then(|s| s.spec.output_units()),
         }
     }
 
@@ -984,6 +1022,15 @@ impl GeoTiffExportKind {
                 epoch_b.formula_or_band_label()
             ),
             Self::DemMosaic(dm) => dm.preset.default_title().to_owned(),
+            Self::CatalogMosaic(cm) => {
+                if cm.is_scalar_diff
+                    && let Some(la) = &cm.epoch_a_label
+                {
+                    format!("{} delta ({} - {la})", cm.formula_label, cm.epoch_b_label)
+                } else {
+                    format!("{} ({})", cm.formula_label, cm.epoch_b_label)
+                }
+            }
         }
     }
 }
@@ -1032,27 +1079,109 @@ fn snapshot_dem_mosaic_open_geocells(
         .collect()
 }
 
+fn snapshot_catalog_mosaic_target(
+    cm: &CatalogTemporalMosaic,
+) -> Result<CatalogMosaicEvalTarget, String> {
+    let style = cm.band_math_style();
+    if !cm.lens().is_analytical() || !style.formula().is_scalar() {
+        return Err(format!(
+            "'{}' is an RGB / visual view; switch to a scalar analytical lens (NDVI, NDWI, NBR, or NDSI) for quantitative statistics and Float32 GeoTIFF export",
+            cm.lens().label()
+        ));
+    }
+
+    let collect_scenes = |iter: Box<
+        dyn DoubleEndedIterator<
+                Item = (
+                    &super::mosaic::CatalogSceneSlotKey,
+                    &super::mosaic::CatalogSceneSlot,
+                ),
+            > + '_,
+    >|
+     -> Result<Vec<CatalogMosaicEvalScene>, String> {
+        let mut out = Vec::new();
+        // Reverse back-to-front painter's order so index 0 is topmost/last-drawn.
+        for (_, slot) in iter.rev() {
+            let spec = match &slot.content {
+                SceneContent::BandSet { bands, scl } => {
+                    ScalarEvalSpec::from_band_set(bands, scl.as_deref(), style, &[], None)?
+                }
+                SceneContent::Single(asset) => ScalarEvalSpec::from_single_asset(asset, None)?,
+            };
+            out.push(CatalogMosaicEvalScene {
+                provenance: slot.provenance.clone(),
+                spec,
+            });
+        }
+        Ok(out)
+    };
+
+    let scenes_b = collect_scenes(Box::new(cm.ready_epoch_b_iter()))?;
+    if scenes_b.is_empty() {
+        return Err(
+            "No open catalog mosaic scenes cover this area yet; zoom in to <= 150 m/px and wait for analytical scenes to load."
+                .to_owned(),
+        );
+    }
+
+    let is_scalar_diff =
+        cm.compare() == CatalogMosaicCompareMode::ScalarDiff && cm.has_active_comparison();
+    let scenes_a = if cm.has_active_comparison() {
+        collect_scenes(Box::new(cm.ready_epoch_a_iter()))?
+    } else {
+        Vec::new()
+    };
+    if is_scalar_diff && scenes_a.is_empty() {
+        return Err(
+            "Reference Epoch A scenes are still loading; wait for both epochs to finish loading before exporting diff."
+                .to_owned(),
+        );
+    }
+
+    let (date_a_opt, date_b_utc) = cm.target_dates();
+    let epoch_b_label = date_b_utc.format_iso();
+    let epoch_a_label = date_a_opt.map(veldmap_core::clock::UtcDate::format_iso);
+    Ok(CatalogMosaicEvalTarget {
+        scenes_b,
+        scenes_a,
+        is_scalar_diff,
+        epoch_a_label,
+        epoch_b_label,
+        formula_label: style.recipe_label().to_owned(),
+    })
+}
+
+struct LayerTargetMappers<K> {
+    single: fn(ScalarEvalSpec) -> K,
+    dem: fn(DemMosaicTarget) -> K,
+    catalog: fn(CatalogMosaicEvalTarget) -> K,
+    timeline: fn(&TimelineLayerData) -> Result<K, String>,
+}
+
 fn snapshot_layer_target<K>(
     layer: &OverlayLayer,
     workspace_epoch: u64,
     flight_cache: StacItemFlightCache,
     runtime: Arc<OverlayRuntime>,
-    map_single: fn(ScalarEvalSpec) -> K,
-    map_dem: fn(DemMosaicTarget) -> K,
-    map_timeline: fn(&TimelineLayerData) -> Result<K, String>,
+    mappers: LayerTargetMappers<K>,
 ) -> Result<EvalLayerTarget<K>, String> {
     let kind = match layer.kind() {
         LayerKind::SingleRaster { asset, .. } => {
-            map_single(ScalarEvalSpec::from_single_asset(asset, None)?)
+            (mappers.single)(ScalarEvalSpec::from_single_asset(asset, None)?)
         }
-        LayerKind::BandMath(bm) => map_single(ScalarEvalSpec::from_band_math(bm, &[], None)?),
-        LayerKind::Timeline(tl) => map_timeline(tl)?,
-        LayerKind::DemMosaic(dm) => map_dem(DemMosaicTarget {
-            preset: dm.preset(),
-            base_url: dm.base_url().to_owned(),
-            open_geocells: snapshot_dem_mosaic_open_geocells(dm),
-            negative_ocean: dm.negative_ocean_snapshot(),
-        }),
+        LayerKind::BandMath(bm) => (mappers.single)(ScalarEvalSpec::from_band_math(bm, &[], None)?),
+        LayerKind::Timeline(tl) => (mappers.timeline)(tl)?,
+        LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
+            DynamicSceneMosaic::StaticGrid(dm) => (mappers.dem)(DemMosaicTarget {
+                preset: dm.preset(),
+                base_url: dm.base_url().to_owned(),
+                open_geocells: snapshot_dem_mosaic_open_geocells(dm),
+                negative_ocean: dm.negative_ocean_snapshot(),
+            }),
+            DynamicSceneMosaic::CatalogTemporal(cm) => {
+                (mappers.catalog)(snapshot_catalog_mosaic_target(cm)?)
+            }
+        },
     };
     Ok(EvalLayerTarget {
         layer_id: layer.id(),
@@ -1079,9 +1208,12 @@ pub(super) fn snapshot_layer_for_geotiff_export(
         workspace_epoch,
         flight_cache,
         runtime,
-        |s| GeoTiffExportKind::Single(Box::new(s)),
-        GeoTiffExportKind::DemMosaic,
-        snapshot_timeline_for_geotiff_export,
+        LayerTargetMappers {
+            single: |s| GeoTiffExportKind::Single(Box::new(s)),
+            dem: GeoTiffExportKind::DemMosaic,
+            catalog: GeoTiffExportKind::CatalogMosaic,
+            timeline: snapshot_timeline_for_geotiff_export,
+        },
     )
 }
 
@@ -1138,7 +1270,8 @@ fn snapshot_timeline_for_geotiff_export(
         }
         TimelineCompareMode::Single
         | TimelineCompareMode::ScalarDiff { .. }
-        | TimelineCompareMode::CrossFade { .. } => {
+        | TimelineCompareMode::CrossFade { .. }
+        | TimelineCompareMode::EpochSwipe { .. } => {
             Ok(GeoTiffExportKind::Single(Box::new(active_spec)))
         }
     }
@@ -1156,9 +1289,12 @@ pub(super) fn snapshot_layer_for_analytics(
         workspace_epoch,
         flight_cache,
         runtime,
-        AnalyticsTargetKind::Static,
-        AnalyticsTargetKind::DemMosaic,
-        snapshot_timeline_for_analytics,
+        LayerTargetMappers {
+            single: AnalyticsTargetKind::Static,
+            dem: AnalyticsTargetKind::DemMosaic,
+            catalog: AnalyticsTargetKind::CatalogMosaic,
+            timeline: snapshot_timeline_for_analytics,
+        },
     )
 }
 

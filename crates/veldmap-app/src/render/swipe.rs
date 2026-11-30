@@ -1,6 +1,27 @@
 //! Split-screen swipe curtain state, HiDPI-exact physical pixel snapping, and
 //! half-plane scissor intersection helpers for [`super::GlobeRenderer`].
 
+/// Target mode for a split-screen swipe curtain: either clipping two distinct
+/// layers against each other or splitting a single dual-epoch layer (`Epoch A`
+/// vs `Epoch B`) with zero extra VRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeTarget {
+    /// Clip `left_layer` to `[0, split_x)` and `right_layer` to `[split_x, width)`.
+    BetweenLayers {
+        left_layer: Option<u64>,
+        right_layer: Option<u64>,
+    },
+    /// Split a single dual-epoch layer (`DrawOverlayContent::TemporalEpochSwipe`)
+    /// into `Epoch A` vs `Epoch B` using the same scratch targets.
+    IntraLayerEpochs {
+        layer_id: u64,
+        /// When `false` (default), Epoch A renders on the Left and Epoch B on
+        /// the Right. When `true`, Epoch B renders on the Left and Epoch A on
+        /// the Right.
+        swapped: bool,
+    },
+}
+
 /// Normalized split-screen swipe curtain parameters passed outside
 /// [`super::DrawSnapshot`] so dragging the curtain never rebuilds the globe
 /// quadtree or overlay cull lists.
@@ -9,10 +30,33 @@ pub struct SwipeRenderState {
     /// Normalized horizontal curtain position in `[0.0, 1.0]` across the
     /// viewport width (`0.0` = far left, `1.0` = far right).
     pub split_t: f32,
-    /// Optional overlay layer ID clipped strictly to the left half-plane.
-    pub left_layer: Option<u64>,
-    /// Optional overlay layer ID clipped strictly to the right half-plane.
-    pub right_layer: Option<u64>,
+    /// Between-layers or intra-layer dual-epoch swipe target.
+    pub target: SwipeTarget,
+}
+
+impl SwipeRenderState {
+    /// Construct a between-layers swipe curtain state.
+    pub const fn between_layers(
+        split_t: f32,
+        left_layer: Option<u64>,
+        right_layer: Option<u64>,
+    ) -> Self {
+        Self {
+            split_t,
+            target: SwipeTarget::BetweenLayers {
+                left_layer,
+                right_layer,
+            },
+        }
+    }
+
+    /// Construct an intra-layer `Epoch A <-> B` swipe curtain state.
+    pub const fn intra_layer_epochs(split_t: f32, layer_id: u64, swapped: bool) -> Self {
+        Self {
+            split_t,
+            target: SwipeTarget::IntraLayerEpochs { layer_id, swapped },
+        }
+    }
 }
 
 /// Side of the split-screen swipe curtain (`Left` or `Right`).
@@ -50,13 +94,16 @@ pub fn snap_split_x(split_t: f32, width_px: u32) -> u32 {
         .clamp(0.0, f64::from(width_px)) as u32
 }
 
+/// Resolved `(epoch_a_scissor, epoch_b_scissor)` pair for an active
+/// intra-layer `Epoch A <-> B` swipe.
+pub(super) type IntraLayerEpochScissors = (Option<[u32; 4]>, Option<[u32; 4]>);
+
 /// Physical-pixel resolved swipe state used both for `LastRenderKey` dirty
 /// checking and Pass-2 scissor enforcement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedSwipe {
     pub(super) split_x: u32,
-    pub(super) left_layer: Option<u64>,
-    pub(super) right_layer: Option<u64>,
+    pub(super) target: SwipeTarget,
 }
 
 impl ResolvedSwipe {
@@ -65,22 +112,46 @@ impl ResolvedSwipe {
     pub(super) fn from_state(state: SwipeRenderState, width_px: u32) -> Self {
         Self {
             split_x: snap_split_x(state.split_t, width_px),
-            left_layer: state.left_layer,
-            right_layer: state.right_layer,
+            target: state.target,
         }
     }
 
-    /// Determine which half-plane `layer_id` renders into.
+    fn left_half_scissor(&self, width: u32, height: u32) -> Option<[u32; 4]> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let w = self.split_x.min(width);
+        (w > 0).then_some([0, 0, w, height])
+    }
+
+    fn right_half_scissor(&self, width: u32, height: u32) -> Option<[u32; 4]> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let x = self.split_x.min(width);
+        let w = width.saturating_sub(x);
+        (w > 0).then_some([x, 0, w, height])
+    }
+
+    /// Determine which half-plane `layer_id` renders into for between-layers
+    /// swiping.
     ///
-    /// If `left_layer == right_layer`, returns [`SwipeClip::Full`] so comparing
-    /// a layer against itself never splits or drops it.
+    /// If `left_layer == right_layer` or the swipe targets intra-layer epochs,
+    /// returns [`SwipeClip::Full`].
     pub(super) fn clip_for_layer(&self, layer_id: u64) -> SwipeClip {
-        if self.left_layer == self.right_layer {
+        let SwipeTarget::BetweenLayers {
+            left_layer,
+            right_layer,
+        } = self.target
+        else {
+            return SwipeClip::Full;
+        };
+        if left_layer == right_layer {
             return SwipeClip::Full;
         }
-        if matches!(self.left_layer, Some(id) if id == layer_id) {
+        if matches!(left_layer, Some(id) if id == layer_id) {
             SwipeClip::Left
-        } else if matches!(self.right_layer, Some(id) if id == layer_id) {
+        } else if matches!(right_layer, Some(id) if id == layer_id) {
             SwipeClip::Right
         } else {
             SwipeClip::Full
@@ -101,29 +172,59 @@ impl ResolvedSwipe {
         }
         match self.clip_for_layer(layer_id) {
             SwipeClip::Full => Some([0, 0, width, height]),
-            SwipeClip::Left => {
-                let w = self.split_x.min(width);
-                (w > 0).then_some([0, 0, w, height])
-            }
-            SwipeClip::Right => {
-                let x = self.split_x.min(width);
-                let w = width.saturating_sub(x);
-                (w > 0).then_some([x, 0, w, height])
-            }
+            SwipeClip::Left => self.left_half_scissor(width, height),
+            SwipeClip::Right => self.right_half_scissor(width, height),
         }
+    }
+
+    /// If this swipe targets intra-layer epochs of `layer_id`, return
+    /// `Some((epoch_a_scissor, epoch_b_scissor))` respecting `swapped` and
+    /// never returning zero-sized scissor rectangles.
+    pub(super) fn intra_layer_epoch_scissors(
+        &self,
+        layer_id: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<IntraLayerEpochScissors> {
+        let SwipeTarget::IntraLayerEpochs {
+            layer_id: target_id,
+            swapped,
+        } = self.target
+        else {
+            return None;
+        };
+        if target_id != layer_id {
+            return None;
+        }
+        let left = self.left_half_scissor(width, height);
+        let right = self.right_half_scissor(width, height);
+        Some(if swapped {
+            (right, left)
+        } else {
+            (left, right)
+        })
     }
 }
 
 /// Return which swipe side is clipped away at viewport-local physical X
-/// coordinate `cursor_x`, matching `ResolvedSwipe::scissor_for_layer`
-/// identically (including `split_x == 0`, `split_x >= width_px`, and
-/// same-layer full-viewport collapse).
+/// coordinate `cursor_x`, matching `ResolvedSwipe::scissor_for_layer` and
+/// `ResolvedSwipe::intra_layer_epoch_scissors` identically (including
+/// `split_x == 0`, `split_x >= width_px`, and same-layer full-viewport
+/// collapse).
 pub(crate) fn swipe_excluded_side_at_divider(
     state: &SwipeRenderState,
     cursor_x: f32,
     width_px: u32,
 ) -> Option<SwipeSide> {
-    if width_px == 0 || state.left_layer == state.right_layer {
+    if width_px == 0 {
+        return None;
+    }
+    if let SwipeTarget::BetweenLayers {
+        left_layer,
+        right_layer,
+    } = state.target
+        && left_layer == right_layer
+    {
         return None;
     }
     let resolved = ResolvedSwipe::from_state(*state, width_px);
@@ -164,50 +265,42 @@ mod tests {
 
     #[test]
     fn resolved_swipe_scissors_and_intersections_never_produce_zero_rects() {
-        let left = ResolvedSwipe::from_state(
-            SwipeRenderState {
-                split_t: 0.0,
-                left_layer: Some(1),
-                right_layer: Some(2),
-            },
-            200,
-        );
+        let left =
+            ResolvedSwipe::from_state(SwipeRenderState::between_layers(0.0, Some(1), Some(2)), 200);
         assert_eq!(left.scissor_for_layer(1, 200, 100), None);
         assert_eq!(left.scissor_for_layer(2, 200, 100), Some([0, 0, 200, 100]));
         assert_eq!(left.scissor_for_layer(3, 200, 100), Some([0, 0, 200, 100]));
 
-        let right = ResolvedSwipe::from_state(
-            SwipeRenderState {
-                split_t: 1.0,
-                left_layer: Some(1),
-                right_layer: Some(2),
-            },
-            200,
-        );
+        let right =
+            ResolvedSwipe::from_state(SwipeRenderState::between_layers(1.0, Some(1), Some(2)), 200);
         assert_eq!(right.scissor_for_layer(1, 200, 100), Some([0, 0, 200, 100]));
         assert_eq!(right.scissor_for_layer(2, 200, 100), None);
 
-        let mid = ResolvedSwipe::from_state(
-            SwipeRenderState {
-                split_t: 0.4,
-                left_layer: Some(1),
-                right_layer: Some(2),
-            },
-            200,
-        );
+        let mid =
+            ResolvedSwipe::from_state(SwipeRenderState::between_layers(0.4, Some(1), Some(2)), 200);
         assert_eq!(mid.scissor_for_layer(1, 200, 100), Some([0, 0, 80, 100]));
         assert_eq!(mid.scissor_for_layer(2, 200, 100), Some([80, 0, 120, 100]));
 
         // Same layer on both sides collapses safely to Full.
-        let same = ResolvedSwipe::from_state(
-            SwipeRenderState {
-                split_t: 0.5,
-                left_layer: Some(7),
-                right_layer: Some(7),
-            },
-            200,
-        );
+        let same =
+            ResolvedSwipe::from_state(SwipeRenderState::between_layers(0.5, Some(7), Some(7)), 200);
         assert_eq!(same.clip_for_layer(7), SwipeClip::Full);
+
+        // Intra-layer epoch swipe splits Epoch A and Epoch B and respects swap.
+        let intra =
+            ResolvedSwipe::from_state(SwipeRenderState::intra_layer_epochs(0.4, 9, false), 200);
+        assert_eq!(
+            intra.intra_layer_epoch_scissors(9, 200, 100),
+            Some((Some([0, 0, 80, 100]), Some([80, 0, 120, 100])))
+        );
+        assert_eq!(intra.intra_layer_epoch_scissors(8, 200, 100), None);
+
+        let intra_swapped =
+            ResolvedSwipe::from_state(SwipeRenderState::intra_layer_epochs(0.0, 9, true), 200);
+        assert_eq!(
+            intra_swapped.intra_layer_epoch_scissors(9, 200, 100),
+            Some((Some([0, 0, 200, 100]), None))
+        );
 
         // Disjoint and touching intersections return None.
         assert_eq!(
@@ -222,11 +315,7 @@ mod tests {
 
     #[test]
     fn swipe_excluded_side_matches_resolved_scissor_boundaries() {
-        let mid = SwipeRenderState {
-            split_t: 0.4,
-            left_layer: Some(1),
-            right_layer: Some(2),
-        };
+        let mid = SwipeRenderState::between_layers(0.4, Some(1), Some(2));
         assert_eq!(
             swipe_excluded_side_at_divider(&mid, 79.9, 200),
             Some(SwipeSide::Right)
@@ -237,31 +326,29 @@ mod tests {
         );
         assert_eq!(swipe_excluded_side_at_divider(&mid, 50.0, 0), None);
 
-        let far_left = SwipeRenderState {
-            split_t: 0.0,
-            left_layer: Some(1),
-            right_layer: Some(2),
-        };
+        let far_left = SwipeRenderState::between_layers(0.0, Some(1), Some(2));
         assert_eq!(
             swipe_excluded_side_at_divider(&far_left, 0.0, 200),
             Some(SwipeSide::Left)
         );
 
-        let far_right = SwipeRenderState {
-            split_t: 1.0,
-            left_layer: Some(1),
-            right_layer: Some(2),
-        };
+        let far_right = SwipeRenderState::between_layers(1.0, Some(1), Some(2));
         assert_eq!(
             swipe_excluded_side_at_divider(&far_right, 200.0, 200),
             Some(SwipeSide::Right)
         );
 
-        let same = SwipeRenderState {
-            split_t: 0.5,
-            left_layer: Some(7),
-            right_layer: Some(7),
-        };
+        let same = SwipeRenderState::between_layers(0.5, Some(7), Some(7));
         assert_eq!(swipe_excluded_side_at_divider(&same, 50.0, 200), None);
+
+        let intra = SwipeRenderState::intra_layer_epochs(0.4, 9, false);
+        assert_eq!(
+            swipe_excluded_side_at_divider(&intra, 79.9, 200),
+            Some(SwipeSide::Right)
+        );
+        assert_eq!(
+            swipe_excluded_side_at_divider(&intra, 80.0, 200),
+            Some(SwipeSide::Left)
+        );
     }
 }

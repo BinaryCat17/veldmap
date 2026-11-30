@@ -191,3 +191,26 @@ fn format_wgs84_to_mgrs_round_trips_globally_including_norway_svalbard_and_poles
     assert!(format_wgs84_to_mgrs(-80.5, 10.0, 4).is_none());
     assert!(format_wgs84_to_mgrs(f64::NAN, 0.0, 4).is_none());
 }
+
+#[test]
+fn wgs84_to_mgrs_tile_and_bounds_round_trip() {
+    let tile = wgs84_to_mgrs_tile(46.5, 7.5).expect("Switzerland MGRS tile");
+    assert_eq!(tile, "32TLS");
+    assert!(!tile.contains(' '));
+
+    let bounds = mgrs_tile_geo_bounds("MGRS-32tls").expect("bounds with MGRS- prefix");
+    assert_eq!(bounds, mgrs_tile_geo_bounds("T32TLS").expect("T prefix"));
+    assert_eq!(bounds, mgrs_tile_geo_bounds("32TLS").expect("bare code"));
+    assert!(
+        bounds[0] <= 7.5 && 7.5 <= bounds[2],
+        "lon bounds {bounds:?}"
+    );
+    assert!(
+        bounds[1] <= 46.5 && 46.5 <= bounds[3],
+        "lat bounds {bounds:?}"
+    );
+
+    assert!(wgs84_to_mgrs_tile(85.0, 0.0).is_none());
+    assert!(mgrs_tile_geo_bounds("32TLS1234").is_none());
+    assert!(mgrs_tile_geo_bounds("bad").is_none());
+}

@@ -70,7 +70,9 @@ impl OverlayManager {
                 self.bump_overlay_rev();
                 return;
             }
-            if let LayerKind::DemMosaic(dm) = layer.kind_mut() {
+            if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+                && let Some(dm) = mosaic.as_static_grid_mut()
+            {
                 let prev_summary = dm.to_summary();
                 let prev_active_streams = dm.active_stream_count();
                 deactivated_streams = dm.take_deactivated_streams();
@@ -108,7 +110,8 @@ impl OverlayManager {
                 id,
                 load,
             ) && let Some(layer) = self.stack.get_mut(id)
-                && let LayerKind::DemMosaic(dm) = layer.kind_mut()
+                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+                && let Some(dm) = mosaic.as_static_grid_mut()
                 && dm
                     .complete_geocell_open(coord, open_seq, DemMosaicGeocellComplete::Failed(err))
                     .is_some()
@@ -132,7 +135,7 @@ impl OverlayManager {
         } = payload;
 
         let still_expected = self.stack.get(layer_id).is_some_and(|layer| {
-            matches!(layer.kind(), LayerKind::DemMosaic(dm) if dm.has_loading_seq(coord, open_seq))
+            matches!(layer.kind(), LayerKind::DynamicMosaic(m) if m.as_static_grid().is_some_and(|dm| dm.has_loading_seq(coord, open_seq)))
         });
         if !still_expected {
             return;
@@ -179,10 +182,12 @@ impl OverlayManager {
         };
 
         let completed = self.stack.get_mut(layer_id).and_then(|layer| {
-            let LayerKind::DemMosaic(dm) = layer.kind_mut() else {
+            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
                 return None;
             };
-            dm.complete_geocell_open(coord, open_seq, complete)
+            mosaic
+                .as_static_grid_mut()?
+                .complete_geocell_open(coord, open_seq, complete)
         });
         let Some(completed) = completed else {
             return;

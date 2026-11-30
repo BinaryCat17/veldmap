@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey, TileKey};
-use veldmap_net::NetContext;
+use veldmap_net::{CatalogProvider, NetContext};
 use veldmap_raster::{
     AdmittedPass, AdmittedTile, DecodeContext, DecodeJob, DecodePoolHandle, PyramidMeta,
     SharedChunkCache, SubmitError, TileFailureOutcome, TileScheduler,
@@ -77,6 +77,7 @@ pub(super) struct OverlayRuntime {
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
     pub(super) tile_writer: Option<TileWriteHandle>,
     net: Mutex<Option<Arc<NetContext>>>,
+    catalog_provider: Mutex<Option<Arc<dyn CatalogProvider>>>,
     pub(super) fast_pool: DecodePoolHandle,
     pub(super) bulk_pool: DecodePoolHandle,
     pub(super) remote_pool: DecodePoolHandle,
@@ -115,6 +116,7 @@ impl OverlayRuntime {
             disk_cache,
             tile_writer,
             net: Mutex::new(net),
+            catalog_provider: Mutex::new(None),
             fast_pool,
             bulk_pool,
             remote_pool,
@@ -137,6 +139,19 @@ impl OverlayRuntime {
     /// startup runtime Offline Mode to Online Mode) and trigger a reschedule.
     pub(super) fn attach_net(&self, net: Arc<NetContext>) {
         *lock_unpoisoned(&self.net) = Some(net);
+        self.request_reschedule();
+    }
+
+    /// Clone the currently attached [`CatalogProvider`], if configured.
+    pub(super) fn catalog_provider(&self) -> Option<Arc<dyn CatalogProvider>> {
+        lock_unpoisoned(&self.catalog_provider).clone()
+    }
+
+    /// Attach or replace the active [`CatalogProvider`] (used at startup and
+    /// when transitioning from Offline Mode to Online Mode) and trigger a
+    /// reschedule.
+    pub(super) fn attach_catalog_provider(&self, provider: Arc<dyn CatalogProvider>) {
+        *lock_unpoisoned(&self.catalog_provider) = Some(provider);
         self.request_reschedule();
     }
 

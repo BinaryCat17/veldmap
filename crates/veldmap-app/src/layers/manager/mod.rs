@@ -9,6 +9,7 @@
 //! records rather than mutating `GpuTileCache` / `PendingUploads` directly,
 //! matching `BasemapManager`'s clean boundary with `SceneState`.
 
+mod catalog_mosaic;
 mod dem_mosaic;
 mod edits;
 mod lifecycle;
@@ -253,16 +254,25 @@ impl OverlayManager {
         if !offline {
             self.runtime.clear_offline_deferred();
             let mut dem_ids = Vec::new();
+            let mut catalog_ids = Vec::new();
             let mut timeline_ids = Vec::new();
             let mut stats_ids = Vec::new();
             let mut any_retried = false;
             for layer in self.stack.layers_mut() {
                 let id = layer.id();
                 match layer.kind_mut() {
-                    LayerKind::DemMosaic(dm) => {
-                        any_retried |= dm.retry_failed();
-                        dem_ids.push(id);
-                    }
+                    LayerKind::DynamicMosaic(mosaic) => match mosaic.as_mut() {
+                        super::mosaic::DynamicSceneMosaic::StaticGrid(dm) => {
+                            any_retried |= dm.retry_failed();
+                            dem_ids.push(id);
+                        }
+                        super::mosaic::DynamicSceneMosaic::CatalogTemporal(cm) => {
+                            let (retried, _) =
+                                cm.apply_edit(super::mosaic::CatalogMosaicEdit::RetryFailed);
+                            any_retried |= retried;
+                            catalog_ids.push(id);
+                        }
+                    },
                     LayerKind::Timeline(tl) if tl.is_remote() => {
                         any_retried |= tl.retry_all_failed();
                         timeline_ids.push(id);
@@ -278,6 +288,9 @@ impl OverlayManager {
             }
             for id in dem_ids {
                 self.sync_dem_mosaic_geocells(id);
+            }
+            for id in catalog_ids {
+                self.sync_catalog_mosaic(id, true);
             }
             for id in timeline_ids {
                 self.sync_timeline_epochs(id);
@@ -594,7 +607,7 @@ impl OverlayManager {
         self.stack
             .layers()
             .iter()
-            .map(|layer| (layer.id(), layer.persist_entry()))
+            .filter_map(|layer| layer.persist_entry().map(|entry| (layer.id(), entry)))
     }
 
     pub(crate) fn has_layer(&self, id: LayerId) -> bool {
@@ -618,14 +631,22 @@ impl OverlayManager {
     }
 
     /// Return `true` if a background overlay event (eviction, retryable/terminal
-    /// failure, pass finish, or elapsed backoff) requires re-running scheduling.
-    pub(crate) fn take_reschedule_needed(&self) -> bool {
-        self.runtime.take_reschedule_needed()
+    /// failure, pass finish, elapsed backoff, or elapsed mosaic pan/zoom settle)
+    /// requires re-running scheduling.
+    pub(crate) fn take_reschedule_needed(&mut self) -> bool {
+        let runtime_needed = self.runtime.take_reschedule_needed();
+        let settle_needed = self.take_mosaic_elapsed_settle();
+        runtime_needed || settle_needed
     }
 
     /// Optional backoff duration if a decode lane was recently saturated.
     pub(crate) fn retry_delay(&self) -> Option<Duration> {
-        self.runtime.retry_delay()
+        match (self.runtime.retry_delay(), self.mosaic_settle_delay()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Reconcile in-flight pointwise overlay jobs against current GPU/pending
@@ -667,20 +688,24 @@ impl OverlayManager {
         };
         let mut stats_needed_ids = Vec::new();
         let mut dem_mosaic_sync_ids = Vec::new();
+        let mut catalog_mosaic_sync_ids = Vec::new();
         let mut timeline_sync_ids = Vec::new();
-        let mut dem_summary_changed = false;
+        let mut mosaic_summary_changed = false;
         let mut prepared = Vec::with_capacity(self.stack.layers().len());
         for layer in self.stack.layers_mut() {
             if layer.needs_band_stats().is_some() {
                 stats_needed_ids.push(layer.id());
             }
             let prev_dem_state = match layer.kind() {
-                super::layer::LayerKind::DemMosaic(dm) => {
-                    if layer.is_active() {
-                        dem_mosaic_sync_ids.push(layer.id());
+                super::layer::LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
+                    super::mosaic::DynamicSceneMosaic::StaticGrid(dm) => {
+                        if layer.is_active() {
+                            dem_mosaic_sync_ids.push(layer.id());
+                        }
+                        Some(DemMosaicFrameSnapshot::capture(dm))
                     }
-                    Some(DemMosaicFrameSnapshot::capture(dm))
-                }
+                    super::mosaic::DynamicSceneMosaic::CatalogTemporal(_) => None,
+                },
                 super::layer::LayerKind::Timeline(_) => {
                     if layer.is_active() {
                         timeline_sync_ids.push(layer.id());
@@ -689,15 +714,50 @@ impl OverlayManager {
                 }
                 _ => None,
             };
-            prepared.push(prepare_layer_wanted(layer, &prep_ctx));
-            if let (Some(prev), super::layer::LayerKind::DemMosaic(dm)) =
+            let prev_catalog_state = match layer.kind() {
+                super::layer::LayerKind::DynamicMosaic(mosaic) => mosaic.as_catalog().map(|cm| {
+                    let s = cm.to_summary();
+                    (
+                        s.too_coarse,
+                        s.visible_mgrs_count,
+                        s.visible_open_scenes,
+                        cm.active_stream_count(),
+                    )
+                }),
+                _ => None,
+            };
+            let plan = prepare_layer_wanted(layer, &prep_ctx);
+            if let Some(settled) = plan.as_ref().and_then(|p| p.catalog_mosaic_settled())
+                && layer.is_active()
+            {
+                catalog_mosaic_sync_ids.push((layer.id(), settled));
+            }
+            prepared.push(plan);
+            if let (Some(prev), super::layer::LayerKind::DynamicMosaic(mosaic)) =
                 (prev_dem_state, layer.kind())
+                && let Some(dm) = mosaic.as_static_grid()
                 && prev.differs_from(dm)
             {
-                dem_summary_changed = true;
+                mosaic_summary_changed = true;
+            }
+            if let (Some(prev), super::layer::LayerKind::DynamicMosaic(mosaic)) =
+                (prev_catalog_state, layer.kind())
+                && let Some(cm) = mosaic.as_catalog()
+            {
+                let s = cm.to_summary();
+                if prev
+                    != (
+                        s.too_coarse,
+                        s.visible_mgrs_count,
+                        s.visible_open_scenes,
+                        cm.active_stream_count(),
+                    )
+                {
+                    mosaic_summary_changed = true;
+                }
             }
         }
-        if dem_summary_changed {
+        if mosaic_summary_changed {
             self.bump_overlay_rev();
         }
 
@@ -736,6 +796,9 @@ impl OverlayManager {
         if !self.runtime.is_submit_backoff_active() {
             for id in dem_mosaic_sync_ids {
                 self.sync_dem_mosaic_geocells(id);
+            }
+            for (id, settled) in catalog_mosaic_sync_ids {
+                self.sync_catalog_mosaic(id, settled);
             }
             for id in timeline_sync_ids {
                 self.sync_timeline_epochs(id);
@@ -800,10 +863,10 @@ impl OverlayManager {
         &self,
         lat_deg: f64,
         lon_deg: f64,
-        excluded_layer: Option<LayerId>,
+        swipe_filter: Option<super::CursorSwipeFilter>,
     ) -> Option<CursorReadout> {
         self.cursor
-            .query(&self.stack, &self.runtime, lat_deg, lon_deg, excluded_layer)
+            .query(&self.stack, &self.runtime, lat_deg, lon_deg, swipe_filter)
     }
 
     /// Snapshot layer `id` into an immutable [`super::eval::EvalLayerTarget`]
@@ -830,7 +893,7 @@ impl OverlayManager {
     pub(crate) fn start_click_inspect(
         &mut self,
         pt: veldmap_core::geo::GeoPoint,
-        excluded_layer: Option<LayerId>,
+        swipe_filter: Option<super::CursorSwipeFilter>,
     ) {
         self.click_inspect.start(
             pt,
@@ -838,7 +901,7 @@ impl OverlayManager {
             &self.runtime,
             self.workspace_epoch,
             self.remote_opener.item_flight_cache(),
-            excluded_layer,
+            swipe_filter,
         );
     }
 

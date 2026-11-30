@@ -13,6 +13,7 @@ use crate::clamp_opacity;
 use super::super::CrsOverride;
 use super::super::asset::RasterAsset;
 use super::super::manager::{BandMathEdit, DemMosaicEdit, SingleRasterEdit};
+use super::super::mosaic::CatalogMosaicEdit;
 use super::super::scene_content::SceneContent;
 use super::super::style::{LayerStyle, ScientificStyle};
 use super::{LayerKind, OverlayLayer};
@@ -30,7 +31,7 @@ impl OverlayLayer {
                 Some(SceneContent::Single(asset)) => Some(asset),
                 _ => None,
             },
-            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => None,
+            LayerKind::BandMath(_) | LayerKind::DynamicMosaic(_) => None,
         }
     }
 
@@ -44,7 +45,7 @@ impl OverlayLayer {
                 asset.source_id() == source_id && asset.meta().spec.decode_rev == decode_rev
             }
             LayerKind::Timeline(tl) => tl.has_single_source_rev(source_id, decode_rev),
-            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => false,
+            LayerKind::BandMath(_) | LayerKind::DynamicMosaic(_) => false,
         }
     }
 
@@ -67,7 +68,7 @@ impl OverlayLayer {
             },
             // Multi-scene mosaic layers (`DemMosaic` and upcoming `DynamicSceneMosaic`)
             // never run automatic `BandStats` scans on child scenes.
-            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => None,
+            LayerKind::BandMath(_) | LayerKind::DynamicMosaic(_) => None,
         }
     }
 
@@ -77,7 +78,7 @@ impl OverlayLayer {
                 style.scientific_mut().begin_loading(job_id, cancel);
             }
             LayerKind::Timeline(tl) => tl.begin_active_stats_job(job_id, cancel),
-            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {}
+            LayerKind::BandMath(_) | LayerKind::DynamicMosaic(_) => {}
         }
     }
 
@@ -87,7 +88,7 @@ impl OverlayLayer {
                 style.scientific_mut().cancel_loading();
             }
             LayerKind::Timeline(tl) => tl.cancel_stats_jobs(),
-            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {}
+            LayerKind::BandMath(_) | LayerKind::DynamicMosaic(_) => {}
         }
     }
 
@@ -109,7 +110,7 @@ impl OverlayLayer {
                 }
             }
             LayerKind::Timeline(tl) => tl.apply_scientific_stats_for_source(source_id, band, apply),
-            LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => false,
+            LayerKind::BandMath(_) | LayerKind::DynamicMosaic(_) => false,
         }
     }
 
@@ -219,14 +220,14 @@ impl OverlayLayer {
                     (style.apply_edit(edit), Vec::new())
                 }
             }
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => {
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DynamicMosaic(_) => {
                 (false, Vec::new())
             }
         }
     }
 
     /// Apply a `BandMath` style edit strictly to `BandMath` layers, rejecting
-    /// `SingleRaster`, `Timeline`, and `DemMosaic` layers cleanly.
+    /// `SingleRaster`, `Timeline`, and `DynamicMosaic` layers cleanly.
     /// Returns `(changed, disabled_scl_streams)`.
     pub(in crate::layers) fn apply_band_math_edit(
         &mut self,
@@ -245,9 +246,9 @@ impl OverlayLayer {
                 }
                 (true, disabled)
             }
-            LayerKind::SingleRaster { .. } | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => {
-                (false, Vec::new())
-            }
+            LayerKind::SingleRaster { .. }
+            | LayerKind::Timeline(_)
+            | LayerKind::DynamicMosaic(_) => (false, Vec::new()),
         }
     }
 
@@ -258,9 +259,9 @@ impl OverlayLayer {
     ) -> (bool, Vec<(SourceId, TileStreamSpec)>) {
         match &mut self.kind {
             LayerKind::Timeline(tl) => tl.apply_single_raster_edit(edit),
-            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {
-                (false, Vec::new())
-            }
+            LayerKind::SingleRaster { .. }
+            | LayerKind::BandMath(_)
+            | LayerKind::DynamicMosaic(_) => (false, Vec::new()),
         }
     }
 
@@ -272,21 +273,39 @@ impl OverlayLayer {
     ) -> (bool, Vec<StreamKey>) {
         match &mut self.kind {
             LayerKind::Timeline(tl) => tl.apply_band_math_style_edit(|s| s.apply_edit(edit)),
-            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => {
-                (false, Vec::new())
-            }
+            LayerKind::SingleRaster { .. }
+            | LayerKind::BandMath(_)
+            | LayerKind::DynamicMosaic(_) => (false, Vec::new()),
         }
     }
 
-    /// Apply a [`DemMosaicEdit`] strictly to `DemMosaic` layers.
+    /// Apply a [`DemMosaicEdit`] strictly to static-grid DEM mosaic layers.
     pub(in crate::layers) fn apply_dem_mosaic_edit(&mut self, edit: DemMosaicEdit) -> bool {
-        let LayerKind::DemMosaic(dm) = &mut self.kind else {
+        let LayerKind::DynamicMosaic(mosaic) = &mut self.kind else {
+            return false;
+        };
+        let Some(dm) = mosaic.as_static_grid_mut() else {
             return false;
         };
         match edit {
             DemMosaicEdit::Relief(relief_edit) => dm.apply_relief_edit(relief_edit),
             DemMosaicEdit::RetryFailed => dm.retry_failed(),
         }
+    }
+
+    /// Apply a [`CatalogMosaicEdit`] strictly to catalog-backed temporal mosaic
+    /// layers.
+    pub(in crate::layers) fn apply_catalog_mosaic_edit(
+        &mut self,
+        edit: CatalogMosaicEdit,
+    ) -> (bool, Vec<StreamKey>) {
+        let LayerKind::DynamicMosaic(mosaic) = &mut self.kind else {
+            return (false, Vec::new());
+        };
+        let Some(cm) = mosaic.as_catalog_mut() else {
+            return (false, Vec::new());
+        };
+        cm.apply_edit(edit)
     }
 
     pub(in crate::layers) fn apply_rebound_frame(

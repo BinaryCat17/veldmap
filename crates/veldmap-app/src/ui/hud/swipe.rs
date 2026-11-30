@@ -16,6 +16,20 @@ pub(crate) enum SwipeHudAction {
     Close,
 }
 
+/// Presentation-only mode for the Swipe curtain badges and top selector bar.
+#[derive(Clone, Debug)]
+pub(crate) enum SwipeHudMode {
+    BetweenLayers {
+        left: Option<LayerId>,
+        right: Option<LayerId>,
+    },
+    IntraLayerEpochs {
+        layer_name: String,
+        left_label: String,
+        right_label: String,
+    },
+}
+
 /// Paint the HiDPI-snapped split-screen swipe curtain divider line and
 /// draggable grip handle onto `painter`.
 pub(crate) fn paint_swipe_curtain(
@@ -23,7 +37,7 @@ pub(crate) fn paint_swipe_curtain(
     viewport_rect: egui::Rect,
     divider_x: f32,
     layers: &[LayerListEntry],
-    sides: (Option<LayerId>, Option<LayerId>),
+    mode: &SwipeHudMode,
     hovered_or_dragging: bool,
 ) {
     let x = divider_x.clamp(viewport_rect.left(), viewport_rect.right());
@@ -88,8 +102,17 @@ pub(crate) fn paint_swipe_curtain(
             painter.galley(pill.min + pad, galley, egui::Color32::WHITE);
         }
     };
-    let left_label = format_swipe_side_label(sides.0, layers);
-    let right_label = format_swipe_side_label(sides.1, layers);
+    let (left_label, right_label) = match mode {
+        SwipeHudMode::BetweenLayers { left, right } => (
+            format_swipe_side_label(*left, layers),
+            format_swipe_side_label(*right, layers),
+        ),
+        SwipeHudMode::IntraLayerEpochs {
+            left_label,
+            right_label,
+            ..
+        } => (left_label.clone(), right_label.clone()),
+    };
     paint_side(&left_label, x, true);
     paint_side(&right_label, x, false);
 }
@@ -173,8 +196,7 @@ pub(crate) fn show_swipe_controls(
     ctx: &egui::Context,
     viewport_rect: egui::Rect,
     layers: &[LayerListEntry],
-    left_layer: Option<LayerId>,
-    right_layer: Option<LayerId>,
+    mode: &SwipeHudMode,
 ) -> (Option<SwipeHudAction>, egui::Rect) {
     let mut action = None;
     // Keep at least an 8 pt margin on the left and clear the top-right North
@@ -208,46 +230,94 @@ pub(crate) fn show_swipe_controls(
                 .inner_margin(egui::Margin::symmetric(8, 5));
             frame
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if show_prefix {
-                            ui.label(egui::RichText::new("Swipe").strong().color(HUD_INK_PRIMARY));
-                            ui.separator();
+                    ui.horizontal(|ui| match mode {
+                        SwipeHudMode::BetweenLayers { left, right } => {
+                            if show_prefix {
+                                ui.label(
+                                    egui::RichText::new("Swipe").strong().color(HUD_INK_PRIMARY),
+                                );
+                                ui.separator();
+                            }
+                            ui.label(egui::RichText::new("L:").small().color(HUD_INK_PRIMARY));
+                            if let Some(a) = show_swipe_side_combo(
+                                ui,
+                                "swipe_left_combo",
+                                combo_w,
+                                *left,
+                                layers,
+                                SwipeHudAction::SetLeft,
+                            ) {
+                                action = Some(a);
+                            }
+                            if ui
+                                .small_button("⇄")
+                                .on_hover_text("Swap Left and Right layers")
+                                .clicked()
+                            {
+                                action = Some(SwipeHudAction::Swap);
+                            }
+                            ui.label(egui::RichText::new("R:").small().color(HUD_INK_PRIMARY));
+                            if let Some(a) = show_swipe_side_combo(
+                                ui,
+                                "swipe_right_combo",
+                                combo_w,
+                                *right,
+                                layers,
+                                SwipeHudAction::SetRight,
+                            ) {
+                                action = Some(a);
+                            }
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Exit Swipe mode (Esc)")
+                                .clicked()
+                            {
+                                action = Some(SwipeHudAction::Close);
+                            }
                         }
-                        ui.label(egui::RichText::new("L:").small().color(HUD_INK_PRIMARY));
-                        if let Some(a) = show_swipe_side_combo(
-                            ui,
-                            "swipe_left_combo",
-                            combo_w,
-                            left_layer,
-                            layers,
-                            SwipeHudAction::SetLeft,
-                        ) {
-                            action = Some(a);
-                        }
-                        if ui
-                            .small_button("⇄")
-                            .on_hover_text("Swap Left and Right layers")
-                            .clicked()
-                        {
-                            action = Some(SwipeHudAction::Swap);
-                        }
-                        ui.label(egui::RichText::new("R:").small().color(HUD_INK_PRIMARY));
-                        if let Some(a) = show_swipe_side_combo(
-                            ui,
-                            "swipe_right_combo",
-                            combo_w,
-                            right_layer,
-                            layers,
-                            SwipeHudAction::SetRight,
-                        ) {
-                            action = Some(a);
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Exit Swipe mode (Esc)")
-                            .clicked()
-                        {
-                            action = Some(SwipeHudAction::Close);
+                        SwipeHudMode::IntraLayerEpochs {
+                            layer_name,
+                            left_label,
+                            right_label,
+                        } => {
+                            if show_prefix {
+                                ui.label(
+                                    egui::RichText::new(truncate_badge_label(layer_name, 18))
+                                        .strong()
+                                        .color(HUD_INK_PRIMARY),
+                                );
+                                ui.separator();
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "L: {}",
+                                    truncate_badge_label(left_label, 18)
+                                ))
+                                .small()
+                                .color(HUD_INK_PRIMARY),
+                            );
+                            if ui
+                                .small_button("⇄")
+                                .on_hover_text("Swap Epoch A and Epoch B sides")
+                                .clicked()
+                            {
+                                action = Some(SwipeHudAction::Swap);
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "R: {}",
+                                    truncate_badge_label(right_label, 18)
+                                ))
+                                .small()
+                                .color(HUD_INK_PRIMARY),
+                            );
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Exit Epoch Swipe mode (Esc)")
+                                .clicked()
+                            {
+                                action = Some(SwipeHudAction::Close);
+                            }
                         }
                     });
                 })

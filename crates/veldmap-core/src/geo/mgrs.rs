@@ -439,6 +439,52 @@ pub fn format_wgs84_to_mgrs(lat_deg: f64, lon_deg: f64, precision: u8) -> Option
     ))
 }
 
+/// Return the compact 5-character MGRS 100 km tile identifier (for example
+/// `"32TLS"`, without whitespace or `"MGRS-"` prefix) covering WGS84
+/// `(lat_deg, lon_deg)`.
+///
+/// Returns `None` for non-finite coordinates or UPS polar latitudes
+/// (`lat_deg < -80.0` or `lat_deg > 84.0`).
+pub fn wgs84_to_mgrs_tile(lat_deg: f64, lon_deg: f64) -> Option<String> {
+    let formatted = format_wgs84_to_mgrs(lat_deg, lon_deg, 0)?;
+    Some(formatted.replace(' ', ""))
+}
+
+/// Return the WGS84 bounding box `[west_deg, south_deg, east_deg, north_deg]`
+/// of an MGRS 100 km tile code (accepting optional `"MGRS-"` or Sentinel-2
+/// `"T"` prefixes, case-insensitive).
+pub fn mgrs_tile_geo_bounds(code: &str) -> Option<[f64; 4]> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("MGRS-").unwrap_or(&upper);
+    let compact: Vec<u8> = stripped
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let start = usize::from(compact[0] == b'T' && compact.get(1).is_some_and(u8::is_ascii_digit));
+    let bytes = &compact[start..];
+    let zone_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=2).contains(&zone_digits) || bytes.len() != zone_digits + 3 {
+        return None;
+    }
+    let zone: u32 = std::str::from_utf8(&bytes[..zone_digits])
+        .ok()?
+        .parse()
+        .ok()?;
+    let band = bytes[zone_digits];
+    let col = bytes[zone_digits + 1];
+    let row = bytes[zone_digits + 2];
+    let origin = square_origin(zone, band, col, row).ok()?;
+    let sq = origin.square;
+    Some([sq.min_lon, sq.min_lat, sq.max_lon, sq.max_lat])
+}
+
 #[cfg(test)]
 #[path = "mgrs_tests.rs"]
 mod tests;

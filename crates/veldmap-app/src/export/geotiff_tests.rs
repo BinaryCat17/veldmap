@@ -921,3 +921,157 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
         "expected ocean rejection message, got {ocean_err}"
     );
 }
+
+#[test]
+fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_or_multi_scene() {
+    use crate::layers::{
+        BandMathPreset, CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance,
+    };
+    use veldmap_core::clock::{SceneClock, UtcDate};
+
+    let mut h = ExportHarness::new("catalog_mosaic_export");
+    let s1_nir = h.tmp_dir.join("exp_s1_nir.tif");
+    let s1_red = h.tmp_dir.join("exp_s1_red.tif");
+    write_tiled_f32_geotiff(&s1_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("nir");
+    write_tiled_f32_geotiff(&s1_red, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("red");
+
+    let clock = SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date"));
+    let (cm_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 Live NDVI".to_owned(),
+                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+                scl_mask_enabled: true,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open catalog mosaic");
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        cm_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2A_37TCN_20250715".to_owned(),
+            acquisition_utc: Some("2025-07-15T10:20:30Z".to_owned()),
+            date_label: "2025-07-15".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(4.0),
+        },
+        &[("NIR", &s1_nir), ("Red", &s1_red)],
+        None,
+    );
+
+    let target_single = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(cm_id)
+        .expect("snapshot single-scene catalog mosaic");
+
+    // 1. FullExtent must be blocked with actionable guidance.
+    let full_prev =
+        preview_geotiff_export(&target_single, GeoTiffExportBounds::FullExtent, None, None);
+    assert!(!full_prev.can_export());
+    assert!(full_prev.blocking_error.is_some());
+
+    // 2. Single-scene ActiveAoi succeeds and writes exact Float32 NDVI (+0.5).
+    let frame = Frame::from_pixel_affine(
+        Projection::from_epsg(32637).expect("utm37"),
+        [10.0, 0.0, 500_000.0, 0.0, -10.0, 5_250_000.0],
+        16,
+        16,
+    )
+    .expect("frame");
+    let pt = |x: f64, y: f64| {
+        let (lat, lon) = frame.geodetic(x / 16.0, y / 16.0);
+        GeoPoint::new(lat, lon)
+    };
+    let aoi = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Export Parcel".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: Ring {
+                    points: vec![
+                        pt(2.0, 2.0),
+                        pt(14.0, 2.0),
+                        pt(14.0, 14.0),
+                        pt(2.0, 14.0),
+                        pt(2.0, 2.0),
+                    ],
+                },
+                holes: Vec::new(),
+            }),
+        )],
+    };
+    let vec_id = VectorLayerId::from_raw_for_test(1);
+    let prev = preview_geotiff_export(
+        &target_single,
+        GeoTiffExportBounds::ActiveAoi(vec_id),
+        Some(&aoi),
+        None,
+    );
+    assert!(
+        prev.can_export(),
+        "single-scene catalog mosaic AOI must be exportable: {:?}",
+        prev.blocking_error
+    );
+    assert!(
+        prev.description.contains("S2A_37TCN_20250715"),
+        "export description must preserve winning scene provenance: {}",
+        prev.description
+    );
+    let out_tif = h.tmp_dir.join("s2_single_scene_ndvi.tif");
+    let outcome = run_geotiff_export_job(
+        &target_single,
+        &out_tif,
+        GeoTiffExportBounds::ActiveAoi(vec_id),
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        Some(&aoi),
+        None,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("export single-scene catalog mosaic");
+    assert!(outcome.width >= 12 && outcome.width <= 16);
+    assert!(outcome.height >= 12 && outcome.height <= 16);
+    assert!(outcome.valid_pixels > 0);
+    let (_tiff, pixels) = read_exported_tif(&out_tif);
+    let center = pixels[((outcome.height / 2) * outcome.width + (outcome.width / 2)) as usize];
+    assert!(
+        (center - 0.5).abs() < 1e-4,
+        "expected NDVI 0.5, got {center}"
+    );
+
+    // 3. Adding a second overlapping scene must reject multi-scene GeoTIFF stitching explicitly.
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        cm_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2B_37TCN_20250710".to_owned(),
+            acquisition_utc: Some("2025-07-10T10:15:00Z".to_owned()),
+            date_label: "2025-07-10".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(8.0),
+        },
+        &[("NIR", &s1_nir), ("Red", &s1_red)],
+        None,
+    );
+    let target_multi = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(cm_id)
+        .expect("snapshot multi-scene catalog mosaic");
+    let multi_prev = preview_geotiff_export(
+        &target_multi,
+        GeoTiffExportBounds::ActiveAoi(vec_id),
+        Some(&aoi),
+        None,
+    );
+    assert!(!multi_prev.can_export());
+    assert!(
+        multi_prev
+            .blocking_error
+            .as_deref()
+            .is_some_and(|m| m.contains("Multi-scene")),
+        "multi-scene mosaic export must be rejected with clear guidance: {:?}",
+        multi_prev.blocking_error
+    );
+}

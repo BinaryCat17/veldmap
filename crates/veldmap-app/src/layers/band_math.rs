@@ -42,7 +42,7 @@ pub(super) fn scl_cpu_maskable_nodata_class(asset: &RasterAsset) -> Option<u16> 
 
 /// Curated EO scene recipe presets driving default formulas, stretch ranges,
 /// colormaps, and display titles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum BandMathPreset {
     TrueColor,
     Ndvi,

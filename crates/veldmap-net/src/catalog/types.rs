@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use thiserror::Error;
+use veldmap_core::clock::UtcDate;
 use veldmap_core::sync::CancelToken;
 
 use crate::stac::{StacError, StacItem};
@@ -152,6 +153,54 @@ impl YearMonth {
             self.days_in_month() as i64,
         );
         (days + 1) * 86_400 - 1
+    }
+
+    /// Construct a [`YearMonth`] from a [`UtcDate`].
+    pub const fn from_utc_date(date: UtcDate) -> Option<Self> {
+        Self::new(date.year(), date.month())
+    }
+
+    /// Return the immediately preceding calendar month, or `None` before
+    /// `1970-01`.
+    pub const fn prev_month(self) -> Option<Self> {
+        if self.month > 1 {
+            Self::new(self.year, self.month - 1)
+        } else {
+            Self::new(self.year - 1, 12)
+        }
+    }
+
+    /// Return the immediately following calendar month, or `None` after
+    /// `9999-12`.
+    pub const fn next_month(self) -> Option<Self> {
+        if self.month < 12 {
+            Self::new(self.year, self.month + 1)
+        } else {
+            Self::new(self.year + 1, 1)
+        }
+    }
+
+    /// Enumerate all calendar months intersecting the inclusive date window
+    /// `[start, end]` in ascending chronological order (clamped to at most 24
+    /// months).
+    pub fn months_covering(start: UtcDate, end: UtcDate) -> Vec<Self> {
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let (Some(mut cur), Some(last)) = (Self::from_utc_date(lo), Self::from_utc_date(hi)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while cur <= last && out.len() < 24 {
+            out.push(cur);
+            match cur.next_month() {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        out
     }
 }
 
@@ -327,6 +376,19 @@ mod tests {
         );
         assert!(YearMonth::new(2025, 0).is_none());
         assert!(YearMonth::new(2025, 13).is_none());
+
+        let dec2024 = YearMonth::new(2024, 12).expect("2024-12");
+        let jan2025 = YearMonth::new(2025, 1).expect("2025-01");
+        assert_eq!(dec2024.next_month(), Some(jan2025));
+        assert_eq!(jan2025.prev_month(), Some(dec2024));
+        assert_eq!(jan1970.prev_month(), None);
+
+        let start = UtcDate::new(2024, 12, 25).expect("date");
+        let end = UtcDate::new(2025, 2, 3).expect("date");
+        assert_eq!(
+            YearMonth::months_covering(start, end),
+            vec![dec2024, jan2025, YearMonth::new(2025, 2).expect("2025-02"),]
+        );
     }
 
     #[test]

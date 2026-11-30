@@ -1112,3 +1112,138 @@ fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighti
         "CosLat must scale by per-geocell angular pixel area across 50°N transition (~150 m), got {coslat_mean} m"
     );
 }
+
+#[test]
+fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_scene_provenance_csv()
+ {
+    use crate::layers::{
+        BandMathPreset, CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance,
+    };
+    use veldmap_core::clock::{SceneClock, UtcDate};
+
+    let mut h = TestHarness::new("catalog_mosaic_analytics", 2 * 1024 * 1024);
+
+    // Scene 1 (underneath): clear, NDVI = +0.5 everywhere.
+    let s1_nir = h.tmp_dir.join("cm_s1_nir.tif");
+    let s1_red = h.tmp_dir.join("cm_s1_red.tif");
+    write_tiled_f32_geotiff(&s1_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("s1_nir");
+    write_tiled_f32_geotiff(&s1_red, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("s1_red");
+
+    // Scene 2 (on top): left half (x < 8) SCL=9 cloud, right half (x >= 8) SCL=4 clear, NDVI = -0.5.
+    let s2_nir = h.tmp_dir.join("cm_s2_nir.tif");
+    let s2_red = h.tmp_dir.join("cm_s2_red.tif");
+    let s2_scl = h.tmp_dir.join("cm_s2_scl.tif");
+    write_tiled_f32_geotiff(&s2_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("s2_nir");
+    write_tiled_f32_geotiff(&s2_red, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("s2_red");
+    write_tiled_scl_u8_geotiff(&s2_scl, 16, 16, 16, 10.0, |x, _| if x < 8 { 9 } else { 4 })
+        .expect("s2_scl");
+
+    let clock = SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date"));
+    let (cm_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 Composite NDVI".to_owned(),
+                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+                scl_mask_enabled: true,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open catalog mosaic");
+
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        cm_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2A_37TCN_20250710".to_owned(),
+            acquisition_utc: Some("2025-07-10T10:15:00Z".to_owned()),
+            date_label: "2025-07-10".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(3.0),
+        },
+        &[("NIR", &s1_nir), ("Red", &s1_red)],
+        None,
+    );
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        cm_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2B_37TCN_20250715".to_owned(),
+            acquisition_utc: Some("2025-07-15T10:20:30Z".to_owned()),
+            date_label: "2025-07-15".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(50.0),
+        },
+        &[("NIR", &s2_nir), ("Red", &s2_red)],
+        Some(&s2_scl),
+    );
+
+    let target = h
+        .overlays
+        .snapshot_analytics_target(cm_id)
+        .expect("snapshot catalog mosaic analytics");
+    let frame = utm37_frame(16, 16, 10.0);
+    let cancel = CancelToken::new();
+
+    // 1. 1D pixel series on left half (cloud-masked on Scene 2 -> falls through to Scene 1).
+    let (lat_l, lon_l) = frame.geodetic(0.25, 0.5);
+    let px_res = run_pixel_series_job(
+        &target,
+        GeoPoint::new(lat_l, lon_l),
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("catalog mosaic pixel series");
+    assert_eq!(px_res.points.len(), 1);
+    let pt = &px_res.points[0];
+    assert_eq!(pt.status, EpochRowStatus::Ok);
+    assert!((pt.value.expect("ndvi") - 0.5).abs() < 1e-4);
+    assert_eq!(pt.scene_id.as_deref(), Some("S2A_37TCN_20250710"));
+    assert_eq!(pt.timestamp_utc, "2025-07-10T10:15:00Z");
+    let px_csv = export_pixel_series_csv(&px_res);
+    assert!(
+        px_csv.contains("S2A_37TCN_20250710") && px_csv.contains("2025-07-10T10:15:00Z"),
+        "pixel CSV must include winning scene_id and UTC timestamp: {px_csv}"
+    );
+
+    // 2. Zonal AOI spanning equal columns on left half (x in 4..8 -> +0.5) and right half
+    //    (x in 8..12 -> -0.5): cloud holes filled by Scene 1 => 0 masked px, mean == 0.0!
+    let col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Composite Parcel".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: rect_ring_on_frame(&frame, 16, 16, 4.0, 4.0, 12.0, 12.0),
+                holes: Vec::new(),
+            }),
+        )],
+    };
+    let zonal = run_zonal_series_job(
+        &target,
+        "composite_aoi",
+        &col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("catalog mosaic zonal");
+    assert_eq!(zonal.rows.len(), 1);
+    let row = &zonal.rows[0];
+    assert_eq!(row.status, EpochRowStatus::Ok);
+    assert_eq!(row.stats.valid_px, 64);
+    assert_eq!(row.stats.scl_masked_px, 0);
+    assert!(
+        row.stats.mean.expect("mean").abs() < 1e-4,
+        "equal +0.5 and -0.5 halves must average to 0.0, got {:?}",
+        row.stats.mean
+    );
+    let scene_ids = row.scene_id.as_deref().expect("contributing scene ids");
+    assert!(
+        scene_ids.contains("S2A_37TCN_20250710") && scene_ids.contains("S2B_37TCN_20250715"),
+        "zonal row must record both contributing scenes, got {scene_ids}"
+    );
+    let zonal_csv = export_zonal_series_csv(&zonal);
+    assert!(zonal_csv.contains("S2A_37TCN_20250710"));
+}

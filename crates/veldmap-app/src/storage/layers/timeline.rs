@@ -122,6 +122,9 @@ pub(crate) enum SavedTimelineCompareMode {
         ref_idx: usize,
         blend_t: f32,
     },
+    EpochSwipe {
+        ref_idx: usize,
+    },
 }
 
 impl From<TimelineCompareMode> for SavedTimelineCompareMode {
@@ -132,6 +135,7 @@ impl From<TimelineCompareMode> for SavedTimelineCompareMode {
             TimelineCompareMode::CrossFade { ref_idx, blend_t } => {
                 Self::CrossFade { ref_idx, blend_t }
             }
+            TimelineCompareMode::EpochSwipe { ref_idx } => Self::EpochSwipe { ref_idx },
         }
     }
 }
@@ -145,6 +149,7 @@ impl From<SavedTimelineCompareMode> for TimelineCompareMode {
                 ref_idx,
                 blend_t: clamp_unit_ratio(blend_t),
             },
+            SavedTimelineCompareMode::EpochSwipe { ref_idx } => Self::EpochSwipe { ref_idx },
         }
     }
 }
@@ -358,6 +363,14 @@ impl SavedTimelineEntry {
                             ref_idx: r,
                             blend_t: clamp_unit_ratio(blend_t),
                         }
+                    }
+                }
+                SavedTimelineCompareMode::EpochSwipe { ref_idx } => {
+                    let r = remap(ref_idx);
+                    if r == self.active_idx {
+                        SavedTimelineCompareMode::Single
+                    } else {
+                        SavedTimelineCompareMode::EpochSwipe { ref_idx: r }
                     }
                 }
             }

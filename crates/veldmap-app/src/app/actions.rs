@@ -71,7 +71,39 @@ impl VeldmapApp {
                             TimelineEdit::SetActiveEpoch(_) | TimelineEdit::StepEpoch(_)
                         )
                     );
+                    let timeline_compare_edit = match edit {
+                        OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)) => Some(mode),
+                        _ => None,
+                    };
+                    let catalog_compare_edit = match edit {
+                        OverlayEdit::CatalogMosaic(
+                            crate::layers::CatalogMosaicEdit::SetCompareMode(mode),
+                        ) => Some(mode),
+                        _ => None,
+                    };
                     let changed = self.scene.edit_overlay(id, edit);
+                    if let Some(mode) = timeline_compare_edit {
+                        if matches!(mode, crate::layers::TimelineCompareMode::EpochSwipe { .. }) {
+                            if changed {
+                                self.activate_intra_layer_swipe(id);
+                                needs_repaint = true;
+                            }
+                        } else if self.swipe.intra_layer_id() == Some(id) {
+                            self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                            needs_repaint = true;
+                        }
+                    }
+                    if let Some(mode) = catalog_compare_edit {
+                        if matches!(mode, crate::layers::CatalogMosaicCompareMode::EpochSwipe) {
+                            if changed {
+                                self.activate_intra_layer_swipe(id);
+                                needs_repaint = true;
+                            }
+                        } else if self.swipe.intra_layer_id() == Some(id) {
+                            self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                            needs_repaint = true;
+                        }
+                    }
                     if changed && is_timeline_scrub && self.scene.sync_clock_from_timeline(id) {
                         let iso = self.scene.scene_clock().active_date_iso();
                         let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
@@ -367,6 +399,25 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
+                StacUiAction::OpenLiveSentinel2Mosaic => {
+                    match self
+                        .scene
+                        .open_catalog_mosaic(crate::layers::CatalogMosaicOpenRequest::default())
+                    {
+                        Ok(_) => {
+                            self.scene.mutate_stac(StacSession::clear_error);
+                            self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.set_status_notice(
+                                "Added Sentinel-2 L2A Live Mosaic. Zoom in to stream 10 m scenes."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            self.scene.mutate_stac(|s| s.set_error(err));
+                        }
+                    }
+                    needs_repaint = true;
+                }
                 StacUiAction::OpenStacSettings => {
                     self.open_settings_tab(SettingsTab::StacCloud);
                     needs_repaint = true;
@@ -632,6 +683,29 @@ impl VeldmapApp {
                 ClockBarAction::SetMode(mode) => {
                     needs_repaint |= self.scene.set_scene_clock_mode(mode);
                 }
+                ClockBarAction::ToggleCompare => {
+                    if self.scene.scene_clock().comparison().is_some() {
+                        needs_repaint |= self.scene.clear_scene_clock_comparison();
+                        if let Some(swipe_id) = self.swipe.intra_layer_id() {
+                            let is_catalog_mosaic =
+                                self.scene.overlays().layer_summaries_arc().iter().any(|s| {
+                                    s.id == swipe_id
+                                        && matches!(
+                                            s.kind,
+                                            crate::layers::LayerSummaryKind::CatalogMosaic(_)
+                                        )
+                                });
+                            if is_catalog_mosaic {
+                                self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                                needs_repaint = true;
+                            }
+                        }
+                    } else {
+                        let date_b = self.scene.scene_clock().active_date();
+                        let date_a = date_b.add_days(-30);
+                        needs_repaint |= self.scene.pin_scene_clock_comparison(date_a, date_b);
+                    }
+                }
                 ClockBarAction::SetAutoStreamPaused(paused) => {
                     match self.scene.set_scene_clock_paused(paused) {
                         Ok(changed) => {
@@ -801,17 +875,17 @@ impl VeldmapApp {
                         })
                         .max(1.0);
                     let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
-                    let excluded = if self.swipe.is_active()
+                    let swipe_filter = if self.swipe.is_active()
                         && let Some(rect) = self.viewport.viewport_rect()
                     {
                         let vp = super::viewport_pixels(ctx, rect);
                         let cursor_x_px = screen_pos.x * ppp - vp.left_px as f32;
-                        self.swipe
-                            .excluded_layer_for_cursor(cursor_x_px, vp.width_px)
+                        self.swipe.cursor_filter(cursor_x_px, vp.width_px)
                     } else {
                         None
                     };
-                    self.scene.start_click_inspect(clicked_pt, tol_m, excluded);
+                    self.scene
+                        .start_click_inspect(clicked_pt, tol_m, swipe_filter);
                     return true;
                 }
                 match self.panels.analytics.mode {

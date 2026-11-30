@@ -4,6 +4,7 @@
 use crate::render::{
     DrawBandEpoch, DrawOverlayContent, DrawOverlayLayer, DrawScratchBand,
     DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer,
+    DrawTemporalEpochSwipeLayer,
 };
 
 use super::super::band_math::BandMathStyle;
@@ -355,7 +356,10 @@ fn finish_timeline_cross_fade<'layers>(
                 content: DrawOverlayContent::TemporalCrossFade(Box::new(
                     DrawTemporalCrossFadeLayer {
                         blend_t,
-                        source: DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b },
+                        source: DrawTemporalCrossFadeSource::DirectDisplay {
+                            epoch_a: vec![epoch_a],
+                            epoch_b: vec![epoch_b],
+                        },
                     },
                 )),
             })
@@ -432,6 +436,40 @@ pub(super) fn finish_timeline_layer<'layers>(
                 blend_t,
                 ctx,
             )
+        }
+        (TimelineCompareMode::EpochSwipe { .. }, Some((ref_content, ref_plan))) => {
+            let draw_a = finish_single_epoch_draw(
+                layer_id,
+                opacity,
+                ref_content,
+                single_style,
+                bm_style,
+                ref_plan,
+                ctx,
+            );
+            let draw_b = finish_single_epoch_draw(
+                layer_id,
+                opacity,
+                active_content,
+                single_style,
+                bm_style,
+                active_plan,
+                ctx,
+            );
+            match (draw_a, draw_b) {
+                (Some(a), Some(b)) => Some(DrawOverlayLayer {
+                    layer_id,
+                    opacity,
+                    content: DrawOverlayContent::TemporalEpochSwipe(Box::new(
+                        DrawTemporalEpochSwipeLayer {
+                            epoch_a: a.content,
+                            epoch_b: b.content,
+                        },
+                    )),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
         }
         _ => finish_single_epoch_draw(
             layer_id,

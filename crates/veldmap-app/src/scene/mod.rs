@@ -182,7 +182,7 @@ impl SceneState {
         let analytics = AnalyticsController::new(Arc::clone(&wakeup), decode_shutdown.clone());
         let geotiff_export =
             GeoTiffExportController::new(Arc::clone(&wakeup), decode_shutdown.clone());
-        let overlays = OverlayManager::new(OverlayManagerDeps {
+        let mut overlays = OverlayManager::new(OverlayManagerDeps {
             budget: *budget,
             disk_cache,
             net: net.clone(),
@@ -204,6 +204,9 @@ impl SceneState {
                 EarthSearchCatalogConfig::default(),
                 catalog_cache_store.clone(),
             )));
+        if let Some(ref provider) = catalog_provider {
+            overlays.attach_catalog_provider(Arc::clone(provider));
+        }
 
         let scene_clock = SceneClock::from_iso_date(basemap_config.gibs_date).unwrap_or_default();
         let vram_budget =
@@ -301,13 +304,15 @@ impl SceneState {
                 .map_err(|err| format!("Failed to initialize network context: {err}"))?;
             let net = Arc::new(ctx);
             self.net = Some(Arc::clone(&net));
-            self.catalog_provider = Some(Arc::new(EarthSearchCatalogProvider::new(
+            let provider: Arc<dyn CatalogProvider> = Arc::new(EarthSearchCatalogProvider::new(
                 Some(StacClient::new(Arc::clone(&net))),
                 EarthSearchCatalogConfig::default(),
                 self.catalog_cache_store.clone(),
-            )));
+            ));
+            self.catalog_provider = Some(Arc::clone(&provider));
             basemap_outcome = Some(self.basemap.attach_net(Arc::clone(&net)));
             self.overlays.attach_net(Arc::clone(&net));
+            self.overlays.attach_catalog_provider(provider);
             self.stac.attach_net(net);
         } else if let Some(net) = &self.net {
             net.set_offline(false);
@@ -399,22 +404,65 @@ impl SceneState {
             self.purge_stale_polar_caches();
         }
         let timelines_changed = self.overlays.sync_timelines_to_scene_date(date);
-        if basemap_outcome.changed || timelines_changed {
+        let mosaics_changed = self.overlays.sync_mosaics_to_scene_clock(self.scene_clock);
+        if basemap_outcome.changed || timelines_changed || mosaics_changed {
             self.mark_topology_changed();
         } else if clock_changed {
             self.mark_dirty();
         }
-        clock_changed || basemap_outcome.changed || timelines_changed
+        clock_changed || basemap_outcome.changed || timelines_changed || mosaics_changed
     }
 
     /// Update the global [`SceneClock`] temporal provenance mode (`SinglePass`
-    /// vs `CloudFreeComposite`).
+    /// vs `CloudFreeComposite`) and notify live `CatalogTemporalMosaic` layers.
     pub(crate) fn set_scene_clock_mode(&mut self, mode: SceneTemporalMode) -> bool {
         let changed = self.scene_clock.set_mode(mode);
-        if changed {
+        let mosaics_changed = self.overlays.sync_mosaics_to_scene_clock(self.scene_clock);
+        if mosaics_changed {
+            self.mark_topology_changed();
+        } else if changed {
             self.mark_dirty();
         }
-        changed
+        changed || mosaics_changed
+    }
+
+    /// Pin an `Epoch A <-> Epoch B` comparison on [`SceneClock`] and notify
+    /// live `CatalogTemporalMosaic` layers.
+    pub(crate) fn pin_scene_clock_comparison(&mut self, date_a: UtcDate, date_b: UtcDate) -> bool {
+        let cmp = veldmap_core::clock::SceneEpochComparison::from_dates(date_a, date_b);
+        let changed = self.scene_clock.pin_comparison(cmp);
+        let mosaics_changed = self.overlays.sync_mosaics_to_scene_clock(self.scene_clock);
+        if mosaics_changed {
+            self.mark_topology_changed();
+        } else if changed {
+            self.mark_dirty();
+        }
+        changed || mosaics_changed
+    }
+
+    /// Clear any active [`SceneClock`] comparison and notify live mosaics.
+    pub(crate) fn clear_scene_clock_comparison(&mut self) -> bool {
+        let changed = self.scene_clock.clear_comparison();
+        let mosaics_changed = self.overlays.sync_mosaics_to_scene_clock(self.scene_clock);
+        if mosaics_changed {
+            self.mark_topology_changed();
+        } else if changed {
+            self.mark_dirty();
+        }
+        changed || mosaics_changed
+    }
+
+    /// Open a live Sentinel-2 L2A `CatalogTemporalMosaic` layer synced to the
+    /// active [`SceneClock`].
+    pub(crate) fn open_catalog_mosaic(
+        &mut self,
+        request: crate::layers::CatalogMosaicOpenRequest,
+    ) -> Result<LayerId, String> {
+        let (id, mutation) = self
+            .overlays
+            .open_catalog_mosaic(request, self.scene_clock)?;
+        self.apply_overlay_mutation(mutation);
+        Ok(id)
     }
 
     /// Sync [`SceneClock`] (and dated `NASA GIBS` basemaps / sibling timelines)
@@ -707,16 +755,15 @@ impl SceneState {
     }
 
     /// Update the zoom-invariant CPU cursor readout for `cursor_geo`, cancelling
-    /// any in-flight probe when the cursor leaves the globe, and skipping
-    /// `excluded_layer` when split-screen swipe clips that layer away on the
-    /// cursor's half-plane.
+    /// any in-flight probe when the cursor leaves the globe, and applying
+    /// `swipe_filter` when between-layer or intra-layer swipe clips the view.
     pub(crate) fn update_cursor_readout(
         &self,
         cursor_geo: Option<(f64, f64)>,
-        excluded_layer: Option<LayerId>,
+        swipe_filter: Option<crate::layers::CursorSwipeFilter>,
     ) -> Option<CursorReadout> {
         match cursor_geo {
-            Some((lat, lon)) => self.overlays.query_cursor_readout(lat, lon, excluded_layer),
+            Some((lat, lon)) => self.overlays.query_cursor_readout(lat, lon, swipe_filter),
             None => {
                 self.overlays.cancel_cursor_readout();
                 None
@@ -821,9 +868,9 @@ impl SceneState {
         &mut self,
         pt: veldmap_core::geo::GeoPoint,
         tolerance_m: f64,
-        excluded_layer: Option<LayerId>,
+        swipe_filter: Option<crate::layers::CursorSwipeFilter>,
     ) {
-        self.overlays.start_click_inspect(pt, excluded_layer);
+        self.overlays.start_click_inspect(pt, swipe_filter);
         self.inspect_vectors = self.vectors.inspect_at(pt, tolerance_m);
     }
 

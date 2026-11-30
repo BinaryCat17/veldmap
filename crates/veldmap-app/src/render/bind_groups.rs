@@ -16,7 +16,7 @@ type CachedMrtBindGroupEntry = ([Weak<GpuTile>; 4], wgpu::BindGroup, u64);
 
 /// Soft ceiling on combinatorial live 4-band MRT bind-group tuples pruned on
 /// frame start (strictly keeping entries touched during the active frame).
-const MAX_MRT_BIND_GROUPS: usize = 512;
+const MAX_MRT_BIND_GROUPS: usize = 2048;
 
 fn entry_matches(
     entry: &CachedBindGroupEntry,

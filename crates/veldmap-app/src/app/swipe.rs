@@ -3,17 +3,41 @@
 //! quadtree or overlay cull lists).
 
 use crate::clamp_unit_ratio;
-use crate::layers::{LayerId, LayerListEntry};
+use crate::layers::{CursorEpochSide, CursorSwipeFilter, LayerId, LayerListEntry};
 use crate::render::{SwipeRenderState, SwipeSide, swipe_excluded_side_at_divider};
 
+/// App-level swipe target mode: either comparing two distinct raster layers
+/// (or a layer against the basemap) or splitting a single dual-epoch layer
+/// (`Epoch A <-> B`) with zero extra VRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppSwipeTarget {
+    BetweenLayers {
+        left_layer: Option<LayerId>,
+        right_layer: Option<LayerId>,
+    },
+    IntraLayerEpochs {
+        layer_id: LayerId,
+        swapped: bool,
+    },
+}
+
+impl Default for AppSwipeTarget {
+    fn default() -> Self {
+        Self::BetweenLayers {
+            left_layer: None,
+            right_layer: None,
+        }
+    }
+}
+
 /// Interactive split-screen swipe curtain state comparing any two loaded raster
-/// layers (or one raster layer against the underlying stack / basemap).
+/// layers (or one raster layer against the underlying stack / basemap) or
+/// comparing `Epoch A <-> B` within a single dual-epoch layer.
 #[derive(Clone, Debug)]
 pub(super) struct SwipeState {
     active: bool,
     split_t: f32,
-    left_layer: Option<LayerId>,
-    right_layer: Option<LayerId>,
+    target: AppSwipeTarget,
 }
 
 impl Default for SwipeState {
@@ -21,8 +45,7 @@ impl Default for SwipeState {
         Self {
             active: false,
             split_t: 0.5,
-            left_layer: None,
-            right_layer: None,
+            target: AppSwipeTarget::default(),
         }
     }
 }
@@ -36,12 +59,29 @@ impl SwipeState {
         self.split_t
     }
 
+    pub(super) const fn target(&self) -> AppSwipeTarget {
+        self.target
+    }
+
     pub(super) const fn left_layer(&self) -> Option<LayerId> {
-        self.left_layer
+        match self.target {
+            AppSwipeTarget::BetweenLayers { left_layer, .. } => left_layer,
+            AppSwipeTarget::IntraLayerEpochs { .. } => None,
+        }
     }
 
     pub(super) const fn right_layer(&self) -> Option<LayerId> {
-        self.right_layer
+        match self.target {
+            AppSwipeTarget::BetweenLayers { right_layer, .. } => right_layer,
+            AppSwipeTarget::IntraLayerEpochs { .. } => None,
+        }
+    }
+
+    pub(super) const fn intra_layer_id(&self) -> Option<LayerId> {
+        match self.target {
+            AppSwipeTarget::IntraLayerEpochs { layer_id, .. } if self.active => Some(layer_id),
+            _ => None,
+        }
     }
 
     pub(super) fn set_split_t(&mut self, t: f32) -> bool {
@@ -54,29 +94,68 @@ impl SwipeState {
     }
 
     pub(super) fn set_left_layer(&mut self, id: Option<LayerId>) -> bool {
-        if self.left_layer == id {
-            return false;
+        match &mut self.target {
+            AppSwipeTarget::BetweenLayers { left_layer, .. } => {
+                if *left_layer == id {
+                    return false;
+                }
+                *left_layer = id;
+                true
+            }
+            AppSwipeTarget::IntraLayerEpochs { .. } => {
+                self.target = AppSwipeTarget::BetweenLayers {
+                    left_layer: id,
+                    right_layer: None,
+                };
+                true
+            }
         }
-        self.left_layer = id;
-        true
     }
 
     pub(super) fn set_right_layer(&mut self, id: Option<LayerId>) -> bool {
-        if self.right_layer == id {
-            return false;
+        match &mut self.target {
+            AppSwipeTarget::BetweenLayers { right_layer, .. } => {
+                if *right_layer == id {
+                    return false;
+                }
+                *right_layer = id;
+                true
+            }
+            AppSwipeTarget::IntraLayerEpochs { .. } => {
+                self.target = AppSwipeTarget::BetweenLayers {
+                    left_layer: None,
+                    right_layer: id,
+                };
+                true
+            }
         }
-        self.right_layer = id;
-        true
     }
 
     pub(super) fn swap_sides(&mut self) {
-        std::mem::swap(&mut self.left_layer, &mut self.right_layer);
+        match &mut self.target {
+            AppSwipeTarget::BetweenLayers {
+                left_layer,
+                right_layer,
+            } => std::mem::swap(left_layer, right_layer),
+            AppSwipeTarget::IntraLayerEpochs { swapped, .. } => {
+                *swapped = !*swapped;
+            }
+        }
     }
 
     pub(super) fn activate(&mut self, layers: &[LayerListEntry]) {
         self.active = true;
+        if matches!(self.target, AppSwipeTarget::IntraLayerEpochs { .. }) {
+            self.target = AppSwipeTarget::default();
+        }
         self.reconcile_layers(layers);
-        if self.left_layer.is_none() && self.right_layer.is_none() {
+        if let AppSwipeTarget::BetweenLayers {
+            left_layer,
+            right_layer,
+        } = &mut self.target
+            && left_layer.is_none()
+            && right_layer.is_none()
+        {
             // Auto-select top two visible layers (or top two layers, or top
             // layer vs basemap when only one raster is loaded).
             let mut visible_top: Vec<LayerId> = layers
@@ -88,8 +167,26 @@ impl SwipeState {
             if visible_top.is_empty() {
                 visible_top = layers.iter().rev().map(|l| l.id).collect();
             }
-            self.left_layer = visible_top.first().copied();
-            self.right_layer = visible_top.get(1).copied();
+            *left_layer = visible_top.first().copied();
+            *right_layer = visible_top.get(1).copied();
+        }
+    }
+
+    /// Activate zero-extra-VRAM intra-layer `Epoch A <-> B` swipe on `layer_id`.
+    pub(super) fn activate_intra_layer(&mut self, layer_id: LayerId) {
+        let already_same = matches!(
+            self.target,
+            AppSwipeTarget::IntraLayerEpochs {
+                layer_id: existing,
+                ..
+            } if existing == layer_id
+        );
+        self.active = true;
+        if !already_same {
+            self.target = AppSwipeTarget::IntraLayerEpochs {
+                layer_id,
+                swapped: false,
+            };
         }
     }
 
@@ -105,15 +202,16 @@ impl SwipeState {
     ) {
         self.active = true;
         self.split_t = clamp_unit_ratio(split_t);
-        self.left_layer = left_layer;
-        self.right_layer = right_layer;
+        self.target = AppSwipeTarget::BetweenLayers {
+            left_layer,
+            right_layer,
+        };
     }
 
     pub(super) fn reset(&mut self) {
         self.active = false;
         self.split_t = 0.5;
-        self.left_layer = None;
-        self.right_layer = None;
+        self.target = AppSwipeTarget::default();
     }
 
     /// Reconcile selected layer IDs against the currently loaded raster stack,
@@ -121,52 +219,107 @@ impl SwipeState {
     /// remain or if removing selected layer(s) leaves both sides unselected.
     /// Returns `true` when active swipe state changed.
     pub(super) fn reconcile_layers(&mut self, layers: &[LayerListEntry]) -> bool {
-        let mut removed_any = false;
-        if let Some(id) = self.left_layer
-            && !layers.iter().any(|l| l.id == id)
-        {
-            self.left_layer = None;
-            removed_any = true;
+        match &mut self.target {
+            AppSwipeTarget::BetweenLayers {
+                left_layer,
+                right_layer,
+            } => {
+                let mut removed_any = false;
+                if let Some(id) = *left_layer
+                    && !layers.iter().any(|l| l.id == id)
+                {
+                    *left_layer = None;
+                    removed_any = true;
+                }
+                if let Some(id) = *right_layer
+                    && !layers.iter().any(|l| l.id == id)
+                {
+                    *right_layer = None;
+                    removed_any = true;
+                }
+                if self.active
+                    && (layers.is_empty()
+                        || (removed_any && left_layer.is_none() && right_layer.is_none()))
+                {
+                    self.active = false;
+                    return true;
+                }
+                removed_any
+            }
+            AppSwipeTarget::IntraLayerEpochs { layer_id, .. } => {
+                if !layers.iter().any(|l| l.id == *layer_id) {
+                    self.active = false;
+                    self.target = AppSwipeTarget::default();
+                    return true;
+                }
+                false
+            }
         }
-        if let Some(id) = self.right_layer
-            && !layers.iter().any(|l| l.id == id)
-        {
-            self.right_layer = None;
-            removed_any = true;
-        }
-        if self.active
-            && (layers.is_empty()
-                || (removed_any && self.left_layer.is_none() && self.right_layer.is_none()))
-        {
-            self.active = false;
-            return true;
-        }
-        removed_any
     }
 
-    /// Return the layer ID clipped away by the active swipe curtain at
-    /// viewport-local physical pixel X coordinate `cursor_x_px`, delegating to
-    /// [`swipe_excluded_side_at_divider`] so cursor probing matches
-    /// `ResolvedSwipe::scissor_for_layer` identically (including `split_x == 0`,
-    /// `split_x >= width_px`, and same-layer full-viewport collapse).
+    /// Return the cursor/inspect swipe filter for viewport-local physical pixel
+    /// X coordinate `cursor_x_px`, handling both between-layer clipping and
+    /// intra-layer `Epoch A <-> B` side selection (respecting `swapped`).
+    pub(super) fn cursor_filter(
+        &self,
+        cursor_x_px: f32,
+        width_px: u32,
+    ) -> Option<CursorSwipeFilter> {
+        let state = self.to_render_state()?;
+        let excluded_side = swipe_excluded_side_at_divider(&state, cursor_x_px, width_px)?;
+        match self.target {
+            AppSwipeTarget::BetweenLayers {
+                left_layer,
+                right_layer,
+            } => {
+                let excluded = match excluded_side {
+                    SwipeSide::Left => left_layer,
+                    SwipeSide::Right => right_layer,
+                }?;
+                Some(CursorSwipeFilter::ExcludeLayer(excluded))
+            }
+            AppSwipeTarget::IntraLayerEpochs { layer_id, swapped } => {
+                // `excluded_side == Right` means cursor is on the LEFT half:
+                // normal shows Epoch A on left, swapped shows Epoch B on left.
+                // `excluded_side == Left` means cursor is on the RIGHT half:
+                // normal shows Epoch B on right, swapped shows Epoch A on right.
+                let side = match (excluded_side, swapped) {
+                    (SwipeSide::Right, false) | (SwipeSide::Left, true) => CursorEpochSide::EpochA,
+                    (SwipeSide::Left, false) | (SwipeSide::Right, true) => CursorEpochSide::EpochB,
+                };
+                Some(CursorSwipeFilter::IntraLayerEpoch { layer_id, side })
+            }
+        }
+    }
+
+    /// Return the layer ID clipped away by the active between-layers swipe
+    /// curtain at viewport-local physical pixel X coordinate `cursor_x_px`.
+    #[cfg(test)]
     pub(super) fn excluded_layer_for_cursor(
         &self,
         cursor_x_px: f32,
         width_px: u32,
     ) -> Option<LayerId> {
-        let state = self.to_render_state()?;
-        match swipe_excluded_side_at_divider(&state, cursor_x_px, width_px)? {
-            SwipeSide::Left => self.left_layer,
-            SwipeSide::Right => self.right_layer,
+        match self.cursor_filter(cursor_x_px, width_px)? {
+            CursorSwipeFilter::ExcludeLayer(id) => Some(id),
+            CursorSwipeFilter::IntraLayerEpoch { .. } => None,
         }
     }
 
     /// Produce the renderer-facing [`SwipeRenderState`] when Swipe is active.
     pub(super) fn to_render_state(&self) -> Option<SwipeRenderState> {
-        self.active.then(|| SwipeRenderState {
-            split_t: self.split_t,
-            left_layer: self.left_layer.map(LayerId::raw),
-            right_layer: self.right_layer.map(LayerId::raw),
+        self.active.then(|| match self.target {
+            AppSwipeTarget::BetweenLayers {
+                left_layer,
+                right_layer,
+            } => SwipeRenderState::between_layers(
+                self.split_t,
+                left_layer.map(LayerId::raw),
+                right_layer.map(LayerId::raw),
+            ),
+            AppSwipeTarget::IntraLayerEpochs { layer_id, swapped } => {
+                SwipeRenderState::intra_layer_epochs(self.split_t, layer_id.raw(), swapped)
+            }
         })
     }
 }

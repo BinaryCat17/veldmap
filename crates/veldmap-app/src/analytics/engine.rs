@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use veldmap_core::geo::{
     Frame, FrameExportGeoref, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, polygon_area_m2,
-    resolve_feature_ids,
+    resolve_feature_ids, wgs84_to_mgrs_tile,
 };
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::sample_terrain_from_3x3;
@@ -29,12 +29,12 @@ use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RegionChunkPlan
 use crate::colormap::sentinel2_scl_class_name;
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
-    AnalyticsTargetKind, BandInputSpec, BandWindowReader, DemMosaicTarget, EvalLayerTarget,
-    EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES, PreparedScalarEvaluator, ProjectedPolygonMask,
-    ScalarEvalSpec, SclMaskConfig, collection_geocells, eval_scalar_from_samples,
-    gather_3x3_window, open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval,
-    partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
-    safe_remote_batch_cap_bytes,
+    AnalyticsTargetKind, BandInputSpec, BandWindowReader, CatalogMosaicEvalScene, DemMosaicTarget,
+    EvalLayerTarget, EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES, PreparedScalarEvaluator,
+    ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig, collection_geocells,
+    eval_scalar_from_samples, gather_3x3_window, open_dem_mosaic_geocell_for_eval,
+    open_timeline_epoch_for_eval, partition_ref_batches, prefetch_band_batch_with_retry,
+    read_region_chunk_with_retry, safe_remote_batch_cap_bytes,
 };
 
 use super::csv::normalize_iso8601_utc;
@@ -254,6 +254,7 @@ pub(crate) fn run_pixel_series_job(
                 epoch_index: 0,
                 date_label: "Current".to_owned(),
                 timestamp_utc: String::new(),
+                scene_id: None,
                 status,
                 value,
                 scl_class,
@@ -331,6 +332,7 @@ pub(crate) fn run_pixel_series_job(
                     epoch_index: 0,
                     date_label: coord.short_label(),
                     timestamp_utc: String::new(),
+                    scene_id: None,
                     status,
                     value,
                     scl_class: None,
@@ -403,6 +405,7 @@ pub(crate) fn run_pixel_series_job(
                             epoch_index: ep.epoch_idx,
                             date_label: ep.date_label.clone(),
                             timestamp_utc,
+                            scene_id: Some(ep.label.clone()),
                             status: EpochRowStatus::Failed,
                             value: None,
                             scl_class: None,
@@ -439,6 +442,7 @@ pub(crate) fn run_pixel_series_job(
                             epoch_index: ep.epoch_idx,
                             date_label: ep.date_label.clone(),
                             timestamp_utc,
+                            scene_id: Some(ep.label.clone()),
                             status,
                             value,
                             scl_class,
@@ -457,6 +461,7 @@ pub(crate) fn run_pixel_series_job(
                             epoch_index: ep.epoch_idx,
                             date_label: ep.date_label.clone(),
                             timestamp_utc,
+                            scene_id: Some(ep.label.clone()),
                             status: EpochRowStatus::Failed,
                             value: None,
                             scl_class: None,
@@ -480,7 +485,150 @@ pub(crate) fn run_pixel_series_job(
                 points,
             })
         }
+        AnalyticsTargetKind::CatalogMosaic(mosaic) => {
+            if metric == AnalyticsMetric::SlopeDeg {
+                return Err(
+                    "Slope (°) metric requires a single-band DEM/raster or global DEM mosaic layer"
+                        .to_owned(),
+                );
+            }
+            let total_epochs = if mosaic.scenes_a.is_empty() { 1 } else { 2 };
+            let mut points = Vec::with_capacity(total_epochs);
+            let mut epoch_idx = 0usize;
+            if !mosaic.scenes_a.is_empty() {
+                let fallback_label = mosaic.epoch_a_label.as_deref().unwrap_or("Epoch A");
+                on_progress(AnalyticsProgress {
+                    completed_epochs: 0,
+                    total_epochs,
+                    completed_chunks: 0,
+                    total_chunks: 1,
+                    current_label: fallback_label.to_owned(),
+                });
+                points.push(eval_catalog_mosaic_pixel_stack(
+                    target,
+                    &mosaic.scenes_a,
+                    epoch_idx,
+                    fallback_label,
+                    point,
+                    metric,
+                    &ctx,
+                )?);
+                epoch_idx += 1;
+            }
+            on_progress(AnalyticsProgress {
+                completed_epochs: epoch_idx,
+                total_epochs,
+                completed_chunks: 0,
+                total_chunks: 1,
+                current_label: mosaic.epoch_b_label.clone(),
+            });
+            points.push(eval_catalog_mosaic_pixel_stack(
+                target,
+                &mosaic.scenes_b,
+                epoch_idx,
+                &mosaic.epoch_b_label,
+                point,
+                metric,
+                &ctx,
+            )?);
+            let first_spec = &mosaic.scenes_b[0].spec;
+            Ok(PixelSeriesResult {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                formula_or_band: mosaic.formula_label.clone(),
+                unit: first_spec.output_units(),
+                crs: first_spec.crs_label(),
+                scl_mask_bits: first_spec.scl_mask_bits_if_enabled(),
+                lat_deg: point.lat,
+                lon_deg: point.lon,
+                points,
+            })
+        }
     }
+}
+
+/// Evaluate a topmost-first stack of [`CatalogMosaicEvalScene`]s at `point`,
+/// falling through `SCL`-masked / nodata pixels just like GPU fragment
+/// `discard;` and returning the exact winning `scene_id` and UTC acquisition
+/// timestamp.
+fn eval_catalog_mosaic_pixel_stack(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    scenes: &[CatalogMosaicEvalScene],
+    epoch_index: usize,
+    fallback_date_label: &str,
+    point: GeoPoint,
+    metric: AnalyticsMetric,
+    ctx: &DecodeContext<'_>,
+) -> Result<PixelEpochPoint, String> {
+    let mut masked_fallback: Option<PixelEpochPoint> = None;
+    let mut nodata_fallback: Option<PixelEpochPoint> = None;
+
+    for scene in scenes {
+        if ctx.cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        if scene
+            .spec
+            .reference_input()
+            .pixel_at(point.lat, point.lon)
+            .is_none()
+        {
+            continue;
+        }
+        let mut spec = scene.spec.clone();
+        let (outcome, scl_class) =
+            eval_pixel_on_spec(target, &mut spec, point.lat, point.lon, metric, ctx)?;
+        let acq = scene
+            .provenance
+            .acquisition_utc
+            .as_deref()
+            .unwrap_or(&scene.provenance.date_label);
+        let timestamp_utc = normalize_iso8601_utc(acq, &scene.provenance.date_label);
+        let (status, value) = outcome_to_pixel_status(outcome);
+        let pt = PixelEpochPoint {
+            epoch_index,
+            date_label: scene.provenance.date_label.clone(),
+            timestamp_utc,
+            scene_id: Some(scene.provenance.scene_id.clone()),
+            status,
+            value,
+            scl_class,
+            scl_label: scl_class
+                .and_then(sentinel2_scl_class_name)
+                .map(str::to_owned),
+            cloud_cover: scene.provenance.cloud_cover,
+            error: None,
+        };
+        match outcome {
+            EvalPixelOutcome::Value(_) => return Ok(pt),
+            EvalPixelOutcome::SclMasked(_) => {
+                if masked_fallback.is_none() {
+                    masked_fallback = Some(pt);
+                }
+            }
+            EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => {
+                if nodata_fallback.is_none() {
+                    nodata_fallback = Some(pt);
+                }
+            }
+        }
+    }
+
+    if let Some(pt) = masked_fallback.or(nodata_fallback) {
+        return Ok(pt);
+    }
+    Ok(PixelEpochPoint {
+        epoch_index,
+        date_label: fallback_date_label.to_owned(),
+        timestamp_utc: normalize_iso8601_utc(fallback_date_label, fallback_date_label),
+        scene_id: None,
+        status: EpochRowStatus::Nodata,
+        value: None,
+        scl_class: None,
+        scl_label: None,
+        cloud_cover: None,
+        error: None,
+    })
 }
 
 fn outcome_to_pixel_status(outcome: EvalPixelOutcome) -> (EpochRowStatus, Option<f64>) {
@@ -896,6 +1044,7 @@ fn scan_zonal_epoch(
             meta.epoch_index,
             meta.date_label,
             meta.timestamp_utc,
+            None,
         ));
     }
     if metric == AnalyticsMetric::SlopeDeg {
@@ -928,6 +1077,7 @@ fn scan_zonal_epoch(
             meta.epoch_index,
             meta.date_label,
             meta.timestamp_utc,
+            None,
         ));
     };
     let total_chunks = plans.len().max(1);
@@ -1043,6 +1193,7 @@ fn scan_zonal_epoch(
         meta.epoch_index,
         meta.date_label,
         meta.timestamp_utc,
+        None,
     ))
 }
 
@@ -1091,11 +1242,13 @@ fn finalize_zonal_rows(
     epoch_index: usize,
     date_label: &str,
     timestamp_utc: &str,
+    scene_ids: Option<&[Option<String>]>,
 ) -> Vec<PolygonEpochRow> {
     polygons
         .iter()
         .zip(accumulators)
-        .map(|(poly, acc)| {
+        .enumerate()
+        .map(|(idx, (poly, acc))| {
             let stats = acc.finish();
             let status = if stats.valid_px > 0 {
                 EpochRowStatus::Ok
@@ -1111,6 +1264,7 @@ fn finalize_zonal_rows(
                 epoch_index,
                 date_label: date_label.to_owned(),
                 timestamp_utc: timestamp_utc.to_owned(),
+                scene_id: scene_ids.and_then(|s| s.get(idx).cloned()).flatten(),
                 status,
                 stats,
                 error: None,
@@ -1135,6 +1289,7 @@ fn failed_zonal_rows(
             epoch_index,
             date_label: date_label.to_owned(),
             timestamp_utc: timestamp_utc.to_owned(),
+            scene_id: None,
             status: EpochRowStatus::Failed,
             stats: PolygonZonalStats {
                 area_m2: poly.area_m2,
@@ -1286,7 +1441,7 @@ pub(crate) fn run_zonal_series_job(
                 AnalyticsMetric::SlopeDeg => ("Slope".to_owned(), Some("°".to_owned())),
                 AnalyticsMetric::Default => ("Elevation".to_owned(), Some("m".to_owned())),
             };
-            let rows = finalize_zonal_rows(&polygons, accumulators, 0, "Current", "");
+            let rows = finalize_zonal_rows(&polygons, accumulators, 0, "Current", "", None);
             Ok(ZonalSeriesResult {
                 layer_id: target.layer_id,
                 layer_name: target.layer_name.clone(),
@@ -1442,5 +1597,304 @@ pub(crate) fn run_zonal_series_job(
                 rows: all_rows,
             })
         }
+        AnalyticsTargetKind::CatalogMosaic(mosaic) => {
+            if metric == AnalyticsMetric::SlopeDeg {
+                return Err(
+                    "Slope (°) metric requires a single-band DEM/raster or global DEM mosaic layer"
+                        .to_owned(),
+                );
+            }
+            let total_epochs = if mosaic.scenes_a.is_empty() { 1 } else { 2 };
+            let mut epoch_infos = Vec::with_capacity(total_epochs);
+            let mut all_rows = Vec::with_capacity(total_epochs.saturating_mul(polygons.len()));
+            let mut epoch_idx = 0usize;
+
+            if !mosaic.scenes_a.is_empty() {
+                let fallback_label = mosaic.epoch_a_label.as_deref().unwrap_or("Epoch A");
+                let (info, rows) = scan_zonal_catalog_mosaic_stack(
+                    target,
+                    &mosaic.scenes_a,
+                    &polygons,
+                    weighting,
+                    epoch_idx,
+                    fallback_label,
+                    epoch_idx,
+                    total_epochs,
+                    &ctx,
+                    &mut on_progress,
+                )?;
+                epoch_infos.push(info);
+                all_rows.extend(rows);
+                epoch_idx += 1;
+            }
+            let (info_b, rows_b) = scan_zonal_catalog_mosaic_stack(
+                target,
+                &mosaic.scenes_b,
+                &polygons,
+                weighting,
+                epoch_idx,
+                &mosaic.epoch_b_label,
+                epoch_idx,
+                total_epochs,
+                &ctx,
+                &mut on_progress,
+            )?;
+            epoch_infos.push(info_b);
+            all_rows.extend(rows_b);
+
+            let first_spec = &mosaic.scenes_b[0].spec;
+            Ok(ZonalSeriesResult {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                aoi_name: aoi_name.to_owned(),
+                formula_or_band: mosaic.formula_label.clone(),
+                unit: first_spec.output_units(),
+                crs: first_spec.crs_label(),
+                scl_mask_bits: first_spec.scl_mask_bits_if_enabled(),
+                weighting,
+                polygons,
+                epochs: epoch_infos,
+                rows: all_rows,
+            })
+        }
     }
+}
+
+struct CatalogGridGroup<'a> {
+    mgrs_tile: Option<&'a str>,
+    ref_frame: Arc<Frame>,
+    ref_w: u32,
+    ref_h: u32,
+    scenes: Vec<&'a CatalogMosaicEvalScene>,
+}
+
+/// Evaluate one topmost-first catalog mosaic scene stack across `polygons` with
+/// exact cloud-hole fallback (`CloudFreeComposite`) and zero double-counting
+/// across overlapping MGRS tile seams.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "catalog mosaic zonal scanner bundles target, scene stack, polygons, weighting, epoch indices, and progress callback"
+)]
+fn scan_zonal_catalog_mosaic_stack(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    scenes: &[CatalogMosaicEvalScene],
+    polygons: &[AoiPolygonInfo],
+    weighting: WeightMode,
+    epoch_index: usize,
+    fallback_date_label: &str,
+    completed_epochs: usize,
+    total_epochs: usize,
+    ctx: &DecodeContext<'_>,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), String> {
+    let mut groups: Vec<CatalogGridGroup<'_>> = Vec::new();
+    for scene in scenes {
+        let r = scene.spec.reference_input();
+        let mgrs = scene.provenance.mgrs_tile.as_deref();
+        if let Some(g) = groups.iter_mut().find(|g| {
+            g.ref_w == r.width()
+                && g.ref_h == r.height()
+                && g.ref_frame.as_ref() == r.frame.as_ref()
+                && g.mgrs_tile == mgrs
+        }) {
+            g.scenes.push(scene);
+        } else {
+            groups.push(CatalogGridGroup {
+                mgrs_tile: mgrs,
+                ref_frame: Arc::clone(&r.frame),
+                ref_w: r.width(),
+                ref_h: r.height(),
+                scenes: vec![scene],
+            });
+        }
+    }
+
+    let present_mgrs: std::collections::HashSet<&str> =
+        groups.iter().filter_map(|g| g.mgrs_tile).collect();
+    let multi_group = groups.len() > 1;
+
+    let mut accumulators: Vec<ZonalAccumulator> = polygons
+        .iter()
+        .map(|p| {
+            let seed = ((epoch_index as u64).wrapping_add(1) << 32) ^ (p.polygon_index as u64 + 1);
+            ZonalAccumulator::new(p.area_m2, seed)
+        })
+        .collect();
+    let mut poly_scene_ids: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
+    let mut contributing_dates: Vec<(String, String)> = Vec::new();
+    let mut cumulative_bbox_px = 0u64;
+
+    for (group_idx, group) in groups.iter().enumerate() {
+        if ctx.cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let first_ref = group.scenes[0].spec.reference_input();
+        let Some(PreparedZonalGrid { projected, plans }) =
+            prepare_projected_zonal_grid(first_ref, polygons, &mut cumulative_bbox_px, ctx.cancel)
+                .map_err(|err| match err {
+                    EpochScanError::Cancelled => "cancelled".to_owned(),
+                    EpochScanError::Guardrail(msg) | EpochScanError::EpochFailed(msg) => msg,
+                })?
+        else {
+            continue;
+        };
+
+        let mut evaluators: Vec<PreparedScalarEvaluator> = group
+            .scenes
+            .iter()
+            .map(|s| {
+                PreparedScalarEvaluator::new(
+                    s.spec.clone(),
+                    Arc::clone(&group.ref_frame),
+                    group.ref_w,
+                    group.ref_h,
+                    true,
+                )
+            })
+            .collect();
+        let batch_cap = safe_remote_batch_cap_bytes(first_ref, target.net().as_ref());
+        let max_sec_ratio = evaluators
+            .iter()
+            .map(PreparedScalarEvaluator::max_secondary_area_ratio)
+            .fold(1.0_f64, f64::max);
+        let effective_cap = ((MAX_REF_BATCH_DECODED_BYTES as f64)
+            / (max_sec_ratio * (evaluators.len().max(1) as f64)))
+            .max(65_536.0) as usize;
+        let batches = partition_ref_batches(&plans, batch_cap, effective_cap);
+        let total_chunks = plans.len().max(1);
+        let mut done_chunks = 0usize;
+        let mut scratch: Vec<Option<f64>> = Vec::with_capacity(4);
+
+        for range in batches {
+            if ctx.cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            on_progress(AnalyticsProgress {
+                completed_epochs,
+                total_epochs,
+                completed_chunks: done_chunks,
+                total_chunks,
+                current_label: fallback_date_label.to_owned(),
+            });
+            let mut active_rects = Vec::new();
+            for plan in &plans[range.clone()] {
+                for proj in &projected {
+                    if let Some(inter) = intersect_rects(plan.rect, proj.bounds) {
+                        active_rects.push(inter);
+                    }
+                }
+            }
+            if active_rects.is_empty() {
+                done_chunks += range.len();
+                continue;
+            }
+            for eval in &mut evaluators {
+                eval.update_for_rects(&target.ctx, &active_rects, ChunkCachePolicy::ReadOnly, ctx)?;
+            }
+
+            for plan in &plans[range.clone()] {
+                for proj in &projected {
+                    if !rects_intersect(proj.bounds, plan.rect) {
+                        continue;
+                    }
+                    let acc = &mut accumulators[proj.polygon_index];
+                    let seen_ids = &mut poly_scene_ids[proj.polygon_index];
+                    proj.for_each_covered_pixel(plan.rect, |px, py| {
+                        if multi_group {
+                            let fx = (f64::from(px) + 0.5) / f64::from(group.ref_w.max(1));
+                            let fy = (f64::from(py) + 0.5) / f64::from(group.ref_h.max(1));
+                            let (lat, lon) = group.ref_frame.geodetic(fx, fy);
+                            let owned = if let Some(my_mgrs) = group.mgrs_tile
+                                && let Some(pt_mgrs) = wgs84_to_mgrs_tile(lat, lon)
+                                && present_mgrs.contains(pt_mgrs.as_str())
+                            {
+                                pt_mgrs == my_mgrs
+                                    && !groups[..group_idx].iter().any(|earlier| {
+                                        earlier.mgrs_tile == group.mgrs_tile
+                                            && earlier.ref_frame.fraction_at(lat, lon).is_some()
+                                    })
+                            } else {
+                                !groups[..group_idx].iter().any(|earlier| {
+                                    earlier.ref_frame.fraction_at(lat, lon).is_some()
+                                })
+                            };
+                            if !owned {
+                                return;
+                            }
+                        }
+                        let mut any_masked = false;
+                        for (scene_idx, eval) in evaluators.iter().enumerate() {
+                            match eval.eval_pixel((px, py), &mut scratch) {
+                                EvalPixelOutcome::Value(v) => {
+                                    let w = pixel_weight(
+                                        weighting,
+                                        &group.ref_frame,
+                                        group.ref_w,
+                                        group.ref_h,
+                                        px,
+                                        py,
+                                        1.0,
+                                    );
+                                    acc.push_valid(v, w);
+                                    let prov = &group.scenes[scene_idx].provenance;
+                                    if !seen_ids.contains(&prov.scene_id) {
+                                        seen_ids.push(prov.scene_id.clone());
+                                    }
+                                    let acq =
+                                        prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
+                                    let pair = (
+                                        prov.date_label.clone(),
+                                        normalize_iso8601_utc(acq, &prov.date_label),
+                                    );
+                                    if !contributing_dates.contains(&pair) {
+                                        contributing_dates.push(pair);
+                                    }
+                                    return;
+                                }
+                                EvalPixelOutcome::SclMasked(_) => {
+                                    any_masked = true;
+                                }
+                                EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => {}
+                            }
+                        }
+                        if any_masked {
+                            acc.push_scl_masked();
+                        } else {
+                            acc.push_nodata();
+                        }
+                    });
+                }
+                done_chunks += 1;
+            }
+        }
+    }
+
+    let (date_label, timestamp_utc) = if contributing_dates.len() == 1 {
+        contributing_dates.remove(0)
+    } else {
+        (
+            fallback_date_label.to_owned(),
+            normalize_iso8601_utc(fallback_date_label, fallback_date_label),
+        )
+    };
+    let joined_scene_ids: Vec<Option<String>> = poly_scene_ids
+        .into_iter()
+        .map(|ids| (!ids.is_empty()).then(|| ids.join("; ")))
+        .collect();
+    let rows = finalize_zonal_rows(
+        polygons,
+        accumulators,
+        epoch_index,
+        &date_label,
+        &timestamp_utc,
+        Some(&joined_scene_ids),
+    );
+    Ok((
+        ZonalEpochInfo {
+            epoch_index,
+            date_label,
+            timestamp_utc,
+        },
+        rows,
+    ))
 }

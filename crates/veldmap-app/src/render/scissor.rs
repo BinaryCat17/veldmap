@@ -154,14 +154,31 @@ pub(super) fn resolve_overlay_scissor<'a>(
     ready: bool,
     patch_sets: impl IntoIterator<Item = WarpPatchSetRef<'a>>,
 ) -> Option<[u32; 4]> {
+    let half_clip = match swipe {
+        Some(sw) => Some(sw.scissor_for_layer(layer_id, width, height)?),
+        None => None,
+    };
+    resolve_overlay_scissor_with_clip(camera, width, height, half_clip, opacity, ready, patch_sets)
+}
+
+/// Resolve the final screen-space scissor rectangle for a scratch-backed
+/// overlay (or one half of an intra-layer epoch swipe), intersecting the
+/// conservative projected AABB of `patch_sets` with an optional `clip_scissor`.
+pub(super) fn resolve_overlay_scissor_with_clip<'a>(
+    camera: &Camera,
+    width: u32,
+    height: u32,
+    clip_scissor: Option<[u32; 4]>,
+    opacity: f32,
+    ready: bool,
+    patch_sets: impl IntoIterator<Item = WarpPatchSetRef<'a>>,
+) -> Option<[u32; 4]> {
     if opacity <= 0.001 || !ready {
         return None;
     }
     let projected = compute_patch_sets_scissor_rect(camera, width, height, patch_sets)?;
-    match swipe {
-        Some(sw) => sw
-            .scissor_for_layer(layer_id, width, height)
-            .and_then(|half| super::swipe::intersect_scissor_rects(projected, half)),
+    match clip_scissor {
+        Some(clip) => super::swipe::intersect_scissor_rects(projected, clip),
         None => Some(projected),
     }
 }

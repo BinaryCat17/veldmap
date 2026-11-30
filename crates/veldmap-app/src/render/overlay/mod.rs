@@ -34,7 +34,11 @@ use band_math::{
     CompositeDrawSpec, PreparedBandMath, push_band_math_uniforms, record_composite_draw,
     record_scratch_passes,
 };
-use dem_mosaic::{PreparedDemMosaic, push_dem_mosaic_uniforms, record_dem_mosaic_scratch_passes};
+use dem_mosaic::{
+    PreparedDemMosaic, PreparedDisplayMosaic, push_dem_mosaic_uniforms,
+    push_display_mosaic_uniforms, record_dem_mosaic_scratch_passes,
+    record_display_mosaic_scratch_passes,
+};
 use direct::{DirectDrawCtx, push_direct_uniforms, record_direct_layer};
 use mesh::OverlayMeshPool;
 pub(super) use mesh::{OverlayVertex, ReliefVertex};
@@ -111,7 +115,9 @@ enum LayerMrtPlan {
 impl LayerMrtPlan {
     fn for_content(content: &DrawOverlayContent) -> Self {
         match content {
-            DrawOverlayContent::Direct { .. } | DrawOverlayContent::DemMosaic(_) => Self::None,
+            DrawOverlayContent::Direct { .. }
+            | DrawOverlayContent::DisplayMosaic(_)
+            | DrawOverlayContent::DemMosaic(_) => Self::None,
             DrawOverlayContent::BandMath(bm) => {
                 let n = bm.formula.required_bands();
                 Self::Epochs {
@@ -144,6 +150,19 @@ impl LayerMrtPlan {
                 },
                 DrawTemporalCrossFadeSource::DirectDisplay { .. } => Self::None,
             },
+            DrawOverlayContent::TemporalEpochSwipe(es) => {
+                let half_mrt = |half: &DrawOverlayContent| match half {
+                    DrawOverlayContent::BandMath(bm) => {
+                        let n = bm.formula.required_bands();
+                        bm.epochs.iter().map(|e| e.can_use_mrt_for(n)).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                Self::Epochs {
+                    a: half_mrt(&es.epoch_a),
+                    b: half_mrt(&es.epoch_b),
+                }
+            }
         }
     }
 
@@ -155,34 +174,64 @@ impl LayerMrtPlan {
     }
 }
 
+/// Prepared state for one half (`Epoch A` or `Epoch B`) of an intra-layer
+/// [`DrawOverlayContent::TemporalEpochSwipe`] layer.
+struct PreparedSwipeHalf {
+    clip_scissor: Option<[u32; 4]>,
+    draw: Option<Box<PreparedLayerDraw>>,
+}
+
 /// Prepared per-layer GPU uniform offsets & scissor bounds built once in
 /// [`OverlayRenderer::push_uniforms`] and consumed during segmented Pass-2
 /// recording.
 enum PreparedLayerDraw {
-    Direct { patch_offsets: Vec<Option<u32>> },
+    Direct {
+        patch_offsets: Vec<Option<u32>>,
+    },
+    DisplayMosaic(PreparedDisplayMosaic),
     BandMath(PreparedBandMath),
     TemporalDiff(PreparedTemporalDiff),
     TemporalCrossFade(PreparedTemporalCrossFade),
+    TemporalEpochSwipe {
+        half_a: PreparedSwipeHalf,
+        half_b: PreparedSwipeHalf,
+    },
     DemMosaic(PreparedDemMosaic),
 }
 
 impl PreparedLayerDraw {
     fn composite_spec(&self, viewport: [u32; 2]) -> Option<CompositeDrawSpec> {
         match self {
-            Self::Direct { .. } => None,
+            Self::Direct { .. } | Self::TemporalEpochSwipe { .. } => None,
+            Self::DisplayMosaic(p) => Some(CompositeDrawSpec {
+                scissor: p.scissor,
+                composite_offset: p.composite_offset,
+                colormap: None,
+                use_rgba_scratch: true,
+                multiply_blend: false,
+                viewport,
+            }),
             Self::BandMath(p) => Some(CompositeDrawSpec {
                 scissor: p.scissor,
                 composite_offset: p.composite_offset,
-                colormap: Some(p.colormap),
-                use_rgba_scratch: false,
+                colormap: if p.use_rgba_scratch {
+                    None
+                } else {
+                    Some(p.colormap)
+                },
+                use_rgba_scratch: p.use_rgba_scratch,
                 multiply_blend: false,
                 viewport,
             }),
             Self::TemporalDiff(p) => Some(CompositeDrawSpec {
                 scissor: p.scissor,
                 composite_offset: p.composite_offset,
-                colormap: Some(p.colormap),
-                use_rgba_scratch: false,
+                colormap: if p.use_rgba_scratch {
+                    None
+                } else {
+                    Some(p.colormap)
+                },
+                use_rgba_scratch: p.use_rgba_scratch,
                 multiply_blend: false,
                 viewport,
             }),
@@ -259,15 +308,13 @@ impl OverlayRenderer {
         needed_bytes
     }
 
-    fn ensure_layer_resources(
+    fn ensure_content_palettes(
         &mut self,
         device: &wgpu::Device,
         palette_layout: &wgpu::BindGroupLayout,
-        bind_groups: &mut TileBindGroupCache,
-        layer: &DrawOverlayLayer,
-        plan: &LayerMrtPlan,
+        content: &DrawOverlayContent,
     ) {
-        match &layer.content {
+        match content {
             DrawOverlayContent::Direct { track, .. } => {
                 self.palettes.ensure(device, palette_layout, track);
             }
@@ -285,8 +332,23 @@ impl OverlayRenderer {
                         .ensure_colormap(device, palette_layout, dm.relief.colormap);
                 }
             }
-            DrawOverlayContent::TemporalCrossFade(_) => {}
+            DrawOverlayContent::TemporalEpochSwipe(es) => {
+                self.ensure_content_palettes(device, palette_layout, &es.epoch_a);
+                self.ensure_content_palettes(device, palette_layout, &es.epoch_b);
+            }
+            DrawOverlayContent::TemporalCrossFade(_) | DrawOverlayContent::DisplayMosaic(_) => {}
         }
+    }
+
+    fn ensure_layer_resources(
+        &mut self,
+        device: &wgpu::Device,
+        palette_layout: &wgpu::BindGroupLayout,
+        bind_groups: &mut TileBindGroupCache,
+        layer: &DrawOverlayLayer,
+        plan: &LayerMrtPlan,
+    ) {
+        self.ensure_content_palettes(device, palette_layout, &layer.content);
 
         let (mrt_a, mrt_b) = plan.as_slices();
         layer
@@ -381,11 +443,22 @@ impl OverlayRenderer {
                         opacity,
                     ),
                 },
+                DrawOverlayContent::DisplayMosaic(dm) => {
+                    PreparedLayerDraw::DisplayMosaic(push_display_mosaic_uniforms(
+                        &uniform_ctx,
+                        arena,
+                        layer.layer_id,
+                        None,
+                        dm,
+                        opacity,
+                    ))
+                }
                 DrawOverlayContent::BandMath(bm) => {
                     PreparedLayerDraw::BandMath(push_band_math_uniforms(
                         &uniform_ctx,
                         arena,
                         layer.layer_id,
+                        None,
                         bm,
                         mrt_a,
                         opacity,
@@ -411,9 +484,49 @@ impl OverlayRenderer {
                         opacity,
                     ))
                 }
-                DrawOverlayContent::DemMosaic(dm) => PreparedLayerDraw::DemMosaic(
-                    push_dem_mosaic_uniforms(&uniform_ctx, arena, layer.layer_id, dm, opacity),
-                ),
+                DrawOverlayContent::DemMosaic(dm) => {
+                    PreparedLayerDraw::DemMosaic(push_dem_mosaic_uniforms(
+                        &uniform_ctx,
+                        arena,
+                        layer.layer_id,
+                        None,
+                        dm,
+                        opacity,
+                    ))
+                }
+                DrawOverlayContent::TemporalEpochSwipe(es) => {
+                    let (clip_a, clip_b) = match swipe
+                        .and_then(|sw| sw.intra_layer_epoch_scissors(layer.layer_id, width, height))
+                    {
+                        Some(pair) => pair,
+                        None => {
+                            let full_or_layer = match swipe {
+                                Some(sw) => sw.scissor_for_layer(layer.layer_id, width, height),
+                                None => (width > 0 && height > 0).then_some([0, 0, width, height]),
+                            };
+                            (None, full_or_layer)
+                        }
+                    };
+                    let half_a = push_swipe_half_uniforms(
+                        &uniform_ctx,
+                        arena,
+                        layer.layer_id,
+                        clip_a,
+                        &es.epoch_a,
+                        mrt_a,
+                        opacity,
+                    );
+                    let half_b = push_swipe_half_uniforms(
+                        &uniform_ctx,
+                        arena,
+                        layer.layer_id,
+                        clip_b,
+                        &es.epoch_b,
+                        mrt_b,
+                        opacity,
+                    );
+                    PreparedLayerDraw::TemporalEpochSwipe { half_a, half_b }
+                }
             };
             self.prepared_layers.push(prepared);
         }
@@ -463,37 +576,17 @@ impl OverlayRenderer {
         content: &'a DrawOverlayContent,
         ctx: &BandMathPassCtx<'a>,
     ) -> bool {
-        match (content, self.prepared_layers.get(layer_idx)) {
-            (DrawOverlayContent::BandMath(bm), Some(PreparedLayerDraw::BandMath(prepared))) => {
-                record_scratch_passes(&self.meshes, encoder, prepared, bm, ctx)
-            }
-            (
-                DrawOverlayContent::TemporalDiff(diff),
-                Some(PreparedLayerDraw::TemporalDiff(prepared)),
-            ) => record_temporal_diff_scratch_passes(&self.meshes, encoder, prepared, diff, ctx),
-            (
-                DrawOverlayContent::TemporalCrossFade(cf),
-                Some(PreparedLayerDraw::TemporalCrossFade(prepared)),
-            ) => record_temporal_cross_fade_scratch_passes(
-                &self.meshes,
-                &self.palettes,
-                encoder,
-                prepared,
-                cf,
-                ctx,
-            ),
-            (DrawOverlayContent::DemMosaic(dm), Some(PreparedLayerDraw::DemMosaic(prepared))) => {
-                record_dem_mosaic_scratch_passes(
-                    &self.meshes,
-                    &self.palettes,
-                    encoder,
-                    prepared,
-                    dm,
-                    ctx,
-                )
-            }
-            _ => false,
-        }
+        let Some(prepared) = self.prepared_layers.get(layer_idx) else {
+            return false;
+        };
+        record_prepared_scratch_passes(
+            &self.meshes,
+            &self.palettes,
+            encoder,
+            content,
+            prepared,
+            ctx,
+        )
     }
 
     /// Record the scissored fullscreen composite draw for a scratch-backed
@@ -515,5 +608,170 @@ impl OverlayRenderer {
         {
             record_composite_draw(&self.palettes, pass, spec, ctx);
         }
+    }
+
+    fn prepared_swipe_half(&self, layer_idx: usize, half_idx: usize) -> Option<&PreparedSwipeHalf> {
+        let PreparedLayerDraw::TemporalEpochSwipe { half_a, half_b } =
+            self.prepared_layers.get(layer_idx)?
+        else {
+            return None;
+        };
+        Some(if half_idx == 0 { half_a } else { half_b })
+    }
+
+    /// Return whether half `half_idx` (`0` = Epoch A, `1` = Epoch B) of an
+    /// intra-layer `TemporalEpochSwipe` has a non-empty scissor and prepared
+    /// draw state.
+    pub(super) fn swipe_half_has_work(&self, layer_idx: usize, half_idx: usize) -> bool {
+        self.prepared_swipe_half(layer_idx, half_idx)
+            .is_some_and(|h| h.clip_scissor.is_some() && h.draw.is_some())
+    }
+
+    /// Record scratch passes for one half (`0` = Epoch A, `1` = Epoch B) of an
+    /// intra-layer `TemporalEpochSwipe` layer, reusing the shared scratch pool.
+    pub(super) fn record_swipe_half_scratch<'a>(
+        &'a self,
+        encoder: &mut wgpu::CommandEncoder,
+        layer_idx: usize,
+        half_idx: usize,
+        content: &'a DrawOverlayContent,
+        ctx: &BandMathPassCtx<'a>,
+    ) -> bool {
+        let Some(draw) = self
+            .prepared_swipe_half(layer_idx, half_idx)
+            .and_then(|h| h.draw.as_deref())
+        else {
+            return false;
+        };
+        record_prepared_scratch_passes(&self.meshes, &self.palettes, encoder, content, draw, ctx)
+    }
+
+    /// Record the color-pass draw (either scissored direct warp meshes or
+    /// fullscreen scratch composite) for one half (`0` = Epoch A, `1` = Epoch B)
+    /// of an intra-layer `TemporalEpochSwipe` layer inside an open
+    /// `LoadOp::Load` pass, restoring the full-viewport scissor afterward.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuses existing pass-level renderer borrows without wrapping in a transient struct"
+    )]
+    pub(super) fn record_swipe_half_color<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        layer_idx: usize,
+        half_idx: usize,
+        content: &'a DrawOverlayContent,
+        target_dims: [u32; 2],
+        pipelines: &'a OverlayPipelines,
+        bm_ctx: Option<&BandMathPassCtx<'a>>,
+        arena: &'a DynamicUniformArena,
+        bind_groups: &'a TileBindGroupCache,
+    ) {
+        let Some(half) = self.prepared_swipe_half(layer_idx, half_idx) else {
+            return;
+        };
+        let (Some(clip), Some(draw)) = (half.clip_scissor, half.draw.as_deref()) else {
+            return;
+        };
+        match (content, draw) {
+            (
+                DrawOverlayContent::Direct { track, warp },
+                PreparedLayerDraw::Direct { patch_offsets },
+            ) => {
+                pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
+                record_direct_layer(
+                    pass,
+                    track,
+                    warp,
+                    patch_offsets,
+                    &DirectDrawCtx {
+                        meshes: &self.meshes,
+                        palettes: &self.palettes,
+                        pipelines,
+                        arena,
+                        bind_groups,
+                    },
+                );
+                pass.set_scissor_rect(0, 0, target_dims[0], target_dims[1]);
+            }
+            (_, prepared) => {
+                if let (Some(spec), Some(ctx)) = (prepared.composite_spec(target_dims), bm_ctx) {
+                    record_composite_draw(&self.palettes, pass, spec, ctx);
+                }
+            }
+        }
+    }
+}
+
+fn push_swipe_half_uniforms(
+    ctx: &BandMathUniformCtx<'_>,
+    arena: &mut DynamicUniformArena,
+    layer_id: u64,
+    clip_scissor: Option<[u32; 4]>,
+    content: &DrawOverlayContent,
+    mrt_flags: &[bool],
+    opacity: f32,
+) -> PreparedSwipeHalf {
+    let Some(clip) = clip_scissor else {
+        return PreparedSwipeHalf {
+            clip_scissor: None,
+            draw: None,
+        };
+    };
+    let draw = match content {
+        DrawOverlayContent::Direct { track, warp } => (!warp.is_empty()).then(|| {
+            Box::new(PreparedLayerDraw::Direct {
+                patch_offsets: push_direct_uniforms(
+                    ctx.meshes, arena, ctx.eye, track, warp, opacity,
+                ),
+            })
+        }),
+        DrawOverlayContent::DisplayMosaic(dm) => Some(Box::new(PreparedLayerDraw::DisplayMosaic(
+            push_display_mosaic_uniforms(ctx, arena, layer_id, Some(clip), dm, opacity),
+        ))),
+        DrawOverlayContent::BandMath(bm) => Some(Box::new(PreparedLayerDraw::BandMath(
+            push_band_math_uniforms(ctx, arena, layer_id, Some(clip), bm, mrt_flags, opacity),
+        ))),
+        DrawOverlayContent::DemMosaic(dm) => Some(Box::new(PreparedLayerDraw::DemMosaic(
+            push_dem_mosaic_uniforms(ctx, arena, layer_id, Some(clip), dm, opacity),
+        ))),
+        // Nested temporal layers inside an intra-layer epoch swipe are not supported.
+        DrawOverlayContent::TemporalDiff(_)
+        | DrawOverlayContent::TemporalCrossFade(_)
+        | DrawOverlayContent::TemporalEpochSwipe(_) => None,
+    };
+    PreparedSwipeHalf {
+        clip_scissor: Some(clip),
+        draw,
+    }
+}
+
+fn record_prepared_scratch_passes<'a>(
+    meshes: &'a OverlayMeshPool,
+    palettes: &'a PaletteCache,
+    encoder: &mut wgpu::CommandEncoder,
+    content: &'a DrawOverlayContent,
+    prepared: &PreparedLayerDraw,
+    ctx: &BandMathPassCtx<'a>,
+) -> bool {
+    match (content, prepared) {
+        (DrawOverlayContent::DisplayMosaic(dm), PreparedLayerDraw::DisplayMosaic(prepared)) => {
+            record_display_mosaic_scratch_passes(meshes, encoder, prepared, dm, ctx)
+        }
+        (DrawOverlayContent::BandMath(bm), PreparedLayerDraw::BandMath(prepared)) => {
+            record_scratch_passes(meshes, palettes, encoder, prepared, bm, ctx)
+        }
+        (DrawOverlayContent::TemporalDiff(diff), PreparedLayerDraw::TemporalDiff(prepared)) => {
+            record_temporal_diff_scratch_passes(meshes, palettes, encoder, prepared, diff, ctx)
+        }
+        (
+            DrawOverlayContent::TemporalCrossFade(cf),
+            PreparedLayerDraw::TemporalCrossFade(prepared),
+        ) => {
+            record_temporal_cross_fade_scratch_passes(meshes, palettes, encoder, prepared, cf, ctx)
+        }
+        (DrawOverlayContent::DemMosaic(dm), PreparedLayerDraw::DemMosaic(prepared)) => {
+            record_dem_mosaic_scratch_passes(meshes, palettes, encoder, prepared, dm, ctx)
+        }
+        _ => false,
     }
 }

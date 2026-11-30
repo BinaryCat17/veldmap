@@ -139,6 +139,23 @@ pub(crate) fn show_inspect_popover(
                                     }
                                     _ => {}
                                 }
+                                if let Some(prov) = &entry.readout.provenance {
+                                    let acq = prov
+                                        .acquisition_utc
+                                        .as_deref()
+                                        .unwrap_or(&prov.date_label);
+                                    let mut line = format!("Scene: {}", prov.scene_id);
+                                    if !acq.is_empty() && acq != prov.scene_id {
+                                        line.push_str(&format!(" · {acq}"));
+                                    }
+                                    if let Some(mgrs) = &prov.mgrs_tile {
+                                        line.push_str(&format!(" · MGRS {mgrs}"));
+                                    }
+                                    if let Some(cc) = prov.cloud_cover {
+                                        line.push_str(&format!(" · {cc:.0}% cloud"));
+                                    }
+                                    ui.weak(egui::RichText::new(line).small().monospace());
+                                }
                             });
                         }
                     }

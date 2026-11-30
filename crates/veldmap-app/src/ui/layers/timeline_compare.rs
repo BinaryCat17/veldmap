@@ -115,6 +115,21 @@ pub(super) fn show_compare_mode_controls(
                 ));
             }
         }
+        let is_swipe = matches!(tl.compare, TimelineCompareMode::EpochSwipe { .. });
+        if ui
+            .selectable_label(is_swipe, egui::RichText::new("Swipe A↔B").small())
+            .on_hover_text("Zero-extra-VRAM split-screen swipe comparing Reference A and Active B")
+            .clicked()
+            && !is_swipe
+        {
+            let ref_idx = tl.compare.ref_idx().unwrap_or(tl.active_idx);
+            actions.push(LayerUiAction::edit_raster(
+                id,
+                OverlayEdit::Timeline(TimelineEdit::SetCompareMode(
+                    TimelineCompareMode::EpochSwipe { ref_idx },
+                )),
+            ));
+        }
     });
 
     // Reference epoch (Epoch A) selector when comparing.
@@ -146,6 +161,9 @@ pub(super) fn show_compare_mode_controls(
                                                 ref_idx: ep_idx,
                                                 blend_t,
                                             }
+                                        }
+                                        TimelineCompareMode::EpochSwipe { .. } => {
+                                            TimelineCompareMode::EpochSwipe { ref_idx: ep_idx }
                                         }
                                         TimelineCompareMode::Single => TimelineCompareMode::Single,
                                     };

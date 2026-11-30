@@ -58,6 +58,7 @@ pub(crate) enum StacUiAction {
         mode: StacTimelineMode,
     },
     OpenGlobalDemMosaic,
+    OpenLiveSentinel2Mosaic,
     OpenStacSettings,
 }
 
@@ -141,6 +142,32 @@ fn show_sample_scenes_section(
                 ui.weak(
                     egui::RichText::new(
                         "Seamless worldwide 30 m hillshade, slope, aspect, elevation probe & AOI zonal stats (AWS public S3, zero auth).",
+                    )
+                    .small(),
+                );
+            });
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        BADGE_RECIPE_COLOR,
+                        egui::RichText::new("Live S2").small().strong(),
+                    );
+                    ui.strong("Sentinel-2 L2A Live Mosaic (10 m)");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Add Live S2")
+                            .on_hover_text(
+                                "Add seamless multi-MGRS Sentinel-2 L2A live mosaic synced to SceneClock (zero STAC traffic at orbital zoom)",
+                            )
+                            .clicked()
+                        {
+                            actions.push(StacUiAction::OpenLiveSentinel2Mosaic);
+                        }
+                    });
+                });
+                ui.weak(
+                    egui::RichText::new(
+                        "Seamless multi-MGRS True Color, NDVI, NDWI, NBR & cloud-free composite streaming via Earth Search (zero auth).",
                     )
                     .small(),
                 );

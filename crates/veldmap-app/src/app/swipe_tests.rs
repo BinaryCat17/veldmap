@@ -127,3 +127,64 @@ fn excluded_layer_for_cursor_matches_edges_midpoint_and_same_layer() {
     assert_eq!(swipe.excluded_layer_for_cursor(50.0, 200), None);
     assert_eq!(swipe.excluded_layer_for_cursor(150.0, 200), Some(id_l));
 }
+
+#[test]
+fn cursor_filter_selects_intra_layer_epoch_a_and_b_sides_including_swap_and_edges() {
+    let tl_id = LayerId::from_raw_for_test(42);
+    let mut swipe = SwipeState::default();
+    swipe.activate_intra_layer(tl_id);
+    assert!(swipe.set_split_t(0.4)); // width 200 -> split_x = 80
+
+    // Normal: Left (< 80) shows Epoch A, Right (>= 80) shows Epoch B.
+    assert_eq!(
+        swipe.cursor_filter(79.9, 200),
+        Some(CursorSwipeFilter::IntraLayerEpoch {
+            layer_id: tl_id,
+            side: CursorEpochSide::EpochA,
+        })
+    );
+    assert_eq!(
+        swipe.cursor_filter(80.0, 200),
+        Some(CursorSwipeFilter::IntraLayerEpoch {
+            layer_id: tl_id,
+            side: CursorEpochSide::EpochB,
+        })
+    );
+    assert_eq!(swipe.cursor_filter(80.0, 0), None);
+
+    // Swapped: Left (< 80) shows Epoch B, Right (>= 80) shows Epoch A.
+    swipe.swap_sides();
+    assert_eq!(
+        swipe.cursor_filter(79.9, 200),
+        Some(CursorSwipeFilter::IntraLayerEpoch {
+            layer_id: tl_id,
+            side: CursorEpochSide::EpochB,
+        })
+    );
+    assert_eq!(
+        swipe.cursor_filter(80.0, 200),
+        Some(CursorSwipeFilter::IntraLayerEpoch {
+            layer_id: tl_id,
+            side: CursorEpochSide::EpochA,
+        })
+    );
+
+    // Edges (`split_t = 0.0` shows right side everywhere; `split_t = 1.0` shows left side everywhere).
+    swipe.swap_sides(); // back to normal (A on left, B on right)
+    assert!(swipe.set_split_t(0.0));
+    assert_eq!(
+        swipe.cursor_filter(0.0, 200),
+        Some(CursorSwipeFilter::IntraLayerEpoch {
+            layer_id: tl_id,
+            side: CursorEpochSide::EpochB,
+        })
+    );
+    assert!(swipe.set_split_t(1.0));
+    assert_eq!(
+        swipe.cursor_filter(199.0, 200),
+        Some(CursorSwipeFilter::IntraLayerEpoch {
+            layer_id: tl_id,
+            side: CursorEpochSide::EpochA,
+        })
+    );
+}

@@ -119,6 +119,9 @@ impl TimelineLayerData {
                     _ => None,
                 }
             }
+            // Intra-layer EpochSwipe reuses the same scratch pool across halves
+            // (`0` extra VRAM), handled directly in `scratch_requirements()`.
+            TimelineCompareMode::EpochSwipe { .. } => None,
         }
     }
 
@@ -160,7 +163,16 @@ impl TimelineLayerData {
                 needs_u8_mask: false,
                 rgba_targets: 2,
             },
-            None => active.scratch_requirements(bm_style),
+            None => {
+                let active_req = active.scratch_requirements(bm_style);
+                if matches!(self.compare, TimelineCompareMode::EpochSwipe { .. })
+                    && let Some(ref_c) = self.ref_ready_content()
+                {
+                    active_req.merge(ref_c.scratch_requirements(bm_style))
+                } else {
+                    active_req
+                }
+            }
         }
     }
 
@@ -405,6 +417,17 @@ impl TimelineLayerData {
                     ref_idx: r,
                     blend_t: clamp_unit_ratio(blend_t),
                 }
+            }
+            TimelineCompareMode::EpochSwipe { ref_idx } => {
+                if len < 2 {
+                    return false;
+                }
+                let r = if ref_idx < len && ref_idx != self.active_idx {
+                    ref_idx
+                } else {
+                    self.pick_default_ref_idx()
+                };
+                TimelineCompareMode::EpochSwipe { ref_idx: r }
             }
         };
         if self.compare == normalized {

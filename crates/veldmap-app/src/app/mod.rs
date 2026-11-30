@@ -543,21 +543,20 @@ impl eframe::App for VeldmapApp {
 
         self.viewport.update_cursor_probe(&ctx, &self.camera);
         let cursor_geo = self.viewport.cursor_geo();
-        let swipe_excluded_layer = if self.swipe.is_active()
+        let swipe_cursor_filter = if self.swipe.is_active()
             && let Some(cursor_pos) = self.viewport.cursor_screen_pos()
             && let Some(rect) = self.viewport.viewport_rect()
         {
             let vp = viewport_pixels(&ctx, rect);
             let ppp = clamped_ppp(&ctx);
             let cursor_x_px = cursor_pos.x * ppp - vp.left_px as f32;
-            self.swipe
-                .excluded_layer_for_cursor(cursor_x_px, vp.width_px)
+            self.swipe.cursor_filter(cursor_x_px, vp.width_px)
         } else {
             None
         };
         let cursor_readout = self
             .scene
-            .update_cursor_readout(cursor_geo, swipe_excluded_layer);
+            .update_cursor_readout(cursor_geo, swipe_cursor_filter);
         let topmost_source_px = self.scene.overlays().topmost_visible_source_pixel_size_m();
         let camera_before = self.camera;
         let rect_before = self.viewport.viewport_rect();

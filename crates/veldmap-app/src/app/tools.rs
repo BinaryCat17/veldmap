@@ -52,9 +52,37 @@ impl VeldmapApp {
         self.scene.mutate_stac(StacSession::clear_aoi_preview);
     }
 
+    /// Activate zero-extra-VRAM intra-layer `Epoch A <-> B` swipe for
+    /// `layer_id`, enforcing mutual exclusion with AOI/Measure tools.
+    pub(super) fn activate_intra_layer_swipe(&mut self, layer_id: crate::layers::LayerId) {
+        self.deactivate_draw_aoi();
+        self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
+        self.restore_tracker.clear_pending_swipe();
+        self.swipe.activate_intra_layer(layer_id);
+        let _ = self
+            .scene
+            .edit_overlay(layer_id, crate::layers::OverlayEdit::SetVisible(true));
+    }
+
     /// Deactivate split-screen swipe UI and drag state without writing
     /// `session.json`.
     fn deactivate_swipe_ui(&mut self) {
+        if let Some(layer_id) = self.swipe.intra_layer_id() {
+            let _ = self.scene.edit_overlay(
+                layer_id,
+                crate::layers::OverlayEdit::Timeline(crate::layers::TimelineEdit::SetCompareMode(
+                    crate::layers::TimelineCompareMode::Single,
+                )),
+            );
+            let _ = self.scene.edit_overlay(
+                layer_id,
+                crate::layers::OverlayEdit::CatalogMosaic(
+                    crate::layers::CatalogMosaicEdit::SetCompareMode(
+                        crate::layers::CatalogMosaicCompareMode::Single,
+                    ),
+                ),
+            );
+        }
         self.swipe.deactivate();
         self.restore_tracker.clear_pending_swipe();
         self.viewport.cancel_swipe_drag();

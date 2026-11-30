@@ -17,6 +17,7 @@ mod io_worker;
 mod jobs;
 mod layer;
 mod manager;
+mod mosaic;
 mod opener;
 mod persist;
 mod prefetch;
@@ -42,7 +43,8 @@ pub(crate) use band_math::{
 };
 pub(crate) use crs_override::CrsOverride;
 pub(crate) use cursor::{
-    ClickInspectLayerEntry, CursorReadout, CursorReadoutValue, DiffEpochSample,
+    ClickInspectLayerEntry, CursorEpochSide, CursorReadout, CursorReadoutValue, CursorSwipeFilter,
+    DiffEpochSample,
 };
 pub(crate) use dem_mosaic::{
     DemMosaicOpenRequest, DemMosaicPersistEntry, DemMosaicPreset, GeocellCoord,
@@ -51,6 +53,12 @@ pub(crate) use dem_mosaic::{
 pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
+};
+#[cfg(test)]
+pub(crate) use mosaic::SceneProvenance;
+pub(crate) use mosaic::{
+    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
+    CatalogStreamKind,
 };
 pub(crate) use persist::{
     BandAssetPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo, TimelinePersistEntry,

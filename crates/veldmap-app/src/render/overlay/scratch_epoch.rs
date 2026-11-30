@@ -11,13 +11,15 @@ use crate::gpu_tiles::GpuTile;
 
 use super::super::bind_groups::TileBindGroupCache;
 use super::super::pipelines::BandMathPipelines;
-use super::super::scissor::resolve_overlay_scissor;
+use super::super::scissor::{
+    compute_patch_sets_scissor_rect, resolve_overlay_scissor, resolve_overlay_scissor_with_clip,
+};
 use super::super::scratch::{MASK_UNCOVERED_SENTINEL, QUIET_NAN_BITS, ScratchTargetPool};
 use super::super::snapshot::{
-    DrawBandEpoch, DrawOverlayPatch, DrawScratchBand, DrawScratchMask, DrawSnapshot,
-    OverlayVertexLayout, WarpPatchSetRef,
+    DrawOverlayPatch, DrawScratchBand, DrawScratchMask, DrawSnapshot, OverlayVertexLayout,
+    WarpPatchSetRef,
 };
-use super::super::swipe::ResolvedSwipe;
+use super::super::swipe::{ResolvedSwipe, intersect_scissor_rects};
 use super::super::uniforms::{
     DynamicUniformArena, ScratchMrtPatchUniform, ScratchSinglePatchUniform, UniformSlot,
 };
@@ -63,6 +65,41 @@ impl BandMathUniformCtx<'_> {
             patch_sets,
         )
     }
+
+    pub(super) fn resolve_scissor_with_clip<'a>(
+        &self,
+        clip_scissor: Option<[u32; 4]>,
+        opacity: f32,
+        ready: bool,
+        patch_sets: impl IntoIterator<Item = WarpPatchSetRef<'a>>,
+    ) -> Option<[u32; 4]> {
+        resolve_overlay_scissor_with_clip(
+            &self.snapshot.camera,
+            self.width,
+            self.height,
+            clip_scissor,
+            opacity,
+            ready,
+            patch_sets,
+        )
+    }
+
+    /// Compute the per-scene projected AABB scissor intersected with the
+    /// enclosing layer scissor, returning `None` if this scene lies wholly
+    /// outside `layer_scissor`.
+    pub(super) fn resolve_scene_scissor<'a>(
+        &self,
+        layer_scissor: [u32; 4],
+        patch_sets: impl IntoIterator<Item = WarpPatchSetRef<'a>>,
+    ) -> Option<[u32; 4]> {
+        let projected = compute_patch_sets_scissor_rect(
+            &self.snapshot.camera,
+            self.width,
+            self.height,
+            patch_sets,
+        )?;
+        intersect_scissor_rects(projected, layer_scissor)
+    }
 }
 
 /// Prepared dynamic uniform offsets for one float-band + optional `SCL` epoch.
@@ -71,12 +108,6 @@ pub(super) struct PreparedBandEpoch {
     pub(super) per_band_offsets: Vec<Vec<Option<u32>>>,
     pub(super) mask_offsets: Vec<Option<u32>>,
     pub(super) has_active_mask: bool,
-}
-
-/// Prepared scene index paired with its [`PreparedBandEpoch`] uniform offsets.
-pub(super) struct PreparedSceneEpoch {
-    pub(super) scene_idx: usize,
-    pub(super) prepared: PreparedBandEpoch,
 }
 
 pub(super) fn mrt_tiles_for_bands(
@@ -224,37 +255,6 @@ pub(super) fn push_band_epoch_uniforms(
         mask_offsets,
         has_active_mask,
     }
-}
-
-pub(super) fn push_band_epochs_uniforms(
-    meshes: &OverlayMeshPool,
-    arena: &mut DynamicUniformArena,
-    eye: DVec3,
-    epochs: &[DrawBandEpoch],
-    band_count: usize,
-    scl_mask_enabled: bool,
-    mrt_flags: &[bool],
-) -> Vec<PreparedSceneEpoch> {
-    let mut prepared = Vec::new();
-    for (scene_idx, epoch) in epochs.iter().enumerate() {
-        if !epoch.has_bands(band_count) {
-            continue;
-        }
-        let use_mrt = mrt_flags.get(scene_idx).copied().unwrap_or(false);
-        prepared.push(PreparedSceneEpoch {
-            scene_idx,
-            prepared: push_band_epoch_uniforms(
-                meshes,
-                arena,
-                eye,
-                &epoch.bands[..band_count],
-                epoch.scl.as_ref(),
-                scl_mask_enabled,
-                use_mrt,
-            ),
-        });
-    }
-    prepared
 }
 
 pub(super) fn color_clear_attachment(

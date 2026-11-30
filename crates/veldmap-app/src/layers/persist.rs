@@ -105,13 +105,13 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, style, .. } => {
                 style.saved_style(asset.source().as_ref(), asset.meta().spec)
             }
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DemMosaic(_) => None,
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DynamicMosaic(_) => None,
         }
     }
 
-    pub(super) fn persist_entry(&self) -> OverlayPersistEntry {
+    pub(super) fn persist_entry(&self) -> Option<OverlayPersistEntry> {
         match self.kind() {
-            LayerKind::SingleRaster { asset, .. } => match asset.origin() {
+            LayerKind::SingleRaster { asset, .. } => Some(match asset.origin() {
                 LayerOrigin::Local { path } => OverlayPersistEntry::LocalRaster {
                     path: path.clone(),
                     visible: self.is_visible(),
@@ -127,8 +127,8 @@ impl OverlayLayer {
                     opacity: self.opacity(),
                     style: self.saved_style(),
                 },
-            },
-            LayerKind::BandMath(bm) => OverlayPersistEntry::BandMath {
+            }),
+            LayerKind::BandMath(bm) => Some(OverlayPersistEntry::BandMath {
                 title: self.name().to_owned(),
                 visible: self.is_visible(),
                 opacity: self.opacity(),
@@ -139,15 +139,17 @@ impl OverlayLayer {
                     .collect(),
                 scl: bm.scl.as_ref().map(RasterAsset::persist_band_asset),
                 style: bm.style.to_spec(),
-            },
+            }),
             LayerKind::Timeline(tl) => {
-                tl.to_persist_entry(self.name().to_owned(), self.is_visible(), self.opacity())
+                Some(tl.to_persist_entry(self.name().to_owned(), self.is_visible(), self.opacity()))
             }
-            LayerKind::DemMosaic(dm) => OverlayPersistEntry::DemMosaic(dm.to_persist_entry(
-                self.name().to_owned(),
-                self.is_visible(),
-                self.opacity(),
-            )),
+            LayerKind::DynamicMosaic(mosaic) => mosaic.as_static_grid().map(|dm| {
+                OverlayPersistEntry::DemMosaic(dm.to_persist_entry(
+                    self.name().to_owned(),
+                    self.is_visible(),
+                    self.opacity(),
+                ))
+            }),
         }
     }
 }

@@ -230,6 +230,19 @@ pub(crate) fn format_cursor_readout(
         ),
         None => format!("Native base-resolution readout: {}", readout.layer_name),
     };
+    if let Some(prov) = &readout.provenance {
+        tip.push_str(&format!("\nScene: {}", prov.scene_id));
+        let acq = prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
+        if !acq.is_empty() {
+            tip.push_str(&format!("\nAcquired: {acq}"));
+        }
+        if let Some(mgrs) = &prov.mgrs_tile {
+            tip.push_str(&format!(" · MGRS {mgrs}"));
+        }
+        if let Some(cc) = prov.cloud_cover {
+            tip.push_str(&format!(" · Cloud {cc:.0}%"));
+        }
+    }
     if remote_cache_hint {
         if show_remote_cache_hint {
             tip.push_str(
@@ -358,6 +371,7 @@ mod tests {
             units: None,
             has_affine_scaling: false,
             log10_db: false,
+            provenance: None,
             value: CursorReadoutValue::Unavailable,
         };
         let (text, tip) = format_cursor_readout(&base, true);

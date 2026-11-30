@@ -25,13 +25,19 @@ pub(crate) enum TimelineCompareMode {
     /// Dual-epoch GPU 0%-bleed-through RGB cross-fade (`blend_t = 0.0` shows `ref_idx`,
     /// `1.0` shows `active_idx`).
     CrossFade { ref_idx: usize, blend_t: f32 },
+    /// Zero-extra-VRAM intra-layer split-screen swipe comparing `ref_idx`
+    /// (`Epoch A`) against `active_idx` (`Epoch B`) across the interactive
+    /// swipe curtain divider.
+    EpochSwipe { ref_idx: usize },
 }
 
 impl TimelineCompareMode {
     pub(crate) const fn ref_idx(self) -> Option<usize> {
         match self {
             Self::Single => None,
-            Self::ScalarDiff { ref_idx } | Self::CrossFade { ref_idx, .. } => Some(ref_idx),
+            Self::ScalarDiff { ref_idx }
+            | Self::CrossFade { ref_idx, .. }
+            | Self::EpochSwipe { ref_idx } => Some(ref_idx),
         }
     }
 
@@ -40,6 +46,7 @@ impl TimelineCompareMode {
             Self::Single => Self::Single,
             Self::ScalarDiff { .. } => Self::ScalarDiff { ref_idx },
             Self::CrossFade { blend_t, .. } => Self::CrossFade { ref_idx, blend_t },
+            Self::EpochSwipe { .. } => Self::EpochSwipe { ref_idx },
         }
     }
 }

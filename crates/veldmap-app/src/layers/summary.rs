@@ -18,6 +18,9 @@ use super::asset::{RasterAsset, is_non_identity_affine};
 use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicSummary};
 use super::layer::{LayerKind, OverlayLayer};
+use super::mosaic::{
+    CatalogMosaicCompareMode, CatalogMosaicSummary, CatalogTemporalMosaic, DynamicSceneMosaic,
+};
 use super::scene_content::SceneContent;
 use super::style::{LayerBandOption, LayerStyle, StretchPreset, TrackKind, format_band_label};
 use super::timeline::{TimelineCompareMode, TimelineEpoch, TimelineLayerData, TimelineSummary};
@@ -103,6 +106,7 @@ pub(crate) enum LayerSummaryKind {
     BandMath(BandMathSummary),
     Timeline(Box<TimelineSummary>),
     DemMosaic(Box<DemMosaicSummary>),
+    CatalogMosaic(Box<CatalogMosaicSummary>),
 }
 
 /// Read-only summary of an overlay layer rendered in the Layer List UI.
@@ -134,7 +138,8 @@ impl LayerSummary {
             LayerSummaryKind::SingleRaster(s) => s.reloading,
             LayerSummaryKind::BandMath(_)
             | LayerSummaryKind::Timeline(_)
-            | LayerSummaryKind::DemMosaic(_) => false,
+            | LayerSummaryKind::DemMosaic(_)
+            | LayerSummaryKind::CatalogMosaic(_) => false,
         }
     }
 
@@ -143,7 +148,7 @@ impl LayerSummary {
             LayerSummaryKind::SingleRaster(s) => Some((s.width, s.height)),
             LayerSummaryKind::BandMath(bm) => Some((bm.width, bm.height)),
             LayerSummaryKind::Timeline(tl) => tl.width.zip(tl.height),
-            LayerSummaryKind::DemMosaic(_) => None,
+            LayerSummaryKind::DemMosaic(_) | LayerSummaryKind::CatalogMosaic(_) => None,
         }
     }
 }
@@ -444,6 +449,39 @@ fn dem_mosaic_summary_fields(
     }
 }
 
+fn catalog_mosaic_summary_fields(
+    layer: &OverlayLayer,
+    cm: &CatalogTemporalMosaic,
+) -> LayerKindSummaryFields {
+    let summary = cm.to_summary();
+    let sample_info = if summary.too_coarse {
+        format!(
+            "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
+            summary.required_mpp,
+            summary.max_tiles,
+            summary.lens.label()
+        )
+    } else {
+        format!(
+            "{} · {} open / {} MGRS tiles",
+            summary.lens.label(),
+            summary.visible_open_scenes,
+            summary.visible_mgrs_count
+        )
+    };
+    LayerKindSummaryFields {
+        is_remote: true,
+        remote_url: None,
+        source_pixel_size_m: layer.source_pixel_size_m(),
+        footprint: None,
+        crs_label: "MGRS UTM (Live STAC)".to_owned(),
+        datum_warning: None,
+        sample_info,
+        detail_limit_level: 0,
+        kind: LayerSummaryKind::CatalogMosaic(Box::new(summary)),
+    }
+}
+
 fn single_colorbar_info(
     title: String,
     asset: &RasterAsset,
@@ -533,7 +571,9 @@ impl OverlayLayer {
                         invert_colormap: diff.invert_colormap,
                     })
                 }
-                TimelineCompareMode::Single | TimelineCompareMode::ScalarDiff { .. } => {
+                TimelineCompareMode::Single
+                | TimelineCompareMode::ScalarDiff { .. }
+                | TimelineCompareMode::EpochSwipe { .. } => {
                     let active = tl.active_ready_content()?;
                     let date = tl.active_epoch().map_or("", TimelineEpoch::date_label);
                     let title = format!("{} [{date}]", self.name());
@@ -550,18 +590,50 @@ impl OverlayLayer {
                 }
                 TimelineCompareMode::CrossFade { .. } => None,
             },
-            LayerKind::DemMosaic(dm) => {
-                let r = dm.style();
-                (r.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
-                    title: format!("{} · Slope", self.name()),
-                    units: Some("°".to_owned()),
-                    min: 0.0,
-                    max: f64::from(r.slope_max_deg()),
-                    log10_db: false,
-                    colormap: r.colormap(),
-                    invert_colormap: r.invert_colormap(),
-                })
-            }
+            LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
+                DynamicSceneMosaic::StaticGrid(dm) => {
+                    let r = dm.style();
+                    (r.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
+                        title: format!("{} · Slope", self.name()),
+                        units: Some("°".to_owned()),
+                        min: 0.0,
+                        max: f64::from(r.slope_max_deg()),
+                        log10_db: false,
+                        colormap: r.colormap(),
+                        invert_colormap: r.invert_colormap(),
+                    })
+                }
+                DynamicSceneMosaic::CatalogTemporal(cm) => {
+                    if cm.is_too_coarse() {
+                        return None;
+                    }
+                    let style = cm.band_math_style();
+                    if cm.has_active_comparison()
+                        && matches!(cm.compare(), CatalogMosaicCompareMode::ScalarDiff)
+                        && style.formula().is_scalar()
+                    {
+                        let diff = cm.diff_style();
+                        return Some(ColorbarInfo {
+                            title: format!("Δ {} ({})", self.name(), cm.lens().label()),
+                            units: None,
+                            min: diff.stretch_min,
+                            max: diff.stretch_max,
+                            log10_db: false,
+                            colormap: diff.colormap,
+                            invert_colormap: diff.invert_colormap,
+                        });
+                    }
+                    if cm.lens().is_analytical() && style.formula().is_scalar() {
+                        band_math_colorbar_info(
+                            format!("{} · {}", self.name(), cm.lens().label()),
+                            style,
+                            None,
+                        )
+                    } else {
+                        None
+                    }
+                }
+            },
         }
     }
 
@@ -579,7 +651,10 @@ impl OverlayLayer {
             }
             LayerKind::BandMath(bm) => band_math_summary_fields(self, bm),
             LayerKind::Timeline(tl) => timeline_summary_fields(self, tl),
-            LayerKind::DemMosaic(dm) => dem_mosaic_summary_fields(self, dm),
+            LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
+                DynamicSceneMosaic::StaticGrid(dm) => dem_mosaic_summary_fields(self, dm),
+                DynamicSceneMosaic::CatalogTemporal(cm) => catalog_mosaic_summary_fields(self, cm),
+            },
         };
 
         LayerSummary {

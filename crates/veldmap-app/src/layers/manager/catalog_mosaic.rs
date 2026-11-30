@@ -1,0 +1,466 @@
+//! Live catalog-backed Sentinel-2 L2A mosaic (`CatalogTemporalMosaic`) open,
+//! edit dispatch, `SceneClock` sync, debounced Tier-1/Tier-2/COG synchronization,
+//! and asynchronous completion handling on [`OverlayManager`].
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use veldmap_core::clock::SceneClock;
+use veldmap_net::CatalogProvider;
+
+use super::super::LayerId;
+use super::super::asset::LayerOrigin;
+use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster_parts};
+use super::super::mosaic::{CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogMosaicPendingWork};
+use super::super::remote_opener::{
+    CatalogDiscoverPayload, CatalogHydratePayload, CatalogSceneOpenPayload, OpenSlotError,
+    TimelineEpochOpenedData,
+};
+use super::super::scene_content::SceneContent;
+use super::super::stack::OverlayLayer;
+use super::{OverlayManager, OverlayMutation, alloc_seq};
+
+impl OverlayManager {
+    /// Attach or replace the active [`CatalogProvider`] consumed by
+    /// `CatalogTemporalMosaic` layers (zero `layers -> stac` coupling).
+    pub(crate) fn attach_catalog_provider(&mut self, provider: Arc<dyn CatalogProvider>) {
+        self.runtime.attach_catalog_provider(provider);
+    }
+
+    /// Create and insert a live Sentinel-2 L2A `CatalogTemporalMosaic` layer
+    /// immediately (`pin_root = false`, band-scaled logical pyramid VRAM
+    /// appetite, zero auto-`BandStats` scans).
+    pub(crate) fn open_catalog_mosaic(
+        &mut self,
+        request: CatalogMosaicOpenRequest,
+        clock: SceneClock,
+    ) -> Result<(LayerId, OverlayMutation), String> {
+        let id = LayerId(alloc_seq(&mut self.next_layer_id));
+        let layer = OverlayLayer::from_catalog_mosaic(id, request, clock);
+        let mut mutation = OverlayMutation::default();
+        let _ = self.insert_opened_layer(layer, &mut mutation);
+        self.runtime.request_reschedule();
+        Ok((id, mutation))
+    }
+
+    /// Synchronize all live `CatalogTemporalMosaic` layers with `clock`.
+    pub(crate) fn sync_mosaics_to_scene_clock(&mut self, clock: SceneClock) -> bool {
+        let mut changed = false;
+        let mut affected = Vec::new();
+        for layer in self.stack.layers_mut() {
+            if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+                && let Some(cm) = mosaic.as_catalog_mut()
+                && cm.sync_scene_clock(clock)
+            {
+                changed = true;
+                affected.push(layer.id());
+            }
+        }
+        if changed {
+            self.bump_overlay_rev();
+            for id in affected {
+                self.sync_catalog_mosaic(id, true);
+            }
+            self.runtime.request_reschedule();
+        }
+        changed
+    }
+
+    /// Shortest remaining pan/zoom settle debounce delay across active
+    /// `CatalogTemporalMosaic` layers, or `None` when settled / idle.
+    pub(crate) fn mosaic_settle_delay(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.stack
+            .layers()
+            .iter()
+            .filter(|l| l.is_active())
+            .filter_map(|l| match l.kind() {
+                LayerKind::DynamicMosaic(m) => m.as_catalog()?.settle_remaining_delay(now),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Consume any elapsed pan/zoom settle window across active
+    /// `CatalogTemporalMosaic` layers so `SceneState` marks dirty once the
+    /// 300 ms debounce finishes and runs post-settle discovery/opens.
+    pub(super) fn take_mosaic_elapsed_settle(&mut self) -> bool {
+        let now = Instant::now();
+        let mut any = false;
+        for layer in self.stack.layers_mut() {
+            if layer.is_active()
+                && let LayerKind::DynamicMosaic(m) = layer.kind_mut()
+                && let Some(cm) = m.as_catalog_mut()
+            {
+                any |= cm.take_elapsed_settle(now);
+            }
+        }
+        any
+    }
+
+    pub(super) fn edit_catalog_mosaic_layer(
+        &mut self,
+        id: LayerId,
+        edit: CatalogMosaicEdit,
+    ) -> OverlayMutation {
+        let (changed, disabled_scl) = self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
+            layer.apply_catalog_mosaic_edit(edit)
+        });
+        for sk in disabled_scl {
+            self.cancel_stream_if_unused(sk);
+        }
+        if changed {
+            self.bump_overlay_rev();
+            self.sync_catalog_mosaic(id, true);
+            self.runtime.request_reschedule();
+        }
+        OverlayMutation {
+            changed,
+            ..OverlayMutation::default()
+        }
+    }
+
+    /// Reconcile in-flight Tier-1 discoveries, Tier-2 batch hydrations, remote
+    /// COG / BandSet scene opens, and off-screen stream cancellations for `id`.
+    pub(super) fn sync_catalog_mosaic(&mut self, id: LayerId, settled: bool) {
+        let workspace_epoch = self.workspace_epoch;
+        let workspace_cancel = self.workspace_cancel.clone();
+        let offline = self.runtime.is_offline();
+        let has_net = self.runtime.net().is_some();
+
+        let mut pending = CatalogMosaicPendingWork::default();
+        let mut deactivated_streams = Vec::new();
+        let mut state_changed = false;
+
+        if let Some(layer) = self.stack.get_mut(id) {
+            if !layer.is_visible() {
+                layer.cancel_async_loading();
+                self.bump_overlay_rev();
+                return;
+            }
+            if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+                && let Some(cm) = mosaic.as_catalog_mut()
+            {
+                let prev_active_streams = cm.active_stream_count();
+                let prev_summary = cm.to_summary();
+                deactivated_streams = cm.take_deactivated_streams();
+                if has_net {
+                    // While runtime Offline Mode / Pause is active, pass
+                    // `allow_network = false` so Tier-1 discovery still serves
+                    // warm `catalog.sqlite3` pages cleanly without mutating
+                    // `in_flight_hydrate*` or transitioning slots to `Loading`.
+                    pending = cm.take_pending_work(settled, !offline, &workspace_cancel, || {
+                        alloc_seq(&mut self.next_async_open_seq)
+                    });
+                }
+                let after_summary = cm.to_summary();
+                state_changed = prev_active_streams != cm.active_stream_count()
+                    || prev_summary.too_coarse != after_summary.too_coarse
+                    || prev_summary.visible_mgrs_count != after_summary.visible_mgrs_count
+                    || prev_summary.visible_open_scenes != after_summary.visible_open_scenes
+                    || prev_summary.loading_scenes != after_summary.loading_scenes
+                    || prev_summary.discovering_pages != after_summary.discovering_pages
+                    || prev_summary.hydrating_items != after_summary.hydrating_items
+                    || prev_summary.failed_scenes != after_summary.failed_scenes
+                    || prev_summary.last_error != after_summary.last_error;
+            }
+        }
+
+        if state_changed
+            || !deactivated_streams.is_empty()
+            || !pending.discovers.is_empty()
+            || !pending.hydrates.is_empty()
+            || !pending.scene_opens.is_empty()
+        {
+            self.bump_overlay_rev();
+        }
+
+        for sk in deactivated_streams {
+            self.cancel_stream_if_unused(sk);
+        }
+
+        for disc in pending.discovers {
+            let mgrs_tile = disc.mgrs_tile.clone();
+            let month = disc.month;
+            if let Err(err) =
+                self.remote_opener
+                    .begin_catalog_discover(&self.runtime, workspace_epoch, id, disc)
+                && let Some(layer) = self.stack.get_mut(id)
+                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+                && let Some(cm) = mosaic.as_catalog_mut()
+            {
+                let _ = cm.on_discover_complete(mgrs_tile, month, Err(err));
+                self.bump_overlay_rev();
+            }
+        }
+
+        for hyd in pending.hydrates {
+            let seq = hyd.seq;
+            let requested = hyd.item_ids.clone();
+            if let Err(err) =
+                self.remote_opener
+                    .begin_catalog_hydrate(&self.runtime, workspace_epoch, id, hyd)
+                && let Some(layer) = self.stack.get_mut(id)
+                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+                && let Some(cm) = mosaic.as_catalog_mut()
+            {
+                let _ = cm.on_hydrate_complete(seq, &requested, Err(err));
+                self.bump_overlay_rev();
+            }
+        }
+
+        for open in pending.scene_opens {
+            let slot_key = open.slot_key.clone();
+            let open_seq = open.open_seq;
+            let provenance = open.provenance.clone();
+            if let Err(err) = self.remote_opener.begin_open_catalog_scene(
+                &self.runtime,
+                workspace_epoch,
+                id,
+                open,
+            ) && let Some(layer) = self.stack.get_mut(id)
+                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+                && let Some(cm) = mosaic.as_catalog_mut()
+            {
+                let _ = cm.on_scene_open_complete(
+                    slot_key,
+                    open_seq,
+                    provenance,
+                    Err(OpenSlotError::Failed(err)),
+                );
+                self.bump_overlay_rev();
+            }
+        }
+    }
+
+    pub(super) fn handle_catalog_discover_result(
+        &mut self,
+        payload: CatalogDiscoverPayload,
+        mutation: &mut OverlayMutation,
+    ) {
+        let CatalogDiscoverPayload {
+            layer_id,
+            mgrs_tile,
+            month,
+            outcome,
+            ..
+        } = payload;
+        let is_cancelled = matches!(&outcome, Err(err) if err.is_cancelled());
+        let is_offline = matches!(&outcome, Err(veldmap_net::StacError::Offline));
+        let mapped = outcome.map_err(|e| e.to_string());
+        let changed = self.stack.get_mut(layer_id).is_some_and(|layer| {
+            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
+                return false;
+            };
+            let Some(cm) = mosaic.as_catalog_mut() else {
+                return false;
+            };
+            if is_cancelled {
+                cm.on_discover_aborted(&mgrs_tile, month);
+                false
+            } else if is_offline {
+                // Record offline cache miss so we don't spin re-querying SQLite
+                // every frame; cleared automatically on return to Online Mode.
+                cm.on_discover_offline_miss(&mgrs_tile, month);
+                false
+            } else {
+                cm.on_discover_complete(mgrs_tile, month, mapped)
+            }
+        });
+        if changed {
+            self.bump_overlay_rev();
+            mutation.changed = true;
+            if !self.runtime.is_submit_backoff_active() {
+                self.sync_catalog_mosaic(layer_id, true);
+            }
+            self.runtime.request_reschedule();
+        }
+    }
+
+    pub(super) fn handle_catalog_hydrate_result(
+        &mut self,
+        payload: CatalogHydratePayload,
+        mutation: &mut OverlayMutation,
+    ) {
+        let CatalogHydratePayload {
+            layer_id,
+            seq,
+            requested_ids,
+            outcome,
+            ..
+        } = payload;
+        let is_cancelled = matches!(&outcome, Err(err) if err.is_cancelled());
+        let is_offline = matches!(&outcome, Err(veldmap_net::StacError::Offline));
+        let mapped = outcome.map_err(|e| e.to_string());
+        let changed = self.stack.get_mut(layer_id).is_some_and(|layer| {
+            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
+                return false;
+            };
+            let Some(cm) = mosaic.as_catalog_mut() else {
+                return false;
+            };
+            if is_cancelled || is_offline {
+                cm.on_hydrate_aborted(seq, &requested_ids);
+                false
+            } else {
+                cm.on_hydrate_complete(seq, &requested_ids, mapped)
+            }
+        });
+        if changed {
+            self.bump_overlay_rev();
+            mutation.changed = true;
+            if !self.runtime.is_submit_backoff_active() {
+                self.sync_catalog_mosaic(layer_id, true);
+            }
+            self.runtime.request_reschedule();
+        }
+    }
+
+    pub(super) fn handle_catalog_scene_open_result(
+        &mut self,
+        payload: CatalogSceneOpenPayload,
+        mutation: &mut OverlayMutation,
+    ) {
+        let CatalogSceneOpenPayload {
+            layer_id,
+            slot_key,
+            open_seq,
+            provenance,
+            outcome,
+            ..
+        } = payload;
+
+        let is_deferred = matches!(&outcome, Err(OpenSlotError::Busy | OpenSlotError::Offline));
+        let content_res = match outcome {
+            Ok(TimelineEpochOpenedData::RemoteSingle {
+                meta,
+                prefetcher,
+                source,
+                frame,
+            }) => {
+                let relaid = alloc_seq(&mut self.next_relaid);
+                let (asset, _style) = build_single_raster_parts(SingleRasterPartsInput {
+                    name: provenance.scene_id.clone(),
+                    origin: LayerOrigin::Remote { meta, prefetcher },
+                    source,
+                    frame,
+                    crs_override: None,
+                    style: None,
+                    is_scl: false,
+                    relaid,
+                });
+                Ok(SceneContent::Single(Box::new(asset)))
+            }
+            Ok(TimelineEpochOpenedData::BandMath { bands, scl }) => {
+                let ctx_label = format!("mosaic {layer_id:?} scene {}", slot_key.item_id);
+                match self.build_band_math_assets(bands, scl, &ctx_label) {
+                    Ok((band_assets, scl_asset)) => Ok(SceneContent::BandSet {
+                        bands: band_assets,
+                        scl: scl_asset.map(Box::new),
+                    }),
+                    Err(err) => Err(OpenSlotError::Failed(err)),
+                }
+            }
+            Ok(TimelineEpochOpenedData::LocalSingle { .. }) => Err(OpenSlotError::Failed(
+                "unexpected local single result for catalog mosaic scene".to_owned(),
+            )),
+            Err(err) => Err(err),
+        };
+
+        let result = self.stack.get_mut(layer_id).and_then(|layer| {
+            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
+                return None;
+            };
+            let cm = mosaic.as_catalog_mut()?;
+            Some(cm.on_scene_open_complete(slot_key, open_seq, provenance, content_res))
+        });
+
+        let Some((changed, evicted)) = result else {
+            return;
+        };
+        if !changed {
+            return;
+        }
+
+        self.bump_overlay_rev();
+        for slot in evicted {
+            let mut evicted_streams = Vec::new();
+            slot.content
+                .for_each_asset(|a| evicted_streams.push(a.meta().stream_key()));
+            for sk in evicted_streams {
+                self.cancel_stream_if_unused(sk);
+            }
+        }
+        if !is_deferred {
+            mutation.changed = true;
+            mutation.topology_changed = true;
+            if !self.runtime.is_submit_backoff_active() {
+                self.sync_catalog_mosaic(layer_id, true);
+            }
+            self.runtime.request_reschedule();
+        }
+    }
+
+    /// Test helper: open local GeoTIFF band files (+ optional `SCL` file) and
+    /// insert them directly as a ready scene in `CatalogTemporalMosaic` (in
+    /// back-to-front painter's order) for deterministic offline verification of
+    /// cursor provenance, intra-layer swipe probing, analytics, and GeoTIFF export.
+    #[cfg(test)]
+    pub(crate) fn seed_test_catalog_mosaic_bandset_scene(
+        &mut self,
+        layer_id: LayerId,
+        epoch_a: bool,
+        provenance: super::super::mosaic::SceneProvenance,
+        band_paths: &[(&str, &std::path::Path)],
+        scl_path: Option<&std::path::Path>,
+    ) {
+        use super::super::mosaic::{CatalogSceneSlotKey, CatalogStreamKind};
+        use super::super::opener::open_local_raster;
+        use super::super::remote_opener::{OpenedBandAsset, OpenedBandAssetOrigin};
+
+        let cancel = veldmap_core::sync::CancelToken::new();
+        let open_one = |label: &str, path: &std::path::Path| -> OpenedBandAsset {
+            let (source, frame) = open_local_raster(
+                path,
+                &self.runtime.fingerprint_cache,
+                &self.runtime.budget,
+                false,
+                None,
+                &cancel,
+            )
+            .expect("open test band geotiff");
+            OpenedBandAsset {
+                label: label.to_owned(),
+                origin: OpenedBandAssetOrigin::Local {
+                    path: path.to_path_buf(),
+                    crs_override: None,
+                },
+                source,
+                frame,
+                band_index: 0,
+            }
+        };
+        let bands: Vec<OpenedBandAsset> =
+            band_paths.iter().map(|(lbl, p)| open_one(lbl, p)).collect();
+        let scl = scl_path.map(|p| open_one("SCL", p));
+        let (band_assets, scl_asset) = self
+            .build_band_math_assets(bands, scl, &provenance.scene_id)
+            .expect("build test band_math assets");
+        let content = SceneContent::BandSet {
+            bands: band_assets,
+            scl: scl_asset.map(Box::new),
+        };
+        let layer = self.stack.get_mut(layer_id).expect("catalog mosaic layer");
+        let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
+            panic!("expected DynamicMosaic");
+        };
+        let cm = mosaic.as_catalog_mut().expect("CatalogTemporal");
+        let stream_kind = CatalogStreamKind::BandMath(cm.lens().physical_preset());
+        let key = CatalogSceneSlotKey {
+            item_id: provenance.scene_id.clone(),
+            stream_kind,
+        };
+        cm.insert_test_ready_scene(epoch_a, key, content, provenance);
+        self.bump_overlay_rev();
+    }
+}
