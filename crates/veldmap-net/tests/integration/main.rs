@@ -8,6 +8,7 @@
     reason = "INVARIANT: integration test harness helpers panic on setup failure"
 )]
 
+mod catalog;
 mod fetcher;
 mod offline;
 mod range;

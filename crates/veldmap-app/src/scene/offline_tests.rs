@@ -29,6 +29,7 @@ fn air_gapped_startup_never_constructs_net_context_and_blocks_online_toggle() {
         storage.settings().basemap_config(),
         None,
         storage.disk_cache(),
+        storage.catalog_cache(),
         wakeup,
         &budget,
         OfflinePolicy::AirGapped,
@@ -94,6 +95,7 @@ fn runtime_offline_defers_net_context_attaches_on_online_and_preserves_cache_on_
         storage.settings().basemap_config(),
         None,
         storage.disk_cache(),
+        storage.catalog_cache(),
         wakeup,
         &budget,
         OfflinePolicy::RuntimeOffline,
@@ -223,6 +225,7 @@ fn rapid_online_offline_online_toggle_recovers_remote_band_stats_without_camera_
 
     let mut scene = SceneState::new(
         storage.settings().basemap_config(),
+        None,
         None,
         None,
         wakeup,
@@ -355,6 +358,7 @@ fn runtime_offline_to_online_retries_failed_remote_timeline_epochs() {
     // Start in runtime Offline Mode so initial remote Timeline epoch fails offline.
     let mut scene = SceneState::new(
         storage.settings().basemap_config(),
+        None,
         None,
         None,
         wakeup,

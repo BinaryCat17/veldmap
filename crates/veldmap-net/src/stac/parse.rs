@@ -38,16 +38,52 @@ pub(super) fn build_search_payload(collection: &str, query: &StacSearchQuery) ->
         }
     }
 
+    let mut query_filters = Map::new();
     if let Some(max_cc) = query.max_cloud_cover
         && max_cc.is_finite()
     {
         let clamped = f64::from(max_cc.clamp(0.0, 100.0));
-        obj.insert(
-            "query".to_owned(),
-            serde_json::json!({
-                "eo:cloud_cover": { "lte": clamped }
-            }),
+        query_filters.insert(
+            "eo:cloud_cover".to_owned(),
+            serde_json::json!({ "lte": clamped }),
         );
+    }
+    if let Some(grid_code) = &query.grid_code {
+        let trimmed = grid_code.trim();
+        if !trimmed.is_empty() {
+            query_filters.insert("grid:code".to_owned(), serde_json::json!({ "eq": trimmed }));
+        }
+    }
+    if !query_filters.is_empty() {
+        obj.insert("query".to_owned(), Value::Object(query_filters));
+    }
+
+    if let Some(ids) = &query.ids {
+        let cleaned: Vec<Value> = ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| Value::String(id.to_owned()))
+            .collect();
+        if !cleaned.is_empty() {
+            obj.insert("ids".to_owned(), Value::Array(cleaned));
+        }
+    }
+
+    if !query.fields_exclude.is_empty() {
+        let exclude: Vec<Value> = query
+            .fields_exclude
+            .iter()
+            .map(|f| f.trim())
+            .filter(|f| !f.is_empty())
+            .map(|f| Value::String(f.to_owned()))
+            .collect();
+        if !exclude.is_empty() {
+            obj.insert(
+                "fields".to_owned(),
+                serde_json::json!({ "exclude": exclude }),
+            );
+        }
     }
 
     if let Some(sort_by) = query.sort_by {

@@ -18,9 +18,12 @@ use std::sync::Arc;
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{SourceId, StreamKey, TileStreamSpec};
-use veldmap_net::{NetConfig, NetContext};
+use veldmap_net::{
+    CatalogCacheStore, CatalogProvider, EarthSearchCatalogConfig, EarthSearchCatalogProvider,
+    NetConfig, NetContext, StacClient,
+};
 use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
-use veldmap_storage::TileDiskCache;
+use veldmap_storage::{CatalogDiskCache, TileDiskCache};
 
 use crate::analytics::{AnalyticsController, WeightMode};
 use crate::basemap::{BasemapManager, BasemapManagerDeps};
@@ -35,7 +38,7 @@ use crate::layers::{
     RemoteCogRequest,
 };
 use crate::measure::MeasureSession;
-use crate::stac::StacSession;
+use crate::stac::{SqliteCatalogCacheStore, StacSession};
 use crate::storage::settings::BasemapConfigView;
 use crate::vectors::{VectorEdit, VectorIoEvent, VectorLayerId, VectorManager, is_geojson_path};
 
@@ -101,6 +104,8 @@ pub(crate) struct SceneState {
     decode_shutdown: CancelToken,
     decode_pool: Option<TwoLaneDecodePool>,
     net: Option<Arc<NetContext>>,
+    catalog_cache_store: Option<Arc<dyn CatalogCacheStore>>,
+    catalog_provider: Option<Arc<dyn CatalogProvider>>,
     basemap: BasemapManager,
     overlays: OverlayManager,
     vectors: VectorManager,
@@ -125,6 +130,7 @@ impl SceneState {
         basemap_config: BasemapConfigView<'_>,
         gpu_tile_cache_override_bytes: Option<usize>,
         disk_cache: Option<Arc<TileDiskCache>>,
+        catalog_cache: Option<Arc<CatalogDiskCache>>,
         wakeup: Wakeup,
         budget: &MemoryBudget,
         offline_policy: OfflinePolicy,
@@ -185,6 +191,18 @@ impl SceneState {
             shutdown: decode_shutdown.clone(),
         });
 
+        let catalog_cache_store: Option<Arc<dyn CatalogCacheStore>> = catalog_cache
+            .map(|c| Arc::new(SqliteCatalogCacheStore::new(c)) as Arc<dyn CatalogCacheStore>);
+        // Always construct `EarthSearchCatalogProvider` (with `client: None`
+        // when offline at startup) so warm `catalog.sqlite3` pages remain
+        // readable offline without constructing `NetContext`.
+        let catalog_provider: Option<Arc<dyn CatalogProvider>> =
+            Some(Arc::new(EarthSearchCatalogProvider::new(
+                net.as_ref().map(|ctx| StacClient::new(Arc::clone(ctx))),
+                EarthSearchCatalogConfig::default(),
+                catalog_cache_store.clone(),
+            )));
+
         let vram_budget =
             VramBudgetState::new(budget.gpu_tile_cache_bytes, gpu_tile_cache_override_bytes);
         let scene = Self {
@@ -197,6 +215,8 @@ impl SceneState {
             decode_shutdown,
             decode_pool: Some(decode_pool),
             net,
+            catalog_cache_store,
+            catalog_provider,
             basemap,
             overlays,
             vectors,
@@ -274,6 +294,11 @@ impl SceneState {
                 .map_err(|err| format!("Failed to initialize network context: {err}"))?;
             let net = Arc::new(ctx);
             self.net = Some(Arc::clone(&net));
+            self.catalog_provider = Some(Arc::new(EarthSearchCatalogProvider::new(
+                Some(StacClient::new(Arc::clone(&net))),
+                EarthSearchCatalogConfig::default(),
+                self.catalog_cache_store.clone(),
+            )));
             basemap_outcome = Some(self.basemap.attach_net(Arc::clone(&net)));
             self.overlays.attach_net(Arc::clone(&net));
             self.stac.attach_net(net);
@@ -915,6 +940,13 @@ impl SceneState {
         self.overlays.finish_shutdown();
         self.vectors.finish_shutdown();
         self.basemap.finish_shutdown();
+        if let Some(provider) = self.catalog_provider.take() {
+            tracing::debug!(
+                provider_id = provider.provider_id(),
+                collection = provider.collection(),
+                "Released catalog provider during scene shutdown"
+            );
+        }
         if let Some(net) = self.net.take() {
             net.shutdown();
         }

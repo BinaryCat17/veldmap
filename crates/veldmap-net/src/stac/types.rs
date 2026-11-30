@@ -25,7 +25,7 @@ pub(super) const MAX_STAC_SEARCH_LIMIT: usize = 100;
 pub const MAX_STAC_PAGINATED_ITEMS: usize = 500;
 
 /// Errors returned by STAC catalog search and item-fetch requests.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum StacError {
     #[error("STAC request cancelled")]
     Cancelled,
@@ -274,6 +274,15 @@ pub struct StacSearchQuery {
     /// Optional STAC API `sortby` directive (`None` omits `"sortby"` for
     /// compatibility with minimal catalogs).
     pub sort_by: Option<StacSortBy>,
+    /// Optional exact STAC `grid:code` query filter (e.g. `"MGRS-32TLS"`).
+    pub grid_code: Option<String>,
+    /// Optional list of specific STAC item IDs to fetch in one batched `/search`
+    /// POST request (used for Tier-2 active-scene hydration).
+    pub ids: Option<Vec<String>>,
+    /// Optional STAC API Fields extension `fields.exclude` paths (e.g.
+    /// `["assets", "geometry", "links", "stac_extensions"]` for lightweight
+    /// Tier-1 timeline discovery).
+    pub fields_exclude: Vec<String>,
     /// Maximum items to return (`1..=100`).
     pub limit: usize,
 }
@@ -286,6 +295,9 @@ impl Default for StacSearchQuery {
             datetime: None,
             max_cloud_cover: None,
             sort_by: None,
+            grid_code: None,
+            ids: None,
+            fields_exclude: Vec::new(),
             limit: 20,
         }
     }

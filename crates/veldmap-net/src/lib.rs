@@ -12,6 +12,8 @@
 //!
 //! ## Internal Modules
 //! - `basemap` — Live WMTS/XYZ/TMS URL templates and validation specs.
+//! - `catalog` — Storage-agnostic `CatalogProvider` / `CatalogCacheStore` ports
+//!   and two-tier Earth Search discovery.
 //! - `context` — Shared `NetContext` owning the `tokio` runtime, split HTTP
 //!   clients, host limiters, `RangeBlockPool`, and `PrefetchBudget`.
 //! - `fetcher` — Two-stage disk/HTTP live basemap scheduler and worker pool.
@@ -20,6 +22,8 @@
 //! - `range` — 1-RTT HTTP Range `ByteSource`, 64 KiB O(1) LRU block pool /
 //!   pinned-prefetch budget tracker, and singleflight coalesced prefetching.
 //! - `redact` — Credential, userinfo, and query-string display redaction.
+//! - `singleflight` — Generic async singleflight and variable-TTL coalescing
+//!   cache.
 //! - `stac` — STAC search/pagination client, auth modes, and singleflight item
 //!   refresh cache.
 //! - `url` — URL authority, origin comparison, canonicalization, and presigned
@@ -30,18 +34,27 @@
 use thiserror::Error;
 
 mod basemap;
+mod catalog;
 mod context;
 mod fetcher;
 mod http;
 mod limiter;
 mod range;
 mod redact;
+mod singleflight;
 mod stac;
 mod url;
 
 pub use basemap::{
     CUSTOM_MAX_LEVEL_MAX, CUSTOM_MAX_LEVEL_MIN, CustomBasemapConfig, LiveBasemapSpec,
     is_valid_gibs_date, validate_custom_url_template,
+};
+pub use catalog::{
+    CatalogBoxFuture, CatalogCacheEntry, CatalogCacheError, CatalogCacheStore, CatalogCell,
+    CatalogPageKey, CatalogProvider, CatalogTickItem, CatalogTickPage, DEFAULT_ACTIVE_WINDOW_DAYS,
+    DEFAULT_ACTIVE_WINDOW_TTL_SECS, DEFAULT_HISTORICAL_TTL_SECS, DEFAULT_STAC_DISCOVERY_PERMITS,
+    EarthSearchCatalogConfig, EarthSearchCatalogProvider, TIER1_EXCLUDED_FIELDS,
+    TIER2_EXCLUDED_FIELDS, YearMonth,
 };
 pub use context::{NetConfig, NetContext};
 #[cfg(any(test, feature = "test-support"))]
@@ -53,6 +66,7 @@ pub use fetcher::{
 pub use http::is_valid_custom_header_name;
 pub use range::{HttpRangeConfig, HttpRangeSource, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError};
 pub use redact::sanitize_url_for_display;
+pub use singleflight::{DEFAULT_SINGLEFLIGHT_MAX_ENTRIES, FlightError, SingleflightTtlCache};
 pub use stac::{
     MAX_STAC_PAGINATED_ITEMS, StacAsset, StacAuth, StacCatalogConfig, StacClient, StacError,
     StacItem, StacItemFlightCache, StacNextLink, StacNextMethod, StacRasterBandMeta,

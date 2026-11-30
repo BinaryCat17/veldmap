@@ -256,3 +256,33 @@ fn build_search_payload_emits_sortby_only_when_requested_and_parses_next_links()
     assert!(next_post.merge);
     assert!(next_post.body.as_deref().unwrap().contains("cursor-2"));
 }
+
+#[test]
+fn build_search_payload_emits_ids_fields_exclude_and_grid_code() {
+    let payload = build_search_payload(
+        "sentinel-2-l2a",
+        &StacSearchQuery {
+            max_cloud_cover: Some(25.0),
+            grid_code: Some("MGRS-32TLS".to_owned()),
+            ids: Some(vec![
+                "S2A_1".to_owned(),
+                "  ".to_owned(),
+                "S2B_2".to_owned(),
+            ]),
+            fields_exclude: vec!["assets".to_owned(), "geometry".to_owned()],
+            ..StacSearchQuery::default()
+        },
+    );
+    assert_eq!(payload["ids"], serde_json::json!(["S2A_1", "S2B_2"]));
+    assert_eq!(
+        payload["fields"],
+        serde_json::json!({"exclude": ["assets", "geometry"]})
+    );
+    assert_eq!(
+        payload["query"],
+        serde_json::json!({
+            "eo:cloud_cover": { "lte": 25.0 },
+            "grid:code": { "eq": "MGRS-32TLS" }
+        })
+    );
+}

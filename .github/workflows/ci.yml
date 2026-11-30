@@ -197,7 +197,9 @@ jobs:
               r"CursorProber|TileWriteWorker|SingleThreadWorker|VeldmapApp|SwipeState|"
               r"PngExportController|AnalyticsController|GeoTiffExportController|"
               r"SessionRestoreTracker|DialogHost|GlobePaintCallback|"
-              r"NetContext|TileDiskCache|TwoLaneDecodePool|StacClient)\b|"
+              r"NetContext|TileDiskCache|CatalogDiskCache|SqliteCatalogCacheStore|"
+              r"CatalogProvider|CatalogCacheStore|EarthSearchCatalogProvider|"
+              r"TwoLaneDecodePool|StacClient)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|worker)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )

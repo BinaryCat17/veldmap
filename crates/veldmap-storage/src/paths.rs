@@ -59,6 +59,13 @@ impl StoragePaths {
     pub fn tile_cache_db_path(&self) -> PathBuf {
         self.cache_dir.join("tiles.sqlite3")
     }
+
+    /// Path to the dedicated SQLite WAL spatial-temporal catalog cache
+    /// (`cache_dir/catalog.sqlite3`), kept separate from `tiles.sqlite3` to
+    /// prevent schema-upgrade tile wipes and tile-write WAL contention.
+    pub fn catalog_cache_db_path(&self) -> PathBuf {
+        self.cache_dir.join("catalog.sqlite3")
+    }
 }
 
 #[cfg(test)]
@@ -75,6 +82,10 @@ mod tests {
         assert_eq!(
             paths.tile_cache_db_path(),
             PathBuf::from("/tmp/veldmap-test-root/cache/tiles.sqlite3")
+        );
+        assert_eq!(
+            paths.catalog_cache_db_path(),
+            PathBuf::from("/tmp/veldmap-test-root/cache/catalog.sqlite3")
         );
     }
 }

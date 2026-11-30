@@ -135,6 +135,7 @@ impl StacCatalogPreset {
             max_cloud_cover: (temporal && request.filter_clouds).then_some(request.max_cloud_cover),
             sort_by: temporal.then(|| request.sort_by.to_net_sort()).flatten(),
             limit: request.limit,
+            ..StacSearchQuery::default()
         }
     }
 }

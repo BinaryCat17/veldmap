@@ -8,6 +8,7 @@
 
 mod aoi;
 mod auth;
+mod catalog_cache;
 mod pagination;
 mod requests;
 mod session;
@@ -28,6 +29,7 @@ pub(crate) use auth::{
     AuthTrust, build_stac_item_refresh_policy, resolve_persisted_cog_auth,
     sanitize_imported_auth_mode,
 };
+pub(crate) use catalog_cache::SqliteCatalogCacheStore;
 pub(crate) use session::StacSession;
 pub(crate) use timeline::{StacTimelineGroupView, StacTimelineMode};
 pub(crate) use types::{StacCatalogPreset, StacProfileView, StacSearchRequest, StacSortOption};

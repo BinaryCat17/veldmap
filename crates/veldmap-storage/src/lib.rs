@@ -9,6 +9,8 @@
 //!
 //! ## Internal Modules
 //! - `atomic` — Durable fsync'd atomic file and private (`0600`) JSON helpers.
+//! - `catalog_cache` — Dedicated crash-safe SQLite WAL spatial-temporal catalog
+//!   cache (`catalog.sqlite3`).
 //! - `file_source` — Safe positioned local `ByteSource` (`pread`/`seek_read`).
 //! - `fingerprint` — Sampled BLAKE3 fingerprinting and bounded stat cache.
 //! - `host` — Cross-OS physical RAM detection (`detect_memory_budget`).
@@ -22,6 +24,7 @@ use thiserror::Error;
 use veldmap_core::io::IoError;
 
 mod atomic;
+mod catalog_cache;
 mod file_source;
 mod fingerprint;
 mod host;
@@ -31,6 +34,9 @@ mod tile_cache;
 pub use atomic::{
     read_json_limited, read_json_or_default_with_backup, write_atomic_durable,
     write_file_atomic_durable, write_json_durable, write_json_durable_private,
+};
+pub use catalog_cache::{
+    CatalogDiskCache, CatalogDiskEntry, CatalogDiskStats, DEFAULT_CATALOG_CACHE_MAX_BYTES,
 };
 pub use file_source::{LocalFileSource, read_regular_file_utf8_limited};
 pub use fingerprint::LocalFingerprintCache;

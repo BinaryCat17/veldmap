@@ -126,11 +126,11 @@ fn stac_search_parses_sentinel2_assets_raster_bands_auth_and_redacts_secrets() {
 
     let query = StacSearchQuery {
         bbox: Some([7.5, 45.8, 9.2, 47.1]),
-        intersects: None,
         datetime: Some("2023-08-01T00:00:00Z/2023-08-31T23:59:59Z".to_owned()),
         max_cloud_cover: Some(20.0),
         sort_by: Some(StacSortBy::Newest),
         limit: 10,
+        ..StacSearchQuery::default()
     };
 
     let result = net

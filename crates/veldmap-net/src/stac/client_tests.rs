@@ -27,11 +27,8 @@ fn append_search_path_and_sas_preserve_query_and_fragment() {
 fn prepare_search_request_redacts_short_custom_api_key_and_sas_and_bearer() {
     let query = StacSearchQuery {
         bbox: Some([0.0, 0.0, 1.0, 1.0]),
-        intersects: None,
-        datetime: None,
-        max_cloud_cover: None,
-        sort_by: None,
         limit: 10,
+        ..StacSearchQuery::default()
     };
 
     let api_key_cfg = StacCatalogConfig {

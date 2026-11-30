@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::Wakeup;
-use veldmap_storage::{StorageError, StoragePaths, TileDiskCache};
+use veldmap_storage::{
+    CatalogDiskCache, DEFAULT_CATALOG_CACHE_MAX_BYTES, StorageError, StoragePaths, TileDiskCache,
+};
 
 use self::session::AppSession;
 use self::settings::AppSettings;
@@ -41,6 +43,7 @@ pub(crate) struct AppStorage {
     settings: AppSettings,
     session: AppSession,
     disk_cache: Option<Arc<TileDiskCache>>,
+    catalog_cache: Option<Arc<CatalogDiskCache>>,
     disk_worker: Option<DiskCacheWorker>,
     persistence_faults: Arc<PersistenceFaults>,
     last_stats_write_gen: u64,
@@ -87,6 +90,20 @@ impl AppStorage {
             }
         });
 
+        let catalog_cache = resolved_paths.as_ref().and_then(|p| {
+            match CatalogDiskCache::open(p.catalog_cache_db_path(), DEFAULT_CATALOG_CACHE_MAX_BYTES)
+            {
+                Ok(cache) => Some(Arc::new(cache)),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to open SQLite catalog disk cache; continuing without catalog cache"
+                    );
+                    None
+                }
+            }
+        });
+
         let persistence_faults = Arc::new(PersistenceFaults::default());
         let disk_worker = DiskCacheWorker::spawn(
             disk_cache.as_ref().map(Arc::clone),
@@ -100,6 +117,7 @@ impl AppStorage {
             settings,
             session,
             disk_cache,
+            catalog_cache,
             disk_worker,
             persistence_faults,
             last_stats_write_gen: 0,
@@ -181,6 +199,10 @@ impl AppStorage {
 
     pub(crate) fn disk_cache(&self) -> Option<Arc<TileDiskCache>> {
         self.disk_cache.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn catalog_cache(&self) -> Option<Arc<CatalogDiskCache>> {
+        self.catalog_cache.as_ref().map(Arc::clone)
     }
 
     /// Update and durably persist [`AppSettings`] asynchronously when changed,

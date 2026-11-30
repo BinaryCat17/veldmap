@@ -365,6 +365,7 @@ impl VeldmapApp {
             settings.basemap_config(),
             settings.gpu_tile_cache_override_bytes(),
             storage.disk_cache(),
+            storage.catalog_cache(),
             wakeup,
             &budget,
             offline_policy,
