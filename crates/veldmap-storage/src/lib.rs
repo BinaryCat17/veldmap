@@ -14,8 +14,12 @@
 //!   cache (`catalog.sqlite3`).
 //! - `file_source` — Safe positioned local `ByteSource` (`pread`/`seek_read`).
 //! - `fingerprint` — Sampled BLAKE3 fingerprinting and bounded stat cache.
+//! - `gpkg` — Pure-Rust OGC GeoPackage (`.gpkg`) vector reader/writer with
+//!   QGIS-compatible R-Tree trigger functions and `?immutable=1` URI fallback.
 //! - `host` — Cross-OS physical RAM detection (`detect_memory_budget`).
 //! - `paths` — Injectable OS-native `StoragePaths` directories.
+//! - `shapefile` — Pure-Rust read-only ESRI Shapefile (`.shp`) reader with
+//!   `.prj` CRS reprojection, `.cpg`/LDID encodings, and ring containment.
 //! - `sqlite_util` — Shared SQLite WAL pragmas, schema upgrade/recreation, and
 //!   monotonic LRU timestamp helpers for [`TileDiskCache`] and
 //!   [`CatalogDiskCache`].
@@ -32,8 +36,10 @@ mod atomic;
 mod catalog_cache;
 mod file_source;
 mod fingerprint;
+pub mod gpkg;
 mod host;
 mod paths;
+pub mod shapefile;
 mod sqlite_util;
 mod tile_cache;
 pub mod wire;
@@ -49,8 +55,17 @@ pub use file_source::{LocalFileSource, read_regular_file_utf8_limited};
 pub use fingerprint::LocalFingerprintCache;
 #[cfg(any(test, feature = "test-support"))]
 pub use fingerprint::fingerprint_byte_source;
+pub use gpkg::{
+    GpkgError, GpkgLayerInfo, GpkgReadOptions, GpkgWriteOptions, MAX_GPKG_FEATURES,
+    MAX_GPKG_FILE_BYTES, MAX_GPKG_GEOMETRY_BYTES, list_gpkg_layers, open_gpkg_readwrite, read_gpkg,
+    register_gpkg_rtree_functions, write_gpkg,
+};
 pub use host::detect_memory_budget;
 pub use paths::StoragePaths;
+pub use shapefile::{
+    MAX_SHAPEFILE_BYTES, MAX_SHAPEFILE_FEATURES, ShapefileError, ShapefileReadOptions,
+    read_shapefile,
+};
 pub use tile_cache::{DiskCacheStats, DiskTileEntry, DiskTileKey, TileBlobEncoding, TileDiskCache};
 
 #[cfg(any(test, feature = "test-support"))]

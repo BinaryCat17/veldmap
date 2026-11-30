@@ -12,9 +12,11 @@
 //! - [`expr`] — Bounded stack-machine [`expr::BandExpr`] AST, compiler, and
 //!   native-`f64` evaluator with [`expr::DiffSign`].
 //! - [`geo`] — WGS84 geodesy, Krueger & pure-Rust `proj4rs`/`proj4wkt` CRS
-//!   projections, MGRS/DD/DMS parsing & formatting, Karney geodesics, GeoJSON/WKT &
-//!   spherical tessellation, encapsulated raster [`geo::Frame`] bindings,
-//!   nadir `f64` Reverse-Z [`geo::Camera`], and oblate culling.
+//!   projections, MGRS/DD/DMS parsing & formatting, Karney geodesics & source-CRS
+//!   planar shoelace area, GeoJSON/WKT/WKB, columnar [`geo::FeatureTable`] with
+//!   3D unit-sphere `rstar` spatial indexing, spherical tessellation, encapsulated
+//!   raster [`geo::Frame`] bindings, nadir `f64` Reverse-Z [`geo::Camera`], and
+//!   oblate culling.
 //! - [`io`] — Synchronous caller-buffered [`io::ByteSource`] &
 //!   [`io::BufferedByteReader`] random-access I/O traits.
 //! - [`sync`] — Zero-dependency [`sync::CancelToken`], [`sync::Wakeup`], and

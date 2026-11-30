@@ -258,6 +258,17 @@ impl Projection {
         }
     }
 
+    /// Return `true` when this projection is Spherical Web Mercator
+    /// (`EPSG:3857`), whether constructed via [`Projection::WebMercator`] or
+    /// loaded from WKT/PROJ via [`Projection::Proj4`].
+    pub fn is_web_mercator(&self) -> bool {
+        match self {
+            Self::WebMercator => true,
+            Self::Proj4(proj) => proj.is_web_mercator(),
+            Self::Transverse { .. } => false,
+        }
+    }
+
     /// Periodic easting wrap width in projection units for cylindrical
     /// antimeridian-wrapping projections (Web Mercator `2 * pi * a`), or `None`
     /// when easting does not wrap periodically.

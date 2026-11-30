@@ -42,14 +42,14 @@ fn sibling_temp_path(parent: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(parent: &Path) {
+pub(crate) fn sync_parent_dir(parent: &Path) {
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_parent: &Path) {}
+pub(crate) fn sync_parent_dir(_parent: &Path) {}
 
 #[cfg(windows)]
 fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
@@ -63,7 +63,7 @@ fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
     // On Windows, a transient antivirus/indexer scan or concurrent reader can
     // momentarily hold the destination path; retry briefly before failing.
     let mut last_err = None;
@@ -81,7 +81,7 @@ fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(tmp, target)
 }
 

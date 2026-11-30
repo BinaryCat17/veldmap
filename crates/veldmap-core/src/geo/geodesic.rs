@@ -9,6 +9,8 @@ use geographiclib_rs::{
     Geodesic, GeodesicLine, InverseGeodesic, PolygonArea, Winding, geodesic_capability as caps,
 };
 
+use super::crs::CrsSpec;
+use super::geojson::GeoJsonGeometry;
 use super::shapes::{GeoPoint, Polygon, dedup_geo_ring};
 
 /// Result of Karney's inverse geodesic problem between two WGS84 points.
@@ -27,6 +29,27 @@ pub struct GeodesicPolygonMeasurement {
     pub perimeter_m: f64,
     /// Unsigned ellipsoidal area on WGS84 in square metres.
     pub area_m2: f64,
+}
+
+/// Distortion warning attached to a planar (source-CRS) area computation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlanarAreaWarning {
+    /// Spherical Web Mercator (`EPSG:3857`) exaggerates planar areas by
+    /// `sec²(latitude)` (2× at 45°, 4× at 60°); prefer WGS84 geodesic area.
+    WebMercatorDistortion,
+}
+
+/// Result of planar (source-CRS shoelace) polygon measurement converted to SI
+/// metres / square metres via [`CrsSpec::linear_unit_to_metres`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PlanarPolygonMeasurement {
+    /// Planar perimeter in metres (`source_units * linear_unit_to_metres`).
+    pub perimeter_m: f64,
+    /// Unsigned planar shoelace area in square metres
+    /// (`source_units² * linear_unit_to_metres²`).
+    pub area_m2: f64,
+    /// Optional distortion warning (e.g. `EPSG:3857` Web Mercator).
+    pub warning: Option<PlanarAreaWarning>,
 }
 
 /// Shortest ellipsoidal distance between two WGS84 points in metres.
@@ -119,6 +142,189 @@ pub fn polygon_area_m2(polygon: &Polygon) -> f64 {
     if net.is_finite() { net.max(0.0) } else { 0.0 }
 }
 
+/// Exact WGS84 ellipsoidal area in square metres of a [`GeoJsonGeometry`]
+/// (`Polygon` or `MultiPolygon`), or `None` for non-areal geometries.
+pub fn geodesic_geometry_area_m2(geom: &GeoJsonGeometry) -> Option<f64> {
+    match geom {
+        GeoJsonGeometry::Polygon(p) => Some(polygon_area_m2(p)),
+        GeoJsonGeometry::MultiPolygon(ps) => Some(ps.iter().map(polygon_area_m2).sum()),
+        _ => None,
+    }
+}
+
+/// Signed planar shoelace area in native 2D units² (positive for
+/// counter-clockwise rings, negative for clockwise rings).
+///
+/// Coordinates are shifted relative to the first finite vertex to avoid
+/// catastrophic floating-point cancellation at large false eastings/northings
+/// (e.g., UTM or State Plane grids).
+pub fn planar_ring_signed_area_units2(ring: &[(f64, f64)]) -> f64 {
+    let finite: Vec<(f64, f64)> = ring
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if finite.len() < 3 {
+        return 0.0;
+    }
+    let (x0, y0) = finite[0];
+    let mut sum = 0.0;
+    let n = finite.len();
+    for i in 0..n {
+        let (ax, ay) = (finite[i].0 - x0, finite[i].1 - y0);
+        let (bx, by) = (finite[(i + 1) % n].0 - x0, finite[(i + 1) % n].1 - y0);
+        sum += ax * by - bx * ay;
+    }
+    if sum.is_finite() { 0.5 * sum } else { 0.0 }
+}
+
+fn planar_ring_perimeter_units(ring: &[(f64, f64)]) -> f64 {
+    let finite: Vec<(f64, f64)> = ring
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if finite.len() < 2 {
+        return 0.0;
+    }
+    let n = finite.len();
+    let mut total = 0.0;
+    for i in 0..n {
+        let (ax, ay) = finite[i];
+        let (bx, by) = finite[(i + 1) % n];
+        let seg = (bx - ax).hypot(by - ay);
+        if seg.is_finite() {
+            total += seg;
+        }
+    }
+    total
+}
+
+/// Planar (source-CRS) perimeter (m) and unsigned shoelace area (m²) of a
+/// closed 2D ring given in `crs`'s native linear units.
+///
+/// Returns `None` for geographic (degree-based) CRSs where planar shoelace area
+/// is undefined. Flags [`PlanarAreaWarning::WebMercatorDistortion`] on both
+/// [`super::Projection::WebMercator`] and WKT/PROJ-loaded `EPSG:3857`.
+pub fn planar_ring_perimeter_and_area(
+    ring: &[(f64, f64)],
+    crs: &CrsSpec,
+) -> Option<PlanarPolygonMeasurement> {
+    let unit_m = crs.linear_unit_to_metres()?;
+    let perimeter_m = planar_ring_perimeter_units(ring) * unit_m;
+    let area_m2 = planar_ring_signed_area_units2(ring).abs() * (unit_m * unit_m);
+    Some(PlanarPolygonMeasurement {
+        perimeter_m: if perimeter_m.is_finite() {
+            perimeter_m.max(0.0)
+        } else {
+            0.0
+        },
+        area_m2: if area_m2.is_finite() {
+            area_m2.max(0.0)
+        } else {
+            0.0
+        },
+        warning: crs
+            .is_web_mercator()
+            .then_some(PlanarAreaWarning::WebMercatorDistortion),
+    })
+}
+
+/// Planar (source-CRS) measurement of a polygon given as native CRS rings
+/// (`exterior` + `holes`), subtracting interior hole areas.
+///
+/// Returns `None` for geographic CRSs.
+pub fn planar_polygon_measurement(
+    exterior: &[(f64, f64)],
+    holes: &[&[(f64, f64)]],
+    crs: &CrsSpec,
+) -> Option<PlanarPolygonMeasurement> {
+    let unit_m = crs.linear_unit_to_metres()?;
+    let scale_area = unit_m * unit_m;
+    let ext_area = planar_ring_signed_area_units2(exterior).abs() * scale_area;
+    let holes_area: f64 = holes
+        .iter()
+        .map(|h| planar_ring_signed_area_units2(h).abs() * scale_area)
+        .sum();
+    let net_area = (ext_area - holes_area).max(0.0);
+    let perimeter_m = planar_ring_perimeter_units(exterior) * unit_m;
+    Some(PlanarPolygonMeasurement {
+        perimeter_m: if perimeter_m.is_finite() {
+            perimeter_m.max(0.0)
+        } else {
+            0.0
+        },
+        area_m2: if net_area.is_finite() { net_area } else { 0.0 },
+        warning: crs
+            .is_web_mercator()
+            .then_some(PlanarAreaWarning::WebMercatorDistortion),
+    })
+}
+
+fn project_ring_to_crs(ring: &[GeoPoint], crs: &CrsSpec) -> Option<Vec<(f64, f64)>> {
+    let pts = dedup_geo_ring(ring);
+    if pts.len() < 3 {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(pts.len());
+    for pt in pts {
+        out.push(crs.from_wgs84(pt)?);
+    }
+    Some(out)
+}
+
+/// Project a WGS84 [`Polygon`] into `crs` and compute its planar (source-CRS)
+/// shoelace area and exterior perimeter in SI metres.
+///
+/// Returns `None` for geographic CRSs or if any vertex fails projection into
+/// `crs`.
+pub fn planar_wgs84_polygon_measurement(
+    polygon: &Polygon,
+    crs: &CrsSpec,
+) -> Option<PlanarPolygonMeasurement> {
+    let _ = crs.linear_unit_to_metres()?;
+    let ext = project_ring_to_crs(&polygon.exterior.points, crs)?;
+    let mut holes_buf: Vec<Vec<(f64, f64)>> = Vec::with_capacity(polygon.holes.len());
+    for hole in &polygon.holes {
+        holes_buf.push(project_ring_to_crs(&hole.points, crs)?);
+    }
+    let hole_slices: Vec<&[(f64, f64)]> = holes_buf.iter().map(Vec::as_slice).collect();
+    planar_polygon_measurement(&ext, &hole_slices, crs)
+}
+
+/// Project a WGS84 [`GeoJsonGeometry`] (`Polygon` or `MultiPolygon`) into `crs`
+/// and compute its planar (source-CRS) shoelace area and exterior perimeter.
+///
+/// Returns `None` for geographic CRSs, non-areal geometries, or projection
+/// failure.
+pub fn planar_geometry_area_m2(
+    geom: &GeoJsonGeometry,
+    crs: &CrsSpec,
+) -> Option<PlanarPolygonMeasurement> {
+    let _ = crs.linear_unit_to_metres()?;
+    let warning = crs
+        .is_web_mercator()
+        .then_some(PlanarAreaWarning::WebMercatorDistortion);
+    match geom {
+        GeoJsonGeometry::Polygon(p) => planar_wgs84_polygon_measurement(p, crs),
+        GeoJsonGeometry::MultiPolygon(ps) => {
+            let mut perimeter_m = 0.0;
+            let mut area_m2 = 0.0;
+            for p in ps {
+                let m = planar_wgs84_polygon_measurement(p, crs)?;
+                perimeter_m += m.perimeter_m;
+                area_m2 += m.area_m2;
+            }
+            Some(PlanarPolygonMeasurement {
+                perimeter_m,
+                area_m2,
+                warning,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Signed ellipsoidal area (m²) of a ring with counter-clockwise = positive
 /// (folded into `(-A_earth/2, +A_earth/2]` by `PolygonArea::compute(true)`).
 pub(super) fn ring_signed_area_m2(ring: &[GeoPoint]) -> f64 {
@@ -176,65 +382,5 @@ pub(super) fn sample_geodesic_arc(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn karney_inverse_matches_reference_geodesic_distance() {
-        // GeographicLib README example: LAX (34.095925, -118.2884237) to Tallinn (59.4323439, 24.7341649)
-        let d = geodesic_distance_m(34.095_925, -118.288_423_7, 59.432_343_9, 24.734_164_9);
-        assert!(
-            (d - 9_094_718.727_5).abs() < 1e-2,
-            "expected ~9,094,718.73 m, got {d}"
-        );
-        let inv = geodesic_inverse(34.095_925, -118.288_423_7, 59.432_343_9, 24.734_164_9);
-        assert!((inv.distance_m - d).abs() < 1e-6);
-    }
-
-    #[test]
-    fn polygon_area_matches_unit_degree_square() {
-        let outer = vec![
-            GeoPoint::new(0.0, 0.0),
-            GeoPoint::new(0.0, 1.0),
-            GeoPoint::new(1.0, 1.0),
-            GeoPoint::new(1.0, 0.0),
-        ];
-        let m = ring_perimeter_and_area(&outer);
-        assert!((m.area_m2 - 12_308_778_361.47).abs() < 1.0);
-        assert!((m.perimeter_m - 443_770.917).abs() < 0.05);
-
-        // Reversed winding yields identical unsigned area.
-        let mut rev = outer.clone();
-        rev.reverse();
-        let m_rev = ring_perimeter_and_area(&rev);
-        assert!((m_rev.area_m2 - m.area_m2).abs() < 1e-3);
-
-        // Hole subtraction in polygon_area_m2.
-        let poly_no_hole = Polygon {
-            exterior: crate::geo::Ring { points: outer },
-            holes: Vec::new(),
-        };
-        let poly_with_hole = Polygon {
-            exterior: poly_no_hole.exterior.clone(),
-            holes: vec![crate::geo::Ring {
-                points: vec![
-                    GeoPoint::new(0.25, 0.25),
-                    GeoPoint::new(0.25, 0.75),
-                    GeoPoint::new(0.75, 0.75),
-                    GeoPoint::new(0.75, 0.25),
-                ],
-            }],
-        };
-        let full = polygon_area_m2(&poly_no_hole);
-        let net = polygon_area_m2(&poly_with_hole);
-        assert!((net - full * 0.75).abs() / full < 1e-3);
-    }
-
-    #[test]
-    fn sample_geodesic_arc_densifies_long_segments() {
-        let pts = sample_geodesic_arc(GeoPoint::new(0.0, 0.0), GeoPoint::new(0.0, 20.0), 2.0);
-        assert!(pts.len() >= 11);
-        assert_eq!(pts.first().copied(), Some(GeoPoint::new(0.0, 0.0)));
-        assert_eq!(pts.last().copied(), Some(GeoPoint::new(0.0, 20.0)));
-    }
-}
+#[path = "geodesic_tests.rs"]
+mod tests;

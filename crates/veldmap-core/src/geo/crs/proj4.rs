@@ -161,6 +161,46 @@ impl Proj4Projection {
         if m.is_finite() && m > 0.0 { m } else { 1.0 }
     }
 
+    /// Return `true` when this PROJ/WKT definition represents Spherical Web
+    /// Mercator (`EPSG:3857` / `Pseudo-Mercator` / `Auxiliary Sphere`).
+    pub(in crate::geo) fn is_web_mercator(&self) -> bool {
+        if self.epsg == Some(3857) {
+            return true;
+        }
+        let mut is_merc = false;
+        let mut has_null_nadgrid = false;
+        for tok in self.proj_string.split_whitespace() {
+            let lower = tok.to_ascii_lowercase();
+            if lower == "+proj=webmerc" {
+                return true;
+            }
+            if lower == "+proj=merc" {
+                is_merc = true;
+            } else if lower == "+nadgrids=@null" {
+                has_null_nadgrid = true;
+            }
+        }
+        if !is_merc {
+            return false;
+        }
+        let (a, b) = self.proj.ellipse_parameters();
+        let is_sphere = (a - b).abs() <= 1.0;
+        if is_sphere || has_null_nadgrid {
+            return true;
+        }
+        let check_name = |s: &str| {
+            let upper = s.to_ascii_uppercase();
+            upper.contains("3857")
+                || upper.contains("PSEUDO-MERCATOR")
+                || upper.contains("PSEUDO_MERCATOR")
+                || upper.contains("WEB_MERCATOR")
+                || upper.contains("WEB MERCATOR")
+                || upper.contains("AUXILIARY_SPHERE")
+                || upper.contains("POPULAR_VISUALISATION")
+        };
+        check_name(&self.label) || self.wkt.as_deref().is_some_and(check_name)
+    }
+
     /// Optional datum warning (unshifted foreign datum or missing shift grid).
     pub fn datum_warning(&self) -> Option<&DatumWarning> {
         self.warning.as_ref()

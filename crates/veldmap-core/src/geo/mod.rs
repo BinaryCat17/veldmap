@@ -14,6 +14,8 @@ mod geojson;
 mod mgrs;
 pub(crate) mod sag;
 mod shapes;
+mod vector;
+mod wkb;
 
 pub use binding::{
     ExportCrs, Frame, FrameExportGeoref, PixelGeoSample, SingletonAxisPolicy, Tie, TieGrid,
@@ -31,7 +33,10 @@ pub use crs::{
 pub use cull::{Ball, CullFrustum};
 pub use footprint::FootprintBounds;
 pub use geodesic::{
-    GeodesicPolygonMeasurement, polygon_area_m2, polyline_length_m, ring_perimeter_and_area,
+    GeodesicPolygonMeasurement, PlanarAreaWarning, PlanarPolygonMeasurement,
+    geodesic_geometry_area_m2, planar_geometry_area_m2, planar_polygon_measurement,
+    planar_ring_perimeter_and_area, planar_ring_signed_area_units2,
+    planar_wgs84_polygon_measurement, polygon_area_m2, polyline_length_m, ring_perimeter_and_area,
 };
 pub(crate) use geodesy::{EQUATORIAL_CIRCUMFERENCE_M, unwind as unwind_lon_deg};
 pub use geodesy::{Ellipsoid, Geodetic, SEMI_MAJOR_M, WGS84};
@@ -43,6 +48,15 @@ pub use geojson::{
 };
 pub use mgrs::{format_wgs84_to_mgrs, mgrs_tile_geo_bounds, wgs84_to_mgrs_tile};
 pub use shapes::{GeoPoint, Polygon, Ring};
+pub use vector::{
+    AttributeColumn, AttributeFilter, AttributeType, AttributeValue, ColumnSchema,
+    FeatureSpatialIndex, FeatureTable, FeatureTableBuilder, FeatureTableError,
+};
+pub use wkb::{
+    MAX_WKB_COORDS, MAX_WKB_DEPTH, WkbError, decode_wkb, decode_wkb_with_crs,
+    decode_wkb_with_transform, encode_wkb, encode_wkb_with_crs, encode_wkb_with_transform,
+    wkb_raw_bbox,
+};
 
 /// Local WGS84 surface distance approximation in metres for unit test error assertions.
 #[cfg(test)]

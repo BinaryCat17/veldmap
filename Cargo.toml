@@ -18,10 +18,12 @@ license = "MIT"
 blake3 = "1.8.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 crs-definitions = { version = "0.6.0", default-features = false, features = ["proj4"] }
+dbase = { version = "0.8.0", default-features = false, features = ["encoding_rs"] }
 dejavu = "2.37.0"
 directories = "6.0.0"
 earcut = "0.4.12"
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "wayland", "x11"] }
+encoding_rs = "0.8.44"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 geographiclib-rs = "0.2.7"
 glam = "0.34.3"
@@ -37,10 +39,12 @@ proj4wkt = "0.2.0"
 qoi = "0.4.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "system-proxy", "gzip"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
+rstar = { version = "0.14.0", default-features = false }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache", "functions"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = "1.0.229"
 serde_json = "1.0.154"
+shapefile = { version = "0.9.0", default-features = false }
 skrifa = "0.44.0"
 thiserror = "2.0.21"
 tiff = { version = "0.11.3", default-features = false }

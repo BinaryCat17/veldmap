@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use super::super::shapes::GeoPoint;
 use super::datum::{
     Datum, DatumWarning, LinearUnit, PULKOVO_1942, WGS84_DATUM, known_geographic_epsg,
 };
@@ -75,6 +76,16 @@ pub enum CrsSpec {
 }
 
 impl CrsSpec {
+    /// Canonical WGS 84 geographic CRS (`EPSG:4326`).
+    pub fn wgs84() -> Self {
+        Self::Geographic {
+            datum: WGS84_DATUM,
+            epsg: Some(4326),
+            label: "WGS 84 (EPSG:4326)".to_string(),
+            warning: None,
+        }
+    }
+
     /// Resolve any supported EPSG (or MSK-61 `633610x`) code into a [`CrsSpec`].
     pub fn from_epsg(code: u32) -> Result<Self, CrsError> {
         if let Some((datum, label, warning)) = known_geographic_epsg(code) {
@@ -161,6 +172,93 @@ impl CrsSpec {
             Self::Geographic { warning, .. } => warning.as_ref(),
             Self::GeographicProj(p) => p.datum_warning(),
         }
+    }
+
+    /// Standard GeoTIFF/GeoPackage-compatible EPSG code (`<= u16::MAX`), if known.
+    pub fn standard_epsg(&self) -> Option<u16> {
+        match self {
+            Self::Projected(p) => p.standard_epsg(),
+            Self::Geographic { epsg, .. } => *epsg,
+            Self::GeographicProj(p) => p.epsg(),
+        }
+    }
+
+    /// Optional WKT1/WKT2 CRS definition preserved from WKT input or synthesized
+    /// for custom in-house Transverse Mercator systems.
+    pub fn wkt(&self) -> Option<String> {
+        match self {
+            Self::Projected(p) => p.wkt(),
+            Self::Geographic { .. } => None,
+            Self::GeographicProj(p) => p.wkt().map(str::to_owned),
+        }
+    }
+
+    /// Scale factor from this CRS's native linear units to metres, or `None`
+    /// for geographic (degree-based) coordinate systems.
+    pub fn linear_unit_to_metres(&self) -> Option<f64> {
+        match self {
+            Self::Projected(p) => Some(p.unit_to_metres()),
+            Self::Geographic { .. } | Self::GeographicProj(_) => None,
+        }
+    }
+
+    /// Return `true` when this CRS is Spherical Web Mercator (`EPSG:3857`),
+    /// covering both [`Projection::WebMercator`] and WKT/PROJ-loaded
+    /// [`Projection::Proj4`] definitions.
+    pub fn is_web_mercator(&self) -> bool {
+        match self {
+            Self::Projected(p) => p.is_web_mercator(),
+            Self::Geographic { .. } | Self::GeographicProj(_) => false,
+        }
+    }
+
+    /// Convert a coordinate `(x, y)` in this CRS's native units into a WGS84
+    /// [`GeoPoint`].
+    ///
+    /// - For projected CRSs, `(x, y)` is `(easting, northing)` in the CRS's
+    ///   native linear units.
+    /// - For geographic CRSs, `(x, y)` is `(lon_deg, lat_deg)` following OGC /
+    ///   WKB / Shapefile `(X = lon, Y = lat)` axis order.
+    ///
+    /// Returns `None` if inputs or transformed coordinates are non-finite.
+    pub fn to_wgs84(&self, x: f64, y: f64) -> Option<GeoPoint> {
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        let (lat, lon) = match self {
+            Self::Projected(p) => p.to_geodetic(x, y),
+            Self::Geographic { datum, .. } => datum.to_wgs84(y, x),
+            Self::GeographicProj(p) => p.geographic_to_wgs84(y, x),
+        };
+        let pt = GeoPoint::new(lat, lon);
+        pt.is_finite().then_some(pt)
+    }
+
+    /// Convert a WGS84 [`GeoPoint`] into `(x, y)` in this CRS's native units.
+    ///
+    /// - For projected CRSs, returns `(easting, northing)` in native linear
+    ///   units (using strict forward projection so polar latitudes `±90°` on
+    ///   Web Mercator return `None` rather than clamping).
+    /// - For geographic CRSs, returns `(lon_deg, lat_deg)` in `(X = lon, Y = lat)`
+    ///   axis order.
+    ///
+    /// Returns `None` if inputs or transformed coordinates are non-finite.
+    pub fn from_wgs84(&self, pt: GeoPoint) -> Option<(f64, f64)> {
+        if !pt.is_finite() {
+            return None;
+        }
+        let (x, y) = match self {
+            Self::Projected(p) => p.project_geodetic_strict(pt.lat, pt.lon)?,
+            Self::Geographic { datum, .. } => {
+                let (lat, lon) = datum.shift_from_wgs84(pt.lat, pt.lon);
+                (lon, lat)
+            }
+            Self::GeographicProj(p) => {
+                let (lat, lon) = p.geographic_from_wgs84(pt.lat, pt.lon);
+                (lon, lat)
+            }
+        };
+        (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 }
 

@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::geo::footprint::{FootprintBounds, frame_visit};
 use crate::geo::shapes::{GeoPoint, Polygon};
+use crate::geo::vector::AttributeValue;
 
 /// Hard safety cap on input GeoJSON byte length (`64 MiB`) enforced before
 /// JSON DOM allocation.
@@ -283,6 +284,46 @@ impl GeoJsonFeature {
             .collect();
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         pairs
+    }
+
+    /// Return this feature's GeoJSON `properties` converted into typed
+    /// [`AttributeValue`] entries in deterministic key-sorted order without
+    /// exposing `serde_json` outside `veldmap-core`.
+    pub fn properties_as_attributes(&self) -> Vec<(String, AttributeValue)> {
+        let mut pairs: Vec<(String, AttributeValue)> = self
+            .properties
+            .iter()
+            .map(|(k, v)| (k.clone(), AttributeValue::from_json_value(v)))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs
+    }
+
+    /// Insert a typed [`AttributeValue`] property on this feature (chainable).
+    pub fn with_attribute(mut self, key: impl Into<String>, value: &AttributeValue) -> Self {
+        self.properties.insert(key.into(), value.to_json_value());
+        self
+    }
+
+    /// Internal constructor used by [`crate::geo::FeatureTable::to_geojson`].
+    pub(in crate::geo) fn from_parts(
+        id: Option<String>,
+        name: Option<String>,
+        properties: Map<String, Value>,
+        geometry: GeoJsonGeometry,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            properties,
+            geometry,
+        }
+    }
+
+    /// Internal read-only view of raw JSON properties for
+    /// [`crate::geo::FeatureTable::from_geojson`].
+    pub(in crate::geo) fn raw_properties(&self) -> &Map<String, Value> {
+        &self.properties
     }
 }
 
