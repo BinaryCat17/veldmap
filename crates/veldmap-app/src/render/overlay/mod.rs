@@ -433,37 +433,6 @@ impl OverlayRenderer {
             };
             let (mrt_a, mrt_b) = plan.as_slices();
             let prepared = match &layer.content {
-                DrawOverlayContent::Direct { track, warp } => PreparedLayerDraw::Direct {
-                    patch_offsets: push_direct_uniforms(
-                        &self.meshes,
-                        arena,
-                        eye,
-                        track,
-                        warp,
-                        opacity,
-                    ),
-                },
-                DrawOverlayContent::DisplayMosaic(dm) => {
-                    PreparedLayerDraw::DisplayMosaic(push_display_mosaic_uniforms(
-                        &uniform_ctx,
-                        arena,
-                        layer.layer_id,
-                        None,
-                        dm,
-                        opacity,
-                    ))
-                }
-                DrawOverlayContent::BandMath(bm) => {
-                    PreparedLayerDraw::BandMath(push_band_math_uniforms(
-                        &uniform_ctx,
-                        arena,
-                        layer.layer_id,
-                        None,
-                        bm,
-                        mrt_a,
-                        opacity,
-                    ))
-                }
                 DrawOverlayContent::TemporalDiff(diff) => {
                     PreparedLayerDraw::TemporalDiff(push_temporal_diff_uniforms(
                         &uniform_ctx,
@@ -481,16 +450,6 @@ impl OverlayRenderer {
                         layer.layer_id,
                         cf,
                         (mrt_a, mrt_b),
-                        opacity,
-                    ))
-                }
-                DrawOverlayContent::DemMosaic(dm) => {
-                    PreparedLayerDraw::DemMosaic(push_dem_mosaic_uniforms(
-                        &uniform_ctx,
-                        arena,
-                        layer.layer_id,
-                        None,
-                        dm,
                         opacity,
                     ))
                 }
@@ -527,6 +486,18 @@ impl OverlayRenderer {
                     );
                     PreparedLayerDraw::TemporalEpochSwipe { half_a, half_b }
                 }
+                single => push_single_epoch_uniforms(
+                    &uniform_ctx,
+                    arena,
+                    layer.layer_id,
+                    None,
+                    single,
+                    mrt_a,
+                    opacity,
+                )
+                .unwrap_or_else(|| PreparedLayerDraw::Direct {
+                    patch_offsets: Vec::new(),
+                }),
             };
             self.prepared_layers.push(prepared);
         }
@@ -702,6 +673,35 @@ impl OverlayRenderer {
     }
 }
 
+fn push_single_epoch_uniforms(
+    ctx: &BandMathUniformCtx<'_>,
+    arena: &mut DynamicUniformArena,
+    layer_id: u64,
+    clip_override: Option<[u32; 4]>,
+    content: &DrawOverlayContent,
+    mrt_flags: &[bool],
+    opacity: f32,
+) -> Option<PreparedLayerDraw> {
+    match content {
+        DrawOverlayContent::Direct { track, warp } => Some(PreparedLayerDraw::Direct {
+            patch_offsets: push_direct_uniforms(ctx.meshes, arena, ctx.eye, track, warp, opacity),
+        }),
+        DrawOverlayContent::DisplayMosaic(dm) => Some(PreparedLayerDraw::DisplayMosaic(
+            push_display_mosaic_uniforms(ctx, arena, layer_id, clip_override, dm, opacity),
+        )),
+        DrawOverlayContent::BandMath(bm) => Some(PreparedLayerDraw::BandMath(
+            push_band_math_uniforms(ctx, arena, layer_id, clip_override, bm, mrt_flags, opacity),
+        )),
+        DrawOverlayContent::DemMosaic(dm) => Some(PreparedLayerDraw::DemMosaic(
+            push_dem_mosaic_uniforms(ctx, arena, layer_id, clip_override, dm, opacity),
+        )),
+        // Nested temporal layers are not single-epoch overlays.
+        DrawOverlayContent::TemporalDiff(_)
+        | DrawOverlayContent::TemporalCrossFade(_)
+        | DrawOverlayContent::TemporalEpochSwipe(_) => None,
+    }
+}
+
 fn push_swipe_half_uniforms(
     ctx: &BandMathUniformCtx<'_>,
     arena: &mut DynamicUniformArena,
@@ -717,27 +717,19 @@ fn push_swipe_half_uniforms(
             draw: None,
         };
     };
-    let draw = match content {
-        DrawOverlayContent::Direct { track, warp } => (!warp.is_empty()).then(|| {
-            Box::new(PreparedLayerDraw::Direct {
-                patch_offsets: push_direct_uniforms(
-                    ctx.meshes, arena, ctx.eye, track, warp, opacity,
-                ),
-            })
-        }),
-        DrawOverlayContent::DisplayMosaic(dm) => Some(Box::new(PreparedLayerDraw::DisplayMosaic(
-            push_display_mosaic_uniforms(ctx, arena, layer_id, Some(clip), dm, opacity),
-        ))),
-        DrawOverlayContent::BandMath(bm) => Some(Box::new(PreparedLayerDraw::BandMath(
-            push_band_math_uniforms(ctx, arena, layer_id, Some(clip), bm, mrt_flags, opacity),
-        ))),
-        DrawOverlayContent::DemMosaic(dm) => Some(Box::new(PreparedLayerDraw::DemMosaic(
-            push_dem_mosaic_uniforms(ctx, arena, layer_id, Some(clip), dm, opacity),
-        ))),
-        // Nested temporal layers inside an intra-layer epoch swipe are not supported.
-        DrawOverlayContent::TemporalDiff(_)
-        | DrawOverlayContent::TemporalCrossFade(_)
-        | DrawOverlayContent::TemporalEpochSwipe(_) => None,
+    let draw = if matches!(content, DrawOverlayContent::Direct { warp, .. } if warp.is_empty()) {
+        None
+    } else {
+        push_single_epoch_uniforms(
+            ctx,
+            arena,
+            layer_id,
+            Some(clip),
+            content,
+            mrt_flags,
+            opacity,
+        )
+        .map(Box::new)
     };
     PreparedSwipeHalf {
         clip_scissor: Some(clip),

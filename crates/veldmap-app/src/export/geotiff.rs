@@ -948,7 +948,7 @@ pub(crate) fn run_geotiff_export_job(
                         }
                         let px = strip_rect.x0 + lx as u32;
                         let outcome_b = spec_primary.eval_pixel((px, py), &mut scratch_b);
-                        let final_outcome = match (&spec_epoch_a, outcome_b) {
+                        let final_outcome = match (spec_epoch_a.as_mut(), outcome_b) {
                             (Some(epoch_a), EvalPixelOutcome::Value(_)) => {
                                 let outcome_a = epoch_a.eval_pixel((px, py), &mut scratch_a);
                                 eval_temporal_delta(outcome_a, outcome_b)

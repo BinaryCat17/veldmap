@@ -42,11 +42,6 @@ struct BandMathCompositeUniform {
 @group(3) @binding(0) var rgba0_tex: texture_2d<f32>;
 @group(3) @binding(1) var rgba1_tex: texture_2d<f32>;
 
-fn srgb_to_linear_channel(c: f32) -> f32 {
-    let s = clamp(c, 0.0, 1.0);
-    return select(s / 12.92, pow((s + 0.055) / 1.055, 2.4), s > 0.04045);
-}
-
 fn stretch_band_rgb_linear(px: vec2<i32>) -> vec4<f32> {
     if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -169,11 +164,10 @@ fn fs_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32
             discard;
         }
 
-        var t = clamp((val - params.stretch_min) * params.stretch_inv_range, 0.0, 1.0);
-        if params.invert_colormap != 0u {
-            t = 1.0 - t;
-        }
-        out_color = sample_palette_lut(t);
+        out_color = sample_palette_lut_inverted(
+            (val - params.stretch_min) * params.stretch_inv_range,
+            params.invert_colormap,
+        );
     }
 
     let alpha = out_color.a * opacity;

@@ -1,9 +1,10 @@
-//! Dual-epoch comparison controls for multi-temporal `Timeline` cards:
-//! Single / Diff (B−A) / Cross-Fade mode selector, reference epoch picker,
-//! cross-fade `blend_t` slider, and scalar diff colormap + stretch controls.
+//! Dual-epoch comparison controls shared across multi-temporal `Timeline` and
+//! `CatalogMosaic` cards: mode selector, reference epoch picker, cross-fade
+//! `blend_t` slider, and scalar diff colormap + stretch controls.
 
 use eframe::egui;
 
+use crate::colormap::ColormapId;
 use crate::layers::{LayerId, OverlayEdit, TimelineCompareMode, TimelineEdit, TimelineSummary};
 use crate::ui::widgets::{paint_colormap_ramp, track_response_drag_commit};
 
@@ -11,21 +12,37 @@ use super::LayerUiAction;
 use super::style_controls::{MinMaxEvent, show_colormap_picker, show_min_max_drag};
 use super::timeline_card::show_epoch_load_badge;
 
-fn show_diff_colormap_and_stretch(
+/// Visual state and egui ID salts for shared scalar-diff colormap + stretch
+/// controls across `Timeline` and `CatalogMosaic` layer cards.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DiffRampControls {
+    pub(super) cmap_salt: &'static str,
+    pub(super) stretch_salt: &'static str,
+    pub(super) colormap: ColormapId,
+    pub(super) invert_colormap: bool,
+    pub(super) stretch_min: f64,
+    pub(super) stretch_max: f64,
+}
+
+/// Shared scalar-diff colormap picker, ramp preview, and `Min`/`Max` drag-commit
+/// stretch controls reused across `Timeline` and `CatalogMosaic` cards.
+pub(super) fn show_diff_colormap_and_stretch(
     ui: &mut egui::Ui,
     id: LayerId,
-    tl: &TimelineSummary,
+    spec: DiffRampControls,
     actions: &mut Vec<LayerUiAction>,
+    mut make_colormap_edit: impl FnMut(ColormapId, bool) -> OverlayEdit,
+    mut make_stretch_edit: impl FnMut(f64, f64) -> OverlayEdit,
 ) {
     show_colormap_picker(
         ui,
-        ("tl_diff_cmap", id),
-        tl.diff_colormap,
-        tl.diff_invert_colormap,
+        (spec.cmap_salt, id),
+        spec.colormap,
+        spec.invert_colormap,
         |colormap, invert| {
             actions.push(LayerUiAction::edit_raster(
                 id,
-                OverlayEdit::Timeline(TimelineEdit::SetDiffColormap { colormap, invert }),
+                make_colormap_edit(colormap, invert),
             ));
         },
     );
@@ -34,28 +51,49 @@ fn show_diff_colormap_and_stretch(
         egui::vec2(ui.available_width().max(80.0), 8.0),
         egui::Sense::hover(),
     );
-    paint_colormap_ramp(
-        ui.painter(),
-        rect,
-        tl.diff_colormap,
-        tl.diff_invert_colormap,
-        32,
-    );
+    paint_colormap_ramp(ui.painter(), rect, spec.colormap, spec.invert_colormap, 32);
 
     if let MinMaxEvent::Drag { min, max, commit } = show_min_max_drag(
         ui,
-        ("tl_diff_stretch", id),
-        tl.diff_stretch_min,
-        tl.diff_stretch_max,
+        (spec.stretch_salt, id),
+        spec.stretch_min,
+        spec.stretch_max,
         None,
     ) && (max - min).abs() > 1e-9
     {
         actions.push(LayerUiAction::edit_raster_drag(
             id,
-            OverlayEdit::Timeline(TimelineEdit::SetDiffStretchRange { min, max }),
+            make_stretch_edit(min, max),
             commit,
         ));
     }
+}
+
+/// Shared cross-fade `blend_t` slider with drag-commit tracking reused across
+/// `Timeline` and `CatalogMosaic` cards.
+pub(super) fn show_cross_fade_slider(
+    ui: &mut egui::Ui,
+    id: LayerId,
+    drag_salt: &str,
+    mut blend_t: f32,
+    actions: &mut Vec<LayerUiAction>,
+    make_edit: impl FnOnce(f32) -> OverlayEdit,
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("A ↔ B").small());
+        let r = ui.add(
+            egui::Slider::new(&mut blend_t, 0.0..=1.0)
+                .fixed_decimals(2)
+                .trailing_fill(true),
+        );
+        if let Some(commit) = track_response_drag_commit(ui, (drag_salt, id), &r).into_commit() {
+            actions.push(LayerUiAction::edit_raster_drag(
+                id,
+                make_edit(blend_t),
+                commit,
+            ));
+        }
+    });
 }
 
 pub(super) fn show_compare_mode_controls(
@@ -194,28 +232,30 @@ pub(super) fn show_compare_mode_controls(
     }
 
     // Cross-fade blend slider.
-    if let TimelineCompareMode::CrossFade { mut blend_t, .. } = tl.compare {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("A ↔ B").small());
-            let r = ui.add(
-                egui::Slider::new(&mut blend_t, 0.0..=1.0)
-                    .fixed_decimals(2)
-                    .trailing_fill(true),
-            );
-            if let Some(commit) =
-                track_response_drag_commit(ui, ("tl_blend_t", id), &r).into_commit()
-            {
-                actions.push(LayerUiAction::edit_raster_drag(
-                    id,
-                    OverlayEdit::Timeline(TimelineEdit::SetBlendT(blend_t)),
-                    commit,
-                ));
-            }
+    if let TimelineCompareMode::CrossFade { blend_t, .. } = tl.compare {
+        show_cross_fade_slider(ui, id, "tl_blend_t", blend_t, actions, |t| {
+            OverlayEdit::Timeline(TimelineEdit::SetBlendT(t))
         });
     }
 
     // Diff colormap & stretch range.
     if is_scalar_diff {
-        show_diff_colormap_and_stretch(ui, id, tl, actions);
+        show_diff_colormap_and_stretch(
+            ui,
+            id,
+            DiffRampControls {
+                cmap_salt: "tl_diff_cmap",
+                stretch_salt: "tl_diff_stretch",
+                colormap: tl.diff_colormap,
+                invert_colormap: tl.diff_invert_colormap,
+                stretch_min: tl.diff_stretch_min,
+                stretch_max: tl.diff_stretch_max,
+            },
+            actions,
+            |colormap, invert| {
+                OverlayEdit::Timeline(TimelineEdit::SetDiffColormap { colormap, invert })
+            },
+            |min, max| OverlayEdit::Timeline(TimelineEdit::SetDiffStretchRange { min, max }),
+        );
     }
 }

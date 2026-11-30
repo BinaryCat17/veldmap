@@ -71,40 +71,9 @@ fn subdomain_index(id: QuadTileId, count: usize) -> usize {
 /// NASA GIBS epoch (`2000..=2100`, enforcing exact month lengths and leap-year
 /// February).
 pub fn is_valid_gibs_date(date: &str) -> bool {
-    let b = date.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return false;
-    }
-    let digits = |slice: &[u8]| slice.iter().all(u8::is_ascii_digit);
-    if !digits(&b[0..4]) || !digits(&b[5..7]) || !digits(&b[8..10]) {
-        return false;
-    }
-    let Ok(year) = date[0..4].parse::<u32>() else {
-        return false;
-    };
-    let Ok(month) = date[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = date[8..10].parse::<u32>() else {
-        return false;
-    };
-    if !(2000..=2100).contains(&year) || !(1..=12).contains(&month) || day == 0 {
-        return false;
-    }
-    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    };
-    day <= max_day
+    date.len() == 10
+        && veldmap_core::clock::UtcDate::parse_iso(date)
+            .is_some_and(|d| (2000..=2100).contains(&d.year()))
 }
 
 /// Pure networking configuration for constructing a Custom XYZ / TMS

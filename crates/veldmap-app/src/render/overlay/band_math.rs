@@ -21,6 +21,7 @@ use super::scratch_epoch::{
 /// Shared inputs for packing and pushing one [`BandMathCompositeUniform`]
 /// across single-epoch `BandMath`, dual-epoch `TemporalDiff`, and RGB
 /// `TemporalCrossFade` (both Epoch A bake and final composite).
+#[derive(Clone, Copy)]
 pub(super) struct CompositeUniformSpec {
     pub(super) mode: CompositeShaderMode,
     pub(super) opacity: f32,
@@ -117,7 +118,7 @@ pub(super) fn push_visible_band_scenes(
         }
         let Some(scene_scissor) = ctx.resolve_scene_scissor(
             layer_scissor,
-            epoch.active_warp_patch_sets_for(band_count, false, scl_mask_enabled),
+            epoch.active_warp_patch_sets_for(band_count, scl_mask_enabled),
         ) else {
             continue;
         };
@@ -139,6 +140,65 @@ pub(super) fn push_visible_band_scenes(
         });
     }
     scenes
+}
+
+/// Push a per-scene bake [`BandMathCompositeUniform`] (populating each scene's
+/// own `has_active_mask` so mixed SCL / non-SCL scenes never bleed stale mask
+/// pixels) into `arena` and store its dynamic offset in
+/// `scene.bake_composite_offset`.
+pub(super) fn push_scene_bake_uniforms(
+    arena: &mut DynamicUniformArena,
+    scenes: &mut [PreparedBandMathScene],
+    bake_spec: CompositeUniformSpec,
+) {
+    for scene in scenes {
+        let bake_offset = push_composite_uniform(
+            arena,
+            CompositeUniformSpec {
+                has_active_mask: scene.prepared.has_active_mask,
+                ..bake_spec
+            },
+        );
+        scene.bake_composite_offset = Some(bake_offset);
+    }
+}
+
+/// Push composite uniform(s) for a non-empty `scenes` list:
+/// - `scenes.len() == 1`: single-scene direct composite using `base_spec` with
+///   `scenes[0]`'s `has_active_mask` (returns `(composite_offset, false)`).
+/// - `scenes.len() > 1`: per-scene full-alpha (`opacity = 1.0`) bake uniforms
+///   stored in `scene.bake_composite_offset` plus one outer
+///   `Rgba0Passthrough(base_spec.opacity)` composite applying layer opacity
+///   strictly once (returns `(composite_offset, true)`).
+pub(super) fn push_scenes_composite_or_bake_uniforms(
+    arena: &mut DynamicUniformArena,
+    scenes: &mut [PreparedBandMathScene],
+    base_spec: CompositeUniformSpec,
+) -> (u32, bool) {
+    if scenes.len() == 1 {
+        let composite_offset = push_composite_uniform(
+            arena,
+            CompositeUniformSpec {
+                has_active_mask: scenes[0].prepared.has_active_mask,
+                ..base_spec
+            },
+        );
+        return (composite_offset, false);
+    }
+
+    push_scene_bake_uniforms(
+        arena,
+        scenes,
+        CompositeUniformSpec {
+            opacity: 1.0,
+            ..base_spec
+        },
+    );
+    let composite_offset = push_composite_uniform(
+        arena,
+        CompositeUniformSpec::new(CompositeShaderMode::Rgba0Passthrough, base_spec.opacity),
+    );
+    (composite_offset, true)
 }
 
 /// Clear `rgba_views[target_slot]` once to transparent and bake each scene in
@@ -219,6 +279,63 @@ pub(super) fn bake_band_scenes_to_rgba_slot<'a>(
     true
 }
 
+/// Record either a single-scene direct float+mask scratch pass across
+/// `layer_scissor` (`!use_rgba_scratch`) or a multi-scene back-to-front bake
+/// into `rgba_views[0]` (`use_rgba_scratch`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by BandMath and TemporalDiff Epoch B scratch passes"
+)]
+pub(super) fn record_single_or_bake_rgba0_scenes<'a>(
+    meshes: &'a OverlayMeshPool,
+    palettes: &'a PaletteCache,
+    encoder: &mut wgpu::CommandEncoder,
+    layer_scissor: [u32; 4],
+    epochs: &'a [DrawBandEpoch],
+    band_count: usize,
+    scenes: &[PreparedBandMathScene],
+    use_rgba_scratch: bool,
+    colormap: ColormapId,
+    bake_pass_label: &'static str,
+    ctx: &BandMathPassCtx<'a>,
+) -> bool {
+    if !use_rgba_scratch {
+        let Some(scene) = scenes.first() else {
+            return false;
+        };
+        let Some(epoch) = epochs
+            .get(scene.scene_idx)
+            .filter(|e| e.has_bands(band_count))
+        else {
+            return false;
+        };
+        return record_band_epoch_scratch(
+            meshes,
+            encoder,
+            layer_scissor,
+            &epoch.bands[..band_count],
+            epoch.scl.as_ref(),
+            &scene.prepared,
+            ctx,
+        );
+    }
+
+    let palette_bg = palettes
+        .colormap_bind_group(colormap)
+        .unwrap_or_else(|| palettes.dummy_bind_group());
+    bake_band_scenes_to_rgba_slot(
+        meshes,
+        palette_bg,
+        encoder,
+        0,
+        epochs,
+        band_count,
+        scenes,
+        bake_pass_label,
+        ctx,
+    )
+}
+
 pub(super) fn push_band_math_uniforms(
     ctx: &BandMathUniformCtx<'_>,
     arena: &mut DynamicUniformArena,
@@ -228,21 +345,13 @@ pub(super) fn push_band_math_uniforms(
     mrt_flags: &[bool],
     opacity: f32,
 ) -> PreparedBandMath {
-    let scissor = match clip_override {
-        Some(clip) => ctx.resolve_scissor_with_clip(
-            Some(clip),
-            opacity,
-            bm.is_ready(),
-            bm.active_warp_patch_sets(false),
-        ),
-        None => ctx.resolve_scissor(
-            layer_id,
-            opacity,
-            bm.is_ready(),
-            bm.active_warp_patch_sets(false),
-        ),
-    };
-    let Some(layer_scissor) = scissor else {
+    let Some(layer_scissor) = ctx.resolve_scissor_or_clip(
+        layer_id,
+        clip_override,
+        opacity,
+        bm.is_ready(),
+        bm.active_warp_patch_sets(),
+    ) else {
         return PreparedBandMath {
             scissor: None,
             scenes: Vec::new(),
@@ -273,62 +382,26 @@ pub(super) fn push_band_math_uniforms(
     }
 
     let mode = CompositeShaderMode::from_formula(bm.formula);
-    if scenes.len() == 1 {
-        let has_active_mask = scenes[0].prepared.has_active_mask;
-        let composite_offset = push_composite_uniform(
-            arena,
-            CompositeUniformSpec {
-                stretch_min: bm.stretch_min,
-                stretch_max: bm.stretch_max,
-                rgb_min: bm.rgb_min,
-                rgb_max: bm.rgb_max,
-                rgb_gamma: bm.rgb_gamma,
-                invert_colormap: bm.invert_colormap,
-                has_active_mask,
-                scl_mask_bits: bm.scl_mask_bits,
-                ..CompositeUniformSpec::new(mode, opacity)
-            },
-        );
-        return PreparedBandMath {
-            scissor: Some(layer_scissor),
-            scenes,
-            composite_offset: Some(composite_offset),
-            use_rgba_scratch: false,
-            colormap: bm.colormap,
-        };
-    }
-
-    // Multi-scene BandMath: push per-scene full-alpha bake uniforms (each with
-    // its own `has_active_mask` so mixed SCL / non-SCL scenes never bleed stale
-    // mask pixels) and one outer `Rgba0Passthrough` composite applying layer
-    // `opacity` strictly once.
-    for scene in &mut scenes {
-        let bake_offset = push_composite_uniform(
-            arena,
-            CompositeUniformSpec {
-                stretch_min: bm.stretch_min,
-                stretch_max: bm.stretch_max,
-                rgb_min: bm.rgb_min,
-                rgb_max: bm.rgb_max,
-                rgb_gamma: bm.rgb_gamma,
-                invert_colormap: bm.invert_colormap,
-                has_active_mask: scene.prepared.has_active_mask,
-                scl_mask_bits: bm.scl_mask_bits,
-                ..CompositeUniformSpec::new(mode, 1.0)
-            },
-        );
-        scene.bake_composite_offset = Some(bake_offset);
-    }
-    let composite_offset = push_composite_uniform(
+    let (composite_offset, use_rgba_scratch) = push_scenes_composite_or_bake_uniforms(
         arena,
-        CompositeUniformSpec::new(CompositeShaderMode::Rgba0Passthrough, opacity),
+        &mut scenes,
+        CompositeUniformSpec {
+            stretch_min: bm.stretch_min,
+            stretch_max: bm.stretch_max,
+            rgb_min: bm.rgb_min,
+            rgb_max: bm.rgb_max,
+            rgb_gamma: bm.rgb_gamma,
+            invert_colormap: bm.invert_colormap,
+            scl_mask_bits: bm.scl_mask_bits,
+            ..CompositeUniformSpec::new(mode, opacity)
+        },
     );
 
     PreparedBandMath {
         scissor: Some(layer_scissor),
         scenes,
         composite_offset: Some(composite_offset),
-        use_rgba_scratch: true,
+        use_rgba_scratch,
         colormap: bm.colormap,
     }
 }
@@ -347,34 +420,16 @@ pub(super) fn record_scratch_passes<'a>(
     if prepared.scenes.is_empty() {
         return false;
     }
-    let n = bm.formula.required_bands();
-    if !prepared.use_rgba_scratch {
-        let scene = &prepared.scenes[0];
-        let Some(epoch) = bm.epochs.get(scene.scene_idx).filter(|e| e.has_bands(n)) else {
-            return false;
-        };
-        return record_band_epoch_scratch(
-            meshes,
-            encoder,
-            layer_scissor,
-            &epoch.bands[..n],
-            epoch.scl.as_ref(),
-            &scene.prepared,
-            ctx,
-        );
-    }
-
-    let palette_bg = palettes
-        .colormap_bind_group(bm.colormap)
-        .unwrap_or_else(|| palettes.dummy_bind_group());
-    bake_band_scenes_to_rgba_slot(
+    record_single_or_bake_rgba0_scenes(
         meshes,
-        palette_bg,
+        palettes,
         encoder,
-        0,
+        layer_scissor,
         &bm.epochs,
-        n,
+        bm.formula.required_bands(),
         &prepared.scenes,
+        prepared.use_rgba_scratch,
+        bm.colormap,
         "multi-scene band-math rgba0 bake pass",
         ctx,
     )

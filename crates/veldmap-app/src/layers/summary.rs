@@ -22,7 +22,9 @@ use super::mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicSummary, CatalogTemporalMosaic, DynamicSceneMosaic,
 };
 use super::scene_content::SceneContent;
-use super::style::{LayerBandOption, LayerStyle, StretchPreset, TrackKind, format_band_label};
+use super::style::{
+    LayerBandOption, LayerStyle, ReliefStyle, StretchPreset, TrackKind, format_band_label,
+};
 use super::timeline::{TimelineCompareMode, TimelineEpoch, TimelineLayerData, TimelineSummary};
 
 /// Read-only scientific track summary projected into [`LayerSummary`].
@@ -281,22 +283,13 @@ fn single_raster_summary_fields(
     );
     let (scientific, categorical) = build_scientific_categorical_summaries(asset, style);
     let relief = (active_spec.format == PixelFormat::R32Float && style.is_relief()).then(|| {
-        let r = style.relief();
         let (scale, offset) = asset.band_scale_offset();
-        ReliefSummary {
-            mode: r.mode(),
-            blend_mode: r.blend_mode(),
-            sun_azimuth_deg: r.sun_azimuth_deg(),
-            sun_altitude_deg: r.sun_altitude_deg(),
-            z_factor: r.z_factor(),
-            slope_max_deg: r.slope_max_deg(),
-            colormap: r.colormap(),
-            invert_colormap: r.invert_colormap(),
+        style.relief().to_summary(
             scale,
             offset,
-            vertical_label: asset.vertical_label(),
-            gutter_fallback: active_spec.gutter == 0,
-        }
+            asset.vertical_label(),
+            active_spec.gutter == 0,
+        )
     });
     let vertical_geokey_label = (desc.vertical_datum.is_some() || desc.vertical_units.is_some())
         .then(|| asset.vertical_label())
@@ -482,6 +475,18 @@ fn catalog_mosaic_summary_fields(
     }
 }
 
+fn relief_slope_colorbar(title: String, relief: &ReliefStyle) -> Option<ColorbarInfo> {
+    (relief.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
+        title: format!("{title} · Slope"),
+        units: Some("°".to_owned()),
+        min: 0.0,
+        max: f64::from(relief.slope_max_deg()),
+        log10_db: false,
+        colormap: relief.colormap(),
+        invert_colormap: relief.invert_colormap(),
+    })
+}
+
 fn single_colorbar_info(
     title: String,
     asset: &RasterAsset,
@@ -491,16 +496,7 @@ fn single_colorbar_info(
         return None;
     }
     if style.is_relief() {
-        let r = style.relief();
-        return (r.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
-            title: format!("{title} · Slope"),
-            units: Some("°".to_owned()),
-            min: 0.0,
-            max: f64::from(r.slope_max_deg()),
-            log10_db: false,
-            colormap: r.colormap(),
-            invert_colormap: r.invert_colormap(),
-        });
+        return relief_slope_colorbar(title, style.relief());
     }
     let sci = style.scientific();
     Some(ColorbarInfo {
@@ -592,16 +588,7 @@ impl OverlayLayer {
             },
             LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
                 DynamicSceneMosaic::StaticGrid(dm) => {
-                    let r = dm.style();
-                    (r.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
-                        title: format!("{} · Slope", self.name()),
-                        units: Some("°".to_owned()),
-                        min: 0.0,
-                        max: f64::from(r.slope_max_deg()),
-                        log10_db: false,
-                        colormap: r.colormap(),
-                        invert_colormap: r.invert_colormap(),
-                    })
+                    relief_slope_colorbar(self.name().to_owned(), dm.style())
                 }
                 DynamicSceneMosaic::CatalogTemporal(cm) => {
                     if cm.is_too_coarse() {

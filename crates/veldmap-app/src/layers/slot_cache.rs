@@ -1,5 +1,5 @@
 //! Composition-only bounded asynchronous slot cache (`AsyncSlotCache<K, V>`)
-//! shared by `Timeline`, `DemMosaic`, and upcoming `DynamicSceneMosaic` layers.
+//! shared by `Timeline`, `DemMosaic`, and `DynamicSceneMosaic` layers.
 //!
 //! Encapsulates `Unloaded` (absent) / `Loading` / `Ready` / `Failed` state
 //! transitions, `open_seq` + [`CancelToken`] fencing, retryable `defer_retry`

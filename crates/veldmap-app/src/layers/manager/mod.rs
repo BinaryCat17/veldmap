@@ -715,15 +715,9 @@ impl OverlayManager {
                 _ => None,
             };
             let prev_catalog_state = match layer.kind() {
-                super::layer::LayerKind::DynamicMosaic(mosaic) => mosaic.as_catalog().map(|cm| {
-                    let s = cm.to_summary();
-                    (
-                        s.too_coarse,
-                        s.visible_mgrs_count,
-                        s.visible_open_scenes,
-                        cm.active_stream_count(),
-                    )
-                }),
+                super::layer::LayerKind::DynamicMosaic(mosaic) => mosaic
+                    .as_catalog()
+                    .map(super::mosaic::CatalogTemporalMosaic::frame_snapshot),
                 _ => None,
             };
             let plan = prepare_layer_wanted(layer, &prep_ctx);
@@ -743,18 +737,9 @@ impl OverlayManager {
             if let (Some(prev), super::layer::LayerKind::DynamicMosaic(mosaic)) =
                 (prev_catalog_state, layer.kind())
                 && let Some(cm) = mosaic.as_catalog()
+                && prev != cm.frame_snapshot()
             {
-                let s = cm.to_summary();
-                if prev
-                    != (
-                        s.too_coarse,
-                        s.visible_mgrs_count,
-                        s.visible_open_scenes,
-                        cm.active_stream_count(),
-                    )
-                {
-                    mosaic_summary_changed = true;
-                }
+                mosaic_summary_changed = true;
             }
         }
         if mosaic_summary_changed {

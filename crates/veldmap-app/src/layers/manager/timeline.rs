@@ -4,9 +4,7 @@
 use super::super::asset::LayerOrigin;
 use super::super::band_math::{BandMathPreset, BandMathStyle};
 use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster_parts};
-use super::super::remote_opener::{
-    OpenSlotError, TimelineEpochOpenPayload, TimelineEpochOpenedData,
-};
+use super::super::remote_opener::{OpenSlotError, OpenedSceneData, TimelineEpochOpenPayload};
 use super::super::scene_content::SceneContent;
 use super::super::stack::OverlayLayer;
 use super::super::style::LayerStyle;
@@ -226,7 +224,7 @@ impl OverlayManager {
         };
 
         let built = match outcome {
-            Ok(TimelineEpochOpenedData::LocalSingle {
+            Ok(OpenedSceneData::LocalSingle {
                 path,
                 crs_override,
                 source,
@@ -249,7 +247,7 @@ impl OverlayManager {
                     initial_band_math_style: None,
                 }))
             }
-            Ok(TimelineEpochOpenedData::RemoteSingle {
+            Ok(OpenedSceneData::RemoteSingle {
                 meta,
                 prefetcher,
                 source,
@@ -273,7 +271,7 @@ impl OverlayManager {
                     initial_band_math_style: None,
                 }))
             }
-            Ok(TimelineEpochOpenedData::BandMath { bands, scl }) => {
+            Ok(OpenedSceneData::BandMath { bands, scl }) => {
                 let ctx_label = format!("timeline {layer_id:?} epoch {epoch_idx}");
                 match self.build_band_math_assets(bands, scl, &ctx_label) {
                     Ok((band_assets, scl_asset)) => {
@@ -296,7 +294,9 @@ impl OverlayManager {
                 }
             }
             Err(OpenSlotError::Busy | OpenSlotError::Offline) => TimelineEpochComplete::Deferred,
-            Err(OpenSlotError::Failed(err)) => TimelineEpochComplete::Failed(err),
+            Err(OpenSlotError::NotFound(err) | OpenSlotError::Failed(err)) => {
+                TimelineEpochComplete::Failed(err)
+            }
         };
 
         let completed = self.stack.get_mut(layer_id).and_then(|layer| {

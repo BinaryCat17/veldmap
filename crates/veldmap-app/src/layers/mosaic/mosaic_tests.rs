@@ -2,8 +2,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
+use veldmap_core::geo::{Camera, wgs84_to_mgrs_tile};
 use veldmap_core::sync::CancelToken;
-use veldmap_net::{CatalogTickItem, CatalogTickPage, StacAsset, StacItem, YearMonth};
+use veldmap_net::{
+    CatalogTickItem, CatalogTickPage, DEFAULT_ACTIVE_WINDOW_TTL_SECS, StacAsset, StacItem,
+    YearMonth,
+};
 
 use crate::layers::BandMathPreset;
 use crate::layers::mosaic::catalog_mosaic::{
@@ -15,7 +19,7 @@ use crate::layers::mosaic::planner::{
     CatalogStreamKind, MAX_COMPOSITE_STACK_PER_TILE, MAX_CONCURRENT_BANDSET_OPENS,
     MAX_CONCURRENT_VISUAL_OPENS, MOSAIC_SETTLE_DEBOUNCE, SceneProvenance, SettleDebouncer,
     VISUAL_MAX_MGRS_TILES, VISUAL_MAX_MPP, months_for_temporal_query, plan_catalog_cascade,
-    resolve_stac_item_open_plan, select_scenes_for_mgrs_tile,
+    resolve_stac_item_open_plan, select_scenes_for_mgrs_tile, visible_mgrs_tiles_for_camera,
 };
 use crate::layers::remote_opener::OpenSlotError;
 
@@ -505,4 +509,170 @@ fn catalog_mosaic_offline_and_errors_never_leak_slots_or_spin_retry_and_set_lens
         "SetLens to NDVI at 190 m/px must immediately transition cascade to TooCoarse"
     );
     assert_eq!(mosaic.active_stream_kind(), None);
+}
+
+#[test]
+fn visible_mgrs_tiles_for_camera_resolves_center_respects_coarse_cutoff_and_skips_polar_ups() {
+    let width_px = 1280u32;
+    let height_px = 720u32;
+    let aspect = f64::from(width_px) / f64::from(height_px);
+
+    // 1. Mid-latitude zoom-in over the Swiss Alps returns the center MGRS tile first.
+    let zoom_in = Camera::at(46.5, 8.0, 50_000.0);
+    let frustum_in = zoom_in.frustum(aspect);
+    let mpp_in = zoom_in.metres_per_pixel(f64::from(height_px));
+    assert!(mpp_in < VISUAL_MAX_MPP);
+    let tiles = visible_mgrs_tiles_for_camera(&zoom_in, &frustum_in, mpp_in, width_px, height_px);
+    let Some(expected_center) = wgs84_to_mgrs_tile(46.5, 8.0) else {
+        panic!("expected valid MGRS tile at (46.5, 8.0)");
+    };
+    assert!(
+        !tiles.is_empty(),
+        "zoomed-in mid-latitude camera must discover at least one visible MGRS tile"
+    );
+    assert_eq!(
+        tiles.first(),
+        Some(&expected_center),
+        "closest-to-center MGRS tile must sort first: {tiles:?}"
+    );
+
+    // 2. Coarse cutoff (> VISUAL_MAX_MPP * 1.25) returns empty immediately.
+    let coarse = Camera::at(46.5, 8.0, 500_000.0);
+    let frustum_coarse = coarse.frustum(aspect);
+    let mpp_coarse = coarse.metres_per_pixel(f64::from(height_px));
+    assert!(mpp_coarse > VISUAL_MAX_MPP * 1.25);
+    assert!(
+        visible_mgrs_tiles_for_camera(&coarse, &frustum_coarse, mpp_coarse, width_px, height_px)
+            .is_empty(),
+        "coarse camera must return zero MGRS tiles"
+    );
+
+    // 3. UPS polar latitudes (> 84 deg N and < -80 deg S) must return empty
+    //    without fabricating clamped 84 deg / -80 deg edge tiles.
+    for polar_lat in [88.0, -88.0] {
+        let polar = Camera::at(polar_lat, 0.0, 50_000.0);
+        let frustum_polar = polar.frustum(aspect);
+        let mpp_polar = polar.metres_per_pixel(f64::from(height_px));
+        assert!(mpp_polar < VISUAL_MAX_MPP);
+        let polar_tiles =
+            visible_mgrs_tiles_for_camera(&polar, &frustum_polar, mpp_polar, width_px, height_px);
+        assert!(
+            polar_tiles.is_empty(),
+            "UPS polar camera at lat={polar_lat} must not fabricate edge MGRS tiles: {polar_tiles:?}"
+        );
+    }
+}
+
+#[test]
+fn discover_cache_revalidates_expired_active_pages_online_and_preserves_stale_pages_offline() {
+    let Some(target_date) = UtcDate::new(2025, 7, 15) else {
+        panic!("valid target date");
+    };
+    let Some(june) = YearMonth::new(2025, 6) else {
+        panic!("valid june ym");
+    };
+    let Some(july) = YearMonth::new(2025, 7) else {
+        panic!("valid july ym");
+    };
+    let now_unix = target_date.to_unix_secs_noon();
+    let t0 = Instant::now();
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            scl_mask_enabled: false,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        SceneClock::from_utc_date(target_date),
+    );
+    mosaic.set_test_viewport_state(vec!["32TLS".to_owned()], CatalogStreamKind::Visual);
+
+    // Seed June (historical: ended 15 days before 2025-07-15) with synthetic
+    // fetched_at_unix_secs = 0, and July (active window: 30 min TTL) fetched
+    // 100 s ago so remaining TTL is (DEFAULT_ACTIVE_WINDOW_TTL_SECS - 100) s.
+    assert!(mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        june,
+        Ok(Arc::new(CatalogTickPage {
+            items: Vec::new(),
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        now_unix,
+    ));
+    assert!(mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_32TLS_20250715",
+                "2025-07-15T10:00:00Z",
+                Some(5.0),
+                "32TLS",
+            )],
+            fetched_at_unix_secs: now_unix - 100,
+        })),
+        t0,
+        now_unix,
+    ));
+    assert_eq!(mosaic.planned_epoch_b().len(), 1);
+    assert_eq!(mosaic.planned_epoch_b()[0].key.item_id, "S2_32TLS_20250715");
+
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+    let remaining_secs = DEFAULT_ACTIVE_WINDOW_TTL_SECS.saturating_sub(100);
+
+    // Just before expiry: no re-discover is emitted online.
+    let before_expiry = t0 + Duration::from_secs(remaining_secs.saturating_sub(1));
+    let w_fresh = mosaic.take_pending_work_at(true, true, before_expiry, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_fresh.discovers.is_empty(),
+        "non-expired active-window page must not re-discover early"
+    );
+
+    // After expiry while OFFLINE (allow_network = false): no re-discover is
+    // emitted and the stale page stays usable without blanking planned scenes.
+    let after_expiry = t0 + Duration::from_secs(remaining_secs);
+    let w_offline = mosaic.take_pending_work_at(true, false, after_expiry, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_offline.discovers.is_empty(),
+        "expired cached page must not trigger re-discover while offline"
+    );
+    assert_eq!(
+        mosaic.planned_epoch_b().len(),
+        1,
+        "offline stale-while-revalidate must never blank loaded mosaic scenes"
+    );
+
+    // After expiry while ONLINE (allow_network = true): only the expired
+    // active-window July page triggers re-discover (not historical June), and
+    // the stale July scene stays planned while the refresh runs.
+    let w_online = mosaic.take_pending_work_at(true, true, after_expiry, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_online.discovers.len(), 1);
+    assert_eq!(w_online.discovers[0].mgrs_tile, "32TLS");
+    assert_eq!(w_online.discovers[0].month, july);
+    assert_eq!(
+        mosaic.planned_epoch_b().len(),
+        1,
+        "stale-while-revalidate must keep prior scenes planned while refreshing"
+    );
+
+    // Verify f64 diff stretch edits normalize cleanly without precision loss.
+    let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetDiffStretchRange {
+        min: -0.123_456_789,
+        max: 0.987_654_321,
+    });
+    assert!(changed);
+    let summary = mosaic.to_summary();
+    assert!((summary.diff_stretch_min - (-0.123_456_789)).abs() < 1e-12);
+    assert!((summary.diff_stretch_max - 0.987_654_321).abs() < 1e-12);
 }

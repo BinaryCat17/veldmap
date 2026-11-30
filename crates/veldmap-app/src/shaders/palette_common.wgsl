@@ -14,3 +14,13 @@ fn sample_palette_lut(t: f32) -> vec4<f32> {
     let f = scaled - f32(i0);
     return mix(palette.entries[i0], palette.entries[i1], f);
 }
+
+/// Clamp `t_raw` to `[0, 1]`, optionally invert (`1.0 - t`) when `invert != 0u`,
+/// and linearly interpolate `palette.entries`.
+fn sample_palette_lut_inverted(t_raw: f32, invert: u32) -> vec4<f32> {
+    var t = clamp(t_raw, 0.0, 1.0);
+    if invert != 0u {
+        t = 1.0 - t;
+    }
+    return sample_palette_lut(t);
+}

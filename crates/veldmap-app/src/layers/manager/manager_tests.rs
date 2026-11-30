@@ -2276,3 +2276,237 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
     pool.shutdown();
     mgr.finish_shutdown();
 }
+
+#[test]
+fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_crossfade() {
+    use std::path::PathBuf;
+
+    use veldmap_core::clock::{SceneClock, SceneEpochComparison, UtcDate};
+    use veldmap_raster::test_support::write_tiled_f32_geotiff;
+
+    use crate::layers::{
+        BandMathPreset, CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
+        CatalogMosaicOpenRequest, LayerSummaryKind, OverlayEdit, TimelineCompareMode, TimelineEdit,
+        TimelineEpochLoadState, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+    };
+
+    let dir = TestTempDir::new("exit-epoch-swipe-guard");
+    let rgb_a = dir.path().join("rgb_a.tif");
+    let rgb_b = dir.path().join("rgb_b.tif");
+    write_tiled_geotiff_cog(&rgb_a, 64, 64, [20, 40, 60]).expect("write rgb_a");
+    write_tiled_geotiff_cog(&rgb_b, 64, 64, [80, 100, 120]).expect("write rgb_b");
+
+    let f32_a = dir.path().join("f32_a.tif");
+    let f32_b = dir.path().join("f32_b.tif");
+    write_tiled_f32_geotiff(&f32_a, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("f32_a");
+    write_tiled_f32_geotiff(&f32_b, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("f32_b");
+
+    let budget = MemoryBudget::default();
+    let shutdown = CancelToken::new();
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: None,
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    let mk_ep = |date: &str, path: PathBuf| TimelineEpochSpec {
+        label: date.to_owned(),
+        date_label: date.to_owned(),
+        sort_key: format!("0:{date}"),
+        cloud_cover: None,
+        source: TimelineEpochSourceSpec::LocalSingle {
+            path,
+            crs_override: None,
+        },
+    };
+    let open_tl = |mgr: &mut OverlayManager, title: &str, a: PathBuf, b: PathBuf| {
+        let (id, _) = mgr
+            .open_timeline(TimelineOpenRequest {
+                title: title.to_owned(),
+                epochs: vec![mk_ep("2025-06-01", a), mk_ep("2025-07-01", b)],
+                recipe_preset: None,
+                band_math_style: None,
+                single_style: None,
+                visible: true,
+                opacity: 1.0,
+                active_idx: Some(1),
+                compare: None,
+                max_cloud_cover: None,
+                diff_colormap: None,
+                diff_invert_colormap: false,
+                diff_stretch_min: None,
+                diff_stretch_max: None,
+                fly_to: false,
+            })
+            .expect("open timeline");
+        id
+    };
+
+    let tl_rgb = open_tl(&mut mgr, "RGB Timeline", rgb_a, rgb_b);
+    let tl_f32 = open_tl(&mut mgr, "Scalar Timeline", f32_a, f32_b);
+
+    // Wait for both timelines' epochs to become Ready so CrossFade / ScalarDiff
+    // capability checks resolve cleanly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = mgr.poll_io_events();
+        let ready = mgr.layer_summaries().iter().all(|s| match &s.kind {
+            LayerSummaryKind::Timeline(tl) => tl
+                .epochs
+                .iter()
+                .all(|e| e.load_state == TimelineEpochLoadState::Ready),
+            _ => true,
+        });
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out opening timelines");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let tl_compare = |mgr: &OverlayManager, id| -> TimelineCompareMode {
+        mgr.layer_summaries()
+            .into_iter()
+            .find(|s| s.id == id)
+            .and_then(|s| match s.kind {
+                LayerSummaryKind::Timeline(tl) => Some(tl.compare),
+                _ => None,
+            })
+            .expect("timeline summary")
+    };
+
+    // 1. Timeline: EpochSwipe -> Single when exiting swipe.
+    let m = mgr.edit_layer(
+        tl_rgb,
+        OverlayEdit::Timeline(TimelineEdit::SetCompareMode(
+            TimelineCompareMode::EpochSwipe { ref_idx: 0 },
+        )),
+    );
+    assert!(m.changed);
+    let exit_rgb = mgr.exit_epoch_swipe_if_active(tl_rgb);
+    assert!(exit_rgb.changed && exit_rgb.topology_changed);
+    assert_eq!(tl_compare(&mgr, tl_rgb), TimelineCompareMode::Single);
+    assert!(!mgr.exit_epoch_swipe_if_active(tl_rgb).changed);
+
+    // 2. Timeline: CrossFade and ScalarDiff MUST stay untouched.
+    let cf_mode = TimelineCompareMode::CrossFade {
+        ref_idx: 0,
+        blend_t: 0.4,
+    };
+    assert!(
+        mgr.edit_layer(
+            tl_rgb,
+            OverlayEdit::Timeline(TimelineEdit::SetCompareMode(cf_mode)),
+        )
+        .changed
+    );
+    assert!(!mgr.exit_epoch_swipe_if_active(tl_rgb).changed);
+    assert_eq!(tl_compare(&mgr, tl_rgb), cf_mode);
+
+    let diff_mode = TimelineCompareMode::ScalarDiff { ref_idx: 0 };
+    assert!(
+        mgr.edit_layer(
+            tl_f32,
+            OverlayEdit::Timeline(TimelineEdit::SetCompareMode(diff_mode)),
+        )
+        .changed
+    );
+    assert!(!mgr.exit_epoch_swipe_if_active(tl_f32).changed);
+    assert_eq!(tl_compare(&mgr, tl_f32), diff_mode);
+
+    // 3. CatalogMosaic: EpochSwipe -> Single, while ScalarDiff and CrossFade stay untouched.
+    let date_a = UtcDate::new(2025, 6, 15).expect("date_a");
+    let date_b = UtcDate::new(2025, 7, 15).expect("date_b");
+    let mut clock = SceneClock::from_utc_date(date_b);
+    clock.pin_comparison(SceneEpochComparison::from_dates(date_a, date_b));
+
+    let (cm_ndvi, _) = mgr
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 NDVI".to_owned(),
+                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open ndvi mosaic");
+    let (cm_rgb, _) = mgr
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 RGB".to_owned(),
+                lens: CatalogMosaicLens::TrueColor,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open rgb mosaic");
+
+    let cm_compare = |mgr: &OverlayManager, id| -> CatalogMosaicCompareMode {
+        mgr.layer_summaries()
+            .into_iter()
+            .find(|s| s.id == id)
+            .and_then(|s| match s.kind {
+                LayerSummaryKind::CatalogMosaic(cm) => Some(cm.compare),
+                _ => None,
+            })
+            .expect("catalog mosaic summary")
+    };
+
+    assert!(
+        mgr.edit_layer(
+            cm_ndvi,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::EpochSwipe,
+            )),
+        )
+        .changed
+    );
+    let exit_cm = mgr.exit_epoch_swipe_if_active(cm_ndvi);
+    assert!(exit_cm.changed && exit_cm.topology_changed);
+    assert_eq!(cm_compare(&mgr, cm_ndvi), CatalogMosaicCompareMode::Single);
+    assert!(!mgr.exit_epoch_swipe_if_active(cm_ndvi).changed);
+
+    assert!(
+        mgr.edit_layer(
+            cm_ndvi,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::ScalarDiff,
+            )),
+        )
+        .changed
+    );
+    assert!(!mgr.exit_epoch_swipe_if_active(cm_ndvi).changed);
+    assert_eq!(
+        cm_compare(&mgr, cm_ndvi),
+        CatalogMosaicCompareMode::ScalarDiff
+    );
+
+    let cm_cf = CatalogMosaicCompareMode::CrossFade { blend_t: 0.6 };
+    assert!(
+        mgr.edit_layer(
+            cm_rgb,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(cm_cf)),
+        )
+        .changed
+    );
+    assert!(!mgr.exit_epoch_swipe_if_active(cm_rgb).changed);
+    assert_eq!(cm_compare(&mgr, cm_rgb), cm_cf);
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+}

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Semaphore;
+use veldmap_core::clock::SECONDS_PER_DAY;
 use veldmap_core::sync::CancelToken;
 
 use crate::singleflight::{FlightError, SingleflightTtlCache};
@@ -31,7 +32,7 @@ pub const DEFAULT_ACTIVE_WINDOW_DAYS: u64 = 14;
 
 /// Default persistent & in-memory TTL for historical months older than
 /// [`DEFAULT_ACTIVE_WINDOW_DAYS`] (`21 d`, within the `14–30 d` policy).
-pub const DEFAULT_HISTORICAL_TTL_SECS: u64 = 21 * 86_400;
+pub const DEFAULT_HISTORICAL_TTL_SECS: u64 = 21 * (SECONDS_PER_DAY as u64);
 
 /// Default persistent & in-memory TTL for the active 14-day window (`30 min`).
 pub const DEFAULT_ACTIVE_WINDOW_TTL_SECS: u64 = 30 * 60;
@@ -107,7 +108,7 @@ impl EarthSearchCatalogConfig {
         };
         let cutoff = month
             .end_unix_secs()
-            .saturating_add(days_i64.saturating_mul(86_400));
+            .saturating_add(days_i64.saturating_mul(SECONDS_PER_DAY));
         if now_unix_secs > cutoff {
             self.historical_ttl_secs
         } else {

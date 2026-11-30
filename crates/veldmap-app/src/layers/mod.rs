@@ -58,7 +58,7 @@ pub(crate) use manager::{
 pub(crate) use mosaic::SceneProvenance;
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogStreamKind,
+    CatalogStreamKind, external_bands_from_stac_asset,
 };
 pub(crate) use persist::{
     BandAssetPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo, TimelinePersistEntry,

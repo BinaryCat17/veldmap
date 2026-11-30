@@ -110,6 +110,36 @@ impl StacUiState {
     }
 }
 
+fn show_quick_open_card(
+    ui: &mut egui::Ui,
+    badge: Option<&str>,
+    title: &str,
+    description: &str,
+    button_label: &str,
+    button_tooltip: &str,
+) -> bool {
+    let mut clicked = false;
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            if let Some(badge) = badge {
+                ui.colored_label(
+                    BADGE_RECIPE_COLOR,
+                    egui::RichText::new(badge).small().strong(),
+                );
+            }
+            ui.strong(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clicked = ui
+                    .small_button(button_label)
+                    .on_hover_text(button_tooltip)
+                    .clicked();
+            });
+        });
+        ui.weak(egui::RichText::new(description).small());
+    });
+    clicked
+}
+
 fn show_sample_scenes_section(
     ui: &mut egui::Ui,
     samples: &[SampleSceneView],
@@ -120,103 +150,55 @@ fn show_sample_scenes_section(
         .id_salt("stac_sample_scenes")
         .default_open(true)
         .show(ui, |ui| {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        BADGE_RECIPE_COLOR,
-                        egui::RichText::new("Global DEM").small().strong(),
-                    );
-                    ui.strong("COP-DEM GLO-30 (30 m)");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("Add Global DEM")
-                            .on_hover_text(
-                                "Add global zero-auth Copernicus 30 m DEM virtual mosaic (streams 1°×1° tiles on demand)",
-                            )
-                            .clicked()
-                        {
-                            actions.push(StacUiAction::OpenGlobalDemMosaic);
-                        }
-                    });
-                });
-                ui.weak(
-                    egui::RichText::new(
-                        "Seamless worldwide 30 m hillshade, slope, aspect, elevation probe & AOI zonal stats (AWS public S3, zero auth).",
-                    )
-                    .small(),
-                );
-            });
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        BADGE_RECIPE_COLOR,
-                        egui::RichText::new("Live S2").small().strong(),
-                    );
-                    ui.strong("Sentinel-2 L2A Live Mosaic (10 m)");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("Add Live S2")
-                            .on_hover_text(
-                                "Add seamless multi-MGRS Sentinel-2 L2A live mosaic synced to SceneClock (zero STAC traffic at orbital zoom)",
-                            )
-                            .clicked()
-                        {
-                            actions.push(StacUiAction::OpenLiveSentinel2Mosaic);
-                        }
-                    });
-                });
-                ui.weak(
-                    egui::RichText::new(
-                        "Seamless multi-MGRS True Color, NDVI, NDWI, NBR & cloud-free composite streaming via Earth Search (zero auth).",
-                    )
-                    .small(),
-                );
-            });
+            if show_quick_open_card(
+                ui,
+                Some("Global DEM"),
+                "COP-DEM GLO-30 (30 m)",
+                "Seamless worldwide 30 m hillshade, slope, aspect, elevation probe & AOI zonal stats (AWS public S3, zero auth).",
+                "Add Global DEM",
+                "Add global zero-auth Copernicus 30 m DEM virtual mosaic (streams 1°×1° tiles on demand)",
+            ) {
+                actions.push(StacUiAction::OpenGlobalDemMosaic);
+            }
+            if show_quick_open_card(
+                ui,
+                Some("Live S2"),
+                "Sentinel-2 L2A Live Mosaic (10 m)",
+                "Seamless multi-MGRS True Color, NDVI, NDWI, NBR & cloud-free composite streaming via Earth Search (zero auth).",
+                "Add Live S2",
+                "Add seamless multi-MGRS Sentinel-2 L2A live mosaic synced to SceneClock (zero STAC traffic at orbital zoom)",
+            ) {
+                actions.push(StacUiAction::OpenLiveSentinel2Mosaic);
+            }
             for recipe in recipes {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            BADGE_RECIPE_COLOR,
-                            egui::RichText::new("Recipe").small().strong(),
-                        );
-                        ui.strong(recipe.title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("Open")
-                                .on_hover_text(
-                                    "Stream this public multi-band Sentinel-2 recipe with SCL masking",
-                                )
-                                .clicked()
-                            {
-                                actions.push(StacUiAction::OpenRecipe {
-                                    title: recipe.title.to_owned(),
-                                    preset: recipe.preset,
-                                    auth_mode: StacCogAuthMode::None,
-                                    bands: recipe.bands.clone(),
-                                    scl: recipe.scl.clone(),
-                                });
-                            }
-                        });
+                if show_quick_open_card(
+                    ui,
+                    Some("Recipe"),
+                    recipe.title,
+                    recipe.description,
+                    "Open",
+                    "Stream this public multi-band Sentinel-2 recipe with SCL masking",
+                ) {
+                    actions.push(StacUiAction::OpenRecipe {
+                        title: recipe.title.to_owned(),
+                        preset: recipe.preset,
+                        auth_mode: StacCogAuthMode::None,
+                        bands: recipe.bands.clone(),
+                        scl: recipe.scl.clone(),
                     });
-                    ui.weak(egui::RichText::new(recipe.description).small());
-                });
+                }
             }
             for sample in samples {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(sample.title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("Stream")
-                                .on_hover_text("Stream this public zero-auth COG over HTTP Range")
-                                .clicked()
-                            {
-                                actions.push(StacUiAction::StreamCog(sample.to_stream_spec()));
-                            }
-                        });
-                    });
-                    ui.weak(egui::RichText::new(sample.description).small());
-                });
+                if show_quick_open_card(
+                    ui,
+                    None,
+                    sample.title,
+                    sample.description,
+                    "Stream",
+                    "Stream this public zero-auth COG over HTTP Range",
+                ) {
+                    actions.push(StacUiAction::StreamCog(sample.to_stream_spec()));
+                }
             }
         });
 }

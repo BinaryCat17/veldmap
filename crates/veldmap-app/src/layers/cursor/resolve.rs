@@ -1,8 +1,9 @@
 //! Topmost overlay hit-testing, single-pass [`ResolvedProbe`] resolution,
 //! cache-key generation, and [`CursorReadout`] metadata construction.
 
-use veldmap_core::tile::{PixelFormat, SourceId};
+use veldmap_core::tile::PixelFormat;
 
+use crate::band_math::BandMathFormula;
 use crate::colormap::CategoricalPaletteId;
 
 use super::super::LayerId;
@@ -12,15 +13,16 @@ use super::super::dem_mosaic::GeocellCoord;
 pub(super) use super::super::eval::asset_pixel_at;
 use super::super::layer::{LayerKind, OverlayLayer};
 use super::super::mosaic::{
-    CatalogMosaicCompareMode, CatalogSceneSlot, DynamicSceneMosaic, SceneProvenance,
+    CatalogMosaicCompareMode, CatalogSceneSlot, CatalogSceneSlotKey, DynamicSceneMosaic,
+    SceneProvenance,
 };
 use super::super::scene_content::SceneContent;
 use super::super::stack::LayerStack;
 use super::super::style::LayerStyle;
 use super::super::timeline::{TimelineCompareMode, TimelineEpoch, TimelineLayerData};
 use super::{
-    CatalogSceneProbeKey, CursorEpochSide, CursorReadout, CursorReadoutValue, CursorSwipeFilter,
-    ProbeKey,
+    BandProbeKey, CursorEpochSide, CursorReadout, CursorReadoutValue, CursorSwipeFilter, ProbeKey,
+    SceneProbeKey,
 };
 
 #[derive(Clone, Copy)]
@@ -30,60 +32,116 @@ pub(super) struct ProbeTarget {
     pub(super) lon_deg: f64,
 }
 
-/// One ready covering scene in a `CatalogTemporalMosaic` ordered topmost-first.
-pub(super) struct CatalogCoveringScene<'a> {
-    pub(super) slot: &'a CatalogSceneSlot,
-    pub(super) pixel: (u32, u32),
-}
-
-/// Unified probe target resolved once from `LayerStack` so cache key generation,
-/// readout metadata construction, and background job submission never re-dispatch
-/// across `LayerKind` / `Timeline` / `DynamicSceneMosaic` variants.
-pub(super) enum ResolvedProbeTarget<'a> {
-    Single {
-        asset: &'a RasterAsset,
-        style: &'a LayerStyle,
-    },
-    BandMath {
+/// Borrowed raster content for one scene inside a [`ResolvedScene`].
+#[derive(Clone, Copy)]
+pub(super) enum ResolvedSceneContent<'a> {
+    Single(&'a RasterAsset),
+    BandSet {
         bands: &'a [RasterAsset],
         scl: Option<&'a RasterAsset>,
-        style: &'a BandMathStyle,
     },
-    TemporalDiff {
-        label_a: &'a str,
-        label_b: &'a str,
-        content_a: &'a SceneContent,
-        content_b: &'a SceneContent,
+}
+
+impl<'a> ResolvedSceneContent<'a> {
+    fn from_scene_content(content: &'a SceneContent) -> Self {
+        match content {
+            SceneContent::Single(asset) => Self::Single(asset),
+            SceneContent::BandSet { bands, scl } => Self::BandSet {
+                bands: bands.as_slice(),
+                scl: scl.as_deref(),
+            },
+        }
+    }
+
+    pub(super) fn reference_asset(self) -> &'a RasterAsset {
+        match self {
+            Self::Single(asset) => asset,
+            Self::BandSet { bands, .. } => &bands[0],
+        }
+    }
+
+    pub(super) fn is_remote(self) -> bool {
+        match self {
+            Self::Single(asset) => asset.source().is_remote(),
+            Self::BandSet { bands, scl } => bands.iter().chain(scl).any(|a| a.source().is_remote()),
+        }
+    }
+
+    fn for_each_asset(self, mut f: impl FnMut(&'a RasterAsset)) {
+        match self {
+            Self::Single(asset) => f(asset),
+            Self::BandSet { bands, scl } => {
+                for a in bands {
+                    f(a);
+                }
+                if let Some(s) = scl {
+                    f(s);
+                }
+            }
+        }
+    }
+
+    fn output_units(self, band_math_style: Option<&BandMathStyle>) -> Option<String> {
+        match self {
+            Self::Single(asset) => asset.band_units(),
+            Self::BandSet { bands, .. } => {
+                let style = band_math_style?;
+                (style.formula() == BandMathFormula::Difference)
+                    .then(|| bands.first().and_then(RasterAsset::band_units))
+                    .flatten()
+            }
+        }
+    }
+}
+
+/// One resolved scene in a single-epoch [`ResolvedProbeTarget::SceneStack`] or
+/// dual-epoch [`ResolvedProbeTarget::DiffStack`], ordered topmost-first.
+pub(super) struct ResolvedScene<'a> {
+    pub(super) content: ResolvedSceneContent<'a>,
+    pub(super) pixel: Option<(u32, u32)>,
+    pub(super) provenance: Option<SceneProvenance>,
+}
+
+/// Unified 4-way probe target resolved once from `LayerStack` so cache key
+/// generation, readout metadata construction, and background job submission
+/// never re-dispatch across `LayerKind` / `Timeline` / `DynamicSceneMosaic`.
+pub(super) enum ResolvedProbeTarget<'a> {
+    /// 1 scene (`SingleRaster`, `BandMath`, non-diff `Timeline`) or 1..N
+    /// topmost-first scenes (`CatalogMosaic`) with cloud-hole/nodata fallthrough.
+    SceneStack {
+        scenes: Vec<ResolvedScene<'a>>,
+        band_math_style: Option<&'a BandMathStyle>,
+        style_rev: u64,
+        is_scl_palette: bool,
+        has_affine_scaling: bool,
+        log10_db: bool,
+        source_pixel_size_m: Option<(f64, f64)>,
+    },
+    /// Dual-epoch scalar difference (`Δ = B − A`): 1-element stacks for
+    /// `Timeline` `ScalarDiff`, or 1..N topmost-first stacks for
+    /// `CatalogMosaicDiff`.
+    DiffStack {
+        label_a: String,
+        label_b: String,
+        scenes_a: Vec<ResolvedScene<'a>>,
+        scenes_b: Vec<ResolvedScene<'a>>,
         band_math_style: Option<&'a BandMathStyle>,
         style_rev: u64,
         source_pixel_size_m: Option<(f64, f64)>,
     },
-    DemMosaicOpen {
+    /// Analytical `3×3` terrain relief (`Elevation`, `Slope (°)`, `Aspect`):
+    /// local/remote DEM relief or open `DemMosaic` geocell.
+    Terrain {
         asset: &'a RasterAsset,
-        vertical_label: &'static str,
+        units: Option<String>,
+        has_affine_scaling: bool,
+        log10_db: bool,
+        vertical_label: Option<String>,
     },
+    /// Unopened remote `DemMosaic` geocell (Click-to-Inspect only; never hovered).
     DemMosaicUnopened {
         url: String,
         vertical_label: &'static str,
-    },
-    /// Multi-scene catalog mosaic single-epoch stack ordered **topmost-first**
-    /// (matching GPU fragment-`discard` precedence).
-    CatalogMosaic {
-        scenes: Vec<CatalogCoveringScene<'a>>,
-        band_math_style: &'a BandMathStyle,
-        style_rev: u64,
-        source_pixel_size_m: Option<(f64, f64)>,
-    },
-    /// Multi-scene catalog mosaic dual-epoch `ScalarDiff` (`Δ = B − A`) where
-    /// each epoch's covering stack is ordered **topmost-first**.
-    CatalogMosaicDiff {
-        label_a: String,
-        label_b: String,
-        scenes_a: Vec<CatalogCoveringScene<'a>>,
-        scenes_b: Vec<CatalogCoveringScene<'a>>,
-        band_math_style: &'a BandMathStyle,
-        style_rev: u64,
-        source_pixel_size_m: Option<(f64, f64)>,
     },
 }
 
@@ -96,7 +154,7 @@ pub(super) struct ResolvedProbe<'a> {
     pub(super) kind: ResolvedProbeTarget<'a>,
 }
 
-pub(super) fn content_is_remote(content: &SceneContent) -> bool {
+fn content_is_remote(content: &SceneContent) -> bool {
     content.any_asset(|a| a.source().is_remote())
 }
 
@@ -107,6 +165,42 @@ fn timeline_epoch_provenance(epoch: &TimelineEpoch) -> SceneProvenance {
         date_label: epoch.date_label().to_owned(),
         mgrs_tile: None,
         cloud_cover: epoch.cloud_cover(),
+    }
+}
+
+fn resolve_single_asset_target<'a>(
+    asset: &'a RasterAsset,
+    style: &'a LayerStyle,
+    pixel: (u32, u32),
+    provenance: Option<SceneProvenance>,
+) -> ResolvedProbeTarget<'a> {
+    let spec = asset.meta().spec;
+    let band_info = asset.source().description().band_info(spec.band);
+    let has_affine = band_info.is_some_and(has_affine_scaling);
+    let log10_db =
+        spec.format == PixelFormat::R32Float && style.scientific().preset().is_log10_db();
+    if style.is_relief() && spec.format == PixelFormat::R32Float {
+        ResolvedProbeTarget::Terrain {
+            asset,
+            units: band_info.and_then(|b| b.units.clone()),
+            has_affine_scaling: has_affine,
+            log10_db,
+            vertical_label: asset.vertical_label(),
+        }
+    } else {
+        ResolvedProbeTarget::SceneStack {
+            scenes: vec![ResolvedScene {
+                content: ResolvedSceneContent::Single(asset),
+                pixel: Some(pixel),
+                provenance,
+            }],
+            band_math_style: None,
+            style_rev: 0,
+            is_scl_palette: style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl,
+            has_affine_scaling: has_affine,
+            log10_db,
+            source_pixel_size_m: asset.geo().source_pixel_size_m(),
+        }
     }
 }
 
@@ -141,21 +235,20 @@ fn timeline_probe_epoch(
 }
 
 fn collect_covering_catalog_scenes<'a>(
-    iter: impl DoubleEndedIterator<
-        Item = (
-            &'a super::super::mosaic::CatalogSceneSlotKey,
-            &'a CatalogSceneSlot,
-        ),
-    >,
+    iter: impl DoubleEndedIterator<Item = (&'a CatalogSceneSlotKey, &'a CatalogSceneSlot)>,
     lat_deg: f64,
     lon_deg: f64,
-) -> Vec<CatalogCoveringScene<'a>> {
+) -> Vec<ResolvedScene<'a>> {
     // Reverse back-to-front painter's order so index 0 is the topmost/last-drawn
     // scene, matching GPU fragment-`discard` precedence pixel-for-pixel.
     iter.rev()
         .filter_map(|(_, slot)| {
             let pixel = asset_pixel_at(slot.content.reference_asset(), lat_deg, lon_deg)?;
-            Some(CatalogCoveringScene { slot, pixel })
+            Some(ResolvedScene {
+                content: ResolvedSceneContent::from_scene_content(&slot.content),
+                pixel: Some(pixel),
+                provenance: Some(slot.provenance.clone()),
+            })
         })
         .collect()
 }
@@ -181,7 +274,7 @@ fn resolve_layer_probe(
                     lon_deg,
                 },
                 provenance: None,
-                kind: ResolvedProbeTarget::Single { asset, style },
+                kind: resolve_single_asset_target(asset, style, pixel, None),
             })
         }
         LayerKind::BandMath(bm) => {
@@ -196,10 +289,24 @@ fn resolve_layer_probe(
                     lon_deg,
                 },
                 provenance: None,
-                kind: ResolvedProbeTarget::BandMath {
-                    bands: bm.bands.as_slice(),
-                    scl: bm.scl.as_ref(),
-                    style: &bm.style,
+                kind: ResolvedProbeTarget::SceneStack {
+                    scenes: vec![ResolvedScene {
+                        content: ResolvedSceneContent::BandSet {
+                            bands: bm.bands.as_slice(),
+                            scl: bm.scl.as_ref(),
+                        },
+                        pixel: Some(pixel),
+                        provenance: None,
+                    }],
+                    band_math_style: Some(&bm.style),
+                    style_rev: bm.style.style_rev(),
+                    is_scl_palette: false,
+                    has_affine_scaling: false,
+                    log10_db: false,
+                    source_pixel_size_m: bm
+                        .bands
+                        .first()
+                        .and_then(|a| a.geo().source_pixel_size_m()),
                 },
             })
         }
@@ -223,20 +330,37 @@ fn resolve_layer_probe(
                     .unwrap_or_default();
                 let display_name = format!("{}{date_tag}", layer.name());
                 let is_remote = content_is_remote(content_a) || content_is_remote(content_b);
-                let label_a = tl.epoch(ref_idx).map_or("A", TimelineEpoch::date_label);
-                let label_b = tl.active_epoch().map_or("B", TimelineEpoch::date_label);
-                let style_rev = tl.band_math_style().map_or(0, |s| s.style_rev());
+                let label_a = tl
+                    .epoch(ref_idx)
+                    .map_or("A", TimelineEpoch::date_label)
+                    .to_owned();
+                let label_b = tl
+                    .active_epoch()
+                    .map_or("B", TimelineEpoch::date_label)
+                    .to_owned();
+                let style_rev = tl.band_math_style().map_or(0, BandMathStyle::style_rev);
+                let prov_a = tl.epoch(ref_idx).map(timeline_epoch_provenance);
+                let prov_b = tl.active_epoch().map(timeline_epoch_provenance);
+                let pixel_a = asset_pixel_at(content_a.reference_asset(), lat_deg, lon_deg);
                 return Some(ResolvedProbe {
                     layer_id,
                     display_name,
                     is_remote,
                     target,
-                    provenance: tl.active_epoch().map(timeline_epoch_provenance),
-                    kind: ResolvedProbeTarget::TemporalDiff {
+                    provenance: prov_b.clone(),
+                    kind: ResolvedProbeTarget::DiffStack {
                         label_a,
                         label_b,
-                        content_a,
-                        content_b,
+                        scenes_a: vec![ResolvedScene {
+                            content: ResolvedSceneContent::from_scene_content(content_a),
+                            pixel: pixel_a,
+                            provenance: prov_a,
+                        }],
+                        scenes_b: vec![ResolvedScene {
+                            content: ResolvedSceneContent::from_scene_content(content_b),
+                            pixel: Some(pixel),
+                            provenance: prov_b,
+                        }],
                         band_math_style: tl.band_math_style(),
                         style_rev,
                         source_pixel_size_m: tl.source_pixel_size_m(),
@@ -246,23 +370,42 @@ fn resolve_layer_probe(
 
             let display_name = format!("{} [{}]", layer.name(), epoch.date_label());
             let is_remote = content_is_remote(content);
+            let prov = timeline_epoch_provenance(epoch);
             let kind = match content {
-                SceneContent::Single(asset) => ResolvedProbeTarget::Single {
+                SceneContent::Single(asset) => resolve_single_asset_target(
                     asset,
-                    style: tl.single_layer_style()?,
-                },
-                SceneContent::BandSet { bands, scl } => ResolvedProbeTarget::BandMath {
-                    bands: bands.as_slice(),
-                    scl: scl.as_deref(),
-                    style: tl.band_math_style()?,
-                },
+                    tl.single_layer_style()?,
+                    pixel,
+                    Some(prov.clone()),
+                ),
+                SceneContent::BandSet { bands, scl } => {
+                    let style = tl.band_math_style()?;
+                    ResolvedProbeTarget::SceneStack {
+                        scenes: vec![ResolvedScene {
+                            content: ResolvedSceneContent::BandSet {
+                                bands: bands.as_slice(),
+                                scl: scl.as_deref(),
+                            },
+                            pixel: Some(pixel),
+                            provenance: Some(prov.clone()),
+                        }],
+                        band_math_style: Some(style),
+                        style_rev: style.style_rev(),
+                        is_scl_palette: false,
+                        has_affine_scaling: false,
+                        log10_db: false,
+                        source_pixel_size_m: bands
+                            .first()
+                            .and_then(|a| a.geo().source_pixel_size_m()),
+                    }
+                }
             };
             Some(ResolvedProbe {
                 layer_id,
                 display_name,
                 is_remote,
                 target,
-                provenance: Some(timeline_epoch_provenance(epoch)),
+                provenance: Some(prov),
                 kind,
             })
         }
@@ -282,9 +425,14 @@ fn resolve_layer_probe(
                             lon_deg,
                         },
                         provenance: None,
-                        kind: ResolvedProbeTarget::DemMosaicOpen {
+                        kind: ResolvedProbeTarget::Terrain {
                             asset,
-                            vertical_label: dm.vertical_label(),
+                            units: Some("m".to_owned()),
+                            has_affine_scaling: false,
+                            log10_db: false,
+                            vertical_label: asset
+                                .vertical_label()
+                                .or_else(|| Some(dm.vertical_label().to_owned())),
                         },
                     });
                 }
@@ -335,26 +483,26 @@ fn resolve_layer_probe(
                     let is_remote = scenes_a
                         .iter()
                         .chain(scenes_b.iter())
-                        .any(|s| content_is_remote(&s.slot.content));
+                        .any(|s| s.content.is_remote());
                     let label_a = date_a.unwrap_or_else(|| "A".to_owned());
-                    let label_b = date_b.clone();
+                    let label_b = date_b;
                     let display_name = format!("{} [Δ {label_b} - {label_a}]", layer.name());
                     return Some(ResolvedProbe {
                         layer_id,
                         display_name,
                         is_remote,
                         target: ProbeTarget {
-                            pixel: primary.pixel,
+                            pixel: primary.pixel?,
                             lat_deg,
                             lon_deg,
                         },
-                        provenance: Some(primary.slot.provenance.clone()),
-                        kind: ResolvedProbeTarget::CatalogMosaicDiff {
+                        provenance: primary.provenance.clone(),
+                        kind: ResolvedProbeTarget::DiffStack {
                             label_a,
                             label_b,
                             scenes_a,
                             scenes_b,
-                            band_math_style: style,
+                            band_math_style: Some(style),
                             style_rev,
                             source_pixel_size_m,
                         },
@@ -381,22 +529,27 @@ fn resolve_layer_probe(
                     (s, date_b)
                 };
                 let first = scenes.first()?;
-                let is_remote = scenes.iter().any(|s| content_is_remote(&s.slot.content));
+                let first_pixel = first.pixel?;
+                let first_prov = first.provenance.clone();
+                let is_remote = scenes.iter().any(|s| s.content.is_remote());
                 let display_name = format!("{} [{date_tag}]", layer.name());
                 Some(ResolvedProbe {
                     layer_id,
                     display_name,
                     is_remote,
                     target: ProbeTarget {
-                        pixel: first.pixel,
+                        pixel: first_pixel,
                         lat_deg,
                         lon_deg,
                     },
-                    provenance: Some(first.slot.provenance.clone()),
-                    kind: ResolvedProbeTarget::CatalogMosaic {
+                    provenance: first_prov,
+                    kind: ResolvedProbeTarget::SceneStack {
                         scenes,
-                        band_math_style: style,
+                        band_math_style: Some(style),
                         style_rev,
+                        is_scl_palette: false,
+                        has_affine_scaling: false,
+                        log10_db: false,
                         source_pixel_size_m,
                     },
                 })
@@ -453,187 +606,115 @@ pub(super) fn resolve_all_layer_probes(
         .collect()
 }
 
-type EpochKeySlots = ([Option<SourceId>; 4], [Option<(u32, u32)>; 4]);
-
-fn fill_epoch_key_slots(content: &SceneContent, target: ProbeTarget) -> EpochKeySlots {
-    let mut sources = [None; 4];
-    let mut pixels = [None; 4];
-    let mut idx = 0usize;
-    content.for_each_asset(|asset| {
-        if idx < 4 {
-            sources[idx] = Some(asset.source_id());
-            pixels[idx] = asset_pixel_at(asset, target.lat_deg, target.lon_deg);
-            idx += 1;
-        }
-    });
-    (sources, pixels)
+fn band_probe_key(asset: &RasterAsset, pixel: (u32, u32)) -> BandProbeKey {
+    let spec = asset.meta().spec;
+    BandProbeKey {
+        source: asset.source_id(),
+        relaid: asset.geo().relaid(),
+        band: spec.band,
+        format: spec.format,
+        decode_rev: spec.decode_rev,
+        pixel,
+    }
 }
 
-fn catalog_scene_key(
-    scene: &CatalogCoveringScene<'_>,
-    target: ProbeTarget,
-) -> CatalogSceneProbeKey {
-    let mut sources = [None; 5];
-    let mut pixels = [None; 5];
+fn scene_probe_key(scene: &ResolvedScene<'_>, target: ProbeTarget) -> SceneProbeKey {
+    let mut bands = [None; 5];
     let mut idx = 0usize;
-    scene.slot.content.for_each_asset(|asset| {
+    scene.content.for_each_asset(|asset| {
         if idx < 5 {
-            sources[idx] = Some(asset.source_id());
-            pixels[idx] = if idx == 0 {
-                Some(scene.pixel)
+            let pixel = if idx == 0 {
+                scene
+                    .pixel
+                    .or_else(|| asset_pixel_at(asset, target.lat_deg, target.lon_deg))
             } else {
                 asset_pixel_at(asset, target.lat_deg, target.lon_deg)
             };
+            if let Some(px) = pixel {
+                bands[idx] = Some(band_probe_key(asset, px));
+            }
             idx += 1;
         }
     });
-    CatalogSceneProbeKey { sources, pixels }
+    SceneProbeKey { bands }
 }
 
 impl ResolvedProbe<'_> {
     pub(super) fn probe_key(&self) -> Option<ProbeKey> {
         match &self.kind {
-            ResolvedProbeTarget::Single { asset, style } => {
-                let spec = asset.meta().spec;
-                let is_scl_palette =
-                    style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl;
-                Some(ProbeKey::Single {
-                    source: asset.source_id(),
-                    relaid: asset.geo().relaid(),
-                    band: spec.band,
-                    format: spec.format,
-                    decode_rev: spec.decode_rev,
-                    is_scl_palette,
-                    is_relief: style.is_relief(),
-                    x: self.target.pixel.0,
-                    y: self.target.pixel.1,
-                })
-            }
-            ResolvedProbeTarget::BandMath { bands, scl, style } => {
-                let mut sources = [None; 5];
-                let mut pixels = [None; 5];
-                for (idx, asset) in bands.iter().chain(scl.iter().copied()).take(5).enumerate() {
-                    sources[idx] = Some(asset.source_id());
-                    pixels[idx] = if idx == 0 {
-                        Some(self.target.pixel)
-                    } else {
-                        asset_pixel_at(asset, self.target.lat_deg, self.target.lon_deg)
-                    };
-                }
-                Some(ProbeKey::BandMath {
-                    layer_id: self.layer_id,
-                    style_rev: style.style_rev(),
-                    sources,
-                    pixels,
-                })
-            }
-            ResolvedProbeTarget::TemporalDiff {
-                content_a,
-                content_b,
+            ResolvedProbeTarget::SceneStack {
+                scenes,
                 style_rev,
+                is_scl_palette,
                 ..
-            } => {
-                let (sources_a, pixels_a) = fill_epoch_key_slots(content_a, self.target);
-                let (sources_b, pixels_b) = fill_epoch_key_slots(content_b, self.target);
-                Some(ProbeKey::TemporalDiff {
-                    layer_id: self.layer_id,
-                    style_rev: *style_rev,
-                    sources_a,
-                    sources_b,
-                    pixels_a,
-                    pixels_b,
-                })
-            }
-            ResolvedProbeTarget::DemMosaicOpen { asset, .. } => {
-                let spec = asset.meta().spec;
-                Some(ProbeKey::Single {
-                    source: asset.source_id(),
-                    relaid: asset.geo().relaid(),
-                    band: spec.band,
-                    format: spec.format,
-                    decode_rev: spec.decode_rev,
-                    is_scl_palette: false,
-                    is_relief: true,
-                    x: self.target.pixel.0,
-                    y: self.target.pixel.1,
-                })
-            }
-            ResolvedProbeTarget::DemMosaicUnopened { .. } => None,
-            ResolvedProbeTarget::CatalogMosaic {
-                scenes, style_rev, ..
-            } => Some(ProbeKey::CatalogMosaic {
+            } => Some(ProbeKey::SceneStack {
                 layer_id: self.layer_id,
                 style_rev: *style_rev,
-                is_scalar_diff: false,
-                scenes_b: scenes
+                is_scl_palette: *is_scl_palette,
+                scenes: scenes
                     .iter()
-                    .map(|s| catalog_scene_key(s, self.target))
+                    .map(|s| scene_probe_key(s, self.target))
                     .collect(),
-                scenes_a: Vec::new(),
             }),
-            ResolvedProbeTarget::CatalogMosaicDiff {
+            ResolvedProbeTarget::DiffStack {
                 scenes_a,
                 scenes_b,
                 style_rev,
                 ..
-            } => Some(ProbeKey::CatalogMosaic {
+            } => Some(ProbeKey::DiffStack {
                 layer_id: self.layer_id,
                 style_rev: *style_rev,
-                is_scalar_diff: true,
-                scenes_b: scenes_b
-                    .iter()
-                    .map(|s| catalog_scene_key(s, self.target))
-                    .collect(),
                 scenes_a: scenes_a
                     .iter()
-                    .map(|s| catalog_scene_key(s, self.target))
+                    .map(|s| scene_probe_key(s, self.target))
+                    .collect(),
+                scenes_b: scenes_b
+                    .iter()
+                    .map(|s| scene_probe_key(s, self.target))
                     .collect(),
             }),
+            ResolvedProbeTarget::Terrain { asset, .. } => Some(ProbeKey::Terrain {
+                band: band_probe_key(asset, self.target.pixel),
+            }),
+            ResolvedProbeTarget::DemMosaicUnopened { .. } => None,
         }
     }
 
     pub(super) fn build_readout(&self, value: CursorReadoutValue) -> CursorReadout {
         let provenance = self.provenance.clone();
         match &self.kind {
-            ResolvedProbeTarget::Single { asset, style } => {
-                let spec = asset.meta().spec;
-                let band_info = asset.source().description().band_info(spec.band);
+            ResolvedProbeTarget::SceneStack {
+                scenes,
+                band_math_style,
+                has_affine_scaling,
+                log10_db,
+                source_pixel_size_m,
+                ..
+            } => {
+                let units = scenes
+                    .first()
+                    .and_then(|s| s.content.output_units(*band_math_style));
                 CursorReadout {
                     layer_name: self.display_name.clone(),
                     is_remote: self.is_remote,
                     pixel: Some(self.target.pixel),
-                    source_pixel_size_m: asset.geo().source_pixel_size_m(),
-                    units: band_info.and_then(|b| b.units.clone()),
-                    has_affine_scaling: band_info.is_some_and(has_affine_scaling),
-                    log10_db: spec.format == PixelFormat::R32Float
-                        && style.scientific().preset().is_log10_db(),
-                    provenance,
-                    value,
-                }
-            }
-            ResolvedProbeTarget::BandMath { bands, style, .. } => {
-                let units = (style.formula() == crate::band_math::BandMathFormula::Difference)
-                    .then(|| bands.first().and_then(RasterAsset::band_units))
-                    .flatten();
-                CursorReadout {
-                    layer_name: self.display_name.clone(),
-                    is_remote: self.is_remote,
-                    pixel: Some(self.target.pixel),
-                    source_pixel_size_m: bands.first().and_then(|a| a.geo().source_pixel_size_m()),
+                    source_pixel_size_m: *source_pixel_size_m,
                     units,
-                    has_affine_scaling: false,
-                    log10_db: false,
+                    has_affine_scaling: *has_affine_scaling,
+                    log10_db: *log10_db,
                     provenance,
                     value,
                 }
             }
-            ResolvedProbeTarget::TemporalDiff {
-                content_b,
+            ResolvedProbeTarget::DiffStack {
+                scenes_b,
                 band_math_style,
                 source_pixel_size_m,
                 ..
             } => {
-                let units = content_b.output_units(*band_math_style);
+                let units = scenes_b
+                    .first()
+                    .and_then(|s| s.content.output_units(*band_math_style));
                 CursorReadout {
                     layer_name: self.display_name.clone(),
                     is_remote: self.is_remote,
@@ -646,14 +727,20 @@ impl ResolvedProbe<'_> {
                     value,
                 }
             }
-            ResolvedProbeTarget::DemMosaicOpen { asset, .. } => CursorReadout {
+            ResolvedProbeTarget::Terrain {
+                asset,
+                units,
+                has_affine_scaling,
+                log10_db,
+                ..
+            } => CursorReadout {
                 layer_name: self.display_name.clone(),
-                is_remote: true,
+                is_remote: self.is_remote,
                 pixel: Some(self.target.pixel),
                 source_pixel_size_m: asset.geo().source_pixel_size_m(),
-                units: Some("m".to_owned()),
-                has_affine_scaling: false,
-                log10_db: false,
+                units: units.clone(),
+                has_affine_scaling: *has_affine_scaling,
+                log10_db: *log10_db,
                 provenance,
                 value,
             },
@@ -668,48 +755,6 @@ impl ResolvedProbe<'_> {
                 provenance,
                 value,
             },
-            ResolvedProbeTarget::CatalogMosaic {
-                scenes,
-                band_math_style,
-                source_pixel_size_m,
-                ..
-            } => {
-                let units = scenes
-                    .first()
-                    .and_then(|s| s.slot.content.output_units(Some(band_math_style)));
-                CursorReadout {
-                    layer_name: self.display_name.clone(),
-                    is_remote: self.is_remote,
-                    pixel: Some(self.target.pixel),
-                    source_pixel_size_m: *source_pixel_size_m,
-                    units,
-                    has_affine_scaling: false,
-                    log10_db: false,
-                    provenance,
-                    value,
-                }
-            }
-            ResolvedProbeTarget::CatalogMosaicDiff {
-                scenes_b,
-                band_math_style,
-                source_pixel_size_m,
-                ..
-            } => {
-                let units = scenes_b
-                    .first()
-                    .and_then(|s| s.slot.content.output_units(Some(band_math_style)));
-                CursorReadout {
-                    layer_name: self.display_name.clone(),
-                    is_remote: self.is_remote,
-                    pixel: Some(self.target.pixel),
-                    source_pixel_size_m: *source_pixel_size_m,
-                    units,
-                    has_affine_scaling: false,
-                    log10_db: false,
-                    provenance,
-                    value,
-                }
-            }
         }
     }
 }

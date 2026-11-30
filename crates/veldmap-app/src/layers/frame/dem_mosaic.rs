@@ -3,12 +3,12 @@
 
 use crate::render::{
     DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
-    OverlayVertexLayout, ReliefTrackParams,
+    OverlayVertexLayout,
 };
 
 use super::super::dem_mosaic::{DemMosaicLayerData, GeocellCoord, visible_geocells_for_camera};
 use super::{
-    LayerFrameCtx, PrepareFrameCtx, PreparedAssetPlan, finish_single_asset,
+    LayerFrameCtx, PrepareFrameCtx, PreparedAssetPlan, finish_single_asset, per_slot_tile_cap,
     prepare_single_asset_with_cap,
 };
 
@@ -36,12 +36,12 @@ pub(super) fn prepare_dem_mosaic_layer(
 
     // Divide strictly 1 logical pyramid's tile budget across all visible open
     // geocells so N geocells never starve the basemap or sibling overlays.
-    let mosaic_weight = dm.logical_appetite_weight_bytes();
-    let appetite_bytes = ctx
-        .gpu_cache
-        .proportional_pyramid_byte_cap(mosaic_weight, ctx.total_appetite_weight);
-    let mosaic_cap_tiles = (appetite_bytes / dm.observed_tile_bytes()).max(1);
-    let per_geocell_cap = (mosaic_cap_tiles / visible_open_count.max(1)).max(1);
+    let per_geocell_cap = per_slot_tile_cap(
+        dm.logical_appetite_weight_bytes(),
+        dm.observed_tile_bytes(),
+        visible_open_count,
+        ctx,
+    );
 
     let mut plans = Vec::with_capacity(visible_open_count);
     for coord in visible_coords {
@@ -89,23 +89,11 @@ pub(super) fn finish_dem_mosaic_layer<'layers>(
         return None;
     }
 
-    let r = dm.style();
     Some(DrawOverlayLayer {
         layer_id,
         opacity,
         content: DrawOverlayContent::DemMosaic(Box::new(DrawDemMosaicLayer {
-            relief: ReliefTrackParams {
-                scale: 1.0,
-                offset: 0.0,
-                mode: r.mode(),
-                blend_mode: r.blend_mode(),
-                sun_azimuth_deg: r.sun_azimuth_deg(),
-                sun_altitude_deg: r.sun_altitude_deg(),
-                z_factor: r.z_factor(),
-                slope_max_deg: r.slope_max_deg(),
-                colormap: r.colormap(),
-                invert_colormap: r.invert_colormap(),
-            },
+            relief: dm.style().to_track_params(1.0, 0.0),
             geocells,
         })),
     })

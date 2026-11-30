@@ -7,9 +7,7 @@ use super::super::runtime::OverlayRuntime;
 use super::super::timeline::{PendingEpochLoad, TimelineEpochSourceSpec};
 use super::band_set::{BandSetOpenSpec, validate_band_set_inputs};
 use super::single::{OpenSlotError, spawn_local_band_open};
-use super::{
-    RemoteOpenResult, RemoteOpenTracker, TimelineEpochOpenPayload, TimelineEpochOpenedData,
-};
+use super::{OpenedSceneData, RemoteOpenResult, RemoteOpenTracker, TimelineEpochOpenPayload};
 
 impl RemoteOpenTracker {
     /// Queue a non-blocking open for one epoch inside a `LayerKind::Timeline`
@@ -29,7 +27,7 @@ impl RemoteOpenTracker {
         } = load;
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);
-        let send_epoch = move |outcome: Result<TimelineEpochOpenedData, OpenSlotError>| {
+        let send_epoch = move |outcome: Result<OpenedSceneData, OpenSlotError>| {
             let _ = tx.send(RemoteOpenResult::TimelineEpoch(TimelineEpochOpenPayload {
                 epoch: workspace_epoch,
                 layer_id,
@@ -54,13 +52,11 @@ impl RemoteOpenTracker {
                     crs_override,
                     cancel,
                     move |res| {
-                        send_epoch(res.map(|(source, frame)| {
-                            TimelineEpochOpenedData::LocalSingle {
-                                path: path_for_res,
-                                crs_override: crs_for_res,
-                                source,
-                                frame,
-                            }
+                        send_epoch(res.map(|(source, frame)| OpenedSceneData::LocalSingle {
+                            path: path_for_res,
+                            crs_override: crs_for_res,
+                            source,
+                            frame,
                         }));
                     },
                 );
@@ -75,7 +71,7 @@ impl RemoteOpenTracker {
                     cancel,
                     move |meta, res| {
                         send_epoch(res.map(|(prefetcher, source, frame)| {
-                            TimelineEpochOpenedData::RemoteSingle {
+                            OpenedSceneData::RemoteSingle {
                                 meta,
                                 prefetcher,
                                 source,
@@ -101,10 +97,7 @@ impl RemoteOpenTracker {
                     },
                     move |res| {
                         send_epoch(
-                            res.map(|(bands, scl)| TimelineEpochOpenedData::BandMath {
-                                bands,
-                                scl,
-                            }),
+                            res.map(|(bands, scl)| OpenedSceneData::BandMath { bands, scl }),
                         );
                     },
                 );

@@ -93,8 +93,9 @@ pub(super) struct RemoteBandMathOpenPayload {
     pub(super) outcome: BandSetOutcome,
 }
 
-/// Completed data for one opened epoch inside a `LayerKind::Timeline` layer.
-pub(super) enum TimelineEpochOpenedData {
+/// Completed data for one opened scene slot inside a `Timeline` or
+/// `CatalogTemporalMosaic` layer.
+pub(super) enum OpenedSceneData {
     LocalSingle {
         path: PathBuf,
         crs_override: Option<CrsOverride>,
@@ -119,7 +120,7 @@ pub(super) struct TimelineEpochOpenPayload {
     pub(super) layer_id: LayerId,
     pub(super) epoch_idx: usize,
     pub(super) open_seq: u64,
-    pub(super) outcome: Result<TimelineEpochOpenedData, OpenSlotError>,
+    pub(super) outcome: Result<OpenedSceneData, OpenSlotError>,
 }
 
 /// Completed outcome of a background remote COG, Band Math, Timeline epoch,

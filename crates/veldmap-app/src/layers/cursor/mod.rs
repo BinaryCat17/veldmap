@@ -114,69 +114,56 @@ pub(crate) struct CursorReadout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CatalogSceneProbeKey {
-    pub(super) sources: [Option<SourceId>; 5],
-    pub(super) pixels: [Option<(u32, u32)>; 5],
+pub(super) struct BandProbeKey {
+    pub(super) source: SourceId,
+    pub(super) relaid: u64,
+    pub(super) band: BandKey,
+    pub(super) format: PixelFormat,
+    pub(super) decode_rev: u32,
+    pub(super) pixel: (u32, u32),
 }
 
-impl CatalogSceneProbeKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SceneProbeKey {
+    pub(super) bands: [Option<BandProbeKey>; 5],
+}
+
+impl SceneProbeKey {
     fn involves_source(self, source_id: SourceId) -> bool {
-        self.sources.contains(&Some(source_id))
+        self.bands.iter().flatten().any(|b| b.source == source_id)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProbeKey {
-    Single {
-        source: SourceId,
-        relaid: u64,
-        band: BandKey,
-        format: PixelFormat,
-        decode_rev: u32,
+    SceneStack {
+        layer_id: LayerId,
+        style_rev: u64,
         is_scl_palette: bool,
-        is_relief: bool,
-        x: u32,
-        y: u32,
+        scenes: Vec<SceneProbeKey>,
     },
-    BandMath {
+    DiffStack {
         layer_id: LayerId,
         style_rev: u64,
-        sources: [Option<SourceId>; 5],
-        pixels: [Option<(u32, u32)>; 5],
+        scenes_a: Vec<SceneProbeKey>,
+        scenes_b: Vec<SceneProbeKey>,
     },
-    TemporalDiff {
-        layer_id: LayerId,
-        style_rev: u64,
-        sources_a: [Option<SourceId>; 4],
-        sources_b: [Option<SourceId>; 4],
-        pixels_a: [Option<(u32, u32)>; 4],
-        pixels_b: [Option<(u32, u32)>; 4],
-    },
-    CatalogMosaic {
-        layer_id: LayerId,
-        style_rev: u64,
-        is_scalar_diff: bool,
-        scenes_b: Vec<CatalogSceneProbeKey>,
-        scenes_a: Vec<CatalogSceneProbeKey>,
+    Terrain {
+        band: BandProbeKey,
     },
 }
 
 impl ProbeKey {
     fn involves_source(&self, source_id: SourceId) -> bool {
         match self {
-            Self::Single { source, .. } => *source == source_id,
-            Self::BandMath { sources, .. } => sources.contains(&Some(source_id)),
-            Self::TemporalDiff {
-                sources_a,
-                sources_b,
-                ..
-            } => sources_a.contains(&Some(source_id)) || sources_b.contains(&Some(source_id)),
-            Self::CatalogMosaic {
-                scenes_b, scenes_a, ..
+            Self::SceneStack { scenes, .. } => scenes.iter().any(|s| s.involves_source(source_id)),
+            Self::DiffStack {
+                scenes_a, scenes_b, ..
             } => {
                 scenes_b.iter().any(|s| s.involves_source(source_id))
                     || scenes_a.iter().any(|s| s.involves_source(source_id))
             }
+            Self::Terrain { band } => band.source == source_id,
         }
     }
 }

@@ -19,7 +19,6 @@ use super::manager::ReliefEdit;
 use super::scene_content::SceneContent;
 use super::slot_cache::AsyncSlotCache;
 use super::style::ReliefStyle;
-use super::summary::ReliefSummary;
 
 pub(crate) use geocell::{
     GeocellCoord, MAX_DEM_MOSAIC_LOAD_MPP, VisibleGeocellQuery, visible_geocells_for_camera,
@@ -46,6 +45,21 @@ pub(crate) const MAX_NEGATIVE_CACHE_ENTRIES: usize = 1024;
 /// Default single-tile VRAM weight for 1-mip `gutter = 1` (`514×514`) `R32Float`
 /// DEM tiles (`1,056,784` B) used for single-logical-pyramid appetite accounting.
 pub(crate) const DEFAULT_MOSAIC_LOGICAL_TILE_BYTES: usize = 514 * 514 * 4;
+
+/// Allocation-free sync state snapshot for detecting `DemMosaicLayerData`
+/// summary/stream changes across geocell synchronization without building full
+/// `DemMosaicSummary` projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layers) struct DemMosaicSyncSnapshot {
+    pub(in crate::layers) open_geocells: usize,
+    pub(in crate::layers) loading_geocells: usize,
+    pub(in crate::layers) ocean_geocells_cached: usize,
+    pub(in crate::layers) failed_geocells: usize,
+    pub(in crate::layers) first_failed_coord: Option<GeocellCoord>,
+    pub(in crate::layers) visible_geocells: usize,
+    pub(in crate::layers) too_coarse: bool,
+    pub(in crate::layers) active_stream_count: usize,
+}
 
 /// Core state for a global virtual `1°×1°` DEM mosaic layer (`LayerKind::DemMosaic`).
 pub(in crate::layers) struct DemMosaicLayerData {
@@ -381,12 +395,7 @@ impl DemMosaicLayerData {
     pub(in crate::layers) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
         let mut matched = false;
         for content in self.slots.ready_values_mut() {
-            content.for_each_asset_mut(|asset| {
-                if asset.stream().stream_key() == stream {
-                    asset.observe_stream_tile_bytes(stream, bytes);
-                    matched = true;
-                }
-            });
+            matched |= content.observe_stream_tile_bytes(stream, bytes);
         }
         if matched && bytes > self.observed_tile_bytes {
             self.observed_tile_bytes = bytes;
@@ -432,6 +441,19 @@ impl DemMosaicLayerData {
         Some((30.0, 30.0))
     }
 
+    pub(in crate::layers) fn sync_snapshot(&self) -> DemMosaicSyncSnapshot {
+        DemMosaicSyncSnapshot {
+            open_geocells: self.slots.ready_count(),
+            loading_geocells: self.slots.in_flight_count(),
+            ocean_geocells_cached: self.negative_ocean_set.len(),
+            failed_geocells: self.slots.failed_count(),
+            first_failed_coord: self.slots.first_failed_entry().map(|(c, _)| *c),
+            visible_geocells: self.visible_geocells.len(),
+            too_coarse: self.too_coarse,
+            active_stream_count: self.active_stream_count(),
+        }
+    }
+
     pub(in crate::layers) fn to_summary(&self) -> DemMosaicSummary {
         let gutter_fallback = self
             .slots
@@ -443,20 +465,12 @@ impl DemMosaicLayerData {
             .map(|(c, err)| format!("{}: {err}", c.short_label()));
         DemMosaicSummary {
             preset: self.preset,
-            relief: ReliefSummary {
-                mode: self.style.mode(),
-                blend_mode: self.style.blend_mode(),
-                sun_azimuth_deg: self.style.sun_azimuth_deg(),
-                sun_altitude_deg: self.style.sun_altitude_deg(),
-                z_factor: self.style.z_factor(),
-                slope_max_deg: self.style.slope_max_deg(),
-                colormap: self.style.colormap(),
-                invert_colormap: self.style.invert_colormap(),
-                scale: 1.0,
-                offset: 0.0,
-                vertical_label: Some(self.preset.vertical_label().to_owned()),
+            relief: self.style.to_summary(
+                1.0,
+                0.0,
+                Some(self.preset.vertical_label().to_owned()),
                 gutter_fallback,
-            },
+            ),
             open_geocells: self.slots.ready_count(),
             loading_geocells: self.slots.in_flight_count(),
             ocean_geocells_cached: self.negative_ocean_set.len(),

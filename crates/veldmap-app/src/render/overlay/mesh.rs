@@ -274,6 +274,25 @@ impl OverlayMeshPool {
     }
 }
 
+fn build_grid_vertices<V>(
+    segments: u32,
+    mut make_vertex: impl FnMut(usize, [f32; 2]) -> V,
+) -> Option<Vec<V>> {
+    let side = (segments + 1) as usize;
+    let total = side.checked_mul(side)?;
+    let mut vertices = Vec::with_capacity(total);
+    let inv = 1.0 / (segments as f32);
+    for row in 0..side {
+        let v = (row as f32) * inv;
+        for col in 0..side {
+            let u = (col as f32) * inv;
+            let idx = row * side + col;
+            vertices.push(make_vertex(idx, [u, v]));
+        }
+    }
+    Some(vertices)
+}
+
 fn build_overlay_vertices(
     segments: u32,
     rel_positions: &[[f32; 3]],
@@ -284,21 +303,11 @@ fn build_overlay_vertices(
     if rel_positions.len() < total || normals.len() < total {
         return None;
     }
-    let mut vertices = Vec::with_capacity(total);
-    let inv = 1.0 / (segments as f32);
-    for row in 0..side {
-        let v = (row as f32) * inv;
-        for col in 0..side {
-            let u = (col as f32) * inv;
-            let idx = row * side + col;
-            vertices.push(OverlayVertex {
-                rel_pos: rel_positions[idx],
-                normal: normals[idx],
-                uv: [u, v],
-            });
-        }
-    }
-    Some(vertices)
+    build_grid_vertices(segments, |idx, uv| OverlayVertex {
+        rel_pos: rel_positions[idx],
+        normal: normals[idx],
+        uv,
+    })
 }
 
 fn build_relief_vertices(
@@ -317,21 +326,11 @@ fn build_relief_vertices(
     {
         return None;
     }
-    let mut vertices = Vec::with_capacity(total);
-    let inv = 1.0 / (segments as f32);
-    for row in 0..side {
-        let v = (row as f32) * inv;
-        for col in 0..side {
-            let u = (col as f32) * inv;
-            let idx = row * side + col;
-            vertices.push(ReliefVertex {
-                rel_pos: rel_positions[idx],
-                normal: normals[idx],
-                uv: [u, v],
-                tangent_x: tangent_x[idx],
-                tangent_y: tangent_y[idx],
-            });
-        }
-    }
-    Some(vertices)
+    build_grid_vertices(segments, |idx, uv| ReliefVertex {
+        rel_pos: rel_positions[idx],
+        normal: normals[idx],
+        uv,
+        tangent_x: tangent_x[idx],
+        tangent_y: tangent_y[idx],
+    })
 }

@@ -86,11 +86,6 @@ fn vs_relief(
     return out;
 }
 
-fn relief_srgb_to_linear(c: f32) -> f32 {
-    let s = clamp(c, 0.0, 1.0);
-    return select(s / 12.92, pow((s + 0.055) / 1.055, 2.4), s > 0.04045);
-}
-
 fn hsv_srgb_to_linear_rgb(h_deg: f32, s: f32, v: f32) -> vec3<f32> {
     let h = (h_deg % 360.0 + 360.0) % 360.0;
     let c = v * s;
@@ -112,9 +107,9 @@ fn hsv_srgb_to_linear_rgb(h_deg: f32, s: f32, v: f32) -> vec3<f32> {
     }
     let srgb = rgb + vec3<f32>(m);
     return vec3<f32>(
-        relief_srgb_to_linear(srgb.r),
-        relief_srgb_to_linear(srgb.g),
-        relief_srgb_to_linear(srgb.b),
+        srgb_to_linear_channel(srgb.r),
+        srgb_to_linear_channel(srgb.g),
+        srgb_to_linear_channel(srgb.b),
     );
 }
 
@@ -265,11 +260,10 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
 
     if tile.relief_mode == RELIEF_MODE_SLOPE {
         let slope_deg = degrees(atan(grad_mag));
-        var t = clamp(slope_deg * tile.slope_inv_max_deg, 0.0, 1.0);
-        if tile.invert_colormap != 0u {
-            t = 1.0 - t;
-        }
-        let lut_color = sample_palette_lut(t);
+        let lut_color = sample_palette_lut_inverted(
+            slope_deg * tile.slope_inv_max_deg,
+            tile.invert_colormap,
+        );
         let alpha = lut_color.a * opacity;
         if alpha <= 0.001 {
             discard;
@@ -279,7 +273,7 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
 
     if tile.relief_mode == RELIEF_MODE_ASPECT {
         if grad_mag < 1e-6 || !has_enu {
-            let flat = relief_srgb_to_linear(0.55);
+            let flat = srgb_to_linear_channel(0.55);
             return vec4<f32>(flat, flat, flat, opacity);
         }
         let down_east = dot(-grad, e_east);
@@ -306,6 +300,6 @@ fn fs_relief(in: ReliefVsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(premul, premul, premul, opacity);
     }
 
-    let gray = relief_srgb_to_linear(shade);
+    let gray = srgb_to_linear_channel(shade);
     return vec4<f32>(gray, gray, gray, opacity);
 }

@@ -7,6 +7,7 @@
 
 mod band_math_builder;
 mod band_math_card;
+mod catalog_mosaic_card;
 mod histogram;
 mod raster_card;
 mod style_controls;

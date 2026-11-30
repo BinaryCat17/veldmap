@@ -62,6 +62,16 @@ fn extract_iso_date_parses_hyphenated_colon_compact_and_rejects_invalid() {
     assert_eq!(extract_iso_date("S2A_20230229_not_leap"), None);
     assert_eq!(extract_iso_date("scene_123456789012"), None);
     assert_eq!(extract_iso_date("orthophoto_v2"), None);
+    assert_eq!(extract_iso_date("scene_1969-12-31"), None);
+    assert_eq!(
+        extract_iso_date("scene_1970-01-01"),
+        Some("1970-01-01".to_owned())
+    );
+    assert_eq!(
+        extract_iso_date("scene_2100-12-31"),
+        Some("2100-12-31".to_owned())
+    );
+    assert_eq!(extract_iso_date("scene_2101-01-01"), None);
 }
 
 #[test]

@@ -175,7 +175,7 @@ pub(in crate::layers) fn with_remote_retry<S, T, E: RemoteRetryError>(
 
 /// Prefetch `plans[batch_range]` for a remote band on `NetContext`, performing
 /// at most one STAC `401`/`403` refresh + reopen if `refreshed_once` is false.
-pub(crate) fn prefetch_band_batch_with_retry(
+fn prefetch_band_batch_with_retry(
     eval_ctx: &EvalRuntimeCtx,
     band: &mut BandInputSpec,
     plans: &[RegionChunkPlan],
@@ -223,7 +223,7 @@ pub(crate) fn prefetch_band_batch_with_retry(
 /// Read a single region chunk, performing at most one STAC `401`/`403` refresh
 /// and reopen if `refreshed_once` is false (covering the oversized-chunk
 /// fallback where `prefetch_band_batch_with_retry` skips pinning).
-pub(crate) fn read_region_chunk_with_retry(
+fn read_region_chunk_with_retry(
     eval_ctx: &EvalRuntimeCtx,
     band: &mut BandInputSpec,
     chunk_index: u32,
@@ -401,8 +401,13 @@ pub(crate) fn partition_ref_batches(
     out
 }
 
+#[inline]
+fn rect_contains(r: PixelRect, px: u32, py: u32) -> bool {
+    px >= r.x0 && px < r.x1() && py >= r.y0 && py < r.y1()
+}
+
 /// Reusable chunk-window decoder and sliding cache keyed by `chunk_index` with
-/// O(1) pitch-indexed pixel lookup.
+/// zero-hash `last_slot` fast-path and O(1) pitch-indexed pixel lookup.
 ///
 /// Serves one-shot rect/multi-rect decoding (`decode_rect` / `decode_rects`),
 /// sequential strip/slice updates (`update_for_rects`), and row-major
@@ -410,8 +415,10 @@ pub(crate) fn partition_ref_batches(
 /// prefetching missing chunks in `<= cap / 2` remote batches without holding
 /// two `RemotePin`s simultaneously.
 pub(crate) struct BandWindowReader {
-    chunks: HashMap<u32, RegionChunk>,
-    by_origin: HashMap<(u32, u32), u32>,
+    chunks: Vec<RegionChunk>,
+    id_to_slot: HashMap<u32, usize>,
+    by_origin: HashMap<(u32, u32), usize>,
+    last_slot: usize,
     origin_x: u32,
     origin_y: u32,
     pitch_x: u32,
@@ -421,8 +428,10 @@ pub(crate) struct BandWindowReader {
 impl BandWindowReader {
     pub(crate) fn new() -> Self {
         Self {
-            chunks: HashMap::new(),
+            chunks: Vec::new(),
+            id_to_slot: HashMap::new(),
             by_origin: HashMap::new(),
+            last_slot: 0,
             origin_x: 0,
             origin_y: 0,
             pitch_x: 1,
@@ -432,7 +441,9 @@ impl BandWindowReader {
 
     pub(crate) fn clear(&mut self) {
         self.chunks.clear();
+        self.id_to_slot.clear();
         self.by_origin.clear();
+        self.last_slot = 0;
         self.origin_x = 0;
         self.origin_y = 0;
         self.pitch_x = 1;
@@ -582,12 +593,14 @@ impl BandWindowReader {
                     let mut extras: Vec<(u32, u32, u32, usize)> = self
                         .chunks
                         .iter()
-                        .filter(|(idx, c)| {
+                        .filter(|c| {
                             let dead_above_left =
                                 c.rect.y1() <= keep_y0.saturating_add(1) && c.rect.x1() <= keep_x0;
-                            !needed.contains(idx) && !dead_above_left && c.rect.y1() > keep_y0
+                            !needed.contains(&c.chunk_index)
+                                && !dead_above_left
+                                && c.rect.y1() > keep_y0
                         })
-                        .map(|(&idx, c)| (c.rect.y0, c.rect.x0, idx, chunk_f64_bytes(c.rect)))
+                        .map(|c| (c.rect.y0, c.rect.x0, c.chunk_index, chunk_f64_bytes(c.rect)))
                         .collect();
                     extras.sort_unstable();
                     let mut used_extra = 0usize;
@@ -598,16 +611,16 @@ impl BandWindowReader {
                         }
                     }
                 }
-                self.chunks.retain(|idx, _| keep_ids.contains(idx));
+                self.chunks.retain(|c| keep_ids.contains(&c.chunk_index));
             } else {
-                self.chunks.retain(|idx, _| needed.contains(idx));
+                self.chunks.retain(|c| needed.contains(&c.chunk_index));
             }
         }
         let mut changed = self.chunks.len() != prev_len;
 
         let mut missing: Vec<RegionChunkPlan> = plans
             .into_iter()
-            .filter(|p| !self.chunks.contains_key(&p.chunk_index))
+            .filter(|p| !self.id_to_slot.contains_key(&p.chunk_index))
             .collect();
         let mut res = Ok(());
         if !missing.is_empty() {
@@ -643,7 +656,7 @@ impl BandWindowReader {
                         ctx,
                     ) {
                         Ok(chunk) => {
-                            self.chunks.insert(plan.chunk_index, chunk);
+                            self.chunks.push(chunk);
                             changed = true;
                         }
                         Err(err) => {
@@ -662,7 +675,9 @@ impl BandWindowReader {
     }
 
     fn rebuild_index(&mut self) {
+        self.id_to_slot.clear();
         self.by_origin.clear();
+        self.last_slot = 0;
         if self.chunks.is_empty() {
             self.origin_x = 0;
             self.origin_y = 0;
@@ -674,8 +689,9 @@ impl BandWindowReader {
         let mut origin_y = u32::MAX;
         let mut pitch_x = 1u32;
         let mut pitch_y = 1u32;
-        for (&idx, c) in &self.chunks {
-            self.by_origin.insert((c.rect.x0, c.rect.y0), idx);
+        for (slot, c) in self.chunks.iter().enumerate() {
+            self.id_to_slot.insert(c.chunk_index, slot);
+            self.by_origin.insert((c.rect.x0, c.rect.y0), slot);
             origin_x = origin_x.min(c.rect.x0);
             origin_y = origin_y.min(c.rect.y0);
             pitch_x = pitch_x.max(c.rect.width);
@@ -687,7 +703,16 @@ impl BandWindowReader {
         self.pitch_y = pitch_y;
     }
 
-    fn find_chunk(&self, px: u32, py: u32) -> Option<&RegionChunk> {
+    #[inline]
+    fn find_chunk(&mut self, px: u32, py: u32) -> Option<&RegionChunk> {
+        let last = self.last_slot;
+        if self
+            .chunks
+            .get(last)
+            .is_some_and(|c| rect_contains(c.rect, px, py))
+        {
+            return self.chunks.get(last);
+        }
         if self.chunks.is_empty() {
             return None;
         }
@@ -699,27 +724,32 @@ impl BandWindowReader {
             let oy = self
                 .origin_y
                 .saturating_add((dy / self.pitch_y) * self.pitch_y);
-            if let Some(&idx) = self.by_origin.get(&(ox, oy))
-                && let Some(c) = self.chunks.get(&idx)
-                && px >= c.rect.x0
-                && px < c.rect.x1()
-                && py >= c.rect.y0
-                && py < c.rect.y1()
+            if let Some(&slot) = self.by_origin.get(&(ox, oy))
+                && self
+                    .chunks
+                    .get(slot)
+                    .is_some_and(|c| rect_contains(c.rect, px, py))
             {
-                return Some(c);
+                self.last_slot = slot;
+                return self.chunks.get(slot);
             }
         }
-        self.chunks
-            .values()
-            .find(|c| px >= c.rect.x0 && px < c.rect.x1() && py >= c.rect.y0 && py < c.rect.y1())
+        let slot = self
+            .chunks
+            .iter()
+            .position(|c| rect_contains(c.rect, px, py))?;
+        self.last_slot = slot;
+        self.chunks.get(slot)
     }
 
-    pub(crate) fn sample_f64(&self, px: u32, py: u32) -> Option<f64> {
+    #[inline]
+    pub(crate) fn sample_f64(&mut self, px: u32, py: u32) -> Option<f64> {
         self.find_chunk(px, py)?.sample_f64(px, py)
     }
 
+    #[inline]
     pub(crate) fn sample_scl_class(
-        &self,
+        &mut self,
         px: u32,
         py: u32,
         nodata_class_lt_32: Option<u16>,
@@ -1031,9 +1061,11 @@ mod tests {
             .expect("chunk 0 load succeeds");
         assert_eq!(reader.sample_f64(4, 4), Some(10.0));
         assert_eq!(reader.by_origin.get(&(0, 0)), Some(&0));
+        assert_eq!(reader.id_to_slot.get(&0), Some(&0));
 
         // 2. Request chunk 1 (succeeds, 20.0) and chunk 2 (fails), evicting chunk 0.
-        //    `rebuild_index()` must run so `by_origin` and `origin_x/y` reflect only chunk 1.
+        //    `rebuild_index()` must run so `by_origin`, `id_to_slot`, `last_slot`,
+        //    and `origin_x/y` reflect only chunk 1.
         let err = reader
             .update_for_rects(
                 &eval_ctx,
@@ -1046,10 +1078,13 @@ mod tests {
             .expect_err("chunk 2 failure must propagate");
         assert!(err.contains("injected chunk 2 failure"));
         assert_eq!(reader.chunks.len(), 1);
-        assert!(reader.chunks.contains_key(&1));
+        assert_eq!(reader.chunks[0].chunk_index, 1);
+        assert_eq!(reader.id_to_slot.get(&1), Some(&0));
+        assert!(!reader.id_to_slot.contains_key(&0));
         assert_eq!(reader.by_origin.len(), 1);
-        assert_eq!(reader.by_origin.get(&(16, 0)), Some(&1));
+        assert_eq!(reader.by_origin.get(&(16, 0)), Some(&0));
         assert!(!reader.by_origin.contains_key(&(0, 0)));
+        assert_eq!(reader.last_slot, 0);
         assert_eq!(reader.origin_x, 16);
         assert_eq!(reader.origin_y, 0);
         assert_eq!(reader.sample_f64(4, 4), None);

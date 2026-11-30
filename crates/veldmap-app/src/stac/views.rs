@@ -8,7 +8,7 @@ use veldmap_core::geo::GeoJsonGeometry;
 use veldmap_net::{StacAsset, StacItem};
 use veldmap_raster::ExternalBandMeta;
 
-use crate::layers::BandMathPreset;
+use crate::layers::{BandMathPreset, external_bands_from_stac_asset};
 
 use super::aoi::{footprint_bounds_from_bbox, render_geometry_from_bbox};
 use super::{
@@ -22,19 +22,6 @@ const S2_ALPS_B03_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/
 const S2_ALPS_SCL_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/LS/2025/9/S2B_32TLS_20250920_0_L2A/SCL.tif";
 const S2_ALPS_TCI_URL: &str = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/32/T/LS/2025/9/S2B_32TLS_20250920_0_L2A/TCI.tif";
 const COP_DEM_MATTERHORN_URL: &str = "https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_E007_00_DEM/Copernicus_DSM_COG_10_N46_00_E007_00_DEM.tif";
-
-fn external_bands_from_asset(asset: &StacAsset) -> Vec<ExternalBandMeta> {
-    asset
-        .raster_bands
-        .iter()
-        .map(|b| ExternalBandMeta {
-            scale: b.scale,
-            offset: b.offset,
-            nodata: b.nodata,
-            unit: b.unit.clone(),
-        })
-        .collect()
-}
 
 fn external_bands_from_sample(
     band_count: u8,
@@ -160,7 +147,7 @@ fn build_asset_view(asset: &StacAsset) -> StacCogAssetView {
         title: asset.title.clone(),
         href: RedactedUrl::new(asset.href.clone()),
         gsd: asset.gsd,
-        external_bands: external_bands_from_asset(asset),
+        external_bands: external_bands_from_stac_asset(asset),
         is_scl: asset.is_scl_asset(),
     }
 }
@@ -173,7 +160,7 @@ fn recipe_asset_from_stac(
     StacRecipeAssetView {
         label: label.to_owned(),
         href: RedactedUrl::new(asset.href.clone()),
-        external_bands: external_bands_from_asset(asset),
+        external_bands: external_bands_from_stac_asset(asset),
         stac_item_href: item_href.map(str::to_owned),
         asset_key: Some(asset.key.clone()),
     }

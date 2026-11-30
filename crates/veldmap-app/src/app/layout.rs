@@ -352,6 +352,7 @@ impl VeldmapApp {
     ) -> (Option<egui::Rect>, bool) {
         let mut viewport_rect = None;
         let mut viewport_needs_repaint = false;
+        let mut swipe_hud_mode = None;
         let swipe_entries = if self.swipe.is_active() {
             let entries = self.scene.overlays().layer_list_entries();
             if self.swipe.reconcile_layers(&entries) {
@@ -449,7 +450,7 @@ impl VeldmapApp {
                     ));
 
                     // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
-                    let swipe_hud_mode = self.swipe.is_active().then(|| self.swipe_hud_mode());
+                    swipe_hud_mode = self.swipe.is_active().then(|| self.swipe_hud_mode());
                     if let Some(ref mode) = swipe_hud_mode {
                         let div_x = vp.swipe_divider_x(self.swipe.split_t(), ppp);
                         let hovered_or_drag = self.viewport.is_swipe_dragging()
@@ -485,11 +486,9 @@ impl VeldmapApp {
 
         // Floating Swipe controls bar in its own Background-ordered Area.
         if let Some(rect) = viewport_rect
-            && self.swipe.is_active()
+            && let Some(ref mode) = swipe_hud_mode
         {
-            let swipe_hud_mode = self.swipe_hud_mode();
-            let (action, bar_rect) =
-                hud::show_swipe_controls(ctx, rect, &swipe_entries, &swipe_hud_mode);
+            let (action, bar_rect) = hud::show_swipe_controls(ctx, rect, &swipe_entries, mode);
             self.viewport.set_swipe_bar_rect(Some(bar_rect));
             if let Some(act) = action {
                 viewport_needs_repaint |= self.apply_swipe_action(act);

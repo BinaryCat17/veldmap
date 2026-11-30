@@ -4,6 +4,7 @@
 //! multi-MGRS streaming via `veldmap_net::CatalogProvider`).
 
 mod catalog_mosaic;
+mod discover_cache;
 #[cfg(test)]
 mod mosaic_tests;
 mod planner;
@@ -15,7 +16,9 @@ pub(in crate::layers) use catalog_mosaic::{
     CatalogMosaicPendingWork, CatalogSceneSlot, CatalogSceneSlotKey, CatalogTemporalMosaic,
     PendingCatalogDiscover, PendingCatalogHydrate, PendingCatalogSceneOpen,
 };
-pub(crate) use planner::{CatalogMosaicLens, CatalogStreamKind, SceneProvenance};
+pub(crate) use planner::{
+    CatalogMosaicLens, CatalogStreamKind, SceneProvenance, external_bands_from_stac_asset,
+};
 pub(in crate::layers) use planner::{CatalogSceneOpenSpec, VISUAL_MAX_MPP};
 
 use veldmap_core::tile::{SourceId, StreamKey};

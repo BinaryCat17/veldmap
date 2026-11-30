@@ -307,19 +307,10 @@ impl DrawBandEpoch {
     pub(in crate::render) fn active_warp_patch_sets_for(
         &self,
         band_count: usize,
-        mrt: bool,
         scl_mask_enabled: bool,
     ) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
         let active = &self.bands[..band_count.min(self.bands.len())];
-        let band_limit = if mrt {
-            1.min(active.len())
-        } else {
-            active.len()
-        };
-        let bands = active
-            .iter()
-            .take(band_limit)
-            .map(DrawScratchBand::warp_patch_set);
+        let bands = active.iter().map(DrawScratchBand::warp_patch_set);
         let mask = self
             .scl
             .as_ref()
@@ -332,13 +323,12 @@ impl DrawBandEpoch {
 pub(in crate::render) fn active_epochs_patch_sets<'a>(
     epochs: &'a [DrawBandEpoch],
     band_count: usize,
-    mrt: bool,
     scl_mask_enabled: bool,
 ) -> impl Iterator<Item = WarpPatchSetRef<'a>> {
     epochs
         .iter()
         .filter(move |e| e.has_bands(band_count))
-        .flat_map(move |e| e.active_warp_patch_sets_for(band_count, mrt, scl_mask_enabled))
+        .flat_map(move |e| e.active_warp_patch_sets_for(band_count, scl_mask_enabled))
 }
 
 /// Multi-band screen-space float band-math & RGB composite draw payload.
@@ -377,16 +367,13 @@ impl DrawBandMathLayer {
     }
 
     /// Iterate over active warp-mesh patch sets needed for ready scenes in this
-    /// layer (band 0 only when `mrt` is `true`, otherwise all active float
-    /// bands, followed by the `SCL` mask when enabled).
+    /// layer (all active float bands, followed by the `SCL` mask when enabled).
     pub(in crate::render) fn active_warp_patch_sets(
         &self,
-        mrt: bool,
     ) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
         active_epochs_patch_sets(
             &self.epochs,
             self.formula.required_bands(),
-            mrt,
             self.scl_mask_enabled,
         )
     }
@@ -443,12 +430,10 @@ impl DrawTemporalDiffLayer {
 
     pub(in crate::render) fn active_warp_patch_sets(
         &self,
-        mrt_a: bool,
-        mrt_b: bool,
     ) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
         let n = self.required_input_bands();
-        active_epochs_patch_sets(&self.epoch_a, n, mrt_a, self.scl_mask_enabled).chain(
-            active_epochs_patch_sets(&self.epoch_b, n, mrt_b, self.scl_mask_enabled),
+        active_epochs_patch_sets(&self.epoch_a, n, self.scl_mask_enabled).chain(
+            active_epochs_patch_sets(&self.epoch_b, n, self.scl_mask_enabled),
         )
     }
 }
@@ -503,13 +488,10 @@ pub(in crate::render) fn active_rgb_cross_fade_patch_sets<'a>(
     epoch_a: &'a [DrawBandEpoch],
     epoch_b: &'a [DrawBandEpoch],
     scl_mask_enabled: bool,
-    mrt_a: bool,
-    mrt_b: bool,
 ) -> impl Iterator<Item = WarpPatchSetRef<'a>> {
-    active_epochs_patch_sets(epoch_a, 3, mrt_a, scl_mask_enabled).chain(active_epochs_patch_sets(
+    active_epochs_patch_sets(epoch_a, 3, scl_mask_enabled).chain(active_epochs_patch_sets(
         epoch_b,
         3,
-        mrt_b,
         scl_mask_enabled,
     ))
 }

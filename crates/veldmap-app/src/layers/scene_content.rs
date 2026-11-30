@@ -1,5 +1,5 @@
 //! Asset-only leaf scene content (`SceneContent`) shared across multi-temporal
-//! `Timeline`, `DemMosaic`, and upcoming `DynamicSceneMosaic` slot caches.
+//! `Timeline`, `DemMosaic`, and `DynamicSceneMosaic` slot caches.
 //!
 //! Styling (`LayerStyle`, `BandMathStyle`, `ReliefStyle`) lives once on the
 //! owning parent layer rather than being duplicated per scene/epoch.
@@ -112,6 +112,40 @@ impl SceneContent {
         }
     }
 
+    /// Push every active [`StreamKey`] (omitting `SCL` when `scl_enabled` is
+    /// `false`) directly into `out` without an intermediate `Vec<&LayerStream>`.
+    pub(in crate::layers) fn push_active_stream_keys(
+        &self,
+        scl_enabled: bool,
+        out: &mut Vec<StreamKey>,
+    ) {
+        match self {
+            Self::Single(asset) => out.push(asset.meta().stream_key()),
+            Self::BandSet { bands, scl } => {
+                for b in bands {
+                    out.push(b.meta().stream_key());
+                }
+                if scl_enabled && let Some(s) = scl {
+                    out.push(s.meta().stream_key());
+                }
+            }
+        }
+    }
+
+    /// Update observed tile bytes on every constituent asset matching `stream`,
+    /// returning `true` if any asset matched.
+    pub(in crate::layers) fn observe_stream_tile_bytes(
+        &mut self,
+        stream: StreamKey,
+        bytes: usize,
+    ) -> bool {
+        let mut matched = false;
+        self.for_each_asset_mut(|asset| {
+            matched |= asset.observe_stream_tile_bytes(stream, bytes);
+        });
+        matched
+    }
+
     pub(in crate::layers) fn active_stream_count(&self, scl_enabled: bool) -> usize {
         match self {
             Self::Single(_) => 1,
@@ -207,9 +241,9 @@ impl SceneContent {
 
     /// Record every constituent asset's [`veldmap_core::tile::SourceId`] and
     /// [`StreamKey`] into `cache`'s historical tracking sets.
-    pub(in crate::layers) fn record_seen_into<K: Eq + Hash + Clone + Ord>(
+    pub(in crate::layers) fn record_seen_into<K: Eq + Hash + Clone + Ord, V>(
         &self,
-        cache: &mut AsyncSlotCache<K, Self>,
+        cache: &mut AsyncSlotCache<K, V>,
     ) {
         self.for_each_asset(|a| {
             cache.record_seen_source(a.source_id());

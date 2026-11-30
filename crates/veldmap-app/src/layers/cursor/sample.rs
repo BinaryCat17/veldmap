@@ -1,5 +1,6 @@
 //! Shared CPU pixel probe job definitions and hover-mode cache-only sampling
-//! for single-raster, `BandMath`, and dual-epoch `TemporalDiff` layers.
+//! for single-raster, `BandMath`, terrain relief, catalog mosaic, and
+//! dual-epoch `ScalarDiff` layers.
 //!
 //! Both passive hover (`CursorProber`) and on-click multi-layer probing
 //! (`ClickInspector`) share [`LayerProbeJob`] and [`eval_layer_probe_job`] so
@@ -17,7 +18,7 @@ use veldmap_raster::{
 };
 
 use crate::band_math::BandMathFormula;
-use crate::colormap::{CategoricalPaletteId, sentinel2_scl_class_name};
+use crate::colormap::sentinel2_scl_class_name;
 
 use super::super::RemoteCogSourceSpec;
 use super::super::asset::RasterAsset;
@@ -32,10 +33,9 @@ use super::super::eval::{
 use super::super::mosaic::SceneProvenance;
 use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
-use super::super::scene_content::SceneContent;
 use super::resolve::{
-    CatalogCoveringScene, ProbeTarget, ResolvedProbe, ResolvedProbeTarget, asset_pixel_at,
-    content_is_remote,
+    ProbeTarget, ResolvedProbe, ResolvedProbeTarget, ResolvedScene, ResolvedSceneContent,
+    asset_pixel_at,
 };
 use super::{CursorProbeGuard, CursorReadoutValue, DiffEpochSample, TemporalDiffReadout};
 
@@ -124,8 +124,11 @@ pub(super) struct DiffEpochProbeSpec {
     pub(super) scl: Option<ProbeBandInput>,
 }
 
-pub(super) enum CatalogSceneProbeContent {
-    Visual(ProbeBandInput),
+pub(super) enum SceneProbeContent {
+    Single {
+        input: ProbeBandInput,
+        is_scl_palette: bool,
+    },
     BandMath {
         formula: BandMathFormula,
         formula_label: String,
@@ -136,62 +139,46 @@ pub(super) enum CatalogSceneProbeContent {
     },
 }
 
-pub(super) struct CatalogSceneProbeJob {
-    pub(super) provenance: SceneProvenance,
-    pub(super) pixel: (u32, u32),
-    pub(super) content: CatalogSceneProbeContent,
+pub(super) struct SceneProbeJob {
+    pub(super) provenance: Option<SceneProvenance>,
+    pub(super) pixel: Option<(u32, u32)>,
+    pub(super) content: SceneProbeContent,
 }
 
-pub(super) struct CatalogDiffSceneJob {
-    pub(super) provenance: SceneProvenance,
-    pub(super) pixel: (u32, u32),
+pub(super) struct DiffSceneJob {
+    pub(super) provenance: Option<SceneProvenance>,
+    pub(super) pixel: Option<(u32, u32)>,
     pub(super) spec: DiffEpochProbeSpec,
 }
 
 pub(super) enum LayerProbeJob {
-    Single {
-        input: ProbeBandInput,
-        is_scl_palette: bool,
+    /// 1 scene (`SingleRaster`, `BandMath`, non-diff `Timeline`) or 1..N
+    /// topmost-first scenes (`CatalogMosaic`) with cloud-hole/nodata fallthrough.
+    SceneStack { scenes: Vec<SceneProbeJob> },
+    /// Dual-epoch scalar diff (`Δ = B − A`): 1-element stacks for `Timeline`
+    /// `ScalarDiff` or 1..N topmost-first stacks for `CatalogMosaicDiff`.
+    DiffStack {
+        formula_label: String,
+        label_a: String,
+        label_b: String,
+        scenes_a: Vec<DiffSceneJob>,
+        scenes_b: Vec<DiffSceneJob>,
     },
+    /// Analytical `3×3` terrain relief (`Elevation`, `Slope (°)`, `Aspect`).
     Terrain {
-        input: ProbeBandInput,
+        input: Box<ProbeBandInput>,
         frame: Arc<Frame>,
         width: u32,
         height: u32,
         vertical_label: Option<String>,
         z_to_metres: f64,
     },
+    /// Unopened remote `DemMosaic` geocell (Click-to-Inspect only).
     DemMosaicUnopened {
         url: String,
         lat_deg: f64,
         lon_deg: f64,
         vertical_label: Option<String>,
-    },
-    BandMath {
-        formula: BandMathFormula,
-        formula_label: String,
-        scl_mask_enabled: bool,
-        scl_mask_bits: u32,
-        bands: Vec<ProbeBandInput>,
-        scl: Option<ProbeBandInput>,
-    },
-    TemporalDiff {
-        formula_label: String,
-        label_a: String,
-        label_b: String,
-        epoch_a: Box<DiffEpochProbeSpec>,
-        epoch_b: Box<DiffEpochProbeSpec>,
-    },
-    CatalogMosaic {
-        /// Ordered topmost-first (matching GPU fragment-`discard` precedence).
-        scenes: Vec<CatalogSceneProbeJob>,
-    },
-    CatalogMosaicDiff {
-        formula_label: String,
-        label_a: String,
-        label_b: String,
-        scenes_a: Vec<CatalogDiffSceneJob>,
-        scenes_b: Vec<CatalogDiffSceneJob>,
     },
 }
 
@@ -223,84 +210,87 @@ fn make_bm_inputs(
     (band_inputs, scl_input)
 }
 
-fn build_catalog_scene_job(
-    scene: &CatalogCoveringScene<'_>,
-    style: &BandMathStyle,
+fn build_scene_probe_job(
+    scene: &ResolvedScene<'_>,
+    band_math_style: Option<&BandMathStyle>,
+    is_scl_palette: bool,
     target: ProbeTarget,
     capture_remote_refresh: bool,
-) -> CatalogSceneProbeJob {
-    let content = match &scene.slot.content {
-        SceneContent::Single(asset) => CatalogSceneProbeContent::Visual(
-            ProbeBandInput::from_asset(asset, Some(scene.pixel), false, capture_remote_refresh),
-        ),
-        SceneContent::BandSet { bands, scl } => {
-            let (band_inputs, scl_input) =
-                make_bm_inputs(bands, scl.as_deref(), target, capture_remote_refresh);
-            CatalogSceneProbeContent::BandMath {
-                formula: style.formula(),
-                formula_label: style.recipe_label().to_owned(),
-                scl_mask_enabled: style.scl_mask_enabled(),
-                scl_mask_bits: style.scl_mask_bits(),
-                bands: band_inputs,
-                scl: scl_input,
+) -> SceneProbeJob {
+    let content = match scene.content {
+        ResolvedSceneContent::Single(asset) => SceneProbeContent::Single {
+            input: ProbeBandInput::from_asset(asset, scene.pixel, false, capture_remote_refresh),
+            is_scl_palette,
+        },
+        ResolvedSceneContent::BandSet { bands, scl } => {
+            if let Some(style) = band_math_style {
+                let (band_inputs, scl_input) =
+                    make_bm_inputs(bands, scl, target, capture_remote_refresh);
+                SceneProbeContent::BandMath {
+                    formula: style.formula(),
+                    formula_label: style.recipe_label().to_owned(),
+                    scl_mask_enabled: style.scl_mask_enabled(),
+                    scl_mask_bits: style.scl_mask_bits(),
+                    bands: band_inputs,
+                    scl: scl_input,
+                }
+            } else {
+                SceneProbeContent::Single {
+                    input: ProbeBandInput::from_asset(
+                        &bands[0],
+                        scene.pixel,
+                        false,
+                        capture_remote_refresh,
+                    ),
+                    is_scl_palette,
+                }
             }
         }
     };
-    CatalogSceneProbeJob {
-        provenance: scene.slot.provenance.clone(),
+    SceneProbeJob {
+        provenance: scene.provenance.clone(),
         pixel: scene.pixel,
         content,
     }
 }
 
-fn build_catalog_diff_scene_job(
-    scene: &CatalogCoveringScene<'_>,
-    style: &BandMathStyle,
+fn build_diff_scene_job(
+    scene: &ResolvedScene<'_>,
+    band_math_style: Option<&BandMathStyle>,
     target: ProbeTarget,
     capture_remote_refresh: bool,
-) -> CatalogDiffSceneJob {
-    CatalogDiffSceneJob {
-        provenance: scene.slot.provenance.clone(),
-        pixel: scene.pixel,
-        spec: make_diff_epoch(
-            &scene.slot.content,
-            Some(style),
-            target,
-            capture_remote_refresh,
-        ),
-    }
-}
-
-fn make_diff_epoch(
-    content: &SceneContent,
-    style: Option<&BandMathStyle>,
-    target: ProbeTarget,
-    capture_remote_refresh: bool,
-) -> DiffEpochProbeSpec {
-    match content {
-        SceneContent::Single(asset) => DiffEpochProbeSpec {
+) -> DiffSceneJob {
+    let spec = match scene.content {
+        ResolvedSceneContent::Single(asset) => DiffEpochProbeSpec {
             formula: None,
             scl_mask_enabled: false,
             scl_mask_bits: 0,
             bands: vec![ProbeBandInput::from_asset(
                 asset,
-                asset_pixel_at(asset, target.lat_deg, target.lon_deg),
+                scene
+                    .pixel
+                    .or_else(|| asset_pixel_at(asset, target.lat_deg, target.lon_deg)),
                 false,
                 capture_remote_refresh,
             )],
             scl: None,
         },
-        SceneContent::BandSet { bands, scl } => {
+        ResolvedSceneContent::BandSet { bands, scl } => {
             let (band_inputs, scl_input) =
-                make_bm_inputs(bands, scl.as_deref(), target, capture_remote_refresh);
+                make_bm_inputs(bands, scl, target, capture_remote_refresh);
             DiffEpochProbeSpec {
-                formula: style.map(BandMathStyle::formula),
-                scl_mask_enabled: style.is_some_and(BandMathStyle::scl_mask_enabled),
-                scl_mask_bits: style.map_or(0, BandMathStyle::scl_mask_bits),
+                formula: band_math_style.map(BandMathStyle::formula),
+                scl_mask_enabled: band_math_style.is_some_and(BandMathStyle::scl_mask_enabled),
+                scl_mask_bits: band_math_style.map_or(0, BandMathStyle::scl_mask_bits),
                 bands: band_inputs,
                 scl: scl_input,
             }
         }
+    };
+    DiffSceneJob {
+        provenance: scene.provenance.clone(),
+        pixel: scene.pixel,
+        spec,
     }
 }
 
@@ -312,151 +302,28 @@ pub(super) fn build_layer_probe_job(
     capture_remote_refresh: bool,
 ) -> (LayerProbeJob, bool) {
     match &resolved.kind {
-        ResolvedProbeTarget::Single { asset, style } => {
-            let input = ProbeBandInput::from_asset(
-                asset,
-                Some(resolved.target.pixel),
-                false,
-                capture_remote_refresh,
-            );
-            let is_remote = asset.source().is_remote();
-            if style.is_relief() && asset.meta().spec.format == PixelFormat::R32Float {
-                let desc = asset.source().description();
-                (
-                    LayerProbeJob::Terrain {
-                        input,
-                        frame: Arc::clone(asset.geo().frame()),
-                        width: desc.width,
-                        height: desc.height,
-                        vertical_label: asset.vertical_label(),
-                        z_to_metres: asset.vertical_to_metres(),
-                    },
-                    is_remote,
-                )
-            } else {
-                (
-                    LayerProbeJob::Single {
-                        input,
-                        is_scl_palette: style.categorical_palette()
-                            == CategoricalPaletteId::Sentinel2Scl,
-                    },
-                    is_remote,
-                )
-            }
-        }
-        ResolvedProbeTarget::BandMath { bands, scl, style } => {
-            let any_remote = bands
-                .iter()
-                .chain(scl.iter().copied())
-                .any(|a| a.source().is_remote());
-            let (band_inputs, scl_input) =
-                make_bm_inputs(bands, *scl, resolved.target, capture_remote_refresh);
-            (
-                LayerProbeJob::BandMath {
-                    formula: style.formula(),
-                    formula_label: style.recipe_label().to_owned(),
-                    scl_mask_enabled: style.scl_mask_enabled(),
-                    scl_mask_bits: style.scl_mask_bits(),
-                    bands: band_inputs,
-                    scl: scl_input,
-                },
-                any_remote,
-            )
-        }
-        ResolvedProbeTarget::TemporalDiff {
-            label_a,
-            label_b,
-            content_a,
-            content_b,
-            band_math_style,
-            ..
-        } => {
-            let any_remote = content_is_remote(content_a) || content_is_remote(content_b);
-            let formula_label = match (content_b, band_math_style) {
-                (SceneContent::BandSet { .. }, Some(style)) => {
-                    format!("Δ{}", style.recipe_label())
-                }
-                _ => "Δ".to_owned(),
-            };
-            (
-                LayerProbeJob::TemporalDiff {
-                    formula_label,
-                    label_a: (*label_a).to_owned(),
-                    label_b: (*label_b).to_owned(),
-                    epoch_a: Box::new(make_diff_epoch(
-                        content_a,
-                        *band_math_style,
-                        resolved.target,
-                        capture_remote_refresh,
-                    )),
-                    epoch_b: Box::new(make_diff_epoch(
-                        content_b,
-                        *band_math_style,
-                        resolved.target,
-                        capture_remote_refresh,
-                    )),
-                },
-                any_remote,
-            )
-        }
-        ResolvedProbeTarget::DemMosaicOpen {
-            asset,
-            vertical_label,
-        } => {
-            let input = ProbeBandInput::from_asset(
-                asset,
-                Some(resolved.target.pixel),
-                false,
-                capture_remote_refresh,
-            );
-            let desc = asset.source().description();
-            (
-                LayerProbeJob::Terrain {
-                    input,
-                    frame: Arc::clone(asset.geo().frame()),
-                    width: desc.width,
-                    height: desc.height,
-                    vertical_label: asset
-                        .vertical_label()
-                        .or_else(|| Some((*vertical_label).to_owned())),
-                    z_to_metres: asset.vertical_to_metres(),
-                },
-                true,
-            )
-        }
-        ResolvedProbeTarget::DemMosaicUnopened {
-            url,
-            vertical_label,
-            ..
-        } => (
-            LayerProbeJob::DemMosaicUnopened {
-                url: url.clone(),
-                lat_deg: resolved.target.lat_deg,
-                lon_deg: resolved.target.lon_deg,
-                vertical_label: Some((*vertical_label).to_owned()),
-            },
-            true,
-        ),
-        ResolvedProbeTarget::CatalogMosaic {
+        ResolvedProbeTarget::SceneStack {
             scenes,
             band_math_style,
+            is_scl_palette,
             ..
         } => {
-            let any_remote = scenes.iter().any(|s| content_is_remote(&s.slot.content));
+            let any_remote = scenes.iter().any(|s| s.content.is_remote());
             let jobs = scenes
                 .iter()
                 .map(|s| {
-                    build_catalog_scene_job(
+                    build_scene_probe_job(
                         s,
-                        band_math_style,
+                        *band_math_style,
+                        *is_scl_palette,
                         resolved.target,
                         capture_remote_refresh,
                     )
                 })
                 .collect();
-            (LayerProbeJob::CatalogMosaic { scenes: jobs }, any_remote)
+            (LayerProbeJob::SceneStack { scenes: jobs }, any_remote)
         }
-        ResolvedProbeTarget::CatalogMosaicDiff {
+        ResolvedProbeTarget::DiffStack {
             label_a,
             label_b,
             scenes_a,
@@ -467,14 +334,25 @@ pub(super) fn build_layer_probe_job(
             let any_remote = scenes_a
                 .iter()
                 .chain(scenes_b.iter())
-                .any(|s| content_is_remote(&s.slot.content));
-            let formula_label = format!("Δ{}", band_math_style.recipe_label());
+                .any(|s| s.content.is_remote());
+            let formula_label = match (
+                scenes_b
+                    .first()
+                    .or_else(|| scenes_a.first())
+                    .map(|s| s.content),
+                *band_math_style,
+            ) {
+                (Some(ResolvedSceneContent::BandSet { .. }), Some(style)) => {
+                    format!("Δ{}", style.recipe_label())
+                }
+                _ => "Δ".to_owned(),
+            };
             let jobs_a = scenes_a
                 .iter()
                 .map(|s| {
-                    build_catalog_diff_scene_job(
+                    build_diff_scene_job(
                         s,
-                        band_math_style,
+                        *band_math_style,
                         resolved.target,
                         capture_remote_refresh,
                     )
@@ -483,16 +361,16 @@ pub(super) fn build_layer_probe_job(
             let jobs_b = scenes_b
                 .iter()
                 .map(|s| {
-                    build_catalog_diff_scene_job(
+                    build_diff_scene_job(
                         s,
-                        band_math_style,
+                        *band_math_style,
                         resolved.target,
                         capture_remote_refresh,
                     )
                 })
                 .collect();
             (
-                LayerProbeJob::CatalogMosaicDiff {
+                LayerProbeJob::DiffStack {
                     formula_label,
                     label_a: label_a.clone(),
                     label_b: label_b.clone(),
@@ -502,6 +380,42 @@ pub(super) fn build_layer_probe_job(
                 any_remote,
             )
         }
+        ResolvedProbeTarget::Terrain {
+            asset,
+            vertical_label,
+            ..
+        } => {
+            let input = ProbeBandInput::from_asset(
+                asset,
+                Some(resolved.target.pixel),
+                false,
+                capture_remote_refresh,
+            );
+            let desc = asset.source().description();
+            (
+                LayerProbeJob::Terrain {
+                    input: Box::new(input),
+                    frame: Arc::clone(asset.geo().frame()),
+                    width: desc.width,
+                    height: desc.height,
+                    vertical_label: vertical_label.clone(),
+                    z_to_metres: asset.vertical_to_metres(),
+                },
+                resolved.is_remote,
+            )
+        }
+        ResolvedProbeTarget::DemMosaicUnopened {
+            url,
+            vertical_label,
+        } => (
+            LayerProbeJob::DemMosaicUnopened {
+                url: url.clone(),
+                lat_deg: resolved.target.lat_deg,
+                lon_deg: resolved.target.lon_deg,
+                vertical_label: Some((*vertical_label).to_owned()),
+            },
+            true,
+        ),
     }
 }
 
@@ -840,6 +754,9 @@ fn eval_band_math_inputs(
     }
     let scl_masked =
         scl_class.is_some_and(|c| is_scl_class_masked(scl_mask_enabled, scl_mask_bits, c));
+    // Intentionally compute scalar formula even when `scl_masked` is true so
+    // hover and Click-to-Inspect readouts show the underlying index alongside
+    // the masked SCL badge.
     let computed = if formula.is_scalar() && channels.len() >= 2 {
         match (channels[0].1.value(), channels[1].1.value()) {
             (Some(a), Some(b)) => formula.evaluate_scalar(a, b),
@@ -860,17 +777,17 @@ fn eval_band_math_inputs(
     }))
 }
 
-struct CatalogDiffStackEval {
+struct DiffStackEval {
     outcome: EvalPixelOutcome,
     provenance: Option<SceneProvenance>,
     pixel: Option<(u32, u32)>,
 }
 
-fn eval_catalog_diff_stack(
-    scenes: &mut [CatalogDiffSceneJob],
+fn eval_diff_stack(
+    scenes: &mut [DiffSceneJob],
     sampler: &mut impl ProbeSampler,
-) -> ProbeStep<CatalogDiffStackEval> {
-    let mut fallback: Option<CatalogDiffStackEval> = None;
+) -> ProbeStep<DiffStackEval> {
+    let mut fallback: Option<DiffStackEval> = None;
     for scene in scenes {
         let ProbeStep::Ok(outcome) =
             eval_diff_epoch(&mut scene.spec, &mut |b| sampler.sample_band(b))
@@ -879,24 +796,24 @@ fn eval_catalog_diff_stack(
         };
         match outcome {
             EvalPixelOutcome::Value(_) | EvalPixelOutcome::Unavailable => {
-                return ProbeStep::Ok(CatalogDiffStackEval {
+                return ProbeStep::Ok(DiffStackEval {
                     outcome,
-                    provenance: Some(scene.provenance.clone()),
-                    pixel: Some(scene.pixel),
+                    provenance: scene.provenance.clone(),
+                    pixel: scene.pixel,
                 });
             }
             EvalPixelOutcome::SclMasked(_) | EvalPixelOutcome::Nodata => {
                 if fallback.is_none() {
-                    fallback = Some(CatalogDiffStackEval {
+                    fallback = Some(DiffStackEval {
                         outcome,
-                        provenance: Some(scene.provenance.clone()),
-                        pixel: Some(scene.pixel),
+                        provenance: scene.provenance.clone(),
+                        pixel: scene.pixel,
                     });
                 }
             }
         }
     }
-    ProbeStep::Ok(fallback.unwrap_or(CatalogDiffStackEval {
+    ProbeStep::Ok(fallback.unwrap_or(DiffStackEval {
         outcome: EvalPixelOutcome::Nodata,
         provenance: None,
         pixel: None,
@@ -910,35 +827,177 @@ pub(super) fn eval_layer_probe_job(
     sampler: &mut impl ProbeSampler,
 ) -> Option<EvaluatedProbe> {
     match job {
-        LayerProbeJob::Single {
-            mut input,
-            is_scl_palette,
-        } => match sampler.sample_band(&mut input) {
-            ProbeStep::Cancelled => None,
-            ProbeStep::Ok(BandSample::Rgba(rgba)) => {
-                Some(EvaluatedProbe::value_only(CursorReadoutValue::Rgba(rgba)))
+        LayerProbeJob::SceneStack { mut scenes } => {
+            let last_idx = scenes.len().saturating_sub(1);
+            let mut fallback: Option<EvaluatedProbe> = None;
+            for (idx, scene) in scenes.iter_mut().enumerate() {
+                let has_fallthrough = idx < last_idx;
+                let val = match &mut scene.content {
+                    SceneProbeContent::Single {
+                        input,
+                        is_scl_palette,
+                    } => match sampler.sample_band(input) {
+                        ProbeStep::Cancelled => return None,
+                        ProbeStep::Ok(BandSample::Rgba(rgba))
+                            if rgba[3] > 0 || (!has_fallthrough && fallback.is_none()) =>
+                        {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Rgba(rgba),
+                                provenance: scene.provenance.clone(),
+                                pixel: scene.pixel,
+                            });
+                        }
+                        ProbeStep::Ok(BandSample::Rgba(_)) | ProbeStep::Ok(BandSample::Nodata) => {
+                            CursorReadoutValue::Nodata
+                        }
+                        ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Scalar { raw, physical },
+                                provenance: scene.provenance.clone(),
+                                pixel: scene.pixel,
+                            });
+                        }
+                        ProbeStep::Ok(BandSample::Categorical(class_id)) => {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Categorical {
+                                    class_id,
+                                    class_name: (*is_scl_palette)
+                                        .then(|| sentinel2_scl_class_name(class_id))
+                                        .flatten(),
+                                },
+                                provenance: scene.provenance.clone(),
+                                pixel: scene.pixel,
+                            });
+                        }
+                        ProbeStep::Ok(BandSample::Unavailable) => {
+                            return Some(EvaluatedProbe {
+                                value: CursorReadoutValue::Unavailable,
+                                provenance: scene.provenance.clone(),
+                                pixel: scene.pixel,
+                            });
+                        }
+                    },
+                    SceneProbeContent::BandMath {
+                        formula,
+                        formula_label,
+                        scl_mask_enabled,
+                        scl_mask_bits,
+                        bands,
+                        scl,
+                    } => {
+                        let ProbeStep::Ok(val) = eval_band_math_inputs(
+                            *formula,
+                            formula_label.clone(),
+                            *scl_mask_enabled,
+                            *scl_mask_bits,
+                            bands,
+                            scl.as_mut(),
+                            sampler,
+                        ) else {
+                            return None;
+                        };
+                        if !has_fallthrough && fallback.is_none() {
+                            return Some(EvaluatedProbe {
+                                value: val,
+                                provenance: scene.provenance.clone(),
+                                pixel: scene.pixel,
+                            });
+                        }
+                        match &val {
+                            CursorReadoutValue::Unavailable => {
+                                return Some(EvaluatedProbe {
+                                    value: val,
+                                    provenance: scene.provenance.clone(),
+                                    pixel: scene.pixel,
+                                });
+                            }
+                            CursorReadoutValue::BandMath(bm) => {
+                                if bm.has_unavailable {
+                                    return Some(EvaluatedProbe {
+                                        value: val,
+                                        provenance: scene.provenance.clone(),
+                                        pixel: scene.pixel,
+                                    });
+                                }
+                                let is_valid_unmasked = !bm.scl_masked
+                                    && if bm.is_scalar {
+                                        bm.computed.is_some()
+                                    } else {
+                                        !bm.channels.is_empty()
+                                            && bm.channels.iter().all(|(_, s)| s.value().is_some())
+                                    };
+                                if is_valid_unmasked {
+                                    return Some(EvaluatedProbe {
+                                        value: val,
+                                        provenance: scene.provenance.clone(),
+                                        pixel: scene.pixel,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                        val
+                    }
+                };
+                if fallback.is_none() {
+                    fallback = Some(EvaluatedProbe {
+                        value: val,
+                        provenance: scene.provenance.clone(),
+                        pixel: scene.pixel,
+                    });
+                }
             }
-            ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
-                Some(EvaluatedProbe::value_only(CursorReadoutValue::Scalar {
-                    raw,
-                    physical,
-                }))
+            Some(fallback.unwrap_or_else(|| EvaluatedProbe::value_only(CursorReadoutValue::Nodata)))
+        }
+        LayerProbeJob::DiffStack {
+            formula_label,
+            label_a,
+            label_b,
+            mut scenes_a,
+            mut scenes_b,
+        } => {
+            let ProbeStep::Ok(eval_a) = eval_diff_stack(&mut scenes_a, sampler) else {
+                return None;
+            };
+            let ProbeStep::Ok(eval_b) = eval_diff_stack(&mut scenes_b, sampler) else {
+                return None;
+            };
+            let (outcome_a, prov_a) = (eval_a.outcome, eval_a.provenance);
+            let (outcome_b, prov_b, px_b) = (eval_b.outcome, eval_b.provenance, eval_b.pixel);
+            let sample_a = outcome_to_diff_sample(outcome_a);
+            let sample_b = outcome_to_diff_sample(outcome_b);
+            let has_unavailable = matches!(sample_a, DiffEpochSample::Unavailable)
+                || matches!(sample_b, DiffEpochSample::Unavailable);
+            let provenance = prov_b.clone().or_else(|| prov_a.clone());
+            if matches!(sample_a, DiffEpochSample::Unavailable)
+                && matches!(sample_b, DiffEpochSample::Unavailable)
+            {
+                return Some(EvaluatedProbe {
+                    value: CursorReadoutValue::Unavailable,
+                    provenance,
+                    pixel: px_b,
+                });
             }
-            ProbeStep::Ok(BandSample::Categorical(class_id)) => Some(EvaluatedProbe::value_only(
-                CursorReadoutValue::Categorical {
-                    class_id,
-                    class_name: is_scl_palette
-                        .then(|| sentinel2_scl_class_name(class_id))
-                        .flatten(),
-                },
-            )),
-            ProbeStep::Ok(BandSample::Nodata) => {
-                Some(EvaluatedProbe::value_only(CursorReadoutValue::Nodata))
-            }
-            ProbeStep::Ok(BandSample::Unavailable) => {
-                Some(EvaluatedProbe::value_only(CursorReadoutValue::Unavailable))
-            }
-        },
+            let delta = match eval_temporal_delta(outcome_a, outcome_b) {
+                EvalPixelOutcome::Value(d) => Some(d),
+                _ => None,
+            };
+            let eff_label_a = prov_a.map_or(label_a, |p| p.date_label);
+            let eff_label_b = prov_b.map_or(label_b, |p| p.date_label);
+            Some(EvaluatedProbe {
+                value: CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
+                    formula_label,
+                    label_a: eff_label_a,
+                    label_b: eff_label_b,
+                    sample_a,
+                    sample_b,
+                    delta,
+                    has_unavailable,
+                }),
+                provenance,
+                pixel: px_b,
+            })
+        }
         LayerProbeJob::Terrain {
             mut input,
             frame,
@@ -985,222 +1044,6 @@ pub(super) fn eval_layer_probe_job(
             ProbeStep::Cancelled => None,
             ProbeStep::Ok(val) => Some(EvaluatedProbe::value_only(val)),
         },
-        LayerProbeJob::BandMath {
-            formula,
-            formula_label,
-            scl_mask_enabled,
-            scl_mask_bits,
-            mut bands,
-            mut scl,
-        } => match eval_band_math_inputs(
-            formula,
-            formula_label,
-            scl_mask_enabled,
-            scl_mask_bits,
-            &mut bands,
-            scl.as_mut(),
-            sampler,
-        ) {
-            ProbeStep::Cancelled => None,
-            ProbeStep::Ok(val) => Some(EvaluatedProbe::value_only(val)),
-        },
-        LayerProbeJob::TemporalDiff {
-            formula_label,
-            label_a,
-            label_b,
-            mut epoch_a,
-            mut epoch_b,
-        } => {
-            let ProbeStep::Ok(outcome_a) =
-                eval_diff_epoch(&mut epoch_a, &mut |b| sampler.sample_band(b))
-            else {
-                return None;
-            };
-            let ProbeStep::Ok(outcome_b) =
-                eval_diff_epoch(&mut epoch_b, &mut |b| sampler.sample_band(b))
-            else {
-                return None;
-            };
-            let sample_a = outcome_to_diff_sample(outcome_a);
-            let sample_b = outcome_to_diff_sample(outcome_b);
-            let has_unavailable = matches!(sample_a, DiffEpochSample::Unavailable)
-                || matches!(sample_b, DiffEpochSample::Unavailable);
-            if matches!(sample_a, DiffEpochSample::Unavailable)
-                && matches!(sample_b, DiffEpochSample::Unavailable)
-            {
-                return Some(EvaluatedProbe::value_only(CursorReadoutValue::Unavailable));
-            }
-            let delta = match eval_temporal_delta(outcome_a, outcome_b) {
-                EvalPixelOutcome::Value(d) => Some(d),
-                _ => None,
-            };
-            Some(EvaluatedProbe::value_only(
-                CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
-                    formula_label,
-                    label_a,
-                    label_b,
-                    sample_a,
-                    sample_b,
-                    delta,
-                    has_unavailable,
-                }),
-            ))
-        }
-        LayerProbeJob::CatalogMosaic { mut scenes } => {
-            let mut fallback: Option<EvaluatedProbe> = None;
-            for scene in &mut scenes {
-                let val = match &mut scene.content {
-                    CatalogSceneProbeContent::Visual(input) => match sampler.sample_band(input) {
-                        ProbeStep::Cancelled => return None,
-                        ProbeStep::Ok(BandSample::Rgba(rgba)) if rgba[3] > 0 => {
-                            return Some(EvaluatedProbe {
-                                value: CursorReadoutValue::Rgba(rgba),
-                                provenance: Some(scene.provenance.clone()),
-                                pixel: Some(scene.pixel),
-                            });
-                        }
-                        ProbeStep::Ok(BandSample::Rgba(_)) | ProbeStep::Ok(BandSample::Nodata) => {
-                            CursorReadoutValue::Nodata
-                        }
-                        ProbeStep::Ok(BandSample::Unavailable) => {
-                            return Some(EvaluatedProbe {
-                                value: CursorReadoutValue::Unavailable,
-                                provenance: Some(scene.provenance.clone()),
-                                pixel: Some(scene.pixel),
-                            });
-                        }
-                        ProbeStep::Ok(BandSample::Scalar { raw, physical }) => {
-                            return Some(EvaluatedProbe {
-                                value: CursorReadoutValue::Scalar { raw, physical },
-                                provenance: Some(scene.provenance.clone()),
-                                pixel: Some(scene.pixel),
-                            });
-                        }
-                        ProbeStep::Ok(BandSample::Categorical(class_id)) => {
-                            return Some(EvaluatedProbe {
-                                value: CursorReadoutValue::Categorical {
-                                    class_id,
-                                    class_name: None,
-                                },
-                                provenance: Some(scene.provenance.clone()),
-                                pixel: Some(scene.pixel),
-                            });
-                        }
-                    },
-                    CatalogSceneProbeContent::BandMath {
-                        formula,
-                        formula_label,
-                        scl_mask_enabled,
-                        scl_mask_bits,
-                        bands,
-                        scl,
-                    } => {
-                        let ProbeStep::Ok(val) = eval_band_math_inputs(
-                            *formula,
-                            formula_label.clone(),
-                            *scl_mask_enabled,
-                            *scl_mask_bits,
-                            bands,
-                            scl.as_mut(),
-                            sampler,
-                        ) else {
-                            return None;
-                        };
-                        match &val {
-                            CursorReadoutValue::Unavailable => {
-                                return Some(EvaluatedProbe {
-                                    value: val,
-                                    provenance: Some(scene.provenance.clone()),
-                                    pixel: Some(scene.pixel),
-                                });
-                            }
-                            CursorReadoutValue::BandMath(bm) => {
-                                if bm.has_unavailable {
-                                    return Some(EvaluatedProbe {
-                                        value: val,
-                                        provenance: Some(scene.provenance.clone()),
-                                        pixel: Some(scene.pixel),
-                                    });
-                                }
-                                let is_valid_unmasked = !bm.scl_masked
-                                    && if bm.is_scalar {
-                                        bm.computed.is_some()
-                                    } else {
-                                        !bm.channels.is_empty()
-                                            && bm.channels.iter().all(|(_, s)| s.value().is_some())
-                                    };
-                                if is_valid_unmasked {
-                                    return Some(EvaluatedProbe {
-                                        value: val,
-                                        provenance: Some(scene.provenance.clone()),
-                                        pixel: Some(scene.pixel),
-                                    });
-                                }
-                            }
-                            _ => {}
-                        }
-                        val
-                    }
-                };
-                if fallback.is_none() {
-                    fallback = Some(EvaluatedProbe {
-                        value: val,
-                        provenance: Some(scene.provenance.clone()),
-                        pixel: Some(scene.pixel),
-                    });
-                }
-            }
-            Some(fallback.unwrap_or_else(|| EvaluatedProbe::value_only(CursorReadoutValue::Nodata)))
-        }
-        LayerProbeJob::CatalogMosaicDiff {
-            formula_label,
-            label_a,
-            label_b,
-            mut scenes_a,
-            mut scenes_b,
-        } => {
-            let ProbeStep::Ok(eval_a) = eval_catalog_diff_stack(&mut scenes_a, sampler) else {
-                return None;
-            };
-            let ProbeStep::Ok(eval_b) = eval_catalog_diff_stack(&mut scenes_b, sampler) else {
-                return None;
-            };
-            let (outcome_a, prov_a) = (eval_a.outcome, eval_a.provenance);
-            let (outcome_b, prov_b, px_b) = (eval_b.outcome, eval_b.provenance, eval_b.pixel);
-            let sample_a = outcome_to_diff_sample(outcome_a);
-            let sample_b = outcome_to_diff_sample(outcome_b);
-            let has_unavailable = matches!(sample_a, DiffEpochSample::Unavailable)
-                || matches!(sample_b, DiffEpochSample::Unavailable);
-            let provenance = prov_b.clone().or_else(|| prov_a.clone());
-            if matches!(sample_a, DiffEpochSample::Unavailable)
-                && matches!(sample_b, DiffEpochSample::Unavailable)
-            {
-                return Some(EvaluatedProbe {
-                    value: CursorReadoutValue::Unavailable,
-                    provenance,
-                    pixel: px_b,
-                });
-            }
-            let delta = match eval_temporal_delta(outcome_a, outcome_b) {
-                EvalPixelOutcome::Value(d) => Some(d),
-                _ => None,
-            };
-            let eff_label_a = prov_a.map_or(label_a, |p| p.date_label);
-            let eff_label_b = prov_b.map_or(label_b, |p| p.date_label);
-            Some(EvaluatedProbe {
-                value: CursorReadoutValue::TemporalDiff(TemporalDiffReadout {
-                    formula_label,
-                    label_a: eff_label_a,
-                    label_b: eff_label_b,
-                    sample_a,
-                    sample_b,
-                    delta,
-                    has_unavailable,
-                }),
-                provenance,
-                pixel: px_b,
-            })
-        }
     }
 }
 
@@ -1247,21 +1090,30 @@ pub(super) fn build_probe_job(
     probe_guard: CursorProbeGuard,
 ) -> Option<(DecodeJob, bool)> {
     let (ref_asset, queued_bytes) = match &resolved.kind {
-        ResolvedProbeTarget::Single { asset, .. }
-        | ResolvedProbeTarget::DemMosaicOpen { asset, .. } => (*asset, 4096),
-        ResolvedProbeTarget::BandMath { bands, .. } => (&bands[0], 8192),
-        ResolvedProbeTarget::TemporalDiff { content_b, .. } => {
-            (content_b.reference_asset(), 12_288)
+        ResolvedProbeTarget::SceneStack { scenes, .. } => {
+            let first = scenes.first()?;
+            let bytes = if scenes.len() > 1 {
+                12_288
+            } else {
+                match first.content {
+                    ResolvedSceneContent::Single(_) => 4096,
+                    ResolvedSceneContent::BandSet { .. } => 8192,
+                }
+            };
+            (first.content.reference_asset(), bytes)
         }
-        ResolvedProbeTarget::CatalogMosaic { scenes, .. } => {
-            (scenes.first()?.slot.content.reference_asset(), 12_288)
-        }
-        ResolvedProbeTarget::CatalogMosaicDiff {
+        ResolvedProbeTarget::DiffStack {
             scenes_a, scenes_b, ..
         } => {
             let first = scenes_b.first().or_else(|| scenes_a.first())?;
-            (first.slot.content.reference_asset(), 16_384)
+            let bytes = if scenes_a.len() > 1 || scenes_b.len() > 1 {
+                16_384
+            } else {
+                12_288
+            };
+            (first.content.reference_asset(), bytes)
         }
+        ResolvedProbeTarget::Terrain { asset, .. } => (*asset, 4096),
         ResolvedProbeTarget::DemMosaicUnopened { .. } => return None,
     };
     let (layer_job, is_remote) = build_layer_probe_job(resolved, false);

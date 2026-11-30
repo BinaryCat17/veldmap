@@ -28,6 +28,12 @@ use super::VeldmapApp;
 use super::viewport_input::{ViewportEvent, ViewportToolMode};
 
 impl VeldmapApp {
+    fn sync_gibs_date_from_clock(&mut self) {
+        let iso = self.scene.scene_clock().active_date_iso();
+        let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
+        self.panels.settings.set_draft_gibs_date(iso);
+    }
+
     pub(super) fn apply_layer_actions(
         &mut self,
         actions: Vec<LayerUiAction>,
@@ -71,30 +77,21 @@ impl VeldmapApp {
                             TimelineEdit::SetActiveEpoch(_) | TimelineEdit::StepEpoch(_)
                         )
                     );
-                    let timeline_compare_edit = match edit {
-                        OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)) => Some(mode),
-                        _ => None,
-                    };
-                    let catalog_compare_edit = match edit {
+                    let compare_swipe_intent = match edit {
+                        OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)) => Some(
+                            matches!(mode, crate::layers::TimelineCompareMode::EpochSwipe { .. }),
+                        ),
                         OverlayEdit::CatalogMosaic(
                             crate::layers::CatalogMosaicEdit::SetCompareMode(mode),
-                        ) => Some(mode),
+                        ) => Some(matches!(
+                            mode,
+                            crate::layers::CatalogMosaicCompareMode::EpochSwipe
+                        )),
                         _ => None,
                     };
                     let changed = self.scene.edit_overlay(id, edit);
-                    if let Some(mode) = timeline_compare_edit {
-                        if matches!(mode, crate::layers::TimelineCompareMode::EpochSwipe { .. }) {
-                            if changed {
-                                self.activate_intra_layer_swipe(id);
-                                needs_repaint = true;
-                            }
-                        } else if self.swipe.intra_layer_id() == Some(id) {
-                            self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                            needs_repaint = true;
-                        }
-                    }
-                    if let Some(mode) = catalog_compare_edit {
-                        if matches!(mode, crate::layers::CatalogMosaicCompareMode::EpochSwipe) {
+                    if let Some(wants_swipe) = compare_swipe_intent {
+                        if wants_swipe {
                             if changed {
                                 self.activate_intra_layer_swipe(id);
                                 needs_repaint = true;
@@ -105,9 +102,7 @@ impl VeldmapApp {
                         }
                     }
                     if changed && is_timeline_scrub && self.scene.sync_clock_from_timeline(id) {
-                        let iso = self.scene.scene_clock().active_date_iso();
-                        let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
-                        self.panels.settings.set_draft_gibs_date(iso);
+                        self.sync_gibs_date_from_clock();
                     }
                     needs_repaint |= changed;
                     if exists {
@@ -665,18 +660,14 @@ impl VeldmapApp {
             match action {
                 ClockBarAction::SetDate(date) => {
                     if self.scene.set_scene_clock_date(date) {
-                        let iso = self.scene.scene_clock().active_date_iso();
-                        let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
-                        self.panels.settings.set_draft_gibs_date(iso);
+                        self.sync_gibs_date_from_clock();
                         needs_repaint = true;
                     }
                 }
                 ClockBarAction::StepDays(delta) => {
                     let next = self.scene.scene_clock().active_date().add_days(delta);
                     if self.scene.set_scene_clock_date(next) {
-                        let iso = self.scene.scene_clock().active_date_iso();
-                        let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
-                        self.panels.settings.set_draft_gibs_date(iso);
+                        self.sync_gibs_date_from_clock();
                         needs_repaint = true;
                     }
                 }
@@ -875,15 +866,7 @@ impl VeldmapApp {
                         })
                         .max(1.0);
                     let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
-                    let swipe_filter = if self.swipe.is_active()
-                        && let Some(rect) = self.viewport.viewport_rect()
-                    {
-                        let vp = super::viewport_pixels(ctx, rect);
-                        let cursor_x_px = screen_pos.x * ppp - vp.left_px as f32;
-                        self.swipe.cursor_filter(cursor_x_px, vp.width_px)
-                    } else {
-                        None
-                    };
+                    let swipe_filter = self.swipe_cursor_filter_at(ctx, screen_pos);
                     self.scene
                         .start_click_inspect(clicked_pt, tol_m, swipe_filter);
                     return true;

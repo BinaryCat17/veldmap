@@ -18,7 +18,7 @@ use super::super::mosaic::{
 use super::super::scene_content::SceneContent;
 use super::{
     LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, finish_band_set_epoch, finish_single_asset,
-    prepare_band_set_plan, prepare_single_asset_with_cap,
+    per_slot_tile_cap, prepare_scene_content,
 };
 
 /// Prepared per-frame plans for one [`CatalogTemporalMosaic`] layer.
@@ -26,34 +26,6 @@ pub(in crate::layers) struct PreparedCatalogMosaicPlan {
     pub(super) settled: bool,
     pub(super) epoch_a: Vec<(CatalogSceneSlotKey, PreparedEpochPlan)>,
     pub(super) epoch_b: Vec<(CatalogSceneSlotKey, PreparedEpochPlan)>,
-}
-
-fn prepare_scene_content(
-    content: &mut SceneContent,
-    scl_enabled: bool,
-    ctx: &PrepareFrameCtx<'_>,
-    per_scene_cap: usize,
-) -> PreparedEpochPlan {
-    match content {
-        SceneContent::Single(asset) => PreparedEpochPlan::Single(prepare_single_asset_with_cap(
-            asset,
-            ctx,
-            Some(per_scene_cap),
-        )),
-        SceneContent::BandSet { bands, scl } => {
-            let (band_plans, scl_plan) = prepare_band_set_plan(
-                bands,
-                scl.as_deref_mut(),
-                scl_enabled,
-                ctx,
-                Some(per_scene_cap),
-            );
-            PreparedEpochPlan::BandMath {
-                bands: band_plans,
-                scl: scl_plan,
-            }
-        }
-    }
 }
 
 pub(super) fn prepare_catalog_mosaic_layer(
@@ -99,25 +71,27 @@ pub(super) fn prepare_catalog_mosaic_layer(
 
     // Divide the mosaic's band-scaled logical pyramid tile budget across all
     // visible open scenes so N MGRS tiles never starve the planetary basemap.
-    let mosaic_weight = cm.logical_appetite_weight_bytes();
-    let appetite_bytes = ctx
-        .gpu_cache
-        .proportional_pyramid_byte_cap(mosaic_weight, ctx.total_appetite_weight);
-    let mosaic_cap_tiles = (appetite_bytes / cm.observed_tile_bytes()).max(1);
-    let per_scene_cap = (mosaic_cap_tiles / ready_count.max(1)).max(1);
+    let per_scene_cap = per_slot_tile_cap(
+        cm.logical_appetite_weight_bytes(),
+        cm.observed_tile_bytes(),
+        ready_count,
+        ctx,
+    );
     let scl_enabled = cm.band_math_style().scl_mask_enabled();
 
     let mut plans_b = Vec::with_capacity(keys_b.len());
     for key in keys_b {
         if let Some(slot) = cm.ready_slot_mut(&key) {
-            let plan = prepare_scene_content(&mut slot.content, scl_enabled, ctx, per_scene_cap);
+            let plan =
+                prepare_scene_content(&mut slot.content, scl_enabled, ctx, Some(per_scene_cap));
             plans_b.push((key, plan));
         }
     }
     let mut plans_a = Vec::with_capacity(keys_a.len());
     for key in keys_a {
         if let Some(slot) = cm.ready_slot_mut(&key) {
-            let plan = prepare_scene_content(&mut slot.content, scl_enabled, ctx, per_scene_cap);
+            let plan =
+                prepare_scene_content(&mut slot.content, scl_enabled, ctx, Some(per_scene_cap));
             plans_a.push((key, plan));
         }
     }

@@ -67,17 +67,6 @@ impl NetworkGate {
         true
     }
 
-    /// Borrow a snapshot of the active online [`CancelToken`]. When offline or
-    /// shutting down, the returned token is already cancelled.
-    #[cfg(test)]
-    #[expect(
-        dead_code,
-        reason = "Retained for unit tests verifying cancelled snapshots"
-    )]
-    pub(crate) fn online_token(&self) -> CancelToken {
-        lock_unpoisoned(&self.online_token).clone()
-    }
-
     /// Atomically snapshot the active online [`CancelToken`] iff currently
     /// online, eliminating TOCTOU races between checking `is_offline()` and
     /// cloning `online_token`.

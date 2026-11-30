@@ -1,0 +1,464 @@
+//! Blocking off-UI-thread local/remote COG, `Timeline` epoch, and `DemMosaic`
+//! geocell openers shared across analytics, Float32 GeoTIFF export, and
+//! Click-to-Inspect.
+
+use std::sync::Arc;
+
+use veldmap_core::geo::Frame;
+use veldmap_core::sync::CancelToken;
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
+use veldmap_net::{RangeOpenError, StacItemFlightCache};
+use veldmap_raster::{ExternalBandMeta, RasterSource};
+
+use super::super::band_math::BandMathStyleSpec;
+use super::super::dem_mosaic::{DemMosaicPreset, GeocellCoord};
+use super::super::opener::{open_local_raster, open_remote_cog_source};
+use super::super::prefetch::RemotePrefetcher;
+use super::super::remote_opener::{
+    RemoteAssetMetaInput, RemoteOpenError, RemoteRefreshContext, build_remote_asset_meta,
+    fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
+};
+use super::super::runtime::OverlayRuntime;
+use super::super::timeline::TimelineEpochSourceSpec;
+use super::super::{BandMathAssetOpenSpec, RemoteCogSourceSpec};
+use super::{AnalyticsEpochPlan, BandInputSpec, EvalRuntimeCtx, ScalarEvalSpec, SclMaskConfig};
+
+/// Synchronously open a remote COG off the Tokio runtime (reusing the shared
+/// `StacItemFlightCache` with the workspace `scope_epoch` for 1-retry `401`/`403`
+/// asset refresh).
+fn open_remote_cog_blocking(
+    rt: &OverlayRuntime,
+    workspace_epoch: u64,
+    flight_cache: &StacItemFlightCache,
+    remote: &RemoteCogSourceSpec,
+    is_scl: bool,
+    cancel: &CancelToken,
+) -> Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let net = rt.online_net()?;
+    let (trimmed_url, meta) = build_remote_asset_meta(
+        RemoteAssetMetaInput {
+            url: remote.url.clone(),
+            auth_mode: remote.auth_mode,
+            external_bands: remote.external_bands.clone(),
+            is_scl,
+            stac_item_href: remote.stac_item_href.clone(),
+            asset_key: remote.asset_key.clone(),
+            refresh_policy: remote.refresh_policy.clone(),
+        },
+        None,
+    )?;
+    let refresh = RemoteRefreshContext::from_meta(workspace_epoch, &meta, flight_cache);
+    let extra_headers = remote.extra_headers.clone();
+    let prefetcher = net
+        .handle()
+        .block_on(open_prefetcher_with_optional_refresh(
+            &net,
+            &trimmed_url,
+            extra_headers,
+            refresh,
+            cancel,
+        ))
+        .map_err(|err| map_remote_open_err(err, cancel))?;
+    let (source, frame) =
+        open_remote_cog_source(&prefetcher, &remote.external_bands, &rt.budget, cancel).map_err(
+            |e| {
+                if cancel.is_cancelled() {
+                    "cancelled".to_owned()
+                } else {
+                    e.message
+                }
+            },
+        )?;
+    Ok((prefetcher, source, frame))
+}
+
+fn map_remote_open_err(err: RemoteOpenError, cancel: &CancelToken) -> String {
+    if cancel.is_cancelled() || err.is_cancelled() {
+        "cancelled".to_owned()
+    } else {
+        err.to_string()
+    }
+}
+
+/// Perform a single-attempt STAC `stac_item_href` refresh and reopen for one
+/// remote COG descriptor off the Tokio runtime, returning the fresh
+/// `(RemotePrefetcher, Arc<dyn RasterSource>, Frame)`.
+pub(in crate::layers) fn refresh_remote_cog_blocking(
+    rt: &OverlayRuntime,
+    workspace_epoch: u64,
+    flight_cache: &StacItemFlightCache,
+    remote: &RemoteCogSourceSpec,
+    cancel: &CancelToken,
+) -> Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let ref_ctx = RemoteRefreshContext::from_source_spec(workspace_epoch, remote, flight_cache)?;
+    let net = rt.online_net()?;
+    let prefetcher = net
+        .handle()
+        .block_on(fetch_refreshed_prefetcher(&net, &ref_ctx, cancel))
+        .map_err(|err| map_remote_open_err(err, cancel))?;
+    let (source, frame) =
+        open_remote_cog_source(&prefetcher, &remote.external_bands, &rt.budget, cancel).map_err(
+            |e| {
+                if cancel.is_cancelled() {
+                    "cancelled".to_owned()
+                } else {
+                    e.message
+                }
+            },
+        )?;
+    Ok((prefetcher, source, frame))
+}
+
+/// Perform a single-attempt STAC `stac_item_href` refresh and reopen for an
+/// already-open remote [`BandInputSpec`] using [`EvalRuntimeCtx`].
+pub(crate) fn refresh_and_reopen_remote_band_ctx(
+    eval_ctx: &EvalRuntimeCtx,
+    input: &BandInputSpec,
+    cancel: &CancelToken,
+) -> Result<BandInputSpec, String> {
+    let Some(remote) = input.refresh_remote.as_ref() else {
+        return Err("remote asset has no STAC refresh metadata".to_owned());
+    };
+    let (prefetcher, source, frame) = refresh_remote_cog_blocking(
+        &eval_ctx.runtime,
+        eval_ctx.workspace_epoch,
+        &eval_ctx.flight_cache,
+        remote,
+        cancel,
+    )?;
+
+    let mut refreshed = input.clone();
+    refreshed.source = source;
+    refreshed.frame = Arc::new(frame);
+    refreshed.prefetcher = Some(prefetcher);
+    Ok(refreshed)
+}
+
+/// Stream/open an unopened `Timeline` epoch off the UI thread directly into an
+/// owned [`ScalarEvalSpec`] without mutating `LayerStack` or touching the
+/// interactive 6-epoch GPU LRU.
+///
+/// When `open_optional_scl` is `false` and `SCL` cloud masking is disabled,
+/// remote/local `SCL` assets are skipped to avoid unnecessary HTTP Range opens
+/// during zonal statistics scans.
+///
+/// Callers should drop the returned [`ScalarEvalSpec`] immediately after
+/// scanning the epoch so per-epoch [`RemotePrefetcher`] handles are
+/// released promptly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit timeline epoch parameters keep off-UI-thread opening stateless and decoupled from TimelineLayerData"
+)]
+pub(crate) fn open_timeline_epoch_for_eval(
+    eval_ctx: &EvalRuntimeCtx,
+    epoch: &AnalyticsEpochPlan,
+    band_math_style: Option<&BandMathStyleSpec>,
+    band_math_formula_label: Option<&str>,
+    preferred_band: Option<BandKey>,
+    single_nodata_override: NodataOverride,
+    open_optional_scl: bool,
+    cancel: &CancelToken,
+) -> Result<ScalarEvalSpec, String> {
+    if let Some(ready) = &epoch.ready {
+        return Ok(ready.clone());
+    }
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let rt = &eval_ctx.runtime;
+    match &epoch.source {
+        TimelineEpochSourceSpec::LocalSingle { path, crs_override } => {
+            let (source, frame) = open_local_raster(
+                path,
+                &rt.fingerprint_cache,
+                &rt.budget,
+                false,
+                crs_override.as_ref(),
+                cancel,
+            )
+            .map_err(|e| e.message)?;
+            build_single_epoch_eval_spec(
+                &epoch.label,
+                source,
+                frame,
+                None,
+                None,
+                preferred_band,
+                single_nodata_override,
+            )
+        }
+        TimelineEpochSourceSpec::RemoteSingle { remote, is_scl } => {
+            let (range, source, frame) = open_remote_cog_blocking(
+                rt,
+                eval_ctx.workspace_epoch,
+                &eval_ctx.flight_cache,
+                remote,
+                *is_scl,
+                cancel,
+            )?;
+            build_single_epoch_eval_spec(
+                &epoch.label,
+                source,
+                frame,
+                Some(range),
+                Some(remote.clone()),
+                preferred_band,
+                single_nodata_override,
+            )
+        }
+        TimelineEpochSourceSpec::BandMath { bands, scl } => {
+            let style = band_math_style.ok_or_else(|| {
+                "Timeline Band Math epoch is missing BandMathStyleSpec".to_owned()
+            })?;
+            if !style.formula.is_scalar() {
+                return Err("RGB composite timeline does not produce scalar values".to_owned());
+            }
+            let mut opened_bands = Vec::with_capacity(bands.len());
+            for spec in bands {
+                opened_bands.push(open_band_asset_for_eval(
+                    rt,
+                    eval_ctx.workspace_epoch,
+                    &eval_ctx.flight_cache,
+                    spec,
+                    false,
+                    cancel,
+                )?);
+            }
+            if opened_bands.len() < 2 {
+                return Err("Band Math epoch requires at least 2 bands".to_owned());
+            }
+            let opened_scl = match scl {
+                Some(spec) if style.scl_mask_enabled => Some(
+                    open_band_asset_for_eval(
+                        rt,
+                        eval_ctx.workspace_epoch,
+                        &eval_ctx.flight_cache,
+                        spec,
+                        true,
+                        cancel,
+                    )
+                    .map_err(|err| {
+                        if cancel.is_cancelled() {
+                            "cancelled".to_owned()
+                        } else {
+                            format!("SCL cloud mask failed to open: {err}")
+                        }
+                    })?,
+                ),
+                Some(spec) if open_optional_scl => match open_band_asset_for_eval(
+                    rt,
+                    eval_ctx.workspace_epoch,
+                    &eval_ctx.flight_cache,
+                    spec,
+                    true,
+                    cancel,
+                ) {
+                    Ok(input) => Some(input),
+                    Err(err) => {
+                        if cancel.is_cancelled() {
+                            return Err("cancelled".to_owned());
+                        }
+                        tracing::warn!(
+                            epoch = %epoch.date_label,
+                            error = %err,
+                            "Analytics continuing without disabled optional SCL asset for epoch"
+                        );
+                        None
+                    }
+                },
+                Some(_) | None => None,
+            };
+            let formula_label = band_math_formula_label
+                .map(str::to_owned)
+                .unwrap_or_else(|| style.formula.short_label().to_owned());
+            Ok(ScalarEvalSpec::BandMath {
+                formula: style.formula,
+                formula_label,
+                bands: opened_bands,
+                scl: opened_scl,
+                scl_mask: SclMaskConfig {
+                    enabled: style.scl_mask_enabled,
+                    mask_bits: style.scl_mask_bits,
+                },
+            })
+        }
+    }
+}
+
+fn build_single_epoch_eval_spec(
+    label: &str,
+    source: Arc<dyn RasterSource>,
+    frame: Frame,
+    prefetcher: Option<RemotePrefetcher>,
+    refresh_remote: Option<RemoteCogSourceSpec>,
+    preferred_band: Option<BandKey>,
+    nodata_override: NodataOverride,
+) -> Result<ScalarEvalSpec, String> {
+    let desc = source.description();
+    let target_band = preferred_band
+        .filter(|&k| desc.band_info(k).is_some())
+        .or_else(|| {
+            desc.bands.iter().find_map(|b| {
+                matches!(b.band_key, BandKey::Index(_) | BandKey::Named(_)).then_some(b.band_key)
+            })
+        })
+        .ok_or_else(|| {
+            format!("'{label}' has no quantitative GeoTIFF/COG bands for analytical evaluation")
+        })?;
+    let band_label = desc
+        .band_info(target_band)
+        .and_then(|info| info.name.clone())
+        .unwrap_or_else(|| "Band 1".to_owned());
+    let input = BandInputSpec::from_source(
+        source,
+        Arc::new(frame),
+        target_band,
+        PixelFormat::R32Float,
+        false,
+        nodata_override,
+        prefetcher,
+        refresh_remote,
+    );
+    Ok(ScalarEvalSpec::Single { input, band_label })
+}
+
+fn open_band_asset_for_eval(
+    rt: &OverlayRuntime,
+    workspace_epoch: u64,
+    flight_cache: &StacItemFlightCache,
+    spec: &BandMathAssetOpenSpec,
+    is_scl: bool,
+    cancel: &CancelToken,
+) -> Result<BandInputSpec, String> {
+    let (source, frame, prefetcher, band_index, refresh_remote) = match spec {
+        BandMathAssetOpenSpec::Local {
+            label,
+            path,
+            crs_override,
+            band_index,
+        } => {
+            let (source, frame) = open_local_raster(
+                path,
+                &rt.fingerprint_cache,
+                &rt.budget,
+                false,
+                crs_override.as_ref(),
+                cancel,
+            )
+            .map_err(|e| format!("{label}: {}", e.message))?;
+            (source, frame, None, *band_index, None)
+        }
+        BandMathAssetOpenSpec::Remote {
+            label,
+            remote,
+            band_index,
+        } => {
+            let (prefetcher, source, frame) =
+                open_remote_cog_blocking(rt, workspace_epoch, flight_cache, remote, is_scl, cancel)
+                    .map_err(|e| format!("{label}: {e}"))?;
+            (
+                source,
+                frame,
+                Some(prefetcher),
+                *band_index,
+                Some(remote.clone()),
+            )
+        }
+    };
+
+    let band = BandKey::Index(band_index);
+    let format = if is_scl {
+        source
+            .description()
+            .band_info(band)
+            .and_then(|b| b.sample_type.categorical_pixel_format())
+            .unwrap_or(PixelFormat::R8Uint)
+    } else {
+        PixelFormat::R32Float
+    };
+    Ok(BandInputSpec::from_source(
+        source,
+        Arc::new(frame),
+        band,
+        format,
+        is_scl,
+        NodataOverride::Source,
+        prefetcher,
+        refresh_remote,
+    ))
+}
+
+/// Open a single unopened `1°×1°` `DemMosaic` geocell URL off the UI thread
+/// (shared by analytics, GeoTIFF export, and on-click Click-to-Inspect),
+/// releasing its initial HTTP head pin immediately and returning `Ok(None)`
+/// when the server responds with HTTP `404 Not Found` (absent / ocean geocell).
+pub(in crate::layers) fn open_dem_mosaic_geocell_url(
+    rt: &OverlayRuntime,
+    url: &str,
+    cancel: &CancelToken,
+) -> Result<Option<BandInputSpec>, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let net = rt.online_net()?;
+    let prefetcher = match RemotePrefetcher::open_http_range_blocking(&net, url, Vec::new(), cancel)
+    {
+        Ok(src) => src,
+        Err(err) if err.is_cancelled() || cancel.is_cancelled() => {
+            return Err("cancelled".to_owned());
+        }
+        Err(RangeOpenError::HttpStatus { code: 404, .. }) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let external_bands = [ExternalBandMeta {
+        scale: None,
+        offset: None,
+        nodata: None,
+        unit: Some("m".to_owned()),
+    }];
+    let (source, frame) = open_remote_cog_source(&prefetcher, &external_bands, &rt.budget, cancel)
+        .map_err(|e| {
+            if cancel.is_cancelled() {
+                "cancelled".to_owned()
+            } else {
+                e.message
+            }
+        })?;
+
+    let mut input = BandInputSpec::from_source(
+        source,
+        Arc::new(frame),
+        BandKey::Index(0),
+        PixelFormat::R32Float,
+        false,
+        NodataOverride::Source,
+        Some(prefetcher),
+        None,
+    );
+    input.units = input.units.or_else(|| Some("m".to_owned()));
+    Ok(Some(input))
+}
+
+/// Open a single unopened `1°×1°` `DemMosaic` geocell off the UI thread for
+/// analytics or single-geocell Float32 GeoTIFF export, releasing its initial
+/// HTTP head pin immediately and returning `Ok(None)` when the server responds
+/// with HTTP `404 Not Found` (absent / ocean geocell).
+pub(crate) fn open_dem_mosaic_geocell_for_eval(
+    eval_ctx: &EvalRuntimeCtx,
+    preset: DemMosaicPreset,
+    base_url: &str,
+    coord: GeocellCoord,
+    cancel: &CancelToken,
+) -> Result<Option<BandInputSpec>, String> {
+    let url = preset.geocell_url(base_url, coord);
+    open_dem_mosaic_geocell_url(&eval_ctx.runtime, &url, cancel)
+}

@@ -469,6 +469,21 @@ impl VeldmapApp {
             .focus(bounds.lat, bounds.lon, bounds.radius_deg.max(0.000_2));
     }
 
+    pub(super) fn swipe_cursor_filter_at(
+        &self,
+        ctx: &egui::Context,
+        screen_pos: egui::Pos2,
+    ) -> Option<crate::layers::CursorSwipeFilter> {
+        if !self.swipe.is_active() {
+            return None;
+        }
+        let rect = self.viewport.viewport_rect()?;
+        let vp = viewport_pixels(ctx, rect);
+        let ppp = clamped_ppp(ctx);
+        let cursor_x_px = screen_pos.x * ppp - vp.left_px as f32;
+        self.swipe.cursor_filter(cursor_x_px, vp.width_px)
+    }
+
     pub(super) fn copy_coord_to_clipboard(
         &mut self,
         ctx: &egui::Context,
@@ -543,17 +558,10 @@ impl eframe::App for VeldmapApp {
 
         self.viewport.update_cursor_probe(&ctx, &self.camera);
         let cursor_geo = self.viewport.cursor_geo();
-        let swipe_cursor_filter = if self.swipe.is_active()
-            && let Some(cursor_pos) = self.viewport.cursor_screen_pos()
-            && let Some(rect) = self.viewport.viewport_rect()
-        {
-            let vp = viewport_pixels(&ctx, rect);
-            let ppp = clamped_ppp(&ctx);
-            let cursor_x_px = cursor_pos.x * ppp - vp.left_px as f32;
-            self.swipe.cursor_filter(cursor_x_px, vp.width_px)
-        } else {
-            None
-        };
+        let swipe_cursor_filter = self
+            .viewport
+            .cursor_screen_pos()
+            .and_then(|pos| self.swipe_cursor_filter_at(&ctx, pos));
         let cursor_readout = self
             .scene
             .update_cursor_readout(cursor_geo, swipe_cursor_filter);

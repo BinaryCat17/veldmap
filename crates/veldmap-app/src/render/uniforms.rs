@@ -246,7 +246,7 @@ pub(super) struct BandMathReduceUniform {
     pub(super) mode: u32,
     pub(super) scl_mask_enabled: u32,
     pub(super) scl_mask_bits: u32,
-    pub(super) nan_bits: u32,
+    pub(super) _pad0: u32,
 }
 
 #[repr(C)]
@@ -400,7 +400,6 @@ define_uniform_layouts! {
         mode => 0,
         scl_mask_enabled => 4,
         scl_mask_bits => 8,
-        nan_bits => 12,
     },
     BandMathCompositeUniform (64) {
         opacity => 0,

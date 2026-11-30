@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use veldmap_core::sync::lock_unpoisoned;
+
+use crate::sqlite_util::current_unix_ms;
 
 /// Number of buffered `get()` LRU hits before attempting a best-effort batched
 /// flush (avoids a WAL write transaction on every cache read).
@@ -26,9 +27,7 @@ impl MonotonicClock {
     }
 
     pub(super) fn next_ms(&self) -> i64 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
+        let now = current_unix_ms();
         let mut prev = self.last_ts_ms.load(Ordering::Relaxed);
         loop {
             let next = if now > prev {

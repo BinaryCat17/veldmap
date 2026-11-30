@@ -66,22 +66,26 @@ impl BandMathUniformCtx<'_> {
         )
     }
 
-    pub(super) fn resolve_scissor_with_clip<'a>(
+    pub(super) fn resolve_scissor_or_clip<'a>(
         &self,
-        clip_scissor: Option<[u32; 4]>,
+        layer_id: u64,
+        clip_override: Option<[u32; 4]>,
         opacity: f32,
         ready: bool,
         patch_sets: impl IntoIterator<Item = WarpPatchSetRef<'a>>,
     ) -> Option<[u32; 4]> {
-        resolve_overlay_scissor_with_clip(
-            &self.snapshot.camera,
-            self.width,
-            self.height,
-            clip_scissor,
-            opacity,
-            ready,
-            patch_sets,
-        )
+        match clip_override {
+            Some(clip) => resolve_overlay_scissor_with_clip(
+                &self.snapshot.camera,
+                self.width,
+                self.height,
+                Some(clip),
+                opacity,
+                ready,
+                patch_sets,
+            ),
+            None => self.resolve_scissor(layer_id, opacity, ready, patch_sets),
+        }
     }
 
     /// Compute the per-scene projected AABB scissor intersected with the

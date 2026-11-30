@@ -16,6 +16,7 @@ use veldmap_raster::{
 };
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
+use crate::render::ReliefTrackParams;
 use crate::terrain::{
     DEFAULT_SLOPE_MAX_DEG, DEFAULT_SUN_ALTITUDE_DEG, DEFAULT_SUN_AZIMUTH_DEG, DEFAULT_Z_FACTOR,
     ReliefBlendMode, ReliefMode, clamp_slope_max_deg, clamp_sun_altitude_deg,
@@ -23,6 +24,7 @@ use crate::terrain::{
 };
 
 use super::manager::{ReliefEdit, SingleRasterEdit};
+use super::summary::ReliefSummary;
 
 /// High-level track classification for a selectable raster stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,22 +406,6 @@ impl ReliefStyle {
         self.mode
     }
 
-    pub(super) const fn blend_mode(&self) -> ReliefBlendMode {
-        self.blend_mode
-    }
-
-    pub(super) const fn sun_azimuth_deg(&self) -> f32 {
-        self.sun_azimuth_deg
-    }
-
-    pub(super) const fn sun_altitude_deg(&self) -> f32 {
-        self.sun_altitude_deg
-    }
-
-    pub(super) const fn z_factor(&self) -> f32 {
-        self.z_factor
-    }
-
     pub(super) const fn slope_max_deg(&self) -> f32 {
         self.slope_max_deg
     }
@@ -506,6 +492,44 @@ impl ReliefStyle {
                     true
                 }
             }
+        }
+    }
+
+    pub(super) fn to_track_params(self, scale: f32, offset: f32) -> ReliefTrackParams {
+        ReliefTrackParams {
+            scale,
+            offset,
+            mode: self.mode,
+            blend_mode: self.blend_mode,
+            sun_azimuth_deg: self.sun_azimuth_deg,
+            sun_altitude_deg: self.sun_altitude_deg,
+            z_factor: self.z_factor,
+            slope_max_deg: self.slope_max_deg,
+            colormap: self.colormap,
+            invert_colormap: self.invert_colormap,
+        }
+    }
+
+    pub(super) fn to_summary(
+        self,
+        scale: f64,
+        offset: f64,
+        vertical_label: Option<String>,
+        gutter_fallback: bool,
+    ) -> ReliefSummary {
+        ReliefSummary {
+            mode: self.mode,
+            blend_mode: self.blend_mode,
+            sun_azimuth_deg: self.sun_azimuth_deg,
+            sun_altitude_deg: self.sun_altitude_deg,
+            z_factor: self.z_factor,
+            slope_max_deg: self.slope_max_deg,
+            colormap: self.colormap,
+            invert_colormap: self.invert_colormap,
+            scale,
+            offset,
+            vertical_label,
+            gutter_fallback,
         }
     }
 

@@ -117,6 +117,41 @@ pub(crate) struct OverlayMutation {
 }
 
 impl OverlayManager {
+    /// Reset intra-layer `EpochSwipe` back to `Single` on `id` only if that
+    /// layer is currently in `EpochSwipe` mode, leaving `ScalarDiff` and
+    /// `CrossFade` untouched.
+    pub(crate) fn exit_epoch_swipe_if_active(&mut self, id: LayerId) -> OverlayMutation {
+        let (changed, is_timeline, is_catalog) =
+            self.stack
+                .get_mut(id)
+                .map_or((false, false, false), |layer| {
+                    let changed = layer.exit_epoch_swipe_if_active();
+                    let is_timeline = matches!(layer.kind(), super::LayerKind::Timeline(_));
+                    let is_catalog = matches!(
+                        layer.kind(),
+                        super::LayerKind::DynamicMosaic(m) if m.as_catalog().is_some()
+                    );
+                    (changed, is_timeline, is_catalog)
+                });
+        if !changed {
+            return OverlayMutation::default();
+        }
+        self.bump_overlay_rev();
+        self.click_inspect.clear();
+        if is_timeline {
+            self.sync_timeline_epochs(id);
+            self.request_band_stats_if_needed(id);
+        } else if is_catalog {
+            self.sync_catalog_mosaic(id, true);
+            self.runtime.request_reschedule();
+        }
+        OverlayMutation {
+            changed: true,
+            topology_changed: true,
+            ..OverlayMutation::default()
+        }
+    }
+
     /// Move an existing layer to painter's-order index `target_idx` (used when
     /// asynchronously restored layers settle out of order).
     pub(crate) fn move_layer_to_index(

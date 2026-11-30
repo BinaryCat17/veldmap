@@ -14,7 +14,7 @@ use super::super::mosaic::{
 use super::super::runtime::OverlayRuntime;
 use super::band_set::{BandSetOpenSpec, validate_band_set_inputs};
 use super::single::OpenSlotError;
-use super::{RemoteOpenResult, RemoteOpenTracker, TimelineEpochOpenedData};
+use super::{OpenedSceneData, RemoteOpenResult, RemoteOpenTracker};
 
 /// Completed Tier-1 catalog discovery page payload.
 pub(in crate::layers) struct CatalogDiscoverPayload {
@@ -42,7 +42,7 @@ pub(in crate::layers) struct CatalogSceneOpenPayload {
     pub(in crate::layers) slot_key: CatalogSceneSlotKey,
     pub(in crate::layers) open_seq: u64,
     pub(in crate::layers) provenance: SceneProvenance,
-    pub(in crate::layers) outcome: Result<TimelineEpochOpenedData, OpenSlotError>,
+    pub(in crate::layers) outcome: Result<OpenedSceneData, OpenSlotError>,
 }
 
 impl RemoteOpenTracker {
@@ -132,7 +132,7 @@ impl RemoteOpenTracker {
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);
         let ctx_id = slot_key.item_id.clone();
-        let send_scene = move |outcome: Result<TimelineEpochOpenedData, OpenSlotError>| {
+        let send_scene = move |outcome: Result<OpenedSceneData, OpenSlotError>| {
             let _ = tx.send(RemoteOpenResult::CatalogSceneOpen(
                 CatalogSceneOpenPayload {
                     epoch: workspace_epoch,
@@ -155,7 +155,7 @@ impl RemoteOpenTracker {
                     cancel,
                     move |meta, res| {
                         send_scene(res.map(|(prefetcher, source, frame)| {
-                            TimelineEpochOpenedData::RemoteSingle {
+                            OpenedSceneData::RemoteSingle {
                                 meta,
                                 prefetcher,
                                 source,
@@ -181,10 +181,7 @@ impl RemoteOpenTracker {
                     },
                     move |res| {
                         send_scene(
-                            res.map(|(bands, scl)| TimelineEpochOpenedData::BandMath {
-                                bands,
-                                scl,
-                            }),
+                            res.map(|(bands, scl)| OpenedSceneData::BandMath { bands, scl }),
                         );
                     },
                 );

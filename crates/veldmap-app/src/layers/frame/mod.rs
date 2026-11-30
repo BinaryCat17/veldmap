@@ -20,7 +20,7 @@ use crate::gpu_tiles::GpuTileCache;
 use crate::render::{
     DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
     DrawOverlayTrack, DrawScratchBand, DrawScratchMask, OverlayMeshKey, OverlayVertexLayout,
-    ReliefTrackParams, WarpPatchSet,
+    WarpPatchSet,
 };
 
 use super::asset::RasterAsset;
@@ -29,6 +29,7 @@ use super::dem_mosaic::GeocellCoord;
 use super::jobs::ScheduledAssetWork;
 use super::layer::{LayerKind, OverlayLayer};
 use super::mosaic::DynamicSceneMosaic;
+use super::scene_content::SceneContent;
 use super::style::LayerStyle;
 
 use catalog_mosaic::{
@@ -44,19 +45,11 @@ fn build_draw_track(asset: &RasterAsset, style: &LayerStyle) -> DrawOverlayTrack
         PixelFormat::R32Float if style.is_relief() => {
             let (scale, offset) = asset.band_scale_offset();
             let z_to_m = asset.vertical_to_metres();
-            let relief = style.relief();
-            DrawOverlayTrack::Relief(ReliefTrackParams {
-                scale: (scale * z_to_m) as f32,
-                offset: (offset * z_to_m) as f32,
-                mode: relief.mode(),
-                blend_mode: relief.blend_mode(),
-                sun_azimuth_deg: relief.sun_azimuth_deg(),
-                sun_altitude_deg: relief.sun_altitude_deg(),
-                z_factor: relief.z_factor(),
-                slope_max_deg: relief.slope_max_deg(),
-                colormap: relief.colormap(),
-                invert_colormap: relief.invert_colormap(),
-            })
+            DrawOverlayTrack::Relief(
+                style
+                    .relief()
+                    .to_track_params((scale * z_to_m) as f32, (offset * z_to_m) as f32),
+            )
         }
         PixelFormat::R32Float => {
             let (scale, offset) = asset.band_scale_offset();
@@ -229,6 +222,42 @@ pub(super) fn prepare_band_set_plan(
         None
     };
     (band_plans, scl_plan)
+}
+
+pub(super) fn prepare_scene_content(
+    content: &mut SceneContent,
+    scl_enabled: bool,
+    ctx: &PrepareFrameCtx<'_>,
+    cap_override: Option<usize>,
+) -> PreparedEpochPlan {
+    match content {
+        SceneContent::Single(asset) => {
+            PreparedEpochPlan::Single(prepare_single_asset_with_cap(asset, ctx, cap_override))
+        }
+        SceneContent::BandSet { bands, scl } => {
+            let (band_plans, scl_plan) =
+                prepare_band_set_plan(bands, scl.as_deref_mut(), scl_enabled, ctx, cap_override);
+            PreparedEpochPlan::BandMath {
+                bands: band_plans,
+                scl: scl_plan,
+            }
+        }
+    }
+}
+
+/// Divide a mosaic's logical-pyramid VRAM tile budget across `slot_count`
+/// visible open slots so multi-scene mosaics never starve the basemap.
+pub(super) fn per_slot_tile_cap(
+    mosaic_weight: u64,
+    observed_tile_bytes: usize,
+    slot_count: usize,
+    ctx: &PrepareFrameCtx<'_>,
+) -> usize {
+    let appetite_bytes = ctx
+        .gpu_cache
+        .proportional_pyramid_byte_cap(mosaic_weight, ctx.total_appetite_weight);
+    let mosaic_cap_tiles = (appetite_bytes / observed_tile_bytes.max(1)).max(1);
+    (mosaic_cap_tiles / slot_count.max(1)).max(1)
 }
 
 pub(super) fn finish_single_asset<'layers>(

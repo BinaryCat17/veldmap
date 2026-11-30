@@ -15,6 +15,9 @@
 //! - `fingerprint` — Sampled BLAKE3 fingerprinting and bounded stat cache.
 //! - `host` — Cross-OS physical RAM detection (`detect_memory_budget`).
 //! - `paths` — Injectable OS-native `StoragePaths` directories.
+//! - `sqlite_util` — Shared SQLite WAL pragmas, schema upgrade/recreation, and
+//!   monotonic LRU timestamp helpers for [`TileDiskCache`] and
+//!   [`CatalogDiskCache`].
 //! - `tile_cache` — Crash-safe vertically partitioned SQLite WAL LRU cache.
 
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
@@ -29,6 +32,7 @@ mod file_source;
 mod fingerprint;
 mod host;
 mod paths;
+mod sqlite_util;
 mod tile_cache;
 
 pub use atomic::{

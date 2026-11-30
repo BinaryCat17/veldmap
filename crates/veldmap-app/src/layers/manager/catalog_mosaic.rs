@@ -14,7 +14,7 @@ use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster
 use super::super::mosaic::{CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogMosaicPendingWork};
 use super::super::remote_opener::{
     CatalogDiscoverPayload, CatalogHydratePayload, CatalogSceneOpenPayload, OpenSlotError,
-    TimelineEpochOpenedData,
+    OpenedSceneData,
 };
 use super::super::scene_content::SceneContent;
 use super::super::stack::OverlayLayer;
@@ -141,8 +141,7 @@ impl OverlayManager {
             if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
                 && let Some(cm) = mosaic.as_catalog_mut()
             {
-                let prev_active_streams = cm.active_stream_count();
-                let prev_summary = cm.to_summary();
+                let prev_snapshot = cm.frame_snapshot();
                 deactivated_streams = cm.take_deactivated_streams();
                 if has_net {
                     // While runtime Offline Mode / Pause is active, pass
@@ -153,16 +152,7 @@ impl OverlayManager {
                         alloc_seq(&mut self.next_async_open_seq)
                     });
                 }
-                let after_summary = cm.to_summary();
-                state_changed = prev_active_streams != cm.active_stream_count()
-                    || prev_summary.too_coarse != after_summary.too_coarse
-                    || prev_summary.visible_mgrs_count != after_summary.visible_mgrs_count
-                    || prev_summary.visible_open_scenes != after_summary.visible_open_scenes
-                    || prev_summary.loading_scenes != after_summary.loading_scenes
-                    || prev_summary.discovering_pages != after_summary.discovering_pages
-                    || prev_summary.hydrating_items != after_summary.hydrating_items
-                    || prev_summary.failed_scenes != after_summary.failed_scenes
-                    || prev_summary.last_error != after_summary.last_error;
+                state_changed = prev_snapshot != cm.frame_snapshot();
             }
         }
 
@@ -332,7 +322,7 @@ impl OverlayManager {
 
         let is_deferred = matches!(&outcome, Err(OpenSlotError::Busy | OpenSlotError::Offline));
         let content_res = match outcome {
-            Ok(TimelineEpochOpenedData::RemoteSingle {
+            Ok(OpenedSceneData::RemoteSingle {
                 meta,
                 prefetcher,
                 source,
@@ -351,7 +341,7 @@ impl OverlayManager {
                 });
                 Ok(SceneContent::Single(Box::new(asset)))
             }
-            Ok(TimelineEpochOpenedData::BandMath { bands, scl }) => {
+            Ok(OpenedSceneData::BandMath { bands, scl }) => {
                 let ctx_label = format!("mosaic {layer_id:?} scene {}", slot_key.item_id);
                 match self.build_band_math_assets(bands, scl, &ctx_label) {
                     Ok((band_assets, scl_asset)) => Ok(SceneContent::BandSet {
@@ -361,7 +351,7 @@ impl OverlayManager {
                     Err(err) => Err(OpenSlotError::Failed(err)),
                 }
             }
-            Ok(TimelineEpochOpenedData::LocalSingle { .. }) => Err(OpenSlotError::Failed(
+            Ok(OpenedSceneData::LocalSingle { .. }) => Err(OpenSlotError::Failed(
                 "unexpected local single result for catalog mosaic scene".to_owned(),
             )),
             Err(err) => Err(err),

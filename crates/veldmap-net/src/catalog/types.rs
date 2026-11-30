@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use thiserror::Error;
-use veldmap_core::clock::UtcDate;
+use veldmap_core::clock::{SECONDS_PER_DAY, UtcDate, days_from_civil};
 use veldmap_core::sync::CancelToken;
 
 use crate::stac::{StacError, StacItem};
@@ -114,19 +114,7 @@ impl YearMonth {
 
     /// Return the number of calendar days in this month (Gregorian leap rules).
     pub const fn days_in_month(self) -> u8 {
-        match self.month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 => {
-                let y = self.year;
-                if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
-                    29
-                } else {
-                    28
-                }
-            }
-            _ => 30,
-        }
+        veldmap_core::clock::days_in_month(self.year, self.month)
     }
 
     /// Format this month as an inclusive UTC RFC 3339 STAC interval
@@ -152,7 +140,7 @@ impl YearMonth {
             self.month as i64,
             self.days_in_month() as i64,
         );
-        (days + 1) * 86_400 - 1
+        (days + 1) * SECONDS_PER_DAY - 1
     }
 
     /// Construct a [`YearMonth`] from a [`UtcDate`].
@@ -202,17 +190,6 @@ impl YearMonth {
         }
         out
     }
-}
-
-/// Howard Hinnant's Gregorian civil-date to Unix-day conversion (`1970-01-01` -> `0`).
-const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// Unique spatial-temporal key identifying one cached Tier-1 catalog page.

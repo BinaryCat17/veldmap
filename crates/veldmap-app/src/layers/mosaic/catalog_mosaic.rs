@@ -23,8 +23,10 @@ use super::super::manager::BandMathEdit;
 use super::super::remote_opener::OpenSlotError;
 use super::super::scene_content::SceneContent;
 use super::super::slot_cache::AsyncSlotCache;
+use super::super::style::normalize_stretch_range;
 use super::super::summary::build_band_math_summary;
 use super::super::timeline::TimelineDiffStyle;
+use super::discover_cache::{DiscoverCache, current_unix_secs};
 use super::planner::{
     CatalogCascadeDecision, CatalogMosaicLens, CatalogSceneOpenSpec, CatalogStreamKind,
     DEFAULT_MOSAIC_MAX_CLOUD_COVER, MAX_CONCURRENT_VISUAL_OPENS, MOSAIC_SETTLE_DEBOUNCE,
@@ -108,8 +110,27 @@ pub(crate) enum CatalogMosaicEdit {
     SetBlendT(f32),
     BandMath(BandMathEdit),
     SetDiffColormap { colormap: ColormapId, invert: bool },
-    SetDiffStretchRange { min: f32, max: f32 },
+    SetDiffStretchRange { min: f64, max: f64 },
     RetryFailed,
+}
+
+/// Allocation-free per-frame/per-sync state snapshot for detecting
+/// [`CatalogTemporalMosaic`] summary or active-stream changes without
+/// allocating full [`CatalogMosaicSummary`] DTOs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
+    pub(in crate::layers) too_coarse: bool,
+    pub(in crate::layers) active_stream_kind: Option<CatalogStreamKind>,
+    pub(in crate::layers) visible_mgrs_count: usize,
+    pub(in crate::layers) visible_open_scenes: usize,
+    pub(in crate::layers) loading_scenes: usize,
+    pub(in crate::layers) discovering_pages: usize,
+    pub(in crate::layers) hydrating_items: usize,
+    pub(in crate::layers) failed_scenes: usize,
+    pub(in crate::layers) active_stream_count: usize,
+    pub(in crate::layers) has_scl: bool,
+    pub(in crate::layers) source_pixel_size_m_bits: Option<(u64, u64)>,
+    pub(in crate::layers) has_last_error: bool,
 }
 
 /// Presentation-only summary DTO for a live [`CatalogTemporalMosaic`] layer.
@@ -135,8 +156,8 @@ pub(crate) struct CatalogMosaicSummary {
     pub(crate) band_math: BandMathSummary,
     pub(crate) diff_colormap: ColormapId,
     pub(crate) diff_invert_colormap: bool,
-    pub(crate) diff_stretch_min: f32,
-    pub(crate) diff_stretch_max: f32,
+    pub(crate) diff_stretch_min: f64,
+    pub(crate) diff_stretch_max: f64,
     pub(crate) last_error: Option<String>,
 }
 
@@ -211,8 +232,7 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     slots: AsyncSlotCache<CatalogSceneSlotKey, CatalogSceneSlot>,
     was_visible: HashSet<CatalogSceneSlotKey>,
     deactivated_streams: Vec<StreamKey>,
-    discover_cache: HashMap<(String, YearMonth), Arc<CatalogTickPage>>,
-    discover_order: VecDeque<(String, YearMonth)>,
+    discover_cache: DiscoverCache,
     in_flight_discover: HashMap<(String, YearMonth), CancelToken>,
     failed_discover_pages: HashSet<(String, YearMonth)>,
     offline_missed_discover_pages: HashSet<(String, YearMonth)>,
@@ -255,8 +275,7 @@ impl CatalogTemporalMosaic {
             slots: AsyncSlotCache::new(MAX_OPEN_CATALOG_SCENES, MAX_CONCURRENT_VISUAL_OPENS),
             was_visible: HashSet::new(),
             deactivated_streams: Vec::new(),
-            discover_cache: HashMap::new(),
-            discover_order: VecDeque::new(),
+            discover_cache: DiscoverCache::new(MAX_DISCOVER_CACHE_ENTRIES),
             in_flight_discover: HashMap::new(),
             failed_discover_pages: HashSet::new(),
             offline_missed_discover_pages: HashSet::new(),
@@ -473,15 +492,17 @@ impl CatalogTemporalMosaic {
                 (changed, Vec::new())
             }
             CatalogMosaicEdit::SetDiffStretchRange { min, max } => {
-                let (min, max) = (f64::from(min), f64::from(max));
-                if !min.is_finite() || !max.is_finite() || max <= min {
+                let Some((lo, hi)) = normalize_stretch_range(
+                    self.diff_style.stretch_min,
+                    self.diff_style.stretch_max,
+                    min,
+                    max,
+                ) else {
                     return (false, Vec::new());
-                }
-                let changed = (self.diff_style.stretch_min - min).abs() > 1e-6
-                    || (self.diff_style.stretch_max - max).abs() > 1e-6;
-                self.diff_style.stretch_min = min;
-                self.diff_style.stretch_max = max;
-                (changed, Vec::new())
+                };
+                self.diff_style.stretch_min = lo;
+                self.diff_style.stretch_max = hi;
+                (true, Vec::new())
             }
             CatalogMosaicEdit::RetryFailed => {
                 let had_err = self.last_error.take().is_some();
@@ -562,20 +583,27 @@ impl CatalogTemporalMosaic {
             }
         };
 
-        let active_keys = self.active_planned_key_set();
-        self.slots.touch_all(active_keys.iter());
+        for p in self
+            .planned_epoch_b
+            .iter()
+            .chain(self.planned_epoch_a.iter())
+        {
+            self.slots.touch(&p.key);
+        }
 
         let scl_enabled = self.band_math_style.scl_mask_enabled();
+        let planned_b = &self.planned_epoch_b;
+        let planned_a = &self.planned_epoch_a;
+        let is_planned = |key: &CatalogSceneSlotKey| {
+            planned_b.iter().any(|p| p.key == *key) || planned_a.iter().any(|p| p.key == *key)
+        };
         for (key, slot) in self.slots.ready_iter_mut() {
-            if active_keys.contains(key) {
+            if is_planned(key) {
                 self.was_visible.insert(key.clone());
             } else {
                 if self.was_visible.remove(key) {
-                    let mut streams = Vec::new();
-                    slot.content.push_active_streams(scl_enabled, &mut streams);
-                    for s in streams {
-                        self.deactivated_streams.push(s.stream_key());
-                    }
+                    slot.content
+                        .push_active_stream_keys(scl_enabled, &mut self.deactivated_streams);
                 }
                 slot.content.clear_wanted();
             }
@@ -594,6 +622,23 @@ impl CatalogTemporalMosaic {
             .chain(self.planned_epoch_a.iter())
             .map(|p| p.key.clone())
             .collect()
+    }
+
+    /// Iterate unique planned scene keys across Epoch B and Epoch A without
+    /// allocating a temporary `HashSet` or cloning scene IDs.
+    fn unique_planned_keys(&self) -> impl Iterator<Item = &CatalogSceneSlotKey> {
+        self.planned_epoch_b.iter().map(|p| &p.key).chain(
+            self.planned_epoch_a
+                .iter()
+                .map(|p| &p.key)
+                .filter(|key| !self.planned_epoch_b.iter().any(|b| b.key == **key)),
+        )
+    }
+
+    fn visible_open_scenes(&self) -> usize {
+        self.unique_planned_keys()
+            .filter(|k| self.slots.is_ready(k))
+            .count()
     }
 
     pub(in crate::layers) fn target_dates(&self) -> (Option<UtcDate>, UtcDate) {
@@ -702,6 +747,23 @@ impl CatalogTemporalMosaic {
         settled: bool,
         allow_network: bool,
         parent_cancel: &CancelToken,
+        alloc_seq: impl FnMut() -> u64,
+    ) -> CatalogMosaicPendingWork {
+        self.take_pending_work_at(
+            settled,
+            allow_network,
+            Instant::now(),
+            parent_cancel,
+            alloc_seq,
+        )
+    }
+
+    pub(super) fn take_pending_work_at(
+        &mut self,
+        settled: bool,
+        allow_network: bool,
+        now: Instant,
+        parent_cancel: &CancelToken,
         mut alloc_seq: impl FnMut() -> u64,
     ) -> CatalogMosaicPendingWork {
         let mut work = CatalogMosaicPendingWork::default();
@@ -736,12 +798,12 @@ impl CatalogTemporalMosaic {
             return work;
         }
 
-        // 3. Emit missing Tier-1 `(mgrs_tile, month)` discoveries (serving warm
-        //    `catalog.sqlite3` pages even while offline, skipping failed/offline-missed
-        //    pages to avoid tight retry spin-loops).
+        // 3. Emit missing or (when online) expired Tier-1 `(mgrs_tile, month)`
+        //    discoveries (serving warm `catalog.sqlite3` pages even while
+        //    offline, and preserving stale ticks via stale-while-revalidate).
         for (tile, month) in needed_pages {
             let key = (tile.clone(), month);
-            if self.discover_cache.contains_key(&key)
+            if !self.discover_cache.needs_fetch(&key, now, allow_network)
                 || self.in_flight_discover.contains_key(&key)
                 || self.failed_discover_pages.contains(&key)
                 || self.offline_missed_discover_pages.contains(&key)
@@ -883,6 +945,23 @@ impl CatalogTemporalMosaic {
         month: YearMonth,
         result: Result<Arc<CatalogTickPage>, String>,
     ) -> bool {
+        self.on_discover_complete_at(
+            mgrs_tile,
+            month,
+            result,
+            Instant::now(),
+            current_unix_secs(),
+        )
+    }
+
+    pub(super) fn on_discover_complete_at(
+        &mut self,
+        mgrs_tile: String,
+        month: YearMonth,
+        result: Result<Arc<CatalogTickPage>, String>,
+        now: Instant,
+        now_unix_secs: i64,
+    ) -> bool {
         let key = (normalize_mgrs_code(&mgrs_tile), month);
         self.in_flight_discover.remove(&key);
         match result {
@@ -890,15 +969,7 @@ impl CatalogTemporalMosaic {
                 self.failed_discover_pages.remove(&key);
                 self.offline_missed_discover_pages.remove(&key);
                 self.last_error = None;
-                if !self.discover_cache.contains_key(&key) {
-                    while self.discover_order.len() >= MAX_DISCOVER_CACHE_ENTRIES {
-                        if let Some(old) = self.discover_order.pop_front() {
-                            self.discover_cache.remove(&old);
-                        }
-                    }
-                    self.discover_order.push_back(key.clone());
-                }
-                self.discover_cache.insert(key, page);
+                self.discover_cache.insert(key, page, now, now_unix_secs);
                 self.recompute_planned_scenes();
                 true
             }
@@ -966,10 +1037,7 @@ impl CatalogTemporalMosaic {
         let pinned = self.active_planned_key_set();
         match outcome {
             Ok(content) => {
-                content.for_each_asset(|a| {
-                    self.slots.record_seen_source(a.source_id());
-                    self.slots.record_seen_stream(a.meta().stream_key());
-                });
+                content.record_seen_into(&mut self.slots);
                 let slot = CatalogSceneSlot {
                     content,
                     provenance,
@@ -992,7 +1060,7 @@ impl CatalogTemporalMosaic {
                 let changed = self.slots.defer_retry(&slot_key, open_seq);
                 (changed, Vec::new())
             }
-            Err(OpenSlotError::Failed(msg)) => {
+            Err(OpenSlotError::NotFound(msg) | OpenSlotError::Failed(msg)) => {
                 let changed = self.slots.complete_err(&slot_key, open_seq, msg);
                 (changed, Vec::new())
             }
@@ -1103,10 +1171,9 @@ impl CatalogTemporalMosaic {
 
     pub(in crate::layers) fn active_streams(&self) -> Vec<&LayerStream> {
         let scl_enabled = self.band_math_style.scl_mask_enabled();
-        let active_keys = self.active_planned_key_set();
         let mut out = Vec::new();
-        for (key, slot) in self.slots.ready_iter() {
-            if active_keys.contains(key) {
+        for key in self.unique_planned_keys() {
+            if let Some(slot) = self.slots.get_ready(key) {
                 slot.content.push_active_streams(scl_enabled, &mut out);
             }
         }
@@ -1115,11 +1182,9 @@ impl CatalogTemporalMosaic {
 
     pub(in crate::layers) fn active_stream_count(&self) -> usize {
         let scl_enabled = self.band_math_style.scl_mask_enabled();
-        let active_keys = self.active_planned_key_set();
-        self.slots
-            .ready_iter()
-            .filter(|(k, _)| active_keys.contains(*k))
-            .map(|(_, s)| s.content.active_stream_count(scl_enabled))
+        self.unique_planned_keys()
+            .filter_map(|key| self.slots.get_ready(key))
+            .map(|slot| slot.content.active_stream_count(scl_enabled))
             .sum()
     }
 
@@ -1138,12 +1203,7 @@ impl CatalogTemporalMosaic {
     pub(in crate::layers) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
         let mut matched = false;
         for slot in self.slots.ready_values_mut() {
-            slot.content.for_each_asset_mut(|asset| {
-                if asset.stream().stream_key() == stream {
-                    asset.observe_stream_tile_bytes(stream, bytes);
-                    matched = true;
-                }
-            });
+            matched |= slot.content.observe_stream_tile_bytes(stream, bytes);
         }
         if matched && bytes > self.observed_tile_bytes {
             self.observed_tile_bytes = bytes;
@@ -1273,6 +1333,34 @@ impl CatalogTemporalMosaic {
         self.in_flight_hydrate_ids.clear();
     }
 
+    pub(in crate::layers) fn frame_snapshot(&self) -> CatalogMosaicFrameSnapshot {
+        let (too_coarse, visible_mgrs_count) = match &self.last_decision {
+            CatalogCascadeDecision::TooCoarse {
+                visible_mgrs_count, ..
+            } => (true, *visible_mgrs_count),
+            CatalogCascadeDecision::Stream { visible_mgrs, .. } => (false, visible_mgrs.len()),
+        };
+        let has_scl = self
+            .ready_epoch_b_iter()
+            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { scl: Some(_), .. }));
+        CatalogMosaicFrameSnapshot {
+            too_coarse,
+            active_stream_kind: self.active_stream_kind,
+            visible_mgrs_count,
+            visible_open_scenes: self.visible_open_scenes(),
+            loading_scenes: self.slots.in_flight_count(),
+            discovering_pages: self.in_flight_discover.len(),
+            hydrating_items: self.in_flight_hydrate_ids.len(),
+            failed_scenes: self.slots.failed_count(),
+            active_stream_count: self.active_stream_count(),
+            has_scl,
+            source_pixel_size_m_bits: self
+                .source_pixel_size_m()
+                .map(|(x, y)| (x.to_bits(), y.to_bits())),
+            has_last_error: self.last_error.is_some(),
+        }
+    }
+
     pub(in crate::layers) fn to_summary(&self) -> CatalogMosaicSummary {
         let (too_coarse, required_mpp, visible_mgrs_count, max_tiles) = match &self.last_decision {
             CatalogCascadeDecision::TooCoarse {
@@ -1295,11 +1383,7 @@ impl CatalogTemporalMosaic {
                 (false, req_mpp, visible_mgrs.len(), max_t)
             }
         };
-        let active_keys = self.active_planned_key_set();
-        let visible_open_scenes = active_keys
-            .iter()
-            .filter(|k| self.slots.is_ready(k))
-            .count();
+        let visible_open_scenes = self.visible_open_scenes();
         let loading_scenes = self.slots.in_flight_count();
         let failed_scenes = self.slots.failed_count();
         let (date_a, date_b) = self.target_dates();
@@ -1328,8 +1412,8 @@ impl CatalogTemporalMosaic {
             band_math,
             diff_colormap: self.diff_style.colormap,
             diff_invert_colormap: self.diff_style.invert_colormap,
-            diff_stretch_min: self.diff_style.stretch_min as f32,
-            diff_stretch_max: self.diff_style.stretch_max as f32,
+            diff_stretch_min: self.diff_style.stretch_min,
+            diff_stretch_max: self.diff_style.stretch_max,
             last_error: self.last_error.clone(),
         }
     }

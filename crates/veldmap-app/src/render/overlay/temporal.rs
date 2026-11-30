@@ -2,13 +2,10 @@
 //! uniform preparation and scratch-target pass recording (non-overlapping Epoch A
 //! scalar reduce and multi-scene `Rgba8UnormSrgb` scratch bake).
 
-use veldmap_core::tile::PixelFormat;
-
 use crate::clamp_unit_ratio;
 use crate::colormap::ColormapId;
 
 use super::super::palette_cache::PaletteCache;
-use super::super::scratch::QUIET_NAN_BITS;
 use super::super::snapshot::{
     DrawBandEpoch, DrawDisplayEpoch, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
     DrawTemporalDiffLayer, WarpPatchSet, active_rgb_cross_fade_patch_sets,
@@ -18,14 +15,15 @@ use super::super::uniforms::{
 };
 use super::band_math::{
     CompositeUniformSpec, PreparedBandMathScene, bake_band_scenes_to_rgba_slot,
-    push_composite_uniform, push_visible_band_scenes,
+    push_composite_uniform, push_scene_bake_uniforms, push_scenes_composite_or_bake_uniforms,
+    push_visible_band_scenes, record_single_or_bake_rgba0_scenes,
 };
+use super::dem_mosaic::record_display_scratch_slot;
 use super::direct::push_display_patch_uniforms;
 use super::mesh::OverlayMeshPool;
 use super::scratch_epoch::{
     BandMathPassCtx, BandMathUniformCtx, PreparedBandEpoch, begin_color_only_pass,
-    clear_float_scratch_to_nan, color_clear_attachment, color_load_attachment,
-    record_band_epoch_scratch, record_scratch_single_patches,
+    clear_float_scratch_to_nan, color_load_attachment, record_band_epoch_scratch,
 };
 
 /// Prepared dynamic uniform offsets, per-scene scissor, and per-scene
@@ -86,7 +84,7 @@ pub(super) fn push_temporal_diff_uniforms(
         layer_id,
         opacity,
         diff.is_ready(),
-        diff.active_warp_patch_sets(false, false),
+        diff.active_warp_patch_sets(),
     ) else {
         return PreparedTemporalDiff {
             scissor: None,
@@ -114,7 +112,7 @@ pub(super) fn push_temporal_diff_uniforms(
             mode: mode.as_u32(),
             scl_mask_enabled: u32::from(scene.prepared.has_active_mask),
             scl_mask_bits: diff.scl_mask_bits,
-            nan_bits: QUIET_NAN_BITS,
+            _pad0: 0,
         });
         epoch_a.push(PreparedReduceScene {
             scene_idx: scene.scene_idx,
@@ -144,51 +142,17 @@ pub(super) fn push_temporal_diff_uniforms(
         };
     }
 
-    if epoch_b.len() == 1 {
-        let has_active_mask_b = epoch_b[0].prepared.has_active_mask;
-        let composite_offset = push_composite_uniform(
-            arena,
-            CompositeUniformSpec {
-                stretch_min: diff.stretch_min,
-                stretch_max: diff.stretch_max,
-                invert_colormap: diff.invert_colormap,
-                has_active_mask: has_active_mask_b,
-                scl_mask_bits: diff.scl_mask_bits,
-                diff_slot: n as u32,
-                ..CompositeUniformSpec::new(mode, opacity)
-            },
-        );
-        return PreparedTemporalDiff {
-            scissor: Some(layer_scissor),
-            epoch_a,
-            epoch_b,
-            composite_offset: Some(composite_offset),
-            use_rgba_scratch: false,
-            colormap: diff.colormap,
-        };
-    }
-
-    // Multi-scene Epoch B: bake each scene back-to-front into `rgba_views[0]`
-    // with per-scene `has_active_mask` and `opacity = 1.0`, then composite once
-    // via `Rgba0Passthrough` with outer layer `opacity`.
-    for scene_b in &mut epoch_b {
-        let bake_offset = push_composite_uniform(
-            arena,
-            CompositeUniformSpec {
-                stretch_min: diff.stretch_min,
-                stretch_max: diff.stretch_max,
-                invert_colormap: diff.invert_colormap,
-                has_active_mask: scene_b.prepared.has_active_mask,
-                scl_mask_bits: diff.scl_mask_bits,
-                diff_slot: n as u32,
-                ..CompositeUniformSpec::new(mode, 1.0)
-            },
-        );
-        scene_b.bake_composite_offset = Some(bake_offset);
-    }
-    let composite_offset = push_composite_uniform(
+    let (composite_offset, use_rgba_scratch) = push_scenes_composite_or_bake_uniforms(
         arena,
-        CompositeUniformSpec::new(CompositeShaderMode::Rgba0Passthrough, opacity),
+        &mut epoch_b,
+        CompositeUniformSpec {
+            stretch_min: diff.stretch_min,
+            stretch_max: diff.stretch_max,
+            invert_colormap: diff.invert_colormap,
+            scl_mask_bits: diff.scl_mask_bits,
+            diff_slot: n as u32,
+            ..CompositeUniformSpec::new(mode, opacity)
+        },
     );
 
     PreparedTemporalDiff {
@@ -196,7 +160,7 @@ pub(super) fn push_temporal_diff_uniforms(
         epoch_a,
         epoch_b,
         composite_offset: Some(composite_offset),
-        use_rgba_scratch: true,
+        use_rgba_scratch,
         colormap: diff.colormap,
     }
 }
@@ -220,6 +184,13 @@ fn push_band_math_rgb_cross_fade_uniforms(
     scissor: [u32; 4],
     inputs: RgbCrossFadeUniformInputs<'_>,
 ) -> PreparedTemporalCrossFade {
+    let rgb_bake_spec = CompositeUniformSpec {
+        rgb_min: inputs.rgb_min,
+        rgb_max: inputs.rgb_max,
+        rgb_gamma: inputs.rgb_gamma,
+        scl_mask_bits: inputs.scl_mask_bits,
+        ..CompositeUniformSpec::new(CompositeShaderMode::RgbComposite, 1.0)
+    };
     let mut prep_a = push_visible_band_scenes(
         ctx,
         arena,
@@ -229,20 +200,7 @@ fn push_band_math_rgb_cross_fade_uniforms(
         inputs.scl_mask_enabled,
         inputs.use_mrt.0,
     );
-    for scene_a in &mut prep_a {
-        let bake_offset = push_composite_uniform(
-            arena,
-            CompositeUniformSpec {
-                rgb_min: inputs.rgb_min,
-                rgb_max: inputs.rgb_max,
-                rgb_gamma: inputs.rgb_gamma,
-                has_active_mask: scene_a.prepared.has_active_mask,
-                scl_mask_bits: inputs.scl_mask_bits,
-                ..CompositeUniformSpec::new(CompositeShaderMode::RgbComposite, 1.0)
-            },
-        );
-        scene_a.bake_composite_offset = Some(bake_offset);
-    }
+    push_scene_bake_uniforms(arena, &mut prep_a, rgb_bake_spec);
 
     let mut prep_b = push_visible_band_scenes(
         ctx,
@@ -255,20 +213,7 @@ fn push_band_math_rgb_cross_fade_uniforms(
     );
     let bake_b_to_rgba1 = prep_b.len() > 1;
     let composite_offset = if bake_b_to_rgba1 {
-        for scene_b in &mut prep_b {
-            let bake_offset = push_composite_uniform(
-                arena,
-                CompositeUniformSpec {
-                    rgb_min: inputs.rgb_min,
-                    rgb_max: inputs.rgb_max,
-                    rgb_gamma: inputs.rgb_gamma,
-                    has_active_mask: scene_b.prepared.has_active_mask,
-                    scl_mask_bits: inputs.scl_mask_bits,
-                    ..CompositeUniformSpec::new(CompositeShaderMode::RgbComposite, 1.0)
-                },
-            );
-            scene_b.bake_composite_offset = Some(bake_offset);
-        }
+        push_scene_bake_uniforms(arena, &mut prep_b, rgb_bake_spec);
         push_composite_uniform(
             arena,
             CompositeUniformSpec {
@@ -365,7 +310,7 @@ pub(super) fn push_temporal_cross_fade_uniforms(
                 layer_id,
                 opacity,
                 ready,
-                active_rgb_cross_fade_patch_sets(epoch_a, epoch_b, *scl_mask_enabled, false, false),
+                active_rgb_cross_fade_patch_sets(epoch_a, epoch_b, *scl_mask_enabled),
             )
         }
         DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
@@ -503,40 +448,20 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
         pass.draw(0..3, 0..1);
     }
 
-    // 3. Rasterize Epoch B (leaving `scratch[N]` intact).
-    if !prepared.use_rgba_scratch {
-        let scene_b = &prepared.epoch_b[0];
-        let Some(epoch_b) = diff
-            .epoch_b
-            .get(scene_b.scene_idx)
-            .filter(|e| e.has_bands(n))
-        else {
-            return false;
-        };
-        // Use union scissor `S_AB` on single-scene Epoch B so pixels in
-        // `S_A \ S_B` are quiet-NaN initialized before fullscreen composite.
-        return record_band_epoch_scratch(
-            meshes,
-            encoder,
-            layer_scissor,
-            &epoch_b.bands[..n],
-            epoch_b.scl.as_ref(),
-            &scene_b.prepared,
-            ctx,
-        );
-    }
-
-    let palette_bg = palettes
-        .colormap_bind_group(diff.colormap)
-        .unwrap_or_else(|| palettes.dummy_bind_group());
-    bake_band_scenes_to_rgba_slot(
+    // 3. Rasterize Epoch B (leaving `scratch[N]` intact). Single-scene Epoch B
+    //    uses union scissor `S_AB` so pixels in `S_A \ S_B` are quiet-NaN
+    //    initialized before fullscreen composite; multi-scene Epoch B bakes
+    //    into `rgba_views[0]`.
+    record_single_or_bake_rgba0_scenes(
         meshes,
-        palette_bg,
+        palettes,
         encoder,
-        0,
+        layer_scissor,
         &diff.epoch_b,
         n,
         &prepared.epoch_b,
+        prepared.use_rgba_scratch,
+        diff.colormap,
         "temporal-diff multi-scene Epoch B rgba0 bake pass",
         ctx,
     )
@@ -630,43 +555,25 @@ fn record_direct_display_cross_fade_scratch<'a>(
     epochs: [DisplayCrossFadeHalf<'a>; 2],
     ctx: &BandMathPassCtx<'a>,
 ) -> bool {
-    let rgba_views = ctx.scratch.rgba_views();
-    if rgba_views.len() < 2 {
+    if ctx.scratch.rgba_views().len() < 2 {
         return false;
     }
-    let [sx, sy, sw, sh] = scissor;
+    const LABELS: [&str; 2] = [
+        "temporal-crossfade Direct Display Epoch A scratch",
+        "temporal-crossfade Direct Display Epoch B scratch",
+    ];
     for (slot_idx, (scenes, scene_offsets)) in epochs.into_iter().enumerate() {
-        let attachments = [color_clear_attachment(
-            &rgba_views[slot_idx],
-            wgpu::Color::TRANSPARENT,
-        )];
-        let mut pass = begin_color_only_pass(
+        if !record_display_scratch_slot(
+            meshes,
             encoder,
-            if slot_idx == 0 {
-                "temporal-crossfade Direct Display Epoch A scratch"
-            } else {
-                "temporal-crossfade Direct Display Epoch B scratch"
-            },
-            &attachments,
-        );
-        if scenes.iter().any(|s| !s.is_empty()) {
-            pass.set_scissor_rect(sx, sy, sw, sh);
-            pass.set_pipeline(&ctx.pipelines.display_scratch);
-            pass.set_bind_group(0, ctx.camera_bg, &[]);
-            for (scene, offsets) in scenes.iter().zip(scene_offsets.iter()) {
-                if scene.is_empty() {
-                    continue;
-                }
-                record_scratch_single_patches(
-                    meshes,
-                    &mut pass,
-                    &scene.patches,
-                    offsets,
-                    ctx.arena,
-                    UniformSlot::Overlay,
-                    |t| ctx.bind_groups.get(t, PixelFormat::Rgba8UnormSrgb),
-                );
-            }
+            slot_idx,
+            scissor,
+            scenes,
+            scene_offsets,
+            LABELS[slot_idx],
+            ctx,
+        ) {
+            return false;
         }
     }
     true

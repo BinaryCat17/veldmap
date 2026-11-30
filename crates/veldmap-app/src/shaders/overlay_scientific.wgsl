@@ -72,12 +72,10 @@ fn fs_scientific(in: VsOut) -> @location(0) vec4<f32> {
         mapped = log2(safe_pos) * 3.010299956639812;
     }
 
-    var t = clamp((mapped - tile.stretch_min) * tile.stretch_inv_range, 0.0, 1.0);
-    if tile.invert_colormap != 0u {
-        t = 1.0 - t;
-    }
-
-    let lut_color = sample_palette_lut(t);
+    let lut_color = sample_palette_lut_inverted(
+        (mapped - tile.stretch_min) * tile.stretch_inv_range,
+        tile.invert_colormap,
+    );
 
     let alpha = lut_color.a * tile.opacity;
     if alpha <= 0.001 {

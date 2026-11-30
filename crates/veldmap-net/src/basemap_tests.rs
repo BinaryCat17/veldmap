@@ -241,6 +241,13 @@ fn iso_date_validation_accepts_valid_and_rejects_malformed() {
     assert!(!is_valid_gibs_date("2024-02-31"));
     assert!(!is_valid_gibs_date("2024-13-01"));
     assert!(!is_valid_gibs_date("not-a-date"));
+    assert!(!is_valid_gibs_date("1999-12-31"));
+    assert!(is_valid_gibs_date("2000-01-01"));
+    assert!(is_valid_gibs_date("2100-12-31"));
+    assert!(!is_valid_gibs_date("2101-01-01"));
+    assert!(!is_valid_gibs_date(" 2024-07-01"));
+    assert!(!is_valid_gibs_date("2024-07-01 "));
+    assert!(!is_valid_gibs_date("2024-07-01T00:00:00Z"));
     assert!(matches!(
         LiveBasemapSpec::nasa_gibs_viirs("bad-date"),
         Err(NetError::InvalidDate(_))

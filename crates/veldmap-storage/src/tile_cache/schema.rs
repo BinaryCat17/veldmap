@@ -1,88 +1,49 @@
-//! SQLite WAL schema initialization, pragmas, schema-version upgrades, sidecar
-//! path utilities, and corrupt-file recovery for [`super::TileDiskCache`].
+//! SQLite WAL schema initialization, pragmas, schema-version upgrades, and
+//! corrupt-file recovery for [`crate::TileDiskCache`].
 
 use std::path::Path;
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use crate::paths::append_path_suffix;
+use crate::sqlite_util::{self, SQLITE_BUSY_TIMEOUT_MS, SqlitePragmaConfig};
+
+pub(super) use crate::sqlite_util::is_corrupt_sqlite_error;
 
 /// Current SQLite schema version (`PRAGMA user_version`).
 ///
 /// Version 2 vertically partitions `tile_meta` and `tile_blobs`, sets
 /// `page_size = 16384`, adds `(band, format, gutter, decode_rev, encoding)`
 /// columns, and tracks O(1) `tile_count` in `cache_meta`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i32 = 2;
 
 /// SQLite page size (`16 KiB`) reducing overflow-chain fragmentation for
 /// 256 KiB–1 MiB tile payloads.
-const SQLITE_PAGE_SIZE: i64 = 16_384;
+const SQLITE_PAGE_SIZE: u32 = 16_384;
 
-/// SQLite busy timeout in milliseconds (`5 s`) applied immediately on open so
-/// multi-process WAL startups never fail prematurely with `SQLITE_BUSY`.
-const SQLITE_BUSY_TIMEOUT_MS: i64 = 5000;
+/// Prepared statement cache capacity for tile-cache connections.
+const STMT_CACHE_CAPACITY: usize = 32;
 
-pub(super) fn is_corrupt_sqlite_error(err: &rusqlite::Error) -> bool {
-    matches!(
-        err.sqlite_error_code(),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-    )
-}
-
-pub(super) fn remove_sqlite_files(path: &Path) {
-    for candidate in [
-        path.to_path_buf(),
-        append_path_suffix(path, "-wal"),
-        append_path_suffix(path, "-shm"),
-    ] {
-        if let Err(err) = std::fs::remove_file(&candidate)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                path = %candidate.display(),
-                error = %err,
-                "Failed to remove ephemeral SQLite cache file"
-            );
-        }
-    }
-}
+/// Diagnostic cache label used in shared SQLite lifecycle logs.
+const CACHE_LABEL: &str = "tile";
 
 pub(super) fn open_read_only_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
-    conn.set_prepared_statement_cache_capacity(32);
-    conn.pragma_update(None, "busy_timeout", SQLITE_BUSY_TIMEOUT_MS)?;
+    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
+    conn.pragma_update(None, "busy_timeout", SQLITE_BUSY_TIMEOUT_MS as i64)?;
     Ok(conn)
-}
-
-fn open_writer_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open(path)?;
-    conn.set_prepared_statement_cache_capacity(32);
-    // Configure `busy_timeout` BEFORE probing PRAGMAs so multi-process WAL
-    // startup contention waits cleanly instead of failing immediately with
-    // `SQLITE_BUSY`.
-    conn.pragma_update(None, "busy_timeout", SQLITE_BUSY_TIMEOUT_MS)?;
-    Ok(conn)
-}
-
-fn query_page_count_and_version(conn: &Connection) -> Result<(i64, i64), rusqlite::Error> {
-    let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
-    let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    Ok((page_count, user_version))
 }
 
 fn init_connection(conn: &Connection, is_empty: bool) -> Result<i64, rusqlite::Error> {
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-
-    if is_empty {
-        // `page_size` and `auto_vacuum` must be configured before entering WAL
-        // mode or creating any tables on a brand-new database.
-        conn.pragma_update(None, "page_size", SQLITE_PAGE_SIZE)?;
-        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-    }
-
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    sqlite_util::apply_pragmas(
+        conn,
+        is_empty,
+        SqlitePragmaConfig {
+            page_size: SQLITE_PAGE_SIZE,
+            foreign_keys: true,
+            enable_wal: true,
+        },
+    )?;
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS tile_meta (
@@ -143,26 +104,26 @@ fn init_connection(conn: &Connection, is_empty: bool) -> Result<i64, rusqlite::E
 }
 
 pub(super) fn recreate_file_db(path: &Path) -> Result<(Connection, i64), rusqlite::Error> {
-    remove_sqlite_files(path);
-    let fresh = open_writer_connection(path)?;
-    let max_ts = init_connection(&fresh, true)?;
+    let mut max_ts = 0;
+    let fresh = sqlite_util::recreate_file_db(path, STMT_CACHE_CAPACITY, CACHE_LABEL, |conn| {
+        max_ts = init_connection(conn, true)?;
+        Ok(())
+    })?;
     Ok((fresh, max_ts))
 }
 
 pub(super) fn open_and_init_file_db(path: &Path) -> Result<(Connection, i64), rusqlite::Error> {
-    let conn = open_writer_connection(path)?;
-    let (page_count, user_version) = query_page_count_and_version(&conn)?;
-    if page_count > 0 && user_version != SCHEMA_VERSION {
-        tracing::info!(
-            path = %path.display(),
-            old_version = user_version,
-            new_version = SCHEMA_VERSION,
-            "Upgrading ephemeral SQLite tile cache schema; recreating clean cache"
-        );
-        drop(conn);
-        return recreate_file_db(path);
-    }
-    let max_ts = init_connection(&conn, page_count == 0)?;
+    let mut max_ts = 0;
+    let conn = sqlite_util::open_and_init_file_db(
+        path,
+        SCHEMA_VERSION,
+        STMT_CACHE_CAPACITY,
+        CACHE_LABEL,
+        |conn, is_empty| {
+            max_ts = init_connection(conn, is_empty)?;
+            Ok(())
+        },
+    )?;
     Ok((conn, max_ts))
 }
 
@@ -197,10 +158,10 @@ mod tests {
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
             .expect("auto_vacuum");
 
-        assert_eq!(page_size, SQLITE_PAGE_SIZE);
+        assert_eq!(page_size, i64::from(SQLITE_PAGE_SIZE));
         assert_eq!(foreign_keys, 1);
-        assert_eq!(user_version, SCHEMA_VERSION);
-        assert_eq!(busy_timeout, SQLITE_BUSY_TIMEOUT_MS);
+        assert_eq!(user_version, i64::from(SCHEMA_VERSION));
+        assert_eq!(busy_timeout, SQLITE_BUSY_TIMEOUT_MS as i64);
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
         assert_eq!(auto_vacuum, 2);
     }
@@ -234,7 +195,7 @@ mod tests {
         let user_version: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .expect("upgraded user_version");
-        assert_eq!(page_size, SQLITE_PAGE_SIZE);
-        assert_eq!(user_version, SCHEMA_VERSION);
+        assert_eq!(page_size, i64::from(SQLITE_PAGE_SIZE));
+        assert_eq!(user_version, i64::from(SCHEMA_VERSION));
     }
 }

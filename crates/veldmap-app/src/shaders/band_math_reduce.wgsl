@@ -12,7 +12,7 @@ struct BandMathReduceUniform {
     mode: u32,
     scl_mask_enabled: u32,
     scl_mask_bits: u32,
-    nan_bits: u32,
+    _pad0: u32,
 };
 
 @group(0) @binding(0) var band0_tex: texture_2d<f32>;

@@ -97,7 +97,7 @@ where
                         self.emit(Err(err));
                         return;
                     }
-                    Err(OpenSlotError::Failed(err)) => {
+                    Err(OpenSlotError::NotFound(err) | OpenSlotError::Failed(err)) => {
                         tracing::warn!(
                             context = %self.context_label,
                             error = %err,
@@ -275,21 +275,26 @@ mod tests {
 
     #[test]
     fn optional_scl_terminal_failure_does_not_cancel_required_bands() {
-        let cancel = CancelToken::new();
-        let result: Arc<Mutex<Option<BandSetOutcome>>> = Arc::new(Mutex::new(None));
-        let res_slot = Arc::clone(&result);
-        let mut collector = BandSetCollector::new(
-            "test-band-set".to_owned(),
-            2,
-            true,
-            cancel.clone(),
-            move |outcome| {
-                *lock_unpoisoned(&res_slot) = Some(outcome);
-            },
-        );
+        for err in [
+            OpenSlotError::Failed("500 upstream error".to_owned()),
+            OpenSlotError::NotFound("404 missing".to_owned()),
+        ] {
+            let cancel = CancelToken::new();
+            let result: Arc<Mutex<Option<BandSetOutcome>>> = Arc::new(Mutex::new(None));
+            let res_slot = Arc::clone(&result);
+            let mut collector = BandSetCollector::new(
+                "test-band-set".to_owned(),
+                2,
+                true,
+                cancel.clone(),
+                move |outcome| {
+                    *lock_unpoisoned(&res_slot) = Some(outcome);
+                },
+            );
 
-        collector.on_slot_done(None, Err(OpenSlotError::Failed("404 missing".to_owned())));
-        assert!(!cancel.is_cancelled());
-        assert!(lock_unpoisoned(&result).is_none());
+            collector.on_slot_done(None, Err(err));
+            assert!(!cancel.is_cancelled());
+            assert!(lock_unpoisoned(&result).is_none());
+        }
     }
 }

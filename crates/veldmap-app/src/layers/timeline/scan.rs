@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use veldmap_core::clock::UtcDate;
 use veldmap_core::sync::CancelToken;
 use veldmap_raster::read_tiff_datetime;
 use veldmap_storage::LocalFileSource;
@@ -26,18 +27,11 @@ pub(crate) struct ScannedTimelineFile {
 }
 
 fn is_valid_ymd(year: u32, month: u32, day: u32) -> bool {
-    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let (Ok(y), Ok(m), Ok(d)) = (i32::try_from(year), u8::try_from(month), u8::try_from(day))
+    else {
         return false;
-    }
-    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return false,
     };
-    day <= max_day
+    UtcDate::new(y, m, d).is_some()
 }
 
 fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {

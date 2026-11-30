@@ -327,14 +327,15 @@ pub(crate) fn visible_mgrs_tiles_for_camera(
     let aspect = f64::from(width_px) / f64::from(height_px);
     let mut candidates: HashSet<String> = HashSet::new();
 
-    // Probe a 7×7 screen grid (covers corners, edges, and interior) and also
-    // check slight ±0.45° offsets around each hit so narrow MGRS tile slivers
-    // near viewport boundaries are never missed.
+    // Probe a 7×7 screen grid in normalized [0, 1]^2 viewport coordinates
+    // (covers corners, edges, and interior) and check slight +/-0.25 deg
+    // offsets around each hit so narrow MGRS tile slivers near viewport
+    // boundaries are never missed.
     const GRID: usize = 7;
     for iy in 0..GRID {
-        let ny = 1.0 - 2.0 * (iy as f64 / (GRID - 1) as f64);
+        let ny = iy as f64 / (GRID - 1) as f64;
         for ix in 0..GRID {
-            let nx = -1.0 + 2.0 * (ix as f64 / (GRID - 1) as f64);
+            let nx = ix as f64 / (GRID - 1) as f64;
             let Some((lat, lon)) = camera.probe(nx, ny, aspect) else {
                 continue;
             };
@@ -342,8 +343,7 @@ pub(crate) fn visible_mgrs_tiles_for_camera(
                 candidates.insert(code);
             }
             for (dlat, dlon) in [(-0.25, 0.0), (0.25, 0.0), (0.0, -0.25), (0.0, 0.25)] {
-                if let Some(code) = wgs84_to_mgrs_tile((lat + dlat).clamp(-80.0, 84.0), lon + dlon)
-                {
+                if let Some(code) = wgs84_to_mgrs_tile(lat + dlat, lon + dlon) {
                     candidates.insert(code);
                 }
             }
@@ -506,7 +506,9 @@ pub(crate) enum CatalogSceneOpenSpec {
     },
 }
 
-fn external_bands_from_stac_asset(asset: &StacAsset) -> Vec<ExternalBandMeta> {
+/// Project STAC `raster:bands` metadata from `asset` into [`ExternalBandMeta`]
+/// records for COG decoding and physical scale/offset calibration.
+pub(crate) fn external_bands_from_stac_asset(asset: &StacAsset) -> Vec<ExternalBandMeta> {
     asset
         .raster_bands
         .iter()

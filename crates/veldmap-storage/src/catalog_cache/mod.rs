@@ -10,16 +10,14 @@ mod schema;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 
 use crate::StorageError;
+use crate::sqlite_util::{advance_monotonic_ms, is_corrupt_sqlite_error};
 
-use self::schema::{
-    init_connection, is_corrupt_sqlite_error, open_and_init_file_db, recreate_file_db,
-};
+use self::schema::{init_connection, open_and_init_file_db, recreate_file_db};
 
 /// Default byte budget for `catalog.sqlite3` (`32 MiB`).
 pub const DEFAULT_CATALOG_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -61,15 +59,7 @@ impl CatalogDbState {
     }
 
     fn next_ts_ms(&mut self) -> i64 {
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        let next = if wall > self.last_ts_ms {
-            wall
-        } else {
-            self.last_ts_ms.saturating_add(1)
-        };
+        let next = advance_monotonic_ms(self.last_ts_ms);
         self.last_ts_ms = next;
         next
     }

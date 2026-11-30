@@ -73,23 +73,14 @@ impl OverlayManager {
             if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
                 && let Some(dm) = mosaic.as_static_grid_mut()
             {
-                let prev_summary = dm.to_summary();
-                let prev_active_streams = dm.active_stream_count();
+                let prev_snapshot = dm.sync_snapshot();
                 deactivated_streams = dm.take_deactivated_streams();
                 if !offline {
                     to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
                         alloc_seq(&mut self.next_async_open_seq)
                     });
                 }
-                let after_summary = dm.to_summary();
-                state_changed = prev_active_streams != dm.active_stream_count()
-                    || prev_summary.open_geocells != after_summary.open_geocells
-                    || prev_summary.loading_geocells != after_summary.loading_geocells
-                    || prev_summary.ocean_geocells_cached != after_summary.ocean_geocells_cached
-                    || prev_summary.failed_geocells != after_summary.failed_geocells
-                    || prev_summary.last_error != after_summary.last_error
-                    || prev_summary.visible_geocells != after_summary.visible_geocells
-                    || prev_summary.too_coarse != after_summary.too_coarse;
+                state_changed = prev_snapshot != dm.sync_snapshot();
             }
         }
 

@@ -948,6 +948,14 @@ impl SceneState {
         changed
     }
 
+    /// Reset intra-layer `EpochSwipe` back to `Single` on `id` only if that
+    /// layer is currently in `EpochSwipe` mode, leaving `ScalarDiff` and
+    /// `CrossFade` untouched.
+    pub(crate) fn exit_epoch_swipe_if_active(&mut self, id: LayerId) -> bool {
+        let mutation = self.overlays.exit_epoch_swipe_if_active(id);
+        self.apply_overlay_mutation(mutation)
+    }
+
     pub(crate) fn override_overlay_crs(
         &mut self,
         id: LayerId,

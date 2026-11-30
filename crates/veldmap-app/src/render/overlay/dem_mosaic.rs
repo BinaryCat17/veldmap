@@ -1,18 +1,22 @@
-//! Multi-geocell analytical DEM mosaic (`DrawDemMosaicLayer`) uniform
-//! preparation and `Rgba8UnormSrgb` (`blend: None`) scratch-pass recording.
+//! Multi-scene `DisplayMosaic` (`DrawDisplayMosaicLayer`) and multi-geocell
+//! analytical `DemMosaic` (`DrawDemMosaicLayer`) uniform preparation and
+//! `Rgba8UnormSrgb` (`blend: None`) scratch-pass recording.
 //!
-//! Rasterizing every visible `1°×1°` geocell into `rgba_scratch[0]` with
-//! `blend: None` (`opacity = 1.0`) preserves natural `PixelIsPoint` `±0.5 px`
-//! overlap across adjacent geocells (preventing cracks at COP-DEM's
-//! `±50°/60°/70°/75°/80°/85°` latitude-band T-junctions) while guaranteeing
-//! zero double-darkening when composited fullscreen once onto the globe.
+//! - `DisplayMosaic`: rasterizes overlapping `Rgba8UnormSrgb` scenes back-to-front
+//!   into `rgba_scratch[0]` (`blend: None`, `opacity = 1.0`) and composites once
+//!   via `Rgba0Passthrough` so overlapping tiles never double-blend at `opacity < 1.0`.
+//! - `DemMosaic`: rasterizes every visible `1 deg x 1 deg` geocell into
+//!   `rgba_scratch[0]` with `blend: None` (`opacity = 1.0`), preserving natural
+//!   `PixelIsPoint` `+/-0.5 px` overlap across adjacent geocells (preventing
+//!   cracks at COP-DEM latitude-band T-junctions) while guaranteeing zero
+//!   double-darkening when composited fullscreen once onto the globe.
 
 use veldmap_core::tile::PixelFormat;
 
 use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::super::palette_cache::PaletteCache;
-use super::super::snapshot::{DrawDemMosaicLayer, DrawDisplayMosaicLayer};
+use super::super::snapshot::{DrawDemMosaicLayer, DrawDisplayEpoch, DrawDisplayMosaicLayer};
 use super::super::uniforms::{CompositeShaderMode, DynamicUniformArena, UniformSlot};
 use super::band_math::{CompositeUniformSpec, push_composite_uniform};
 use super::direct::{
@@ -41,16 +45,13 @@ pub(super) fn push_display_mosaic_uniforms(
     dm: &DrawDisplayMosaicLayer,
     opacity: f32,
 ) -> PreparedDisplayMosaic {
-    let scissor = match clip_override {
-        Some(clip) => ctx.resolve_scissor_with_clip(
-            Some(clip),
-            opacity,
-            dm.has_patches(),
-            dm.warp_patch_sets(),
-        ),
-        None => ctx.resolve_scissor(layer_id, opacity, dm.has_patches(), dm.warp_patch_sets()),
-    };
-    let Some(scissor) = scissor else {
+    let Some(scissor) = ctx.resolve_scissor_or_clip(
+        layer_id,
+        clip_override,
+        opacity,
+        dm.has_patches(),
+        dm.warp_patch_sets(),
+    ) else {
         return PreparedDisplayMosaic {
             scissor: None,
             scene_offsets: Vec::new(),
@@ -79,6 +80,59 @@ pub(super) fn push_display_mosaic_uniforms(
     }
 }
 
+/// Clear `rgba_views[slot_idx]` to transparent and rasterize all non-empty
+/// display `scenes` back-to-front using `display_scratch` (`blend: None`),
+/// clipped to `scissor`.
+///
+/// Always opens the `LoadOp::Clear(wgpu::Color::TRANSPARENT)` pass even when
+/// `scenes` has no patches (required for `DirectDisplay` cross-fade when one
+/// epoch is empty), guarding only scissor/pipeline binding and patch recording
+/// on non-empty scenes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by DisplayMosaic and DirectDisplay cross-fade scratch passes"
+)]
+pub(super) fn record_display_scratch_slot<'a>(
+    meshes: &'a OverlayMeshPool,
+    encoder: &mut wgpu::CommandEncoder,
+    slot_idx: usize,
+    scissor: [u32; 4],
+    scenes: &'a [DrawDisplayEpoch],
+    scene_offsets: &[Vec<Option<u32>>],
+    pass_label: &'static str,
+    ctx: &BandMathPassCtx<'a>,
+) -> bool {
+    let Some(target_view) = ctx.scratch.rgba_views().get(slot_idx) else {
+        return false;
+    };
+    let [sx, sy, sw, sh] = scissor;
+    let attachments = [color_clear_attachment(
+        target_view,
+        wgpu::Color::TRANSPARENT,
+    )];
+    let mut pass = begin_color_only_pass(encoder, pass_label, &attachments);
+    if scenes.iter().any(|s| !s.is_empty()) {
+        pass.set_scissor_rect(sx, sy, sw, sh);
+        pass.set_pipeline(&ctx.pipelines.display_scratch);
+        pass.set_bind_group(0, ctx.camera_bg, &[]);
+        for (scene, offsets) in scenes.iter().zip(scene_offsets.iter()) {
+            if scene.is_empty() {
+                continue;
+            }
+            record_scratch_single_patches(
+                meshes,
+                &mut pass,
+                &scene.patches,
+                offsets,
+                ctx.arena,
+                UniformSlot::Overlay,
+                |t| ctx.bind_groups.get(t, PixelFormat::Rgba8UnormSrgb),
+            );
+        }
+    }
+    true
+}
+
 /// Rasterize all visible `DisplayMosaic` scenes back-to-front into
 /// `rgba_scratch[0]` using `blend: None` overwrite, clipped to `scissor`.
 pub(super) fn record_display_mosaic_scratch_passes<'a>(
@@ -88,43 +142,19 @@ pub(super) fn record_display_mosaic_scratch_passes<'a>(
     dm: &'a DrawDisplayMosaicLayer,
     ctx: &BandMathPassCtx<'a>,
 ) -> bool {
-    let Some([sx, sy, sw, sh]) = prepared.scissor else {
+    let Some(scissor) = prepared.scissor else {
         return false;
     };
-    let rgba_views = ctx.scratch.rgba_views();
-    if rgba_views.is_empty() {
-        return false;
-    }
-
-    let attachments = [color_clear_attachment(
-        &rgba_views[0],
-        wgpu::Color::TRANSPARENT,
-    )];
-    let mut pass = begin_color_only_pass(
+    record_display_scratch_slot(
+        meshes,
         encoder,
+        0,
+        scissor,
+        &dm.scenes,
+        &prepared.scene_offsets,
         "display-mosaic Rgba8UnormSrgb scratch pass",
-        &attachments,
-    );
-    pass.set_scissor_rect(sx, sy, sw, sh);
-    pass.set_pipeline(&ctx.pipelines.display_scratch);
-    pass.set_bind_group(0, ctx.camera_bg, &[]);
-
-    for (scene, offsets) in dm.scenes.iter().zip(prepared.scene_offsets.iter()) {
-        if scene.is_empty() {
-            continue;
-        }
-        record_scratch_single_patches(
-            meshes,
-            &mut pass,
-            &scene.patches,
-            offsets,
-            ctx.arena,
-            UniformSlot::Overlay,
-            |t| ctx.bind_groups.get(t, PixelFormat::Rgba8UnormSrgb),
-        );
-    }
-
-    true
+        ctx,
+    )
 }
 
 /// Prepared per-geocell dynamic uniform offsets and swipe-intersected scissor
@@ -146,16 +176,13 @@ pub(super) fn push_dem_mosaic_uniforms(
 ) -> PreparedDemMosaic {
     let multiply_blend = dm.relief.mode == ReliefMode::Hillshade
         && dm.relief.blend_mode == ReliefBlendMode::Multiply;
-    let scissor = match clip_override {
-        Some(clip) => ctx.resolve_scissor_with_clip(
-            Some(clip),
-            opacity,
-            dm.has_patches(),
-            dm.warp_patch_sets(),
-        ),
-        None => ctx.resolve_scissor(layer_id, opacity, dm.has_patches(), dm.warp_patch_sets()),
-    };
-    let Some(scissor) = scissor else {
+    let Some(scissor) = ctx.resolve_scissor_or_clip(
+        layer_id,
+        clip_override,
+        opacity,
+        dm.has_patches(),
+        dm.warp_patch_sets(),
+    ) else {
         return PreparedDemMosaic {
             scissor: None,
             geocell_offsets: Vec::new(),

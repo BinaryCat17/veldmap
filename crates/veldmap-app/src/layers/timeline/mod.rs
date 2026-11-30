@@ -554,7 +554,7 @@ impl TimelineLayerData {
 
     pub(super) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
         for content in self.slots.ready_values_mut() {
-            content.for_each_asset_mut(|a| a.observe_stream_tile_bytes(stream, bytes));
+            let _ = content.observe_stream_tile_bytes(stream, bytes);
         }
     }
 }

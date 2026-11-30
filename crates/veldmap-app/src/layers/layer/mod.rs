@@ -41,8 +41,7 @@ pub(super) enum ActiveStreams<'a> {
         bands: std::slice::Iter<'a, RasterAsset>,
         scl: Option<&'a LayerStream>,
     },
-    Timeline(std::vec::IntoIter<&'a LayerStream>),
-    DemMosaic(std::vec::IntoIter<&'a LayerStream>),
+    Many(std::vec::IntoIter<&'a LayerStream>),
 }
 
 impl<'a> Iterator for ActiveStreams<'a> {
@@ -54,7 +53,7 @@ impl<'a> Iterator for ActiveStreams<'a> {
             Self::BandMath { bands, scl } => {
                 bands.next().map(RasterAsset::stream).or_else(|| scl.take())
             }
-            Self::Timeline(iter) | Self::DemMosaic(iter) => iter.next(),
+            Self::Many(iter) => iter.next(),
         }
     }
 }
@@ -500,8 +499,8 @@ impl OverlayLayer {
                     .then(|| bm.scl.as_ref().map(RasterAsset::stream))
                     .flatten(),
             },
-            LayerKind::Timeline(tl) => ActiveStreams::Timeline(tl.active_streams().into_iter()),
-            LayerKind::DynamicMosaic(m) => ActiveStreams::DemMosaic(m.active_streams().into_iter()),
+            LayerKind::Timeline(tl) => ActiveStreams::Many(tl.active_streams().into_iter()),
+            LayerKind::DynamicMosaic(m) => ActiveStreams::Many(m.active_streams().into_iter()),
         }
     }
 
@@ -583,11 +582,11 @@ impl OverlayLayer {
     pub(super) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
         match &mut self.kind {
             LayerKind::SingleRaster { asset, .. } => {
-                asset.observe_stream_tile_bytes(stream, bytes);
+                let _ = asset.observe_stream_tile_bytes(stream, bytes);
             }
             LayerKind::BandMath(bm) => {
                 for a in bm.assets_mut() {
-                    a.observe_stream_tile_bytes(stream, bytes);
+                    let _ = a.observe_stream_tile_bytes(stream, bytes);
                 }
             }
             LayerKind::Timeline(tl) => tl.observe_stream_tile_bytes(stream, bytes),

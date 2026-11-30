@@ -13,17 +13,18 @@ use crate::clamp_opacity;
 use super::super::CrsOverride;
 use super::super::asset::RasterAsset;
 use super::super::manager::{BandMathEdit, DemMosaicEdit, SingleRasterEdit};
-use super::super::mosaic::CatalogMosaicEdit;
+use super::super::mosaic::{CatalogMosaicCompareMode, CatalogMosaicEdit};
 use super::super::scene_content::SceneContent;
 use super::super::style::{LayerStyle, ScientificStyle};
+use super::super::timeline::TimelineCompareMode;
 use super::{LayerKind, OverlayLayer};
 
 impl OverlayLayer {
     /// Return the active single-raster [`RasterAsset`] that should receive
     /// background band statistics (`SingleRaster` or active ready `Single`
-    /// epoch of a `Timeline`). Multi-scene mosaics (`DemMosaic`, upcoming
-    /// `DynamicSceneMosaic`) are explicitly excluded so mosaic child scenes
-    /// never trigger automatic `BandStats` scans.
+    /// epoch of a `Timeline`). Multi-scene mosaics (`DynamicSceneMosaic`) are
+    /// explicitly excluded so mosaic child scenes never trigger automatic
+    /// `BandStats` scans.
     pub(in crate::layers) fn stats_target_asset(&self) -> Option<&RasterAsset> {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => Some(asset),
@@ -66,8 +67,8 @@ impl OverlayLayer {
                 (Some(SceneContent::Single(asset)), Some(style)) => check(asset, style),
                 _ => None,
             },
-            // Multi-scene mosaic layers (`DemMosaic` and upcoming `DynamicSceneMosaic`)
-            // never run automatic `BandStats` scans on child scenes.
+            // Multi-scene mosaic layers (`DynamicSceneMosaic`) never run
+            // automatic `BandStats` scans on child scenes.
             LayerKind::BandMath(_) | LayerKind::DynamicMosaic(_) => None,
         }
     }
@@ -306,6 +307,27 @@ impl OverlayLayer {
             return (false, Vec::new());
         };
         cm.apply_edit(edit)
+    }
+
+    /// Reset intra-layer epoch swipe back to `Single` only if this layer is
+    /// currently in `EpochSwipe` mode, leaving `ScalarDiff` and `CrossFade`
+    /// untouched.
+    pub(in crate::layers) fn exit_epoch_swipe_if_active(&mut self) -> bool {
+        match &mut self.kind {
+            LayerKind::Timeline(tl) => {
+                matches!(tl.compare(), TimelineCompareMode::EpochSwipe { .. })
+                    && tl.set_compare_mode(TimelineCompareMode::Single)
+            }
+            LayerKind::DynamicMosaic(mosaic) => mosaic.as_catalog_mut().is_some_and(|cm| {
+                matches!(cm.compare(), CatalogMosaicCompareMode::EpochSwipe)
+                    && cm
+                        .apply_edit(CatalogMosaicEdit::SetCompareMode(
+                            CatalogMosaicCompareMode::Single,
+                        ))
+                        .0
+            }),
+            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) => false,
+        }
     }
 
     pub(in crate::layers) fn apply_rebound_frame(

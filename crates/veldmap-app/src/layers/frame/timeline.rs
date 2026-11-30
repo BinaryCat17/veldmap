@@ -18,29 +18,8 @@ use super::super::timeline::{
 use super::{
     LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, PreparedLayerPlan,
     build_band_math_draw_layer, build_direct_draw_layer, finish_band_set_epoch,
-    finish_single_asset, prepare_band_set_plan, prepare_single_asset_with_cap,
+    finish_single_asset, prepare_scene_content,
 };
-
-fn prepare_epoch_content(
-    content: &mut SceneContent,
-    scl_enabled: bool,
-    ctx: &PrepareFrameCtx<'_>,
-    cap_override: Option<usize>,
-) -> PreparedEpochPlan {
-    match content {
-        SceneContent::Single(asset) => {
-            PreparedEpochPlan::Single(prepare_single_asset_with_cap(asset, ctx, cap_override))
-        }
-        SceneContent::BandSet { bands, scl } => {
-            let (band_plans, scl_plan) =
-                prepare_band_set_plan(bands, scl.as_deref_mut(), scl_enabled, ctx, cap_override);
-            PreparedEpochPlan::BandMath {
-                bands: band_plans,
-                scl: scl_plan,
-            }
-        }
-    }
-}
 
 pub(super) fn prepare_timeline_layer(
     tl: &mut TimelineLayerData,
@@ -56,18 +35,18 @@ pub(super) fn prepare_timeline_layer(
 
     let active = active_idx.and_then(|idx| {
         let content = tl.epoch_content_mut(idx)?;
-        Some((idx, prepare_epoch_content(content, scl_enabled, ctx, None)))
+        Some((idx, prepare_scene_content(content, scl_enabled, ctx, None)))
     });
     let ref_epoch = ref_idx.and_then(|idx| {
         let content = tl.epoch_content_mut(idx)?;
-        Some((idx, prepare_epoch_content(content, scl_enabled, ctx, None)))
+        Some((idx, prepare_scene_content(content, scl_enabled, ctx, None)))
     });
     let mut prefetch = Vec::with_capacity(2);
     for idx in prefetch_indices.into_iter().flatten() {
         if let Some(content) = tl.epoch_content_mut(idx) {
             prefetch.push((
                 idx,
-                prepare_epoch_content(content, scl_enabled, ctx, Some(TIMELINE_PREFETCH_CAP_TILES)),
+                prepare_scene_content(content, scl_enabled, ctx, Some(TIMELINE_PREFETCH_CAP_TILES)),
             ));
         }
     }

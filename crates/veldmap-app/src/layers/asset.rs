@@ -540,9 +540,12 @@ impl RasterAsset {
         self.stream.observed_tile_bytes().max(1)
     }
 
-    pub(super) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
+    pub(super) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) -> bool {
         if self.stream.stream_key() == stream {
             self.stream.observe_tile_bytes(bytes);
+            true
+        } else {
+            false
         }
     }
 

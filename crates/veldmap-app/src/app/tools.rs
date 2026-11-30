@@ -68,20 +68,7 @@ impl VeldmapApp {
     /// `session.json`.
     fn deactivate_swipe_ui(&mut self) {
         if let Some(layer_id) = self.swipe.intra_layer_id() {
-            let _ = self.scene.edit_overlay(
-                layer_id,
-                crate::layers::OverlayEdit::Timeline(crate::layers::TimelineEdit::SetCompareMode(
-                    crate::layers::TimelineCompareMode::Single,
-                )),
-            );
-            let _ = self.scene.edit_overlay(
-                layer_id,
-                crate::layers::OverlayEdit::CatalogMosaic(
-                    crate::layers::CatalogMosaicEdit::SetCompareMode(
-                        crate::layers::CatalogMosaicCompareMode::Single,
-                    ),
-                ),
-            );
+            let _ = self.scene.exit_epoch_swipe_if_active(layer_id);
         }
         self.swipe.deactivate();
         self.restore_tracker.clear_pending_swipe();

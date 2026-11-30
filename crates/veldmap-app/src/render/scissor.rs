@@ -134,7 +134,7 @@ pub fn compute_band_math_scissor_rect(
     height: u32,
     bm: &DrawBandMathLayer,
 ) -> Option<[u32; 4]> {
-    compute_patch_sets_scissor_rect(camera, width, height, bm.active_warp_patch_sets(false))
+    compute_patch_sets_scissor_rect(camera, width, height, bm.active_warp_patch_sets())
 }
 
 /// Resolve the final swipe-intersected screen-space scissor rectangle for any

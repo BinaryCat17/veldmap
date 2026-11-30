@@ -31,6 +31,8 @@ pub(in crate::layers) enum OpenSlotError {
     Busy,
     /// Aborted because Offline Mode is active.
     Offline,
+    /// Server returned HTTP `404 Not Found` (e.g. absent/open-ocean geocell).
+    NotFound(String),
     /// Terminal or non-backoff failure message.
     Failed(String),
 }
@@ -40,6 +42,7 @@ impl OpenSlotError {
         match self {
             Self::Busy => Self::Busy,
             Self::Offline => Self::Offline,
+            Self::NotFound(msg) => Self::NotFound(format!("{prefix}: {msg}")),
             Self::Failed(msg) => Self::Failed(format!("{prefix}: {msg}")),
         }
     }
@@ -48,7 +51,7 @@ impl OpenSlotError {
         match self {
             Self::Busy => "remote I/O pool is busy; retry shortly".to_owned(),
             Self::Offline => "Offline Mode is enabled".to_owned(),
-            Self::Failed(msg) => msg,
+            Self::NotFound(msg) | Self::Failed(msg) => msg,
         }
     }
 }
@@ -449,6 +452,10 @@ where
             Err(err) if err.is_cancelled() => return,
             Err(RemoteOpenError::Range(RangeOpenError::Offline)) => {
                 guard.resolve(Err(OpenSlotError::Offline));
+                return;
+            }
+            Err(err @ RemoteOpenError::Range(RangeOpenError::HttpStatus { code: 404, .. })) => {
+                guard.resolve(Err(OpenSlotError::NotFound(err.to_string())));
                 return;
             }
             Err(err) => {
