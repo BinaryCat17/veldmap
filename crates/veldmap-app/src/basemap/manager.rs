@@ -12,8 +12,8 @@ use veldmap_core::tile::{
     PlanetaryScheme, QuadTileId, QuadtreeConfig, SourceId, StreamKey, TileKey, TileScheme,
 };
 use veldmap_net::{
-    CustomBasemapConfig, FetcherConfig, LiveBasemapSpec, LiveTilePipeline, NetContext, NetError,
-    TileBlobStore, TileDecodeExecutor, sanitize_xyz_url_template_for_persistence,
+    FetcherConfig, LiveBasemapSpec, LiveTilePipeline, NetContext, NetError, TileBlobStore,
+    TileDecodeExecutor,
 };
 use veldmap_raster::DecodePoolHandle;
 use veldmap_storage::TileDiskCache;
@@ -24,123 +24,14 @@ use super::bundled::{
 };
 use super::polar_rim::PolarRimTracker;
 use super::policy::{BasemapCarrierPolicy, PASS2_XYZ_DECODE_REV};
-use super::{
-    BasemapStatusSnapshot, BasemapSyncOutcome, LiveStreamStatus, XyzOverlayEdit, XyzOverlayId,
-    XyzOverlayMutation, XyzOverlaySummary,
-};
-use crate::clamp_opacity;
+use super::xyz_overlays::XyzOverlayLayer;
+use super::{BasemapStatusSnapshot, BasemapSyncOutcome, LiveStreamStatus};
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadBatchReport, UploadSender};
-use crate::storage::session::SavedXyzOverlayEntry;
-use crate::storage::settings::{
-    BasemapConfigView, BasemapSelection, CUSTOM_MAX_LEVEL_RANGE, XyzProfile, XyzSettings,
-    resolve_xyz_overlay_api_key,
-};
+use crate::storage::settings::{BasemapConfigView, BasemapSelection, XyzSettings};
 
 /// Attribution string displayed for the bundled public-domain Blue Marble
 /// offline basemap.
 const BUNDLED_ATTRIBUTION: &str = "Imagery: NASA Blue Marble Next Generation (Public Domain)";
-
-/// Specification used to add a Pass-2 transparent XYZ tile overlay into
-/// [`TileStreamManager`].
-#[derive(Clone, Debug)]
-pub(crate) struct XyzOverlayOpenSpec {
-    pub(crate) profile_name: Option<String>,
-    pub(crate) name: String,
-    pub(crate) url_template: String,
-    pub(crate) tms_flip_y: bool,
-    pub(crate) max_level: u8,
-    pub(crate) attribution: String,
-    pub(crate) visible: bool,
-    pub(crate) opacity: f32,
-}
-
-impl XyzOverlayOpenSpec {
-    /// Construct an overlay open spec from a named BYOK [`XyzProfile`].
-    pub(crate) fn from_profile(profile: &XyzProfile) -> Self {
-        Self {
-            profile_name: Some(profile.name.clone()),
-            name: profile.name.clone(),
-            url_template: profile.url_template.clone(),
-            tms_flip_y: profile.tms_flip_y,
-            max_level: profile.max_level,
-            attribution: profile.attribution.clone(),
-            visible: true,
-            opacity: 1.0,
-        }
-    }
-
-    /// Construct an overlay open spec from a persisted [`SavedXyzOverlayEntry`].
-    pub(crate) fn from_saved(entry: &SavedXyzOverlayEntry) -> Self {
-        Self {
-            profile_name: entry.profile_name.clone(),
-            name: entry.name.clone(),
-            url_template: entry.url_template.clone(),
-            tms_flip_y: entry.tms_flip_y,
-            max_level: entry.max_level,
-            attribution: entry.attribution.clone(),
-            visible: entry.visible,
-            opacity: entry.opacity,
-        }
-    }
-}
-
-/// Active Pass-2 transparent `WebMercator` XYZ tile overlay owned by
-/// [`TileStreamManager`].
-pub(super) struct XyzOverlayLayer {
-    pub(super) id: XyzOverlayId,
-    pub(super) profile_name: Option<String>,
-    pub(super) name: String,
-    /// Template-sanitized URL (never embeds literal `user:pass@` or query
-    /// secrets; preserves `{key}`/`{api_key}` placeholders).
-    pub(super) url_template: String,
-    pub(super) tms_flip_y: bool,
-    pub(super) max_level: u8,
-    pub(super) attribution: String,
-    pub(super) visible: bool,
-    pub(super) opacity: f32,
-    /// Pending live spec (retained across Offline Mode startup so
-    /// [`TileStreamManager::attach_net`] activates overlays seamlessly).
-    pub(super) pending_spec: Option<LiveBasemapSpec>,
-    /// Active live spec registered in `live_pipeline` (`None` when
-    /// `live_pipeline` is unavailable or `url_template` is invalid).
-    pub(super) active_spec: Option<LiveBasemapSpec>,
-    pub(super) config_error: Option<String>,
-    pub(super) observed_tile_bytes: usize,
-}
-
-impl XyzOverlayLayer {
-    fn build_spec(&self, xyz_settings: &XyzSettings) -> Result<LiveBasemapSpec, NetError> {
-        let api_key = resolve_xyz_overlay_api_key(
-            &self.url_template,
-            self.profile_name.as_deref(),
-            xyz_settings,
-        );
-        LiveBasemapSpec::custom(CustomBasemapConfig {
-            name: &self.name,
-            url_template: &self.url_template,
-            api_key,
-            tms_flip_y: self.tms_flip_y,
-            max_level: self.max_level,
-            attribution: &self.attribution,
-        })
-        .map(|spec| spec.with_pin_root(false).with_premultiplied_alpha(true))
-    }
-
-    fn to_saved_entry(&self) -> SavedXyzOverlayEntry {
-        let mut entry = SavedXyzOverlayEntry {
-            profile_name: self.profile_name.clone(),
-            name: self.name.clone(),
-            url_template: self.url_template.clone(),
-            tms_flip_y: self.tms_flip_y,
-            max_level: self.max_level,
-            attribution: self.attribution.clone(),
-            visible: self.visible,
-            opacity: self.opacity,
-        };
-        let _ = entry.sanitize();
-        entry
-    }
-}
 
 /// Resolve the active Pass-1 [`LiveBasemapSpec`] from a borrowed
 /// [`BasemapConfigView`], returning `Ok(None)` for offline (`BundledBlueMarble`)
@@ -192,9 +83,9 @@ struct LivePipelineFactory {
 /// shared CPU decode threads, GPU cache, or upload queue state.
 pub(crate) struct TileStreamManager {
     active_basemap: BasemapSelection,
-    offline_mode: bool,
+    pub(super) offline_mode: bool,
     pub(super) bundled_provider: BundledBasemapProvider,
-    live_pipeline: Option<LiveTilePipeline>,
+    pub(super) live_pipeline: Option<LiveTilePipeline>,
     live_pipeline_factory: Option<LivePipelineFactory>,
     live_pipeline_error: Option<String>,
     pending_live_spec: Option<LiveBasemapSpec>,
@@ -202,7 +93,7 @@ pub(crate) struct TileStreamManager {
     config_error: Option<String>,
     pub(super) observed_live_tile_bytes: usize,
     pub(super) xyz_overlays: Vec<XyzOverlayLayer>,
-    next_xyz_overlay_id: u64,
+    pub(super) next_xyz_overlay_id: u64,
     polar_rim: Arc<PolarRimTracker>,
     polar_revs: [u32; 2],
     polar_fallback_revs: [u32; 2],
@@ -310,7 +201,7 @@ impl TileStreamManager {
     /// Prune stale `wanted_live` keys for removed/hidden streams and push the
     /// full combined active spec list (Pass-1 basemap + visible Pass-2
     /// transparent XYZ overlays) into [`LiveTilePipeline`].
-    fn sync_pipeline_specs(&mut self) {
+    pub(super) fn sync_pipeline_specs(&mut self) {
         let pass1_source = self
             .active_live_spec
             .as_ref()
@@ -345,6 +236,30 @@ impl TileStreamManager {
         pipeline.set_active_specs(specs);
     }
 
+    /// Reset Pass-1 polar/wanted state and re-seed bundled roots whenever the
+    /// active Pass-1 [`SourceId`] changes. Returns `(evict_source, changed)`.
+    fn finish_pass1_source_transition(
+        &mut self,
+        prev_source: SourceId,
+    ) -> (Option<SourceId>, bool) {
+        let next_source = self.active_source();
+        if prev_source == next_source {
+            return (None, false);
+        }
+        let evict_source = (prev_source != SourceId::BUNDLED_BASEMAP).then_some(prev_source);
+        self.bundled_provider.cancel_polar_revs();
+        self.observed_live_tile_bytes = 0;
+        self.polar_revs = [0, 0];
+        self.polar_fallback_revs = [0, 0];
+        self.wanted_live.clear();
+        self.wanted_bundled.clear();
+        if self.is_textured() {
+            self.bundled_provider
+                .seed_roots(self.quadtree_config().scheme);
+        }
+        (evict_source, true)
+    }
+
     /// Lazily attach a [`NetContext`] when transitioning from startup runtime
     /// Offline Mode to Online Mode, spawning [`LiveTilePipeline`] and
     /// activating any selected Pass-1 basemap and Pass-2 XYZ overlays.
@@ -376,28 +291,10 @@ impl TileStreamManager {
             self.sync_pipeline_specs();
         }
 
-        let next_source = self.active_source();
-        let mut evict_source = None;
-        let mut evict_polar_revs = false;
-        if prev_source != next_source {
-            if prev_source != SourceId::BUNDLED_BASEMAP {
-                evict_source = Some(prev_source);
-            }
-            evict_polar_revs = true;
-            self.bundled_provider.cancel_polar_revs();
-            self.observed_live_tile_bytes = 0;
-            self.polar_revs = [0, 0];
-            self.polar_fallback_revs = [0, 0];
-            self.wanted_live.clear();
-            self.wanted_bundled.clear();
-            if self.is_textured() {
-                self.bundled_provider
-                    .seed_roots(self.quadtree_config().scheme);
-            }
-        }
+        let (evict_source, evict_polar_revs) = self.finish_pass1_source_transition(prev_source);
 
         BasemapSyncOutcome {
-            changed: prev_source != next_source
+            changed: evict_polar_revs
                 || prev_spec != self.active_live_spec
                 || had_active_overlays != self.has_active_xyz_overlays(),
             evict_source,
@@ -422,24 +319,11 @@ impl TileStreamManager {
         self.active_basemap != BasemapSelection::EllipsoidOnly
     }
 
-    /// Whether at least one visible Pass-2 transparent XYZ overlay has an
-    /// active live spec.
-    pub(crate) fn has_active_xyz_overlays(&self) -> bool {
-        self.xyz_overlays
-            .iter()
-            .any(|ov| ov.visible && ov.active_spec.is_some())
-    }
-
     /// Whether either Pass-1 basemap tiles or Pass-2 XYZ overlay tiles are
     /// active (ensuring VRAM appetite and scheduling remain active even when
     /// Pass-1 is `EllipsoidOnly`).
     pub(crate) fn has_any_active_tiles(&self) -> bool {
         self.is_textured() || self.has_active_xyz_overlays()
-    }
-
-    /// Number of configured Pass-2 transparent XYZ overlay layers.
-    pub(crate) fn xyz_overlay_count(&self) -> usize {
-        self.xyz_overlays.len()
     }
 
     /// Relative VRAM appetite weight in bytes for proportional budget sharing
@@ -606,218 +490,6 @@ impl TileStreamManager {
         }
     }
 
-    /// Build presentation-only UI summaries for all Pass-2 transparent XYZ
-    /// overlays in bottom-to-top stacking order, each with its own isolated
-    /// per-source streaming status.
-    pub(crate) fn xyz_overlay_summaries(&self) -> Vec<XyzOverlaySummary> {
-        self.xyz_overlays
-            .iter()
-            .map(|ov| {
-                let status = match (&self.live_pipeline, &ov.active_spec) {
-                    (Some(pipeline), Some(spec)) => {
-                        LiveStreamStatus::from(pipeline.status_for_source(spec.source_id()))
-                    }
-                    _ => LiveStreamStatus::default(),
-                };
-                XyzOverlaySummary {
-                    id: ov.id,
-                    profile_name: ov.profile_name.clone(),
-                    name: ov.name.clone(),
-                    attribution: ov
-                        .active_spec
-                        .as_ref()
-                        .map(|s| s.attribution().to_owned())
-                        .unwrap_or_else(|| ov.attribution.clone()),
-                    max_level: ov.max_level,
-                    visible: ov.visible,
-                    opacity: ov.opacity,
-                    status,
-                    config_error: ov.config_error.clone(),
-                    offline_mode: self.offline_mode,
-                }
-            })
-            .collect()
-    }
-
-    /// Collect secret-free persisted entries for all Pass-2 transparent XYZ
-    /// overlays (for `session.json` and portable `.veldmap.json`).
-    pub(crate) fn saved_xyz_overlays(&self) -> Vec<SavedXyzOverlayEntry> {
-        self.xyz_overlays
-            .iter()
-            .map(XyzOverlayLayer::to_saved_entry)
-            .collect()
-    }
-
-    /// Add a Pass-2 transparent XYZ tile overlay, template-sanitizing its URL
-    /// and resolving any private BYOK `api_key` from `xyz_settings` with origin
-    /// fencing.
-    pub(crate) fn add_xyz_overlay(
-        &mut self,
-        open: XyzOverlayOpenSpec,
-        xyz_settings: &XyzSettings,
-    ) -> XyzOverlayId {
-        let id = XyzOverlayId(self.next_xyz_overlay_id);
-        self.next_xyz_overlay_id = self.next_xyz_overlay_id.wrapping_add(1).max(1);
-
-        let sanitized_url = sanitize_xyz_url_template_for_persistence(&open.url_template)
-            .unwrap_or_else(|| open.url_template.trim().to_owned());
-        let profile_name = open
-            .profile_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let name = {
-            let trimmed = open.name.trim();
-            if trimmed.is_empty() {
-                profile_name
-                    .clone()
-                    .unwrap_or_else(|| "XYZ Overlay".to_owned())
-            } else {
-                trimmed.to_owned()
-            }
-        };
-        let mut layer = XyzOverlayLayer {
-            id,
-            profile_name,
-            name,
-            url_template: sanitized_url,
-            tms_flip_y: open.tms_flip_y,
-            max_level: open.max_level.clamp(
-                *CUSTOM_MAX_LEVEL_RANGE.start(),
-                *CUSTOM_MAX_LEVEL_RANGE.end(),
-            ),
-            attribution: open.attribution.trim().to_owned(),
-            visible: open.visible,
-            opacity: clamp_opacity(open.opacity),
-            pending_spec: None,
-            active_spec: None,
-            config_error: None,
-            observed_tile_bytes: 0,
-        };
-        match layer.build_spec(xyz_settings) {
-            Ok(spec) => {
-                layer.pending_spec = Some(spec.clone());
-                if self.live_pipeline.is_some() {
-                    layer.active_spec = Some(spec);
-                }
-            }
-            Err(err) => {
-                layer.config_error = Some(err.to_string());
-            }
-        }
-        self.xyz_overlays.push(layer);
-        self.sync_pipeline_specs();
-        id
-    }
-
-    /// Apply a UI edit to a Pass-2 transparent XYZ overlay, returning explicit
-    /// eviction intent when an overlay source is removed.
-    pub(crate) fn edit_xyz_overlay(
-        &mut self,
-        id: XyzOverlayId,
-        edit: XyzOverlayEdit,
-    ) -> XyzOverlayMutation {
-        let Some(idx) = self.xyz_overlays.iter().position(|ov| ov.id == id) else {
-            return XyzOverlayMutation::default();
-        };
-        match edit {
-            XyzOverlayEdit::SetVisible(visible) => {
-                if self.xyz_overlays[idx].visible == visible {
-                    return XyzOverlayMutation::default();
-                }
-                self.xyz_overlays[idx].visible = visible;
-                self.sync_pipeline_specs();
-                XyzOverlayMutation {
-                    changed: true,
-                    evict_pass2_source: None,
-                }
-            }
-            XyzOverlayEdit::SetOpacity(opacity) => {
-                let clamped = clamp_opacity(opacity);
-                if (self.xyz_overlays[idx].opacity - clamped).abs() <= f32::EPSILON {
-                    return XyzOverlayMutation::default();
-                }
-                self.xyz_overlays[idx].opacity = clamped;
-                XyzOverlayMutation {
-                    changed: true,
-                    evict_pass2_source: None,
-                }
-            }
-            XyzOverlayEdit::MoveUp => {
-                if idx + 1 >= self.xyz_overlays.len() {
-                    return XyzOverlayMutation::default();
-                }
-                self.xyz_overlays.swap(idx, idx + 1);
-                XyzOverlayMutation {
-                    changed: true,
-                    evict_pass2_source: None,
-                }
-            }
-            XyzOverlayEdit::MoveDown => {
-                if idx == 0 {
-                    return XyzOverlayMutation::default();
-                }
-                self.xyz_overlays.swap(idx - 1, idx);
-                XyzOverlayMutation {
-                    changed: true,
-                    evict_pass2_source: None,
-                }
-            }
-            XyzOverlayEdit::Remove => {
-                let removed = self.xyz_overlays.remove(idx);
-                let removed_src = removed
-                    .active_spec
-                    .as_ref()
-                    .or(removed.pending_spec.as_ref())
-                    .map(LiveBasemapSpec::source_id);
-                let still_used = removed_src.is_some_and(|src| {
-                    self.xyz_overlays.iter().any(|ov| {
-                        ov.active_spec
-                            .as_ref()
-                            .or(ov.pending_spec.as_ref())
-                            .is_some_and(|s| s.source_id() == src)
-                    })
-                });
-                self.sync_pipeline_specs();
-                XyzOverlayMutation {
-                    changed: true,
-                    evict_pass2_source: if still_used { None } else { removed_src },
-                }
-            }
-            XyzOverlayEdit::Retry => {
-                if let (Some(pipeline), Some(spec)) =
-                    (&self.live_pipeline, &self.xyz_overlays[idx].active_spec)
-                {
-                    pipeline.retry_failed_source(spec.source_id());
-                }
-                XyzOverlayMutation {
-                    changed: true,
-                    evict_pass2_source: None,
-                }
-            }
-        }
-    }
-
-    /// Clear all Pass-2 transparent XYZ overlays and return their distinct
-    /// [`SourceId`]s for Pass-2 GPU/upload cache eviction.
-    pub(crate) fn clear_xyz_overlays(&mut self) -> Vec<SourceId> {
-        let mut removed = Vec::new();
-        for ov in self.xyz_overlays.drain(..) {
-            if let Some(src) = ov
-                .active_spec
-                .as_ref()
-                .or(ov.pending_spec.as_ref())
-                .map(LiveBasemapSpec::source_id)
-                && !removed.contains(&src)
-            {
-                removed.push(src);
-            }
-        }
-        self.sync_pipeline_specs();
-        removed
-    }
-
     /// Borrow both active wanted sets (live + bundled/polar fallback) without
     /// duplicating them into a merged `HashSet`.
     pub(crate) fn wanted_tile_sets(&self) -> [&HashSet<TileKey>; 2] {
@@ -877,27 +549,9 @@ impl TileStreamManager {
             gibs_date: date,
             xyz: &empty_xyz,
         });
-        let next_source = self.active_source();
-        let mut evict_source = None;
-        let mut evict_polar_revs = false;
-        if prev_source != next_source {
-            if prev_source != SourceId::BUNDLED_BASEMAP {
-                evict_source = Some(prev_source);
-            }
-            evict_polar_revs = true;
-            self.bundled_provider.cancel_polar_revs();
-            self.observed_live_tile_bytes = 0;
-            self.polar_revs = [0, 0];
-            self.polar_fallback_revs = [0, 0];
-            self.wanted_live.clear();
-            self.wanted_bundled.clear();
-            if self.is_textured() {
-                self.bundled_provider
-                    .seed_roots(self.quadtree_config().scheme);
-            }
-        }
+        let (evict_source, evict_polar_revs) = self.finish_pass1_source_transition(prev_source);
         BasemapSyncOutcome {
-            changed: prev_source != next_source || prev_spec != self.active_live_spec,
+            changed: evict_polar_revs || prev_spec != self.active_live_spec,
             evict_source,
             evict_pass2_sources: Vec::new(),
             evict_polar_revs,
@@ -916,32 +570,15 @@ impl TileStreamManager {
 
         let (overlays_changed, evict_pass2_sources) = self.refresh_xyz_overlay_specs(config.xyz);
         self.sync_active_spec(config);
-        let next_source = self.active_source();
 
-        let mut evict_source = None;
-        let mut evict_polar_revs = false;
-        if prev_source != next_source {
-            if prev_source != SourceId::BUNDLED_BASEMAP {
-                evict_source = Some(prev_source);
-            }
-            evict_polar_revs = true;
-            self.bundled_provider.cancel_polar_revs();
-            self.observed_live_tile_bytes = 0;
-            self.polar_revs = [0, 0];
-            self.polar_fallback_revs = [0, 0];
-            self.wanted_live.clear();
-            self.wanted_bundled.clear();
-            if self.is_textured() {
-                self.bundled_provider
-                    .seed_roots(self.quadtree_config().scheme);
-            }
-        } else if prev_mode != self.active_basemap && self.is_textured() {
+        let (evict_source, evict_polar_revs) = self.finish_pass1_source_transition(prev_source);
+        if !evict_polar_revs && prev_mode != self.active_basemap && self.is_textured() {
             self.bundled_provider
                 .seed_roots(self.quadtree_config().scheme);
         }
 
         BasemapSyncOutcome {
-            changed: prev_source != next_source
+            changed: evict_polar_revs
                 || prev_mode != self.active_basemap
                 || prev_spec != self.active_live_spec
                 || overlays_changed,
@@ -949,46 +586,6 @@ impl TileStreamManager {
             evict_pass2_sources,
             evict_polar_revs,
         }
-    }
-
-    fn refresh_xyz_overlay_specs(&mut self, xyz_settings: &XyzSettings) -> (bool, Vec<SourceId>) {
-        let mut changed = false;
-        let mut old_sources = Vec::new();
-        for ov in &mut self.xyz_overlays {
-            let prev_active = ov.active_spec.clone();
-            let prev_src = prev_active.as_ref().map(LiveBasemapSpec::source_id);
-            match ov.build_spec(xyz_settings) {
-                Ok(spec) => {
-                    ov.config_error = None;
-                    ov.pending_spec = Some(spec.clone());
-                    if self.live_pipeline.is_some() {
-                        ov.active_spec = Some(spec);
-                    } else {
-                        ov.active_spec = None;
-                    }
-                }
-                Err(err) => {
-                    ov.config_error = Some(err.to_string());
-                    ov.pending_spec = None;
-                    ov.active_spec = None;
-                }
-            }
-            if prev_active != ov.active_spec {
-                changed = true;
-                if let Some(src) = prev_src
-                    && ov.active_spec.as_ref().map(LiveBasemapSpec::source_id) != Some(src)
-                {
-                    old_sources.push(src);
-                }
-            }
-        }
-        old_sources.retain(|src| {
-            !self
-                .xyz_overlays
-                .iter()
-                .any(|ov| ov.active_spec.as_ref().map(LiveBasemapSpec::source_id) == Some(*src))
-        });
-        (changed, old_sources)
     }
 
     fn sync_active_spec(&mut self, config: BasemapConfigView<'_>) {

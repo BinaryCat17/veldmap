@@ -9,9 +9,10 @@ use veldmap_storage::test_support::TestTempDir;
 
 use super::super::adapters::RasterDecodeExecutor;
 use super::super::policy::{bundled_tile_key, source_tile_key};
+use super::super::{XyzOverlayEdit, XyzOverlayOpenSpec};
 use super::*;
 use crate::storage::AppStorage;
-use crate::storage::settings::AppSettings;
+use crate::storage::settings::{AppSettings, XyzProfile};
 
 struct BasemapTestHarness {
     _root: Option<TestTempDir>,

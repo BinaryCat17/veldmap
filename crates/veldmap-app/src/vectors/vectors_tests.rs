@@ -23,7 +23,6 @@ fn sample_loaded(name: &str) -> LoadedVectorData {
         PathBuf::from(format!("/tmp/{name}.geojson")),
         VectorFormatKind::GeoJson,
         table,
-        Some(fc),
     )
     .expect("sample loaded")
 }
@@ -166,7 +165,6 @@ fn combined_polygon_geometry_unions_multi_feature_geojson_and_skips_in_memory_pe
         PathBuf::from("/tmp/parcels.geojson"),
         VectorFormatKind::GeoJson,
         table,
-        Some(fc),
     )
     .expect("finalize");
     let mut stack = VectorLayerStack::default();
@@ -363,7 +361,6 @@ fn style_edits_bump_only_style_rev_and_evaluate_categorized_and_graduated_colors
         PathBuf::from("/tmp/fields.gpkg"),
         VectorFormatKind::GeoPackage,
         table,
-        None,
     )
     .expect("finalize");
 
@@ -556,7 +553,6 @@ fn projected_labels_clip_behind_horizon_and_decollide_overlapping_boxes() {
         PathBuf::from("/tmp/labels.gpkg"),
         VectorFormatKind::GeoPackage,
         table,
-        None,
     )
     .expect("finalize");
 
@@ -622,7 +618,6 @@ fn antimeridian_polyline_label_anchor_unwinds_longitude() {
         PathBuf::from("/tmp/dateline.geojson"),
         VectorFormatKind::GeoJson,
         builder.finish(),
-        None,
     )
     .expect("finalize");
     let mut stack = VectorLayerStack::default();

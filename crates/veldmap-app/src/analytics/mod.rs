@@ -14,8 +14,8 @@ mod types;
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    DEFAULT_VECTOR_MAX_CHORD_DEG, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
-    GeoPoint, VectorMesh,
+    DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, GeoJsonFeature, GeoJsonFeatureCollection,
+    GeoJsonGeometry, GeoPoint, VectorMesh,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 
@@ -56,7 +56,7 @@ enum AnalyticsCmd {
     ZonalSeries {
         target: Box<EvalLayerTarget<AnalyticsTargetKind>>,
         aoi_name: String,
-        collection: Arc<GeoJsonFeatureCollection>,
+        table: Arc<FeatureTable>,
         weighting: WeightMode,
         metric: AnalyticsMetric,
     },
@@ -97,13 +97,13 @@ impl AnalyticsController {
                 AnalyticsCmd::ZonalSeries {
                     target,
                     aoi_name,
-                    collection,
+                    table,
                     weighting,
                     metric,
                 } => engine::run_zonal_series_job(
                     &target,
                     &aoi_name,
-                    &collection,
+                    &table,
                     weighting,
                     metric,
                     cancel,
@@ -300,7 +300,7 @@ impl AnalyticsController {
         target: EvalLayerTarget<AnalyticsTargetKind>,
         vector_layer_id: VectorLayerId,
         aoi_name: String,
-        collection: Arc<GeoJsonFeatureCollection>,
+        table: Arc<FeatureTable>,
         weighting: WeightMode,
         metric: AnalyticsMetric,
     ) {
@@ -314,7 +314,7 @@ impl AnalyticsController {
             AnalyticsCmd::ZonalSeries {
                 target: Box::new(target),
                 aoi_name,
-                collection,
+                table,
                 weighting,
                 metric,
             },

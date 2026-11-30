@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, GeoJsonFeatureCollection, GeoJsonGeometry,
-    MAX_GEOJSON_BYTES, VectorMesh, parse_geojson,
+    DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, GeoJsonGeometry, MAX_GEOJSON_BYTES, VectorMesh,
+    parse_geojson,
 };
 use veldmap_storage::{
     GpkgReadOptions, ShapefileReadOptions, read_gpkg, read_regular_file_utf8_limited,
@@ -66,15 +66,13 @@ fn detect_format(path: &Path) -> VectorFormatKind {
 
 /// Pre-parsed and CPU-tessellated vector dataset produced strictly off the UI
 /// thread, retaining [`FeatureTable`] (with its 3D unit-sphere `rstar` spatial
-/// index and source CRS), [`GeoJsonFeatureCollection`] bridge (for AOI zonal
-/// statistics & STAC AOI), tessellated [`VectorMesh`], and label anchors.
+/// index and source CRS), tessellated [`VectorMesh`], and label anchors.
 pub(super) struct LoadedVectorData {
     pub(super) path: PathBuf,
     pub(super) format: VectorFormatKind,
     pub(super) feature_count: usize,
     pub(super) polygon_count: usize,
     pub(super) table: Arc<FeatureTable>,
-    pub(super) collection: Arc<GeoJsonFeatureCollection>,
     pub(super) label_anchors: Vec<Option<FeatureLabelAnchor>>,
     pub(super) mesh: Arc<VectorMesh>,
 }
@@ -85,7 +83,6 @@ pub(super) fn finalize_loaded_table(
     path: PathBuf,
     format: VectorFormatKind,
     table: FeatureTable,
-    existing_collection: Option<GeoJsonFeatureCollection>,
 ) -> Result<LoadedVectorData, String> {
     let feature_count = table.len();
     let polygon_count = table
@@ -111,14 +108,12 @@ pub(super) fn finalize_loaded_table(
         ));
     }
     let label_anchors = compute_table_label_anchors(&table);
-    let collection = Arc::new(existing_collection.unwrap_or_else(|| table.to_geojson()));
     Ok(LoadedVectorData {
         path,
         format,
         feature_count,
         polygon_count,
         table: Arc::new(table),
-        collection,
         label_anchors,
         mesh,
     })
@@ -135,27 +130,17 @@ pub(super) fn load_vector_file(path: &Path) -> Result<LoadedVectorData, String> 
             let collection = parse_geojson(&text)
                 .map_err(|e| format!("failed to parse GeoJSON '{}': {e}", path.display()))?;
             let table = FeatureTable::from_geojson(&collection);
-            finalize_loaded_table(
-                path.to_path_buf(),
-                VectorFormatKind::GeoJson,
-                table,
-                Some(collection),
-            )
+            finalize_loaded_table(path.to_path_buf(), VectorFormatKind::GeoJson, table)
         }
         VectorFormatKind::GeoPackage => {
             let table = read_gpkg(path, &GpkgReadOptions::default())
                 .map_err(|e| format!("failed to read GeoPackage '{}': {e}", path.display()))?;
-            finalize_loaded_table(
-                path.to_path_buf(),
-                VectorFormatKind::GeoPackage,
-                table,
-                None,
-            )
+            finalize_loaded_table(path.to_path_buf(), VectorFormatKind::GeoPackage, table)
         }
         VectorFormatKind::Shapefile => {
             let table = read_shapefile(path, &ShapefileReadOptions::default())
                 .map_err(|e| format!("failed to read Shapefile '{}': {e}", path.display()))?;
-            finalize_loaded_table(path.to_path_buf(), VectorFormatKind::Shapefile, table, None)
+            finalize_loaded_table(path.to_path_buf(), VectorFormatKind::Shapefile, table)
         }
     }
 }

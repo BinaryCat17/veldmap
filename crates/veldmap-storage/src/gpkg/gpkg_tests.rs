@@ -1,9 +1,10 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use veldmap_core::geo::{
     AttributeType, AttributeValue, ColumnSchema, CrsSpec, FeatureTableBuilder, GeoJsonGeometry,
     GeoPoint, Polygon, Ring,
 };
 
+use super::binary::encode_gpkg_binary;
 use super::*;
 use crate::test_support::TestTempDir as TempDir;
 

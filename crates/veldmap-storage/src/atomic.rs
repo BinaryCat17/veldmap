@@ -42,14 +42,14 @@ fn sibling_temp_path(parent: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
 }
 
 #[cfg(unix)]
-pub(crate) fn sync_parent_dir(parent: &Path) {
+fn sync_parent_dir(parent: &Path) {
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }
 }
 
 #[cfg(not(unix))]
-pub(crate) fn sync_parent_dir(_parent: &Path) {}
+fn sync_parent_dir(_parent: &Path) {}
 
 #[cfg(windows)]
 fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
@@ -63,7 +63,7 @@ fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
+fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
     // On Windows, a transient antivirus/indexer scan or concurrent reader can
     // momentarily hold the destination path; retry briefly before failing.
     let mut last_err = None;
@@ -81,7 +81,7 @@ pub(crate) fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
+fn rename_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(tmp, target)
 }
 
@@ -108,6 +108,19 @@ impl TempFileGuard {
         self.file
             .as_mut()
             .ok_or_else(|| StorageError::Io(std::io::Error::other("temp file already closed")))
+    }
+
+    fn tmp_path(&self) -> Result<&Path, StorageError> {
+        self.tmp_path
+            .as_deref()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("temp path missing")))
+    }
+
+    fn reopen_for_sync(&mut self) -> Result<(), StorageError> {
+        let tmp_path = self.tmp_path()?;
+        let file = OpenOptions::new().write(true).open(tmp_path)?;
+        self.file = Some(file);
+        Ok(())
     }
 
     fn sync_and_commit(mut self, target: &Path) -> Result<(), StorageError> {
@@ -176,7 +189,36 @@ where
     Ok(value)
 }
 
-pub(crate) fn create_unique_temp(
+/// Atomically and durably write a file via a path-based writer closure (such as
+/// SQLite opening a sibling temporary database file).
+///
+/// Closes the initial 0-byte reservation handle before invoking `f(tmp_path)`
+/// (required on Windows), re-opens with write access for `sync_all()`, closes
+/// the handle before `rename_replace`, and guarantees temp-file cleanup via
+/// [`TempFileGuard`] on both error and panic unwind.
+pub(crate) fn write_path_atomic_durable<T, E, F, M>(
+    path: &Path,
+    f: F,
+    map_storage_err: M,
+) -> Result<T, E>
+where
+    F: FnOnce(&Path) -> Result<T, E>,
+    M: Fn(StorageError) -> E,
+{
+    let mut guard = TempFileGuard::create(path, false).map_err(&map_storage_err)?;
+    // Close the 0-byte reservation handle before the path-based writer opens
+    // `tmp_path` (required on Windows; e.g. SQLite treats an empty file as a
+    // fresh database).
+    drop(guard.file.take());
+    let value = f(guard.tmp_path().map_err(&map_storage_err)?)?;
+    // Windows `FlushFileBuffers` (`sync_all`) requires write access on the
+    // handle; `f` must have closed its own handle before returning.
+    guard.reopen_for_sync().map_err(&map_storage_err)?;
+    guard.sync_and_commit(path).map_err(&map_storage_err)?;
+    Ok(value)
+}
+
+fn create_unique_temp(
     path: &Path,
     private: bool,
 ) -> Result<(PathBuf, PathBuf, File), StorageError> {

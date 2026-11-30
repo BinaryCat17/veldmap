@@ -56,39 +56,23 @@ fn show_custom_xyz_section(
     }
 
     let xyz = &mut state.draft.xyz;
-    ui.horizontal(|ui| {
-        ui.label("Profile:");
-        if xyz.profiles.is_empty() {
-            ui.weak("None configured");
-        } else {
-            let active_idx = xyz.active_profile.min(xyz.profiles.len() - 1);
-            xyz.active_profile = active_idx;
-            let selected_label = xyz.profiles[active_idx].name.clone();
-            egui::ComboBox::from_id_salt("xyz_profile_select")
-                .selected_text(selected_label)
-                .width(175.0)
-                .show_ui(ui, |ui| {
-                    for (idx, p) in xyz.profiles.iter().enumerate() {
-                        ui.selectable_value(&mut xyz.active_profile, idx, &p.name);
-                    }
-                });
-        }
-        if ui
-            .small_button("+ Add")
-            .on_hover_text("Create a new named BYOK XYZ / TMS profile")
-            .clicked()
-        {
+    match super::show_profile_selector_bar(
+        ui,
+        "xyz_profile_select",
+        &xyz.profiles,
+        &mut xyz.active_profile,
+        |p| p.name.as_str(),
+        "Create a new named BYOK XYZ / TMS profile",
+        "Delete the selected BYOK XYZ / TMS profile",
+    ) {
+        super::ProfileBarAction::Add => {
             xyz.add_profile();
         }
-        if !xyz.profiles.is_empty()
-            && ui
-                .small_button("Delete")
-                .on_hover_text("Delete the selected BYOK XYZ / TMS profile")
-                .clicked()
-        {
+        super::ProfileBarAction::Delete => {
             xyz.remove_active_profile();
         }
-    });
+        super::ProfileBarAction::None => {}
+    }
 
     if xyz.profiles.is_empty() {
         ui.add_space(4.0);

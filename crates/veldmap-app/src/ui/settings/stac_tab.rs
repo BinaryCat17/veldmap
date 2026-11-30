@@ -19,39 +19,23 @@ pub(super) fn show_stac_tab(ui: &mut egui::Ui, stac: &mut StacSettings) -> bool 
     );
     ui.add_space(4.0);
 
-    ui.horizontal(|ui| {
-        ui.label("Profile:");
-        if stac.profiles.is_empty() {
-            ui.weak("None configured");
-        } else {
-            let active_idx = stac.active_profile.min(stac.profiles.len() - 1);
-            stac.active_profile = active_idx;
-            let selected_label = stac.profiles[active_idx].name.clone();
-            egui::ComboBox::from_id_salt("stac_profile_select")
-                .selected_text(selected_label)
-                .width(175.0)
-                .show_ui(ui, |ui| {
-                    for (idx, p) in stac.profiles.iter().enumerate() {
-                        ui.selectable_value(&mut stac.active_profile, idx, &p.name);
-                    }
-                });
-        }
-        if ui
-            .small_button("+ Add")
-            .on_hover_text("Create a new named Custom STAC profile")
-            .clicked()
-        {
+    match super::show_profile_selector_bar(
+        ui,
+        "stac_profile_select",
+        &stac.profiles,
+        &mut stac.active_profile,
+        |p| p.name.as_str(),
+        "Create a new named Custom STAC profile",
+        "Delete the selected Custom STAC profile",
+    ) {
+        super::ProfileBarAction::Add => {
             stac.add_profile();
         }
-        if !stac.profiles.is_empty()
-            && ui
-                .small_button("Delete")
-                .on_hover_text("Delete the selected Custom STAC profile")
-                .clicked()
-        {
+        super::ProfileBarAction::Delete => {
             stac.remove_active_profile();
         }
-    });
+        super::ProfileBarAction::None => {}
+    }
 
     if stac.profiles.is_empty() {
         ui.add_space(6.0);

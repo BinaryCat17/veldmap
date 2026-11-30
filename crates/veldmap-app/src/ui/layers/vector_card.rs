@@ -4,7 +4,7 @@
 use eframe::egui;
 
 use crate::colormap::ColormapId;
-use crate::ui::widgets::show_opacity_slider;
+use crate::ui::widgets::{show_opacity_slider, track_response_drag_commit};
 use crate::vectors::{
     LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorEdit, VectorFillMode, VectorFormatKind,
     VectorLayerSummary,
@@ -214,12 +214,16 @@ fn show_style_and_label_controls(
                 .fixed_decimals(1)
                 .suffix(" px"),
         );
-        if stroke_resp.changed() {
+        if let Some(stroke_commit) =
+            track_response_drag_commit(ui, ("vec_stroke_drag", layer.id), &stroke_resp)
+                .into_commit()
+        {
+            commit_persist = if changed {
+                commit_persist || stroke_commit
+            } else {
+                stroke_commit
+            };
             changed = true;
-            commit_persist = !stroke_resp.dragged();
-        } else if stroke_resp.drag_stopped() {
-            changed = true;
-            commit_persist = true;
         }
     });
 

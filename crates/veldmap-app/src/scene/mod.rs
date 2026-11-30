@@ -311,6 +311,21 @@ impl SceneState {
         self.offline_mode || self.scene_clock.auto_stream_paused()
     }
 
+    /// Apply Pass-1, Pass-2, and polar-rim GPU/upload cache evictions reported
+    /// by a [`crate::basemap::BasemapSyncOutcome`], returning `outcome.changed`.
+    fn apply_basemap_evictions(&mut self, outcome: crate::basemap::BasemapSyncOutcome) -> bool {
+        if let Some(evict) = outcome.evict_source {
+            self.purge_source_decode_rev(evict, 0);
+        }
+        for src in outcome.evict_pass2_sources {
+            self.purge_source_decode_rev(src, PASS2_XYZ_DECODE_REV);
+        }
+        if outcome.evict_polar_revs {
+            self.purge_stale_polar_caches();
+        }
+        outcome.changed
+    }
+
     /// Synchronize the live network gate and downstream managers whenever the
     /// effective halted state (`offline_mode || scene_clock.auto_stream_paused()`)
     /// changes.
@@ -356,16 +371,7 @@ impl SceneState {
         self.overlays.on_offline_mode_changed(false);
 
         if let Some(outcome) = basemap_outcome {
-            if let Some(evict) = outcome.evict_source {
-                self.purge_source_decode_rev(evict, 0);
-            }
-            for src in outcome.evict_pass2_sources {
-                self.purge_source_decode_rev(src, PASS2_XYZ_DECODE_REV);
-            }
-            if outcome.evict_polar_revs {
-                self.purge_stale_polar_caches();
-            }
-            if outcome.changed {
+            if self.apply_basemap_evictions(outcome) {
                 self.mark_topology_changed();
             } else {
                 self.mark_dirty();
@@ -434,20 +440,15 @@ impl SceneState {
         let clock_changed = self.scene_clock.set_active_date(date);
         let iso = self.scene_clock.active_date_iso();
         let basemap_outcome = self.basemap.sync_gibs_date(&iso);
-        if let Some(evict) = basemap_outcome.evict_source {
-            self.purge_source_decode_rev(evict, 0);
-        }
-        if basemap_outcome.evict_polar_revs {
-            self.purge_stale_polar_caches();
-        }
+        let basemap_changed = self.apply_basemap_evictions(basemap_outcome);
         let timelines_changed = self.overlays.sync_timelines_to_scene_date(date);
         let mosaics_changed = self.overlays.sync_mosaics_to_scene_clock(self.scene_clock);
-        if basemap_outcome.changed || timelines_changed || mosaics_changed {
+        if basemap_changed || timelines_changed || mosaics_changed {
             self.mark_topology_changed();
         } else if clock_changed {
             self.mark_dirty();
         }
-        clock_changed || basemap_outcome.changed || timelines_changed || mosaics_changed
+        clock_changed || basemap_changed || timelines_changed || mosaics_changed
     }
 
     /// Update the global [`SceneClock`] temporal provenance mode (`SinglePass`
@@ -710,14 +711,14 @@ impl SceneState {
         viewport_bbox: Option<[f64; 4]>,
     ) -> Result<GeoTiffExportPreview, String> {
         let target = self.overlays.snapshot_layer_for_geotiff_export(layer_id)?;
-        let aoi_col = match bounds {
-            GeoTiffExportBounds::ActiveAoi(vec_id) => self.vectors.collection(vec_id),
+        let aoi_table = match bounds {
+            GeoTiffExportBounds::ActiveAoi(vec_id) => self.vectors.table(vec_id),
             _ => None,
         };
         Ok(preview_geotiff_export(
             &target,
             bounds,
-            aoi_col.as_deref(),
+            aoi_table.as_deref(),
             viewport_bbox,
         ))
     }
@@ -732,8 +733,8 @@ impl SceneState {
         viewport_bbox: Option<[f64; 4]>,
     ) -> Result<(), String> {
         let target = self.overlays.snapshot_layer_for_geotiff_export(layer_id)?;
-        let aoi_col = match bounds {
-            GeoTiffExportBounds::ActiveAoi(vec_id) => self.vectors.collection(vec_id),
+        let aoi_table = match bounds {
+            GeoTiffExportBounds::ActiveAoi(vec_id) => self.vectors.table(vec_id),
             _ => None,
         };
         self.geotiff_export.start(
@@ -741,7 +742,7 @@ impl SceneState {
             output_path,
             bounds,
             compression,
-            aoi_col,
+            aoi_table,
             viewport_bbox,
         )
     }
@@ -789,12 +790,12 @@ impl SceneState {
             .layer_name(vector_id)
             .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?
             .to_owned();
-        let collection = self
+        let table = self
             .vectors
-            .collection(vector_id)
+            .table(vector_id)
             .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?;
         self.mutate_analytics(|a| {
-            a.start_zonal_series(target, vector_id, aoi_name, collection, weighting, metric)
+            a.start_zonal_series(target, vector_id, aoi_name, table, weighting, metric)
         });
         Ok(())
     }
@@ -1185,21 +1186,13 @@ impl SceneState {
         {
             timelines_changed = self.overlays.sync_timelines_to_scene_date(date);
         }
-        if let Some(evict) = outcome.evict_source {
-            self.purge_source_decode_rev(evict, 0);
-        }
-        for src in outcome.evict_pass2_sources {
-            self.purge_source_decode_rev(src, PASS2_XYZ_DECODE_REV);
-        }
-        if outcome.evict_polar_revs {
-            self.purge_stale_polar_caches();
-        }
-        if outcome.changed || timelines_changed {
+        let basemap_changed = self.apply_basemap_evictions(outcome);
+        if basemap_changed || timelines_changed {
             self.mark_topology_changed();
         } else if gpu_changed {
             self.mark_dirty();
         }
-        outcome.changed || timelines_changed || gpu_changed
+        basemap_changed || timelines_changed || gpu_changed
     }
 
     /// Retry failed/offline live tile requests and reconcile providers.

@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use veldmap_core::geo::{Frame, GeoJsonFeatureCollection, GeoJsonGeometry, Polygon, Ring};
+use veldmap_core::geo::{FeatureTable, Frame, GeoJsonGeometry, Polygon, Ring};
 use veldmap_raster::PixelRect;
 
 use super::super::dem_mosaic::GeocellCoord;
@@ -81,12 +81,12 @@ fn polygons_geocells<'a>(
 }
 
 /// Enumerate all unique `1°×1°` [`GeocellCoord`]s intersected by polygon /
-/// multi-polygon features in `collection`.
-pub(crate) fn collection_geocells(
-    collection: &GeoJsonFeatureCollection,
+/// multi-polygon features in `table`.
+pub(crate) fn table_geocells(
+    table: &FeatureTable,
     max_cells: usize,
 ) -> Result<Vec<GeocellCoord>, usize> {
-    let polys = collection.features.iter().flat_map(|f| match &f.geometry {
+    let polys = table.geometries().iter().flatten().flat_map(|g| match g {
         GeoJsonGeometry::Polygon(p) => std::slice::from_ref(p).iter(),
         GeoJsonGeometry::MultiPolygon(ps) => ps.iter(),
         _ => [].iter(),
@@ -133,15 +133,15 @@ impl ProjectedPolygonMask {
         Self::from_polygons(raw_polys.iter(), frame, width, height)
     }
 
-    /// Project the union of all polygon/multi-polygon features in `collection`
+    /// Project the union of all polygon/multi-polygon features in `table`
     /// onto `(frame, width, height)`. Returns `None` if no polygon intersects.
-    pub(crate) fn from_collection(
-        collection: &GeoJsonFeatureCollection,
+    pub(crate) fn from_table(
+        table: &FeatureTable,
         frame: &Frame,
         width: u32,
         height: u32,
     ) -> Option<Self> {
-        let polys = collection.features.iter().flat_map(|f| match &f.geometry {
+        let polys = table.geometries().iter().flatten().flat_map(|g| match g {
             GeoJsonGeometry::Polygon(p) => std::slice::from_ref(p).iter(),
             GeoJsonGeometry::MultiPolygon(ps) => ps.iter(),
             _ => [].iter(),

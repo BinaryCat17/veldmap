@@ -243,7 +243,7 @@ impl VeldmapApp {
                 }
                 FileDialogEvent::GeoTiffExportPathPicked { path, request } => {
                     if let crate::export::GeoTiffExportBounds::ActiveAoi(vec_id) = request.bounds
-                        && self.scene.vectors().collection(vec_id).is_none()
+                        && self.scene.vectors().table(vec_id).is_none()
                     {
                         self.set_status_notice(
                             "GeoTIFF export cancelled: selected AOI vector layer was removed."

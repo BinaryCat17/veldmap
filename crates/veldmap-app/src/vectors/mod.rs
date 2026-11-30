@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    Camera, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, FootprintBounds, GeoJsonFeature,
-    GeoJsonFeatureCollection, GeoJsonGeometry, PlanarPolygonMeasurement, VectorMesh,
-    VectorMeshTruncation,
+    Camera, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, FeatureTableBuilder,
+    FootprintBounds, GeoJsonGeometry, PlanarPolygonMeasurement, VectorMesh, VectorMeshTruncation,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 
@@ -228,7 +227,6 @@ struct VectorLayer {
     feature_count: usize,
     polygon_count: usize,
     table: Arc<FeatureTable>,
-    collection: Arc<GeoJsonFeatureCollection>,
     label_anchors: Vec<Option<FeatureLabelAnchor>>,
     mesh: Arc<VectorMesh>,
 }
@@ -395,7 +393,6 @@ impl VectorLayerStack {
             feature_count: data.feature_count,
             polygon_count: data.polygon_count,
             table: data.table,
-            collection: data.collection,
             label_anchors: data.label_anchors,
             mesh: data.mesh,
         });
@@ -565,11 +562,11 @@ impl VectorLayerStack {
             .map(|l| l.name.as_str())
     }
 
-    fn collection(&self, id: VectorLayerId) -> Option<Arc<GeoJsonFeatureCollection>> {
+    fn table(&self, id: VectorLayerId) -> Option<Arc<FeatureTable>> {
         self.layers
             .iter()
             .find(|l| l.id == id)
-            .map(|l| Arc::clone(&l.collection))
+            .map(|l| Arc::clone(&l.table))
     }
 
     fn polygon_aoi_options(&self) -> Vec<PolygonAoiOption> {
@@ -622,11 +619,18 @@ impl VectorLayerStack {
             GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
         ));
         let feature_id = format!("aoi_{}", id.0);
-        let feature = GeoJsonFeature::new(Some(name.clone()), geometry).with_id(feature_id);
-        let collection = Arc::new(GeoJsonFeatureCollection {
-            features: vec![feature],
-        });
-        let table = Arc::new(FeatureTable::from_geojson(&collection));
+        let table = match FeatureTableBuilder::new(CrsSpec::wgs84(), Vec::new()) {
+            Ok(mut builder) => {
+                let _ = builder.push_row(
+                    Some(feature_id),
+                    Some(name.clone()),
+                    Some(geometry),
+                    Vec::new(),
+                );
+                Arc::new(builder.finish())
+            }
+            Err(_) => Arc::new(FeatureTable::empty()),
+        };
         let mesh = Arc::new(VectorMesh::from_feature_table(
             &table,
             DEFAULT_VECTOR_MAX_CHORD_DEG,
@@ -651,7 +655,6 @@ impl VectorLayerStack {
             feature_count: 1,
             polygon_count,
             table,
-            collection,
             label_anchors,
             mesh,
         });
@@ -871,10 +874,10 @@ impl VectorManager {
         self.stack.layer_name(id)
     }
 
-    /// Return the retained [`GeoJsonFeatureCollection`] for `id` (for
-    /// multi-polygon AOI zonal statistics).
-    pub(crate) fn collection(&self, id: VectorLayerId) -> Option<Arc<GeoJsonFeatureCollection>> {
-        self.stack.collection(id)
+    /// Return the retained [`FeatureTable`] for `id` (for multi-polygon AOI
+    /// zonal statistics and Active AOI Float32 GeoTIFF clipping).
+    pub(crate) fn table(&self, id: VectorLayerId) -> Option<Arc<FeatureTable>> {
+        self.stack.table(id)
     }
 
     /// Return presentation-safe selectable polygon AOI options (for Analytics

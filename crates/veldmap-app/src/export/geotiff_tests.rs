@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::geo::{
-    CrsSpec, Frame, FrameExportGeoref, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
-    GeoPoint, Polygon, Projection, Ring, Tie, TieGrid,
+    CrsSpec, FeatureTable, Frame, FrameExportGeoref, GeoJsonFeature, GeoJsonFeatureCollection,
+    GeoJsonGeometry, GeoPoint, Polygon, Projection, Ring, Tie, TieGrid,
 };
 use veldmap_core::io::testing::MemoryByteSource;
 use veldmap_core::sync::{CancelToken, Wakeup};
@@ -255,7 +255,7 @@ fn single_raster_export_honors_nodata_override_and_aoi_hole_clipping() {
     };
     // AOI covers pixels [2..12) x [2..12) (inset by 0.01 px to avoid UTM↔WGS84
     // round-trip epsilon straddling integer boundaries) with interior hole [5..9) x [5..9).
-    let aoi = GeoJsonFeatureCollection {
+    let aoi = FeatureTable::from_geojson(&GeoJsonFeatureCollection {
         features: vec![GeoJsonFeature::new(
             Some("field".into()),
             GeoJsonGeometry::Polygon(Polygon {
@@ -277,7 +277,7 @@ fn single_raster_export_honors_nodata_override_and_aoi_hole_clipping() {
                 }],
             }),
         )],
-    };
+    });
 
     let out_path = h.tmp_dir.join("clipped.tif");
     let cancel = CancelToken::new();
@@ -800,7 +800,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     assert!(!full_prev.can_export());
 
     // 2. Multi-geocell AOI must be explicitly rejected.
-    let multi_aoi = GeoJsonFeatureCollection {
+    let multi_aoi = FeatureTable::from_geojson(&GeoJsonFeatureCollection {
         features: vec![GeoJsonFeature::new(
             Some("Two Geocells".into()),
             GeoJsonGeometry::Polygon(Polygon {
@@ -816,7 +816,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
                 holes: Vec::new(),
             }),
         )],
-    };
+    });
     let multi_prev = preview_geotiff_export(
         &target,
         GeoTiffExportBounds::ActiveAoi(VectorLayerId::from_raw_for_test(1)),
@@ -833,7 +833,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     );
 
     // 3. Single-geocell AOI inside N47E010 exports a valid Float32 GeoTIFF.
-    let single_aoi = GeoJsonFeatureCollection {
+    let single_aoi = FeatureTable::from_geojson(&GeoJsonFeatureCollection {
         features: vec![GeoJsonFeature::new(
             Some("Single Geocell".into()),
             GeoJsonGeometry::Polygon(Polygon {
@@ -849,7 +849,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
                 holes: Vec::new(),
             }),
         )],
-    };
+    });
     let single_prev = preview_geotiff_export(
         &target,
         GeoTiffExportBounds::ActiveAoi(VectorLayerId::from_raw_for_test(2)),
@@ -989,7 +989,7 @@ fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_o
         let (lat, lon) = frame.geodetic(x / 16.0, y / 16.0);
         GeoPoint::new(lat, lon)
     };
-    let aoi = GeoJsonFeatureCollection {
+    let aoi = FeatureTable::from_geojson(&GeoJsonFeatureCollection {
         features: vec![GeoJsonFeature::new(
             Some("Export Parcel".into()),
             GeoJsonGeometry::Polygon(Polygon {
@@ -1005,7 +1005,7 @@ fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_o
                 holes: Vec::new(),
             }),
         )],
-    };
+    });
     let vec_id = VectorLayerId::from_raw_for_test(1);
     let prev = preview_geotiff_export(
         &target_single,

@@ -25,14 +25,16 @@ mod policy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod policy;
 mod scheduler;
+mod xyz_overlays;
 
 use veldmap_core::tile::SourceId;
 use veldmap_net::NetworkStatus;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use bundled::{BUNDLED_BASEMAP_CONFIG, BUNDLED_BASEMAP_JPEG, BUNDLED_MAX_LEVEL};
-pub(crate) use manager::{TileStreamManager, TileStreamManagerDeps, XyzOverlayOpenSpec};
+pub(crate) use manager::{TileStreamManager, TileStreamManagerDeps};
 pub(crate) use policy::PASS2_XYZ_DECODE_REV;
+pub(crate) use xyz_overlays::XyzOverlayOpenSpec;
 
 /// Monotonic session-local identifier for an active Pass-2 transparent XYZ
 /// overlay layer managed by [`TileStreamManager`].

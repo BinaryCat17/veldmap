@@ -19,8 +19,8 @@
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    Frame, FrameExportGeoref, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, polygon_area_m2,
-    resolve_feature_ids, wgs84_to_mgrs_tile,
+    FeatureTable, Frame, FrameExportGeoref, GeoJsonGeometry, GeoPoint, polygon_area_m2,
+    wgs84_to_mgrs_tile,
 };
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::sample_terrain_from_3x3;
@@ -31,9 +31,9 @@ use crate::layers::eval::{
     AnalyticsTargetKind, BandInputSpec, BandWindowReader, CatalogMosaicEvalScene, DemMosaicTarget,
     EvalBandInput, EvalLayerTarget, EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES,
     PreparedScalarEvaluator, ProjectedPolygonMask, QaMaskConfig, ScalarEvalSpec,
-    collection_geocells, eval_scalar_from_samples, gather_3x3_window,
-    open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval, partition_ref_batches,
-    safe_remote_batch_cap_bytes,
+    eval_scalar_from_samples, gather_3x3_window, open_dem_mosaic_geocell_for_eval,
+    open_timeline_epoch_for_eval, partition_ref_batches, safe_remote_batch_cap_bytes,
+    table_geocells,
 };
 
 use super::csv::normalize_iso8601_utc;
@@ -57,25 +57,24 @@ impl ProjectedAoiPolygon {
     }
 }
 
-/// Extract all polygon / multi-polygon features from `collection` with
-/// deterministic RFC 7946 `Feature.id` / numeric `properties.id` / index
-/// fallback identifiers and exact Karney WGS84 geodesic areas.
-fn extract_aoi_polygons(collection: &GeoJsonFeatureCollection) -> Vec<AoiPolygonInfo> {
-    let resolved_ids = resolve_feature_ids(&collection.features);
+/// Extract all polygon / multi-polygon features from `table` with deterministic
+/// resolved feature identifiers and exact Karney WGS84 geodesic areas.
+fn extract_aoi_polygons(table: &FeatureTable) -> Vec<AoiPolygonInfo> {
     let mut out = Vec::new();
-    for (idx, feature) in collection.features.iter().enumerate() {
-        let area_m2 = match &feature.geometry {
+    for (idx, geom) in table.geometries().iter().enumerate() {
+        let Some(geometry) = geom.as_ref() else {
+            continue;
+        };
+        let area_m2 = match geometry {
             GeoJsonGeometry::Polygon(p) => polygon_area_m2(p),
             GeoJsonGeometry::MultiPolygon(ps) => ps.iter().map(polygon_area_m2).sum(),
             _ => continue,
         };
-        let id = resolved_ids
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| format!("feature_{idx}"));
-        let name = feature
-            .name
-            .as_deref()
+        let id = table
+            .feature_id(idx)
+            .map_or_else(|| format!("feature_{idx}"), str::to_owned);
+        let name = table
+            .feature_name(idx)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map_or_else(|| id.clone(), str::to_owned);
@@ -84,7 +83,7 @@ fn extract_aoi_polygons(collection: &GeoJsonFeatureCollection) -> Vec<AoiPolygon
             id,
             name,
             area_m2,
-            geometry: feature.geometry.clone(),
+            geometry: geometry.clone(),
         });
     }
     out
@@ -1276,13 +1275,13 @@ fn failed_zonal_rows(
 pub(crate) fn run_zonal_series_job(
     target: &EvalLayerTarget<AnalyticsTargetKind>,
     aoi_name: &str,
-    collection: &GeoJsonFeatureCollection,
+    table: &FeatureTable,
     weighting: WeightMode,
     metric: AnalyticsMetric,
     cancel: &CancelToken,
     mut on_progress: impl FnMut(AnalyticsProgress),
 ) -> Result<ZonalSeriesResult, String> {
-    let polygons = extract_aoi_polygons(collection);
+    let polygons = extract_aoi_polygons(table);
     if polygons.is_empty() {
         return Err(format!(
             "Vector layer '{aoi_name}' contains no Polygon or MultiPolygon features"
@@ -1338,7 +1337,7 @@ pub(crate) fn run_zonal_series_job(
             open_geocells,
             negative_ocean,
         }) => {
-            let geocells = collection_geocells(collection, MAX_AOI_MOSAIC_GEOCELLS).map_err(|_| {
+            let geocells = table_geocells(table, MAX_AOI_MOSAIC_GEOCELLS).map_err(|_| {
                 format!(
                     "AOI spans more than {MAX_AOI_MOSAIC_GEOCELLS} DEM mosaic geocells (exceeding the {MAX_AOI_MOSAIC_GEOCELLS}-geocell safety guardrail); narrow the AOI or select fewer parcels"
                 )

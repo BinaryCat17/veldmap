@@ -19,6 +19,57 @@ use basemap_tab::show_basemap_tab;
 use cache_tab::show_cache_tab;
 use stac_tab::show_stac_tab;
 
+/// Action emitted by the shared named-profile selector bar in Settings tabs.
+pub(super) enum ProfileBarAction {
+    None,
+    Add,
+    Delete,
+}
+
+/// Render the shared `Profile: [ComboBox] [+ Add] [Delete]` toolbar used by
+/// the Basemap (BYOK XYZ) and STAC / Cloud Settings tabs.
+pub(super) fn show_profile_selector_bar<T>(
+    ui: &mut egui::Ui,
+    combo_id: &str,
+    profiles: &[T],
+    active_profile: &mut usize,
+    name_of: fn(&T) -> &str,
+    add_hover: &str,
+    delete_hover: &str,
+) -> ProfileBarAction {
+    let mut action = ProfileBarAction::None;
+    ui.horizontal(|ui| {
+        ui.label("Profile:");
+        if profiles.is_empty() {
+            ui.weak("None configured");
+        } else {
+            let active_idx = (*active_profile).min(profiles.len() - 1);
+            *active_profile = active_idx;
+            let selected_label = name_of(&profiles[active_idx]);
+            egui::ComboBox::from_id_salt(combo_id)
+                .selected_text(selected_label)
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    for (idx, p) in profiles.iter().enumerate() {
+                        ui.selectable_value(active_profile, idx, name_of(p));
+                    }
+                });
+        }
+        if ui.small_button("+ Add").on_hover_text(add_hover).clicked() {
+            action = ProfileBarAction::Add;
+        }
+        if !profiles.is_empty()
+            && ui
+                .small_button("Delete")
+                .on_hover_text(delete_hover)
+                .clicked()
+        {
+            action = ProfileBarAction::Delete;
+        }
+    });
+    action
+}
+
 /// Active tab inside the unified Settings modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SettingsTab {

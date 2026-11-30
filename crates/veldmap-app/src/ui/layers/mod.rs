@@ -25,7 +25,7 @@ use crate::basemap::{XyzOverlayEdit, XyzOverlayId, XyzOverlaySummary};
 use crate::layers::{LayerId, LayerSummary, LocalBandMathSpec, OverlayEdit};
 use crate::vectors::{VectorEdit, VectorLayerId, VectorLayerSummary};
 
-use super::widgets::submitted_with_enter;
+use super::widgets::{show_opacity_slider, submitted_with_enter};
 use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use band_math_builder::{BandMathBuilderState, has_band_math_inputs, show_band_math_builder};
@@ -383,21 +383,15 @@ fn show_xyz_overlay_card(
                 });
             });
 
-            ui.horizontal(|ui| {
-                let mut opacity = ov.opacity;
-                let resp = ui.add(
-                    egui::Slider::new(&mut opacity, 0.0..=1.0)
-                        .text("Opacity")
-                        .fixed_decimals(2),
-                );
-                if resp.changed() || resp.drag_stopped() {
-                    actions.push(LayerUiAction::EditXyzOverlay {
-                        id: ov.id,
-                        edit: XyzOverlayEdit::SetOpacity(opacity),
-                        persist: EditPersist::OnCommit(resp.drag_stopped() || !resp.dragged()),
-                    });
-                }
-            });
+            if let Some((opacity, commit)) =
+                show_opacity_slider(ui, ("xyz_overlay", ov.id.0), ov.opacity)
+            {
+                actions.push(LayerUiAction::EditXyzOverlay {
+                    id: ov.id,
+                    edit: XyzOverlayEdit::SetOpacity(opacity),
+                    persist: EditPersist::OnCommit(commit),
+                });
+            }
 
             ui.horizontal(|ui| {
                 let meta = match ov.profile_name.as_deref() {

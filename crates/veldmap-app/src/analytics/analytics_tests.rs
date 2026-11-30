@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::{
-    Frame, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, Polygon,
-    Projection, Ring,
+    FeatureTable, Frame, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint,
+    Polygon, Projection, Ring,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_net::test_support::{
@@ -44,6 +44,10 @@ use super::{
     AnalyticsController, AnalyticsMetric, AnalyticsResult, EpochRowStatus, WeightMode,
     export_pixel_series_csv, export_zonal_series_csv, run_pixel_series_job, run_zonal_series_job,
 };
+
+fn aoi_table(features: Vec<GeoJsonFeature>) -> FeatureTable {
+    FeatureTable::from_geojson(&GeoJsonFeatureCollection { features })
+}
 
 struct TestHarness {
     overlays: OverlayManager,
@@ -239,14 +243,12 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
         exterior: rect_ring_on_frame(&frame, 32, 32, 0.0, 10.0, 2.0, 14.0),
         holes: Vec::new(),
     };
-    let collection = GeoJsonFeatureCollection {
-        features: vec![
-            GeoJsonFeature::new(Some("North Plot".into()), GeoJsonGeometry::Polygon(p1))
-                .with_id("PARCEL-1"),
-            GeoJsonFeature::new(Some("Clouded Strip".into()), GeoJsonGeometry::Polygon(p2))
-                .with_id("PARCEL-2"),
-        ],
-    };
+    let collection = aoi_table(vec![
+        GeoJsonFeature::new(Some("North Plot".into()), GeoJsonGeometry::Polygon(p1))
+            .with_id("PARCEL-1"),
+        GeoJsonFeature::new(Some("Clouded Strip".into()), GeoJsonGeometry::Polygon(p2))
+            .with_id("PARCEL-2"),
+    ]);
 
     let target = h
         .overlays
@@ -294,15 +296,13 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
         .snapshot_analytics_target(grad_id)
         .expect("snapshot gradient");
     let grad_frame = utm37_frame(16, 16, 10_000.0);
-    let grad_col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Full".into()),
-            GeoJsonGeometry::Polygon(Polygon {
-                exterior: rect_ring_on_frame(&grad_frame, 16, 16, 0.0, 0.0, 16.0, 16.0),
-                holes: Vec::new(),
-            }),
-        )],
-    };
+    let grad_col = aoi_table(vec![GeoJsonFeature::new(
+        Some("Full".into()),
+        GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&grad_frame, 16, 16, 0.0, 0.0, 16.0, 16.0),
+            holes: Vec::new(),
+        }),
+    )]);
     let unw = run_zonal_series_job(
         &grad_target,
         "grad",
@@ -453,12 +453,10 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
         exterior: rect_ring_on_frame(&frame, 16, 16, 2.0, 2.0, 10.0, 10.0),
         holes: Vec::new(),
     };
-    let col = Arc::new(GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Block A".into()),
-            GeoJsonGeometry::Polygon(poly),
-        )],
-    });
+    let col = Arc::new(aoi_table(vec![GeoJsonFeature::new(
+        Some("Block A".into()),
+        GeoJsonGeometry::Polygon(poly),
+    )]));
     let zonal = run_zonal_series_job(
         &target,
         "blocks.geojson",
@@ -647,12 +645,10 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
         exterior: rect_ring_on_frame(&frame, 384, 256, 0.0, 0.0, 384.0, 256.0),
         holes: Vec::new(),
     };
-    let col = GeoJsonFeatureCollection {
-        features: vec![
-            GeoJsonFeature::new(Some("All 6 Tiles".into()), GeoJsonGeometry::Polygon(poly))
-                .with_id("REMOTE-1"),
-        ],
-    };
+    let col = aoi_table(vec![
+        GeoJsonFeature::new(Some("All 6 Tiles".into()), GeoJsonGeometry::Polygon(poly))
+            .with_id("REMOTE-1"),
+    ]);
     let cancel = CancelToken::new();
     let res = run_zonal_series_job(
         &target,
@@ -699,15 +695,13 @@ fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
         .snapshot_analytics_target(layer_id)
         .expect("snapshot simple pixel");
     let frame = utm37_frame(16, 16, 10.0);
-    let col = Arc::new(GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Parcel".into()),
-            GeoJsonGeometry::Polygon(Polygon {
-                exterior: rect_ring_on_frame(&frame, 16, 16, 2.0, 2.0, 10.0, 10.0),
-                holes: Vec::new(),
-            }),
-        )],
-    });
+    let col = Arc::new(aoi_table(vec![GeoJsonFeature::new(
+        Some("Parcel".into()),
+        GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 16, 16, 2.0, 2.0, 10.0, 10.0),
+            holes: Vec::new(),
+        }),
+    )]));
 
     let wakeup: Wakeup = Arc::new(|| {});
     let shutdown = CancelToken::new();
@@ -821,12 +815,10 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
         exterior: rect_ring_on_frame(&frame, 16, 16, 2.0, 2.0, 14.0, 14.0),
         holes: Vec::new(),
     };
-    let ft_col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Slope Plot".into()),
-            GeoJsonGeometry::Polygon(inner_poly),
-        )],
-    };
+    let ft_col = aoi_table(vec![GeoJsonFeature::new(
+        Some("Slope Plot".into()),
+        GeoJsonGeometry::Polygon(inner_poly),
+    )]);
     let cancel = CancelToken::new();
     let slope_res = run_zonal_series_job(
         &ft_target,
@@ -906,12 +898,10 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
         },
         holes: Vec::new(),
     };
-    let mosaic_col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Alpine Seam".into()),
-            GeoJsonGeometry::Polygon(mosaic_poly),
-        )],
-    };
+    let mosaic_col = aoi_table(vec![GeoJsonFeature::new(
+        Some("Alpine Seam".into()),
+        GeoJsonGeometry::Polygon(mosaic_poly),
+    )]);
 
     let elev_res = run_zonal_series_job(
         &dm_target,
@@ -969,12 +959,10 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
         },
         holes: Vec::new(),
     };
-    let huge_col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Too Big".into()),
-            GeoJsonGeometry::Polygon(huge_poly),
-        )],
-    };
+    let huge_col = aoi_table(vec![GeoJsonFeature::new(
+        Some("Too Big".into()),
+        GeoJsonGeometry::Polygon(huge_poly),
+    )]);
     let huge_err = run_zonal_series_job(
         &dm_target,
         "huge_aoi",
@@ -1021,12 +1009,10 @@ fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighti
         exterior: rect_ring_on_frame(&frame, 32, 32, 2.0, 2.0, 30.0, 30.0),
         holes: Vec::new(),
     };
-    let col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("4-Tile Slope".into()),
-            GeoJsonGeometry::Polygon(poly),
-        )],
-    };
+    let col = aoi_table(vec![GeoJsonFeature::new(
+        Some("4-Tile Slope".into()),
+        GeoJsonGeometry::Polygon(poly),
+    )]);
     let res = run_zonal_series_job(
         &dem_target,
         "multi_tile_aoi",
@@ -1098,12 +1084,10 @@ fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighti
         },
         holes: Vec::new(),
     };
-    let band_col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("50N Transition".into()),
-            GeoJsonGeometry::Polygon(band_poly),
-        )],
-    };
+    let band_col = aoi_table(vec![GeoJsonFeature::new(
+        Some("50N Transition".into()),
+        GeoJsonGeometry::Polygon(band_poly),
+    )]);
     let coslat_res = run_zonal_series_job(
         &dm_target,
         "band_aoi",
@@ -1216,15 +1200,13 @@ fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_s
 
     // 2. Zonal AOI spanning equal columns on left half (x in 4..8 -> +0.5) and right half
     //    (x in 8..12 -> -0.5): cloud holes filled by Scene 1 => 0 masked px, mean == 0.0!
-    let col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Composite Parcel".into()),
-            GeoJsonGeometry::Polygon(Polygon {
-                exterior: rect_ring_on_frame(&frame, 16, 16, 4.0, 4.0, 12.0, 12.0),
-                holes: Vec::new(),
-            }),
-        )],
-    };
+    let col = aoi_table(vec![GeoJsonFeature::new(
+        Some("Composite Parcel".into()),
+        GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 16, 16, 4.0, 4.0, 12.0, 12.0),
+            holes: Vec::new(),
+        }),
+    )]);
     let zonal = run_zonal_series_job(
         &target,
         "composite_aoi",
@@ -1343,15 +1325,13 @@ fn finest_gsd_canonical_grid_and_chm_vertical_unit_normalization_in_eval_and_zon
         .expect("snapshot CHM target");
 
     let frame_10m = utm37_frame(32, 32, 10.0);
-    let col = GeoJsonFeatureCollection {
-        features: vec![GeoJsonFeature::new(
-            Some("Stand 1".into()),
-            GeoJsonGeometry::Polygon(Polygon {
-                exterior: rect_ring_on_frame(&frame_10m, 32, 32, 0.0, 0.0, 10.0, 10.0),
-                holes: Vec::new(),
-            }),
-        )],
-    };
+    let col = aoi_table(vec![GeoJsonFeature::new(
+        Some("Stand 1".into()),
+        GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame_10m, 32, 32, 0.0, 0.0, 10.0, 10.0),
+            holes: Vec::new(),
+        }),
+    )]);
     let cancel = CancelToken::new();
     let zonal = run_zonal_series_job(
         &target,

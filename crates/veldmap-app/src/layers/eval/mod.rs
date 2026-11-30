@@ -42,7 +42,7 @@ pub(crate) use open::{
     refresh_and_reopen_remote_band_ctx,
 };
 pub(in crate::layers) use open::{open_dem_mosaic_geocell_url, refresh_remote_cog_blocking};
-pub(crate) use polygon_mask::{ProjectedPolygonMask, collection_geocells};
+pub(crate) use polygon_mask::{ProjectedPolygonMask, table_geocells};
 pub(crate) use snapshot::{
     AnalyticsEpochPlan, AnalyticsTargetKind, CatalogMosaicEvalScene, CatalogMosaicEvalTarget,
     DemMosaicTarget, EvalLayerTarget, EvalRuntimeCtx, GeoTiffExportKind,

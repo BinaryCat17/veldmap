@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    ExportCrs, Frame, FrameExportGeoref, GeoJsonFeatureCollection, shift_pixel_affine_origin,
+    ExportCrs, FeatureTable, Frame, FrameExportGeoref, shift_pixel_affine_origin,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_raster::{
@@ -27,7 +27,7 @@ use crate::layers::GeocellCoord;
 use crate::layers::eval::{
     CatalogMosaicEvalScene, CatalogMosaicEvalTarget, DemMosaicTarget, EvalLayerTarget,
     EvalPixelOutcome, GeoTiffExportKind, PreparedScalarEvaluator, ProjectedPolygonMask,
-    ScalarEvalSpec, collection_geocells, eval_temporal_delta, open_dem_mosaic_geocell_for_eval,
+    ScalarEvalSpec, eval_temporal_delta, open_dem_mosaic_geocell_for_eval, table_geocells,
 };
 use crate::worker::JobController;
 
@@ -204,7 +204,7 @@ impl ExportPlanError {
 
 fn resolve_dem_mosaic_single_geocell(
     bounds: GeoTiffExportBounds,
-    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> Result<GeocellCoord, String> {
     match bounds {
@@ -237,10 +237,10 @@ fn resolve_dem_mosaic_single_geocell(
             }
         }
         GeoTiffExportBounds::ActiveAoi(_) => {
-            let col = aoi_collection.ok_or_else(|| {
+            let table = aoi_table.ok_or_else(|| {
                 "Selected AOI vector layer is unavailable or contains no polygons.".to_owned()
             })?;
-            match collection_geocells(col, 1) {
+            match table_geocells(table, 1) {
                 Ok(cells) if cells.len() == 1 => Ok(cells[0]),
                 Ok(_) => Err(
                     "Selected AOI vector layer contains no valid polygons.".to_owned(),
@@ -257,7 +257,7 @@ fn resolve_dem_mosaic_single_geocell(
 fn resolve_export_plan(
     target: &EvalLayerTarget<GeoTiffExportKind>,
     bounds: GeoTiffExportBounds,
-    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> Result<ResolvedExportPlan, ExportPlanError> {
     let Some((width, height)) = target.dimensions() else {
@@ -306,13 +306,13 @@ fn resolve_export_plan(
             (rect, None)
         }
         GeoTiffExportBounds::ActiveAoi(_) => {
-            let col = aoi_collection.ok_or_else(|| {
+            let table = aoi_table.ok_or_else(|| {
                 ExportPlanError::WithoutRect(
                     "Selected AOI vector layer is unavailable or contains no polygons.".to_owned(),
                 )
             })?;
-            let mask = ProjectedPolygonMask::from_collection(col, frame, width, height)
-                .ok_or_else(|| {
+            let mask =
+                ProjectedPolygonMask::from_table(table, frame, width, height).ok_or_else(|| {
                     ExportPlanError::WithoutRect(
                         "Selected AOI polygons do not intersect this raster's footprint."
                             .to_owned(),
@@ -365,7 +365,7 @@ fn resolve_export_plan(
 fn catalog_scene_intersects_bounds(
     scene: &CatalogMosaicEvalScene,
     bounds: GeoTiffExportBounds,
-    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> bool {
     let r = scene.spec.reference_input();
@@ -374,9 +374,9 @@ fn catalog_scene_intersects_bounds(
         GeoTiffExportBounds::CurrentViewport => viewport_bbox
             .and_then(|bbox| viewport_bbox_to_pixel_rect(bbox, &r.frame, r.width(), r.height()))
             .is_some(),
-        GeoTiffExportBounds::ActiveAoi(_) => aoi_collection
-            .and_then(|col| {
-                ProjectedPolygonMask::from_collection(col, &r.frame, r.width(), r.height())
+        GeoTiffExportBounds::ActiveAoi(_) => aoi_table
+            .and_then(|table| {
+                ProjectedPolygonMask::from_table(table, &r.frame, r.width(), r.height())
             })
             .is_some(),
     }
@@ -386,7 +386,7 @@ fn resolve_catalog_mosaic_export_target(
     target: &EvalLayerTarget<GeoTiffExportKind>,
     mosaic: &CatalogMosaicEvalTarget,
     bounds: GeoTiffExportBounds,
-    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> Result<EvalLayerTarget<GeoTiffExportKind>, String> {
     if matches!(bounds, GeoTiffExportBounds::FullExtent) {
@@ -398,14 +398,14 @@ fn resolve_catalog_mosaic_export_target(
     if matches!(bounds, GeoTiffExportBounds::CurrentViewport) && viewport_bbox.is_none() {
         return Err("Current viewport does not intersect the globe.".to_owned());
     }
-    if matches!(bounds, GeoTiffExportBounds::ActiveAoi(_)) && aoi_collection.is_none() {
+    if matches!(bounds, GeoTiffExportBounds::ActiveAoi(_)) && aoi_table.is_none() {
         return Err("Selected AOI vector layer is unavailable or contains no polygons.".to_owned());
     }
 
     let matching_b: Vec<&CatalogMosaicEvalScene> = mosaic
         .scenes_b
         .iter()
-        .filter(|s| catalog_scene_intersects_bounds(s, bounds, aoi_collection, viewport_bbox))
+        .filter(|s| catalog_scene_intersects_bounds(s, bounds, aoi_table, viewport_bbox))
         .collect();
     if matching_b.is_empty() {
         return Err(
@@ -424,7 +424,7 @@ fn resolve_catalog_mosaic_export_target(
         let matching_a: Vec<&CatalogMosaicEvalScene> = mosaic
             .scenes_a
             .iter()
-            .filter(|s| catalog_scene_intersects_bounds(s, bounds, aoi_collection, viewport_bbox))
+            .filter(|s| catalog_scene_intersects_bounds(s, bounds, aoi_table, viewport_bbox))
             .collect();
         if matching_a.is_empty() {
             return Err(
@@ -476,7 +476,7 @@ fn resolve_catalog_mosaic_export_target(
 pub(crate) fn preview_geotiff_export(
     target: &EvalLayerTarget<GeoTiffExportKind>,
     bounds: GeoTiffExportBounds,
-    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> GeoTiffExportPreview {
     if let GeoTiffExportKind::DemMosaic(DemMosaicTarget {
@@ -486,7 +486,7 @@ pub(crate) fn preview_geotiff_export(
     }) = &target.kind
     {
         let description = target.kind.description();
-        return match resolve_dem_mosaic_single_geocell(bounds, aoi_collection, viewport_bbox) {
+        return match resolve_dem_mosaic_single_geocell(bounds, aoi_table, viewport_bbox) {
             Err(message) => GeoTiffExportPreview {
                 layer_id: target.layer_id,
                 layer_name: target.layer_name.clone(),
@@ -532,7 +532,7 @@ pub(crate) fn preview_geotiff_export(
                     return preview_geotiff_export(
                         &single_target,
                         bounds,
-                        aoi_collection,
+                        aoi_table,
                         viewport_bbox,
                     );
                 }
@@ -564,12 +564,10 @@ pub(crate) fn preview_geotiff_export(
             target,
             mosaic,
             bounds,
-            aoi_collection,
+            aoi_table,
             viewport_bbox,
         ) {
-            Ok(resolved) => {
-                preview_geotiff_export(&resolved, bounds, aoi_collection, viewport_bbox)
-            }
+            Ok(resolved) => preview_geotiff_export(&resolved, bounds, aoi_table, viewport_bbox),
             Err(message) => GeoTiffExportPreview {
                 layer_id: target.layer_id,
                 layer_name: target.layer_name.clone(),
@@ -600,7 +598,7 @@ pub(crate) fn preview_geotiff_export(
         None => ("Unknown".to_owned(), false),
     };
 
-    match resolve_export_plan(target, bounds, aoi_collection, viewport_bbox) {
+    match resolve_export_plan(target, bounds, aoi_table, viewport_bbox) {
         Ok(plan) => {
             let pixels = u64::from(plan.rect.width).saturating_mul(u64::from(plan.rect.height));
             let est_bytes = pixels.saturating_mul(4);
@@ -685,7 +683,7 @@ pub(crate) fn run_geotiff_export_job(
     output_path: &Path,
     bounds: GeoTiffExportBounds,
     compression_choice: GeoTiffCompressionChoice,
-    aoi_collection: Option<&GeoJsonFeatureCollection>,
+    aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
     cancel: &CancelToken,
     mut on_progress: impl FnMut(GeoTiffExportProgress),
@@ -700,7 +698,7 @@ pub(crate) fn run_geotiff_export_job(
         negative_ocean,
     }) = &target.kind
     {
-        let coord = resolve_dem_mosaic_single_geocell(bounds, aoi_collection, viewport_bbox)?;
+        let coord = resolve_dem_mosaic_single_geocell(bounds, aoi_table, viewport_bbox)?;
         if negative_ocean.contains(&coord) {
             return Err(format!(
                 "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
@@ -732,7 +730,7 @@ pub(crate) fn run_geotiff_export_job(
             output_path,
             bounds,
             compression_choice,
-            aoi_collection,
+            aoi_table,
             viewport_bbox,
             cancel,
             on_progress,
@@ -740,26 +738,21 @@ pub(crate) fn run_geotiff_export_job(
     }
 
     if let GeoTiffExportKind::CatalogMosaic(mosaic) = &target.kind {
-        let resolved_target = resolve_catalog_mosaic_export_target(
-            target,
-            mosaic,
-            bounds,
-            aoi_collection,
-            viewport_bbox,
-        )?;
+        let resolved_target =
+            resolve_catalog_mosaic_export_target(target, mosaic, bounds, aoi_table, viewport_bbox)?;
         return run_geotiff_export_job(
             &resolved_target,
             output_path,
             bounds,
             compression_choice,
-            aoi_collection,
+            aoi_table,
             viewport_bbox,
             cancel,
             on_progress,
         );
     }
 
-    let plan = resolve_export_plan(target, bounds, aoi_collection, viewport_bbox)
+    let plan = resolve_export_plan(target, bounds, aoi_table, viewport_bbox)
         .map_err(ExportPlanError::into_message)?;
     let (out_w_full, out_h_full) = target
         .dimensions()
@@ -1042,7 +1035,7 @@ enum ExportCmd {
         output_path: PathBuf,
         bounds: GeoTiffExportBounds,
         compression: GeoTiffCompressionChoice,
-        aoi_collection: Option<Arc<GeoJsonFeatureCollection>>,
+        aoi_table: Option<Arc<FeatureTable>>,
         viewport_bbox: Option<[f64; 4]>,
     },
 }
@@ -1067,14 +1060,14 @@ impl GeoTiffExportController {
                     output_path,
                     bounds,
                     compression,
-                    aoi_collection,
+                    aoi_table,
                     viewport_bbox,
                 } => run_geotiff_export_job(
                     &target,
                     &output_path,
                     bounds,
                     compression,
-                    aoi_collection.as_deref(),
+                    aoi_table.as_deref(),
                     viewport_bbox,
                     cancel,
                     on_progress,
@@ -1106,7 +1099,7 @@ impl GeoTiffExportController {
         output_path: PathBuf,
         bounds: GeoTiffExportBounds,
         compression: GeoTiffCompressionChoice,
-        aoi_collection: Option<Arc<GeoJsonFeatureCollection>>,
+        aoi_table: Option<Arc<FeatureTable>>,
         viewport_bbox: Option<[f64; 4]>,
     ) -> Result<(), String> {
         let initial_progress = GeoTiffExportProgress {
@@ -1123,7 +1116,7 @@ impl GeoTiffExportController {
                     output_path,
                     bounds,
                     compression,
-                    aoi_collection,
+                    aoi_table,
                     viewport_bbox,
                 },
                 initial_progress,
