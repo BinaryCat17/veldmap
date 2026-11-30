@@ -13,7 +13,8 @@ use crate::geo::geodesic::{
     PlanarPolygonMeasurement, geodesic_geometry_area_m2, planar_geometry_area_m2,
 };
 use crate::geo::geojson::{
-    GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, resolve_feature_ids,
+    GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, deduplicate_ids,
+    for_each_geometry_point, resolve_feature_ids,
 };
 use crate::geo::shapes::GeoPoint;
 
@@ -280,7 +281,7 @@ impl AttributeColumn {
                     AttributeValue::Int(i) => Some(i),
                     AttributeValue::Bool(b) => Some(i64::from(b)),
                     AttributeValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
-                        if f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                        if f >= i64::MIN as f64 && f < i64::MAX as f64 {
                             Some(f as i64)
                         } else {
                             None
@@ -704,7 +705,7 @@ impl FeatureTable {
     pub fn bounds(&self) -> Option<FootprintBounds> {
         frame_visit(|emit| {
             for geom in self.geometries.iter().flatten() {
-                visit_geometry_points(geom, |p| emit(p.lat, p.lon));
+                for_each_geometry_point(geom, |p| emit(p.lat, p.lon));
             }
         })
     }
@@ -829,12 +830,16 @@ impl FeatureTable {
                 let Some(actual) = self.attribute(row, column) else {
                     return false;
                 };
-                if actual == *value {
-                    return true;
-                }
-                match (actual.as_f64(), value.as_f64()) {
-                    (Some(a), Some(b)) => (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0),
-                    _ => false,
+                match (&actual, value) {
+                    // Exact integer comparison: never lose precision via f64 tolerance on large IDs.
+                    (AttributeValue::Int(a), AttributeValue::Int(b)) => a == b,
+                    _ if actual == *value => true,
+                    _ => match (actual.as_f64(), value.as_f64()) {
+                        (Some(a), Some(b)) => {
+                            (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
+                        }
+                        _ => false,
+                    },
                 }
             }
             AttributeFilter::ContainsIgnoreCase { column, needle } => {
@@ -923,56 +928,5 @@ fn resolve_unique_ids(raw_ids: &[Option<String>], names: &[Option<String>]) -> V
             format!("feature_{i}")
         })
         .collect();
-    let raw_set: HashSet<&str> = raw.iter().map(String::as_str).collect();
-    let mut used: HashSet<String> = HashSet::with_capacity(raw.len());
-    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(raw.len());
-    let mut out = Vec::with_capacity(raw.len());
-    for base in &raw {
-        if !used.contains(base.as_str()) {
-            used.insert(base.clone());
-            out.push(base.clone());
-            continue;
-        }
-        let occ = seen.entry(base.as_str()).or_insert(1);
-        let candidate = loop {
-            *occ += 1;
-            let cand = format!("{base}#{occ}");
-            if !used.contains(&cand) && !raw_set.contains(cand.as_str()) {
-                break cand;
-            }
-        };
-        used.insert(candidate.clone());
-        out.push(candidate);
-    }
-    out
-}
-
-fn visit_geometry_points(geom: &GeoJsonGeometry, mut visit: impl FnMut(GeoPoint)) {
-    match geom {
-        GeoJsonGeometry::Point(p) => visit(*p),
-        GeoJsonGeometry::MultiPoint(pts) | GeoJsonGeometry::LineString(pts) => {
-            for &p in pts {
-                visit(p);
-            }
-        }
-        GeoJsonGeometry::MultiLineString(lines) => {
-            for line in lines {
-                for &p in line {
-                    visit(p);
-                }
-            }
-        }
-        GeoJsonGeometry::Polygon(poly) => {
-            for &p in &poly.exterior.points {
-                visit(p);
-            }
-        }
-        GeoJsonGeometry::MultiPolygon(polys) => {
-            for poly in polys {
-                for &p in &poly.exterior.points {
-                    visit(p);
-                }
-            }
-        }
-    }
+    deduplicate_ids(&raw)
 }

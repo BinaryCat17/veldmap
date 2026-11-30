@@ -176,7 +176,7 @@ where
     Ok(value)
 }
 
-fn create_unique_temp(
+pub(crate) fn create_unique_temp(
     path: &Path,
     private: bool,
 ) -> Result<(PathBuf, PathBuf, File), StorageError> {

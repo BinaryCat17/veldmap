@@ -75,8 +75,9 @@ impl FeatureSpatialIndex {
     }
 
     /// Return candidate feature row indices whose 3D unit-sphere AABB intersects
-    /// `pt` expanded by `tolerance_m` metres (conservatively using WGS84
-    /// semi-minor radius so oblate curvature never causes misses).
+    /// `pt` expanded by `tolerance_m` metres (conservatively using the WGS84
+    /// equatorial meridional radius of curvature `a * (1 - e²)` so oblate
+    /// curvature never causes misses).
     ///
     /// Returned indices are sorted in ascending order.
     pub fn query_point_candidates(&self, pt: GeoPoint, tolerance_m: f64) -> Vec<usize> {
@@ -84,8 +85,10 @@ impl FeatureSpatialIndex {
             return Vec::new();
         }
         let u = geo_to_unit_sphere(pt);
-        // Chord expansion on the unit sphere using semi-minor axis (conservative upper bound).
-        let delta = (tolerance_m.max(0.0) / WGS84.semi_minor_m()).min(2.0) + UNIT_AABB_EPS * 4.0;
+        // Minimum radius of curvature on WGS84 is the equatorial meridional radius
+        // M(0) = a * (1 - e²) ≈ 6,335,439.33 m (< b ≈ 6,356,752.31 m).
+        let min_curvature_radius_m = WGS84.semi_major_m * (1.0 - WGS84.eccentricity_sq());
+        let delta = (tolerance_m.max(0.0) / min_curvature_radius_m).min(2.0) + UNIT_AABB_EPS * 4.0;
         let query = AABB::from_corners(
             [u[0] - delta, u[1] - delta, u[2] - delta],
             [u[0] + delta, u[1] + delta, u[2] + delta],
@@ -176,6 +179,64 @@ impl UnitAabbAcc {
         }
     }
 
+    /// Include the exact 3D unit-sphere AABB of the geographic rectangle
+    /// `[lat_lo..=lat_hi] × [lon_lo..=lon_hi]` (with `lat_lo <= lat_hi` and
+    /// `lon_lo <= lon_hi`) in O(1) time and zero heap allocations.
+    ///
+    /// Because `x = cos(φ) cos(λ)`, `y = cos(φ) sin(λ)`, and `z = sin(φ)` are
+    /// separable on `[-90°, 90°] × [lon_lo, lon_hi]` with `cos(φ) >= 0`, all
+    /// extrema occur on the Cartesian product of latitude extrema
+    /// (`{lat_lo, lat_hi, [0°]}`) and longitude extrema
+    /// (`{lon_lo, lon_hi, [strict multiples of 90°]}`).
+    fn include_lat_lon_box(&mut self, lat_lo: f64, lon_lo: f64, lat_hi: f64, lon_hi: f64) {
+        let mut lats = [0.0; 3];
+        let mut lat_len = 0usize;
+        lats[lat_len] = lat_lo;
+        lat_len += 1;
+        if lat_hi != lat_lo {
+            lats[lat_len] = lat_hi;
+            lat_len += 1;
+        }
+        if lat_lo < 0.0 && lat_hi > 0.0 {
+            lats[lat_len] = 0.0;
+            lat_len += 1;
+        }
+
+        let mut lons = [0.0; 6];
+        let mut lon_len = 0usize;
+        let span = lon_hi - lon_lo;
+        if !span.is_finite() || span >= 360.0 {
+            lons[..4].copy_from_slice(&[0.0, 90.0, 180.0, 270.0]);
+            lon_len = 4;
+        } else {
+            let base = lon_lo.rem_euclid(360.0);
+            let end = base + span.max(0.0);
+            lons[lon_len] = base;
+            lon_len += 1;
+            if end != base {
+                lons[lon_len] = end;
+                lon_len += 1;
+            }
+            // With `0 <= base < 360` and `end < base + 360 < 720`, at most 4
+            // strict multiples of 90° can fall inside `(base, end)`.
+            let k_start = (base / 90.0).floor() as i32 + 1;
+            let k_end = (end / 90.0).ceil() as i32 - 1;
+            for k in k_start..=k_end {
+                let m = f64::from(k) * 90.0;
+                if m > base && m < end && lon_len < lons.len() {
+                    lons[lon_len] = m;
+                    lon_len += 1;
+                }
+            }
+        }
+
+        for &lat in &lats[..lat_len] {
+            for &lon in &lons[..lon_len] {
+                self.include_point(GeoPoint::new(lat, lon));
+            }
+        }
+    }
+
     /// Include all unit-sphere extrema along an edge between `a` and `b`
     /// (covering both unwound `(lat, lon)` linear segments used by
     /// point-in-polygon and minor great-circle arcs used by polyline hit-tests).
@@ -188,35 +249,16 @@ impl UnitAabbAcc {
         self.include_vec(ua);
         self.include_vec(ub);
 
-        // 1. Unwound (lat, lon) edge crossings of equator and cardinal meridians
-        //    so planar-in-(lat, lon) polygon edges never bow outside the AABB.
+        // 1. Exact unit-sphere AABB of the unwound `(lat, lon)` edge rectangle
+        //    so diagonal planar-in-(lat, lon) polygon edges (where `cos(φ) sin(λ)`
+        //    peaks off-midpoint) can never bow outside the spatial index AABB.
         let lon_b = unwind(a.lon, b.lon);
-        let dlat = b.lat - a.lat;
-        let dlon = lon_b - a.lon;
-        // Midpoint handles curved parallel arcs cleanly.
-        self.include_point(GeoPoint::new(0.5 * (a.lat + b.lat), 0.5 * (a.lon + lon_b)));
-        if dlat.abs() > 1e-12 && a.lat * b.lat < 0.0 {
-            let t = -a.lat / dlat;
-            if (0.0..=1.0).contains(&t) {
-                self.include_point(GeoPoint::new(0.0, a.lon + t * dlon));
-            }
-        }
-        if dlon.abs() > 1e-12 {
-            let lo = a.lon.min(lon_b);
-            let hi = a.lon.max(lon_b);
-            // Check every multiple of 90° strictly between lo and hi.
-            let k_start = (lo / 90.0).floor() as i32;
-            let k_end = (hi / 90.0).ceil() as i32;
-            for k in k_start..=k_end {
-                let m = f64::from(k) * 90.0;
-                if m > lo && m < hi {
-                    let t = (m - a.lon) / dlon;
-                    if (0.0..=1.0).contains(&t) {
-                        self.include_point(GeoPoint::new(a.lat + t * dlat, m));
-                    }
-                }
-            }
-        }
+        self.include_lat_lon_box(
+            a.lat.min(b.lat),
+            a.lon.min(lon_b),
+            a.lat.max(b.lat),
+            a.lon.max(lon_b),
+        );
 
         // 2. Exact minor great-circle arc extrema for polyline hit-testing.
         let dot = (ua[0] * ub[0] + ua[1] * ub[1] + ua[2] * ub[2]).clamp(-1.0, 1.0);
@@ -261,11 +303,14 @@ impl UnitAabbAcc {
         }
     }
 
-    fn include_polygon(&mut self, poly: &Polygon, geom: &GeoJsonGeometry) {
+    fn include_polygon_rings(&mut self, poly: &Polygon) {
         self.include_ring_edges(&poly.exterior.points);
         for hole in &poly.holes {
             self.include_ring_edges(&hole.points);
         }
+    }
+
+    fn include_cardinal_points(&mut self, geom: &GeoJsonGeometry) {
         // Any interior extremum of x, y, or z on S² can occur only at the 6
         // cardinal axis points (±1, 0, 0), (0, ±1, 0), (0, 0, ±1).
         const CARDINAL_POINTS: [(GeoPoint, [f64; 3]); 6] = [
@@ -330,11 +375,15 @@ fn geometry_unit_sphere_aabb(geom: &GeoJsonGeometry) -> Option<AABB<[f64; 3]>> {
                 }
             }
         }
-        GeoJsonGeometry::Polygon(poly) => acc.include_polygon(poly, geom),
+        GeoJsonGeometry::Polygon(poly) => {
+            acc.include_polygon_rings(poly);
+            acc.include_cardinal_points(geom);
+        }
         GeoJsonGeometry::MultiPolygon(polys) => {
             for poly in polys {
-                acc.include_polygon(poly, geom);
+                acc.include_polygon_rings(poly);
             }
+            acc.include_cardinal_points(geom);
         }
     }
     acc.finish()
@@ -347,29 +396,17 @@ fn lat_lon_box_unit_sphere_aabb(
     lon_hi: f64,
 ) -> AABB<[f64; 3]> {
     let mut acc = UnitAabbAcc::new();
-    let lon_end = if lon_hi < lon_lo {
-        lon_hi + 360.0
+    let (lo, hi) = if lon_hi < lon_lo {
+        let wrapped = lon_hi + 360.0;
+        if wrapped < lon_lo || !wrapped.is_finite() {
+            (0.0, 360.0)
+        } else {
+            (lon_lo, wrapped)
+        }
     } else {
-        lon_hi
+        (lon_lo, lon_hi)
     };
-    let mut lats = vec![lat_lo, lat_hi];
-    if lat_lo < 0.0 && lat_hi > 0.0 {
-        lats.push(0.0);
-    }
-    let mut lons = vec![lon_lo, lon_end];
-    let k_start = (lon_lo / 90.0).floor() as i32;
-    let k_end = (lon_end / 90.0).ceil() as i32;
-    for k in k_start..=k_end {
-        let m = f64::from(k) * 90.0;
-        if m > lon_lo && m < lon_end {
-            lons.push(m);
-        }
-    }
-    for &lat in &lats {
-        for &lon in &lons {
-            acc.include_point(GeoPoint::new(lat, lon));
-        }
-    }
+    acc.include_lat_lon_box(lat_lo, lo, lat_hi, hi);
     acc.finish()
         .unwrap_or_else(|| AABB::from_corners([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]))
 }

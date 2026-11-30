@@ -66,16 +66,17 @@ pub(super) fn encoding_from_cpg_label(raw: &str) -> Option<&'static RsEncoding> 
     }
 
     // Normalize common prefixes ("ANSI 1251" -> "1251", "OEM 866" -> "866", "WIN-1251" -> "1251").
+    // Check longer `"WINDOWS-"` / `"WINDOWS"` prefixes before `"WIN-"` / `"WIN"` so they are not shadowed.
     let stripped = upper
         .strip_prefix("ANSI ")
         .or_else(|| upper.strip_prefix("OEM "))
         .or_else(|| upper.strip_prefix("CODEPAGE "))
         .or_else(|| upper.strip_prefix("CP-"))
         .or_else(|| upper.strip_prefix("CP"))
-        .or_else(|| upper.strip_prefix("WIN-"))
-        .or_else(|| upper.strip_prefix("WIN"))
         .or_else(|| upper.strip_prefix("WINDOWS-"))
         .or_else(|| upper.strip_prefix("WINDOWS"))
+        .or_else(|| upper.strip_prefix("WIN-"))
+        .or_else(|| upper.strip_prefix("WIN"))
         .unwrap_or(upper.as_str())
         .trim();
 

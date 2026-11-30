@@ -8,7 +8,6 @@ mod binary;
 mod crs;
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{ToSql, Value, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags, params, params_from_iter};
@@ -438,13 +437,15 @@ pub fn write_gpkg(
     table: &FeatureTable,
     options: &GpkgWriteOptions,
 ) -> Result<(), GpkgError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+    let (parent, tmp_path, reserved_file) = crate::atomic::create_unique_temp(path, false)
+        .map_err(|err| match err {
+            crate::StorageError::Io(io_err) => GpkgError::Io(io_err),
+            other => GpkgError::InvalidFormat(other.to_string()),
+        })?;
+    // Close the 0-byte reservation handle before SQLite opens `tmp_path`
+    // (required on Windows; SQLite treats an empty file as a fresh database).
+    drop(reserved_file);
 
-    let tmp_path = unique_temp_gpkg_path(path);
     let write_res = write_gpkg_to_path(&tmp_path, table, options);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
@@ -466,23 +467,8 @@ pub fn write_gpkg(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(GpkgError::Io(err));
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        crate::atomic::sync_parent_dir(parent);
-    }
+    crate::atomic::sync_parent_dir(&parent);
     Ok(())
-}
-
-fn unique_temp_gpkg_path(dest: &Path) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let pid = std::process::id();
-    let mut name = dest
-        .file_name()
-        .map(|s| s.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("output.gpkg"));
-    name.push(format!(".tmp.{pid}.{nanos}"));
-    dest.with_file_name(name)
 }
 
 fn write_gpkg_to_path(

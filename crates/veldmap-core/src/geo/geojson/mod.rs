@@ -19,6 +19,7 @@ pub use model::{
     GeoJsonError, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, MAX_GEOJSON_BYTES,
     resolve_feature_ids,
 };
+pub(in crate::geo) use model::{deduplicate_ids, for_each_geometry_point};
 pub use parse::{parse_geojson, parse_geojson_geometry_value};
 
 #[cfg(test)]

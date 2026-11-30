@@ -280,3 +280,63 @@ fn feature_table_search_filter_and_planar_geodesic_area_helpers() {
     );
     assert!(planar_a.area_m2 > geo_a * 1.8);
 }
+
+#[test]
+fn spatial_index_and_table_regression_edge_cases() {
+    // 1. Diagonal unwound polygon edge where cos(lat)*sin(lon) peaks off-midpoint,
+    //    plus a near-equator point within 1000 m ECEF distance (testing M(0) = a*(1-e²)).
+    let mut builder = FeatureTableBuilder::new(
+        CrsSpec::wgs84(),
+        vec![ColumnSchema::new("big_id", AttributeType::Int)],
+    )
+    .expect("builder");
+
+    let diagonal_tri = GeoJsonGeometry::Polygon(Polygon::new(Ring {
+        points: vec![
+            GeoPoint::new(0.0, 10.0),
+            GeoPoint::new(60.0, 80.0),
+            GeoPoint::new(60.0, 10.0),
+        ],
+    }));
+    builder
+        .push_row(
+            Some("TRI".to_owned()),
+            None,
+            Some(diagonal_tri),
+            vec![AttributeValue::Int(1_000_000_000_000_001)],
+        )
+        .expect("row 0");
+    builder
+        .push_row(
+            Some("EQ_PT".to_owned()),
+            None,
+            Some(GeoJsonGeometry::Point(GeoPoint::new(0.009_043, 0.0))),
+            vec![AttributeValue::Int(1_000_000_000_000_002)],
+        )
+        .expect("row 1");
+    let table = builder.finish();
+
+    // (37°, 51°) is strictly inside the diagonal triangle with unit_y > midpoint unit_y.
+    assert_eq!(table.hit_test(GeoPoint::new(37.0, 51.0), 0.0), vec![0]);
+
+    // Near-equator point ~999.92 m from (0°, 0°) must not be pruned by semi-minor radius.
+    assert_eq!(table.hit_test(GeoPoint::new(0.0, 0.0), 1000.0), vec![1]);
+
+    // Huge or inverted longitude ranges must terminate in O(1) and cover the full globe.
+    assert_eq!(table.query_bbox_wgs84(-90.0, -1e9, 90.0, 1e9), vec![0, 1]);
+    assert_eq!(table.query_bbox_wgs84(-90.0, 1e9, 90.0, -1e9), vec![0, 1]);
+
+    // 2. Large i64 IDs must compare strictly, never via fuzzy f64 tolerance.
+    let exact_id = table.filter(&AttributeFilter::Equals {
+        column: "big_id".to_owned(),
+        value: AttributeValue::Int(1_000_000_000_000_001),
+    });
+    assert_eq!(exact_id, vec![0]);
+
+    // 3. `2^63` as f64 exceeds i64::MAX and must coerce to Null rather than saturating.
+    let mut int_col = AttributeColumn::with_capacity(AttributeType::Int, 2);
+    int_col.push(AttributeValue::Float(9_223_372_036_854_775_808.0));
+    int_col.push(AttributeValue::Float(i64::MIN as f64));
+    assert_eq!(int_col.get(0), AttributeValue::Null);
+    assert_eq!(int_col.get(1), AttributeValue::Int(i64::MIN));
+}

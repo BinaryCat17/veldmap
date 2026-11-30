@@ -347,28 +347,18 @@ fn format_json_property_value(v: &Value) -> String {
     }
 }
 
-/// Resolve deterministic, collision-free identifiers for every feature in
-/// `features`.
-///
-/// Precedence per feature: RFC 7946 top-level `Feature.id` → `properties.id`
-/// (string or numeric) → `feature.name` → `feature_{index}`. When multiple
-/// features share the same base identifier, subsequent occurrences receive a
-/// deterministic `#<n>` suffix (avoiding collisions with any existing IDs).
-pub fn resolve_feature_ids(features: &[GeoJsonFeature]) -> Vec<String> {
+/// Deduplicate a slice of base identifiers by appending deterministic `#<n>`
+/// suffixes to colliding entries without clobbering any explicit raw ID.
+pub(in crate::geo) fn deduplicate_ids(raw: &[String]) -> Vec<String> {
     use std::collections::{HashMap, HashSet};
 
-    let raw: Vec<String> = features
-        .iter()
-        .enumerate()
-        .map(|(i, f)| f.resolved_id(i))
-        .collect();
     // Reserve every explicit raw ID so generated `#<n>` suffixes never clobber
     // a later feature's explicit ID (e.g. `["a", "a", "a#2"]` -> `["a", "a#3", "a#2"]`).
     let raw_set: HashSet<&str> = raw.iter().map(String::as_str).collect();
     let mut used: HashSet<String> = HashSet::with_capacity(raw.len());
     let mut seen: HashMap<&str, usize> = HashMap::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
-    for base in &raw {
+    for base in raw {
         if !used.contains(base.as_str()) {
             used.insert(base.clone());
             out.push(base.clone());
@@ -386,6 +376,22 @@ pub fn resolve_feature_ids(features: &[GeoJsonFeature]) -> Vec<String> {
         out.push(candidate);
     }
     out
+}
+
+/// Resolve deterministic, collision-free identifiers for every feature in
+/// `features`.
+///
+/// Precedence per feature: RFC 7946 top-level `Feature.id` → `properties.id`
+/// (string or numeric) → `feature.name` → `feature_{index}`. When multiple
+/// features share the same base identifier, subsequent occurrences receive a
+/// deterministic `#<n>` suffix (avoiding collisions with any existing IDs).
+pub fn resolve_feature_ids(features: &[GeoJsonFeature]) -> Vec<String> {
+    let raw: Vec<String> = features
+        .iter()
+        .enumerate()
+        .map(|(i, f)| f.resolved_id(i))
+        .collect();
+    deduplicate_ids(&raw)
 }
 
 /// Parsed collection of GeoJSON features.
@@ -444,7 +450,10 @@ impl BboxAccumulator {
     }
 }
 
-fn for_each_geometry_point(geom: &GeoJsonGeometry, mut visit: impl FnMut(GeoPoint)) {
+pub(in crate::geo) fn for_each_geometry_point(
+    geom: &GeoJsonGeometry,
+    mut visit: impl FnMut(GeoPoint),
+) {
     match geom {
         GeoJsonGeometry::Point(p) => visit(*p),
         GeoJsonGeometry::MultiPoint(pts) | GeoJsonGeometry::LineString(pts) => {

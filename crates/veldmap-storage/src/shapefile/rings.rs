@@ -72,30 +72,86 @@ fn point_in_planar_ring(ring: &[(f64, f64)], pt: (f64, f64)) -> bool {
     inside
 }
 
-/// Pick a representative test point for a hole ring to test containment against
-/// candidate outer rings (uses a vertex strictly not identical to an outer
-/// vertex when possible, falling back to the first vertex).
-fn ring_contains_ring(outer: &[(f64, f64)], outer_bbox: [f64; 4], inner: &[(f64, f64)]) -> bool {
-    let Some(&(x0, y0)) = inner.first() else {
-        return false;
-    };
-    if x0 < outer_bbox[0] || x0 > outer_bbox[2] || y0 < outer_bbox[1] || y0 > outer_bbox[3] {
+/// Return `true` when `pt` lies within `eps` of any edge segment of `ring`.
+fn point_on_ring_boundary(ring: &[(f64, f64)], pt: (f64, f64), eps: f64) -> bool {
+    let n = ring.len();
+    if n < 2 {
         return false;
     }
-    // Check multiple vertices in case the first vertex touches the outer boundary.
-    for &pt in inner.iter().take(4) {
-        if point_in_planar_ring(outer, pt) {
+    let eps_sq = eps * eps;
+    let (px, py) = pt;
+    for i in 0..n {
+        let (ax, ay) = ring[i];
+        let (bx, by) = ring[(i + 1) % n];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let dist_sq = if len_sq <= eps_sq {
+            let ex = px - ax;
+            let ey = py - ay;
+            ex * ex + ey * ey
+        } else {
+            let t = (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0);
+            let qx = ax + t * dx;
+            let qy = ay + t * dy;
+            let ex = px - qx;
+            let ey = py - qy;
+            ex * ex + ey * ey
+        };
+        if dist_sq <= eps_sq {
             return true;
         }
     }
-    // Fall back to midpoint of first edge.
-    if inner.len() >= 2 {
-        let mid = (
-            0.5 * (inner[0].0 + inner[1].0),
-            0.5 * (inner[0].1 + inner[1].1),
-        );
-        if point_in_planar_ring(outer, mid) {
-            return true;
+    false
+}
+
+/// Test whether `inner` is contained inside `outer` in the native 2D CRS plane.
+///
+/// Rejects immediately when `inner_bbox` extends outside `outer_bbox`, then
+/// probes strictly non-boundary vertices (and edge midpoints when all vertices
+/// touch `outer`'s boundary) so a hole touching a shared edge with an adjacent
+/// outer ring is never misassigned.
+fn ring_contains_ring(
+    outer: &[(f64, f64)],
+    outer_bbox: [f64; 4],
+    inner: &[(f64, f64)],
+    inner_bbox: [f64; 4],
+) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    let coord_scale = outer_bbox
+        .iter()
+        .copied()
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+    let span = (outer_bbox[2] - outer_bbox[0]).max(outer_bbox[3] - outer_bbox[1]);
+    let eps = coord_scale.max(span).max(1e-12) * 1e-12;
+
+    if inner_bbox[0] < outer_bbox[0] - eps
+        || inner_bbox[2] > outer_bbox[2] + eps
+        || inner_bbox[1] < outer_bbox[1] - eps
+        || inner_bbox[3] > outer_bbox[3] + eps
+    {
+        return false;
+    }
+
+    // For non-crossing rings, the first vertex strictly off `outer`'s boundary
+    // definitively determines containment.
+    for &pt in inner {
+        if !point_on_ring_boundary(outer, pt, eps) {
+            return point_in_planar_ring(outer, pt);
+        }
+    }
+    // If every vertex of `inner` touches `outer`'s boundary (e.g. an inscribed
+    // polygon), test edge midpoints instead.
+    let n = inner.len();
+    for i in 0..n {
+        let a = inner[i];
+        let b = inner[(i + 1) % n];
+        let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        if !point_on_ring_boundary(outer, mid, eps) {
+            return point_in_planar_ring(outer, mid);
         }
     }
     false
@@ -163,7 +219,7 @@ pub(super) fn assemble_shapefile_polygons(
             for (other_idx, other) in infos.iter().enumerate() {
                 if other_idx != idx
                     && other.abs_area > info.abs_area
-                    && ring_contains_ring(&other.pts, other.bbox, &info.pts)
+                    && ring_contains_ring(&other.pts, other.bbox, &info.pts, info.bbox)
                 {
                     depth += 1;
                 }
@@ -187,7 +243,7 @@ pub(super) fn assemble_shapefile_polygons(
             if outer.abs_area <= hole.abs_area {
                 continue;
             }
-            if ring_contains_ring(&outer.pts, outer.bbox, &hole.pts)
+            if ring_contains_ring(&outer.pts, outer.bbox, &hole.pts, hole.bbox)
                 && best_outer.is_none_or(|(_, best_area)| outer.abs_area < best_area)
             {
                 best_outer = Some((slot, outer.abs_area));

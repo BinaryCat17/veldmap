@@ -220,7 +220,10 @@ fn find_sidecar(shp_path: &Path, ext_lower: &str) -> Option<PathBuf> {
             return Some(cand);
         }
     }
-    let parent = shp_path.parent()?;
+    let parent = shp_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let stem = shp_path.file_stem()?.to_string_lossy();
     let entries = std::fs::read_dir(parent).ok()?;
     for entry in entries.flatten() {

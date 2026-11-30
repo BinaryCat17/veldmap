@@ -36,6 +36,14 @@ fn cpg_and_dbf_ldid_encoding_tables_cover_cp1251_cp1252_utf8_and_aliases() {
         Some(encoding_rs::WINDOWS_1252)
     );
     assert_eq!(
+        encoding_from_cpg_label("WINDOWS1251"),
+        Some(encoding_rs::WINDOWS_1251)
+    );
+    assert_eq!(
+        encoding_from_cpg_label("WINDOWS 1251"),
+        Some(encoding_rs::WINDOWS_1251)
+    );
+    assert_eq!(
         encoding_from_cpg_label("ISO-8859-1"),
         Some(encoding_rs::WINDOWS_1252)
     );
@@ -346,4 +354,42 @@ fn shapefile_all_ccw_ring_fallback_and_dbf_less_shp_work_cleanly() {
     assert_eq!(table.len(), 1);
     assert!(table.schema().is_empty());
     assert_eq!(table.feature_id(0), Some("1"));
+}
+
+#[test]
+fn shapefile_boundary_touching_hole_attaches_to_enclosing_outer_not_smaller_neighbor() {
+    use super::rings::assemble_shapefile_polygons;
+
+    // Outer A: [0..10, 0..10] (CW, area 100).
+    let outer_a = vec![
+        (0.0, 0.0),
+        (0.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 0.0),
+        (0.0, 0.0),
+    ];
+    // Adjacent smaller Outer B: [10..18, 0..10] (CW, area 80), sharing x = 10.
+    let outer_b = vec![
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (18.0, 10.0),
+        (18.0, 0.0),
+        (10.0, 0.0),
+    ];
+    // Hole inside Outer A whose first vertex touches the shared boundary at (10, 5) (CCW).
+    let hole_in_a = vec![(10.0, 5.0), (5.0, 7.0), (5.0, 3.0), (10.0, 5.0)];
+
+    let geom = assemble_shapefile_polygons(vec![outer_a, outer_b, hole_in_a], &CrsSpec::wgs84())
+        .expect("assemble touching polygons")
+        .expect("multipolygon");
+    let GeoJsonGeometry::MultiPolygon(polys) = geom else {
+        panic!("expected 2-part MultiPolygon");
+    };
+    assert_eq!(polys.len(), 2);
+    assert_eq!(polys[0].holes.len(), 1, "hole must attach to Outer A");
+    assert_eq!(
+        polys[1].holes.len(),
+        0,
+        "smaller adjacent Outer B must not steal Outer A's hole"
+    );
 }
