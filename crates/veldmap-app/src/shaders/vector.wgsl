@@ -24,6 +24,10 @@ struct VertexIn {
     @location(1) normal: vec3<f32>,
 };
 
+struct VertexColorIn {
+    @location(2) color_srgb: vec4<f32>,
+};
+
 struct RibbonIn {
     @location(0) p0: vec3<f32>,
     @location(1) n0: vec3<f32>,
@@ -35,15 +39,36 @@ struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
 };
 
+// Piecewise IEC 61966-2-1 sRGB -> linear decode for per-vertex `Unorm8x4`
+// colors rendered into the `Rgba8UnormSrgb` offscreen target.
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    let s = clamp(c, 0.0, 1.0);
+    let low = s / 12.92;
+    let high = pow((s + 0.055) / 1.055, 2.4);
+    return select(high, low, s <= 0.04045);
+}
+
+fn srgb_rgba_to_linear(rgba: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        srgb_channel_to_linear(rgba.r),
+        srgb_channel_to_linear(rgba.g),
+        srgb_channel_to_linear(rgba.b),
+        clamp(rgba.a, 0.0, 1.0),
+    );
+}
+
 @vertex
-fn vs_main(in: VertexIn) -> VertexOut {
+fn vs_main(in: VertexIn, vcolor: VertexColorIn) -> VertexOut {
     var out: VertexOut;
     let rel = vec_u.offset_eye + in.rel_pos;
     out.clip_pos = camera.view_proj * vec4<f32>(rel, 1.0);
     out.world = rel;
     out.normal = in.normal;
+    let linear_vtx = srgb_rgba_to_linear(vcolor.color_srgb);
+    out.color = linear_vtx * vec_u.color;
     return out;
 }
 
@@ -62,6 +87,7 @@ fn vs_ribbon(@builtin(vertex_index) vid: u32, in: RibbonIn) -> VertexOut {
         out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
         out.world = rel0;
         out.normal = n0;
+        out.color = vec_u.color;
         return out;
     }
     if c0.w <= min_w {
@@ -104,6 +130,7 @@ fn vs_ribbon(@builtin(vertex_index) vid: u32, in: RibbonIn) -> VertexOut {
     );
     out.world = select(rel0, rel1, is_end1);
     out.normal = select(n0, n1, is_end1);
+    out.color = vec_u.color;
     return out;
 }
 
@@ -128,6 +155,7 @@ fn vs_point(@builtin(vertex_index) vid: u32, in: VertexIn) -> VertexOut {
     // never leak past the ellipsoid silhouette at orbital zoom.
     out.world = center_rel;
     out.normal = n;
+    out.color = vec_u.color;
     return out;
 }
 
@@ -136,14 +164,14 @@ fn fs_vector(in: VertexOut) -> @location(0) vec4<f32> {
     if dot(in.normal, -in.world) <= 0.0 {
         discard;
     }
-    if vec_u.color.a <= 0.001 {
+    if in.color.a <= 0.001 {
         discard;
     }
     if vec_u.hatch_spacing_px > 0.5 {
         let diag = in.clip_pos.x + in.clip_pos.y;
         let phase = fract(diag / vec_u.hatch_spacing_px);
         let stripe = select(0.28, 1.0, phase < 0.24);
-        return vec4<f32>(vec_u.color.rgb, vec_u.color.a * stripe);
+        return vec4<f32>(in.color.rgb, in.color.a * stripe);
     }
-    return vec_u.color;
+    return in.color;
 }

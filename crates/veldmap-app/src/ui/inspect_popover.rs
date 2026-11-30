@@ -3,7 +3,7 @@
 //! probes), and GeoJSON feature `properties`.
 
 use eframe::egui;
-use veldmap_core::geo::GeoPoint;
+use veldmap_core::geo::{GeoPoint, PlanarAreaWarning};
 
 use crate::format;
 use crate::layers::{ClickInspectLayerEntry, CursorReadoutValue};
@@ -183,6 +183,34 @@ pub(crate) fn show_inspect_popover(
                             };
                             ui.group(|ui| {
                                 ui.label(egui::RichText::new(title).strong().small());
+                                if let Some(geo_area) = hit.geodesic_area_m2 {
+                                    let mut area_line = format!(
+                                        "Geodesic: {}",
+                                        format::format_area_m2(geo_area)
+                                    );
+                                    if let Some(planar) = hit.planar_area {
+                                        let crs_tag = hit
+                                            .source_crs_label
+                                            .as_deref()
+                                            .unwrap_or("Source CRS");
+                                        area_line.push_str(&format!(
+                                            "  ·  Planar ({crs_tag}): {}",
+                                            format::format_area_m2(planar.area_m2)
+                                        ));
+                                    }
+                                    ui.weak(egui::RichText::new(area_line).small().monospace());
+                                    if hit.planar_area.and_then(|p| p.warning)
+                                        == Some(PlanarAreaWarning::WebMercatorDistortion)
+                                    {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(240, 185, 70),
+                                            egui::RichText::new(
+                                                "EPSG:3857 planar area is distorted; prefer Geodesic",
+                                            )
+                                            .small(),
+                                        );
+                                    }
+                                }
                                 if hit.properties.is_empty() {
                                     ui.weak(egui::RichText::new("No properties").small());
                                 } else {

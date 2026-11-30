@@ -42,7 +42,8 @@ pub(crate) use geodesy::{EQUATORIAL_CIRCUMFERENCE_M, unwind as unwind_lon_deg};
 pub use geodesy::{Ellipsoid, Geodetic, SEMI_MAJOR_M, WGS84};
 pub use geojson::{
     DEFAULT_VECTOR_MAX_CHORD_DEG, GeoJsonError, GeoJsonFeature, GeoJsonFeatureCollection,
-    GeoJsonGeometry, MAX_GEOJSON_BYTES, VectorCluster, VectorMesh, VectorVertex,
+    GeoJsonGeometry, MAX_GEOJSON_BYTES, MAX_LINE_VERTICES, MAX_MESH_TRIANGLES, MAX_POINT_VERTICES,
+    VectorCluster, VectorMesh, VectorMeshTruncation, VectorVertex,
     export_geojson_feature_collection, export_geojson_geometry, export_wkt_geometry,
     geojson_geometry_to_value, parse_geojson, parse_geojson_geometry_value, resolve_feature_ids,
 };

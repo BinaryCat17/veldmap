@@ -276,19 +276,24 @@ impl DialogHost {
     }
 
     /// Spawn a non-blocking native multi-file open dialog for GeoTIFF, PNG,
-    /// JPEG, and GeoJSON files, parented to `frame`.
+    /// JPEG, GeoJSON, GeoPackage, and Shapefile files, parented to `frame`.
     pub(super) fn spawn_open_files(&self, frame: &eframe::Frame) -> Result<(), DialogSpawnError> {
         self.run_exclusive_dialog("veldmap-file-dialog", || {
             let fut = rfd::AsyncFileDialog::new()
                 .set_parent(frame)
-                .set_title("Open Raster or GeoJSON")
+                .set_title("Open Raster or Vector")
                 .add_filter(
-                    "Geospatial Rasters & GeoJSON",
-                    &["tif", "tiff", "png", "jpg", "jpeg", "geojson", "json"],
+                    "Geospatial Rasters & Vectors",
+                    &[
+                        "tif", "tiff", "png", "jpg", "jpeg", "geojson", "json", "gpkg", "shp",
+                    ],
                 )
                 .add_filter("GeoTIFF / COG", &["tif", "tiff"])
                 .add_filter("Images (with world file)", &["png", "jpg", "jpeg"])
-                .add_filter("GeoJSON", &["geojson", "json"])
+                .add_filter(
+                    "Vectors (GeoJSON / GeoPackage / Shapefile)",
+                    &["geojson", "json", "gpkg", "shp"],
+                )
                 .pick_files();
             async move {
                 let handles = fut.await?;

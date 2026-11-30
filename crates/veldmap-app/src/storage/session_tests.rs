@@ -61,6 +61,7 @@ fn session_persists_all_crs_override_variants_flat_json_recent_files_and_bookmar
         visible: true,
         opacity: 0.9,
         outline_only: true,
+        ..SavedVectorEntry::default()
     });
     session.record_recent_file(Path::new("/tmp/a.tif"));
     session.record_recent_file(Path::new("/tmp/b.tif"));
@@ -1022,4 +1023,127 @@ fn v3_workspace_round_trip_and_strict_version_rejection() {
     assert_eq!(loaded_cm.lens(), CatalogMosaicLens::analytical("evi"));
     assert_eq!(loaded_cm.compare(), CatalogMosaicCompareMode::ScalarDiff);
     assert_eq!(loaded_cm.max_cloud_cover, 30.0);
+}
+
+#[test]
+fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mode() {
+    use crate::colormap::ColormapId;
+    use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, VectorStyle};
+
+    let tmp = TestTempDir::new("session-vector-styles");
+    let paths = StoragePaths::with_root(tmp.path());
+
+    let mut session = AppSession::default();
+    // Default unstyled vector omits `"style"` in JSON.
+    session.open_vectors.push(SavedVectorEntry {
+        path: PathBuf::from("/tmp/plain.geojson"),
+        ..SavedVectorEntry::default()
+    });
+    // Categorized + labeled .gpkg vector.
+    session.open_vectors.push(SavedVectorEntry {
+        path: PathBuf::from("/tmp/cadastre.gpkg"),
+        visible: true,
+        opacity: 0.85,
+        outline_only: false,
+        style: VectorStyle {
+            fill_mode: VectorFillMode::Categorized {
+                column: "  zoning  ".to_owned(),
+                rules: vec![VectorCategoryRule {
+                    value: "Arable".to_owned(),
+                    rgb: [80, 190, 90],
+                }],
+                fallback_rgb: [120, 120, 120],
+                auto_assign: true,
+            },
+            fill_rgb: None,
+            fill_alpha: 2.5, // clamped to 1.0
+            line_rgb: Some([255, 220, 40]),
+            stroke_width_px: 40.0, // clamped to 8.0
+            label: VectorLabelStyle {
+                column: Some("  parcel_no  ".to_owned()),
+                font_size_pt: 4.0, // clamped to 9.0
+                max_camera_height_m: Some(250_000.0),
+            },
+        },
+    });
+    // Graduated choropleth .shp vector with swapped min/max override.
+    session.open_vectors.push(SavedVectorEntry {
+        path: PathBuf::from("/tmp/yield.shp"),
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle {
+            fill_mode: VectorFillMode::Graduated {
+                column: "ndvi_mean".to_owned(),
+                colormap: ColormapId::RdYlGn,
+                invert_colormap: true,
+                min_override: Some(0.9),
+                max_override: Some(0.1), // swapped to (0.1, 0.9)
+                nodata_rgb: [100, 100, 100],
+            },
+            ..VectorStyle::default()
+        },
+    });
+
+    session.save(&paths).expect("save vector styles");
+    let raw = std::fs::read_to_string(paths.session_path()).expect("read raw json");
+    assert!(raw.contains(r#""mode": "categorized""#));
+    assert!(raw.contains(r#""mode": "graduated""#));
+    assert!(raw.contains(r#""parcel_no""#));
+
+    let loaded = AppSession::load_or_default(&paths);
+    assert_eq!(loaded.open_vectors.len(), 3);
+    assert!(loaded.open_vectors[0].style.is_default());
+
+    let cat = &loaded.open_vectors[1].style;
+    assert_eq!(cat.fill_alpha, 1.0);
+    assert_eq!(cat.stroke_width_px, 8.0);
+    assert_eq!(cat.label.column.as_deref(), Some("parcel_no"));
+    assert_eq!(cat.label.font_size_pt, 9.0);
+    match &cat.fill_mode {
+        VectorFillMode::Categorized { column, rules, .. } => {
+            assert_eq!(column, "zoning");
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].rgb, [80, 190, 90]);
+        }
+        other => panic!("expected Categorized, got {other:?}"),
+    }
+
+    match &loaded.open_vectors[2].style.fill_mode {
+        VectorFillMode::Graduated {
+            column,
+            colormap,
+            invert_colormap,
+            min_override,
+            max_override,
+            ..
+        } => {
+            assert_eq!(column, "ndvi_mean");
+            assert_eq!(*colormap, ColormapId::RdYlGn);
+            assert!(*invert_colormap);
+            assert_eq!(*min_override, Some(0.1));
+            assert_eq!(*max_override, Some(0.9));
+        }
+        other => panic!("expected Graduated, got {other:?}"),
+    }
+
+    // Forward-compat: unknown future fill_mode tag falls back lossily to Uniform.
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 3,
+          "open_vectors": [{
+            "path": "/tmp/future.gpkg",
+            "style": {
+              "fill_mode": { "mode": "future_bivariate_v9", "x": "a", "y": "b" },
+              "stroke_width_px": 2.5
+            }
+          }]
+        }"#,
+    )
+    .expect("write forward-compat json");
+    let fwd = AppSession::load_or_default(&paths);
+    assert_eq!(fwd.open_vectors.len(), 1);
+    assert_eq!(fwd.open_vectors[0].style.fill_mode, VectorFillMode::Uniform);
+    assert_eq!(fwd.open_vectors[0].style.stroke_width_px, 2.5);
 }

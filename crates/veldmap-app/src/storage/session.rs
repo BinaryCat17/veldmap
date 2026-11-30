@@ -12,6 +12,7 @@ use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
+use crate::vectors::VectorStyle;
 use crate::{clamp_opacity, clamp_unit_ratio};
 
 #[cfg(test)]
@@ -128,7 +129,8 @@ impl SavedXyzOverlayEntry {
     }
 }
 
-/// Saved read-only GeoJSON vector layer entry.
+/// Saved read-only vector layer entry (GeoJSON, GeoPackage, or Shapefile) with
+/// additive `v3` per-feature styling and label configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedVectorEntry {
@@ -139,6 +141,8 @@ pub(crate) struct SavedVectorEntry {
     pub(crate) opacity: f32,
     #[serde(default)]
     pub(crate) outline_only: bool,
+    #[serde(default, skip_serializing_if = "VectorStyle::is_default")]
+    pub(crate) style: VectorStyle,
 }
 
 impl Default for SavedVectorEntry {
@@ -148,6 +152,7 @@ impl Default for SavedVectorEntry {
             visible: true,
             opacity: 1.0,
             outline_only: false,
+            style: VectorStyle::default(),
         }
     }
 }
@@ -262,6 +267,7 @@ impl WorkspaceSnapshot {
         self.open_vectors.retain(|v| !v.path.as_os_str().is_empty());
         for vec_layer in &mut self.open_vectors {
             vec_layer.opacity = clamp_opacity(vec_layer.opacity);
+            vec_layer.style.sanitize();
         }
         self.xyz_overlays.retain_mut(SavedXyzOverlayEntry::sanitize);
         self.bookmarks

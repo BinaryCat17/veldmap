@@ -295,6 +295,7 @@ fn refine_longest_edges(
 fn emit_wgs84_triangles(
     final_tris: &[(u32, u32, u32)],
     sub_units: &[DVec3],
+    feature_idx: u32,
     raw: &mut RawPrimitives,
 ) {
     // Re-project every used vertex onto WGS84 with outward geodetic normals.
@@ -315,7 +316,7 @@ fn emit_wgs84_triangles(
         } else {
             [(p0, n0), (p2, n2), (p1, n1)]
         };
-        if !raw.push_fill_triangle(tri) {
+        if !raw.push_fill_triangle(tri, feature_idx) {
             break;
         }
     }
@@ -323,17 +324,22 @@ fn emit_wgs84_triangles(
 
 /// Triangulate a densified spherical polygon (with optional interior holes),
 /// subdivide long interior edges, close T-junctions, and emit outward-facing
-/// WGS84 surface triangles into `raw`.
+/// WGS84 surface triangles tagged with `feature_idx` into `raw`.
 pub(super) fn triangulate_spherical_polygon(
     exterior: &[DVec3],
     holes: &[Vec<DVec3>],
     max_chord_deg: f64,
     strict_ccw: bool,
+    feature_idx: u32,
     earcut: &mut Earcut<f64>,
     raw: &mut RawPrimitives,
 ) {
+    if exterior.len() < 3 {
+        return;
+    }
     let total_remaining = raw.remaining_tri_budget();
-    if total_remaining == 0 || exterior.len() < 3 {
+    if total_remaining == 0 {
+        raw.mark_fill_truncated();
         return;
     }
 
@@ -371,7 +377,7 @@ pub(super) fn triangulate_spherical_polygon(
         total_remaining,
     );
 
-    emit_wgs84_triangles(&refined.triangles, &projected.units, raw);
+    emit_wgs84_triangles(&refined.triangles, &projected.units, feature_idx, raw);
 }
 
 #[inline]

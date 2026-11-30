@@ -27,6 +27,13 @@ fn cell_of(p: DVec3, inv_cell: f64) -> (i32, i32, i32) {
     )
 }
 
+#[derive(Default)]
+struct ClusterBucket {
+    fill_tris: Vec<([(DVec3, DVec3); 3], u32)>,
+    line_segs: Vec<[(DVec3, DVec3); 2]>,
+    points: Vec<(DVec3, DVec3)>,
+}
+
 /// Choose the finest spatial cell size whose occupied cell count stays within
 /// `MAX_CLUSTERS` (up to 4 coarsening steps), without copying primitives.
 fn choose_cell_size(raw: &RawPrimitives) -> f64 {
@@ -38,7 +45,7 @@ fn choose_cell_size(raw: &RawPrimitives) -> f64 {
         let inv_cell = 1.0 / cell_size;
         let mut overflowed = false;
 
-        for tri in &raw.fill_tris {
+        for (tri, _) in &raw.fill_tris {
             let c = (tri[0].0 + tri[1].0 + tri[2].0) / 3.0;
             seen.insert(cell_of(c, inv_cell));
             if seen.len() > MAX_CLUSTERS {
@@ -88,15 +95,15 @@ pub(super) fn build_rtc_clusters(raw: RawPrimitives) -> Vec<VectorCluster> {
     }
 
     let inv_cell = 1.0 / choose_cell_size(&raw);
-    let mut buckets: HashMap<(i32, i32, i32), RawPrimitives> = HashMap::new();
+    let mut buckets: HashMap<(i32, i32, i32), ClusterBucket> = HashMap::new();
 
-    for tri in raw.fill_tris {
+    for (tri, feature_idx) in raw.fill_tris {
         let c = (tri[0].0 + tri[1].0 + tri[2].0) / 3.0;
         buckets
             .entry(cell_of(c, inv_cell))
             .or_default()
             .fill_tris
-            .push(tri);
+            .push((tri, feature_idx));
     }
     for seg in raw.line_segs {
         let c = (seg[0].0 + seg[1].0) * 0.5;
@@ -142,10 +149,10 @@ fn vertex_bits(v: VectorVertex) -> [u32; 6] {
     ]
 }
 
-fn encode_cluster(bucket: RawPrimitives) -> VectorCluster {
+fn encode_cluster(bucket: ClusterBucket) -> VectorCluster {
     let mut sum = DVec3::ZERO;
     let mut count = 0usize;
-    for tri in &bucket.fill_tris {
+    for (tri, _) in &bucket.fill_tris {
         for (p, _) in tri {
             sum += *p;
             count += 1;
@@ -176,18 +183,25 @@ fn encode_cluster(bucket: RawPrimitives) -> VectorCluster {
     };
 
     let mut fill_vertices = Vec::with_capacity(bucket.fill_tris.len());
+    let mut vertex_feature_ids = Vec::with_capacity(bucket.fill_tris.len());
     let mut fill_indices = Vec::with_capacity(bucket.fill_tris.len() * 3);
-    let mut vertex_index: HashMap<[u32; 6], u32> = HashMap::with_capacity(bucket.fill_tris.len());
+    // Key `(vertex_bits, feature_idx)` so vertices shared across adjacent
+    // polygons stay distinct and never bleed per-feature fill colors.
+    let mut vertex_index: HashMap<([u32; 6], u32), u32> =
+        HashMap::with_capacity(bucket.fill_tris.len());
 
-    let mut intern_fill = |v: VectorVertex| -> u32 {
-        *vertex_index.entry(vertex_bits(v)).or_insert_with(|| {
-            let idx = fill_vertices.len() as u32;
-            fill_vertices.push(v);
-            idx
-        })
+    let mut intern_fill = |v: VectorVertex, feature_idx: u32| -> u32 {
+        *vertex_index
+            .entry((vertex_bits(v), feature_idx))
+            .or_insert_with(|| {
+                let idx = fill_vertices.len() as u32;
+                fill_vertices.push(v);
+                vertex_feature_ids.push(feature_idx);
+                idx
+            })
     };
 
-    for tri in bucket.fill_tris {
+    for (tri, feature_idx) in bucket.fill_tris {
         let v0 = encode(tri[0]);
         let v1 = encode(tri[1]);
         let v2 = encode(tri[2]);
@@ -201,9 +215,9 @@ fn encode_cluster(bucket: RawPrimitives) -> VectorCluster {
         if face_n.length_squared() <= 1e-12 {
             continue;
         }
-        let i0 = intern_fill(v0);
-        let i1 = intern_fill(v1);
-        let i2 = intern_fill(v2);
+        let i0 = intern_fill(v0, feature_idx);
+        let i1 = intern_fill(v1, feature_idx);
+        let i2 = intern_fill(v2, feature_idx);
         if face_n.dot(avg_n) >= 0.0 {
             fill_indices.extend_from_slice(&[i0, i1, i2]);
         } else {
@@ -225,6 +239,7 @@ fn encode_cluster(bucket: RawPrimitives) -> VectorCluster {
     VectorCluster {
         origin_ecef_m,
         fill_vertices,
+        vertex_feature_ids,
         fill_indices,
         line_vertices,
         point_vertices,

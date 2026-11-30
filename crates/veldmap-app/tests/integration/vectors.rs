@@ -56,9 +56,11 @@ fn draped_geojson_polygon_with_hole_renders_fill_and_excludes_hole_in_pass2() {
     let mut snap = build_empty_snapshot(cam, width, height, &config);
     snap.vectors.push(DrawVectorLayer {
         id: DrawVectorId::Layer(1),
-        rev: 1,
+        geometry_rev: 1,
+        style_rev: 0,
         opacity: 1.0,
         fill_color: [1.0, 0.0, 0.0, 0.9],
+        feature_fill_colors: None,
         line_color: [1.0, 1.0, 0.0, 1.0],
         stroke_width_px: 1.5,
         hatch_spacing_px: 0.0,
@@ -113,9 +115,11 @@ fn draped_geojson_point_only_layer_renders_visible_markers_in_pass2() {
     let mut snap = build_empty_snapshot(cam, width, height, &config);
     snap.vectors.push(DrawVectorLayer {
         id: DrawVectorId::Layer(7),
-        rev: 1,
+        geometry_rev: 1,
+        style_rev: 0,
         opacity: 1.0,
         fill_color: [0.0, 0.0, 1.0, 0.3],
+        feature_fill_colors: None,
         line_color: [0.0, 1.0, 0.0, 1.0],
         stroke_width_px: 1.5,
         hatch_spacing_px: 0.0,
@@ -135,9 +139,11 @@ fn draped_geojson_point_only_layer_renders_visible_markers_in_pass2() {
     let mut close_snap = build_empty_snapshot(close_cam, width, height, &config);
     close_snap.vectors.push(DrawVectorLayer {
         id: DrawVectorId::Layer(7),
-        rev: 1,
+        geometry_rev: 1,
+        style_rev: 0,
         opacity: 1.0,
         fill_color: [0.0, 0.0, 1.0, 0.3],
+        feature_fill_colors: None,
         line_color: [0.0, 1.0, 0.0, 1.0],
         stroke_width_px: 1.5,
         hatch_spacing_px: 0.0,
@@ -198,9 +204,11 @@ fn draped_geojson_linestring_respects_layer_opacity_in_pass2() {
     let mut full_snap = build_empty_snapshot(cam, width, height, &config);
     full_snap.vectors.push(DrawVectorLayer {
         id: DrawVectorId::Layer(9),
-        rev: 1,
+        geometry_rev: 1,
+        style_rev: 0,
         opacity: 1.0,
         fill_color: [0.0, 0.0, 0.0, 0.0],
+        feature_fill_colors: None,
         line_color: [0.0, 0.2, 1.0, 1.0],
         stroke_width_px: 2.0,
         hatch_spacing_px: 0.0,
@@ -218,9 +226,11 @@ fn draped_geojson_linestring_respects_layer_opacity_in_pass2() {
     let mut half_snap = build_empty_snapshot(cam, width, height, &config);
     half_snap.vectors.push(DrawVectorLayer {
         id: DrawVectorId::Layer(9),
-        rev: 1,
+        geometry_rev: 1,
+        style_rev: 0,
         opacity: 0.35,
         fill_color: [0.0, 0.0, 0.0, 0.0],
+        feature_fill_colors: None,
         line_color: [0.0, 0.2, 1.0, 1.0],
         stroke_width_px: 2.0,
         hatch_spacing_px: 0.0,
@@ -287,9 +297,11 @@ fn draped_geojson_midtone_srgb_color_reads_back_without_double_gamma_washout() {
     let mut snap = build_empty_snapshot(cam, width, height, &config);
     snap.vectors.push(DrawVectorLayer {
         id: DrawVectorId::Layer(42),
-        rev: 1,
+        geometry_rev: 1,
+        style_rev: 0,
         opacity: 1.0,
         fill_color: [0.28, 0.78, 1.0, 1.0],
+        feature_fill_colors: None,
         line_color: [0.0, 0.0, 0.0, 0.0],
         stroke_width_px: 1.5,
         hatch_spacing_px: 0.0,
@@ -341,9 +353,11 @@ fn draped_stac_highlight_renders_hidpi_ribbon_outline_and_diagonal_hatch_fill() 
     snap_2x.pixels_per_point = 2.0;
     let vector_layer = DrawVectorLayer {
         id: DrawVectorId::StacHighlight,
-        rev: 1,
+        geometry_rev: 1,
+        style_rev: 0,
         opacity: 1.0,
         fill_color: [1.0, 0.0, 0.0, 0.85],
+        feature_fill_colors: None,
         line_color: [0.0, 0.0, 1.0, 1.0],
         stroke_width_px: 3.0,
         hatch_spacing_px: 8.0,
@@ -401,5 +415,132 @@ fn draped_stac_highlight_renders_hidpi_ribbon_outline_and_diagonal_hatch_fill() 
     assert!(
         blue_1x > 40 && blue_2x > blue_1x,
         "HiDPI ppp=2.0 ribbon outline must cover more physical pixels than ppp=1.0 (1x={blue_1x}, 2x={blue_2x})"
+    );
+}
+
+#[test]
+fn styled_adjacent_parcels_prevent_color_bleed_decode_srgb_and_restyle_without_repacking() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    // Two adjacent parcels sharing the vertical border at lon=40.0.
+    let raw = r#"{
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "west",
+                "properties": {"name": "West"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [38.0, 46.5], [40.0, 46.5], [40.0, 49.5], [38.0, 49.5], [38.0, 46.5]
+                    ]]
+                }
+            },
+            {
+                "type": "Feature",
+                "id": "east",
+                "properties": {"name": "East"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [40.0, 46.5], [42.0, 46.5], [42.0, 49.5], [40.0, 49.5], [40.0, 46.5]
+                    ]]
+                }
+            }
+        ]
+    }"#;
+    let fc = parse_geojson(raw).expect("parse adjacent parcels");
+    let mesh = Arc::new(VectorMesh::from_collection(
+        &fc,
+        DEFAULT_VECTOR_MAX_CHORD_DEG,
+    ));
+
+    let (width, height) = (128u32, 128u32);
+    let mut renderer = TestGlobe::new_srgb(device);
+    let cam = Camera::at(48.0, 40.0, 450_000.0);
+    let config = QuadtreeConfig::default();
+
+    // Frame 1: West = bright red, East = bright blue (initial pack).
+    let mut snap1 = build_empty_snapshot(cam, width, height, &config);
+    snap1.vectors.push(DrawVectorLayer {
+        id: DrawVectorId::Layer(55),
+        geometry_rev: 1,
+        style_rev: 1,
+        opacity: 1.0,
+        fill_color: [1.0, 1.0, 1.0, 1.0],
+        feature_fill_colors: Some(Arc::new(vec![[255, 0, 0, 255], [0, 0, 255, 255]])),
+        line_color: [0.0, 0.0, 0.0, 0.0],
+        stroke_width_px: 1.5,
+        hatch_spacing_px: 0.0,
+        mesh: Arc::clone(&mesh),
+    });
+    let frame1 = render_srgb(
+        &mut renderer,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap1),
+    );
+    assert_eq!(renderer.renderer.vector_upload_counts(), (1, 0));
+
+    let west1 = pixel_at(&frame1, width, width / 2 - 20, height / 2);
+    let east1 = pixel_at(&frame1, width, width / 2 + 20, height / 2);
+    assert!(
+        west1[0] > 240 && west1[1] < 15 && west1[2] < 15,
+        "West parcel must be pure red without bleed, got {west1:?}"
+    );
+    assert!(
+        east1[2] > 240 && east1[0] < 15 && east1[1] < 15,
+        "East parcel must be pure blue without bleed, got {east1:?}"
+    );
+
+    // Frame 2: SAME geometry_rev=1, bumped style_rev=2 -> updates ONLY slot-1
+    // color buffer via `queue.write_buffer` (zero geometry repack!).
+    // East uses mid-tone sRGB [128, 128, 128, 255] to verify piecewise
+    // sRGB->linear decode inside `vector.wgsl` into `Rgba8UnormSrgb` (naive
+    // linear passthrough would wash out to ~188).
+    let mut snap2 = build_empty_snapshot(cam, width, height, &config);
+    snap2.vectors.push(DrawVectorLayer {
+        id: DrawVectorId::Layer(55),
+        geometry_rev: 1,
+        style_rev: 2,
+        opacity: 1.0,
+        fill_color: [1.0, 1.0, 1.0, 1.0],
+        feature_fill_colors: Some(Arc::new(vec![[0, 220, 0, 255], [128, 128, 128, 255]])),
+        line_color: [0.0, 0.0, 0.0, 0.0],
+        stroke_width_px: 1.5,
+        hatch_spacing_px: 0.0,
+        mesh,
+    });
+    let frame2 = render_srgb(
+        &mut renderer,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap2),
+    );
+    assert_eq!(
+        renderer.renderer.vector_upload_counts(),
+        (1, 1),
+        "style_rev-only update must use queue.write_buffer without repacking geometry"
+    );
+
+    let west2 = pixel_at(&frame2, width, width / 2 - 20, height / 2);
+    let east2 = pixel_at(&frame2, width, width / 2 + 20, height / 2);
+    assert!(
+        west2[1] > 210 && west2[0] < 15 && west2[2] < 15,
+        "West parcel must restyle to green, got {west2:?}"
+    );
+    assert!(
+        (125..=131).contains(&east2[0])
+            && (125..=131).contains(&east2[1])
+            && (125..=131).contains(&east2[2])
+            && east2[3] == 255,
+        "East mid-gray [128, 128, 128, 255] must decode piecewise sRGB->linear in vector.wgsl and read back ~128, got {east2:?}"
     );
 }

@@ -91,14 +91,17 @@ impl VeldmapApp {
 
         for saved_vec in open_vectors {
             let restore_id = self.restore_tracker.alloc_restore_id();
-            match self.scene.begin_open_vector(
-                &saved_vec.path,
-                false,
-                saved_vec.visible,
-                saved_vec.opacity,
-                saved_vec.outline_only,
-                Some(restore_id),
-            ) {
+            match self
+                .scene
+                .begin_open_vector(crate::vectors::OpenVectorRequest {
+                    path: &saved_vec.path,
+                    fly_to: false,
+                    visible: saved_vec.visible,
+                    opacity: saved_vec.opacity,
+                    outline_only: saved_vec.outline_only,
+                    style: saved_vec.style.clone(),
+                    restore_id: Some(restore_id),
+                }) {
                 Ok(()) => self.restore_tracker.push_vector(restore_id, saved_vec),
                 Err(err) => self
                     .restore_tracker
@@ -241,6 +244,7 @@ impl VeldmapApp {
                 visible: entry.visible,
                 opacity: entry.opacity,
                 outline_only: entry.outline_only,
+                style: entry.style.clone(),
             })
             .collect();
         open_vectors.extend(self.restore_tracker.preserved_vectors().cloned());

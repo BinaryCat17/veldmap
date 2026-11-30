@@ -115,6 +115,7 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
             visible: true,
             opacity: 0.7,
             outline_only: true,
+            ..SavedVectorEntry::default()
         },
     );
 

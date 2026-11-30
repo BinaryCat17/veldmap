@@ -139,6 +139,7 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
         visible: true,
         opacity: 0.7,
         outline_only: true,
+        ..SavedVectorEntry::default()
     });
     proj.swipe = Some(SavedSwipeState {
         active: true,

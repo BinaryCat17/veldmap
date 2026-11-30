@@ -450,9 +450,11 @@ impl AnalyticsController {
         self.highlight_rev = self.highlight_rev.saturating_add(1);
         self.highlight_draw = Some(DrawVectorLayer {
             id: DrawVectorId::AnalyticsHighlight,
-            rev: self.highlight_rev,
+            geometry_rev: self.highlight_rev,
+            style_rev: 0,
             opacity: 1.0,
             fill_color: ANALYTICS_HIGHLIGHT_FILL,
+            feature_fill_colors: None,
             line_color: ANALYTICS_HIGHLIGHT_LINE,
             stroke_width_px: 2.6,
             hatch_spacing_px: 0.0,

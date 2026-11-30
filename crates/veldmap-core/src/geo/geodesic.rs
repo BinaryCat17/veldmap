@@ -340,6 +340,35 @@ pub(super) fn ring_signed_area_m2(ring: &[GeoPoint]) -> f64 {
     }
 }
 
+/// Conservative fast-path predicate checking whether the WGS84 geodesic arc
+/// between `from` and `to` is strictly shorter than `step_deg` (and `< 0.5°`),
+/// letting short parcel/building edges bypass full Karney inverse solves.
+///
+/// On WGS84, the maximum meridional radius of curvature is at the pole
+/// (`M(90°) = a² / b ≈ 1.003364 * a`), so `arc_deg <= 1.005 * hypot(dlat, dlon)`
+/// holds globally after antimeridian unwinding.
+#[inline]
+pub(super) fn is_short_geodesic_edge(from: GeoPoint, to: GeoPoint, max_chord_deg: f64) -> bool {
+    if !(from.is_finite() && to.is_finite()) {
+        return true;
+    }
+    let step_deg = if max_chord_deg.is_finite() {
+        max_chord_deg.clamp(0.05, 10.0)
+    } else {
+        2.0
+    };
+    let fast_limit = step_deg.min(0.5);
+    let dlat = (to.lat - from.lat).abs();
+    if dlat >= fast_limit {
+        return false;
+    }
+    let dlon = (super::geodesy::unwind(from.lon, to.lon) - from.lon).abs();
+    if dlon >= fast_limit {
+        return false;
+    }
+    dlat.hypot(dlon) * 1.005 <= fast_limit
+}
+
 /// Sample points along the WGS84 geodesic connecting `from` to `to` so that
 /// consecutive samples are separated by at most `max_chord_deg` degrees of arc
 /// (clamped to `[0.05, 10.0]` degrees and capped at `256` segments).
@@ -350,6 +379,9 @@ pub(super) fn sample_geodesic_arc(
 ) -> Vec<GeoPoint> {
     if !(from.is_finite() && to.is_finite()) {
         return Vec::new();
+    }
+    if is_short_geodesic_edge(from, to, max_chord_deg) {
+        return vec![from, to];
     }
     let inv = geodesic_inverse(from.lat, from.lon, to.lat, to.lon);
     if inv.distance_m <= 1e-6 {

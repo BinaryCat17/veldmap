@@ -8,7 +8,7 @@ use super::bind_groups::TileBindGroupCache;
 use super::mesh::TileVertex;
 use super::overlay::{OverlayVertex, ReliefVertex};
 use super::uniforms::{CameraUniform, PaletteUniform, UNIFORM_SLOT_COUNT, UniformSlot};
-use super::vector_pack::{GpuRibbonSegment, GpuVectorVertex};
+use super::vector_pack::{GpuRibbonSegment, GpuVectorVertex, GpuVertexColor};
 use super::{
     COMPOSITE_WGSL, GLOBE_WGSL, OVERLAY_CATEGORICAL_WGSL, OVERLAY_RELIEF_WGSL,
     OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, VECTOR_WGSL, XYZ_OVERLAY_WGSL,
@@ -80,34 +80,67 @@ struct MeshPipelineSpec<'a> {
     depth_stencil: Option<wgpu::DepthStencilState>,
 }
 
+struct MeshPipelineDesc<'a> {
+    label: &'a str,
+    vertex_entry: &'a str,
+    buffers: &'a [Option<wgpu::VertexBufferLayout<'static>>],
+    fragment_entry: &'a str,
+    targets: &'a [Option<wgpu::ColorTargetState>],
+    cull_mode: Option<wgpu::Face>,
+    depth_stencil: Option<wgpu::DepthStencilState>,
+}
+
 fn create_mesh_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     spec: MeshPipelineSpec<'_>,
 ) -> wgpu::RenderPipeline {
+    let buffers = [Some(spec.vertex_layout)];
+    create_mesh_pipeline_with_buffers(
+        device,
+        shader,
+        layout,
+        MeshPipelineDesc {
+            label: spec.label,
+            vertex_entry: spec.vertex_entry,
+            buffers: &buffers,
+            fragment_entry: spec.fragment_entry,
+            targets: spec.targets,
+            cull_mode: spec.cull_mode,
+            depth_stencil: spec.depth_stencil,
+        },
+    )
+}
+
+fn create_mesh_pipeline_with_buffers(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    desc: MeshPipelineDesc<'_>,
+) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(spec.label),
+        label: Some(desc.label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some(spec.vertex_entry),
-            buffers: &[Some(spec.vertex_layout)],
+            entry_point: Some(desc.vertex_entry),
+            buffers: desc.buffers,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(spec.fragment_entry),
-            targets: spec.targets,
+            entry_point: Some(desc.fragment_entry),
+            targets: desc.targets,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: spec.cull_mode,
+            cull_mode: desc.cull_mode,
             front_face: wgpu::FrontFace::Ccw,
             ..Default::default()
         },
-        depth_stencil: spec.depth_stencil,
+        depth_stencil: desc.depth_stencil,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -549,14 +582,15 @@ fn create_vector_pipelines(device: &wgpu::Device, layouts: &SharedLayouts) -> Ve
         ],
     );
     let alpha = [srgb_target(wgpu::BlendState::ALPHA_BLENDING)];
-    let fill = create_mesh_pipeline(
+    let fill_buffers = [Some(GpuVectorVertex::LAYOUT), Some(GpuVertexColor::LAYOUT)];
+    let fill = create_mesh_pipeline_with_buffers(
         device,
         &vector_shader,
         &vector_pipeline_layout,
-        MeshPipelineSpec {
+        MeshPipelineDesc {
             label: "vector polygon fill pipeline (depth-less)",
             vertex_entry: "vs_main",
-            vertex_layout: GpuVectorVertex::LAYOUT,
+            buffers: &fill_buffers,
             fragment_entry: "fs_vector",
             targets: &alpha,
             cull_mode: Some(wgpu::Face::Back),

@@ -314,9 +314,11 @@ fn build_vector_layer_inner(
     }
     Some(DrawVectorLayer {
         id,
-        rev,
+        geometry_rev: rev,
+        style_rev: 0,
         opacity: 1.0,
         fill_color: style.fill_color,
+        feature_fill_colors: None,
         line_color: style.line_color,
         stroke_width_px: style.stroke_width_px,
         hatch_spacing_px: style.hatch_spacing_px,

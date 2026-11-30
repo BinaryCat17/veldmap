@@ -304,7 +304,7 @@ fn srgb_rgba_to_linear(rgba: [u8; 4]) -> [f32; 4] {
 }
 
 /// Deterministic golden-ratio HSV palette for arbitrary discrete class IDs.
-fn distinct_class_srgb(idx: usize) -> [u8; 4] {
+pub(crate) fn distinct_class_srgb(idx: usize) -> [u8; 4] {
     if idx == 0 {
         return [24, 28, 34, 255];
     }

@@ -33,6 +33,10 @@ impl<K: Eq + Hash + Copy, V> ElasticMeshCache<K, V> {
         self.inner.peek(key)
     }
 
+    pub(super) fn peek_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.inner.peek_mut(key)
+    }
+
     pub(super) fn insert(&mut self, key: K, value: V, byte_size: usize) {
         let _ = self.inner.insert(key, value, byte_size);
     }

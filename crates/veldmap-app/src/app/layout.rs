@@ -456,6 +456,15 @@ impl VeldmapApp {
                         },
                     ));
 
+                    // Paint projected, bounding-box de-collided vector labels above
+                    // the globe and below interactive HUD controls.
+                    let vector_labels = self.scene.vectors().project_labels(
+                        &self.camera,
+                        [rect.left(), rect.top(), rect.width(), rect.height()],
+                        vp.aspect,
+                    );
+                    hud::paint_vector_labels(&painter, rect, &vector_labels);
+
                     // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
                     swipe_hud_mode = self.swipe.is_active().then(|| self.swipe_hud_mode());
                     if let Some(ref mode) = swipe_hud_mode {

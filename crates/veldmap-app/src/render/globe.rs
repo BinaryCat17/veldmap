@@ -122,7 +122,7 @@ impl GlobeRenderer {
             height,
             scratch_demand,
         );
-        self.prepare_tile_resources(device, bind_groups, params.snapshot);
+        self.prepare_tile_resources(device, queue, bind_groups, params.snapshot);
         self.upload_uniforms(
             device,
             queue,
@@ -164,6 +164,14 @@ impl GlobeRenderer {
         self.viewport.scratch_vram_bytes()
     }
 
+    /// Cumulative `(geometry_pack_count, style_write_count)` uploaded by
+    /// `VectorRenderer` for verifying `< 1 ms` style-only `queue.write_buffer`
+    /// updates without geometry repacking.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn vector_upload_counts(&self) -> (u64, u64) {
+        self.vector.upload_counts()
+    }
+
     /// Record the 1:1 `FilterMode::Nearest` composite draw into an existing
     /// render pass targeting the configured swapchain format.
     pub fn composite_into(&self, render_pass: &mut wgpu::RenderPass<'_>) {
@@ -179,6 +187,7 @@ impl GlobeRenderer {
     fn prepare_tile_resources(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         bind_groups: &mut TileBindGroupCache,
         snapshot: &DrawSnapshot,
     ) {
@@ -207,7 +216,7 @@ impl GlobeRenderer {
             bind_groups,
             snapshot,
         );
-        self.vector.prepare_resources(device, snapshot);
+        self.vector.prepare_resources(device, queue, snapshot);
     }
 
     fn upload_uniforms(

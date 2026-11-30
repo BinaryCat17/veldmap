@@ -267,9 +267,11 @@ impl MeasureSession {
         ));
         self.cached_draw = Some(DrawVectorLayer {
             id: DrawVectorId::Measurement,
-            rev: self.rev,
+            geometry_rev: self.rev,
+            style_rev: 0,
             opacity: 1.0,
             fill_color: [1.0, 0.72, 0.14, 0.25],
+            feature_fill_colors: None,
             line_color: [1.0, 0.85, 0.20, 0.98],
             stroke_width_px: 2.5,
             hatch_spacing_px: 0.0,

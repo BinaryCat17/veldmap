@@ -88,6 +88,12 @@ impl<K: Clone + Eq + Hash, V> TileCache<K, V> {
         self.nodes[slot].as_ref().map(|n| &n.value)
     }
 
+    /// Mutable lookup without modifying LRU order or accounted byte size.
+    pub fn peek_mut(&mut self, key: &K) -> Option<&mut V> {
+        let &slot = self.index.get(key)?;
+        self.nodes[slot].as_mut().map(|n| &mut n.value)
+    }
+
     /// Mark `key` as most recently used in O(1). Returns `true` if present.
     pub fn touch(&mut self, key: &K) -> bool {
         let Some(&slot) = self.index.get(key) else {

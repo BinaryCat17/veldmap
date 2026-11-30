@@ -14,6 +14,7 @@ use super::snapshot::{DrawSnapshot, DrawVectorId};
 use super::uniforms::{DynamicUniformArena, UniformSlot, VectorUniform};
 use super::vector_pack::{
     CachedVectorBuffers, ClusterDrawRange, estimate_layer_gpu_bytes, pack_layer_buffers,
+    update_fill_color_buffer,
 };
 use crate::clamp_opacity;
 use crate::colormap::srgb_rgba_f32_to_linear;
@@ -31,7 +32,10 @@ fn point_marker_radius_m(camera_height_m: f64) -> f32 {
 }
 
 enum VectorDrawKind<'a> {
-    Fill { ib: &'a wgpu::Buffer },
+    Fill {
+        ib: &'a wgpu::Buffer,
+        color_vb: &'a wgpu::Buffer,
+    },
     Line,
     Point,
 }
@@ -65,7 +69,8 @@ fn record_cluster_draws<'a>(
         if !bound {
             pass.set_pipeline(target.pipeline);
             pass.set_vertex_buffer(0, target.vb.slice(..));
-            if let VectorDrawKind::Fill { ib } = target.kind {
+            if let VectorDrawKind::Fill { ib, color_vb } = target.kind {
+                pass.set_vertex_buffer(1, color_vb.slice(..));
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             }
             bound = true;
@@ -83,6 +88,10 @@ pub(super) struct VectorRenderer {
     buffers: ElasticMeshCache<(DrawVectorId, u64), CachedVectorBuffers>,
     draw_offsets: Vec<ClusterDrawOffsets>,
     layer_offset_ranges: Vec<Range<usize>>,
+    #[cfg(any(test, feature = "test-support"))]
+    geometry_pack_count: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    style_write_count: u64,
 }
 
 impl VectorRenderer {
@@ -91,10 +100,24 @@ impl VectorRenderer {
             buffers: ElasticMeshCache::new(DEFAULT_MESH_CACHE_BYTES),
             draw_offsets: Vec::new(),
             layer_offset_ranges: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            geometry_pack_count: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            style_write_count: 0,
         }
     }
 
-    pub(super) fn prepare_resources(&mut self, device: &wgpu::Device, snapshot: &DrawSnapshot) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) const fn upload_counts(&self) -> (u64, u64) {
+        (self.geometry_pack_count, self.style_write_count)
+    }
+
+    pub(super) fn prepare_resources(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        snapshot: &DrawSnapshot,
+    ) {
         if snapshot.vectors.is_empty() {
             // Relax any elastic cap expansion back to `DEFAULT_MESH_CACHE_BYTES`
             // without clearing warm entries so toggling visibility avoids full
@@ -107,7 +130,7 @@ impl VectorRenderer {
         let mut active_keys = Vec::with_capacity(snapshot.vectors.len());
         let mut estimated_needed = 0usize;
         for layer in &snapshot.vectors {
-            let key = (layer.id, layer.rev);
+            let key = (layer.id, layer.geometry_rev);
             if seen.insert(key) {
                 active_keys.push(key);
                 let bytes = self
@@ -120,17 +143,29 @@ impl VectorRenderer {
 
         self.buffers.begin_frame(estimated_needed, &active_keys);
         for layer in &snapshot.vectors {
-            let key = (layer.id, layer.rev);
-            if self.buffers.peek(&key).is_some() {
+            let key = (layer.id, layer.geometry_rev);
+            if let Some(bufs) = self.buffers.peek_mut(&key) {
+                if bufs.uploaded_style_rev != layer.style_rev {
+                    let wrote = update_fill_color_buffer(queue, bufs, layer);
+                    #[cfg(any(test, feature = "test-support"))]
+                    if wrote {
+                        self.style_write_count = self.style_write_count.saturating_add(1);
+                    }
+                    let _ = wrote;
+                }
                 continue;
             }
             let packed = pack_layer_buffers(device, layer);
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.geometry_pack_count = self.geometry_pack_count.saturating_add(1);
+            }
             let byte_size = packed.byte_size;
-            // Evict superseded revisions for this vector layer ID so interactive
-            // dynamic layers (AOI drag, STAC highlight, measurement) never accumulate
-            // dead GPU buffers and evict warm static GeoJSON layers.
+            // Evict superseded geometry revisions for this vector layer ID so
+            // interactive dynamic layers (AOI drag, STAC highlight, measurement)
+            // never accumulate dead GPU buffers and evict warm static layers.
             self.buffers
-                .remove_where(|k| k.0 == layer.id && k.1 != layer.rev);
+                .remove_where(|k| k.0 == layer.id && k.1 != layer.geometry_rev);
             self.buffers.insert(key, packed, byte_size);
         }
 
@@ -172,7 +207,7 @@ impl VectorRenderer {
                 0.0
             };
 
-            let Some(bufs) = self.buffers.peek(&(layer.id, layer.rev)) else {
+            let Some(bufs) = self.buffers.peek(&(layer.id, layer.geometry_rev)) else {
                 self.layer_offset_ranges.push(start..start);
                 continue;
             };
@@ -227,20 +262,24 @@ impl VectorRenderer {
             return;
         }
         for (layer, range) in snapshot.vectors.iter().zip(self.layer_offset_ranges.iter()) {
-            let Some(bufs) = self.buffers.peek(&(layer.id, layer.rev)) else {
+            let Some(bufs) = self.buffers.peek(&(layer.id, layer.geometry_rev)) else {
                 continue;
             };
             let Some(cluster_offsets) = self.draw_offsets.get(range.clone()) else {
                 continue;
             };
 
-            if let (Some(vb), Some(ib)) = (bufs.fill_vb.as_ref(), bufs.fill_ib.as_ref()) {
+            if let (Some(vb), Some(color_vb), Some(ib)) = (
+                bufs.fill_vb.as_ref(),
+                bufs.fill_color_vb.as_ref(),
+                bufs.fill_ib.as_ref(),
+            ) {
                 record_cluster_draws(
                     pass,
                     ClusterDrawTarget {
                         pipeline: &pipelines.fill,
                         vb,
-                        kind: VectorDrawKind::Fill { ib },
+                        kind: VectorDrawKind::Fill { ib, color_vb },
                     },
                     arena,
                     &bufs.clusters,

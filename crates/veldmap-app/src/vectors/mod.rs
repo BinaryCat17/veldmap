@@ -1,20 +1,42 @@
-//! Read-only GeoJSON vector overlay subsystem ([`VectorManager`]), off-UI-thread
-//! file loader, and dedicated background I/O worker decoupled from raster
-//! `OverlayManager` and `crate::storage::wire` / `crate::storage::layers`.
+//! Read-only multi-format vector overlay subsystem ([`VectorManager`])
+//! supporting GeoJSON (`.geojson`/`.json`), OGC GeoPackage (`.gpkg`), and
+//! ESRI Shapefile (`.shp`) backed by [`FeatureTable`] + 3D unit-sphere `rstar`
+//! hit-testing, `< 1 ms` per-feature GPU restyling, and screen-space projected
+//! de-collided labels.
+
+mod labels;
+mod loader;
+mod style;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    DEFAULT_VECTOR_MAX_CHORD_DEG, FootprintBounds, GeoJsonFeature, GeoJsonFeatureCollection,
-    GeoJsonGeometry, MAX_GEOJSON_BYTES, VectorMesh, parse_geojson,
+    Camera, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, FootprintBounds, GeoJsonFeature,
+    GeoJsonFeatureCollection, GeoJsonGeometry, PlanarPolygonMeasurement, VectorMesh,
+    VectorMeshTruncation,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_storage::read_regular_file_utf8_limited;
 
 use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::worker::SingleThreadWorker;
 use crate::{clamp_opacity, display_name_from_path};
+
+pub(crate) use labels::ProjectedVectorLabel;
+#[cfg(test)]
+pub(crate) use loader::is_geojson_path;
+pub(crate) use loader::{VectorFormatKind, is_vector_path};
+pub(crate) use style::{
+    LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorColumnInfo, VectorFillMode, VectorStyle,
+};
+#[cfg(test)]
+pub(crate) use style::{VectorCategoryRule, VectorLabelStyle};
+
+use labels::{
+    FeatureLabelAnchor, LabelLayerInput, compute_table_label_anchors, project_and_decollide_labels,
+};
+use loader::{LoadedVectorData, load_vector_file};
+use style::evaluate_feature_fill_colors;
 
 /// Lightweight presentation-only option for a selectable polygon AOI vector layer
 /// (shared by Analytics zonal statistics and Float32 GeoTIFF export).
@@ -25,7 +47,7 @@ pub(crate) struct PolygonAoiOption {
     pub(crate) polygon_count: usize,
 }
 
-/// Unique identifier for a loaded read-only GeoJSON vector layer.
+/// Unique identifier for a loaded vector layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VectorLayerId(u64);
 
@@ -36,13 +58,14 @@ impl VectorLayerId {
     }
 }
 
-/// Typed infallible edit operation applied to a single GeoJSON vector layer
-/// via [`VectorManager::edit`].
-#[derive(Clone, Copy, Debug)]
+/// Typed infallible edit operation applied to a single vector layer via
+/// [`VectorManager::edit`].
+#[derive(Clone, Debug)]
 pub(crate) enum VectorEdit {
     SetVisible(bool),
     SetOpacity(f32),
     SetOutlineOnly(bool),
+    SetStyle(VectorStyle),
     Remove,
 }
 
@@ -52,30 +75,48 @@ pub(crate) struct VectorLayerSummary {
     pub(crate) id: VectorLayerId,
     pub(crate) name: String,
     pub(crate) path: PathBuf,
+    pub(crate) format: VectorFormatKind,
+    pub(crate) source_crs_label: Option<String>,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) outline_only: bool,
+    pub(crate) style: VectorStyle,
+    pub(crate) columns: Vec<VectorColumnInfo>,
     pub(crate) feature_count: usize,
     pub(crate) triangle_count: usize,
     pub(crate) line_segment_count: usize,
     pub(crate) point_count: usize,
+    pub(crate) truncated: VectorMeshTruncation,
     pub(crate) footprint: Option<FootprintBounds>,
     pub(crate) has_polygons: bool,
     pub(crate) color_rgb: [u8; 3],
 }
 
-/// Borrowed persistence view of a loaded vector overlay layer for
-/// `session.json` serialization without coupling `vectors` to
-/// `crate::storage::wire` / `crate::storage::layers`.
+/// Borrowed persistence view of a loaded vector overlay layer for `v3`
+/// `session.json` / `.veldmap.json` serialization without coupling `vectors`
+/// to `crate::storage::session`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VectorPersistEntry<'a> {
     pub(crate) path: &'a Path,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) outline_only: bool,
+    pub(crate) style: &'a VectorStyle,
 }
 
-/// Asynchronous result of a background local GeoJSON open operation.
+/// Parameters for queuing a non-blocking local vector file open via
+/// [`VectorManager::begin_open`].
+pub(crate) struct OpenVectorRequest<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) fly_to: bool,
+    pub(crate) visible: bool,
+    pub(crate) opacity: f32,
+    pub(crate) outline_only: bool,
+    pub(crate) style: VectorStyle,
+    pub(crate) restore_id: Option<u64>,
+}
+
+/// Asynchronous result of a background local vector open operation.
 #[derive(Clone, Debug)]
 pub(crate) enum VectorIoEvent {
     Opened {
@@ -92,63 +133,6 @@ pub(crate) enum VectorIoEvent {
     },
 }
 
-/// Check whether `path` has a GeoJSON extension (`.geojson` or `.json`).
-pub(crate) fn is_geojson_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("geojson") || e.eq_ignore_ascii_case("json"))
-}
-
-/// Pre-parsed and CPU-tessellated GeoJSON payload produced off the UI thread,
-/// retaining the parsed feature geometries & properties for STAC AOI search
-/// and future AOI zonal statistics.
-struct LoadedVectorData {
-    path: PathBuf,
-    feature_count: usize,
-    polygon_count: usize,
-    collection: Arc<GeoJsonFeatureCollection>,
-    resolved_ids: Vec<String>,
-    mesh: Arc<VectorMesh>,
-}
-
-/// Read, validate, parse, and tessellate a local GeoJSON file off the UI thread.
-fn load_vector_file(path: &Path) -> Result<LoadedVectorData, String> {
-    let text = read_regular_file_utf8_limited(path, MAX_GEOJSON_BYTES as u64)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    let collection = parse_geojson(&text)
-        .map_err(|e| format!("failed to parse GeoJSON '{}': {e}", path.display()))?;
-    let feature_count = collection.features.len();
-    let polygon_count = collection
-        .features
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.geometry,
-                GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
-            )
-        })
-        .count();
-    let resolved_ids = veldmap_core::geo::resolve_feature_ids(&collection.features);
-    let mesh = Arc::new(VectorMesh::from_collection(
-        &collection,
-        DEFAULT_VECTOR_MAX_CHORD_DEG,
-    ));
-    if mesh.is_empty() {
-        return Err(format!(
-            "'{}' contains no renderable GeoJSON geometries",
-            path.display()
-        ));
-    }
-    Ok(LoadedVectorData {
-        path: path.to_path_buf(),
-        feature_count,
-        polygon_count,
-        collection: Arc::new(collection),
-        resolved_ids,
-        mesh,
-    })
-}
-
 struct VectorIoCmd {
     epoch: u64,
     cancel: CancelToken,
@@ -157,6 +141,7 @@ struct VectorIoCmd {
     visible: bool,
     opacity: f32,
     outline_only: bool,
+    style: VectorStyle,
     restore_id: Option<u64>,
 }
 
@@ -167,13 +152,14 @@ struct VectorIoResult {
     visible: bool,
     opacity: f32,
     outline_only: bool,
+    style: VectorStyle,
     restore_id: Option<u64>,
     outcome: Result<LoadedVectorData, String>,
 }
 
-/// Spawn the dedicated single-thread background worker loading and
-/// tessellating local GeoJSON files strictly off the UI thread, independent of
-/// raster `OverlayManager`.
+/// Spawn the dedicated single-thread background worker loading, reprojecting,
+/// spatially indexing, and tessellating local vector files strictly off the UI
+/// thread, independent of raster `OverlayManager`.
 fn spawn_vector_io_worker(
     wakeup: Wakeup,
     shutdown: CancelToken,
@@ -202,6 +188,7 @@ fn spawn_vector_io_worker(
                     visible: cmd.visible,
                     opacity: cmd.opacity,
                     outline_only: cmd.outline_only,
+                    style: cmd.style,
                     restore_id: cmd.restore_id,
                     outcome,
                 });
@@ -211,21 +198,102 @@ fn spawn_vector_io_worker(
     )
 }
 
+fn format_non_wgs84_crs_label(crs: &CrsSpec) -> Option<String> {
+    if crs.is_geographic() && crs.standard_epsg() == Some(4326) {
+        return None;
+    }
+    if let Some(code) = crs.standard_epsg() {
+        return Some(format!("EPSG:{code}"));
+    }
+    let label = crs.label();
+    let trimmed = label.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 struct VectorLayer {
     id: VectorLayerId,
     name: String,
     path: PathBuf,
+    format: VectorFormatKind,
     visible: bool,
     opacity: f32,
     outline_only: bool,
-    fill_color: [f32; 4],
-    line_color: [f32; 4],
-    color_rgb: [u8; 3],
+    geometry_rev: u64,
+    style_rev: u64,
+    style: VectorStyle,
+    default_fill_color: [f32; 4],
+    default_line_color: [f32; 4],
+    default_color_rgb: [u8; 3],
+    /// Evaluated per-feature fill RGBA colors for styled fill modes (`Categorized`
+    /// / `Graduated`) or external analytics overrides (`None` for uniform mode).
+    cached_feature_fill_colors: Option<Arc<Vec<[u8; 4]>>>,
     feature_count: usize,
     polygon_count: usize,
+    table: Arc<FeatureTable>,
     collection: Arc<GeoJsonFeatureCollection>,
-    resolved_ids: Vec<String>,
+    label_anchors: Vec<Option<FeatureLabelAnchor>>,
     mesh: Arc<VectorMesh>,
+}
+
+impl VectorLayer {
+    fn recompute_style_colors(&mut self) {
+        self.cached_feature_fill_colors =
+            evaluate_feature_fill_colors(&self.table, &self.style).map(Arc::new);
+        self.style_rev = self.style_rev.saturating_add(1);
+    }
+
+    fn effective_fill_color(&self) -> [f32; 4] {
+        if self.outline_only {
+            return [1.0, 1.0, 1.0, 0.0];
+        }
+        if self.cached_feature_fill_colors.is_some() {
+            // Per-vertex slot-1 Unorm8x4 buffer supplies sRGB RGB + fill_alpha;
+            // `vec_u.color` carries `[1, 1, 1, opacity]`.
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let rgb = self.style.fill_rgb.map_or(
+            [
+                self.default_fill_color[0],
+                self.default_fill_color[1],
+                self.default_fill_color[2],
+            ],
+            |[r, g, b]| {
+                [
+                    f32::from(r) / 255.0,
+                    f32::from(g) / 255.0,
+                    f32::from(b) / 255.0,
+                ]
+            },
+        );
+        let alpha = if (self.style.fill_alpha - style::DEFAULT_VECTOR_FILL_ALPHA).abs()
+            <= f32::EPSILON
+            && self.style.fill_rgb.is_none()
+        {
+            self.default_fill_color[3]
+        } else {
+            self.style.fill_alpha.clamp(0.0, 1.0)
+        };
+        [rgb[0], rgb[1], rgb[2], alpha]
+    }
+
+    fn effective_line_color(&self) -> [f32; 4] {
+        match self.style.line_rgb {
+            Some([r, g, b]) => [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                0.95,
+            ],
+            None => self.default_line_color,
+        }
+    }
+
+    fn swatch_rgb(&self) -> [u8; 3] {
+        self.style
+            .line_rgb
+            .or(self.style.fill_rgb)
+            .unwrap_or(self.default_color_rgb)
+    }
 }
 
 const VECTOR_PALETTE: [([f32; 4], [f32; 4], [u8; 3]); 6] = [
@@ -261,7 +329,7 @@ const VECTOR_PALETTE: [([f32; 4], [f32; 4], [u8; 3]); 6] = [
     ),
 ];
 
-/// Ordered stack of read-only GeoJSON vector overlays.
+/// Ordered stack of loaded vector overlays.
 struct VectorLayerStack {
     next_id: u64,
     next_drawn_aoi_num: u64,
@@ -298,28 +366,39 @@ impl VectorLayerStack {
         visible: bool,
         opacity: f32,
         outline_only: bool,
+        mut style: VectorStyle,
     ) -> (VectorLayerId, Option<FootprintBounds>) {
+        style.sanitize();
         let bounds = data.mesh.bounds;
         let id = VectorLayerId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         let palette_idx = id.0.saturating_sub(1) as usize % VECTOR_PALETTE.len();
-        let (fill_color, line_color, color_rgb) = VECTOR_PALETTE[palette_idx];
+        let (default_fill_color, default_line_color, default_color_rgb) =
+            VECTOR_PALETTE[palette_idx];
         let name = display_name_from_path(&data.path);
+        let cached_feature_fill_colors =
+            evaluate_feature_fill_colors(&data.table, &style).map(Arc::new);
 
         self.layers.push(VectorLayer {
             id,
             name,
             path: data.path,
+            format: data.format,
             visible,
             opacity: clamp_opacity(opacity),
             outline_only,
-            fill_color,
-            line_color,
-            color_rgb,
+            geometry_rev: 1,
+            style_rev: 1,
+            style,
+            default_fill_color,
+            default_line_color,
+            default_color_rgb,
+            cached_feature_fill_colors,
             feature_count: data.feature_count,
             polygon_count: data.polygon_count,
+            table: data.table,
             collection: data.collection,
-            resolved_ids: data.resolved_ids,
+            label_anchors: data.label_anchors,
             mesh: data.mesh,
         });
         (id, bounds)
@@ -359,6 +438,19 @@ impl VectorLayerStack {
         true
     }
 
+    fn set_style(&mut self, id: VectorLayerId, mut style: VectorStyle) -> bool {
+        style.sanitize();
+        let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) else {
+            return false;
+        };
+        if layer.style == style {
+            return false;
+        }
+        layer.style = style;
+        layer.recompute_style_colors();
+        true
+    }
+
     fn remove(&mut self, id: VectorLayerId) -> bool {
         let Some(idx) = self.layers.iter().position(|l| l.id == id) else {
             return false;
@@ -384,16 +476,21 @@ impl VectorLayerStack {
                 id: l.id,
                 name: l.name.clone(),
                 path: l.path.clone(),
+                format: l.format,
+                source_crs_label: format_non_wgs84_crs_label(l.table.source_crs()),
                 visible: l.visible,
                 opacity: l.opacity,
                 outline_only: l.outline_only,
+                style: l.style.clone(),
+                columns: VectorColumnInfo::from_table(&l.table),
                 feature_count: l.feature_count,
                 triangle_count: l.mesh.fill_triangle_count(),
                 line_segment_count: l.mesh.line_segment_count(),
                 point_count: l.mesh.point_count(),
+                truncated: l.mesh.truncated,
                 footprint: l.mesh.bounds,
                 has_polygons: l.polygon_count > 0,
-                color_rgb: l.color_rgb,
+                color_rgb: l.swatch_rgb(),
             })
             .collect()
     }
@@ -402,25 +499,43 @@ impl VectorLayerStack {
         self.layers
             .iter()
             .filter(|l| l.visible && l.opacity > 0.001)
-            .map(|l| {
-                // Reuses `VectorRenderer`'s existing `fill_alpha <= 0.001` fill-skip
-                // so outline-only mode issues zero polygon fill draw calls.
-                let mut fill_color = l.fill_color;
-                if l.outline_only {
-                    fill_color[3] = 0.0;
-                }
-                DrawVectorLayer {
-                    id: DrawVectorId::Layer(l.id.0),
-                    rev: 1,
-                    opacity: l.opacity,
-                    fill_color,
-                    line_color: l.line_color,
-                    stroke_width_px: 1.5,
-                    hatch_spacing_px: 0.0,
-                    mesh: Arc::clone(&l.mesh),
-                }
+            .map(|l| DrawVectorLayer {
+                id: DrawVectorId::Layer(l.id.0),
+                geometry_rev: l.geometry_rev,
+                style_rev: l.style_rev,
+                opacity: l.opacity,
+                fill_color: l.effective_fill_color(),
+                feature_fill_colors: l.cached_feature_fill_colors.clone(),
+                line_color: l.effective_line_color(),
+                stroke_width_px: l.style.stroke_width_px,
+                hatch_spacing_px: 0.0,
+                mesh: Arc::clone(&l.mesh),
             })
             .collect()
+    }
+
+    fn project_labels(
+        &self,
+        camera: &Camera,
+        viewport_rect: [f32; 4],
+        aspect: f64,
+    ) -> Vec<ProjectedVectorLabel> {
+        let inputs: Vec<LabelLayerInput<'_>> = self
+            .layers
+            .iter()
+            .rev()
+            .filter(|l| l.visible && l.opacity > 0.001 && l.style.label.column.is_some())
+            .map(|l| LabelLayerInput {
+                table: &l.table,
+                anchors: &l.label_anchors,
+                label_style: &l.style.label,
+                accent_rgb: l.swatch_rgb(),
+            })
+            .collect();
+        if inputs.is_empty() {
+            return Vec::new();
+        }
+        project_and_decollide_labels(camera, viewport_rect, aspect, &inputs)
     }
 
     fn saved_entries_iter(&self) -> impl Iterator<Item = VectorPersistEntry<'_>> {
@@ -432,6 +547,7 @@ impl VectorLayerStack {
                 visible: l.visible,
                 opacity: l.opacity,
                 outline_only: l.outline_only,
+                style: &l.style,
             })
     }
 
@@ -463,13 +579,12 @@ impl VectorLayerStack {
 
     /// Combine all `Polygon` and `MultiPolygon` features in `id` into a single
     /// RFC 7946 `Polygon` (when 1 polygon) or `MultiPolygon` (when `> 1`
-    /// polygons), returning `(geometry, total_polygon_count)` so multi-feature
-    /// GeoJSON AOIs never silently drop polygons after feature #0.
+    /// polygons), returning `(geometry, total_polygon_count)`.
     fn combined_polygon_geometry(&self, id: VectorLayerId) -> Option<(GeoJsonGeometry, usize)> {
         let layer = self.layers.iter().find(|l| l.id == id)?;
         let mut polys = Vec::new();
-        for f in &layer.collection.features {
-            match &f.geometry {
+        for geom in layer.table.geometries().iter().flatten() {
+            match geom {
                 GeoJsonGeometry::Polygon(p) => polys.push(p.clone()),
                 GeoJsonGeometry::MultiPolygon(ps) => polys.extend(ps.iter().cloned()),
                 _ => {}
@@ -493,35 +608,44 @@ impl VectorLayerStack {
         let id = VectorLayerId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         let palette_idx = id.0.saturating_sub(1) as usize % VECTOR_PALETTE.len();
-        let (fill_color, line_color, color_rgb) = VECTOR_PALETTE[palette_idx];
+        let (default_fill_color, default_line_color, default_color_rgb) =
+            VECTOR_PALETTE[palette_idx];
         let polygon_count = usize::from(matches!(
             geometry,
             GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
         ));
         let feature_id = format!("aoi_{}", id.0);
-        let feature = GeoJsonFeature::new(Some(name.clone()), geometry).with_id(feature_id.clone());
+        let feature = GeoJsonFeature::new(Some(name.clone()), geometry).with_id(feature_id);
         let collection = Arc::new(GeoJsonFeatureCollection {
             features: vec![feature],
         });
-        let mesh = Arc::new(VectorMesh::from_collection(
-            &collection,
+        let table = Arc::new(FeatureTable::from_geojson(&collection));
+        let mesh = Arc::new(VectorMesh::from_feature_table(
+            &table,
             DEFAULT_VECTOR_MAX_CHORD_DEG,
         ));
+        let label_anchors = compute_table_label_anchors(&table);
         let bounds = mesh.bounds;
         self.layers.push(VectorLayer {
             id,
             name,
             path: PathBuf::new(),
+            format: VectorFormatKind::DrawnAoi,
             visible: true,
             opacity: 1.0,
             outline_only: false,
-            fill_color,
-            line_color,
-            color_rgb,
+            geometry_rev: 1,
+            style_rev: 1,
+            style: VectorStyle::default(),
+            default_fill_color,
+            default_line_color,
+            default_color_rgb,
+            cached_feature_fill_colors: None,
             feature_count: 1,
             polygon_count,
+            table,
             collection,
-            resolved_ids: vec![feature_id],
+            label_anchors,
             mesh,
         });
         (id, bounds)
@@ -542,25 +666,31 @@ impl VectorLayerStack {
             {
                 continue;
             }
-            for (idx, feat) in layer.collection.features.iter().enumerate() {
-                if !feat.geometry.hit_test(pt, tolerance_m) {
+            let crs_label = format_non_wgs84_crs_label(layer.table.source_crs());
+            // Use `FeatureTable::hit_test` backed by the 3D unit-sphere `rstar`
+            // spatial index instead of linear feature scanning.
+            for row in layer.table.hit_test(pt, tolerance_m) {
+                let Some(geom) = layer.table.geometry(row) else {
                     continue;
-                }
-                let mut properties = feat.formatted_properties();
+                };
+                let mut properties = layer.table.formatted_row_attributes(row);
                 let truncated_property_count = properties
                     .len()
                     .saturating_sub(MAX_INSPECT_PROPERTIES_PER_FEATURE);
                 properties.truncate(MAX_INSPECT_PROPERTIES_PER_FEATURE);
                 let feature_id = layer
-                    .resolved_ids
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("feature_{idx}"));
+                    .table
+                    .feature_id(row)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("feature_{row}"));
                 hits.push(InspectedVectorHit {
                     layer_name: layer.name.clone(),
                     feature_id,
-                    feature_name: feat.name.clone(),
-                    geometry_kind: feat.geometry.kind_label(),
+                    feature_name: layer.table.feature_name(row).map(str::to_owned),
+                    geometry_kind: geom.kind_label(),
+                    source_crs_label: crs_label.clone(),
+                    geodesic_area_m2: layer.table.feature_geodesic_area_m2(row),
+                    planar_area: layer.table.feature_planar_area_m2(row),
                     properties,
                     truncated_property_count,
                 });
@@ -573,8 +703,8 @@ impl VectorLayerStack {
     }
 }
 
-/// Facade coordinating read-only GeoJSON vector overlays and their dedicated
-/// off-UI-thread I/O worker.
+/// Facade coordinating read-only GeoJSON / GeoPackage / Shapefile vector
+/// overlays and their dedicated off-UI-thread I/O worker.
 pub(crate) struct VectorManager {
     stack: VectorLayerStack,
     shutdown: CancelToken,
@@ -583,15 +713,18 @@ pub(crate) struct VectorManager {
     io: SingleThreadWorker<VectorIoCmd, VectorIoResult>,
 }
 
-/// Presentation-ready GeoJSON feature hit returned by
+/// Presentation-ready vector feature hit returned by
 /// [`VectorManager::inspect_at`] for the Click-to-Inspect popover (keeping
 /// `serde_json` encapsulated inside `veldmap-core`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InspectedVectorHit {
     pub(crate) layer_name: String,
     pub(crate) feature_id: String,
     pub(crate) feature_name: Option<String>,
     pub(crate) geometry_kind: &'static str,
+    pub(crate) source_crs_label: Option<String>,
+    pub(crate) geodesic_area_m2: Option<f64>,
+    pub(crate) planar_area: Option<PlanarPolygonMeasurement>,
     pub(crate) properties: Vec<(String, String)>,
     pub(crate) truncated_property_count: usize,
 }
@@ -611,25 +744,19 @@ impl VectorManager {
         }
     }
 
-    /// Queue a non-blocking local GeoJSON file open onto the background worker.
-    pub(crate) fn begin_open(
-        &self,
-        path: &Path,
-        fly_to: bool,
-        visible: bool,
-        opacity: f32,
-        outline_only: bool,
-        restore_id: Option<u64>,
-    ) -> Result<(), String> {
+    /// Queue a non-blocking local GeoJSON / GeoPackage / Shapefile open onto
+    /// the background worker.
+    pub(crate) fn begin_open(&self, request: OpenVectorRequest<'_>) -> Result<(), String> {
         let cmd = VectorIoCmd {
             epoch: self.workspace_epoch,
             cancel: self.workspace_cancel.child_token(),
-            path: path.to_path_buf(),
-            fly_to,
-            visible,
-            opacity: clamp_opacity(opacity),
-            outline_only,
-            restore_id,
+            path: request.path.to_path_buf(),
+            fly_to: request.fly_to,
+            visible: request.visible,
+            opacity: clamp_opacity(request.opacity),
+            outline_only: request.outline_only,
+            style: request.style,
+            restore_id: request.restore_id,
         };
         if self.io.send(cmd) {
             Ok(())
@@ -638,7 +765,7 @@ impl VectorManager {
         }
     }
 
-    /// Drain completed background GeoJSON open events into the vector stack.
+    /// Drain completed background vector open events into the vector stack.
     pub(crate) fn poll_events(&mut self) -> Vec<VectorIoEvent> {
         let mut events = Vec::new();
         while let Some(res) = self.io.try_recv() {
@@ -648,9 +775,13 @@ impl VectorManager {
             match res.outcome {
                 Ok(data) => {
                     let path = data.path.clone();
-                    let (id, bounds) =
-                        self.stack
-                            .push_loaded(data, res.visible, res.opacity, res.outline_only);
+                    let (id, bounds) = self.stack.push_loaded(
+                        data,
+                        res.visible,
+                        res.opacity,
+                        res.outline_only,
+                        res.style,
+                    );
                     events.push(VectorIoEvent::Opened {
                         id,
                         path,
@@ -686,15 +817,25 @@ impl VectorManager {
         self.stack.summaries()
     }
 
-    /// Hit-test visible vector layers top-to-bottom at `pt` (using
-    /// `tolerance_m` for Point/LineString proximity and exact hole-aware
-    /// containment for Polygons) for the Click-to-Inspect popover.
+    /// Hit-test visible vector layers top-to-bottom at `pt` using each layer's
+    /// 3D unit-sphere `rstar` spatial index and exact geometry checks.
     pub(crate) fn inspect_at(
         &self,
         pt: veldmap_core::geo::GeoPoint,
         tolerance_m: f64,
     ) -> Vec<InspectedVectorHit> {
         self.stack.inspect_at(pt, tolerance_m)
+    }
+
+    /// Project and de-collide screen-space labels for all visible vector layers
+    /// with labeling enabled.
+    pub(crate) fn project_labels(
+        &self,
+        camera: &Camera,
+        viewport_rect: [f32; 4],
+        aspect: f64,
+    ) -> Vec<ProjectedVectorLabel> {
+        self.stack.project_labels(camera, viewport_rect, aspect)
     }
 
     pub(crate) fn saved_entries_iter(&self) -> impl Iterator<Item = VectorPersistEntry<'_>> {
@@ -709,6 +850,7 @@ impl VectorManager {
             VectorEdit::SetOutlineOnly(outline_only) => {
                 self.stack.set_outline_only(id, outline_only)
             }
+            VectorEdit::SetStyle(style) => self.stack.set_style(id, style),
             VectorEdit::Remove => self.stack.remove(id),
         }
     }

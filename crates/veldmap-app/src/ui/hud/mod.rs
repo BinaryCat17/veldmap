@@ -2,6 +2,7 @@
 //! Reset-North control, scientific colorbar legend, basemap attribution badge,
 //! globe coordinate context menu, and split-screen Swipe curtain & controls bar.
 
+mod labels;
 mod swipe;
 
 use eframe::egui;
@@ -10,6 +11,7 @@ use crate::colormap::ColorbarInfo;
 use crate::format::{self, compute_scale_bar};
 use crate::ui::widgets::paint_colormap_ramp;
 
+pub(crate) use labels::paint_vector_labels;
 pub(crate) use swipe::{SwipeHudAction, SwipeHudMode, paint_swipe_curtain, show_swipe_controls};
 
 pub(super) const HUD_PANEL_BG: egui::Color32 =

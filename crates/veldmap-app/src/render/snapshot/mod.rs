@@ -71,18 +71,30 @@ pub enum DrawVectorId {
     AnalyticsHighlight,
 }
 
-/// Draped GeoJSON / measurement vector layer drawn in Pass 2 above raster
-/// overlays and below the procedural graticule.
+/// Draped GeoJSON / GeoPackage / Shapefile / measurement vector layer drawn in
+/// Pass 2 above raster overlays and below the procedural graticule.
 #[derive(Clone, Debug)]
 pub struct DrawVectorLayer {
     pub id: DrawVectorId,
-    pub rev: u64,
+    /// Monotonic geometry revision: changing this repacks and re-uploads vertex
+    /// and index buffers.
+    pub geometry_rev: u64,
+    /// Monotonic style revision: changing this while `geometry_rev` stays fixed
+    /// updates ONLY the slot-1 `4 B/vtx` per-vertex RGBA color buffer via
+    /// `queue.write_buffer` in `< 1 ms` without repacking geometry.
+    pub style_rev: u64,
     pub opacity: f32,
     /// Polygon fill color as **sRGB RGB (`0.0..=1.0`) + linear alpha (`0.0..=1.0`)**.
     /// RGB channels are converted to linear light once per layer on CPU in
     /// `VectorRenderer::push_uniforms` before writing to the `Rgba8UnormSrgb`
-    /// offscreen target.
+    /// offscreen target. When [`Self::feature_fill_colors`] is `Some`, this
+    /// acts as a uniform multiplier (normally `[1.0, 1.0, 1.0, 1.0]`, or alpha
+    /// `0.0` in outline-only mode to skip fill draw calls).
     pub fill_color: [f32; 4],
+    /// Optional per-feature sRGB RGBA `[r, g, b, a]` fill color table indexed by
+    /// `VectorCluster::vertex_feature_ids`. `None` supplies a default opaque
+    /// white (`[255, 255, 255, 255]`) slot-1 buffer for unstyled/transient layers.
+    pub feature_fill_colors: Option<Arc<Vec<[u8; 4]>>>,
     /// Stroke / point-marker color as **sRGB RGB (`0.0..=1.0`) + linear alpha (`0.0..=1.0`)**.
     /// RGB channels are converted to linear light once per layer on CPU in
     /// `VectorRenderer::push_uniforms` before writing to the `Rgba8UnormSrgb`

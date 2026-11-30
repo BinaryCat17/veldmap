@@ -44,7 +44,10 @@ use crate::layers::{
 use crate::measure::MeasureSession;
 use crate::stac::{SqliteCatalogCacheStore, StacSession};
 use crate::storage::settings::{BasemapConfigView, XyzSettings};
-use crate::vectors::{VectorEdit, VectorIoEvent, VectorLayerId, VectorManager, is_geojson_path};
+use crate::vectors::{
+    OpenVectorRequest, VectorEdit, VectorIoEvent, VectorLayerId, VectorManager, VectorStyle,
+    is_vector_path,
+};
 
 pub(crate) use self::frame::SceneRepaintHint;
 use self::frame::{CachedFrameSnapshot, FrameState};
@@ -911,16 +914,24 @@ impl SceneState {
         self.apply_overlay_mutation(mutation)
     }
 
-    /// Queue a non-blocking local raster or GeoJSON vector open based on path
-    /// extension.
+    /// Queue a non-blocking local raster or vector (`.geojson`, `.json`,
+    /// `.gpkg`, `.shp`) open based on path extension.
     pub(crate) fn begin_open_local_path(
         &self,
         path: &Path,
         fly_to: bool,
         crs_override: Option<CrsOverride>,
     ) -> Result<(), String> {
-        if is_geojson_path(path) {
-            self.begin_open_vector(path, fly_to, true, 1.0, false, None)
+        if is_vector_path(path) {
+            self.begin_open_vector(OpenVectorRequest {
+                path,
+                fly_to,
+                visible: true,
+                opacity: 1.0,
+                outline_only: false,
+                style: VectorStyle::default(),
+                restore_id: None,
+            })
         } else {
             self.begin_open_overlay(OpenOverlayRequest {
                 path,
@@ -963,19 +974,10 @@ impl SceneState {
         Ok(id)
     }
 
-    /// Queue a non-blocking GeoJSON vector layer open with explicit initial
-    /// visibility, opacity, outline-only mode, and optional restore token.
-    pub(crate) fn begin_open_vector(
-        &self,
-        path: &Path,
-        fly_to: bool,
-        visible: bool,
-        opacity: f32,
-        outline_only: bool,
-        restore_id: Option<u64>,
-    ) -> Result<(), String> {
-        self.vectors
-            .begin_open(path, fly_to, visible, opacity, outline_only, restore_id)
+    /// Queue a non-blocking vector layer open with explicit initial visibility,
+    /// opacity, outline-only mode, persistent style, and optional restore token.
+    pub(crate) fn begin_open_vector(&self, request: OpenVectorRequest<'_>) -> Result<(), String> {
+        self.vectors.begin_open(request)
     }
 
     /// Clear all loaded raster overlays, Pass-2 XYZ overlays, and vector layers

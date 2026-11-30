@@ -523,3 +523,190 @@ fn polyline_hit_test_follows_surface_great_circle_on_long_segments() {
     assert!(!line.hit_test(GeoPoint::new(0.0, -170.0), 50.0));
     assert!(!line.hit_test(GeoPoint::new(0.0, -0.01), 50.0));
 }
+
+#[test]
+fn adjacent_polygons_isolate_fill_vertices_by_feature_idx_and_deduplicate_shared_border_lines() {
+    // Small adjacent parcels (~1 km wide) guaranteed to fall inside a single
+    // 32 km RTC cluster so vertex-dedup sees the exact shared boundary vertices.
+    let raw = r#"{
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "parcel_a",
+                "properties": {"zone": "A"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[39.00, 47.00], [39.01, 47.00], [39.01, 47.01], [39.00, 47.01], [39.00, 47.00]]]
+                }
+            },
+            {
+                "type": "Feature",
+                "id": "parcel_b",
+                "properties": {"zone": "B"},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[39.01, 47.00], [39.02, 47.00], [39.02, 47.01], [39.01, 47.01], [39.01, 47.00]]]
+                }
+            }
+        ]
+    }"#;
+    let col = parse_geojson(raw).expect("parse adjacent parcels");
+    let mesh = VectorMesh::from_collection(&col, DEFAULT_VECTOR_MAX_CHORD_DEG);
+    assert!(!mesh.is_truncated());
+    assert_eq!(mesh.clusters.len(), 1);
+    let cluster = &mesh.clusters[0];
+    assert_eq!(
+        cluster.fill_vertices.len(),
+        cluster.vertex_feature_ids.len()
+    );
+
+    // Two quads share 2 boundary vertices at lon=39.01; feature-ID-keyed dedup
+    // must keep both parcels' vertices distinct (4 + 4 = 8, never merged to 6)
+    // so per-vertex colors never bleed across parcel boundaries.
+    assert_eq!(cluster.fill_vertices.len(), 8);
+    assert_eq!(
+        cluster
+            .vertex_feature_ids
+            .iter()
+            .filter(|&&f| f == 0)
+            .count(),
+        4
+    );
+    assert_eq!(
+        cluster
+            .vertex_feature_ids
+            .iter()
+            .filter(|&&f| f == 1)
+            .count(),
+        4
+    );
+
+    // Every triangle's 3 vertices must belong to the exact same feature.
+    for tri in cluster.fill_indices.chunks_exact(3) {
+        let f0 = cluster.vertex_feature_ids[tri[0] as usize];
+        let f1 = cluster.vertex_feature_ids[tri[1] as usize];
+        let f2 = cluster.vertex_feature_ids[tri[2] as usize];
+        assert_eq!(f0, f1);
+        assert_eq!(f1, f2);
+    }
+
+    // Two squares have 4 + 4 = 8 edges, with 1 shared border at lon=39.01
+    // deduplicated -> exactly 7 unique line segments.
+    assert_eq!(mesh.line_segment_count(), 7);
+}
+
+#[test]
+fn from_feature_table_preserves_row_feature_ids_past_null_geometries() {
+    use crate::geo::crs::CrsSpec;
+    use crate::geo::vector::{AttributeType, AttributeValue, ColumnSchema, FeatureTableBuilder};
+
+    let mut builder = FeatureTableBuilder::new(
+        CrsSpec::wgs84(),
+        vec![ColumnSchema::new("code", AttributeType::Text)],
+    )
+    .expect("builder");
+    let poly0 = GeoJsonGeometry::Polygon(Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(47.00, 39.00),
+                GeoPoint::new(47.00, 39.01),
+                GeoPoint::new(47.01, 39.01),
+                GeoPoint::new(47.01, 39.00),
+            ],
+        },
+        holes: Vec::new(),
+    });
+    let poly2 = GeoJsonGeometry::Polygon(Polygon {
+        exterior: Ring {
+            points: vec![
+                GeoPoint::new(47.00, 39.01),
+                GeoPoint::new(47.00, 39.02),
+                GeoPoint::new(47.01, 39.02),
+                GeoPoint::new(47.01, 39.01),
+            ],
+        },
+        holes: Vec::new(),
+    });
+    builder
+        .push_row(
+            Some("r0".into()),
+            None,
+            Some(poly0),
+            vec![AttributeValue::Text("A".into())],
+        )
+        .expect("row 0");
+    builder
+        .push_row(
+            Some("r1_null".into()),
+            None,
+            None,
+            vec![AttributeValue::Text("B".into())],
+        )
+        .expect("row 1");
+    builder
+        .push_row(
+            Some("r2".into()),
+            None,
+            Some(poly2),
+            vec![AttributeValue::Text("C".into())],
+        )
+        .expect("row 2");
+
+    let table = builder.finish();
+    let mesh = VectorMesh::from_feature_table(&table, DEFAULT_VECTOR_MAX_CHORD_DEG);
+    let all_fids: Vec<u32> = mesh
+        .clusters
+        .iter()
+        .flat_map(|c| c.vertex_feature_ids.iter().copied())
+        .collect();
+    assert!(all_fids.contains(&0));
+    assert!(!all_fids.contains(&1));
+    assert!(all_fids.contains(&2));
+}
+
+#[test]
+fn short_geodesic_edge_fast_path_handles_short_long_and_antimeridian_edges() {
+    use crate::geo::geodesic::is_short_geodesic_edge;
+
+    // Typical parcel edges (< 0.5 deg) take the fast path.
+    assert!(is_short_geodesic_edge(
+        GeoPoint::new(47.0, 39.0),
+        GeoPoint::new(47.05, 39.05),
+        DEFAULT_VECTOR_MAX_CHORD_DEG,
+    ));
+    // Antimeridian-crossing short edge (0.2 deg span) takes the fast path.
+    assert!(is_short_geodesic_edge(
+        GeoPoint::new(10.0, 179.9),
+        GeoPoint::new(10.0, -179.9),
+        DEFAULT_VECTOR_MAX_CHORD_DEG,
+    ));
+    // Edges >= 0.5 deg or exceeding a finer caller chord must run full Karney.
+    assert!(!is_short_geodesic_edge(
+        GeoPoint::new(47.0, 39.0),
+        GeoPoint::new(47.6, 39.0),
+        DEFAULT_VECTOR_MAX_CHORD_DEG,
+    ));
+    assert!(!is_short_geodesic_edge(
+        GeoPoint::new(47.0, 39.0),
+        GeoPoint::new(47.2, 39.0),
+        0.1,
+    ));
+}
+
+#[test]
+fn raw_primitives_sets_explicit_truncation_flags_at_safety_caps() {
+    use super::mesh::RawPrimitives;
+    use glam::DVec3;
+
+    let mut raw = RawPrimitives::default();
+    assert!(!raw.truncated.any());
+    let pt = (DVec3::new(6_378_137.0, 0.0, 0.0), DVec3::X);
+    for _ in 0..MAX_POINT_VERTICES {
+        assert!(raw.push_point(pt));
+    }
+    assert!(!raw.truncated.point_vertices);
+    assert!(!raw.push_point(pt));
+    assert!(raw.truncated.point_vertices);
+    assert!(raw.truncated.any());
+}

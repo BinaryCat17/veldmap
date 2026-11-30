@@ -41,6 +41,34 @@ impl GpuVectorVertex {
         };
 }
 
+/// Compact 4-byte per-vertex sRGB RGBA color record (`VertexFormat::Unorm8x4`)
+/// bound at vertex buffer slot 1 for `vs_main` (`@location(2)`), updated in
+/// `< 1 ms` via `queue.write_buffer` on `style_rev` changes without repacking
+/// geometry.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct GpuVertexColor {
+    rgba: [u8; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<GpuVertexColor>() == 4);
+};
+
+impl GpuVertexColor {
+    const WHITE: Self = Self { rgba: [255; 4] };
+
+    const ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
+        2 => Unorm8x4,
+    ];
+
+    pub(super) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &Self::ATTRS,
+    };
+}
+
 /// Compact 48-byte instanced line-segment record matching `RibbonIn` in
 /// `shaders/vector.wgsl` (`@location(0..3)`), extruded on GPU into a
 /// HiDPI-scaled screen-space ribbon quad.
@@ -82,9 +110,14 @@ pub(super) struct ClusterDrawRange {
 
 pub(super) struct CachedVectorBuffers {
     pub(super) fill_vb: Option<wgpu::Buffer>,
+    pub(super) fill_color_vb: Option<wgpu::Buffer>,
     pub(super) fill_ib: Option<wgpu::Buffer>,
     pub(super) line_vb: Option<wgpu::Buffer>,
     pub(super) point_vb: Option<wgpu::Buffer>,
+    /// Source feature index (`0..feature_count`) parallel to `fill_vb`, enabling
+    /// `< 1 ms` slot-1 color buffer re-writes when only `style_rev` changes.
+    pub(super) fill_vertex_feature_ids: Vec<u32>,
+    pub(super) uploaded_style_rev: u64,
     pub(super) clusters: Vec<ClusterDrawRange>,
     pub(super) byte_size: usize,
 }
@@ -126,7 +159,9 @@ pub(super) fn estimate_layer_gpu_bytes(layer: &DrawVectorLayer) -> usize {
     let counts = sum_layer_element_counts(layer);
     counts
         .fill_verts
-        .saturating_mul(std::mem::size_of::<GpuVectorVertex>())
+        .saturating_mul(
+            std::mem::size_of::<GpuVectorVertex>() + std::mem::size_of::<GpuVertexColor>(),
+        )
         .saturating_add(
             counts
                 .fill_indices
@@ -142,6 +177,51 @@ pub(super) fn estimate_layer_gpu_bytes(layer: &DrawVectorLayer) -> usize {
                 .point_verts
                 .saturating_mul(std::mem::size_of::<GpuVectorVertex>()),
         )
+}
+
+/// Resolve per-vertex slot-1 `Unorm8x4` colors from `feature_ids` and an
+/// optional per-feature sRGB RGBA lookup table (defaulting to opaque white for
+/// unstyled/transient layers).
+pub(super) fn resolve_fill_vertex_colors(
+    feature_ids: &[u32],
+    feature_fill_colors: Option<&[[u8; 4]]>,
+) -> Vec<GpuVertexColor> {
+    match feature_fill_colors {
+        Some(palette) => feature_ids
+            .iter()
+            .map(|&fid| {
+                let rgba = palette.get(fid as usize).copied().unwrap_or([255; 4]);
+                GpuVertexColor { rgba }
+            })
+            .collect(),
+        None => vec![GpuVertexColor::WHITE; feature_ids.len()],
+    }
+}
+
+/// Update ONLY the slot-1 `4 B/vtx` per-vertex color buffer in place via
+/// `queue.write_buffer` when `style_rev` advances without geometry changes.
+pub(super) fn update_fill_color_buffer(
+    queue: &wgpu::Queue,
+    bufs: &mut CachedVectorBuffers,
+    layer: &DrawVectorLayer,
+) -> bool {
+    bufs.uploaded_style_rev = layer.style_rev;
+    let Some(color_vb) = bufs.fill_color_vb.as_ref() else {
+        return false;
+    };
+    if bufs.fill_vertex_feature_ids.is_empty() {
+        return false;
+    }
+    let colors = resolve_fill_vertex_colors(
+        &bufs.fill_vertex_feature_ids,
+        layer.feature_fill_colors.as_deref().map(Vec::as_slice),
+    );
+    let bytes = bytemuck::cast_slice(&colors);
+    if (bytes.len() as u64) != color_vb.size() {
+        return false;
+    }
+    queue.write_buffer(color_vb, 0, bytes);
+    true
 }
 
 fn create_checked_buffer<T: Pod>(
@@ -179,6 +259,7 @@ pub(super) fn pack_layer_buffers(
 ) -> CachedVectorBuffers {
     let counts = sum_layer_element_counts(layer);
     let mut all_fill_verts = Vec::with_capacity(counts.fill_verts);
+    let mut all_fill_feature_ids = Vec::with_capacity(counts.fill_verts);
     let mut all_fill_indices = Vec::with_capacity(counts.fill_indices);
     let mut all_line_segments = Vec::with_capacity(counts.line_segments);
     let mut all_point_verts = Vec::with_capacity(counts.point_verts);
@@ -192,6 +273,11 @@ pub(super) fn pack_layer_buffers(
                 rel_pos: v.rel_pos,
                 normal: v.normal,
             }));
+            if cluster.vertex_feature_ids.len() == cluster.fill_vertices.len() {
+                all_fill_feature_ids.extend_from_slice(&cluster.vertex_feature_ids);
+            } else {
+                all_fill_feature_ids.extend(std::iter::repeat_n(0u32, cluster.fill_vertices.len()));
+            }
             all_fill_indices.extend(cluster.fill_indices.iter().map(|&idx| base_v + idx));
         }
         let fill_end = all_fill_indices.len() as u32;
@@ -234,7 +320,21 @@ pub(super) fn pack_layer_buffers(
         &all_fill_verts,
         wgpu::BufferUsages::VERTEX,
     );
-    let fill_ib = if fill_vb.is_some() {
+    let fill_color_vb = if fill_vb.is_some() {
+        let initial_colors = resolve_fill_vertex_colors(
+            &all_fill_feature_ids,
+            layer.feature_fill_colors.as_deref().map(Vec::as_slice),
+        );
+        create_checked_buffer(
+            device,
+            "vector fill vertex color buffer",
+            &initial_colors,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        )
+    } else {
+        None
+    };
+    let fill_ib = if fill_vb.is_some() && fill_color_vb.is_some() {
         create_checked_buffer(
             device,
             "vector fill index buffer",
@@ -257,16 +357,19 @@ pub(super) fn pack_layer_buffers(
         wgpu::BufferUsages::VERTEX,
     );
 
-    let byte_size = [&fill_vb, &fill_ib, &line_vb, &point_vb]
+    let byte_size = [&fill_vb, &fill_color_vb, &fill_ib, &line_vb, &point_vb]
         .into_iter()
         .flatten()
         .fold(0usize, |acc, buf| acc.saturating_add(buf.size() as usize));
 
     CachedVectorBuffers {
         fill_vb,
+        fill_color_vb,
         fill_ib,
         line_vb,
         point_vb,
+        fill_vertex_feature_ids: all_fill_feature_ids,
+        uploaded_style_rev: layer.style_rev,
         clusters,
         byte_size,
     }
