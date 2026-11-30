@@ -112,7 +112,7 @@ impl VeldmapApp {
                     if self.scene.geotiff_export().progress().is_some() {
                         self.panels.export_geotiff.open = true;
                     } else {
-                        let aois = self.scene.geotiff_aoi_options();
+                        let aois = self.scene.vectors().polygon_aoi_options();
                         self.scene.clear_geotiff_export_outcome();
                         self.panels.export_geotiff.open_for_layer(Some(id), &aois);
                     }
@@ -480,8 +480,8 @@ impl VeldmapApp {
                     if self.scene.geotiff_export().progress().is_some() {
                         self.panels.export_geotiff.open = true;
                     } else {
-                        let aois = self.scene.geotiff_aoi_options();
-                        let layers = self.scene.geotiff_layer_options();
+                        let aois = self.scene.vectors().polygon_aoi_options();
+                        let layers = self.scene.overlays().layer_list_entries();
                         let default_layer = layers.last().map(|l| l.id);
                         self.scene.clear_geotiff_export_outcome();
                         self.panels

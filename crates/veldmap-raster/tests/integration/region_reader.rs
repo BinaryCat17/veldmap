@@ -11,7 +11,8 @@ use veldmap_core::io::testing::MemoryByteSource;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, PixelFormat, SourceFingerprint};
 use veldmap_raster::test_support::{
-    write_stripped_u32_geotiff, write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff,
+    TiffIfdHeader, write_ifd_header, write_stripped_u32_geotiff, write_tiled_f32_geotiff,
+    write_tiled_scl_u8_geotiff, write_utm37n_geotags,
 };
 use veldmap_raster::{
     ChunkCachePolicy, DecodeContext, PixelRect, RasterSource, RegionChunkValues, SharedChunkCache,
@@ -297,13 +298,7 @@ fn sparse_categorical_chunk_preserves_is_sparse_across_readwrite_and_cached_read
     {
         let mut enc = TiffEncoder::new(&mut raw).expect("tiff encoder");
         let mut dir = enc.image_directory().expect("image dir");
-        dir.write_tag(Tag::ImageWidth, 32u32).expect("w");
-        dir.write_tag(Tag::ImageLength, 16u32).expect("h");
-        dir.write_tag(Tag::BitsPerSample, 8u16).expect("bps");
-        dir.write_tag(Tag::Compression, 1u16).expect("comp");
-        dir.write_tag(Tag::PhotometricInterpretation, 1u16)
-            .expect("photo");
-        dir.write_tag(Tag::SamplesPerPixel, 1u16).expect("spp");
+        write_ifd_header(&mut dir, &TiffIfdHeader::gray8(32, 16));
         dir.write_tag(Tag::TileWidth, 16u32).expect("tw");
         dir.write_tag(Tag::TileLength, 16u32).expect("th");
         // Tile 0 is sparse (offset=0, byte_count=0); tile 1 holds class 4.
@@ -313,16 +308,7 @@ fn sparse_categorical_chunk_preserves_is_sparse_across_readwrite_and_cached_read
             .expect("offsets");
         dir.write_tag(Tag::TileByteCounts, &[0u32, tile1.len() as u32][..])
             .expect("counts");
-        let geokeys: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 32637];
-        dir.write_tag(Tag::GeoKeyDirectoryTag, &geokeys[..])
-            .expect("geokeys");
-        dir.write_tag(Tag::ModelPixelScaleTag, &[10.0_f64, 10.0, 0.0][..])
-            .expect("scale");
-        dir.write_tag(
-            Tag::ModelTiepointTag,
-            &[0.0_f64, 0.0, 0.0, 500_000.0, 5_250_000.0, 0.0][..],
-        )
-        .expect("tiepoint");
+        write_utm37n_geotags(&mut dir).expect("geotags");
         dir.finish().expect("finish tiff");
     }
 

@@ -3,19 +3,25 @@
 
 use super::super::tag_ids::{TAG_GEO_ASCII_PARAMS, TAG_GEO_DOUBLE_PARAMS};
 
-const GEOKEY_LOCATION_SHORT: u16 = 0;
+pub(crate) const GEOKEY_DIR_VERSION: u16 = 1;
+pub(crate) const GEOKEY_DIR_REVISION: u16 = 1;
+pub(crate) const GEOKEY_DIR_MINOR_REVISION: u16 = 0;
+pub(crate) const GEOKEY_LOCATION_SHORT: u16 = 0;
 
-pub(in crate::tiff) const GEOKEY_MODEL_TYPE: u16 = 1024;
-pub(in crate::tiff) const GEOKEY_RASTER_TYPE: u16 = 1025;
-pub(in crate::tiff) const GEOKEY_GEOGRAPHIC_TYPE: u16 = 2048;
+pub(crate) const GEOKEY_MODEL_TYPE: u16 = 1024;
+pub(crate) const GEOKEY_RASTER_TYPE: u16 = 1025;
+pub(crate) const GEOKEY_GEOGRAPHIC_TYPE: u16 = 2048;
+pub(in crate::tiff) const GEOKEY_GEOG_CITATION: u16 = 2049;
 pub(in crate::tiff) const GEOKEY_GEOG_GEODETIC_DATUM: u16 = 2050;
+pub(in crate::tiff) const GEOKEY_GEOG_ANGULAR_UNITS: u16 = 2054;
 pub(in crate::tiff) const GEOKEY_GEOG_ELLIPSOID: u16 = 2056;
 pub(in crate::tiff) const GEOKEY_GEOG_SEMI_MAJOR_AXIS: u16 = 2057;
 pub(in crate::tiff) const GEOKEY_GEOG_SEMI_MINOR_AXIS: u16 = 2058;
 pub(in crate::tiff) const GEOKEY_GEOG_INV_FLATTENING: u16 = 2059;
 pub(in crate::tiff) const GEOKEY_GEOG_TOWGS84: u16 = 2062;
-pub(in crate::tiff) const GEOKEY_PROJECTED_CS_TYPE: u16 = 3072;
+pub(crate) const GEOKEY_PROJECTED_CS_TYPE: u16 = 3072;
 pub(in crate::tiff) const GEOKEY_PCS_CITATION: u16 = 3073;
+pub(in crate::tiff) const GEOKEY_PROJECTION: u16 = 3074;
 pub(in crate::tiff) const GEOKEY_PROJ_COORD_TRANS: u16 = 3075;
 pub(in crate::tiff) const GEOKEY_PROJ_LINEAR_UNITS: u16 = 3076;
 pub(in crate::tiff) const GEOKEY_PROJ_LINEAR_UNIT_SIZE: u16 = 3077;
@@ -36,10 +42,10 @@ pub(super) const GEOKEY_PROJ_CENTER_NORTHING: u16 = 3091;
 pub(in crate::tiff) const GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN: u16 = 3092;
 pub(super) const GEOKEY_PROJ_SCALE_AT_CENTER: u16 = 3093;
 pub(super) const GEOKEY_PROJ_STRAIGHT_VERT_POLE_LONG: u16 = 3095;
-pub(super) const GEOKEY_VERTICAL_CS_TYPE: u16 = 4096;
+pub(crate) const GEOKEY_VERTICAL_CS_TYPE: u16 = 4096;
 pub(super) const GEOKEY_VERTICAL_CITATION: u16 = 4097;
 pub(super) const GEOKEY_VERTICAL_DATUM: u16 = 4098;
-pub(super) const GEOKEY_VERTICAL_UNITS: u16 = 4099;
+pub(crate) const GEOKEY_VERTICAL_UNITS: u16 = 4099;
 
 pub(in crate::tiff) const CT_TRANSVERSE_MERCATOR: u16 = 1;
 pub(super) const CT_MERCATOR: u16 = 7;
@@ -49,34 +55,50 @@ pub(super) const CT_LAMBERT_AZIMUTHAL_EQUAL_AREA: u16 = 10;
 pub(super) const CT_ALBERS_EQUAL_AREA: u16 = 11;
 pub(super) const CT_POLAR_STEREOGRAPHIC: u16 = 15;
 
-pub(in crate::tiff) const MODEL_TYPE_PROJECTED: u16 = 1;
-pub(in crate::tiff) const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
+pub(crate) const MODEL_TYPE_PROJECTED: u16 = 1;
+pub(crate) const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
 
-const RASTER_TYPE_PIXEL_IS_AREA: u16 = 1;
-const RASTER_TYPE_PIXEL_IS_POINT: u16 = 2;
+pub(crate) const RASTER_TYPE_PIXEL_IS_AREA: u16 = 1;
+pub(crate) const RASTER_TYPE_PIXEL_IS_POINT: u16 = 2;
 
 pub(super) const GEOKEY_UNDEFINED: u16 = 0;
 pub(in crate::tiff) const GEOKEY_USER_DEFINED: u16 = 32767;
 pub(super) const UNSAID_GEOKEY_CODES: [u16; 2] = [GEOKEY_UNDEFINED, GEOKEY_USER_DEFINED];
 
-pub(super) const WGS84_GEOGRAPHIC_CODES: [u16; 2] = [4326, 4979];
+pub(crate) const EPSG_WGS84_GEOGRAPHIC: u16 = 4326;
+pub(super) const EPSG_WGS84_3D_GEOGRAPHIC: u16 = 4979;
+pub(super) const WGS84_GEOGRAPHIC_CODES: [u16; 2] =
+    [EPSG_WGS84_GEOGRAPHIC, EPSG_WGS84_3D_GEOGRAPHIC];
+pub(in crate::tiff) const EPSG_ANGULAR_DEGREE: u16 = 9102;
+pub(crate) const EPSG_UNIT_METRE: u16 = 9001;
+pub(in crate::tiff) const EPSG_UNIT_FOOT: u16 = 9002;
+pub(in crate::tiff) const EPSG_UNIT_US_SURVEY_FOOT: u16 = 9003;
 pub(in crate::tiff) const EPSG_UNIT_KILOMETRE: u16 = 9036;
+pub(super) const EPSG_UNIT_CM: u16 = 1033;
+pub(super) const EPSG_UNIT_MM: u16 = 1025;
 pub(super) const EPSG_WGS84_DATUM: u16 = 6326;
 
-/// Pixel coordinate reference convention (`GTRasterTypeGeoKey = 1025`).
+/// GeoTIFF `GTRasterTypeGeoKey` (`1025`) pixel coordinate reference convention.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) enum GeoRasterType {
-    /// Pixel coordinates denote the top-left corner of the pixel cell (`1`).
+pub enum GeoTiffRasterType {
+    /// Pixel `(0, 0)` represents the top-left corner of the top-left pixel cell (`1`).
     #[default]
     PixelIsArea,
-    /// Pixel coordinates denote the center of the pixel cell (`2`).
+    /// Pixel `(0, 0)` represents the center of the top-left pixel cell (`2`).
     PixelIsPoint,
 }
 
-impl GeoRasterType {
+impl GeoTiffRasterType {
+    pub(in crate::tiff) const fn geokey_code(self) -> u16 {
+        match self {
+            Self::PixelIsArea => RASTER_TYPE_PIXEL_IS_AREA,
+            Self::PixelIsPoint => RASTER_TYPE_PIXEL_IS_POINT,
+        }
+    }
+
     /// Half-pixel shift added when converting `(px, py)` into top-left cell
     /// corner coordinates (`0.0` for `PixelIsArea`, `0.5` for `PixelIsPoint`).
-    pub(super) const fn half_pixel_shift(self) -> f64 {
+    pub(in crate::tiff) const fn half_pixel_shift(self) -> f64 {
         match self {
             Self::PixelIsArea => 0.0,
             Self::PixelIsPoint => 0.5,
@@ -97,7 +119,7 @@ pub(super) enum GeoKeyValue {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct GeoKeyParams {
     pub(super) model_type: Option<u16>,
-    pub(super) raster_type: GeoRasterType,
+    pub(super) raster_type: GeoTiffRasterType,
     pub(super) geographic_crs: Option<u16>,
     pub(super) projected_crs: Option<u16>,
     pub(super) keys: Vec<(u16, GeoKeyValue)>,
@@ -192,10 +214,10 @@ pub(super) fn parse_geokeys(
             match (id, &val) {
                 (GEOKEY_MODEL_TYPE, GeoKeyValue::Short(v)) => out.model_type = Some(*v),
                 (GEOKEY_RASTER_TYPE, GeoKeyValue::Short(RASTER_TYPE_PIXEL_IS_POINT)) => {
-                    out.raster_type = GeoRasterType::PixelIsPoint;
+                    out.raster_type = GeoTiffRasterType::PixelIsPoint;
                 }
                 (GEOKEY_RASTER_TYPE, GeoKeyValue::Short(RASTER_TYPE_PIXEL_IS_AREA)) => {
-                    out.raster_type = GeoRasterType::PixelIsArea;
+                    out.raster_type = GeoTiffRasterType::PixelIsArea;
                 }
                 (GEOKEY_GEOGRAPHIC_TYPE, GeoKeyValue::Short(v)) => out.geographic_crs = Some(*v),
                 (GEOKEY_PROJECTED_CS_TYPE, GeoKeyValue::Short(v)) => out.projected_crs = Some(*v),

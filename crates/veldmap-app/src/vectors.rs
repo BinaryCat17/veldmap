@@ -12,10 +12,18 @@ use veldmap_core::geo::{
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_storage::read_regular_file_utf8_limited;
 
-use crate::analytics::AnalyticsAoiOption;
 use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::worker::SingleThreadWorker;
 use crate::{clamp_opacity, display_name_from_path};
+
+/// Lightweight presentation-only option for a selectable polygon AOI vector layer
+/// (shared by Analytics zonal statistics and Float32 GeoTIFF export).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PolygonAoiOption {
+    pub(crate) id: VectorLayerId,
+    pub(crate) name: String,
+    pub(crate) polygon_count: usize,
+}
 
 /// Unique identifier for a loaded read-only GeoJSON vector layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -441,12 +449,12 @@ impl VectorLayerStack {
             .map(|l| Arc::clone(&l.collection))
     }
 
-    fn polygon_aoi_options(&self) -> Vec<AnalyticsAoiOption> {
+    fn polygon_aoi_options(&self) -> Vec<PolygonAoiOption> {
         self.layers
             .iter()
             .filter(|l| l.polygon_count > 0)
-            .map(|l| AnalyticsAoiOption {
-                vector_layer_id: l.id,
+            .map(|l| PolygonAoiOption {
+                id: l.id,
                 name: l.name.clone(),
                 polygon_count: l.polygon_count,
             })
@@ -720,8 +728,9 @@ impl VectorManager {
         self.stack.collection(id)
     }
 
-    /// Return presentation-safe selectable polygon AOI options for Analytics.
-    pub(crate) fn polygon_aoi_options(&self) -> Vec<AnalyticsAoiOption> {
+    /// Return presentation-safe selectable polygon AOI options (for Analytics
+    /// and Float32 GeoTIFF export).
+    pub(crate) fn polygon_aoi_options(&self) -> Vec<PolygonAoiOption> {
         self.stack.polygon_aoi_options()
     }
 

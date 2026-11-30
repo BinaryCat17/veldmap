@@ -10,12 +10,11 @@ mod charts;
 use eframe::egui;
 
 use crate::analytics::{
-    AnalyticsAoiOption, AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult,
-    EpochRowStatus, WeightMode,
+    AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus, WeightMode,
 };
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry};
-use crate::vectors::VectorLayerId;
+use crate::vectors::{PolygonAoiOption, VectorLayerId};
 
 use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
@@ -51,13 +50,13 @@ impl AnalyticsPanelState {
 
     /// Ensure selected raster layer and AOI vector ID stay valid as layers load
     /// or are removed.
-    pub(crate) fn reconcile(&mut self, layers: &[LayerListEntry], aois: &[AnalyticsAoiOption]) {
+    pub(crate) fn reconcile(&mut self, layers: &[LayerListEntry], aois: &[PolygonAoiOption]) {
         self.reconcile_layers(layers);
         if self
             .selected_vector_id
-            .is_none_or(|id| !aois.iter().any(|a| a.vector_layer_id == id))
+            .is_none_or(|id| !aois.iter().any(|a| a.id == id))
         {
-            self.selected_vector_id = aois.last().map(|a| a.vector_layer_id);
+            self.selected_vector_id = aois.last().map(|a| a.id);
         }
     }
 }
@@ -65,7 +64,7 @@ impl AnalyticsPanelState {
 /// Read-only snapshot passed into [`show_analytics_panel`].
 pub(crate) struct AnalyticsPanelInputs<'a> {
     pub(crate) layers: &'a [LayerListEntry],
-    pub(crate) aois: &'a [AnalyticsAoiOption],
+    pub(crate) aois: &'a [PolygonAoiOption],
     pub(crate) running: bool,
     pub(crate) progress: Option<&'a AnalyticsProgress>,
     pub(crate) result: Option<&'a AnalyticsResult>,
@@ -234,7 +233,7 @@ fn show_header_controls(
         if state.mode == AnalyticsMode::ZonalAoi {
             let selected_aoi_label = state
                 .selected_vector_id
-                .and_then(|id| inputs.aois.iter().find(|a| a.vector_layer_id == id))
+                .and_then(|id| inputs.aois.iter().find(|a| a.id == id))
                 .map_or_else(
                     || "No polygon AOI".to_owned(),
                     |a| format!("{} ({})", a.name, a.polygon_count),
@@ -245,11 +244,7 @@ fn show_header_controls(
                 .show_ui(ui, |ui| {
                     for aoi in inputs.aois {
                         let lbl = format!("{} ({} poly)", aoi.name, aoi.polygon_count);
-                        ui.selectable_value(
-                            &mut state.selected_vector_id,
-                            Some(aoi.vector_layer_id),
-                            lbl,
-                        );
+                        ui.selectable_value(&mut state.selected_vector_id, Some(aoi.id), lbl);
                     }
                 });
 

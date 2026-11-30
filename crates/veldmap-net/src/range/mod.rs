@@ -13,6 +13,6 @@ mod transport;
 
 pub use self::config::{HttpRangeConfig, RangeOpenError};
 pub use self::pool::RANGE_BLOCK_SIZE;
-pub(crate) use self::pool::{PrefetchBudget, PrefetchBudgetLease, RangeBlockPool};
+pub(crate) use self::pool::{PrefetchBudget, RangeBlockPool};
 pub use self::prefetch::PrefetchPin;
 pub use self::source::HttpRangeSource;

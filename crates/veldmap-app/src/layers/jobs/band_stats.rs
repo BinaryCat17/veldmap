@@ -283,22 +283,23 @@ impl BandStatsTracker {
     }
 
     /// Submit a background band-statistics scan for `layer` if its active
-    /// scientific stream still needs statistics.
+    /// scientific stream still needs statistics. Returns `true` if `layer`
+    /// entered `Loading` (so `LayerSummary::stats_loading` changed).
     pub(in crate::layers) fn request_if_needed(
         &mut self,
         layer: &mut OverlayLayer,
         runtime: &Arc<OverlayRuntime>,
-    ) {
+    ) -> bool {
         let Some(band) = layer.needs_band_stats() else {
-            return;
+            return false;
         };
         let Some(asset) = layer.stats_target_asset() else {
-            return;
+            return false;
         };
         let id = layer.id();
         let source = Arc::clone(asset.source());
         if source.is_remote() && runtime.is_offline() {
-            return;
+            return false;
         }
         let source_id = asset.source_id();
         let decode_rev = asset.meta().spec.decode_rev;
@@ -344,15 +345,20 @@ impl BandStatsTracker {
             && let (Some(prefetcher), Some(net)) = (remote_prefetcher, runtime.net())
         {
             spawn_remote_band_stats(params, prefetcher, net);
+            true
         } else if !submit_direct_band_stats(params) {
             layer.cancel_stats_job();
+            false
+        } else {
+            true
         }
     }
 
     /// Drain all completed background band-statistics messages into `stack`,
-    /// returning `true` if any layer's visible styling changed.
-    pub(in crate::layers) fn drain_into(&self, stack: &mut LayerStack) -> bool {
-        let mut changed = false;
+    /// returning `(scene_changed, summary_changed)`.
+    pub(in crate::layers) fn drain_into(&self, stack: &mut LayerStack) -> (bool, bool) {
+        let mut scene_changed = false;
+        let mut summary_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg.outcome {
                 BandStatsOutcome::Ready(stats) => {
@@ -364,7 +370,8 @@ impl BandStatsTracker {
                                 Arc::clone(&stats),
                             )
                         {
-                            changed = true;
+                            scene_changed = true;
+                            summary_changed = true;
                         }
                     }
                 }
@@ -373,7 +380,8 @@ impl BandStatsTracker {
                         && layer.has_single_source_rev(msg.source_id, msg.decode_rev)
                         && layer.apply_band_stats_empty(msg.source_id, msg.band, msg.job_id)
                     {
-                        changed = true;
+                        scene_changed = true;
+                        summary_changed = true;
                     }
                 }
                 BandStatsOutcome::Cancelled => {
@@ -381,20 +389,21 @@ impl BandStatsTracker {
                         && layer.has_single_source_rev(msg.source_id, msg.decode_rev)
                         && layer.apply_band_stats_cancelled(msg.source_id, msg.band, msg.job_id)
                     {
-                        changed = true;
+                        scene_changed = true;
+                        summary_changed = true;
                     }
                 }
                 BandStatsOutcome::DeferredFull => {
                     if let Some(layer) = stack.get_mut(msg.layer_id)
                         && layer.has_single_source_rev(msg.source_id, msg.decode_rev)
                     {
-                        let _ =
+                        summary_changed |=
                             layer.apply_band_stats_cancelled(msg.source_id, msg.band, msg.job_id);
                     }
                 }
             }
         }
-        changed
+        (scene_changed, summary_changed)
     }
 }
 
@@ -608,8 +617,9 @@ mod tests {
             })
             .expect("send cancelled");
 
-        assert!(
+        assert_eq!(
             tracker.drain_into(&mut stack),
+            (true, true),
             "Cancelled outcome resetting active Loading job must signal changed=true for reschedule"
         );
         assert_eq!(
@@ -630,13 +640,15 @@ mod tests {
                 outcome: BandStatsOutcome::Cancelled,
             })
             .expect("send stale cancelled");
-        assert!(
-            !tracker.drain_into(&mut stack),
+        assert_eq!(
+            tracker.drain_into(&mut stack),
+            (false, false),
             "stale Cancelled outcome must not mark scene dirty"
         );
 
-        // DeferredFull resets Loading -> NotRequested without setting changed=true
-        // immediately so queue-full retries wait for the backoff window.
+        // DeferredFull resets Loading -> NotRequested without setting scene_changed=true
+        // immediately so queue-full retries wait for the backoff window, while
+        // summary_changed=true keeps cached LayerSummary::stats_loading accurate.
         stack
             .get_mut(layer_id)
             .expect("layer")
@@ -652,9 +664,10 @@ mod tests {
                 outcome: BandStatsOutcome::DeferredFull,
             })
             .expect("send deferred full");
-        assert!(
-            !tracker.drain_into(&mut stack),
-            "DeferredFull must wait for submit backoff instead of immediately marking dirty"
+        assert_eq!(
+            tracker.drain_into(&mut stack),
+            (false, true),
+            "DeferredFull must wait for submit backoff instead of immediately marking scene dirty"
         );
         assert_eq!(
             stack.get(layer_id).expect("layer").needs_band_stats(),
@@ -693,20 +706,20 @@ mod tests {
         assert!(runtime.is_offline());
 
         // Offline: request_if_needed skips remote source cleanly (no job, no spin).
-        tracker.request_if_needed(stack.get_mut(layer_id).expect("layer"), &runtime);
+        assert!(!tracker.request_if_needed(stack.get_mut(layer_id).expect("layer"), &runtime));
         assert_eq!(
             stack.get(layer_id).expect("layer").needs_band_stats(),
             Some(band),
             "offline remote request must stay NotRequested without spawning a job"
         );
-        assert!(!tracker.drain_into(&mut stack));
+        assert_eq!(tracker.drain_into(&mut stack), (false, false));
 
         // Online: attach NetContext, request_if_needed submits to remote_pool and succeeds.
         let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
         runtime.attach_net(Arc::clone(&net));
         assert!(!runtime.is_offline());
 
-        tracker.request_if_needed(stack.get_mut(layer_id).expect("layer"), &runtime);
+        assert!(tracker.request_if_needed(stack.get_mut(layer_id).expect("layer"), &runtime));
         assert!(
             stack
                 .get(layer_id)
@@ -717,7 +730,7 @@ mod tests {
         );
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !tracker.drain_into(&mut stack) {
+        while !tracker.drain_into(&mut stack).0 {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for rescheduled band_stats Ready completion"

@@ -23,6 +23,7 @@ use veldmap_core::geo::{
 use veldmap_core::io::testing::MemoryByteSource;
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{NodataOverride, PixelFormat, SourceFingerprint};
+use veldmap_net::test_support::{MockHttpResponse, MockHttpServer, serve_byte_range};
 use veldmap_net::{NetConfig, NetContext};
 use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
 use veldmap_raster::{
@@ -751,8 +752,6 @@ fn dense_tie_grid_is_explicitly_rejected_with_guidance() {
 #[test]
 fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     use crate::layers::{DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord};
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
 
     let mut h = ExportHarness::new("dem_mosaic_export");
     let coord = GeocellCoord::new(47, 10).expect("N47E010");
@@ -766,69 +765,20 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     .expect("build tiled cop-dem cog");
 
     let expected_path = DemMosaicPreset::CopDemGlo30.geocell_url("", coord);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let base_url = format!("http://{addr}");
     let srv_path = expected_path.clone();
     let srv_bytes = tif_bytes.clone();
-    let srv = std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let mut req_buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut req_buf) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .unwrap_or("")
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/");
-            if path == "/shutdown" {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                break;
-            }
-            if path == srv_path {
-                let total = srv_bytes.len();
-                let mut start = 0usize;
-                let mut end = total.saturating_sub(1);
-                for line in req.lines() {
-                    if let Some(rest) = line
-                        .strip_prefix("Range: bytes=")
-                        .or_else(|| line.strip_prefix("range: bytes="))
-                    {
-                        let parts: Vec<&str> = rest.trim().split('-').collect();
-                        if parts.len() == 2 {
-                            if let Ok(s) = parts[0].parse::<usize>() {
-                                start = s;
-                            }
-                            if let Ok(e) = parts[1].parse::<usize>() {
-                                end = e.min(total.saturating_sub(1));
-                            }
-                        }
-                    }
-                }
-                let slice = &srv_bytes[start..=end];
-                let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"exp-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    slice.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(slice);
-            } else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
-                );
-            }
+    let srv = MockHttpServer::start_sync(move |req, _stop| {
+        if req.path() == srv_path {
+            Some(serve_byte_range(
+                &srv_bytes,
+                req.header("range"),
+                Some("\"exp-1\""),
+            ))
+        } else {
+            Some(MockHttpResponse::not_found())
         }
     });
+    let base_url = srv.base_url();
 
     let mut req = DemMosaicOpenRequest::cop_dem_glo30();
     req.custom_base_url = Some(base_url.clone());
@@ -970,8 +920,4 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
         ocean_err.contains("ocean") || ocean_err.contains("no DEM data"),
         "expected ocean rejection message, got {ocean_err}"
     );
-
-    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
-        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-    let _ = srv.join();
 }

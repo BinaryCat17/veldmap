@@ -108,18 +108,3 @@ pub(crate) struct GeoTiffExportOutcome {
     pub(crate) valid_pixels: u64,
     pub(crate) nodata_pixels: u64,
 }
-
-/// Lightweight selectable layer option for the Export GeoTIFF modal dropdown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GeoTiffLayerOption {
-    pub(crate) id: LayerId,
-    pub(crate) name: String,
-}
-
-/// Lightweight selectable polygon AOI option for the Export GeoTIFF modal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GeoTiffAoiOption {
-    pub(crate) id: VectorLayerId,
-    pub(crate) name: String,
-    pub(crate) polygon_count: usize,
-}

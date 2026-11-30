@@ -12,8 +12,8 @@ use veldmap_core::tile::{PixelFormat, TileStreamSpec};
 
 use crate::RasterError;
 use crate::pipeline::{
-    ChunkKey, Chunked, DecodedChunk, DisplayMapping, SharedChunkCache, alloc_empty_surface,
-    chunk_working_bytes,
+    ChunkCachePolicy, ChunkKey, Chunked, DecodeContext, DecodedChunk, DisplayMapping,
+    SharedChunkCache, alloc_empty_surface, chunk_working_bytes,
 };
 
 use super::chunk_convert::{
@@ -285,4 +285,45 @@ impl Chunked for TiffChunkReader<'_> {
             }
         }
     }
+}
+
+/// Fetch base-IFD chunk `chunk_index` for `spec` under `cache_policy`,
+/// checking cancellation first, checking `SharedChunkCache` before any I/O,
+/// honoring [`ChunkCachePolicy::ReadOnly`] zero-I/O misses, and evaluating
+/// `get_mapping` lazily only on [`ChunkCachePolicy::ReadWrite`] misses.
+pub(super) fn fetch_base_chunk_with_policy(
+    view: TiffSourceView<'_>,
+    spec: TileStreamSpec,
+    chunk_index: u32,
+    cache_policy: ChunkCachePolicy,
+    get_mapping: impl FnOnce() -> Result<Option<DisplayMapping>, RasterError>,
+    ctx: &DecodeContext<'_>,
+) -> Result<Option<Arc<DecodedChunk>>, RasterError> {
+    if ctx.cancel.is_cancelled() {
+        return Err(RasterError::Cancelled);
+    }
+    let key = ChunkKey::from_spec(
+        view.source_id,
+        spec,
+        view.nodata_override.cache_key(),
+        0,
+        chunk_index,
+    );
+    if let Some(cached) = ctx.chunk_cache.get_cached(&key) {
+        return Ok(Some(cached));
+    }
+    if cache_policy == ChunkCachePolicy::ReadOnly {
+        return Ok(None);
+    }
+    let display_mapping = get_mapping()?;
+    let mut reader = TiffChunkReader::new(
+        view,
+        spec,
+        display_mapping,
+        ChunkReadMode::Pointwise {
+            chunk_cache: ctx.chunk_cache,
+            budget_tracker: ctx.budget_tracker,
+        },
+    );
+    reader.chunk(0, chunk_index, ctx.cancel).map(Some)
 }

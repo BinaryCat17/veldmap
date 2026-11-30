@@ -550,3 +550,239 @@ fn global_subdivided_geographic_tie_grid_recovers_exact_affine_and_position_vect
         "expected MSK-61 label in {wkt}"
     );
 }
+
+#[test]
+fn geographic_affine_promotion_parity_wrapping_and_pole_clamping() {
+    let wgs84 = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+
+    // 1. Direct pixel-affine and planar TieGrid both promote to GeographicAffine,
+    //    while curvilinear >2x2 grids stay TieGrid -> DenseTieGrid.
+    let affine_frame =
+        Frame::from_crs_pixel_affine(&wgs84, [0.1, 0.0, -10.0, 0.0, -0.1, 50.0], 100, 100)
+            .expect("valid geographic affine");
+    assert!(affine_frame.is_geographic_affine());
+    assert!(affine_frame.axial());
+
+    let planar_ties = [
+        Tie {
+            fx: 0.0,
+            fy: 0.0,
+            lat: 50.0,
+            lon: -10.0,
+        },
+        Tie {
+            fx: 1.0,
+            fy: 0.0,
+            lat: 50.0,
+            lon: 0.0,
+        },
+        Tie {
+            fx: 0.0,
+            fy: 1.0,
+            lat: 40.0,
+            lon: -10.0,
+        },
+        Tie {
+            fx: 1.0,
+            fy: 1.0,
+            lat: 40.0,
+            lon: 0.0,
+        },
+    ];
+    let planar_grid = TieGrid::new(&planar_ties).expect("planar grid");
+    let promoted = Frame::from_grid_with_crs(planar_grid.clone(), Some(&wgs84));
+    assert!(promoted.is_geographic_affine());
+    for (fx, fy) in [(0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (1.0, 1.0)] {
+        let (p_lat, p_lon) = promoted.geodetic(fx, fy);
+        let (g_lat, g_lon) = planar_grid.geodetic(fx, fy);
+        assert!((p_lat - g_lat).abs() < 1e-12);
+        assert!((p_lon - g_lon).abs() < 1e-12);
+    }
+
+    // Nonlinear 3x3 TieGrid must remain TieGrid and export as DenseTieGrid.
+    let mut curved_ties = Vec::new();
+    for fy in [0.0, 0.5, 1.0] {
+        for fx in [0.0, 0.5, 1.0] {
+            curved_ties.push(Tie {
+                fx,
+                fy,
+                lat: 40.0 - 5.0 * fy + 0.2 * fx * fx,
+                lon: 10.0 + 5.0 * fx + 0.15 * fy * fy,
+            });
+        }
+    }
+    let curved_frame = Frame::from_grid_with_crs(
+        TieGrid::new(&curved_ties).expect("curved grid"),
+        Some(&wgs84),
+    );
+    assert!(!curved_frame.is_geographic_affine());
+    assert!(matches!(
+        curved_frame.export_georef(100, 100),
+        FrameExportGeoref::DenseTieGrid { .. }
+    ));
+
+    // 2. Out-of-range latitude is rejected; pole-touching PixelIsPoint clamps cleanly.
+    assert!(
+        Frame::from_crs_pixel_affine(&wgs84, [1.0, 0.0, 0.0, 0.0, -1.0, 95.0], 10, 10).is_none()
+    );
+    let pole_point =
+        Frame::from_crs_pixel_affine(&wgs84, [0.1, 0.0, -180.05, 0.0, -0.1, 90.05], 3601, 1801)
+            .expect("pole-touching PixelIsPoint");
+    assert!(pole_point.is_geographic_affine());
+    assert_eq!(pole_point.geodetic(0.0, 0.0).0, 90.0);
+    assert_eq!(pole_point.geodetic(1.0, 1.0).0, -90.0);
+    assert!((pole_point.geodetic(0.5, 10.5 / 1801.0).0 - 89.0).abs() < 1e-12);
+
+    // 3. Longitude wrapping: >170 deg (240 deg [-120, 120]), [0, 360], and antimeridian [170, 190].
+    let wide = Frame::from_crs_pixel_affine(&wgs84, [1.0, 0.0, -120.0, 0.0, -1.0, 10.0], 240, 20)
+        .expect("240 deg wide");
+    assert!(wide.is_geographic_affine());
+    let (fx_w, fy_w) = wide.fraction_at(0.0, -110.0).expect("west hit");
+    assert!((fx_w - 10.0 / 240.0).abs() < 1e-12 && (fy_w - 0.5).abs() < 1e-12);
+    let (fx_e, _) = wide.fraction_at(0.0, 110.0).expect("east hit");
+    assert!((fx_e - 230.0 / 240.0).abs() < 1e-12);
+    assert!(wide.fraction_at(0.0, 175.0).is_none(), "Pacific gap miss");
+
+    let wrap_360 = Frame::from_crs_pixel_affine(&wgs84, [1.0, 0.0, 0.0, 0.0, -1.0, 10.0], 360, 20)
+        .expect("[0, 360]");
+    let (fx_270, _) = wrap_360.fraction_at(0.0, -90.0).expect("-90 -> 270");
+    assert!((fx_270 - 0.75).abs() < 1e-12);
+    let (fx_270_u, _) = wrap_360
+        .fraction_at_unclamped(15.0, -90.0)
+        .expect("unclamped [0, 360]");
+    assert!((fx_270_u - 0.75).abs() < 1e-12);
+
+    let antimeridian =
+        Frame::from_crs_pixel_affine(&wgs84, [0.2, 0.0, 170.0, 0.0, -0.2, 10.0], 100, 100)
+            .expect("antimeridian [170, 190]");
+    let (fx_am, fy_am) = antimeridian
+        .fraction_at(0.0, -175.0)
+        .expect("-175 -> +185 inside [170, 190]");
+    assert!((fx_am - 0.75).abs() < 1e-12 && (fy_am - 0.5).abs() < 1e-12);
+    assert!(antimeridian.fraction_at(0.0, 0.0).is_none());
+    let (fx_am_u, fy_am_u) = antimeridian
+        .fraction_at_unclamped(12.0, -175.0)
+        .expect("unclamped antimeridian");
+    assert!((fx_am_u - 0.75).abs() < 1e-12 && (fy_am_u - (-0.1)).abs() < 1e-12);
+}
+
+#[test]
+fn geographic_affine_pixel_affine_to_respects_datum_and_wrap_branch_guards() {
+    use crate::geo::{Datum, HelmertConvention, KRASOVSKY};
+
+    let wgs84 = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    let pulkovo = CrsSpec::from_epsg(4284).expect("EPSG:4284");
+    let step_10 = 10.0 / 3600.0;
+    let step_20 = 20.0 / 3600.0;
+
+    // Matching WGS84 across mixed resolutions (10 arcsec -> 20 arcsec).
+    let src_wgs =
+        Frame::from_crs_pixel_affine(&wgs84, [step_10, 0.0, 39.0, 0.0, -step_10, 48.0], 360, 360)
+            .expect("10 arcsec WGS84");
+    let dst_wgs =
+        Frame::from_crs_pixel_affine(&wgs84, [step_20, 0.0, 39.0, 0.0, -step_20, 48.0], 180, 180)
+            .expect("20 arcsec WGS84");
+    let m = src_wgs
+        .pixel_affine_to(360, 360, &dst_wgs, 180, 180)
+        .expect("same WGS84 affine");
+    let tx = m[0] * 10.5 + m[1] * 20.5 + m[2];
+    let ty = m[3] * 10.5 + m[4] * 20.5 + m[5];
+    assert!((tx - 5.25).abs() < 1e-12 && (ty - 10.25).abs() < 1e-12);
+
+    // Pulkovo 1942 CoordinateFrame vs PositionVector matches in pixel_affine_to.
+    let d_cf = Datum {
+        ellipsoid: KRASOVSKY,
+        shift_m: [23.57, -140.95, -79.8],
+        rotate_sec: [0.0, -0.35, -0.79],
+        scale_ppm: -0.22,
+        convention: HelmertConvention::CoordinateFrame,
+    };
+    let d_pv = Datum::from_towgs84(KRASOVSKY, d_cf.to_towgs84());
+    let crs_cf = CrsSpec::Geographic {
+        datum: d_cf,
+        epsg: Some(4284),
+        label: "CF".to_string(),
+        warning: None,
+    };
+    let crs_pv = CrsSpec::Geographic {
+        datum: d_pv,
+        epsg: Some(4284),
+        label: "PV".to_string(),
+        warning: None,
+    };
+    let f_cf =
+        Frame::from_crs_pixel_affine(&crs_cf, [step_10, 0.0, 39.0, 0.0, -step_10, 48.0], 100, 100)
+            .expect("CF frame");
+    let f_pv =
+        Frame::from_crs_pixel_affine(&crs_pv, [step_20, 0.0, 39.0, 0.0, -step_20, 48.0], 50, 50)
+            .expect("PV frame");
+    assert!(f_cf.pixel_affine_to(100, 100, &f_pv, 50, 50).is_some());
+
+    // Matching GeographicProj (WKT-backed EPSG:4284) composes; mismatched datum returns None.
+    let proj_crs = CrsSpec::from_wkt(
+        r#"GEOGCS["Pulkovo 1942",DATUM["Pulkovo_1942",SPHEROID["Krassowsky 1940",6378245,298.3],TOWGS84[23.57,-140.95,-79.8,0,0.35,0.79,-0.22]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#,
+    )
+    .expect("geographic WKT");
+    assert!(matches!(proj_crs, CrsSpec::GeographicProj(_)));
+    let f_proj_a = Frame::from_crs_pixel_affine(
+        &proj_crs,
+        [step_10, 0.0, 39.0, 0.0, -step_10, 48.0],
+        100,
+        100,
+    )
+    .expect("GeographicProj A");
+    let f_proj_b =
+        Frame::from_crs_pixel_affine(&proj_crs, [step_20, 0.0, 39.0, 0.0, -step_20, 48.0], 50, 50)
+            .expect("GeographicProj B");
+    assert!(
+        f_proj_a
+            .pixel_affine_to(100, 100, &f_proj_b, 50, 50)
+            .is_some()
+    );
+
+    let f_pulkovo = Frame::from_crs_pixel_affine(
+        &pulkovo,
+        [step_10, 0.0, 39.0, 0.0, -step_10, 48.0],
+        100,
+        100,
+    )
+    .expect("Pulkovo frame");
+    assert!(
+        src_wgs
+            .pixel_affine_to(360, 360, &f_pulkovo, 100, 100)
+            .is_none(),
+        "mismatched datums must return None"
+    );
+
+    // Wrap-branch guards: [0, 360] vs [-180, 180], [170, 190] vs [-180, -170],
+    // and [-180.05, 180.05] PixelIsPoint global vs [-180, 180] must return None.
+    let f_0_360 = Frame::from_crs_pixel_affine(&wgs84, [1.0, 0.0, 0.0, 0.0, -1.0, 90.0], 360, 180)
+        .expect("[0, 360]");
+    let f_pm180 =
+        Frame::from_crs_pixel_affine(&wgs84, [1.0, 0.0, -180.0, 0.0, -1.0, 90.0], 360, 180)
+            .expect("[-180, 180]");
+    assert!(f_0_360.fraction_affine_to(&f_pm180).is_none());
+
+    let f_am_pos =
+        Frame::from_crs_pixel_affine(&wgs84, [0.1, 0.0, 170.0, 0.0, -0.1, 10.0], 200, 100)
+            .expect("[170, 190]");
+    let f_am_neg =
+        Frame::from_crs_pixel_affine(&wgs84, [0.1, 0.0, -180.0, 0.0, -0.1, 10.0], 100, 100)
+            .expect("[-180, -170]");
+    assert!(f_am_pos.fraction_affine_to(&f_am_neg).is_none());
+
+    let f_pip_global =
+        Frame::from_crs_pixel_affine(&wgs84, [0.1, 0.0, -180.05, 0.0, -0.1, 90.05], 3601, 1801)
+            .expect("[-180.05, 180.05]");
+    assert!(f_pip_global.fraction_affine_to(&f_pm180).is_none());
+
+    // Two non-straddling [0, 360] frames ([200, 210] and [205, 215]) compose directly.
+    let f_200 = Frame::from_crs_pixel_affine(&wgs84, [0.1, 0.0, 200.0, 0.0, -0.1, 10.0], 100, 100)
+        .expect("[200, 210]");
+    let f_205 = Frame::from_crs_pixel_affine(&wgs84, [0.1, 0.0, 205.0, 0.0, -0.1, 10.0], 100, 100)
+        .expect("[205, 215]");
+    let m_360 = f_200
+        .pixel_affine_to(100, 100, &f_205, 100, 100)
+        .expect("non-straddling [0, 360] pair");
+    assert!((m_360[0] * 50.5 + m_360[1] * 10.5 + m_360[2] - 0.5).abs() < 1e-12);
+}

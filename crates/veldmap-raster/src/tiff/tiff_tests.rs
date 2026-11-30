@@ -5,7 +5,6 @@ use std::thread;
 use std::time::Duration;
 
 use ::tiff::encoder::TiffEncoder;
-use ::tiff::tags::Tag;
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::io::testing::MemoryByteSource;
 use veldmap_core::io::{ByteSource, IoError};
@@ -17,6 +16,7 @@ use crate::RasterError;
 use crate::pipeline::{
     BandSample, DISPLAY_STREAM_SPEC, DecodeContext, DisplayMapping, RasterSource, SharedChunkCache,
 };
+use crate::test_support::{TiffIfdHeader, write_ifd_header, write_tile_grid_u32};
 
 struct ControlledTailSource {
     inner: MemoryByteSource,
@@ -58,23 +58,17 @@ fn tiny_u16_tiff_bytes() -> Vec<u8> {
     {
         let mut enc = TiffEncoder::new(&mut file).expect("tiff encoder");
         let mut dir = enc.image_directory().expect("dir");
-        dir.write_tag(Tag::ImageWidth, 256u32).expect("w");
-        dir.write_tag(Tag::ImageLength, 256u32).expect("h");
-        dir.write_tag(Tag::BitsPerSample, 16u16).expect("bps");
-        dir.write_tag(Tag::Compression, 1u16).expect("comp");
-        dir.write_tag(Tag::PhotometricInterpretation, 1u16)
-            .expect("photo");
-        dir.write_tag(Tag::SamplesPerPixel, 1u16).expect("spp");
-        dir.write_tag(Tag::PlanarConfiguration, 1u16)
-            .expect("planar");
-        dir.write_tag(Tag::TileWidth, 256u32).expect("tw");
-        dir.write_tag(Tag::TileLength, 256u32).expect("th");
-        let samples: Vec<u16> = (0..65_536u32).map(|v| (v % 4096) as u16).collect();
-        let at = dir.write_data(&samples[..]).expect("write");
-        dir.write_tag(Tag::TileOffsets, &[at as u32][..])
-            .expect("offs");
-        dir.write_tag(Tag::TileByteCounts, &[(65_536u32 * 2)][..])
-            .expect("cnts");
+        write_ifd_header(
+            &mut dir,
+            &TiffIfdHeader {
+                bits_per_sample: &[16],
+                ..TiffIfdHeader::gray8(256, 256)
+            },
+        );
+        let samples: Vec<u8> = (0..65_536u32)
+            .flat_map(|v| ((v % 4096) as u16).to_le_bytes())
+            .collect();
+        let _ = write_tile_grid_u32(&mut dir, 256, 256, 1, 1, |_, _| samples.clone());
         dir.finish().expect("finish");
     }
     file.into_inner()

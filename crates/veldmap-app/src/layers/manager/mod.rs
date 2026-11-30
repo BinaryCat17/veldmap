@@ -15,12 +15,12 @@ mod lifecycle;
 mod timeline;
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::{Camera, FootprintBounds};
-use veldmap_core::sync::{CancelToken, Wakeup};
+use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey, TileKey, TileStreamSpec};
 use veldmap_net::NetContext;
 use veldmap_raster::{DecodePool, DecodePoolConfig, DecodePoolHandle};
@@ -79,6 +79,12 @@ pub(crate) struct OverlayFrameCtx<'a> {
     pub(crate) carrier_keys: &'a mut HashSet<TileKey>,
 }
 
+struct CachedLayerSummaries {
+    overlay_rev: u64,
+    flight_rev: u64,
+    summaries: Arc<Vec<LayerSummary>>,
+}
+
 /// Coordinates local and remote COG raster overlays: non-blocking local open/reload
 /// via the overlay I/O worker, isolated remote HTTP Range open/prefetch via
 /// `NetContext` + `veldmap-remote-io`, `StreamKey`-scoped two-lane scheduling,
@@ -90,6 +96,8 @@ pub(crate) struct OverlayManager {
     next_async_open_seq: u64,
     workspace_epoch: u64,
     workspace_cancel: CancelToken,
+    overlay_rev: u64,
+    summaries_cache: Mutex<Option<CachedLayerSummaries>>,
     runtime: Arc<OverlayRuntime>,
     remote_pool: Option<DecodePool>,
     tile_writer: Option<TileWriteWorker>,
@@ -98,6 +106,66 @@ pub(crate) struct OverlayManager {
     click_inspect: super::cursor::ClickInspector,
     io_worker: SingleThreadWorker<OverlayIoCmd, OverlayIoResult>,
     band_stats: BandStatsTracker,
+}
+
+const DEM_MOSAIC_INLINE_GEOCELLS: usize = 16;
+
+enum VisibleGeocellsSnapshot {
+    Inline {
+        len: usize,
+        buf: [super::GeocellCoord; DEM_MOSAIC_INLINE_GEOCELLS],
+    },
+    Heap(Vec<super::GeocellCoord>),
+}
+
+impl VisibleGeocellsSnapshot {
+    fn capture(coords: &[super::GeocellCoord]) -> Self {
+        if coords.len() <= DEM_MOSAIC_INLINE_GEOCELLS {
+            let mut buf = [super::GeocellCoord {
+                lat_deg: 0,
+                lon_deg: 0,
+            }; DEM_MOSAIC_INLINE_GEOCELLS];
+            buf[..coords.len()].copy_from_slice(coords);
+            Self::Inline {
+                len: coords.len(),
+                buf,
+            }
+        } else {
+            Self::Heap(coords.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[super::GeocellCoord] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+struct DemMosaicFrameSnapshot {
+    too_coarse: bool,
+    visible_geocells: VisibleGeocellsSnapshot,
+    active_stream_count: usize,
+    source_pixel_size_m: Option<(f64, f64)>,
+}
+
+impl DemMosaicFrameSnapshot {
+    fn capture(dm: &super::dem_mosaic::DemMosaicLayerData) -> Self {
+        Self {
+            too_coarse: dm.too_coarse(),
+            visible_geocells: VisibleGeocellsSnapshot::capture(dm.visible_geocells()),
+            active_stream_count: dm.active_stream_count(),
+            source_pixel_size_m: dm.source_pixel_size_m(),
+        }
+    }
+
+    fn differs_from(&self, dm: &super::dem_mosaic::DemMosaicLayerData) -> bool {
+        self.too_coarse != dm.too_coarse()
+            || self.visible_geocells.as_slice() != dm.visible_geocells()
+            || self.active_stream_count != dm.active_stream_count()
+            || self.source_pixel_size_m != dm.source_pixel_size_m()
+    }
 }
 
 impl OverlayManager {
@@ -149,6 +217,8 @@ impl OverlayManager {
             next_async_open_seq: 1,
             workspace_epoch: 1,
             workspace_cancel,
+            overlay_rev: 1,
+            summaries_cache: Mutex::new(None),
             runtime,
             remote_pool: Some(remote_pool),
             tile_writer,
@@ -158,6 +228,10 @@ impl OverlayManager {
             io_worker,
             band_stats: BandStatsTracker::new(),
         }
+    }
+
+    pub(super) fn bump_overlay_rev(&mut self) {
+        self.overlay_rev = self.overlay_rev.wrapping_add(1);
     }
 
     pub(crate) fn extend_pinned_root_streams(&self, out: &mut Vec<StreamKey>) {
@@ -180,15 +254,16 @@ impl OverlayManager {
             let mut dem_ids = Vec::new();
             let mut timeline_ids = Vec::new();
             let mut stats_ids = Vec::new();
+            let mut any_retried = false;
             for layer in self.stack.layers_mut() {
                 let id = layer.id();
                 match layer.kind_mut() {
                     LayerKind::DemMosaic(dm) => {
-                        let _ = dm.retry_failed();
+                        any_retried |= dm.retry_failed();
                         dem_ids.push(id);
                     }
                     LayerKind::Timeline(tl) if tl.is_remote() => {
-                        let _ = tl.retry_all_failed();
+                        any_retried |= tl.retry_all_failed();
                         timeline_ids.push(id);
                     }
                     _ => {}
@@ -196,6 +271,9 @@ impl OverlayManager {
                 if layer.needs_band_stats().is_some() {
                     stats_ids.push(id);
                 }
+            }
+            if any_retried {
+                self.bump_overlay_rev();
             }
             for id in dem_ids {
                 self.sync_dem_mosaic_geocells(id);
@@ -221,7 +299,7 @@ impl OverlayManager {
     pub(crate) fn snapshot_analytics_target(
         &self,
         layer_id: LayerId,
-    ) -> Result<super::eval::AnalyticsLayerTarget, String> {
+    ) -> Result<super::eval::EvalLayerTarget<super::eval::AnalyticsTargetKind>, String> {
         let layer = self
             .stack
             .get(layer_id)
@@ -269,8 +347,12 @@ impl OverlayManager {
     }
 
     pub(super) fn request_band_stats_if_needed(&mut self, id: LayerId) {
-        if let Some(layer) = self.stack.get_mut(id) {
-            self.band_stats.request_if_needed(layer, &self.runtime);
+        let started = self
+            .stack
+            .get_mut(id)
+            .is_some_and(|layer| self.band_stats.request_if_needed(layer, &self.runtime));
+        if started {
+            self.bump_overlay_rev();
         }
     }
 
@@ -366,8 +448,12 @@ impl OverlayManager {
         id: LayerId,
         f: impl FnOnce(&mut OverlayLayer) -> bool,
     ) -> OverlayMutation {
+        let changed = self.stack.get_mut(id).is_some_and(f);
+        if changed {
+            self.bump_overlay_rev();
+        }
         OverlayMutation {
-            changed: self.stack.get_mut(id).is_some_and(f),
+            changed,
             ..OverlayMutation::default()
         }
     }
@@ -380,47 +466,80 @@ impl OverlayManager {
         let id = layer.id();
         let bounds = layer.footprint();
         self.stack.push(layer);
+        self.bump_overlay_rev();
         self.request_band_stats_if_needed(id);
         mutation.changed = true;
         mutation.topology_changed = true;
         bounds
     }
 
-    /// Return immutable UI summaries of all loaded overlay layers.
-    pub(crate) fn layer_summaries(&self) -> Vec<LayerSummary> {
+    /// Return cached immutable UI summaries of all loaded overlay layers,
+    /// rebuilding only when `overlay_rev` or `OverlayRuntime::flight_rev` has
+    /// changed.
+    pub(crate) fn layer_summaries_arc(&self) -> Arc<Vec<LayerSummary>> {
+        let flight_rev = self.runtime.flight_rev();
+        {
+            let cache = lock_unpoisoned(&self.summaries_cache);
+            if let Some(entry) = cache.as_ref()
+                && entry.overlay_rev == self.overlay_rev
+                && entry.flight_rev == flight_rev
+            {
+                return Arc::clone(&entry.summaries);
+            }
+        }
+
         let layers = self.stack.layers();
         let all_stream_keys: Vec<StreamKey> = layers
             .iter()
             .flat_map(|l| l.streams().map(|s| s.stream_key()))
             .collect();
-        let flat_stats = self.runtime.layer_flight_stats(all_stream_keys);
+        let (flat_stats, snapshot_flight_rev) =
+            self.runtime.layer_flight_stats_with_rev(all_stream_keys);
         let mut stats_iter = flat_stats.into_iter();
         let len = layers.len();
-        let summaries = layers
-            .iter()
-            .enumerate()
-            .map(|(idx, layer)| {
-                let count = layer.active_stream_count();
-                let mut in_flight = 0usize;
-                let mut pass_active = false;
-                let mut consumed = 0usize;
-                for (f, p) in stats_iter.by_ref().take(count) {
-                    in_flight = in_flight.saturating_add(f);
-                    pass_active |= p;
-                    consumed += 1;
-                }
-                debug_assert_eq!(
-                    consumed, count,
-                    "layer active_stream_count() must match streams().count()"
-                );
-                layer.to_summary(in_flight, pass_active, idx + 1 < len, idx > 0)
-            })
-            .collect();
+        let summaries: Arc<Vec<LayerSummary>> = Arc::new(
+            layers
+                .iter()
+                .enumerate()
+                .map(|(idx, layer)| {
+                    let count = layer.active_stream_count();
+                    let mut in_flight = 0usize;
+                    let mut pass_active = false;
+                    let mut consumed = 0usize;
+                    for (f, p) in stats_iter.by_ref().take(count) {
+                        in_flight = in_flight.saturating_add(f);
+                        pass_active |= p;
+                        consumed += 1;
+                    }
+                    debug_assert_eq!(
+                        consumed, count,
+                        "layer active_stream_count() must match streams().count()"
+                    );
+                    layer.to_summary(in_flight, pass_active, idx + 1 < len, idx > 0)
+                })
+                .collect(),
+        );
         debug_assert!(
             stats_iter.next().is_none(),
             "all layer stream flight stats should be consumed"
         );
+
+        let mut cache = lock_unpoisoned(&self.summaries_cache);
+        if cache.as_ref().is_none_or(|entry| {
+            entry.overlay_rev != self.overlay_rev || entry.flight_rev < snapshot_flight_rev
+        }) {
+            *cache = Some(CachedLayerSummaries {
+                overlay_rev: self.overlay_rev,
+                flight_rev: snapshot_flight_rev,
+                summaries: Arc::clone(&summaries),
+            });
+        }
         summaries
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_summaries(&self) -> Vec<LayerSummary> {
+        (*self.layer_summaries_arc()).clone()
     }
 
     /// Lightweight identity and visibility entries for all loaded raster layers
@@ -547,15 +666,30 @@ impl OverlayManager {
         };
         let mut stats_needed_ids = Vec::new();
         let mut dem_mosaic_sync_ids = Vec::new();
+        let mut dem_summary_changed = false;
         let mut prepared = Vec::with_capacity(self.stack.layers().len());
         for layer in self.stack.layers_mut() {
             if layer.needs_band_stats().is_some() {
                 stats_needed_ids.push(layer.id());
             }
-            if layer.is_active() && matches!(layer.kind(), super::layer::LayerKind::DemMosaic(_)) {
-                dem_mosaic_sync_ids.push(layer.id());
-            }
+            let prev_dem_state = if let super::layer::LayerKind::DemMosaic(dm) = layer.kind() {
+                if layer.is_active() {
+                    dem_mosaic_sync_ids.push(layer.id());
+                }
+                Some(DemMosaicFrameSnapshot::capture(dm))
+            } else {
+                None
+            };
             prepared.push(prepare_layer_wanted(layer, &prep_ctx));
+            if let (Some(prev), super::layer::LayerKind::DemMosaic(dm)) =
+                (prev_dem_state, layer.kind())
+                && prev.differs_from(dm)
+            {
+                dem_summary_changed = true;
+            }
+        }
+        if dem_summary_changed {
+            self.bump_overlay_rev();
         }
 
         // Phase 2: reconcile in-flight pointwise jobs once across the union of
@@ -601,12 +735,12 @@ impl OverlayManager {
             .query(&self.stack, &self.runtime, lat_deg, lon_deg, excluded_layer)
     }
 
-    /// Snapshot layer `id` into an immutable [`super::eval::GeoTiffExportTarget`]
+    /// Snapshot layer `id` into an immutable [`super::eval::EvalLayerTarget`]
     /// for off-UI-thread Float32 GeoTIFF export.
     pub(crate) fn snapshot_layer_for_geotiff_export(
         &self,
         id: LayerId,
-    ) -> Result<super::eval::GeoTiffExportTarget, String> {
+    ) -> Result<super::eval::EvalLayerTarget<super::eval::GeoTiffExportKind>, String> {
         let layer = self
             .stack
             .get(id)
@@ -653,6 +787,7 @@ impl OverlayManager {
     /// pointwise jobs, reloads, cursor probes, and close the I/O and
     /// tile-write worker channels.
     pub(crate) fn begin_shutdown(&mut self) {
+        self.bump_overlay_rev();
         self.workspace_cancel.cancel();
         let mut all_sources = Vec::new();
         for layer in self.stack.layers() {

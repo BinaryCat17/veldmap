@@ -11,8 +11,6 @@
 //! - `AnalyticsController` background worker lifecycle, linked highlight, and
 //!   deterministic shutdown join.
 
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,6 +22,9 @@ use veldmap_core::geo::{
     Projection, Ring,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
+use veldmap_net::test_support::{
+    MockHttpResponse, MockHttpServer, ParsedByteRange, parse_byte_range, serve_byte_range,
+};
 use veldmap_net::{NetConfig, NetContext, StacAuth};
 use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
 use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
@@ -511,109 +512,51 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
 /// `206 Partial Content`.
 fn spawn_mock_range_and_stac_server(
     cog_bytes: Vec<u8>,
-) -> (
-    String,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    std::thread::JoinHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP");
-    let addr = listener.local_addr().expect("local addr");
-    let base_url = format!("http://{addr}");
+) -> (MockHttpServer, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let range_gets = Arc::new(AtomicUsize::new(0));
     let range_gets_srv = Arc::clone(&range_gets);
     let stac_refreshes = Arc::new(AtomicUsize::new(0));
     let stac_refreshes_srv = Arc::clone(&stac_refreshes);
-    let base_clone = base_url.clone();
 
-    let handle = std::thread::spawn(move || {
-        listener.set_nonblocking(false).expect("blocking listener");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        for stream in listener.incoming() {
-            if Instant::now() > deadline {
-                break;
-            }
-            let Ok(mut stream) = stream else { break };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut req_buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut req_buf) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-
-            if path == "/shutdown" {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                break;
-            }
-            if path == "/stac/item.json" {
-                stac_refreshes_srv.fetch_add(1, Ordering::Relaxed);
-                let body = format!(
-                    r#"{{"type":"Feature","id":"item-1","bbox":[39.0,47.0,40.0,48.0],"geometry":null,"properties":{{"datetime":"2025-07-15T00:00:00Z"}},"assets":{{"data":{{"href":"{base_clone}/cog.tif?X-Amz-Signature=fresh"}}}}}}"#
-                );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                continue;
-            }
-            if path.starts_with("/cog.tif") {
-                if path.contains("expired_all") {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
-                    );
-                    continue;
-                }
-                let total = cog_bytes.len();
-                let mut start = 0usize;
-                let mut end = total.saturating_sub(1);
-                for line in req.lines() {
-                    if let Some(rest) = line
-                        .strip_prefix("Range: bytes=")
-                        .or_else(|| line.strip_prefix("range: bytes="))
-                    {
-                        let parts: Vec<&str> = rest.trim().split('-').collect();
-                        if parts.len() == 2 {
-                            if let Ok(s) = parts[0].parse::<usize>() {
-                                start = s;
-                            }
-                            if let Ok(e) = parts[1].parse::<usize>() {
-                                end = e.min(total.saturating_sub(1));
-                            }
-                        }
-                    }
-                }
-                // `midscan_expired` lets the head probe (`start == 0`) and
-                // trailing IFD/tag block (`start >= 393_216`) succeed during
-                // open, then returns `401` on mid-scan tile blocks
-                // (`262_144..393_216`) to exercise
-                // `prefetch_band_batch_with_retry -> refresh_and_reopen_remote_band`.
-                if path.contains("midscan_expired") && (262_144..393_216).contains(&start) {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
-                    );
-                    continue;
-                }
-                range_gets_srv.fetch_add(1, Ordering::Relaxed);
-                let slice = &cog_bytes[start..=end];
-                let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"strong-etag-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    slice.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(slice);
-            }
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        if req.path() == "/stac/item.json" {
+            stac_refreshes_srv.fetch_add(1, Ordering::Relaxed);
+            let base = req.base_url();
+            let body = format!(
+                r#"{{"type":"Feature","id":"item-1","bbox":[39.0,47.0,40.0,48.0],"geometry":null,"properties":{{"datetime":"2025-07-15T00:00:00Z"}},"assets":{{"data":{{"href":"{base}/cog.tif?X-Amz-Signature=fresh"}}}}}}"#
+            );
+            return Some(MockHttpResponse::json(body));
         }
+        if req.path() == "/cog.tif" {
+            let query = req.query().unwrap_or("");
+            if query.contains("expired_all") {
+                return Some(MockHttpResponse::unauthorized(b"expired".to_vec()));
+            }
+            let range_start = req
+                .header("range")
+                .and_then(|hdr| match parse_byte_range(hdr, cog_bytes.len()) {
+                    ParsedByteRange::Satisfied { start, .. } => Some(start),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            // `midscan_expired` lets the head probe (`start == 0`) and
+            // trailing IFD/tag block (`start >= 393_216`) succeed during
+            // open, then returns `401` on mid-scan tile blocks
+            // (`262_144..393_216`) to exercise
+            // `prefetch_band_batch_with_retry -> refresh_and_reopen_remote_band`.
+            if query.contains("midscan_expired") && (262_144..393_216).contains(&range_start) {
+                return Some(MockHttpResponse::unauthorized(b"expired".to_vec()));
+            }
+            range_gets_srv.fetch_add(1, Ordering::Relaxed);
+            return Some(serve_byte_range(
+                &cog_bytes,
+                req.header("range"),
+                Some("\"strong-etag-1\""),
+            ));
+        }
+        Some(MockHttpResponse::not_found())
     });
-    (base_url, range_gets, stac_refreshes, handle)
+    (server, range_gets, stac_refreshes)
 }
 
 #[test]
@@ -641,8 +584,8 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
         "COG must exceed 256 KiB head probe to exercise mid-scan range GETs & 401 refresh"
     );
 
-    let (base_url, range_gets, stac_refreshes, server_handle) =
-        spawn_mock_range_and_stac_server(cog_bytes);
+    let (server, range_gets, stac_refreshes) = spawn_mock_range_and_stac_server(cog_bytes);
+    let base_url = server.base_url();
 
     let (tl_id, _) = h
         .overlays
@@ -730,11 +673,6 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
         1,
         "mid-scan 401 must trigger exactly one STAC refresh via refresh_and_reopen_remote_band"
     );
-
-    // Stop mock server cleanly.
-    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
-        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-    let _ = server_handle.join();
 }
 
 #[test]
@@ -830,68 +768,19 @@ fn build_cop_dem_geocell_tiff_bytes(
     .expect("build tiled cop-dem cog")
 }
 
-fn spawn_mock_cop_dem_server(
-    cells: Vec<(String, Vec<u8>)>,
-) -> (String, std::thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cop-dem server");
-    let addr = listener.local_addr().expect("local addr");
-    let base_url = format!("http://{addr}");
+fn spawn_mock_cop_dem_server(cells: Vec<(String, Vec<u8>)>) -> MockHttpServer {
     let map: std::collections::HashMap<String, Vec<u8>> = cells.into_iter().collect();
-
-    let handle = std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let mut req_buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut req_buf) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-            if path == "/shutdown" {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                break;
-            }
-            if let Some(bytes) = map.get(path) {
-                let total = bytes.len();
-                let mut start = 0usize;
-                let mut end = total.saturating_sub(1);
-                for line in req.lines() {
-                    if let Some(rest) = line
-                        .strip_prefix("Range: bytes=")
-                        .or_else(|| line.strip_prefix("range: bytes="))
-                    {
-                        let parts: Vec<&str> = rest.trim().split('-').collect();
-                        if parts.len() == 2 {
-                            if let Ok(s) = parts[0].parse::<usize>() {
-                                start = s;
-                            }
-                            if let Ok(e) = parts[1].parse::<usize>() {
-                                end = e.min(total.saturating_sub(1));
-                            }
-                        }
-                    }
-                }
-                let slice = &bytes[start..=end];
-                let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"copdem-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    slice.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(slice);
-            } else {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
-                );
-            }
+    MockHttpServer::start_sync(move |req, _stop| {
+        if let Some(bytes) = map.get(req.path()) {
+            Some(serve_byte_range(
+                bytes,
+                req.header("range"),
+                Some("\"copdem-1\""),
+            ))
+        } else {
+            Some(MockHttpResponse::not_found())
         }
-    });
-    (base_url, handle)
+    })
 }
 
 #[test]
@@ -978,7 +867,8 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
         build_cop_dem_geocell_tiff_bytes(c0, |_lat, lon| (1000.0 + (lon - 10.0) * 100.0) as f32);
     let b1 =
         build_cop_dem_geocell_tiff_bytes(c1, |_lat, lon| (1000.0 + (lon - 10.0) * 100.0) as f32);
-    let (base_url, server_handle) = spawn_mock_cop_dem_server(vec![(p0, b0), (p1, b1)]);
+    let server = spawn_mock_cop_dem_server(vec![(p0, b0), (p1, b1)]);
+    let base_url = server.base_url();
 
     let mut req = DemMosaicOpenRequest::cop_dem_glo30();
     req.custom_base_url = Some(base_url.clone());
@@ -1091,10 +981,6 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
         huge_err.contains("more than 16 DEM mosaic geocells"),
         "expected clear guardrail wording, got {huge_err}"
     );
-
-    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
-        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-    let _ = server_handle.join();
 }
 
 #[test]
@@ -1183,7 +1069,8 @@ fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighti
         |_, _| 200.0,
     )
     .expect("north 17x17 cog");
-    let (base_url, srv) = spawn_mock_cop_dem_server(vec![(p_south, b_south), (p_north, b_north)]);
+    let srv = spawn_mock_cop_dem_server(vec![(p_south, b_south), (p_north, b_north)]);
+    let base_url = srv.base_url();
     let mut req = DemMosaicOpenRequest::cop_dem_glo30();
     req.custom_base_url = Some(base_url.clone());
     let (dm_id, _) = h.overlays.open_dem_mosaic(req).expect("open mosaic");
@@ -1224,8 +1111,4 @@ fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighti
         (coslat_mean - 150.0).abs() < 3.0,
         "CosLat must scale by per-geocell angular pixel area across 50°N transition (~150 m), got {coslat_mean} m"
     );
-
-    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
-        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-    let _ = srv.join();
 }

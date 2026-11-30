@@ -25,8 +25,8 @@ use veldmap_storage::TileDiskCache;
 use crate::analytics::{AnalyticsController, WeightMode};
 use crate::basemap::{BasemapManager, BasemapManagerDeps};
 use crate::export::{
-    GeoTiffAoiOption, GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportController,
-    GeoTiffExportOutcome, GeoTiffExportPreview, GeoTiffLayerOption, preview_geotiff_export,
+    GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportController, GeoTiffExportOutcome,
+    GeoTiffExportPreview, preview_geotiff_export,
 };
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadChannelClosed};
 use crate::layers::{
@@ -393,32 +393,6 @@ impl SceneState {
     /// Cancel any in-flight Float32 GeoTIFF export job.
     pub(crate) fn cancel_geotiff_export(&mut self) {
         self.geotiff_export.cancel();
-    }
-
-    /// List loaded raster layers selectable in the Export GeoTIFF modal.
-    pub(crate) fn geotiff_layer_options(&self) -> Vec<GeoTiffLayerOption> {
-        self.overlays
-            .layer_list_entries()
-            .into_iter()
-            .map(|e| GeoTiffLayerOption {
-                id: e.id,
-                name: e.name,
-            })
-            .collect()
-    }
-
-    /// List loaded GeoJSON vector layers that contain at least one polygon for
-    /// `Active AOI` clipping without cloning polygon geometries.
-    pub(crate) fn geotiff_aoi_options(&self) -> Vec<GeoTiffAoiOption> {
-        self.vectors
-            .polygon_aoi_options()
-            .into_iter()
-            .map(|opt| GeoTiffAoiOption {
-                id: opt.vector_layer_id,
-                name: opt.name,
-                polygon_count: opt.polygon_count,
-            })
-            .collect()
     }
 
     /// Compute upfront pre-flight preview (dimensions, Float32 byte estimate,

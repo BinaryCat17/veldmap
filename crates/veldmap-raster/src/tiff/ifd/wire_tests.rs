@@ -1,8 +1,10 @@
 use veldmap_core::io::testing::{CountingByteSource, MemoryByteSource};
 
 use super::super::super::tag_ids::{
-    TAG_COMPRESSION, TAG_GDAL_METADATA, TAG_IMAGE_WIDTH, TAG_MODEL_PIXEL_SCALE,
-    TAG_NEW_SUBFILE_TYPE, TAG_TILE_OFFSETS, TAG_YCBCR_COEFFICIENTS,
+    SUBFILE_TYPE_MASK, TAG_COMPRESSION, TAG_GDAL_METADATA, TAG_IMAGE_WIDTH, TAG_MODEL_PIXEL_SCALE,
+    TAG_NEW_SUBFILE_TYPE, TAG_TILE_OFFSETS, TAG_YCBCR_COEFFICIENTS, TIFF_TYPE_ASCII,
+    TIFF_TYPE_FLOAT, TIFF_TYPE_LONG, TIFF_TYPE_LONG8, TIFF_TYPE_RATIONAL, TIFF_VERSION_BIG,
+    TIFF_VERSION_CLASSIC,
 };
 use super::super::is_overview;
 use super::*;
@@ -34,7 +36,7 @@ fn rejects_cyclic_ifd_chains_and_truncated_or_invalid_bigtiff_headers() {
 
     // Truncated BigTIFF header (12 bytes).
     let mut trunc = b"II".to_vec();
-    put_u16(&mut trunc, TiffByteOrder::Little, 43);
+    put_u16(&mut trunc, TiffByteOrder::Little, TIFF_VERSION_BIG);
     put_u16(&mut trunc, TiffByteOrder::Little, 8);
     put_u16(&mut trunc, TiffByteOrder::Little, 0);
     trunc.extend_from_slice(&[0u8; 4]);
@@ -49,7 +51,7 @@ fn rejects_cyclic_ifd_chains_and_truncated_or_invalid_bigtiff_headers() {
 
     // Bad BigTIFF offset_size / reserved.
     let mut bad_big = b"MM".to_vec();
-    put_u16(&mut bad_big, TiffByteOrder::Big, 43);
+    put_u16(&mut bad_big, TiffByteOrder::Big, TIFF_VERSION_BIG);
     put_u16(&mut bad_big, TiffByteOrder::Big, 16);
     put_u16(&mut bad_big, TiffByteOrder::Big, 1);
     put_u64(&mut bad_big, TiffByteOrder::Big, 16);
@@ -64,7 +66,7 @@ fn rejects_cyclic_ifd_chains_and_truncated_or_invalid_bigtiff_headers() {
 
     // Cyclic Classic TIFF: IFD0 at 8 -> IFD1 at 14 -> IFD0 at 8.
     let mut cyc = b"II".to_vec();
-    put_u16(&mut cyc, TiffByteOrder::Little, 42);
+    put_u16(&mut cyc, TiffByteOrder::Little, TIFF_VERSION_CLASSIC);
     put_u32(&mut cyc, TiffByteOrder::Little, 8);
     // IFD0 at offset 8: 0 entries, next_ifd = 14
     put_u16(&mut cyc, TiffByteOrder::Little, 0);
@@ -102,7 +104,7 @@ fn big_endian_bigtiff_reads_inline_out_of_prefix_and_float_tags_with_coalescing(
     let mut data = vec![0u8; (payload_b_off + 32) as usize];
     // Header: Big-Endian BigTIFF pointing past 256 KiB prefix.
     let mut hdr = b"MM".to_vec();
-    put_u16(&mut hdr, order, 43);
+    put_u16(&mut hdr, order, TIFF_VERSION_BIG);
     put_u16(&mut hdr, order, 8);
     put_u16(&mut hdr, order, 0);
     put_u64(&mut hdr, order, ifd_off);
@@ -117,18 +119,18 @@ fn big_endian_bigtiff_reads_inline_out_of_prefix_and_float_tags_with_coalescing(
     put_u64(&mut ifd, order, 4);
     // Entry 1: ImageWidth
     put_u16(&mut ifd, order, TAG_IMAGE_WIDTH);
-    put_u16(&mut ifd, order, 4); // LONG
+    put_u16(&mut ifd, order, TIFF_TYPE_LONG);
     put_u64(&mut ifd, order, 1);
     put_u32(&mut ifd, order, 512);
     put_u32(&mut ifd, order, 0);
     // Entry 2: ModelPixelScale (FLOAT = 11, count = 3 -> 12 bytes > 8 inline)
     put_u16(&mut ifd, order, TAG_MODEL_PIXEL_SCALE);
-    put_u16(&mut ifd, order, 11);
+    put_u16(&mut ifd, order, TIFF_TYPE_FLOAT);
     put_u64(&mut ifd, order, 3);
     put_u64(&mut ifd, order, payload_a_off);
     // Entry 3: TileOffsets (LONG8 = 16, count = 2 -> 16 bytes)
     put_u16(&mut ifd, order, TAG_TILE_OFFSETS);
-    put_u16(&mut ifd, order, 16);
+    put_u16(&mut ifd, order, TIFF_TYPE_LONG8);
     put_u64(&mut ifd, order, 2);
     put_u64(&mut ifd, order, payload_b_off);
     // Entry 4: Compression with invalid field_type 99 and huge crafted count
@@ -204,7 +206,7 @@ fn enforces_cumulative_fetch_budget_and_skips_mask_ifds_without_tag_reads() {
 
     // Classic TIFF: IFD0 at 8 is a mask IFD (NewSubfileType = 4) with a huge out-of-prefix tag.
     let mut hdr = b"II".to_vec();
-    put_u16(&mut hdr, order, 42);
+    put_u16(&mut hdr, order, TIFF_VERSION_CLASSIC);
     put_u32(&mut hdr, order, 8);
     data[..8].copy_from_slice(&hdr);
 
@@ -212,12 +214,12 @@ fn enforces_cumulative_fetch_budget_and_skips_mask_ifds_without_tag_reads() {
     put_u16(&mut ifd, order, 2);
     // NewSubfileType = 4 (mask)
     put_u16(&mut ifd, order, TAG_NEW_SUBFILE_TYPE);
-    put_u16(&mut ifd, order, 4);
+    put_u16(&mut ifd, order, TIFF_TYPE_LONG);
     put_u32(&mut ifd, order, 1);
-    put_u32(&mut ifd, order, 4);
+    put_u32(&mut ifd, order, SUBFILE_TYPE_MASK);
     // TileOffsets out-of-prefix (500 LONGs = 2000 bytes at out_off)
     put_u16(&mut ifd, order, TAG_TILE_OFFSETS);
-    put_u16(&mut ifd, order, 4);
+    put_u16(&mut ifd, order, TIFF_TYPE_LONG);
     put_u32(&mut ifd, order, 500);
     put_u32(&mut ifd, order, out_off as u32);
     // next_ifd = 0
@@ -268,14 +270,14 @@ fn read_ascii_opt_preserves_latin1_tags_lossily_without_blanking() {
     let mut data = vec![0u8; payload_off as usize + payload.len()];
 
     let mut hdr = b"II".to_vec();
-    put_u16(&mut hdr, order, 42);
+    put_u16(&mut hdr, order, TIFF_VERSION_CLASSIC);
     put_u32(&mut hdr, order, 8);
     data[..8].copy_from_slice(&hdr);
 
     let mut ifd = Vec::new();
     put_u16(&mut ifd, order, 1);
     put_u16(&mut ifd, order, TAG_GDAL_METADATA);
-    put_u16(&mut ifd, order, 2); // ASCII
+    put_u16(&mut ifd, order, TIFF_TYPE_ASCII);
     put_u32(&mut ifd, order, payload.len() as u32);
     put_u32(&mut ifd, order, payload_off);
     put_u32(&mut ifd, order, 0);
@@ -308,7 +310,7 @@ fn read_numeric_f64_vec_opt_rejects_zero_denominator_rationals() {
     let mut data = vec![0u8; payload_off as usize + 24];
 
     let mut hdr = b"II".to_vec();
-    put_u16(&mut hdr, order, 42);
+    put_u16(&mut hdr, order, TIFF_VERSION_CLASSIC);
     put_u32(&mut hdr, order, 8);
     data[..8].copy_from_slice(&hdr);
 
@@ -316,7 +318,7 @@ fn read_numeric_f64_vec_opt_rejects_zero_denominator_rationals() {
     let mut ifd = Vec::new();
     put_u16(&mut ifd, order, 1);
     put_u16(&mut ifd, order, TAG_YCBCR_COEFFICIENTS);
-    put_u16(&mut ifd, order, 5); // RATIONAL
+    put_u16(&mut ifd, order, TIFF_TYPE_RATIONAL);
     put_u32(&mut ifd, order, 3);
     put_u32(&mut ifd, order, payload_off);
     put_u32(&mut ifd, order, 0);

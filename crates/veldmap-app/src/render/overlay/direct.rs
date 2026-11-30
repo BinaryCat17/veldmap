@@ -25,7 +25,7 @@ use super::super::uniforms::{
     UniformSlot,
 };
 use super::mesh::OverlayMeshPool;
-use super::{safe_inv_range, sanitize_scale_offset};
+use super::{safe_inv_range, sanitize_scale_offset, stage_patch_uniforms};
 
 type TileTextureLookup =
     for<'a, 'b> fn(&'a TileBindGroupCache, &'b Arc<GpuTile>) -> Option<&'a wgpu::BindGroup>;
@@ -42,15 +42,6 @@ fn lookup_r32f_tile<'a>(
     tile: &Arc<GpuTile>,
 ) -> Option<&'a wgpu::BindGroup> {
     bind_groups.get(tile, PixelFormat::R32Float)
-}
-
-fn expected_vertex_layout(track: &DrawOverlayTrack) -> OverlayVertexLayout {
-    match track {
-        DrawOverlayTrack::Relief(_) => OverlayVertexLayout::Relief,
-        DrawOverlayTrack::Display
-        | DrawOverlayTrack::Scientific { .. }
-        | DrawOverlayTrack::Categorical { .. } => OverlayVertexLayout::Standard,
-    }
 }
 
 /// Per-layer Pass-2 pipeline, dynamic uniform slot, expected vertex layout,
@@ -176,34 +167,30 @@ pub(super) fn push_relief_patch_uniforms(
     opacity: f32,
 ) -> Vec<Option<u32>> {
     let (safe_scale, safe_offset) = sanitize_scale_offset(scale, offset);
-    let mut offsets = Vec::with_capacity(patches.len());
-    for patch in patches {
-        let off = (patch.mesh_key.layout == OverlayVertexLayout::Relief)
-            .then(|| meshes.peek(&patch.mesh_key))
-            .flatten()
-            .map(|mesh| {
-                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
-                arena.push(&ReliefPatchUniform {
-                    offset_eye,
-                    opacity,
-                    uv_rect: patch.uv_rect,
-                    scale: safe_scale,
-                    offset: safe_offset,
-                    sun_azimuth_rad: params.sun_azimuth_rad,
-                    sun_altitude_rad: params.sun_altitude_rad,
-                    z_factor: params.z_factor,
-                    slope_inv_max_deg: params.slope_inv_max_deg,
-                    relief_mode: params.relief_mode,
-                    blend_mode: params.blend_mode,
-                    carrier_level: u32::from(patch.carrier_level),
-                    invert_colormap: params.invert_colormap,
-                    _pad0: 0,
-                    _pad1: 0,
-                })
-            });
-        offsets.push(off);
-    }
-    offsets
+    stage_patch_uniforms(
+        meshes,
+        arena,
+        eye,
+        patches,
+        Some(OverlayVertexLayout::Relief),
+        |_, patch, offset_eye| ReliefPatchUniform {
+            offset_eye,
+            opacity,
+            uv_rect: patch.uv_rect,
+            scale: safe_scale,
+            offset: safe_offset,
+            sun_azimuth_rad: params.sun_azimuth_rad,
+            sun_altitude_rad: params.sun_altitude_rad,
+            z_factor: params.z_factor,
+            slope_inv_max_deg: params.slope_inv_max_deg,
+            relief_mode: params.relief_mode,
+            blend_mode: params.blend_mode,
+            carrier_level: u32::from(patch.carrier_level),
+            invert_colormap: params.invert_colormap,
+            _pad0: 0,
+            _pad1: 0,
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -275,22 +262,18 @@ pub(super) fn push_display_patch_uniforms(
     patches: &[DrawOverlayPatch],
     opacity: f32,
 ) -> Vec<Option<u32>> {
-    let mut offsets = Vec::with_capacity(patches.len());
-    for patch in patches {
-        let off = (patch.mesh_key.layout == OverlayVertexLayout::Standard)
-            .then(|| meshes.peek(&patch.mesh_key))
-            .flatten()
-            .map(|mesh| {
-                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
-                arena.push(&OverlayPatchUniform {
-                    offset_eye,
-                    opacity,
-                    uv_rect: patch.uv_rect,
-                })
-            });
-        offsets.push(off);
-    }
-    offsets
+    stage_patch_uniforms(
+        meshes,
+        arena,
+        eye,
+        patches,
+        Some(OverlayVertexLayout::Standard),
+        |_, patch, offset_eye| OverlayPatchUniform {
+            offset_eye,
+            opacity,
+            uv_rect: patch.uv_rect,
+        },
+    )
 }
 
 /// Push dynamic uniforms for one direct-track (`Display` / `Scientific` /
@@ -306,76 +289,71 @@ pub(super) fn push_direct_uniforms(
     if opacity <= 0.001 {
         return Vec::new();
     }
-    let expected_layout = expected_vertex_layout(track);
-    let params = PreparedTrackParams::from_track(track);
-    if matches!(params, PreparedTrackParams::Display) {
-        return push_display_patch_uniforms(meshes, arena, eye, &warp.patches, opacity);
-    }
-    if let PreparedTrackParams::Relief {
-        scale,
-        offset,
-        params: relief_params,
-    } = params
-    {
-        return push_relief_patch_uniforms(
+    match PreparedTrackParams::from_track(track) {
+        PreparedTrackParams::Display => {
+            push_display_patch_uniforms(meshes, arena, eye, &warp.patches, opacity)
+        }
+        PreparedTrackParams::Relief {
+            scale,
+            offset,
+            params,
+        } => push_relief_patch_uniforms(
             meshes,
             arena,
             eye,
             &warp.patches,
-            relief_params,
+            params,
             scale,
             offset,
             opacity,
-        );
+        ),
+        PreparedTrackParams::Scientific {
+            scale,
+            offset,
+            stretch_min,
+            stretch_inv_range,
+            stretch_mode,
+            invert_colormap,
+        } => stage_patch_uniforms(
+            meshes,
+            arena,
+            eye,
+            &warp.patches,
+            Some(OverlayVertexLayout::Standard),
+            |_, patch, offset_eye| ScientificPatchUniform {
+                offset_eye,
+                opacity,
+                uv_rect: patch.uv_rect,
+                scale,
+                offset,
+                stretch_min,
+                stretch_inv_range,
+                stretch_mode,
+                invert_colormap,
+                mip_count: patch.texture.mip_level_count.max(1),
+                _pad0: 0,
+            },
+        ),
+        PreparedTrackParams::Categorical {
+            has_nodata,
+            nodata_value,
+        } => stage_patch_uniforms(
+            meshes,
+            arena,
+            eye,
+            &warp.patches,
+            Some(OverlayVertexLayout::Standard),
+            |_, patch, offset_eye| CategoricalPatchUniform {
+                offset_eye,
+                opacity,
+                uv_rect: patch.uv_rect,
+                has_nodata,
+                nodata_value,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        ),
     }
-    let mut patch_offsets = Vec::with_capacity(warp.patches.len());
-    for patch in &warp.patches {
-        let offset = (patch.mesh_key.layout == expected_layout)
-            .then(|| meshes.peek(&patch.mesh_key))
-            .flatten()
-            .map(|mesh| {
-                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
-                match params {
-                    PreparedTrackParams::Display | PreparedTrackParams::Relief { .. } => {
-                        unreachable!("handled above")
-                    }
-                    PreparedTrackParams::Scientific {
-                        scale,
-                        offset,
-                        stretch_min,
-                        stretch_inv_range,
-                        stretch_mode,
-                        invert_colormap,
-                    } => arena.push(&ScientificPatchUniform {
-                        offset_eye,
-                        opacity,
-                        uv_rect: patch.uv_rect,
-                        scale,
-                        offset,
-                        stretch_min,
-                        stretch_inv_range,
-                        stretch_mode,
-                        invert_colormap,
-                        mip_count: patch.texture.mip_level_count.max(1),
-                        _pad0: 0,
-                    }),
-                    PreparedTrackParams::Categorical {
-                        has_nodata,
-                        nodata_value,
-                    } => arena.push(&CategoricalPatchUniform {
-                        offset_eye,
-                        opacity,
-                        uv_rect: patch.uv_rect,
-                        has_nodata,
-                        nodata_value,
-                        _pad0: 0,
-                        _pad1: 0,
-                    }),
-                }
-            });
-        patch_offsets.push(offset);
-    }
-    patch_offsets
 }
 
 /// Borrowed GPU resources shared across direct-track overlay pass recording.

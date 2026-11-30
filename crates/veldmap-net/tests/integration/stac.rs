@@ -10,7 +10,7 @@ use veldmap_net::{
     StacNextMethod, StacSearchQuery, StacSortBy,
 };
 
-use crate::mock_http::{MockHttpServer, write_http_response};
+use veldmap_net::test_support::{MockHttpServer, write_http_response};
 
 struct RecordedStacReq {
     path_and_query: String,

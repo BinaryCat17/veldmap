@@ -13,11 +13,11 @@ use veldmap_core::tile::{PixelFormat, TileStreamSpec};
 
 use crate::RasterError;
 use crate::pipeline::{
-    BandSample, ChunkKey, Chunked as _, DecodeContext, DecodedChunk, DisplayMapping, SampleType,
+    BandSample, ChunkCachePolicy, DecodeContext, DecodedChunk, DisplayMapping, SampleType,
     chunk_working_bytes, is_data_f64, read_native_sample_f64,
 };
 
-use super::chunk_reader::{ChunkReadMode, TiffChunkReader};
+use super::chunk_reader::fetch_base_chunk_with_policy;
 use super::ifd::{CachedIfd, ChunkDims, ChunkPixelLoc};
 use super::raw_decode::{RawChunkPayload, decode_raw_chunk};
 use super::view::TiffSourceView;
@@ -25,39 +25,6 @@ use super::view::TiffSourceView;
 /// Maximum decoded bytes allowed for a single base-IFD chunk during interactive
 /// cursor readouts (`16 MiB`).
 const MAX_CURSOR_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Fetch base-IFD chunk `chunk_index` for `spec`, staying strictly cache-only
-/// for remote sources and evaluating `get_mapping` lazily only on local decode
-/// paths.
-fn fetch_base_chunk(
-    view: TiffSourceView<'_>,
-    spec: TileStreamSpec,
-    chunk_index: u32,
-    get_mapping: impl FnOnce() -> Result<Option<DisplayMapping>, RasterError>,
-    ctx: &DecodeContext<'_>,
-) -> Result<Option<Arc<DecodedChunk>>, RasterError> {
-    if view.access.byte_source.is_remote() {
-        let key = ChunkKey::from_spec(
-            view.source_id,
-            spec,
-            view.nodata_override.cache_key(),
-            0,
-            chunk_index,
-        );
-        return Ok(ctx.chunk_cache.get_cached(&key));
-    }
-    let display_mapping = get_mapping()?;
-    let mut reader = TiffChunkReader::new(
-        view,
-        spec,
-        display_mapping,
-        ChunkReadMode::Pointwise {
-            chunk_cache: ctx.chunk_cache,
-            budget_tracker: ctx.budget_tracker,
-        },
-    );
-    reader.chunk(0, chunk_index, ctx.cancel).map(Some)
-}
 
 fn admit_cursor_chunk_bytes(
     ctx: &DecodeContext<'_>,
@@ -120,7 +87,14 @@ fn fetch_cached_pixel_bytes(
 ) -> Result<Option<(Arc<DecodedChunk>, usize, usize)>, RasterError> {
     let bpp = spec.format.bytes_per_pixel();
     admit_cursor_chunk_bytes(ctx, loc.dims, raw_depth, Some(bpp as u32))?;
-    let Some(chunk) = fetch_base_chunk(view, spec, loc.chunk_index, get_mapping, ctx)? else {
+    let policy = if view.access.byte_source.is_remote() {
+        ChunkCachePolicy::ReadOnly
+    } else {
+        ChunkCachePolicy::ReadWrite
+    };
+    let Some(chunk) =
+        fetch_base_chunk_with_policy(view, spec, loc.chunk_index, policy, get_mapping, ctx)?
+    else {
         return Ok(None);
     };
     if loc.local_x >= chunk.width || loc.local_y >= chunk.height {

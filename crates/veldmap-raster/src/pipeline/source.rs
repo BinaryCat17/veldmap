@@ -32,9 +32,8 @@ pub struct ByteRange {
 /// Transport-agnostic prefetch plan returned by [`RasterSource`] planners and
 /// stored on [`RegionChunkPlan`].
 ///
-/// Decouples scheduling, analytics, export, and Click-to-Inspect from
-/// single-file HTTP byte ranges so both HTTP Range COGs and multi-object stores
-/// (e.g. EOPF Zarr chunk keys) share one unified `RemotePrefetcher` seam.
+/// Decouples scheduling, analytics, export, and Click-to-Inspect from concrete
+/// HTTP byte-range transport details behind a unified `RemotePrefetcher` seam.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PrefetchPlan {
     /// No remote prefetch needed (local source, warm cache, or empty region).
@@ -42,8 +41,6 @@ pub enum PrefetchPlan {
     None,
     /// Contiguous byte spans inside a single [`veldmap_core::io::ByteSource`].
     ByteRanges(Vec<ByteRange>),
-    /// Relative object keys inside an [`veldmap_core::io::ObjectStore`].
-    ObjectKeys(Vec<String>),
 }
 
 impl PrefetchPlan {
@@ -58,73 +55,39 @@ impl PrefetchPlan {
         }
     }
 
-    /// Wrap non-empty `keys` into [`Self::ObjectKeys`], or [`Self::None`] when
-    /// empty.
-    pub fn from_object_keys(mut keys: Vec<String>) -> Self {
-        keys.retain(|k| !k.is_empty());
-        if keys.is_empty() {
-            Self::None
-        } else {
-            Self::ObjectKeys(keys)
-        }
-    }
-
-    /// Return `true` when this plan carries no byte ranges or object keys.
+    /// Return `true` when this plan carries no byte ranges.
     pub fn is_empty(&self) -> bool {
         match self {
             Self::None => true,
             Self::ByteRanges(ranges) => ranges.is_empty(),
-            Self::ObjectKeys(keys) => keys.is_empty(),
         }
     }
 
-    /// Borrow planned byte ranges (`&[]` when [`Self::None`] or
-    /// [`Self::ObjectKeys`]).
+    /// Borrow planned byte ranges (`&[]` when [`Self::None`]).
     pub fn byte_ranges(&self) -> &[ByteRange] {
         match self {
             Self::ByteRanges(ranges) => ranges.as_slice(),
-            Self::None | Self::ObjectKeys(_) => &[],
+            Self::None => &[],
         }
     }
 
-    /// Borrow planned object keys (`&[]` when [`Self::None`] or
-    /// [`Self::ByteRanges`]).
-    pub fn object_keys(&self) -> &[String] {
-        match self {
-            Self::ObjectKeys(keys) => keys.as_slice(),
-            Self::None | Self::ByteRanges(_) => &[],
-        }
-    }
-
-    /// Merge another compatible [`PrefetchPlan`] into `self`.
+    /// Merge another [`PrefetchPlan`] into `self`.
     pub fn extend(&mut self, other: Self) {
         match (&mut *self, other) {
             (_, Self::None) => {}
             (Self::None, other) => *self = other,
             (Self::ByteRanges(dst), Self::ByteRanges(src)) => dst.extend(src),
-            (Self::ObjectKeys(dst), Self::ObjectKeys(src)) => dst.extend(src),
-            (Self::ByteRanges(_), Self::ObjectKeys(_))
-            | (Self::ObjectKeys(_), Self::ByteRanges(_)) => {}
         }
     }
 
-    /// Coalesce byte ranges (bridging gaps `<= max_gap` up to `max_merged_len`)
-    /// or sort/deduplicate object keys, normalizing empty results to
-    /// [`Self::None`].
+    /// Coalesce byte ranges (bridging gaps `<= max_gap` up to `max_merged_len`),
+    /// normalizing empty results to [`Self::None`].
     pub fn coalesce(&mut self, max_gap: u64, max_merged_len: u64) {
         match self {
             Self::None => {}
             Self::ByteRanges(ranges) => {
                 coalesce_byte_ranges(ranges, max_gap, max_merged_len);
                 if ranges.is_empty() {
-                    *self = Self::None;
-                }
-            }
-            Self::ObjectKeys(keys) => {
-                keys.retain(|k| !k.is_empty());
-                keys.sort_unstable();
-                keys.dedup();
-                if keys.is_empty() {
                     *self = Self::None;
                 }
             }

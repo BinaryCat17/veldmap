@@ -110,6 +110,27 @@ fn undo_floating_point_predictor_row(
     }
 }
 
+/// Forward TIFF Technical Note 3 (`Predictor = 3`) floating-point encoding for
+/// a single 1-band `f32` row:
+/// 1. Shuffle `src.len()` big-endian `f32` values into 4 contiguous byte planes
+///    (MSB plane first, LSB plane last).
+/// 2. Apply continuous horizontal byte differencing across the entire row with
+///    stride `SamplesPerPixel = 1`.
+pub(in crate::tiff) fn apply_floating_point_predictor_row_f32(src: &[f32], out: &mut [u8]) {
+    let width = src.len();
+    debug_assert_eq!(out.len(), width * 4);
+    for (x, &val) in src.iter().enumerate() {
+        let be = val.to_be_bytes();
+        out[x] = be[0];
+        out[width + x] = be[1];
+        out[width * 2 + x] = be[2];
+        out[width * 3 + x] = be[3];
+    }
+    for i in (1..out.len()).rev() {
+        out[i] = out[i].wrapping_sub(out[i - 1]);
+    }
+}
+
 /// Normalize sample byte order and undo any TIFF horizontal/floating-point
 /// predictor across every full stored row in `buf`.
 pub(super) fn apply_endianness_and_predictor(
@@ -141,6 +162,39 @@ pub(super) fn apply_endianness_and_predictor(
                     sample_bytes,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floating_point_predictor_f32_round_trip_is_bit_exact() {
+        let src = [
+            0.0_f32,
+            -0.0_f32,
+            1.0_f32,
+            -42.125_f32,
+            f32::from_bits(0x3F9E_0652),
+            f32::from_bits(0xC049_0FDB),
+            f32::NAN,
+            f32::from_bits(0x7FC0_1234),
+        ];
+        let mut buf = vec![0u8; src.len() * 4];
+        apply_floating_point_predictor_row_f32(&src, &mut buf);
+
+        let mut scratch = Vec::with_capacity(buf.len());
+        undo_floating_point_predictor_row(&mut buf, &mut scratch, 1, 4);
+
+        for (idx, (&orig, chunk)) in src.iter().zip(buf.chunks_exact(4)).enumerate() {
+            let decoded = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            assert_eq!(
+                decoded.to_bits(),
+                orig.to_bits(),
+                "bit-exact mismatch at index {idx}"
+            );
         }
     }
 }

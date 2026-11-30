@@ -1,13 +1,11 @@
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::Camera;
 use veldmap_core::sync::CancelToken;
+use veldmap_net::test_support::{MockHttpResponse, MockHttpServer, serve_byte_range};
 use veldmap_raster::test_support::write_tiled_geotiff_cog;
 use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 use veldmap_storage::TileDiskCache;
@@ -18,108 +16,6 @@ use crate::layers::{
     CursorReadout, CursorReadoutValue, OpenOverlayRequest, OverlayFrameCtx, OverlayIoEvent,
     OverlayManager, OverlayManagerDeps, RemoteCogRequest, RemoteCogSourceSpec,
 };
-
-struct TestHttpServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl TestHttpServer {
-    fn spawn<F>(handler: F) -> Self
-    where
-        F: Fn(&str, Option<&str>, SocketAddr, &mut TcpStream) + Send + 'static,
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
-        let addr = listener.local_addr().expect("local addr");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let (path, range_hdr) = {
-                            let mut reader = BufReader::new(&stream);
-                            let mut req_line = String::new();
-                            if reader.read_line(&mut req_line).is_err() {
-                                continue;
-                            }
-                            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
-                            let mut range_hdr: Option<String> = None;
-                            let mut line = String::new();
-                            loop {
-                                line.clear();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0
-                                    || line == "\r\n"
-                                    || line == "\n"
-                                {
-                                    break;
-                                }
-                                if let Some((k, v)) = line.split_once(':')
-                                    && k.trim().eq_ignore_ascii_case("range")
-                                {
-                                    range_hdr = Some(v.trim().to_owned());
-                                }
-                            }
-                            (path, range_hdr)
-                        };
-                        handler(&path, range_hdr.as_deref(), addr, &mut stream);
-                        let _ = stream.flush();
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            addr,
-            stop,
-            handle: Some(handle),
-        }
-    }
-
-    fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-}
-
-impl Drop for TestHttpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn write_range_206(stream: &mut TcpStream, payload: &[u8], range_hdr: Option<&str>, etag: &str) {
-    let total = payload.len();
-    let (start, end) = range_hdr
-        .and_then(|r| r.strip_prefix("bytes="))
-        .and_then(|s| s.split_once('-'))
-        .and_then(|(a, b)| {
-            let s: usize = a.parse().ok()?;
-            let e: usize = b.parse().ok()?;
-            Some((s, e.min(total.saturating_sub(1))))
-        })
-        .unwrap_or((0, total.saturating_sub(1)));
-    let slice = &payload[start..=end];
-    let header = format!(
-        "HTTP/1.1 206 Partial Content\r\n\
-         Content-Range: bytes {start}-{end}/{total}\r\n\
-         Content-Length: {}\r\n\
-         ETag: \"{etag}\"\r\n\
-         Connection: close\r\n\r\n",
-        slice.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(slice);
-}
 
 fn wait_for_io_event(mgr: &mut OverlayManager) -> OverlayIoEvent {
     let start = Instant::now();
@@ -316,8 +212,12 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     write_tiled_geotiff_cog(&tif_path, 512, 512, [90, 160, 230]).expect("write geotiff");
     let payload = Arc::new(std::fs::read(&tif_path).expect("read geotiff"));
     let data_srv = Arc::clone(&payload);
-    let srv = TestHttpServer::spawn(move |_path, range_hdr, _addr, stream| {
-        write_range_206(stream, &data_srv, range_hdr, "cog-v1");
+    let srv = MockHttpServer::start_sync(move |req, _stop| {
+        Some(serve_byte_range(
+            &data_srv,
+            req.header("range"),
+            Some("\"cog-v1\""),
+        ))
     });
     let addr = srv.addr();
 
@@ -823,34 +723,35 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
     let item_get_count = Arc::new(AtomicUsize::new(0));
     let payload_srv = Arc::clone(&payload);
     let item_hits_srv = Arc::clone(&item_get_count);
-    let srv = TestHttpServer::spawn(move |path, range_hdr, addr, stream| {
-        if path == "/stac/items/S2_ITEM_1" {
+    let srv = MockHttpServer::start_sync(move |req, stop| {
+        if req.path() == "/stac/items/S2_ITEM_1" {
             item_hits_srv.fetch_add(1, Ordering::SeqCst);
             // Small delay so both concurrent bands coalesce on singleflight.
             std::thread::sleep(Duration::from_millis(30));
+            if stop.is_cancelled() {
+                return None;
+            }
+            let base = req.base_url();
             let json = format!(
                 r#"{{
                     "type": "Feature",
                     "id": "S2_ITEM_1",
                     "properties": {{"datetime": "2026-06-01T10:00:00Z"}},
                     "assets": {{
-                        "nir": {{"href": "http://{addr}/cogs/nir.tif?sig=fresh_ok"}},
-                        "red": {{"href": "http://{addr}/cogs/red.tif?sig=fresh_ok"}}
+                        "nir": {{"href": "{base}/cogs/nir.tif?sig=fresh_ok"}},
+                        "red": {{"href": "{base}/cogs/red.tif?sig=fresh_ok"}}
                     }}
                 }}"#
             );
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/geo+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                json.len(),
-                json
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        } else if path.contains("sig=fresh_ok") {
-            write_range_206(stream, &payload_srv, range_hdr, "v1");
+            Some(MockHttpResponse::geo_json(json))
+        } else if req.query().is_some_and(|q| q.contains("sig=fresh_ok")) {
+            Some(serve_byte_range(
+                &payload_srv,
+                req.header("range"),
+                Some("\"v1\""),
+            ))
         } else {
-            let _ = stream.write_all(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
-            );
+            Some(MockHttpResponse::forbidden(b"expired".to_vec()))
         }
     });
     let addr = srv.addr();
@@ -1115,8 +1016,12 @@ fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_o
     .expect("write tiled f32");
     let payload = Arc::new(std::fs::read(&tif_path).expect("read tif"));
     let data_srv = Arc::clone(&payload);
-    let srv = TestHttpServer::spawn(move |_path, range_hdr, _addr, stream| {
-        write_range_206(stream, &data_srv, range_hdr, "sci-v1");
+    let srv = MockHttpServer::start_sync(move |req, _stop| {
+        Some(serve_byte_range(
+            &data_srv,
+            req.header("range"),
+            Some("\"sci-v1\""),
+        ))
     });
     let addr = srv.addr();
 
@@ -1535,8 +1440,6 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
 
 #[test]
 fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_purges_all_sources() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use veldmap_net::{NetConfig, NetContext};
 
     use super::super::layer::LayerKind;
@@ -1565,68 +1468,19 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
 
     let not_found_hits = Arc::new(AtomicUsize::new(0));
     let nf_srv = Arc::clone(&not_found_hits);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let base_url = format!("http://{addr}");
-    let srv = std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let mut req_buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut req_buf) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let path = req
-                .lines()
-                .next()
-                .unwrap_or("")
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/");
-            if path == "/shutdown" {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                break;
-            }
-            if let Some(bytes) = files.get(path) {
-                let total = bytes.len();
-                let mut start = 0usize;
-                let mut end = total.saturating_sub(1);
-                for line in req.lines() {
-                    if let Some(rest) = line
-                        .strip_prefix("Range: bytes=")
-                        .or_else(|| line.strip_prefix("range: bytes="))
-                    {
-                        let parts: Vec<&str> = rest.trim().split('-').collect();
-                        if parts.len() == 2 {
-                            if let Ok(s) = parts[0].parse::<usize>() {
-                                start = s;
-                            }
-                            if let Ok(e) = parts[1].parse::<usize>() {
-                                end = e.min(total.saturating_sub(1));
-                            }
-                        }
-                    }
-                }
-                let slice = &bytes[start..=end];
-                let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"dm-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    slice.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(slice);
-            } else {
-                nf_srv.fetch_add(1, Ordering::Relaxed);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
-                );
-            }
+    let srv = MockHttpServer::start_sync(move |req, _stop| {
+        if let Some(bytes) = files.get(req.path()) {
+            Some(serve_byte_range(
+                bytes,
+                req.header("range"),
+                Some("\"dm-1\""),
+            ))
+        } else {
+            nf_srv.fetch_add(1, Ordering::Relaxed);
+            Some(MockHttpResponse::not_found())
         }
     });
+    let base_url = srv.base_url();
 
     let budget = MemoryBudget::default();
     let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
@@ -1770,8 +1624,421 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
     pending.close();
     pool.shutdown();
     mgr.finish_shutdown();
+    drop(srv);
+}
 
-    let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"))
-        .and_then(|mut s| s.write_all(b"GET /shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-    let _ = srv.join();
+#[test]
+fn layer_summaries_caches_idle_frames_and_invalidates_on_overlay_and_flight_revs() {
+    use crate::layers::OverlayEdit;
+    use veldmap_raster::{LevelPlan, PyramidMeta, ServeMode};
+
+    let dir = TestTempDir::new("summary-cache");
+    let tif_path = dir.path().join("scene.tif");
+    write_tiled_geotiff_cog(&tif_path, 512, 512, [10, 20, 30]).expect("write geotiff");
+
+    let budget = MemoryBudget::default();
+    let shutdown = CancelToken::new();
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: None,
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    mgr.begin_open_file(OpenOverlayRequest {
+        path: &tif_path,
+        fly_to: false,
+        visible: true,
+        opacity: 1.0,
+        crs_override: None,
+        style: None,
+        restore_id: None,
+    })
+    .expect("queue open");
+    let layer_id = match wait_for_io_event(&mut mgr) {
+        OverlayIoEvent::Opened { id, .. } => id,
+        other => panic!("expected Opened event, got {other:?}"),
+    };
+
+    // 1. Idle frames return the exact same Arc allocation.
+    let s1 = mgr.layer_summaries_arc();
+    let s2 = mgr.layer_summaries_arc();
+    assert!(
+        Arc::ptr_eq(&s1, &s2),
+        "idle frames must hit summaries cache"
+    );
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s1[0].in_flight, 0);
+    assert!(!s1[0].pass_active);
+
+    // 2. Overlay mutation bumps `overlay_rev` and invalidates the cache.
+    let edit_mut = mgr.edit_layer(layer_id, OverlayEdit::SetOpacity(0.5));
+    assert!(edit_mut.changed);
+    let s3 = mgr.layer_summaries_arc();
+    assert!(!Arc::ptr_eq(&s2, &s3), "overlay edit must invalidate cache");
+    assert!((s3[0].opacity - 0.5).abs() < 1e-6);
+    let s4 = mgr.layer_summaries_arc();
+    assert!(Arc::ptr_eq(&s3, &s4), "post-edit idle frame must hit cache");
+
+    // 3. Scheduler pointwise flight transitions bump `flight_rev` and invalidate the cache.
+    let stream = mgr.stack.layers()[0]
+        .streams()
+        .next()
+        .expect("active stream");
+    let sk = stream.stream_key();
+    let spec = stream.meta().spec;
+    let pw_meta = PyramidMeta {
+        source: sk.source,
+        spec,
+        levels: vec![LevelPlan {
+            serve: ServeMode::Pointwise,
+            estimated_peak_bytes: 1024,
+            fits: true,
+        }],
+    };
+    let gpu_cache = GpuTileCache::new(budget.gpu_tile_cache_bytes);
+    let t0 = pw_meta.tile_key(0, 0, 0);
+    let (admitted, _) = mgr
+        .runtime
+        .admit_pointwise_rung(&pw_meta, 0, &[t0], &gpu_cache, &pending);
+    assert_eq!(admitted.len(), 1);
+
+    let s5 = mgr.layer_summaries_arc();
+    assert!(
+        !Arc::ptr_eq(&s4, &s5),
+        "admit_pointwise_rung must invalidate summaries cache"
+    );
+    assert_eq!(s5[0].in_flight, 1);
+    let s6 = mgr.layer_summaries_arc();
+    assert!(
+        Arc::ptr_eq(&s5, &s6),
+        "steady in-flight frame must hit summaries cache"
+    );
+
+    assert!(mgr.runtime.on_pointwise_arrived(&t0, admitted[0].job_id));
+    let s7 = mgr.layer_summaries_arc();
+    assert!(
+        !Arc::ptr_eq(&s6, &s7),
+        "on_pointwise_arrived must invalidate summaries cache"
+    );
+    assert_eq!(s7[0].in_flight, 0);
+
+    // 4. Scheduler pass transitions bump `flight_rev` and invalidate the cache.
+    let pass_meta = PyramidMeta {
+        source: sk.source,
+        spec,
+        levels: vec![LevelPlan {
+            serve: ServeMode::Pass { from: 0 },
+            estimated_peak_bytes: 1024,
+            fits: true,
+        }],
+    };
+    let p0 = pass_meta.tile_key(0, 0, 0);
+    let p1 = pass_meta.tile_key(0, 1, 0);
+    let (pass_admitted, active) =
+        mgr.runtime
+            .admit_pass_rung(&pass_meta, 0, 0, &[p0, p1], &gpu_cache, &pending);
+    assert!(active);
+    let pass = pass_admitted.expect("admitted pass");
+
+    let s8 = mgr.layer_summaries_arc();
+    assert!(
+        !Arc::ptr_eq(&s7, &s8),
+        "admit_pass_rung must invalidate summaries cache"
+    );
+    assert!(s8[0].pass_active);
+    assert_eq!(s8[0].in_flight, 2);
+
+    mgr.runtime.on_pass_tile_arrived(sk, pass.pass_id, &p0);
+    let s9 = mgr.layer_summaries_arc();
+    assert!(
+        !Arc::ptr_eq(&s8, &s9),
+        "on_pass_tile_arrived must invalidate summaries cache"
+    );
+    assert!(s9[0].pass_active);
+    assert_eq!(s9[0].in_flight, 1);
+
+    assert!(mgr.runtime.finish_pass(sk, pass.pass_id, true));
+    let s10 = mgr.layer_summaries_arc();
+    assert!(
+        !Arc::ptr_eq(&s9, &s10),
+        "finish_pass must invalidate summaries cache"
+    );
+    assert!(!s10[0].pass_active);
+    assert_eq!(s10[0].in_flight, 0);
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+}
+
+#[test]
+fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_without_idle_churn() {
+    use std::path::PathBuf;
+    use veldmap_core::io::testing::MemoryByteSource;
+    use veldmap_core::tile::{BandKey, SourceFingerprint};
+    use veldmap_net::{NetConfig, NetContext};
+    use veldmap_raster::{
+        RasterSource, TiffSource, frame_from_description, relief_stream_spec_for_band,
+        test_support::build_tiled_f32_epsg4326_point_cog_bytes,
+    };
+
+    use super::super::LayerSummaryKind;
+    use super::super::asset::{GeoBinding, LayerOrigin, RasterAsset};
+    use super::super::dem_mosaic::{
+        DemMosaicGeocellComplete, DemMosaicOpenRequest, GeocellCoord, VisibleGeocellQuery,
+    };
+    use super::super::layer::LayerKind;
+
+    let budget = MemoryBudget::default();
+    let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
+    let shutdown = CancelToken::new();
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: Some(Arc::clone(&net)),
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    let (_layer_id, _) = mgr
+        .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
+        .expect("open dem mosaic");
+
+    // Pre-populate 3 distinct geocells:
+    // - g_fail (10N, 10E) in `failed_geocells`
+    // - g_ocean (20N, 10E) in `negative_ocean_set`
+    // - g_open (60N, 10E) in `open_geocells` (different pixel size due to cos(60°))
+    let g_fail = GeocellCoord::new(10, 10).expect("g_fail");
+    let g_ocean = GeocellCoord::new(20, 10).expect("g_ocean");
+    let g_open = GeocellCoord::new(60, 10).expect("g_open");
+
+    let cog_bytes = build_tiled_f32_epsg4326_point_cog_bytes(60, 10, 17, 64, |_, _| 500.0)
+        .expect("build 60N cog");
+    let byte_src: Arc<dyn veldmap_core::io::ByteSource> =
+        Arc::new(MemoryByteSource::new(cog_bytes.into()));
+    let tiff: Arc<dyn RasterSource> = Arc::new(
+        TiffSource::open(
+            byte_src,
+            SourceFingerprint::from_digest([0x60; 32]),
+            &budget,
+            &shutdown,
+        )
+        .expect("open 60N tiff"),
+    );
+    let desc = tiff.description();
+    let frame_60n = frame_from_description(desc).expect("frame");
+    let spec_60n = relief_stream_spec_for_band(BandKey::Index(0));
+    let meta_60n = tiff.pyramid_meta(spec_60n).expect("meta");
+    let geo_60n = GeoBinding::new(
+        frame_60n,
+        desc.width,
+        desc.height,
+        meta_60n.max_level(),
+        None,
+        1,
+    );
+    let asset_60n = RasterAsset::new(
+        g_open.short_label(),
+        LayerOrigin::Local {
+            path: PathBuf::from("n60e010.tif"),
+        },
+        tiff,
+        geo_60n,
+        meta_60n,
+    );
+
+    if let LayerKind::DemMosaic(dm) = mgr.stack.layers_mut()[0].kind_mut() {
+        let mut seq = 1u64;
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_open]));
+        let loads = dm.take_geocells_to_load(&shutdown, || {
+            let s = seq;
+            seq += 1;
+            s
+        });
+        assert_eq!(loads.len(), 1);
+        assert!(
+            dm.complete_geocell_open(
+                g_open,
+                loads[0].open_seq,
+                DemMosaicGeocellComplete::Opened(Box::new(asset_60n)),
+            )
+            .is_some()
+        );
+
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_ocean]));
+        let loads = dm.take_geocells_to_load(&shutdown, || {
+            let s = seq;
+            seq += 1;
+            s
+        });
+        assert_eq!(loads.len(), 1);
+        assert!(
+            dm.complete_geocell_open(
+                g_ocean,
+                loads[0].open_seq,
+                DemMosaicGeocellComplete::NotFound
+            )
+            .is_some()
+        );
+
+        dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_fail]));
+        let loads = dm.take_geocells_to_load(&shutdown, || {
+            let s = seq;
+            seq += 1;
+            s
+        });
+        assert_eq!(loads.len(), 1);
+        assert!(
+            dm.complete_geocell_open(
+                g_fail,
+                loads[0].open_seq,
+                DemMosaicGeocellComplete::Failed("503 upstream".to_owned()),
+            )
+            .is_some()
+        );
+        // Drain deactivated stream from g_open -> g_fail transition before testing frames.
+        let _ = dm.take_deactivated_streams();
+    } else {
+        panic!("expected DemMosaic layer");
+    }
+
+    let mut gpu_cache = GpuTileCache::new(budget.gpu_tile_cache_bytes);
+    let mut carriers = std::collections::HashSet::new();
+    let run_frame = |mgr: &mut OverlayManager,
+                     gpu_cache: &mut GpuTileCache,
+                     carriers: &mut std::collections::HashSet<veldmap_core::tile::TileKey>,
+                     lat: f64,
+                     lon: f64| {
+        let cam = Camera::at(lat, lon, 5_000.0);
+        let total_w = mgr.total_appetite_weight_bytes().max(1);
+        let _ = mgr.build_and_schedule(&mut OverlayFrameCtx {
+            camera: &cam,
+            width_px: 1024,
+            height_px: 1024,
+            gpu_cache,
+            pending: &pending,
+            total_appetite_weight: total_w,
+            carrier_keys: carriers,
+        });
+    };
+
+    // 1. Frame at [g_fail] (len=1): failed_geocells == 1, last_error is Some.
+    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 10.5, 10.5);
+    let s_fail_1 = mgr.layer_summaries_arc();
+    match &s_fail_1[0].kind {
+        LayerSummaryKind::DemMosaic(dm) => {
+            assert_eq!(dm.visible_geocells, 1);
+            assert_eq!(dm.failed_geocells, 1);
+            assert!(dm.last_error.is_some());
+        }
+        other => panic!("expected DemMosaic summary, got {other:?}"),
+    }
+
+    // 2. Idle frame at [g_fail]: zero false-positive overlay_rev bump & cache hit.
+    let rev_fail = mgr.overlay_rev;
+    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 10.5, 10.5);
+    assert_eq!(
+        mgr.overlay_rev, rev_fail,
+        "idle DemMosaic frame must not bump overlay_rev"
+    );
+    let s_fail_2 = mgr.layer_summaries_arc();
+    assert!(
+        Arc::ptr_eq(&s_fail_1, &s_fail_2),
+        "idle DemMosaic frame must hit layer_summaries_arc cache"
+    );
+
+    // 3. Same-length pan [g_fail] -> [g_ocean] (len=1 -> len=1, zero spawn/deactivated streams):
+    //    `failed_geocells` is pruned and `last_error` clears, so cache MUST invalidate.
+    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 20.5, 10.5);
+    assert!(
+        mgr.overlay_rev > rev_fail,
+        "same-length visible_geocells pan must bump overlay_rev"
+    );
+    let s_ocean_1 = mgr.layer_summaries_arc();
+    assert!(
+        !Arc::ptr_eq(&s_fail_2, &s_ocean_1),
+        "panning from failed geocell to ocean geocell must invalidate layer_summaries_arc"
+    );
+    match &s_ocean_1[0].kind {
+        LayerSummaryKind::DemMosaic(dm) => {
+            assert_eq!(dm.visible_geocells, 1);
+            assert_eq!(dm.failed_geocells, 0);
+            assert!(dm.last_error.is_none());
+        }
+        other => panic!("expected DemMosaic summary, got {other:?}"),
+    }
+    let default_gsd = s_ocean_1[0].source_pixel_size_m;
+
+    // 4. Idle frame at [g_ocean] hits cache without bumping overlay_rev.
+    let rev_ocean = mgr.overlay_rev;
+    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 20.5, 10.5);
+    assert_eq!(mgr.overlay_rev, rev_ocean);
+    let s_ocean_2 = mgr.layer_summaries_arc();
+    assert!(Arc::ptr_eq(&s_ocean_1, &s_ocean_2));
+
+    // 5. Same-length pan [g_ocean] -> [g_open] (len=1 -> len=1, zero spawn/deactivated streams):
+    //    `source_pixel_size_m` and `active_stream_count` change, so overlay_rev MUST bump and
+    //    `layer_summaries_arc()` MUST invalidate.
+    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 60.5, 10.5);
+    assert!(
+        mgr.overlay_rev > rev_ocean,
+        "same-length pan to open geocell must bump overlay_rev"
+    );
+    let s_open_1 = mgr.layer_summaries_arc();
+    assert!(
+        !Arc::ptr_eq(&s_ocean_2, &s_open_1),
+        "panning from ocean geocell to open geocell must invalidate layer_summaries_arc"
+    );
+    assert_ne!(
+        s_open_1[0].source_pixel_size_m, default_gsd,
+        "60N geocell source_pixel_size_m must reflect cos(60°) GSD"
+    );
+
+    // Wait briefly for the 17x17 geocell's single tile decode to finish so `flight_rev` settles,
+    // then verify idle frames at [g_open] preserve overlay_rev and hit `Arc::ptr_eq`.
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.layer_summaries_arc()[0].in_flight > 0 && Instant::now() < settle_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rev_open = mgr.overlay_rev;
+    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 60.5, 10.5);
+    assert_eq!(
+        mgr.overlay_rev, rev_open,
+        "idle DemMosaic frame with open geocell must not bump overlay_rev"
+    );
+    let s_open_idle_1 = mgr.layer_summaries_arc();
+    let s_open_idle_2 = mgr.layer_summaries_arc();
+    assert!(Arc::ptr_eq(&s_open_idle_1, &s_open_idle_2));
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
 }

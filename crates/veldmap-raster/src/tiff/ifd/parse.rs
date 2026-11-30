@@ -9,11 +9,14 @@ use crate::RasterError;
 use crate::pipeline::{PixelLayout, SampleType};
 
 use super::super::tag_ids::{
-    TAG_BITS_PER_SAMPLE, TAG_COLOR_MAP, TAG_COMPRESSION, TAG_EXTRA_SAMPLES, TAG_IMAGE_LENGTH,
-    TAG_IMAGE_WIDTH, TAG_JPEG_TABLES, TAG_PHOTOMETRIC, TAG_PLANAR_CONFIG, TAG_PREDICTOR,
-    TAG_REFERENCE_BLACK_WHITE, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT, TAG_SAMPLES_PER_PIXEL,
-    TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS, TAG_TILE_LENGTH,
-    TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TAG_YCBCR_COEFFICIENTS, TAG_YCBCR_SUBSAMPLING,
+    COMPRESSION_NONE, EXTRA_SAMPLE_ASSOC_ALPHA, EXTRA_SAMPLE_UNASSOC_ALPHA,
+    PHOTOMETRIC_BLACK_IS_ZERO, PLANAR_CHUNKY, PREDICTOR_NONE, SAMPLE_FORMAT_IEEE_FP,
+    SAMPLE_FORMAT_INT, SAMPLE_FORMAT_UINT, TAG_BITS_PER_SAMPLE, TAG_COLOR_MAP, TAG_COMPRESSION,
+    TAG_EXTRA_SAMPLES, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_JPEG_TABLES, TAG_PHOTOMETRIC,
+    TAG_PLANAR_CONFIG, TAG_PREDICTOR, TAG_REFERENCE_BLACK_WHITE, TAG_ROWS_PER_STRIP,
+    TAG_SAMPLE_FORMAT, TAG_SAMPLES_PER_PIXEL, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS,
+    TAG_TILE_BYTE_COUNTS, TAG_TILE_LENGTH, TAG_TILE_OFFSETS, TAG_TILE_WIDTH,
+    TAG_YCBCR_COEFFICIENTS, TAG_YCBCR_SUBSAMPLING,
 };
 use super::super::ycbcr::YCbCrParams;
 use super::budget::{IfdParseBudget, admit_ifd_budget, preflight_and_prefetch_ifd};
@@ -22,15 +25,15 @@ use super::{CachedIfd, Photometric, PlanarConfig, TiffCompression, TiffPredictor
 
 fn resolve_sample_type(sample_format: u16, bits: u8) -> Result<SampleType, RasterError> {
     match (sample_format, bits) {
-        (1, 8) => Ok(SampleType::U8),
-        (2, 8) => Ok(SampleType::I8),
-        (1, 16) => Ok(SampleType::U16),
-        (2, 16) => Ok(SampleType::I16),
-        (1, 32) => Ok(SampleType::U32),
-        (2, 32) => Ok(SampleType::I32),
-        (3, 16) => Ok(SampleType::F16),
-        (3, 32) => Ok(SampleType::F32),
-        (3, 64) => Ok(SampleType::F64),
+        (SAMPLE_FORMAT_UINT, 8) => Ok(SampleType::U8),
+        (SAMPLE_FORMAT_INT, 8) => Ok(SampleType::I8),
+        (SAMPLE_FORMAT_UINT, 16) => Ok(SampleType::U16),
+        (SAMPLE_FORMAT_INT, 16) => Ok(SampleType::I16),
+        (SAMPLE_FORMAT_UINT, 32) => Ok(SampleType::U32),
+        (SAMPLE_FORMAT_INT, 32) => Ok(SampleType::I32),
+        (SAMPLE_FORMAT_IEEE_FP, 16) => Ok(SampleType::F16),
+        (SAMPLE_FORMAT_IEEE_FP, 32) => Ok(SampleType::F32),
+        (SAMPLE_FORMAT_IEEE_FP, 64) => Ok(SampleType::F64),
         _ => Err(RasterError::Decode(format!(
             "unsupported TIFF sample format ({sample_format}, {bits}-bit)"
         ))),
@@ -80,7 +83,7 @@ fn parse_color_map(
 fn find_alpha_channel(extra_samples: &[u16], base_count: usize, spp: usize) -> Option<usize> {
     extra_samples
         .iter()
-        .position(|&v| v == 1 || v == 2)
+        .position(|&v| v == EXTRA_SAMPLE_ASSOC_ALPHA || v == EXTRA_SAMPLE_UNASSOC_ALPHA)
         .map(|idx| base_count + idx)
         .filter(|&ch| ch < spp)
 }
@@ -103,7 +106,11 @@ fn resolve_pixel_layout(
         Photometric::BlackIsZero => {
             if spp == 1 {
                 Ok((PixelLayout::named(1), 1))
-            } else if spp == 2 && extra_samples.first().is_some_and(|&v| v == 1 || v == 2) {
+            } else if spp == 2
+                && extra_samples.first().is_some_and(|&v| {
+                    v == EXTRA_SAMPLE_ASSOC_ALPHA || v == EXTRA_SAMPLE_UNASSOC_ALPHA
+                })
+            {
                 Ok((PixelLayout::named(2), 1))
             } else {
                 let base_count = spp.saturating_sub(extra_samples.len()).max(1);
@@ -137,7 +144,11 @@ fn resolve_pixel_layout(
         Photometric::Palette => {
             if spp == 1 {
                 Ok((PixelLayout::named(1), 1))
-            } else if spp == 2 && extra_samples.first().is_some_and(|&v| v == 1 || v == 2) {
+            } else if spp == 2
+                && extra_samples.first().is_some_and(|&v| {
+                    v == EXTRA_SAMPLE_ASSOC_ALPHA || v == EXTRA_SAMPLE_UNASSOC_ALPHA
+                })
+            {
                 Ok((PixelLayout::named(2), 1))
             } else {
                 Err(RasterError::Decode(format!(
@@ -178,7 +189,10 @@ fn read_sample_type(
     let sample_fmt_vec = dir
         .read_u16_vec_strict(reader, TAG_SAMPLE_FORMAT)?
         .unwrap_or_default();
-    let sample_fmt_code = sample_fmt_vec.first().copied().unwrap_or(1);
+    let sample_fmt_code = sample_fmt_vec
+        .first()
+        .copied()
+        .unwrap_or(SAMPLE_FORMAT_UINT);
     if sample_fmt_vec.iter().any(|&f| f != sample_fmt_code) {
         return Err(RasterError::Decode(format!(
             "heterogeneous per-band SampleFormat {sample_fmt_vec:?} is not supported"
@@ -394,10 +408,14 @@ fn read_ifd_layout_tags(
     dir: &IfdDirectory,
     reader: &SinglePassIfdReader,
 ) -> Result<IfdLayoutTags, RasterError> {
-    let compression_code = dir.read_u16_strict(reader, TAG_COMPRESSION)?.unwrap_or(1);
+    let compression_code = dir
+        .read_u16_strict(reader, TAG_COMPRESSION)?
+        .unwrap_or(COMPRESSION_NONE);
     let compression = TiffCompression::from_code(compression_code)?;
 
-    let photometric_code = dir.read_u16_strict(reader, TAG_PHOTOMETRIC)?.unwrap_or(1);
+    let photometric_code = dir
+        .read_u16_strict(reader, TAG_PHOTOMETRIC)?
+        .unwrap_or(PHOTOMETRIC_BLACK_IS_ZERO);
     let photometric = Photometric::from_code(photometric_code);
 
     let samples_per_pixel = dir
@@ -409,16 +427,10 @@ fn read_ifd_layout_tags(
 
     let sample_type = read_sample_type(dir, reader)?;
 
-    let planar_code = dir.read_u16_strict(reader, TAG_PLANAR_CONFIG)?.unwrap_or(1);
-    let planar = match planar_code {
-        1 => PlanarConfig::Chunky,
-        2 => PlanarConfig::Planar,
-        other => {
-            return Err(RasterError::Decode(format!(
-                "unsupported TIFF PlanarConfiguration {other}"
-            )));
-        }
-    };
+    let planar_code = dir
+        .read_u16_strict(reader, TAG_PLANAR_CONFIG)?
+        .unwrap_or(PLANAR_CHUNKY);
+    let planar = PlanarConfig::from_code(planar_code)?;
 
     validate_codec_and_layout(
         compression,
@@ -428,7 +440,9 @@ fn read_ifd_layout_tags(
         sample_type,
     )?;
 
-    let predictor_code = dir.read_u16_strict(reader, TAG_PREDICTOR)?.unwrap_or(1);
+    let predictor_code = dir
+        .read_u16_strict(reader, TAG_PREDICTOR)?
+        .unwrap_or(PREDICTOR_NONE);
     let predictor = TiffPredictor::from_code(predictor_code, sample_type)?;
 
     let extra_samples = dir

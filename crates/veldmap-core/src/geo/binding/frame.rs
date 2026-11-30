@@ -22,6 +22,32 @@ enum GeographicShift {
     Proj4(Arc<Proj4Projection>),
 }
 
+impl GeographicShift {
+    fn to_wgs84(&self, lat: f64, lon: f64) -> (f64, f64) {
+        match self {
+            Self::Datum(datum) => datum.to_wgs84(lat, lon),
+            Self::Proj4(proj) => proj.geographic_to_wgs84(lat, lon),
+        }
+    }
+
+    fn shift_from_wgs84(&self, lat: f64, lon: f64) -> (f64, f64) {
+        match self {
+            Self::Datum(datum) => datum.shift_from_wgs84(lat, lon),
+            Self::Proj4(proj) => proj.geographic_from_wgs84(lat, lon),
+        }
+    }
+
+    fn same_crs(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Datum(a), Self::Datum(b)) => a.same_datum(b),
+            (Self::Proj4(a), Self::Proj4(b)) => {
+                Arc::ptr_eq(a, b) || a.proj_string() == b.proj_string()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// CRS provenance retained on [`Frame`] for georeferenced GeoTIFF export.
 ///
 /// Explicitly separates standard GeoTIFF-compatible EPSG codes (`<= u16::MAX`)
@@ -137,15 +163,26 @@ enum FrameKind {
         system: Projection,
         affine: [f64; 6],
     },
-    /// Rectangular tie-point lattice (for geographic, quad, or curvilinear
-    /// swaths) with optional horizontal datum conversion to WGS84.
-    Grid {
-        grid: TieGrid,
+    /// Exact geographic affine binding:
+    /// `lon_deg = affine[0]*fx + affine[1]*fy + affine[2]`,
+    /// `lat_deg = affine[3]*fx + affine[4]*fy + affine[5]`,
+    /// with `lat_deg` clamped to `[-90, 90]` and optional horizontal datum
+    /// conversion to WGS84.
+    GeographicAffine {
+        affine: [f64; 6],
         shift: GeographicShift,
         epsg: Option<u16>,
         /// Exact top-left `PixelIsArea` geographic pixel affine when built via
         /// [`Frame::from_crs_pixel_affine`].
         pixel_affine: Option<[f64; 6]>,
+        label: String,
+    },
+    /// Rectangular tie-point lattice (for nonlinear or curvilinear swaths)
+    /// with optional horizontal datum conversion to WGS84.
+    TieGrid {
+        grid: TieGrid,
+        shift: GeographicShift,
+        epsg: Option<u16>,
         label: String,
     },
 }
@@ -169,6 +206,54 @@ fn valid_pixel_affine(pixel_affine: [f64; 6], width: u32, height: u32) -> bool {
 
 fn valid_geodetic_sample((lat, lon): (f64, f64)) -> bool {
     lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat)
+}
+
+fn crs_shift_meta(
+    crs: Option<&CrsSpec>,
+) -> (GeographicShift, Option<u16>, String, Option<DatumWarning>) {
+    match crs {
+        Some(CrsSpec::Geographic {
+            datum,
+            epsg,
+            label,
+            warning,
+        }) => (
+            GeographicShift::Datum(*datum),
+            *epsg,
+            label.clone(),
+            warning.clone(),
+        ),
+        Some(CrsSpec::GeographicProj(proj)) => (
+            GeographicShift::Proj4(Arc::clone(proj)),
+            proj.epsg(),
+            proj.label().to_string(),
+            proj.datum_warning().cloned(),
+        ),
+        None | Some(CrsSpec::Projected(_)) => (
+            GeographicShift::Datum(WGS84_DATUM),
+            Some(4326),
+            "EPSG:4326 (WGS 84)".to_string(),
+            None,
+        ),
+    }
+}
+
+fn geographic_export_crs(shift: &GeographicShift, epsg: Option<u16>, label: &str) -> ExportCrs {
+    let (datum, wkt) = match shift {
+        GeographicShift::Datum(d) => (Some(*d), None),
+        GeographicShift::Proj4(p) => (None, p.wkt().map(str::to_owned)),
+    };
+    match epsg {
+        Some(code) => ExportCrs::GeographicEpsg {
+            code,
+            label: label.to_owned(),
+        },
+        None => ExportCrs::GeographicCustom {
+            datum,
+            label: label.to_owned(),
+            wkt,
+        },
+    }
 }
 
 fn spans_deg_from_probes(probes: &[(f64, f64); 9]) -> (f64, f64) {
@@ -202,11 +287,11 @@ impl Frame {
             frame.cached_ground_spans_m = Some((span_x, span_y));
         }
         let det_ok = match &frame.kind {
-            FrameKind::Projected { affine, .. } => {
+            FrameKind::Projected { affine, .. } | FrameKind::GeographicAffine { affine, .. } => {
                 let det = affine[0] * affine[4] - affine[1] * affine[3];
                 det.is_finite() && det.abs() != 0.0
             }
-            FrameKind::Grid { .. } => true,
+            FrameKind::TieGrid { .. } => true,
         };
         frame.cached_measurable = det_ok && samples_finite && frame.cached_ground_spans_m.is_some();
         frame
@@ -286,91 +371,69 @@ impl Frame {
                 Self::from_pixel_affine(proj.clone(), pixel_affine, width, height)
             }
             CrsSpec::Geographic { .. } | CrsSpec::GeographicProj(_) => {
-                if !valid_pixel_affine(pixel_affine, width, height) {
+                if !valid_pixel_affine(pixel_affine, width, height)
+                    || !TieGrid::validate_geographic_pixel_affine(pixel_affine, width, height)
+                {
                     return None;
                 }
-                let grid = TieGrid::from_geographic_affine(pixel_affine, width, height)?;
-                let mut frame = Self::from_grid_with_crs(grid, Some(crs));
-                if let FrameKind::Grid {
-                    pixel_affine: slot, ..
-                } = &mut frame.kind
-                {
-                    *slot = Some(pixel_affine);
-                }
+                let (shift, epsg, label, datum_warning) = crs_shift_meta(Some(crs));
+                let across = f64::from(width);
+                let down = f64::from(height);
+                let affine = [
+                    pixel_affine[0] * across,
+                    pixel_affine[1] * down,
+                    pixel_affine[2],
+                    pixel_affine[3] * across,
+                    pixel_affine[4] * down,
+                    pixel_affine[5],
+                ];
+                let frame = Self::from_parts(
+                    FrameKind::GeographicAffine {
+                        affine,
+                        shift,
+                        epsg,
+                        pixel_affine: Some(pixel_affine),
+                        label,
+                    },
+                    datum_warning,
+                );
                 frame.measurable().then_some(frame)
             }
         }
     }
 
-    /// Wrap a validated [`TieGrid`] on WGS84 as a georeference [`Frame`].
-    fn from_grid(grid: TieGrid) -> Self {
-        Self::from_parts(
-            FrameKind::Grid {
-                grid,
-                shift: GeographicShift::Datum(WGS84_DATUM),
-                epsg: Some(4326),
-                pixel_affine: None,
-                label: "EPSG:4326 (WGS 84)".to_string(),
-            },
-            None,
-        )
-    }
-
     /// Wrap a validated [`TieGrid`] using the horizontal datum or geographic
     /// CRS described by `crs` (defaulting to WGS84 when `crs` is `None` or
     /// projected).
+    ///
+    /// Planar tie grids (`>= 2 × 2` lattices matching a single non-degenerate
+    /// affine within `1e-6°`) are automatically promoted to
+    /// `FrameKind::GeographicAffine` for `O(1)` evaluation and direct
+    /// [`Self::pixel_affine_to`] composition.
     pub fn from_grid_with_crs(grid: TieGrid, crs: Option<&CrsSpec>) -> Self {
-        match crs {
-            Some(CrsSpec::Geographic {
-                datum,
-                epsg,
-                label,
-                warning,
-            }) => Self::from_grid_with_datum(grid, *datum, *epsg, label.clone())
-                .with_datum_warning(warning.clone()),
-            Some(CrsSpec::GeographicProj(proj)) => {
-                Self::from_grid_with_proj(grid, Arc::clone(proj))
-            }
-            None | Some(CrsSpec::Projected(_)) => Self::from_grid(grid),
+        let (shift, epsg, label, datum_warning) = crs_shift_meta(crs);
+        if let Some(affine) = grid.recover_fraction_affine() {
+            Self::from_parts(
+                FrameKind::GeographicAffine {
+                    affine,
+                    shift,
+                    epsg,
+                    pixel_affine: None,
+                    label,
+                },
+                datum_warning,
+            )
+        } else {
+            Self::from_parts(
+                FrameKind::TieGrid {
+                    grid,
+                    shift,
+                    epsg,
+                    label,
+                },
+                datum_warning,
+            )
         }
-    }
-
-    /// Wrap a validated [`TieGrid`] on a specific horizontal [`Datum`],
-    /// shifting coordinates to/from WGS84 via [`Datum::to_wgs84`] /
-    /// [`Datum::shift_from_wgs84`] (discarding phantom Helmert `Delta h`).
-    fn from_grid_with_datum(
-        grid: TieGrid,
-        datum: Datum,
-        epsg: Option<u16>,
-        label: impl Into<String>,
-    ) -> Self {
-        Self::from_parts(
-            FrameKind::Grid {
-                grid,
-                shift: GeographicShift::Datum(datum),
-                epsg,
-                pixel_affine: None,
-                label: label.into(),
-            },
-            None,
-        )
-    }
-
-    /// Wrap a validated [`TieGrid`] on an arbitrary `proj4rs` geographic CRS.
-    fn from_grid_with_proj(grid: TieGrid, proj: Arc<Proj4Projection>) -> Self {
-        let datum_warning = proj.datum_warning().cloned();
-        let epsg = proj.epsg();
-        let label = proj.label().to_string();
-        Self::from_parts(
-            FrameKind::Grid {
-                grid,
-                shift: GeographicShift::Proj4(proj),
-                epsg,
-                pixel_affine: None,
-                label,
-            },
-            datum_warning,
-        )
     }
 
     /// Extract GeoTIFF-exportable CRS provenance and top-left `PixelIsArea`
@@ -413,39 +476,39 @@ impl Frame {
                 };
                 FrameExportGeoref::Affine { crs, pixel_affine }
             }
-            FrameKind::Grid {
-                grid,
+            FrameKind::GeographicAffine {
+                affine,
                 shift,
                 epsg,
                 pixel_affine,
                 label,
             } => {
-                let recovered =
-                    (*pixel_affine).or_else(|| grid.recover_pixel_affine(width, height));
-                let Some(affine) = recovered else {
+                let w = f64::from(width.max(1));
+                let h = f64::from(height.max(1));
+                let pixel_affine = (*pixel_affine).unwrap_or([
+                    affine[0] / w,
+                    affine[1] / h,
+                    affine[2],
+                    affine[3] / w,
+                    affine[4] / h,
+                    affine[5],
+                ]);
+                let crs = geographic_export_crs(shift, *epsg, label);
+                FrameExportGeoref::Affine { crs, pixel_affine }
+            }
+            FrameKind::TieGrid {
+                grid,
+                shift,
+                epsg,
+                label,
+            } => {
+                let Some(pixel_affine) = grid.recover_pixel_affine(width, height) else {
                     return FrameExportGeoref::DenseTieGrid {
                         label: label.clone(),
                     };
                 };
-                let (datum, wkt) = match shift {
-                    GeographicShift::Datum(d) => (Some(*d), None),
-                    GeographicShift::Proj4(p) => (None, p.wkt().map(str::to_owned)),
-                };
-                let crs = match *epsg {
-                    Some(code) => ExportCrs::GeographicEpsg {
-                        code,
-                        label: label.clone(),
-                    },
-                    None => ExportCrs::GeographicCustom {
-                        datum,
-                        label: label.clone(),
-                        wkt,
-                    },
-                };
-                FrameExportGeoref::Affine {
-                    crs,
-                    pixel_affine: affine,
-                }
+                let crs = geographic_export_crs(shift, *epsg, label);
+                FrameExportGeoref::Affine { crs, pixel_affine }
             }
         }
     }
@@ -468,61 +531,105 @@ impl Frame {
     pub fn crs_label(&self) -> String {
         match &self.kind {
             FrameKind::Projected { system, .. } => system.label(),
-            FrameKind::Grid { label, .. } => label.clone(),
+            FrameKind::GeographicAffine { label, .. } | FrameKind::TieGrid { label, .. } => {
+                label.clone()
+            }
         }
     }
 
     /// Compose a direct fraction-to-fraction affine `[a0, a1, a2, a3, a4, a5]`
     /// mapping `(fx, fy)` in `self` directly into `(tfx, tfy)` in `target`
-    /// when both frames share the same projected CRS ([`Projection::same_crs`])
-    /// and `target`'s affine is invertible.
+    /// when both frames share the same projected or geographic CRS and
+    /// `target`'s affine is invertible.
     ///
-    /// Returns `None` when either frame is a `TieGrid`, their CRSs differ,
-    /// cylindrical frames straddle or sit on different antimeridian wrap
-    /// branches, or `target`'s affine is singular—signaling callers to fall
-    /// back to `self.geodetic(fx, fy)` → `target.fraction_at(lat, lon)`.
+    /// Returns `None` when either frame is a nonlinear `TieGrid`, their CRSs
+    /// differ, cylindrical or geographic frames straddle or sit on different
+    /// antimeridian wrap branches, or `target`'s affine is singular—signaling
+    /// callers to fall back to `self.geodetic(fx, fy)` →
+    /// `target.fraction_at(lat, lon)`.
     pub fn fraction_affine_to(&self, target: &Self) -> Option<[f64; 6]> {
-        let (
-            FrameKind::Projected {
-                system: src_sys,
-                affine: s,
-            },
-            FrameKind::Projected {
-                system: dst_sys,
-                affine: t,
-            },
-        ) = (&self.kind, &target.kind)
-        else {
-            return None;
-        };
-        if !src_sys.same_crs(dst_sys) {
-            return None;
-        }
-        if let Some(period) = src_sys.x_wrap_period_m() {
-            let half = 0.5 * period;
-            let eps = 1e-3;
-            let x_range = |a: &[f64; 6]| -> (f64, f64, f64) {
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                    let x = a[0] * fx + a[1] * fy + a[2];
-                    lo = lo.min(x);
-                    hi = hi.max(x);
+        let (s, t) = match (&self.kind, &target.kind) {
+            (
+                FrameKind::Projected {
+                    system: src_sys,
+                    affine: s,
+                },
+                FrameKind::Projected {
+                    system: dst_sys,
+                    affine: t,
+                },
+            ) => {
+                if !src_sys.same_crs(dst_sys) {
+                    return None;
                 }
-                let cx = a[0] * 0.5 + a[1] * 0.5 + a[2];
-                (lo, hi, cx)
-            };
-            let (s_lo, s_hi, s_cx) = x_range(s);
-            let (t_lo, t_hi, t_cx) = x_range(t);
-            if (s_cx - t_cx).abs() > half
-                || s_lo < -half - eps
-                || s_hi > half + eps
-                || t_lo < -half - eps
-                || t_hi > half + eps
-            {
-                return None;
+                if let Some(period) = src_sys.x_wrap_period_m() {
+                    let half = 0.5 * period;
+                    let eps = 1e-3;
+                    let x_range = |a: &[f64; 6]| -> (f64, f64, f64) {
+                        let mut lo = f64::INFINITY;
+                        let mut hi = f64::NEG_INFINITY;
+                        for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                            let x = a[0] * fx + a[1] * fy + a[2];
+                            lo = lo.min(x);
+                            hi = hi.max(x);
+                        }
+                        let cx = a[0] * 0.5 + a[1] * 0.5 + a[2];
+                        (lo, hi, cx)
+                    };
+                    let (s_lo, s_hi, s_cx) = x_range(s);
+                    let (t_lo, t_hi, t_cx) = x_range(t);
+                    if (s_cx - t_cx).abs() > half
+                        || s_lo < -half - eps
+                        || s_hi > half + eps
+                        || t_lo < -half - eps
+                        || t_hi > half + eps
+                    {
+                        return None;
+                    }
+                }
+                (s, t)
             }
-        }
+            (
+                FrameKind::GeographicAffine {
+                    affine: s,
+                    shift: src_shift,
+                    ..
+                },
+                FrameKind::GeographicAffine {
+                    affine: t,
+                    shift: dst_shift,
+                    ..
+                },
+            ) => {
+                if !src_shift.same_crs(dst_shift) {
+                    return None;
+                }
+                let eps = 1e-6;
+                let lon_range = |a: &[f64; 6]| -> (f64, f64, f64) {
+                    let mut lo = f64::INFINITY;
+                    let mut hi = f64::NEG_INFINITY;
+                    for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                        let lon = a[0] * fx + a[1] * fy + a[2];
+                        lo = lo.min(lon);
+                        hi = hi.max(lon);
+                    }
+                    let cx = a[0] * 0.5 + a[1] * 0.5 + a[2];
+                    (lo, hi, cx)
+                };
+                let (s_lo, s_hi, s_cx) = lon_range(s);
+                let (t_lo, t_hi, t_cx) = lon_range(t);
+                let in_pm180 = |lo: f64, hi: f64| lo >= -180.0 - eps && hi <= 180.0 + eps;
+                let in_0_360 = |lo: f64, hi: f64| lo >= -eps && hi <= 360.0 + eps;
+                let same_branch = (s_cx - t_cx).abs() <= 180.0
+                    && ((in_pm180(s_lo, s_hi) && in_pm180(t_lo, t_hi))
+                        || (in_0_360(s_lo, s_hi) && in_0_360(t_lo, t_hi)));
+                if !same_branch {
+                    return None;
+                }
+                (s, t)
+            }
+            _ => return None,
+        };
         let det = t[0] * t[4] - t[1] * t[3];
         if !det.is_finite() || det.abs() < 1e-18 {
             return None;
@@ -544,7 +651,7 @@ impl Frame {
     /// mapping source pixel coordinates `(sx, sy)` (e.g. pixel center
     /// `(px + 0.5, py + 0.5)`) on a `src_w × src_h` grid directly into target
     /// pixel coordinates `(tx, ty)` on a `dst_w × dst_h` grid when both frames
-    /// share the same projected CRS.
+    /// share the same projected or geographic CRS.
     pub fn pixel_affine_to(
         &self,
         src_w: u32,
@@ -604,7 +711,7 @@ impl Frame {
                 lon: lr.1,
             },
         ];
-        TieGrid::new(&ties).map(Self::from_grid)
+        TieGrid::new(&ties).map(|grid| Self::from_grid_with_crs(grid, None))
     }
 
     /// Evaluate WGS84 `(lat_deg, lon_deg)` at normalized raster fractions
@@ -616,12 +723,14 @@ impl Frame {
                 let y = affine[3] * fx + affine[4] * fy + affine[5];
                 system.to_geodetic(x, y)
             }
-            FrameKind::Grid { grid, shift, .. } => {
+            FrameKind::GeographicAffine { affine, shift, .. } => {
+                let lon = affine[0] * fx + affine[1] * fy + affine[2];
+                let lat = (affine[3] * fx + affine[4] * fy + affine[5]).clamp(-90.0, 90.0);
+                shift.to_wgs84(lat, lon)
+            }
+            FrameKind::TieGrid { grid, shift, .. } => {
                 let (lat, lon) = grid.geodetic(fx, fy);
-                match shift {
-                    GeographicShift::Datum(datum) => datum.to_wgs84(lat, lon),
-                    GeographicShift::Proj4(proj) => proj.geographic_to_wgs84(lat, lon),
-                }
+                shift.to_wgs84(lat, lon)
             }
         }
     }
@@ -658,11 +767,33 @@ impl Frame {
                 }
                 None
             }
-            FrameKind::Grid { grid, shift, .. } => {
-                let (src_lat, src_lon) = match shift {
-                    GeographicShift::Datum(datum) => datum.shift_from_wgs84(lat_deg, lon_deg),
-                    GeographicShift::Proj4(proj) => proj.geographic_from_wgs84(lat_deg, lon_deg),
+            FrameKind::GeographicAffine { affine, shift, .. } => {
+                let (src_lat, src_lon) = shift.shift_from_wgs84(lat_deg, lon_deg);
+                if !(src_lat.is_finite() && src_lon.is_finite()) {
+                    return None;
+                }
+                let det = affine[0] * affine[4] - affine[1] * affine[3];
+                if !det.is_finite() || det.abs() < 1e-18 {
+                    return None;
+                }
+                let center_lon = 0.5 * affine[0] + 0.5 * affine[1] + affine[2];
+                let base_lon = geodesy::unwind(center_lon, src_lon);
+                let try_lon = |lon: f64| {
+                    let dx = lon - affine[2];
+                    let dy = src_lat - affine[5];
+                    let fx = (dx * affine[4] - dy * affine[1]) / det;
+                    let fy = (affine[0] * dy - affine[3] * dx) / det;
+                    ((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)).then_some((fx, fy))
                 };
+                for shift_deg in [0.0, -geodesy::TURN_DEG, geodesy::TURN_DEG] {
+                    if let Some(hit) = try_lon(base_lon + shift_deg) {
+                        return Some(hit);
+                    }
+                }
+                None
+            }
+            FrameKind::TieGrid { grid, shift, .. } => {
+                let (src_lat, src_lon) = shift.shift_from_wgs84(lat_deg, lon_deg);
                 if !(src_lat.is_finite() && src_lon.is_finite()) {
                     return None;
                 }
@@ -675,10 +806,10 @@ impl Frame {
     /// fractions `(fx, fy)` (which may lie outside `[0, 1]^2` for AOI vertices
     /// extending beyond the raster boundary).
     ///
-    /// For projected frames, this uses the exact inverse map projection and
-    /// affine (choosing the nearest antimeridian wrap branch for cylindrical
-    /// projections). For geographic axial tie-grids, this extrapolates linearly
-    /// from corner coordinates when outside `[0, 1]^2`.
+    /// For projected and geographic-affine frames, this uses the exact inverse
+    /// transform (choosing the nearest antimeridian wrap branch). For
+    /// curvilinear tie-grids, this extrapolates linearly from corner
+    /// coordinates when outside `[0, 1]^2`.
     pub fn fraction_at_unclamped(&self, lat_deg: f64, lon_deg: f64) -> Option<(f64, f64)> {
         if !(lat_deg.is_finite() && lon_deg.is_finite()) {
             return None;
@@ -711,11 +842,38 @@ impl Frame {
                 }
                 (best.0.is_finite() && best.1.is_finite()).then_some(best)
             }
-            FrameKind::Grid { grid, shift, .. } => {
-                let (src_lat, src_lon) = match shift {
-                    GeographicShift::Datum(datum) => datum.shift_from_wgs84(lat_deg, lon_deg),
-                    GeographicShift::Proj4(proj) => proj.geographic_from_wgs84(lat_deg, lon_deg),
+            FrameKind::GeographicAffine { affine, shift, .. } => {
+                let (src_lat, src_lon) = shift.shift_from_wgs84(lat_deg, lon_deg);
+                if !(src_lat.is_finite() && src_lon.is_finite()) {
+                    return None;
+                }
+                let det = affine[0] * affine[4] - affine[1] * affine[3];
+                if !det.is_finite() || det.abs() < 1e-18 {
+                    return None;
+                }
+                let center_lon = 0.5 * affine[0] + 0.5 * affine[1] + affine[2];
+                let base_lon = geodesy::unwind(center_lon, src_lon);
+                let eval_lon = |lon: f64| -> (f64, f64) {
+                    let dx = lon - affine[2];
+                    let dy = src_lat - affine[5];
+                    let fx = (dx * affine[4] - dy * affine[1]) / det;
+                    let fy = (affine[0] * dy - affine[3] * dx) / det;
+                    (fx, fy)
                 };
+                let mut best = eval_lon(base_lon);
+                let mut best_dist = (best.0 - 0.5).hypot(best.1 - 0.5);
+                for k in [-1.0, 1.0] {
+                    let cand = eval_lon(base_lon + k * geodesy::TURN_DEG);
+                    let dist = (cand.0 - 0.5).hypot(cand.1 - 0.5);
+                    if dist < best_dist {
+                        best = cand;
+                        best_dist = dist;
+                    }
+                }
+                (best.0.is_finite() && best.1.is_finite()).then_some(best)
+            }
+            FrameKind::TieGrid { grid, shift, .. } => {
+                let (src_lat, src_lon) = shift.shift_from_wgs84(lat_deg, lon_deg);
                 if !(src_lat.is_finite() && src_lon.is_finite()) {
                     return None;
                 }
@@ -761,8 +919,8 @@ impl Frame {
     /// Widest grid row/column ground spans in metres for [`TieGrid`] bindings.
     pub(crate) fn widest_grid_spans_m(&self) -> Option<(f64, f64)> {
         match &self.kind {
-            FrameKind::Grid { grid, .. } => Some(grid.widest_spans_m()),
-            FrameKind::Projected { .. } => None,
+            FrameKind::TieGrid { grid, .. } => Some(grid.widest_spans_m()),
+            FrameKind::Projected { .. } | FrameKind::GeographicAffine { .. } => None,
         }
     }
 
@@ -842,7 +1000,8 @@ impl Frame {
                     }
                 }
             }
-            FrameKind::Grid { grid, .. } => {
+            FrameKind::GeographicAffine { .. } => self.probe_ground_spans_m_and_validity(),
+            FrameKind::TieGrid { grid, .. } => {
                 let (widest_x, widest_y) = grid.widest_spans_m();
                 let ((probed_x, probed_y), samples_finite) =
                     self.probe_ground_spans_m_and_validity();
@@ -861,9 +1020,54 @@ impl Frame {
             FrameKind::Projected { system, affine } => {
                 system.is_cylindrical_axial() && affine[1] == 0.0 && affine[3] == 0.0
             }
-            FrameKind::Grid { grid, shift, .. } => {
+            FrameKind::GeographicAffine { affine, shift, .. } => {
+                matches!(shift, GeographicShift::Datum(d) if d.is_wgs84())
+                    && affine[1] == 0.0
+                    && affine[3] == 0.0
+            }
+            FrameKind::TieGrid { grid, shift, .. } => {
                 matches!(shift, GeographicShift::Datum(d) if d.is_wgs84()) && grid.is_axial()
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_geographic_affine(&self) -> bool {
+        matches!(self.kind, FrameKind::GeographicAffine { .. })
+    }
+
+    /// Analytical 1D derivative parameters
+    /// `(dlon_dx_rad, dlat_dy_base_rad, scale_dlat_by_cos_lat)` for axial
+    /// `GeographicAffine` and `WebMercator` frames (`None` for non-axial
+    /// frames or axial `TieGrid`s).
+    ///
+    /// When `scale_dlat_by_cos_lat` is `true` (`WebMercator`), the latitude
+    /// derivative at `lat_deg` is `dlat_dy_base_rad * lat_deg.to_radians().cos()`.
+    pub(crate) fn axial_1d_deriv_params(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Option<(f64, f64, bool)> {
+        if !self.axial() {
+            return None;
+        }
+        let w = f64::from(width.max(1));
+        let h = f64::from(height.max(1));
+        match &self.kind {
+            FrameKind::GeographicAffine { affine, .. } => Some((
+                (affine[0] / w).to_radians(),
+                (affine[4] / h).to_radians(),
+                false,
+            )),
+            FrameKind::Projected {
+                system: Projection::WebMercator,
+                affine,
+            } => Some((
+                (affine[0] / w) / geodesy::SEMI_MAJOR_M,
+                (affine[4] / h) / geodesy::SEMI_MAJOR_M,
+                true,
+            )),
+            _ => None,
         }
     }
 

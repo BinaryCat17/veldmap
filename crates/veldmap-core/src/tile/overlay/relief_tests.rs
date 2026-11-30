@@ -396,3 +396,184 @@ fn vertical_unit_to_metres_normalizes_feet_and_metric_units_for_slope() {
         "expected ~45 deg slope after ft->m normalization, got {slope}"
     );
 }
+
+#[test]
+fn build_relief_warp_patch_matches_contravariant_tangents_across_frame_kinds_and_poles() {
+    use crate::geo::{Tie, TieGrid};
+
+    let assert_patch_parity = |frame: &Frame,
+                               width: u32,
+                               height: u32,
+                               cell: [f64; 4],
+                               segments: u32,
+                               rel_tol: f64,
+                               label: &str| {
+        let patch = build_relief_warp_patch(frame, width, height, cell, segments);
+        let side = (segments + 1) as usize;
+        assert_eq!(patch.tangent_x.len(), side * side);
+        assert_eq!(patch.tangent_y.len(), side * side);
+        let denom = f64::from(segments);
+        let along = |from: f64, to: f64, step: usize| {
+            if step == 0 {
+                from
+            } else if step + 1 == side {
+                to
+            } else {
+                from + (to - from) * (step as f64 / denom)
+            }
+        };
+        for row in 0..side {
+            let y = along(cell[1], cell[3], row);
+            for col in 0..side {
+                let x = along(cell[0], cell[2], col);
+                let idx = row * side + col;
+                let (exp_x, exp_y) = contravariant_tangents_at(frame, width, height, x, y);
+                let got_x = glam::Vec3::from_array(patch.tangent_x[idx]).as_dvec3();
+                let got_y = glam::Vec3::from_array(patch.tangent_y[idx]).as_dvec3();
+                let tol_x = exp_x.length() * rel_tol + 1e-9;
+                let tol_y = exp_y.length() * rel_tol + 1e-9;
+                assert!(
+                    (got_x - exp_x).length() <= tol_x && (got_y - exp_y).length() <= tol_y,
+                    "{label} mismatch at ({row}, {col}): got=({got_x:?}, {got_y:?}), exp=({exp_x:?}, {exp_y:?})"
+                );
+            }
+        }
+    };
+
+    // 1. COP-DEM EPSG:4326 PixelIsPoint regional patch (analytical GeographicAffine fast path).
+    let crs4326 = CrsSpec::from_epsg(4326).expect("EPSG:4326");
+    let step = 1.0 / 3600.0;
+    let cop_dem = Frame::from_crs_pixel_affine(
+        &crs4326,
+        [step, 0.0, 39.0 - 0.5 * step, 0.0, -step, 48.0 + 0.5 * step],
+        3601,
+        3601,
+    )
+    .expect("COP-DEM frame");
+    assert_patch_parity(
+        &cop_dem,
+        3601,
+        3601,
+        [0.0, 0.0, 512.0, 512.0],
+        16,
+        1e-5,
+        "cop_dem",
+    );
+
+    // 2. Polar & wide-longitude GeographicAffine (>80° & >30° + crossing 89.9° ECEF fallback).
+    let polar_geo = Frame::from_crs_pixel_affine(&crs4326, [40.0, 0.0, 0.0, 0.0, -2.0, 90.0], 8, 8)
+        .expect("polar wide-lon geographic");
+    assert_patch_parity(
+        &polar_geo,
+        8,
+        8,
+        [0.0, 0.0, 8.0, 8.0],
+        8,
+        1e-5,
+        "polar_geo_ecef_fallback",
+    );
+
+    // 3. Axial WebMercator frame (analytical WebMercator fast path).
+    let wm = Projection::WebMercator;
+    let (wx0, wy1) = wm.from_geodetic(52.0, 35.0);
+    let (wx1, wy0) = wm.from_geodetic(50.0, 37.0);
+    let wm_frame = Frame::from_pixel_affine(
+        wm,
+        [(wx1 - wx0) / 512.0, 0.0, wx0, 0.0, (wy0 - wy1) / 512.0, wy1],
+        512,
+        512,
+    )
+    .expect("WebMercator frame");
+    assert_patch_parity(
+        &wm_frame,
+        512,
+        512,
+        [0.0, 0.0, 512.0, 512.0],
+        16,
+        1e-4,
+        "web_mercator",
+    );
+
+    // 4. Non-axial rotated UTM frame (reuses center geodetic, 6 -> 5 calls/vertex).
+    let utm37 = Projection::from_epsg(32637).expect("UTM 37N");
+    let theta = 25.0_f64.to_radians();
+    let gsd = 10.0;
+    let rot_utm = Frame::from_pixel_affine(
+        utm37,
+        [
+            gsd * theta.cos(),
+            -gsd * theta.sin(),
+            500_000.0,
+            gsd * theta.sin(),
+            gsd * theta.cos(),
+            5_500_000.0,
+        ],
+        256,
+        256,
+    )
+    .expect("rotated UTM frame");
+    assert_patch_parity(
+        &rot_utm,
+        256,
+        256,
+        [0.0, 0.0, 256.0, 256.0],
+        16,
+        1e-5,
+        "rotated_utm",
+    );
+
+    // 5. Axial nonlinear TieGrid (O(side) 1D stencil path) and non-axial nonlinear TieGrid.
+    let mut axial_ties = Vec::new();
+    for (iy, lat) in [50.0, 48.0, 45.0].iter().enumerate() {
+        let fy = iy as f64 * 0.5;
+        for (ix, lon) in [10.0, 12.0, 15.0].iter().enumerate() {
+            let fx = ix as f64 * 0.5;
+            axial_ties.push(Tie {
+                fx,
+                fy,
+                lat: *lat,
+                lon: *lon,
+            });
+        }
+    }
+    let axial_tie_frame = Frame::from_grid_with_crs(
+        TieGrid::new(&axial_ties).expect("axial nonlinear grid"),
+        Some(&crs4326),
+    );
+    assert!(axial_tie_frame.axial());
+    assert_patch_parity(
+        &axial_tie_frame,
+        256,
+        256,
+        [0.0, 0.0, 256.0, 256.0],
+        8,
+        1e-5,
+        "axial_tie_grid",
+    );
+
+    let mut curved_ties = Vec::new();
+    for fy in [0.0, 0.5, 1.0] {
+        for fx in [0.0, 0.5, 1.0] {
+            curved_ties.push(Tie {
+                fx,
+                fy,
+                lat: 45.0 - 4.0 * fy + 0.3 * fx * fx,
+                lon: 12.0 + 4.0 * fx + 0.25 * fy * fy,
+            });
+        }
+    }
+    let curved_frame = Frame::from_grid_with_crs(
+        TieGrid::new(&curved_ties).expect("non-axial curved grid"),
+        Some(&crs4326),
+    );
+    assert!(!curved_frame.axial());
+    assert_patch_parity(
+        &curved_frame,
+        256,
+        256,
+        [0.0, 0.0, 256.0, 256.0],
+        8,
+        1e-5,
+        "non_axial_tie_grid",
+    );
+}

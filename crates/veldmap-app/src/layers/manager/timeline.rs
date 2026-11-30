@@ -119,6 +119,7 @@ impl OverlayManager {
             }
         });
         if changed {
+            self.bump_overlay_rev();
             self.click_inspect.clear();
             self.sync_timeline_epochs(id);
             self.request_band_stats_if_needed(id);
@@ -139,6 +140,7 @@ impl OverlayManager {
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
                 layer.cancel_async_loading();
+                self.bump_overlay_rev();
                 return;
             }
             if let LayerKind::Timeline(tl) = layer.kind_mut() {
@@ -148,6 +150,10 @@ impl OverlayManager {
                 cancelled_streams = cancelled;
                 to_spawn = pending;
             }
+        }
+
+        if !to_spawn.is_empty() || !cancelled_streams.is_empty() {
+            self.bump_overlay_rev();
         }
 
         for sk in cancelled_streams {
@@ -164,8 +170,9 @@ impl OverlayManager {
                 load,
             ) && let Some(layer) = self.stack.get_mut(id)
                 && let LayerKind::Timeline(tl) = layer.kind_mut()
+                && tl.mark_epoch_failed(epoch_idx, open_seq, err)
             {
-                let _ = tl.mark_epoch_failed(epoch_idx, open_seq, err);
+                self.bump_overlay_rev();
             }
         }
     }
@@ -283,6 +290,7 @@ impl OverlayManager {
             return;
         };
 
+        self.bump_overlay_rev();
         mutation.changed = true;
         mutation.topology_changed = true;
         for sk in completed.evicted_streams {

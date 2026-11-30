@@ -27,6 +27,7 @@ use super::super::band_math::{
 };
 use super::super::eval::{
     EvalPixelOutcome, SclMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
+    gather_3x3_window,
 };
 use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
@@ -549,7 +550,7 @@ pub(super) fn sample_local_terrain_3x3(
         Err(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
     };
     let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
-    let mut window = [[None; 3]; 3];
+    let mut chunks = Vec::with_capacity(plans.len());
     for plan in plans {
         if cancel.is_cancelled() {
             return ProbeStep::Cancelled;
@@ -567,22 +568,11 @@ pub(super) fn sample_local_terrain_3x3(
         if !matches!(chunk.values, RegionChunkValues::ScalarF64(_)) {
             return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
         }
-        for dy in -1_i32..=1 {
-            let ny_i = py as i64 + i64::from(dy);
-            if ny_i < 0 || ny_i >= i64::from(height) {
-                continue;
-            }
-            for dx in -1_i32..=1 {
-                let nx_i = px as i64 + i64::from(dx);
-                if nx_i < 0 || nx_i >= i64::from(width) {
-                    continue;
-                }
-                if let Some(v) = chunk.sample_f64(nx_i as u32, ny_i as u32) {
-                    window[(dy + 1) as usize][(dx + 1) as usize] = Some(v);
-                }
-            }
-        }
+        chunks.push(chunk);
     }
+    let window = gather_3x3_window(px, py, width, height, |nx, ny| {
+        chunks.iter().find_map(|c| c.sample_f64(nx, ny))
+    });
     if window[1][1].is_none() {
         ProbeStep::Ok(TerrainWindowOutcome::Nodata)
     } else {

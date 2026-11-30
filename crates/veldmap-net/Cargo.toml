@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-test-support = []
+test-support = ["tokio/io-util", "tokio/net"]
 
 [dependencies]
 blake3.workspace = true

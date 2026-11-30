@@ -2,9 +2,10 @@
 //
 // Reads ONLY `scratch[0..N]` (up to 3 `R32Float` bands) plus optional `R8Uint`
 // `SCL` mask from a non-overlapping read-only bind group `@group(0)` and writes
-// the reduced scalar value (or quiet-NaN when masked, uncovered, or singular)
-// into `scratch[N]` (`R32Float`, `blend: None`) with zero read/write texture
-// hazards under `wgpu` and `downlevel_defaults()`.
+// the reduced scalar value into `scratch[N]` (`R32Float`, `blend: None`,
+// `LoadOp::Load` over a quiet-NaN-cleared target), executing `discard;` when
+// masked, uncovered, or singular so earlier scenes' valid pixels are preserved
+// with zero read/write texture hazards under `wgpu` and `downlevel_defaults()`.
 
 struct BandMathReduceUniform {
     /// 0 = (A-B)/(A+B), 1 = A-B, 2 = A/B, 4 = single-band passthrough (A).
@@ -23,16 +24,15 @@ struct BandMathReduceUniform {
 
 @fragment
 fn fs_reduce(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
-    let qnan = bitcast<f32>(params.nan_bits);
     let px = vec2<i32>(i32(frag_pos.x), i32(frag_pos.y));
 
     if is_scl_masked(mask_tex, px, params.scl_mask_enabled, params.scl_mask_bits) {
-        return qnan;
+        discard;
     }
 
     let res = eval_band_scalar(params.mode, band0_tex, band1_tex, px);
     if !res.valid {
-        return qnan;
+        discard;
     }
     return res.value;
 }

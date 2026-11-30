@@ -12,15 +12,14 @@ use veldmap_core::tile::PixelFormat;
 use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::super::palette_cache::PaletteCache;
-use super::super::scissor::compute_patch_sets_scissor_rect;
 use super::super::snapshot::DrawDemMosaicLayer;
 use super::super::uniforms::{CompositeShaderMode, DynamicUniformArena, UniformSlot};
 use super::band_math::{CompositeUniformSpec, push_composite_uniform};
 use super::direct::{PreparedReliefParams, push_relief_patch_uniforms};
 use super::mesh::OverlayMeshPool;
 use super::scratch_epoch::{
-    BandMathPassCtx, BandMathUniformCtx, apply_swipe_scissor, begin_color_only_pass,
-    color_clear_attachment, record_scratch_single_patches,
+    BandMathPassCtx, BandMathUniformCtx, begin_color_only_pass, color_clear_attachment,
+    record_scratch_single_patches,
 };
 
 /// Prepared per-geocell dynamic uniform offsets and swipe-intersected scissor
@@ -41,17 +40,8 @@ pub(super) fn push_dem_mosaic_uniforms(
 ) -> PreparedDemMosaic {
     let multiply_blend = dm.relief.mode == ReliefMode::Hillshade
         && dm.relief.blend_mode == ReliefBlendMode::Multiply;
-    let projected = (opacity > 0.001 && dm.has_patches())
-        .then(|| {
-            compute_patch_sets_scissor_rect(
-                &ctx.snapshot.camera,
-                ctx.width,
-                ctx.height,
-                dm.warp_patch_sets(),
-            )
-        })
-        .flatten();
-    let Some(scissor) = apply_swipe_scissor(projected, ctx.swipe, layer_id, ctx.width, ctx.height)
+    let Some(scissor) =
+        ctx.resolve_scissor(layer_id, opacity, dm.has_patches(), dm.warp_patch_sets())
     else {
         return PreparedDemMosaic {
             scissor: None,

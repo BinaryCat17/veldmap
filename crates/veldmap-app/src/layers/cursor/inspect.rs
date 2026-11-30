@@ -7,19 +7,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use veldmap_core::geo::GeoPoint;
+use veldmap_core::io::IoError;
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, RASTER_TILE_SIZE};
 use veldmap_net::StacItemFlightCache;
 use veldmap_raster::{
     BandSample, ChunkCachePolicy, DecodeContext, DecodeJob, DecodeJobKey, PixelRect, PrefetchPlan,
-    RegionChunkValues,
+    RegionChunk, RegionChunkValues,
 };
 
 use super::super::LayerId;
 use super::super::eval::{
-    frame_pixel_at, open_dem_mosaic_geocell_url, refresh_remote_cog_blocking,
+    EvalRemoteError, RemoteRetryFailure, frame_pixel_at, gather_3x3_window,
+    open_dem_mosaic_geocell_url, refresh_remote_cog_blocking, with_remote_retry,
 };
-use super::super::prefetch::RemotePin;
 use super::super::runtime::OverlayRuntime;
 use super::super::stack::LayerStack;
 use super::resolve::resolve_all_layer_probes;
@@ -90,47 +91,6 @@ struct InspectRefreshEnv {
     flight_cache: StacItemFlightCache,
 }
 
-enum PrefetchOutcome {
-    Pinned(Option<RemotePin>),
-    RefreshedRetry,
-    Cancelled,
-    Unavailable,
-}
-
-/// Coalesce `plan` with `gap = 0` (avoiding budget inflation across gaps) and
-/// pin up to `safe_batch_cap_bytes()` on `veldmap-remote-io`, handling
-/// single-attempt STAC `401`/`403` refresh.
-fn prefetch_plan_with_retry(
-    rt: &OverlayRuntime,
-    env: &InspectRefreshEnv,
-    input: &mut ProbeBandInput,
-    plan: PrefetchPlan,
-    refreshed_once: &mut bool,
-    cancel: &CancelToken,
-) -> PrefetchOutcome {
-    let (Some(prefetcher), Some(net)) = (input.prefetcher.as_ref(), rt.net()) else {
-        return PrefetchOutcome::Pinned(None);
-    };
-    let safe_cap = prefetcher.safe_batch_cap_bytes();
-    match prefetcher.prefetch_blocking(&net, plan, 0, Some(safe_cap), cancel) {
-        Ok(pin) => PrefetchOutcome::Pinned(pin),
-        Err(err) if err.is_cancelled() => PrefetchOutcome::Cancelled,
-        Err(err)
-            if matches!(err.http_status(), Some(401 | 403))
-                && !*refreshed_once
-                && input.refresh_remote.is_some() =>
-        {
-            *refreshed_once = true;
-            if try_refresh_inspect_band(rt, env, input, cancel) {
-                PrefetchOutcome::RefreshedRetry
-            } else {
-                PrefetchOutcome::Unavailable
-            }
-        }
-        Err(_) => PrefetchOutcome::Unavailable,
-    }
-}
-
 /// Probe one pixel of `input` on click:
 /// - Local rasters use `RasterSource::sample_band` (native-`f64` for
 ///   `U32`/`I32`/`F64` scientific bands).
@@ -192,81 +152,69 @@ fn probe_remote_region_single_pixel(
     }
 
     let mut refreshed_once = false;
-    loop {
-        if ctx.cancel.is_cancelled() {
-            return ProbeStep::Cancelled;
-        }
-        let plans = match input
-            .source
-            .plan_region_chunks(input.spec, PixelRect::new(px, py, 1, 1))
-        {
-            Ok(p) => p,
-            Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-            Err(_) => return ProbeStep::Ok(BandSample::Unavailable),
-        };
-        let Some(plan) = plans.first() else {
-            return ProbeStep::Ok(BandSample::Nodata);
-        };
+    let res = with_remote_retry(
+        input,
+        ctx.cancel,
+        |i| i.refresh_remote.is_some(),
+        &mut refreshed_once,
+        |i| -> Result<Option<RegionChunk>, EvalRemoteError> {
+            let plans = i
+                .source
+                .plan_region_chunks(i.spec, PixelRect::new(px, py, 1, 1))?;
+            let Some(plan) = plans.first() else {
+                return Ok(None);
+            };
+            let pin = if let (Some(prefetcher), Some(net)) = (i.prefetcher.as_ref(), rt.net()) {
+                let safe_cap = prefetcher.safe_batch_cap_bytes();
+                prefetcher.prefetch_blocking(
+                    &net,
+                    plan.prefetch.clone(),
+                    0,
+                    Some(safe_cap),
+                    ctx.cancel,
+                )?
+            } else {
+                None
+            };
+            let read_res = i.source.read_region_chunk(
+                i.spec,
+                plan.chunk_index,
+                ChunkCachePolicy::ReadWrite,
+                ctx,
+            );
+            drop(pin);
+            Ok(Some(read_res?))
+        },
+        |i| try_refresh_inspect_band(rt, env, i, ctx.cancel),
+    );
 
-        let pin = match prefetch_plan_with_retry(
-            rt,
-            env,
-            input,
-            plan.prefetch.clone(),
-            &mut refreshed_once,
-            ctx.cancel,
-        ) {
-            PrefetchOutcome::Pinned(pin) => pin,
-            PrefetchOutcome::RefreshedRetry => continue,
-            PrefetchOutcome::Cancelled => return ProbeStep::Cancelled,
-            PrefetchOutcome::Unavailable => return ProbeStep::Ok(BandSample::Unavailable),
-        };
-
-        let read_res = input.source.read_region_chunk(
-            input.spec,
-            plan.chunk_index,
-            ChunkCachePolicy::ReadWrite,
-            ctx,
-        );
-        drop(pin);
-
-        match read_res {
-            Ok(chunk) => match &chunk.values {
-                RegionChunkValues::ScalarF64(_) => {
-                    let Some(physical) = chunk.sample_f64(px, py) else {
-                        return ProbeStep::Ok(BandSample::Nodata);
-                    };
-                    let (scale, offset) = input.scale_offset;
-                    let raw = if scale.abs() > 1e-18 {
-                        (physical - offset) / scale
-                    } else {
-                        physical
-                    };
-                    return ProbeStep::Ok(BandSample::Scalar { raw, physical });
-                }
-                RegionChunkValues::CategoricalU16 { nodata, .. } => {
-                    if let Some(cls) = chunk.sample_u16_raw(px, py)
-                        && *nodata != Some(u32::from(cls))
-                    {
-                        return ProbeStep::Ok(BandSample::Categorical(cls));
-                    }
+    match res {
+        Ok(Some(chunk)) => match &chunk.values {
+            RegionChunkValues::ScalarF64(_) => {
+                let Some(physical) = chunk.sample_f64(px, py) else {
                     return ProbeStep::Ok(BandSample::Nodata);
-                }
-            },
-            Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-            Err(err)
-                if matches!(err.http_status(), Some(401 | 403))
-                    && !refreshed_once
-                    && input.refresh_remote.is_some() =>
-            {
-                refreshed_once = true;
-                if try_refresh_inspect_band(rt, env, input, ctx.cancel) {
-                    continue;
-                }
-                return ProbeStep::Ok(BandSample::Unavailable);
+                };
+                let (scale, offset) = input.scale_offset;
+                let raw = if scale.abs() > 1e-18 {
+                    (physical - offset) / scale
+                } else {
+                    physical
+                };
+                ProbeStep::Ok(BandSample::Scalar { raw, physical })
             }
-            Err(_) => return ProbeStep::Ok(BandSample::Unavailable),
-        }
+            RegionChunkValues::CategoricalU16 { nodata, .. } => {
+                if let Some(cls) = chunk.sample_u16_raw(px, py)
+                    && *nodata != Some(u32::from(cls))
+                {
+                    ProbeStep::Ok(BandSample::Categorical(cls))
+                } else {
+                    ProbeStep::Ok(BandSample::Nodata)
+                }
+            }
+        },
+        Ok(None) => ProbeStep::Ok(BandSample::Nodata),
+        Err(RemoteRetryFailure::Cancelled) => ProbeStep::Cancelled,
+        Err(RemoteRetryFailure::Failed(_)) => ProbeStep::Ok(BandSample::Unavailable),
     }
 }
 
@@ -329,104 +277,82 @@ impl ClickInspectSampler<'_> {
             .rt
             .decode_context_with_nodata(self.cancel, input.nodata_override);
 
+        enum TerrainChunksOutcome {
+            Nodata,
+            Unavailable,
+            Chunks(Vec<RegionChunk>),
+        }
+
         let mut refreshed_once = false;
-        'retry: loop {
-            if self.cancel.is_cancelled() {
-                return ProbeStep::Cancelled;
-            }
-            let plans = match input.source.plan_region_chunks(input.spec, rect) {
-                Ok(p) => p,
-                Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-                Err(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
-            };
-            if plans.is_empty() {
-                return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
-            }
-
-            let mut combined_plan = PrefetchPlan::None;
-            for p in &plans {
-                combined_plan.extend(p.prefetch.clone());
-            }
-            let pin = match prefetch_plan_with_retry(
-                self.rt,
-                self.env,
-                input,
-                combined_plan,
-                &mut refreshed_once,
-                self.cancel,
-            ) {
-                PrefetchOutcome::Pinned(pin) => pin,
-                PrefetchOutcome::RefreshedRetry => continue 'retry,
-                PrefetchOutcome::Cancelled => return ProbeStep::Cancelled,
-                PrefetchOutcome::Unavailable => {
-                    return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+        let res = with_remote_retry(
+            input,
+            self.cancel,
+            |i| i.refresh_remote.is_some(),
+            &mut refreshed_once,
+            |i| -> Result<TerrainChunksOutcome, EvalRemoteError> {
+                let plans = i.source.plan_region_chunks(i.spec, rect)?;
+                if plans.is_empty() {
+                    return Ok(TerrainChunksOutcome::Nodata);
                 }
-            };
-
-            let mut window = [[None; 3]; 3];
-            for plan in &plans {
-                if self.cancel.is_cancelled() {
-                    drop(pin);
-                    return ProbeStep::Cancelled;
+                let mut combined_plan = PrefetchPlan::None;
+                for p in &plans {
+                    combined_plan.extend(p.prefetch.clone());
                 }
-                let chunk = match input.source.read_region_chunk(
-                    input.spec,
-                    plan.chunk_index,
-                    ChunkCachePolicy::ReadWrite,
-                    &ctx,
-                ) {
-                    Ok(c) => c,
-                    Err(err) if err.is_cancelled() => {
+                let pin =
+                    if let (Some(prefetcher), Some(net)) = (i.prefetcher.as_ref(), self.rt.net()) {
+                        let safe_cap = prefetcher.safe_batch_cap_bytes();
+                        prefetcher.prefetch_blocking(
+                            &net,
+                            combined_plan,
+                            0,
+                            Some(safe_cap),
+                            self.cancel,
+                        )?
+                    } else {
+                        None
+                    };
+                let mut chunks = Vec::with_capacity(plans.len());
+                for plan in &plans {
+                    if self.cancel.is_cancelled() {
                         drop(pin);
-                        return ProbeStep::Cancelled;
+                        return Err(EvalRemoteError::Io(IoError::Cancelled));
                     }
-                    Err(err)
-                        if matches!(err.http_status(), Some(401 | 403))
-                            && !refreshed_once
-                            && input.refresh_remote.is_some() =>
-                    {
+                    let chunk = i.source.read_region_chunk(
+                        i.spec,
+                        plan.chunk_index,
+                        ChunkCachePolicy::ReadWrite,
+                        &ctx,
+                    )?;
+                    if !matches!(chunk.values, RegionChunkValues::ScalarF64(_)) {
                         drop(pin);
-                        refreshed_once = true;
-                        if try_refresh_inspect_band(self.rt, self.env, input, self.cancel) {
-                            continue 'retry;
-                        }
-                        return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+                        return Ok(TerrainChunksOutcome::Unavailable);
                     }
-                    Err(_) => {
-                        drop(pin);
-                        return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
-                    }
-                };
-                if !matches!(chunk.values, RegionChunkValues::ScalarF64(_)) {
-                    drop(pin);
-                    return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+                    chunks.push(chunk);
                 }
-                for dy in -1_i32..=1 {
-                    let ny_i = py as i64 + i64::from(dy);
-                    if ny_i < 0 || ny_i >= i64::from(height) {
-                        continue;
-                    }
-                    for dx in -1_i32..=1 {
-                        let nx_i = px as i64 + i64::from(dx);
-                        if nx_i < 0 || nx_i >= i64::from(width) {
-                            continue;
-                        }
-                        if let Some(v) = chunk.sample_f64(nx_i as u32, ny_i as u32) {
-                            window[(dy + 1) as usize][(dx + 1) as usize] = Some(v);
-                        }
-                    }
-                }
-            }
-            drop(pin);
+                drop(pin);
+                Ok(TerrainChunksOutcome::Chunks(chunks))
+            },
+            |i| try_refresh_inspect_band(self.rt, self.env, i, self.cancel),
+        );
 
-            return if window[1][1].is_none() {
-                ProbeStep::Ok(TerrainWindowOutcome::Nodata)
-            } else {
-                ProbeStep::Ok(TerrainWindowOutcome::Window {
-                    window,
-                    has_unavailable: false,
-                })
-            };
+        let chunks = match res {
+            Ok(TerrainChunksOutcome::Chunks(chunks)) => chunks,
+            Ok(TerrainChunksOutcome::Nodata) => return ProbeStep::Ok(TerrainWindowOutcome::Nodata),
+            Ok(TerrainChunksOutcome::Unavailable) | Err(RemoteRetryFailure::Failed(_)) => {
+                return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+            }
+            Err(RemoteRetryFailure::Cancelled) => return ProbeStep::Cancelled,
+        };
+        let window = gather_3x3_window(px, py, width, height, |nx, ny| {
+            chunks.iter().find_map(|c| c.sample_f64(nx, ny))
+        });
+        if window[1][1].is_none() {
+            ProbeStep::Ok(TerrainWindowOutcome::Nodata)
+        } else {
+            ProbeStep::Ok(TerrainWindowOutcome::Window {
+                window,
+                has_unavailable: false,
+            })
         }
     }
 }
@@ -539,68 +465,51 @@ fn probe_remote_display_single_pixel(
     let ly = (py % RASTER_TILE_SIZE) as usize;
 
     let mut refreshed_once = false;
-    loop {
-        if ctx.cancel.is_cancelled() {
-            return ProbeStep::Cancelled;
-        }
-        let mut plan =
-            match input
+    let res = with_remote_retry(
+        input,
+        ctx.cancel,
+        |i| i.refresh_remote.is_some(),
+        &mut refreshed_once,
+        |i| -> Result<_, EvalRemoteError> {
+            let mut plan = i
                 .source
-                .plan_pointwise_prefetch(input.spec, 0, &[(tx, ty)], &rt.budget)
+                .plan_pointwise_prefetch(i.spec, 0, &[(tx, ty)], &rt.budget)?;
+            if i.source.needs_display_stretch(i.nodata_override)
+                && let Ok(stretch_plan) = i.source.plan_stretch_prefetch(i.nodata_override)
             {
-                Ok(p) => p,
-                Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-                Err(_) => return ProbeStep::Ok(BandSample::Unavailable),
-            };
-        if input.source.needs_display_stretch(input.nodata_override)
-            && let Ok(stretch_plan) = input.source.plan_stretch_prefetch(input.nodata_override)
-        {
-            plan.extend(stretch_plan);
-        }
-
-        let pin =
-            match prefetch_plan_with_retry(rt, env, input, plan, &mut refreshed_once, ctx.cancel) {
-                PrefetchOutcome::Pinned(pin) => pin,
-                PrefetchOutcome::RefreshedRetry => continue,
-                PrefetchOutcome::Cancelled => return ProbeStep::Cancelled,
-                PrefetchOutcome::Unavailable => return ProbeStep::Ok(BandSample::Unavailable),
-            };
-
-        let tile_res = input
-            .source
-            .decode_pointwise_tile(input.spec, 0, tx, ty, ctx);
-        drop(pin);
-
-        match tile_res {
-            Ok(tile) => {
-                if lx >= tile.valid_w() as usize || ly >= tile.valid_h() as usize {
-                    return ProbeStep::Ok(BandSample::Unavailable);
-                }
-                let off = (ly * tile.width() as usize + lx) * 4;
-                let Some(px_bytes) = tile.data().get(off..off + 4) else {
-                    return ProbeStep::Ok(BandSample::Unavailable);
-                };
-                let rgba = [px_bytes[0], px_bytes[1], px_bytes[2], px_bytes[3]];
-                return ProbeStep::Ok(if rgba[3] > 0 {
-                    BandSample::Rgba(rgba)
-                } else {
-                    BandSample::Nodata
-                });
+                plan.extend(stretch_plan);
             }
-            Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
-            Err(err)
-                if matches!(err.http_status(), Some(401 | 403))
-                    && !refreshed_once
-                    && input.refresh_remote.is_some() =>
-            {
-                refreshed_once = true;
-                if try_refresh_inspect_band(rt, env, input, ctx.cancel) {
-                    continue;
-                }
+            let pin = if let (Some(prefetcher), Some(net)) = (i.prefetcher.as_ref(), rt.net()) {
+                let safe_cap = prefetcher.safe_batch_cap_bytes();
+                prefetcher.prefetch_blocking(&net, plan, 0, Some(safe_cap), ctx.cancel)?
+            } else {
+                None
+            };
+            let tile_res = i.source.decode_pointwise_tile(i.spec, 0, tx, ty, ctx);
+            drop(pin);
+            Ok(tile_res?)
+        },
+        |i| try_refresh_inspect_band(rt, env, i, ctx.cancel),
+    );
+
+    match res {
+        Ok(tile) => {
+            if lx >= tile.valid_w() as usize || ly >= tile.valid_h() as usize {
                 return ProbeStep::Ok(BandSample::Unavailable);
             }
-            Err(_) => return ProbeStep::Ok(BandSample::Unavailable),
+            let off = (ly * tile.width() as usize + lx) * 4;
+            let Some(px_bytes) = tile.data().get(off..off + 4) else {
+                return ProbeStep::Ok(BandSample::Unavailable);
+            };
+            let rgba = [px_bytes[0], px_bytes[1], px_bytes[2], px_bytes[3]];
+            ProbeStep::Ok(if rgba[3] > 0 {
+                BandSample::Rgba(rgba)
+            } else {
+                BandSample::Nodata
+            })
         }
+        Err(RemoteRetryFailure::Cancelled) => ProbeStep::Cancelled,
+        Err(RemoteRetryFailure::Failed(_)) => ProbeStep::Ok(BandSample::Unavailable),
     }
 }
 
@@ -609,18 +518,16 @@ fn try_refresh_inspect_band(
     env: &InspectRefreshEnv,
     input: &mut ProbeBandInput,
     cancel: &CancelToken,
-) -> bool {
-    let Some(remote) = input.refresh_remote.as_ref() else {
-        return false;
-    };
-    let Ok((prefetcher, source, _frame)) =
-        refresh_remote_cog_blocking(rt, env.workspace_epoch, &env.flight_cache, remote, cancel)
-    else {
-        return false;
-    };
+) -> Result<(), String> {
+    let remote = input
+        .refresh_remote
+        .as_ref()
+        .ok_or_else(|| "remote asset has no STAC refresh metadata".to_owned())?;
+    let (prefetcher, source, _frame) =
+        refresh_remote_cog_blocking(rt, env.workspace_epoch, &env.flight_cache, remote, cancel)?;
     input.source = source;
     input.prefetcher = Some(prefetcher);
-    true
+    Ok(())
 }
 
 /// Coordinates on-click multi-layer raster stack probes across local and remote

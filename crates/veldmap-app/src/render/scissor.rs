@@ -5,7 +5,9 @@
 use veldmap_core::geo::{Camera, Frame, WGS84};
 use veldmap_core::glam::{DVec3, DVec4};
 
-use super::snapshot::{DrawBandMathLayer, WarpPatchSetRef};
+#[cfg(any(test, feature = "test-support"))]
+use super::snapshot::DrawBandMathLayer;
+use super::snapshot::WarpPatchSetRef;
 
 /// Compute a conservative clamped screen-space scissor rectangle `[x, y, w, h]`
 /// enclosing all visible patches across `patch_sets`, falling back to full
@@ -125,6 +127,7 @@ pub(super) fn compute_patch_sets_scissor_rect<'a>(
 
 /// Compute a conservative clamped screen-space scissor rectangle `[x, y, w, h]`
 /// enclosing all visible patches of `bm`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn compute_band_math_scissor_rect(
     camera: &Camera,
     width: u32,
@@ -132,4 +135,33 @@ pub fn compute_band_math_scissor_rect(
     bm: &DrawBandMathLayer,
 ) -> Option<[u32; 4]> {
     compute_patch_sets_scissor_rect(camera, width, height, bm.active_warp_patch_sets(false))
+}
+
+/// Resolve the final swipe-intersected screen-space scissor rectangle for any
+/// scratch-backed overlay layer, returning `None` if `opacity <= 0.001`,
+/// `!ready`, projected bounds are empty, or the swipe curtain excludes it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scissor prelude shared across all scratch-backed overlay layers"
+)]
+pub(super) fn resolve_overlay_scissor<'a>(
+    camera: &Camera,
+    width: u32,
+    height: u32,
+    swipe: Option<super::swipe::ResolvedSwipe>,
+    layer_id: u64,
+    opacity: f32,
+    ready: bool,
+    patch_sets: impl IntoIterator<Item = WarpPatchSetRef<'a>>,
+) -> Option<[u32; 4]> {
+    if opacity <= 0.001 || !ready {
+        return None;
+    }
+    let projected = compute_patch_sets_scissor_rect(camera, width, height, patch_sets)?;
+    match swipe {
+        Some(sw) => sw
+            .scissor_for_layer(layer_id, width, height)
+            .and_then(|half| super::swipe::intersect_scissor_rects(projected, half)),
+        None => Some(projected),
+    }
 }

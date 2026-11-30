@@ -12,12 +12,12 @@ use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
 
 use crate::RasterError;
 use crate::pipeline::{
-    ByteRange, ChunkCachePolicy, ChunkKey, Chunked as _, DecodeContext, PixelRect, PrefetchPlan,
-    RegionChunk, RegionChunkPlan, RegionChunkValues, SampleType, chunk_working_bytes,
+    ByteRange, ChunkCachePolicy, DecodeContext, PixelRect, PrefetchPlan, RegionChunk,
+    RegionChunkPlan, RegionChunkValues, SampleType, chunk_working_bytes,
 };
 
 use super::chunk_convert::{convert_categorical_chunk_to_u16, for_each_band_sample_f64};
-use super::chunk_reader::{ChunkReadMode, TiffChunkReader};
+use super::chunk_reader::fetch_base_chunk_with_policy;
 use super::ifd::{CachedIfd, ChunkDims};
 use super::raw_decode::{RawChunkPayload, decode_raw_chunk};
 use super::view::{TiffSourceView, resolve_band_index};
@@ -148,38 +148,6 @@ fn unpack_cached_categorical_to_u16(bytes: &[u8], format: PixelFormat, pixels: u
     }
 }
 
-fn fetch_region_cached_chunk(
-    view: TiffSourceView<'_>,
-    spec: TileStreamSpec,
-    chunk_index: u32,
-    cache_policy: ChunkCachePolicy,
-    ctx: &DecodeContext<'_>,
-) -> Result<Option<std::sync::Arc<crate::pipeline::DecodedChunk>>, RasterError> {
-    let key = ChunkKey::from_spec(
-        view.source_id,
-        spec,
-        view.nodata_override.cache_key(),
-        0,
-        chunk_index,
-    );
-    if let Some(cached) = ctx.chunk_cache.get_cached(&key) {
-        return Ok(Some(cached));
-    }
-    if cache_policy == ChunkCachePolicy::ReadWrite {
-        let mut reader = TiffChunkReader::new(
-            view,
-            spec,
-            None,
-            ChunkReadMode::Pointwise {
-                chunk_cache: ctx.chunk_cache,
-                budget_tracker: ctx.budget_tracker,
-            },
-        );
-        return Ok(Some(reader.chunk(0, chunk_index, ctx.cancel)?));
-    }
-    Ok(None)
-}
-
 /// Decode a single base-IFD chunk for `(spec, band_idx)` into physical `f64`
 /// scalar values or raw `u16` categorical class IDs.
 pub(super) fn read_tiff_region_chunk(
@@ -230,8 +198,14 @@ pub(super) fn read_tiff_region_chunk(
                 SampleType::U32 | SampleType::I32 | SampleType::F64
             );
             if lossless_in_f32
-                && let Some(cached) =
-                    fetch_region_cached_chunk(view, spec, chunk_index, cache_policy, ctx)?
+                && let Some(cached) = fetch_base_chunk_with_policy(
+                    view,
+                    spec,
+                    chunk_index,
+                    cache_policy,
+                    || Ok(None),
+                    ctx,
+                )?
             {
                 let values =
                     unpack_cached_r32f_to_physical_f64(&cached.data, pixels, scale, offset);
@@ -296,9 +270,14 @@ pub(super) fn read_tiff_region_chunk(
                     },
                 });
             }
-            if let Some(cached) =
-                fetch_region_cached_chunk(view, spec, chunk_index, cache_policy, ctx)?
-            {
+            if let Some(cached) = fetch_base_chunk_with_policy(
+                view,
+                spec,
+                chunk_index,
+                cache_policy,
+                || Ok(None),
+                ctx,
+            )? {
                 let values = unpack_cached_categorical_to_u16(&cached.data, spec.format, pixels);
                 return Ok(RegionChunk {
                     chunk_index,

@@ -8,9 +8,12 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::Value;
 use veldmap_core::sync::CancelToken;
 
-use crate::context::{NetContext, NetworkGate};
-use crate::http::{BodyReadError, link_cancel_token, parse_custom_headers, read_body_capped};
-use crate::limiter::{HostLimiters, record_rate_limit_cooldown};
+use crate::context::{NetContext, NetworkGate, OnlineGateError};
+use crate::http::{
+    BodyReadError, HttpSendError, PermittedHttpRequest, execute_permitted_http,
+    parse_custom_headers, read_body_capped,
+};
+use crate::limiter::HostLimiters;
 use crate::redact::{EncodedSecret, redact_text_many, sanitize_url_for_display};
 use crate::url::{
     extract_host, is_https_downgrade, is_valid_http_endpoint, same_http_origin,
@@ -28,6 +31,19 @@ const MAX_STAC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum error body snippet bytes read on non-2xx STAC responses.
 const MAX_STAC_ERROR_SNIPPET_BYTES: usize = 512;
+
+/// Default fallback retry delay when a STAC endpoint returns `429`/`503`
+/// without `Retry-After`.
+const STAC_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(5);
+
+impl From<OnlineGateError> for StacError {
+    fn from(err: OnlineGateError) -> Self {
+        match err {
+            OnlineGateError::Cancelled => Self::Cancelled,
+            OnlineGateError::Offline => Self::Offline,
+        }
+    }
+}
 
 struct PreparedStacRequest {
     url: String,
@@ -188,7 +204,6 @@ pub struct StacClient {
     api_client: reqwest::Client,
     api_auth_client: reqwest::Client,
     host_limiters: Arc<HostLimiters>,
-    shutdown: CancelToken,
     network_gate: Arc<NetworkGate>,
 }
 
@@ -198,14 +213,13 @@ impl StacClient {
             api_client: net.api_client().clone(),
             api_auth_client: net.api_auth_client().clone(),
             host_limiters: net.host_limiters(),
-            shutdown: net.shutdown_token().clone(),
             network_gate: net.network_gate(),
         }
     }
 
     /// Execute an HTTP GET/POST and read the capped response body while owning
-    /// the per-host semaphore permit strictly inside this function's lexical
-    /// scope so the permit drops before JSON parsing begins. Returns
+    /// the per-host semaphore permit strictly inside [`execute_permitted_http`]
+    /// so the permit drops before JSON parsing begins. Returns
     /// `(body_bytes, final_post_redirect_url)`.
     async fn execute_stac_http(
         &self,
@@ -214,12 +228,6 @@ impl StacClient {
         body_bytes: Option<Vec<u8>>,
         cancel: &CancelToken,
     ) -> Result<(Vec<u8>, String), StacError> {
-        let _permit = self
-            .host_limiters
-            .acquire_permit(&prepared.host, cancel)
-            .await
-            .map_err(|_| StacError::Cancelled)?;
-
         let client = if prepared.uses_auth {
             &self.api_auth_client
         } else {
@@ -231,48 +239,46 @@ impl StacClient {
         if let Some(body) = body_bytes {
             req = req.header(CONTENT_TYPE, "application/json").body(body);
         }
-        for (name, val) in &prepared.custom_headers {
-            req = req.header(name, val);
-        }
 
-        let resp_res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(StacError::Cancelled),
-            res = req.send() => res,
-        };
-        let mut resp = match resp_res {
-            Ok(resp) => resp,
-            Err(err) => {
-                return Err(StacError::Network(prepared.redact(&err.to_string())));
-            }
+        let spec = PermittedHttpRequest {
+            host_limiters: &self.host_limiters,
+            host: &prepared.host,
+            request: req,
+            extra_headers: &prepared.custom_headers,
+            accept_identity: false,
+            secrets: &prepared.secrets,
+            rate_limit_default_backoff: STAC_RATE_LIMIT_BACKOFF,
+            #[cfg(any(test, feature = "test-support"))]
+            request_counter: None,
         };
 
-        let final_url = resp.url().as_str().to_owned();
-        let status = resp.status();
-        let code = status.as_u16();
-        if matches!(code, 429 | 503) {
-            record_rate_limit_cooldown(
-                &self.host_limiters,
-                &prepared.host,
-                resp.headers(),
-                Duration::from_secs(5),
-            );
-        }
-        if !status.is_success() {
-            let detail =
-                read_error_detail(&mut resp, status, cancel, |msg| prepared.redact(msg)).await?;
-            return Err(StacError::HttpStatus { code, detail });
-        }
-
-        match read_body_capped(&mut resp, MAX_STAC_RESPONSE_BYTES, 16 * 1024, cancel).await {
-            Ok(bytes) => Ok((bytes, final_url)),
-            Err(BodyReadError::Cancelled) => Err(StacError::Cancelled),
-            Err(BodyReadError::TooLarge) => Err(StacError::ResponseTooLarge {
-                limit: MAX_STAC_RESPONSE_BYTES,
-            }),
-            Err(BodyReadError::Network(err)) => {
-                Err(StacError::Network(prepared.redact(&err.to_string())))
+        match execute_permitted_http(spec, cancel, |mut resp| async move {
+            let final_url = resp.url().as_str().to_owned();
+            let status = resp.status();
+            let code = status.as_u16();
+            if !status.is_success() {
+                let detail =
+                    read_error_detail(&mut resp, status, cancel, |msg| prepared.redact(msg))
+                        .await?;
+                return Err(StacError::HttpStatus { code, detail });
             }
+
+            match read_body_capped(&mut resp, MAX_STAC_RESPONSE_BYTES, 16 * 1024, cancel).await {
+                Ok(bytes) => Ok((bytes, final_url)),
+                Err(BodyReadError::Cancelled) => Err(StacError::Cancelled),
+                Err(BodyReadError::TooLarge) => Err(StacError::ResponseTooLarge {
+                    limit: MAX_STAC_RESPONSE_BYTES,
+                }),
+                Err(BodyReadError::Network(err)) => {
+                    Err(StacError::Network(prepared.redact(&err.to_string())))
+                }
+            }
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(HttpSendError::Cancelled) => Err(StacError::Cancelled),
+            Err(HttpSendError::Network(msg)) => Err(StacError::Network(msg)),
         }
     }
 
@@ -283,37 +289,18 @@ impl StacClient {
         cancel: &CancelToken,
         prepare: impl FnOnce() -> Result<(PreparedStacRequest, Method, Option<Vec<u8>>), StacError>,
     ) -> Result<(Value, String), StacError> {
-        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
-            return Err(StacError::Cancelled);
-        }
-        let Some(online_token) = self.network_gate.snapshot_online_token() else {
-            return Err(StacError::Offline);
-        };
-        let (linked_cancel, _cancel_guard) = link_cancel_token(&online_token, cancel);
-        if linked_cancel.is_cancelled() {
-            return Err(
-                if (online_token.is_cancelled() || self.network_gate.is_offline())
-                    && !cancel.is_cancelled()
-                    && !self.shutdown.is_cancelled()
-                {
-                    StacError::Offline
-                } else {
-                    StacError::Cancelled
-                },
-            );
-        }
+        let online = self
+            .network_gate
+            .enter_online(cancel)
+            .map_err(StacError::from)?;
 
         let (prepared, method, body_bytes) = prepare()?;
         let (raw, final_url) = match self
-            .execute_stac_http(&prepared, method, body_bytes, &linked_cancel)
+            .execute_stac_http(&prepared, method, body_bytes, online.cancel_token())
             .await
         {
             Ok(pair) => pair,
-            Err(StacError::Cancelled)
-                if (online_token.is_cancelled() || self.network_gate.is_offline())
-                    && !cancel.is_cancelled()
-                    && !self.shutdown.is_cancelled() =>
-            {
+            Err(StacError::Cancelled) if online.is_offline_abort() => {
                 return Err(StacError::Offline);
             }
             Err(err) => return Err(err),

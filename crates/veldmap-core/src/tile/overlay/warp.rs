@@ -153,6 +153,19 @@ pub fn build_warp_patch(
     cell_rect: [f64; 4],
     segments: u32,
 ) -> WarpPatch {
+    build_warp_patch_with_geodetic(frame, width, height, cell_rect, segments, None)
+}
+
+/// Build a [`WarpPatch`] while optionally retaining the row-major
+/// `(lat_deg, lon_deg)` coordinates sampled by `sample_frame_grid`.
+pub(super) fn build_warp_patch_with_geodetic(
+    frame: &Frame,
+    width: u32,
+    height: u32,
+    cell_rect: [f64; 4],
+    segments: u32,
+    geodetic_out: Option<&mut [(f64, f64)]>,
+) -> WarpPatch {
     let segs = segments.clamp(1, MAX_WARP_SEGMENTS);
     let side = (segs + 1) as usize;
     let total = side * side;
@@ -168,7 +181,7 @@ pub fn build_warp_patch(
         },
         &mut ecef_points,
         &mut ecef_normals,
-        None,
+        geodetic_out,
     );
 
     let mid = (segs / 2) as usize;

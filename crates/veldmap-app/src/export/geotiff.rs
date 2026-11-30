@@ -18,19 +18,18 @@ use veldmap_core::geo::{
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_raster::{
-    ChunkCachePolicy, DEFAULT_GEOTIFF_ROWS_PER_STRIP, DecodeContext, Float32GeoTiffSpec,
-    Float32GeoTiffWriter, GeoTiffCompression, GeoTiffRasterType, PixelRect,
+    ChunkCachePolicy, DEFAULT_GEOTIFF_ROWS_PER_STRIP, Float32GeoTiffSpec, Float32GeoTiffWriter,
+    GeoTiffCompression, GeoTiffRasterType, PixelRect,
 };
 use veldmap_storage::{StorageError, write_atomic_durable, write_file_atomic_durable};
 
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
-    BandInputSpec, EvalPixelOutcome, EvalRuntimeCtx, GeoTiffExportKind, GeoTiffExportTarget,
-    ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig, SlidingBandCache, collection_geocells,
-    eval_scalar_from_samples, eval_temporal_delta, map_ref_pixel_to_band,
-    map_ref_rect_to_band_rect, open_dem_mosaic_geocell_for_eval,
+    DemMosaicTarget, EvalLayerTarget, EvalPixelOutcome, GeoTiffExportKind, PreparedScalarEvaluator,
+    ProjectedPolygonMask, ScalarEvalSpec, collection_geocells, eval_temporal_delta,
+    open_dem_mosaic_geocell_for_eval,
 };
-use crate::worker::SingleThreadWorker;
+use crate::worker::JobController;
 
 use super::geotiff_types::{
     GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome, GeoTiffExportPreview,
@@ -64,9 +63,9 @@ impl GeoTiffCompressionChoice {
     }
 }
 
-/// Resolved export plan computed from a [`GeoTiffExportTarget`], bounds mode,
-/// optional AOI polygon collection, and optional viewport `[west, south, east,
-/// north]` bounding box.
+/// Resolved export plan computed from an [`EvalLayerTarget<GeoTiffExportKind>`],
+/// bounds mode, optional AOI polygon collection, and optional viewport
+/// `[west, south, east, north]` bounding box.
 struct ResolvedExportPlan {
     rect: PixelRect,
     crs: ExportCrs,
@@ -256,7 +255,7 @@ fn resolve_dem_mosaic_single_geocell(
 }
 
 fn resolve_export_plan(
-    target: &GeoTiffExportTarget,
+    target: &EvalLayerTarget<GeoTiffExportKind>,
     bounds: GeoTiffExportBounds,
     aoi_collection: Option<&GeoJsonFeatureCollection>,
     viewport_bbox: Option<[f64; 4]>,
@@ -366,16 +365,16 @@ fn resolve_export_plan(
 /// Build an upfront presentation preview (dimensions, estimated Float32 bytes,
 /// CRS/PRJ note, warnings, or blocking guardrail errors) before saving.
 pub(crate) fn preview_geotiff_export(
-    target: &GeoTiffExportTarget,
+    target: &EvalLayerTarget<GeoTiffExportKind>,
     bounds: GeoTiffExportBounds,
     aoi_collection: Option<&GeoJsonFeatureCollection>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> GeoTiffExportPreview {
-    if let GeoTiffExportKind::DemMosaic {
+    if let GeoTiffExportKind::DemMosaic(DemMosaicTarget {
         open_geocells,
         negative_ocean,
         ..
-    } = &target.kind
+    }) = &target.kind
     {
         let description = target.kind.description();
         return match resolve_dem_mosaic_single_geocell(bounds, aoi_collection, viewport_bbox) {
@@ -412,7 +411,7 @@ pub(crate) fn preview_geotiff_export(
             },
             Ok(coord) => {
                 if let Some(band) = open_geocells.get(&coord) {
-                    let single_target = GeoTiffExportTarget {
+                    let single_target = EvalLayerTarget {
                         layer_id: target.layer_id,
                         layer_name: target.layer_name.clone(),
                         ctx: target.ctx.clone(),
@@ -524,191 +523,6 @@ pub(crate) fn preview_geotiff_export(
     }
 }
 
-/// Prepared evaluation state for one [`ScalarEvalSpec`] relative to a
-/// canonical output grid `(out_frame, out_w, out_h)`, backed by per-band
-/// [`SlidingBandCache`]s so sequential 64-row strips reuse decoded tile rows
-/// without re-decoding or bloating `SharedChunkCache`.
-struct PreparedSpec {
-    formula: Option<crate::band_math::BandMathFormula>,
-    bands: Vec<BandInputSpec>,
-    /// Precomputed pixel-to-pixel affines from output canonical grid to each
-    /// band (None when cross-CRS or identity).
-    band_affines: Vec<Option<[f64; 6]>>,
-    /// True when `bands[i]` IS the canonical grid itself (1:1 pixel coords).
-    band_is_identity: Vec<bool>,
-    band_refreshed: Vec<bool>,
-    band_caches: Vec<SlidingBandCache>,
-    scl: Option<BandInputSpec>,
-    scl_affine: Option<[f64; 6]>,
-    scl_mask: SclMaskConfig,
-    scl_refreshed: bool,
-    scl_cache: SlidingBandCache,
-}
-
-impl PreparedSpec {
-    fn new(
-        spec: ScalarEvalSpec,
-        out_frame: &Frame,
-        out_w: u32,
-        out_h: u32,
-        band0_is_canonical: bool,
-    ) -> Self {
-        let (formula, bands, scl, scl_mask) = match spec {
-            ScalarEvalSpec::Single { input, .. } => {
-                (None, vec![input], None, SclMaskConfig::DISABLED)
-            }
-            ScalarEvalSpec::BandMath {
-                formula,
-                bands,
-                scl,
-                scl_mask,
-                ..
-            } => (Some(formula), bands, scl, scl_mask),
-        };
-        let band_is_identity: Vec<bool> = bands
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                (band0_is_canonical && i == 0)
-                    || (b.width() == out_w && b.height() == out_h && b.frame.as_ref() == out_frame)
-            })
-            .collect();
-        let band_affines: Vec<Option<[f64; 6]>> = bands
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                if band_is_identity[i] {
-                    None
-                } else {
-                    out_frame.pixel_affine_to(out_w, out_h, &b.frame, b.width(), b.height())
-                }
-            })
-            .collect();
-        let scl_affine = scl
-            .as_ref()
-            .filter(|_| scl_mask.enabled)
-            .and_then(|s| out_frame.pixel_affine_to(out_w, out_h, &s.frame, s.width(), s.height()));
-        let n = bands.len();
-        let band_caches = (0..n).map(|_| SlidingBandCache::new()).collect();
-        Self {
-            formula,
-            bands,
-            band_affines,
-            band_is_identity,
-            band_refreshed: vec![false; n],
-            band_caches,
-            scl,
-            scl_affine,
-            scl_mask,
-            scl_refreshed: false,
-            scl_cache: SlidingBandCache::new(),
-        }
-    }
-
-    fn update_for_slice(
-        &mut self,
-        eval_ctx: &EvalRuntimeCtx,
-        slice_rect: PixelRect,
-        out_frame: &Frame,
-        out_w: u32,
-        out_h: u32,
-        ctx: &DecodeContext<'_>,
-    ) -> Result<(), String> {
-        for (i, band) in self.bands.iter_mut().enumerate() {
-            let mapped = if self.band_is_identity[i] {
-                Some(slice_rect)
-            } else {
-                map_ref_rect_to_band_rect(
-                    slice_rect,
-                    out_frame,
-                    out_w,
-                    out_h,
-                    band,
-                    self.band_affines[i],
-                )
-            };
-            match mapped {
-                Some(r) => self.band_caches[i].update_for_rect(
-                    eval_ctx,
-                    band,
-                    r,
-                    ChunkCachePolicy::ReadOnly,
-                    &mut self.band_refreshed[i],
-                    ctx,
-                )?,
-                None => self.band_caches[i].clear(),
-            }
-        }
-
-        if self.scl_mask.enabled
-            && let Some(scl_band) = self.scl.as_mut()
-        {
-            match map_ref_rect_to_band_rect(
-                slice_rect,
-                out_frame,
-                out_w,
-                out_h,
-                scl_band,
-                self.scl_affine,
-            ) {
-                Some(r) => self.scl_cache.update_for_rect(
-                    eval_ctx,
-                    scl_band,
-                    r,
-                    ChunkCachePolicy::ReadOnly,
-                    &mut self.scl_refreshed,
-                    ctx,
-                )?,
-                None => self.scl_cache.clear(),
-            }
-        } else {
-            self.scl_cache.clear();
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn eval_pixel(
-        &self,
-        pixel: (u32, u32),
-        out_frame: &Frame,
-        out_dims: (u32, u32),
-        scratch: &mut Vec<Option<f64>>,
-    ) -> EvalPixelOutcome {
-        let (px, py) = pixel;
-        let (out_w, out_h) = out_dims;
-        let scl_class = if self.scl_mask.enabled
-            && let Some(scl_band) = self.scl.as_ref()
-        {
-            map_ref_pixel_to_band(px, py, out_frame, out_w, out_h, scl_band, self.scl_affine)
-                .and_then(|(sx, sy)| {
-                    self.scl_cache
-                        .sample_scl_class(sx, sy, scl_band.nodata_class_lt_32)
-                })
-        } else {
-            None
-        };
-        scratch.clear();
-        for (i, band) in self.bands.iter().enumerate() {
-            let val = if self.band_is_identity[i] {
-                self.band_caches[i].sample_f64(px, py)
-            } else {
-                map_ref_pixel_to_band(px, py, out_frame, out_w, out_h, band, self.band_affines[i])
-                    .and_then(|(bx, by)| self.band_caches[i].sample_f64(bx, by))
-            };
-            scratch.push(val);
-        }
-        eval_scalar_from_samples(
-            self.formula,
-            scratch,
-            false,
-            scl_class,
-            false,
-            self.scl_mask,
-        )
-    }
-}
-
 /// Companion `.prj` sidecar path for a GeoTIFF path (`foo.tif` -> `foo.prj`).
 pub(crate) fn companion_prj_path(tif_path: &Path) -> PathBuf {
     tif_path.with_extension("prj")
@@ -725,7 +539,7 @@ pub(crate) fn companion_prj_path(tif_path: &Path) -> PathBuf {
     reason = "explicit job parameters keep export engine pure and testable without bundling UI state"
 )]
 pub(crate) fn run_geotiff_export_job(
-    target: &GeoTiffExportTarget,
+    target: &EvalLayerTarget<GeoTiffExportKind>,
     output_path: &Path,
     bounds: GeoTiffExportBounds,
     compression_choice: GeoTiffCompressionChoice,
@@ -737,12 +551,12 @@ pub(crate) fn run_geotiff_export_job(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    if let GeoTiffExportKind::DemMosaic {
+    if let GeoTiffExportKind::DemMosaic(DemMosaicTarget {
         preset,
         base_url,
         open_geocells,
         negative_ocean,
-    } = &target.kind
+    }) = &target.kind
     {
         let coord = resolve_dem_mosaic_single_geocell(bounds, aoi_collection, viewport_bbox)?;
         if negative_ocean.contains(&coord) {
@@ -762,7 +576,7 @@ pub(crate) fn run_geotiff_export_job(
                     )
                 })?
         };
-        let resolved_target = GeoTiffExportTarget {
+        let resolved_target = EvalLayerTarget {
             layer_id: target.layer_id,
             layer_name: target.layer_name.clone(),
             ctx: target.ctx.clone(),
@@ -815,18 +629,24 @@ pub(crate) fn run_geotiff_export_job(
 
     let (mut spec_primary, mut spec_epoch_a) = match target.kind.clone() {
         GeoTiffExportKind::Single(s) => (
-            PreparedSpec::new(*s, &out_frame, out_w_full, out_h_full, true),
+            PreparedScalarEvaluator::new(*s, Arc::clone(&out_frame), out_w_full, out_h_full, true),
             None,
         ),
         GeoTiffExportKind::TemporalDiff {
             epoch_a, epoch_b, ..
         } => (
-            PreparedSpec::new(*epoch_b, &out_frame, out_w_full, out_h_full, true),
-            Some(PreparedSpec::new(
-                *epoch_a, &out_frame, out_w_full, out_h_full, false,
+            PreparedScalarEvaluator::new(
+                *epoch_b,
+                Arc::clone(&out_frame),
+                out_w_full,
+                out_h_full,
+                true,
+            ),
+            Some(PreparedScalarEvaluator::new(
+                *epoch_a, out_frame, out_w_full, out_h_full, false,
             )),
         ),
-        GeoTiffExportKind::DemMosaic { .. } => {
+        GeoTiffExportKind::DemMosaic(_) => {
             return Err("Unresolved DEM mosaic export target.".to_owned());
         }
     };
@@ -941,21 +761,17 @@ pub(crate) fn run_geotiff_export_job(
                     strip_rows,
                 );
 
-                spec_primary.update_for_slice(
+                spec_primary.update_for_rects(
                     &target.ctx,
-                    slice_rect,
-                    &out_frame,
-                    out_w_full,
-                    out_h_full,
+                    std::slice::from_ref(&slice_rect),
+                    ChunkCachePolicy::ReadOnly,
                     &decode_ctx,
                 )?;
                 if let Some(epoch_a) = spec_epoch_a.as_mut() {
-                    epoch_a.update_for_slice(
+                    epoch_a.update_for_rects(
                         &target.ctx,
-                        slice_rect,
-                        &out_frame,
-                        out_w_full,
-                        out_h_full,
+                        std::slice::from_ref(&slice_rect),
+                        ChunkCachePolicy::ReadOnly,
                         &decode_ctx,
                     )?;
                 }
@@ -970,20 +786,10 @@ pub(crate) fn run_geotiff_export_job(
                             continue;
                         }
                         let px = strip_rect.x0 + lx as u32;
-                        let outcome_b = spec_primary.eval_pixel(
-                            (px, py),
-                            &out_frame,
-                            (out_w_full, out_h_full),
-                            &mut scratch_b,
-                        );
+                        let outcome_b = spec_primary.eval_pixel((px, py), &mut scratch_b);
                         let final_outcome = match (&spec_epoch_a, outcome_b) {
                             (Some(epoch_a), EvalPixelOutcome::Value(_)) => {
-                                let outcome_a = epoch_a.eval_pixel(
-                                    (px, py),
-                                    &out_frame,
-                                    (out_w_full, out_h_full),
-                                    &mut scratch_a,
-                                );
+                                let outcome_a = epoch_a.eval_pixel((px, py), &mut scratch_a);
                                 eval_temporal_delta(outcome_a, outcome_b)
                             }
                             _ => outcome_b,
@@ -1065,25 +871,12 @@ pub(crate) fn run_geotiff_export_job(
 
 enum ExportCmd {
     Run {
-        job_id: u64,
-        target: Box<GeoTiffExportTarget>,
+        target: Box<EvalLayerTarget<GeoTiffExportKind>>,
         output_path: PathBuf,
         bounds: GeoTiffExportBounds,
         compression: GeoTiffCompressionChoice,
         aoi_collection: Option<Arc<GeoJsonFeatureCollection>>,
         viewport_bbox: Option<[f64; 4]>,
-        cancel: CancelToken,
-    },
-}
-
-enum ExportEvent {
-    Progress {
-        job_id: u64,
-        progress: GeoTiffExportProgress,
-    },
-    Finished {
-        job_id: u64,
-        outcome: Result<GeoTiffExportOutcome, String>,
     },
 }
 
@@ -1091,68 +884,44 @@ enum ExportEvent {
 /// `SceneState` so shutdown cancels in Phase 1 and joins in Phase 3 strictly
 /// before `NetContext::shutdown()`.
 pub(crate) struct GeoTiffExportController {
-    worker: SingleThreadWorker<ExportCmd, ExportEvent>,
-    shutdown: CancelToken,
-    active_cancel: CancelToken,
-    next_job_id: u64,
-    active_job_id: Option<u64>,
-    progress: Option<GeoTiffExportProgress>,
+    jobs: JobController<ExportCmd, GeoTiffExportProgress, GeoTiffExportOutcome>,
     last_outcome: Option<Result<GeoTiffExportOutcome, String>>,
 }
 
 impl GeoTiffExportController {
     pub(crate) fn new(wakeup: Wakeup, shutdown: CancelToken) -> Self {
-        let active_cancel = shutdown.child_token();
-        let worker = SingleThreadWorker::spawn("veldmap-geotiff-export", move |rx, tx| {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    ExportCmd::Run {
-                        job_id,
-                        target,
-                        output_path,
-                        bounds,
-                        compression,
-                        aoi_collection,
-                        viewport_bbox,
-                        cancel,
-                    } => {
-                        if cancel.is_cancelled() {
-                            continue;
-                        }
-                        let wake_prog = Arc::clone(&wakeup);
-                        let wake_done = Arc::clone(&wakeup);
-                        let outcome = run_geotiff_export_job(
-                            &target,
-                            &output_path,
-                            bounds,
-                            compression,
-                            aoi_collection.as_deref(),
-                            viewport_bbox,
-                            &cancel,
-                            |progress| {
-                                let _ = tx.send(ExportEvent::Progress { job_id, progress });
-                                (wake_prog)();
-                            },
-                        );
-                        let _ = tx.send(ExportEvent::Finished { job_id, outcome });
-                        (wake_done)();
-                    }
-                }
-            }
-        });
-        Self {
-            worker,
+        let jobs = JobController::spawn(
+            "veldmap-geotiff-export",
+            wakeup,
             shutdown,
-            active_cancel,
-            next_job_id: 1,
-            active_job_id: None,
-            progress: None,
+            |cmd, cancel, on_progress| match cmd {
+                ExportCmd::Run {
+                    target,
+                    output_path,
+                    bounds,
+                    compression,
+                    aoi_collection,
+                    viewport_bbox,
+                } => run_geotiff_export_job(
+                    &target,
+                    &output_path,
+                    bounds,
+                    compression,
+                    aoi_collection.as_deref(),
+                    viewport_bbox,
+                    cancel,
+                    on_progress,
+                ),
+            },
+        );
+        Self {
+            jobs,
             last_outcome: None,
         }
     }
 
     pub(crate) fn progress(&self) -> Option<&GeoTiffExportProgress> {
-        self.progress.as_ref()
+        self.jobs.progress()
     }
 
     pub(crate) fn last_outcome(&self) -> Option<&Result<GeoTiffExportOutcome, String>> {
@@ -1166,90 +935,64 @@ impl GeoTiffExportController {
     /// Start a new GeoTIFF export job, cancelling any previous in-flight export.
     pub(crate) fn start(
         &mut self,
-        target: GeoTiffExportTarget,
+        target: EvalLayerTarget<GeoTiffExportKind>,
         output_path: PathBuf,
         bounds: GeoTiffExportBounds,
         compression: GeoTiffCompressionChoice,
         aoi_collection: Option<Arc<GeoJsonFeatureCollection>>,
         viewport_bbox: Option<[f64; 4]>,
     ) -> Result<(), String> {
-        self.active_cancel.cancel();
-        let cancel = self.shutdown.child_token();
-        self.active_cancel = cancel.clone();
-        let job_id = self.next_job_id;
-        self.next_job_id = self.next_job_id.wrapping_add(1);
-        let initial_name = target.layer_name.clone();
-        if !self.worker.send(ExportCmd::Run {
-            job_id,
-            target: Box::new(target),
-            output_path,
-            bounds,
-            compression,
-            aoi_collection,
-            viewport_bbox,
-            cancel,
-        }) {
-            return Err("GeoTIFF export worker is shut down".to_owned());
-        }
-        self.active_job_id = Some(job_id);
-        self.last_outcome = None;
-        self.progress = Some(GeoTiffExportProgress {
-            layer_name: initial_name,
+        let initial_progress = GeoTiffExportProgress {
+            layer_name: target.layer_name.clone(),
             completed_strips: 0,
             total_strips: 1,
             width: 0,
             height: 0,
-        });
+        };
+        self.jobs
+            .start(
+                ExportCmd::Run {
+                    target: Box::new(target),
+                    output_path,
+                    bounds,
+                    compression,
+                    aoi_collection,
+                    viewport_bbox,
+                },
+                initial_progress,
+            )
+            .map_err(|()| "GeoTIFF export worker is shut down".to_owned())?;
+        self.last_outcome = None;
         Ok(())
     }
 
     /// Cancel any active GeoTIFF export job immediately.
     pub(crate) fn cancel(&mut self) {
-        self.active_cancel.cancel();
-        self.active_job_id = None;
-        self.progress = None;
+        self.jobs.cancel();
     }
 
     /// Drain worker progress and completion events. Returns `(changed, completed_outcome)`.
     pub(crate) fn poll(&mut self) -> (bool, Option<Result<GeoTiffExportOutcome, String>>) {
-        let mut changed = false;
+        let poll = self.jobs.poll();
         let mut completed = None;
-        while let Some(ev) = self.worker.try_recv() {
-            match ev {
-                ExportEvent::Progress { job_id, progress } => {
-                    if self.active_job_id == Some(job_id) {
-                        self.progress = Some(progress);
-                        changed = true;
-                    }
-                }
-                ExportEvent::Finished { job_id, outcome } => {
-                    if self.active_job_id == Some(job_id) {
-                        self.active_job_id = None;
-                        self.progress = None;
-                        if !matches!(&outcome, Err(msg) if msg == "cancelled") {
-                            self.last_outcome = Some(outcome.clone());
-                            completed = Some(outcome);
-                        }
-                        changed = true;
-                    }
-                }
-            }
+        if let Some((_job_id, outcome)) = poll.finished
+            && !matches!(&outcome, Err(msg) if msg == "cancelled")
+        {
+            self.last_outcome = Some(outcome.clone());
+            completed = Some(outcome);
         }
-        (changed, completed)
+        (poll.changed, completed)
     }
 
     /// Phase 1 shutdown: cancel any active export and close the command channel.
     pub(crate) fn begin_shutdown(&mut self) {
-        self.active_cancel.cancel();
-        self.active_job_id = None;
-        self.progress = None;
-        self.worker.close_channel();
+        self.jobs.begin_shutdown();
     }
 
     /// Phase 3 shutdown: deterministically join the export worker thread
     /// strictly before `NetContext::shutdown()`.
     pub(crate) fn join(&mut self) {
-        self.worker.join();
+        self.jobs.join();
     }
 }
 

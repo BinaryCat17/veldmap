@@ -71,6 +71,7 @@ pub(super) struct OverlayRuntime {
     pub(super) budget_tracker: Arc<DecodeBudgetTracker>,
     pub(super) fingerprint_cache: Arc<LocalFingerprintCache>,
     scheduler: Mutex<TileScheduler>,
+    flight_rev: AtomicU64,
     source_write_tokens: Mutex<HashMap<SourceId, (u64, CancelToken)>>,
     next_write_gen: AtomicU64,
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
@@ -108,6 +109,7 @@ impl OverlayRuntime {
             budget_tracker: Arc::new(DecodeBudgetTracker::new(budget.decode_working_bytes)),
             fingerprint_cache: Arc::new(LocalFingerprintCache::new()),
             scheduler: Mutex::new(TileScheduler::default()),
+            flight_rev: AtomicU64::new(1),
             source_write_tokens: Mutex::new(HashMap::new()),
             next_write_gen: AtomicU64::new(1),
             disk_cache,
@@ -298,14 +300,27 @@ impl OverlayRuntime {
         Some(deadline.saturating_duration_since(Instant::now()))
     }
 
+    /// Lock-free read of the monotonic scheduler flight revision counter
+    /// (incremented under `self.scheduler` lock whenever `in_flight` or
+    /// `active_passes` changes).
+    pub(super) fn flight_rev(&self) -> u64 {
+        self.flight_rev.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_flight_rev(&self) {
+        self.flight_rev.fetch_add(1, Ordering::Release);
+    }
+
     /// Snapshot `(in_flight_count, pass_active)` for each active [`StreamKey`]
-    /// under a single scheduler lock acquisition.
-    pub(super) fn layer_flight_stats(
+    /// together with the consistent `flight_rev` under a single scheduler lock
+    /// acquisition.
+    pub(super) fn layer_flight_stats_with_rev(
         &self,
         streams: impl IntoIterator<Item = StreamKey>,
-    ) -> Vec<(usize, bool)> {
+    ) -> (Vec<(usize, bool)>, u64) {
         let sched = lock_unpoisoned(&self.scheduler);
-        streams
+        let stats = streams
             .into_iter()
             .map(|stream_key| {
                 (
@@ -313,7 +328,9 @@ impl OverlayRuntime {
                     sched.has_active_pass(stream_key),
                 )
             })
-            .collect()
+            .collect();
+        let rev = self.flight_rev.load(Ordering::Acquire);
+        (stats, rev)
     }
 
     /// Admit pointwise decode jobs for `rung` and report whether any candidate
@@ -335,6 +352,9 @@ impl OverlayRuntime {
             |key| gpu_cache.contains(key) || pending.contains(key),
             &self.shutdown,
         );
+        if !admitted.is_empty() {
+            self.bump_flight_rev();
+        }
         let unfinished = candidates
             .iter()
             .any(|k| !gpu_cache.contains(k) && !sched.is_pointwise_suppressed(k));
@@ -364,6 +384,9 @@ impl OverlayRuntime {
                 |key| gpu_cache.contains(key) || pending.contains(key),
                 &self.shutdown,
             );
+            if cancelled_old.is_some() || admitted.is_some() {
+                self.bump_flight_rev();
+            }
             let active = admitted.is_some() || sched.has_active_pass(stream_key);
             (cancelled_old, admitted, active)
         };
@@ -374,7 +397,12 @@ impl OverlayRuntime {
     }
 
     pub(super) fn on_pointwise_arrived(&self, key: &TileKey, job_id: u64) -> bool {
-        lock_unpoisoned(&self.scheduler).on_pointwise_arrived(key, job_id)
+        let mut sched = lock_unpoisoned(&self.scheduler);
+        let arrived = sched.on_pointwise_arrived(key, job_id);
+        if arrived {
+            self.bump_flight_rev();
+        }
+        arrived
     }
 
     pub(super) fn on_pointwise_failed(
@@ -383,12 +411,17 @@ impl OverlayRuntime {
         job_id: u64,
         terminal: bool,
     ) -> Option<TileFailureOutcome> {
-        lock_unpoisoned(&self.scheduler).on_pointwise_failed(key, job_id, terminal)
+        let mut sched = lock_unpoisoned(&self.scheduler);
+        let outcome = sched.on_pointwise_failed(key, job_id, terminal);
+        if outcome.is_some() {
+            self.bump_flight_rev();
+        }
+        outcome
     }
 
     pub(super) fn on_pointwise_offline(&self, key: &TileKey, job_id: u64) -> bool {
         let mut sched = lock_unpoisoned(&self.scheduler);
-        if self.is_offline() {
+        let changed = if self.is_offline() {
             sched.on_pointwise_offline(key, job_id)
         } else {
             // Linearize against rapid Online -> Offline -> Online toggles: if
@@ -396,30 +429,55 @@ impl OverlayRuntime {
             // may have already run), drop in-flight without poisoning
             // `OfflineDeferred` so scheduling retries immediately.
             sched.cancel_in_flight(key, job_id)
+        };
+        if changed {
+            self.bump_flight_rev();
         }
+        changed
     }
 
     pub(super) fn cancel_pointwise_in_flight(&self, key: &TileKey, job_id: u64) -> bool {
-        lock_unpoisoned(&self.scheduler).cancel_in_flight(key, job_id)
+        let mut sched = lock_unpoisoned(&self.scheduler);
+        let cancelled = sched.cancel_in_flight(key, job_id);
+        if cancelled {
+            self.bump_flight_rev();
+        }
+        cancelled
     }
 
     pub(super) fn on_pass_tile_arrived(&self, stream_key: StreamKey, pass_id: u64, key: &TileKey) {
-        lock_unpoisoned(&self.scheduler).on_pass_tile_arrived(stream_key, pass_id, key);
+        let mut sched = lock_unpoisoned(&self.scheduler);
+        if sched.on_pass_tile_arrived(stream_key, pass_id, key) {
+            self.bump_flight_rev();
+        }
     }
 
     pub(super) fn finish_pass(&self, stream_key: StreamKey, pass_id: u64, succeeded: bool) -> bool {
-        lock_unpoisoned(&self.scheduler).finish_pass(stream_key, pass_id, succeeded)
+        let mut sched = lock_unpoisoned(&self.scheduler);
+        let finished = sched.finish_pass(stream_key, pass_id, succeeded);
+        if finished {
+            self.bump_flight_rev();
+        }
+        finished
     }
 
     pub(super) fn finish_pass_offline(&self, stream_key: StreamKey, pass_id: u64) -> bool {
         let cancelled_tok = {
             let mut sched = lock_unpoisoned(&self.scheduler);
             if self.is_offline() {
-                return sched.finish_pass_offline(stream_key, pass_id);
+                let finished = sched.finish_pass_offline(stream_key, pass_id);
+                if finished {
+                    self.bump_flight_rev();
+                }
+                return finished;
             }
             // Already back online after a rapid Online -> Offline -> Online
             // toggle: abort without marking tiles `OfflineDeferred`.
-            sched.abort_pass(stream_key, pass_id)
+            let aborted = sched.abort_pass(stream_key, pass_id);
+            if aborted.is_some() {
+                self.bump_flight_rev();
+            }
+            aborted
         };
         if let Some(tok) = cancelled_tok {
             tok.cancel();
@@ -437,7 +495,14 @@ impl OverlayRuntime {
     /// strictly outside the scheduler lock. Returns `true` if the pass was
     /// still active when aborted.
     pub(super) fn abort_pass(&self, stream_key: StreamKey, pass_id: u64) -> bool {
-        let token = lock_unpoisoned(&self.scheduler).abort_pass(stream_key, pass_id);
+        let token = {
+            let mut sched = lock_unpoisoned(&self.scheduler);
+            let token = sched.abort_pass(stream_key, pass_id);
+            if token.is_some() {
+                self.bump_flight_rev();
+            }
+            token
+        };
         if let Some(tok) = token {
             tok.cancel();
             true
@@ -477,6 +542,9 @@ impl OverlayRuntime {
                     }),
                 );
             }
+            if !to_cancel.is_empty() {
+                self.bump_flight_rev();
+            }
         }
         for tok in to_cancel {
             tok.cancel();
@@ -486,7 +554,14 @@ impl OverlayRuntime {
     /// Cancel all pointwise and pass jobs for a single [`StreamKey`] under one
     /// scheduler lock acquisition, cancelling tokens strictly outside the lock.
     pub(super) fn cancel_stream(&self, stream_key: StreamKey) {
-        let tokens = lock_unpoisoned(&self.scheduler).reset_stream(stream_key);
+        let tokens = {
+            let mut sched = lock_unpoisoned(&self.scheduler);
+            let tokens = sched.reset_stream(stream_key);
+            if !tokens.is_empty() {
+                self.bump_flight_rev();
+            }
+            tokens
+        };
         for tok in tokens {
             tok.cancel();
         }
@@ -496,7 +571,14 @@ impl OverlayRuntime {
     /// `(stream_key, decode_rev)` revision, cancelling tokens strictly outside
     /// the scheduler lock.
     pub(super) fn cancel_stream_rev(&self, stream_key: StreamKey, decode_rev: u32) {
-        let tokens = lock_unpoisoned(&self.scheduler).cancel_stream_rev(stream_key, decode_rev);
+        let tokens = {
+            let mut sched = lock_unpoisoned(&self.scheduler);
+            let tokens = sched.cancel_stream_rev(stream_key, decode_rev);
+            if !tokens.is_empty() {
+                self.bump_flight_rev();
+            }
+            tokens
+        };
         for tok in tokens {
             tok.cancel();
         }
@@ -511,6 +593,9 @@ impl OverlayRuntime {
             let mut sched = lock_unpoisoned(&self.scheduler);
             for &source_id in &sources {
                 tokens.extend(sched.reset_source(source_id));
+            }
+            if !tokens.is_empty() {
+                self.bump_flight_rev();
             }
         }
         {

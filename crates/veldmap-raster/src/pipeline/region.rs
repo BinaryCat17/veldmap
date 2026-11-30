@@ -196,20 +196,11 @@ pub fn aligned_block_footprint_bytes(ranges: &[ByteRange], block_size: usize) ->
 
 /// Conservative aligned-block byte footprint upper bound of a [`PrefetchPlan`]
 /// under `block_size` (exact unique aligned blocks for [`PrefetchPlan::ByteRanges`],
-/// unique key count × `block_size` for [`PrefetchPlan::ObjectKeys`], and `0` for
-/// [`PrefetchPlan::None`]).
+/// and `0` for [`PrefetchPlan::None`]).
 pub fn prefetch_plan_footprint_bytes(plan: &PrefetchPlan, block_size: usize) -> usize {
     match plan {
         PrefetchPlan::None => 0,
         PrefetchPlan::ByteRanges(ranges) => aligned_block_footprint_bytes(ranges, block_size),
-        PrefetchPlan::ObjectKeys(keys) => {
-            let unique: HashSet<&str> = keys
-                .iter()
-                .map(String::as_str)
-                .filter(|k| !k.is_empty())
-                .collect();
-            unique.len().saturating_mul(block_size.max(1))
-        }
     }
 }
 
@@ -235,22 +226,15 @@ pub fn batch_region_chunk_plans(
     let mut start = 0usize;
     while start < plans.len() {
         let mut batch_blocks = HashSet::new();
-        let mut batch_keys: HashSet<&str> = HashSet::new();
         match &plans[start].prefetch {
             PrefetchPlan::None => {}
             PrefetchPlan::ByteRanges(ranges) => {
                 insert_aligned_blocks(ranges, blk, &mut batch_blocks);
             }
-            PrefetchPlan::ObjectKeys(keys) => {
-                for k in keys.iter().filter(|k| !k.is_empty()) {
-                    batch_keys.insert(k.as_str());
-                }
-            }
         }
         let mut end = start + 1;
         while end < plans.len() {
             let mut probe_blocks = Vec::new();
-            let mut probe_keys: Vec<&str> = Vec::new();
             let mut exceeded = false;
             match &plans[end].prefetch {
                 PrefetchPlan::None => {}
@@ -273,34 +257,18 @@ pub fn batch_region_chunk_plans(
                         }
                     }
                 }
-                PrefetchPlan::ObjectKeys(keys) => {
-                    for k in keys.iter().filter(|k| !k.is_empty()) {
-                        if !batch_keys.contains(k.as_str()) {
-                            probe_keys.push(k.as_str());
-                        }
-                    }
-                }
             }
             if exceeded {
                 break;
             }
             probe_blocks.sort_unstable();
             probe_blocks.dedup();
-            probe_keys.sort_unstable();
-            probe_keys.dedup();
-            let next_units = batch_blocks
-                .len()
-                .saturating_add(batch_keys.len())
-                .saturating_add(probe_blocks.len())
-                .saturating_add(probe_keys.len());
+            let next_units = batch_blocks.len().saturating_add(probe_blocks.len());
             if next_units > max_blocks {
                 break;
             }
             for b in probe_blocks {
                 batch_blocks.insert(b);
-            }
-            for k in probe_keys {
-                batch_keys.insert(k);
             }
             end += 1;
         }
@@ -311,9 +279,8 @@ pub fn batch_region_chunk_plans(
 }
 
 /// Collect and coalesce [`PrefetchPlan`] entries across `plans[batch_range]`
-/// (`gap = 0` for byte ranges, sorted/deduped for object keys) so the aligned
-/// footprint matches [`batch_region_chunk_plans`] without pinning intervening
-/// gap blocks past `PrefetchBudget`.
+/// (`gap = 0`) so the aligned footprint matches [`batch_region_chunk_plans`]
+/// without pinning intervening gap blocks past `PrefetchBudget`.
 pub fn collect_batch_prefetch_plan(
     plans: &[RegionChunkPlan],
     batch_range: Range<usize>,
@@ -368,31 +335,12 @@ mod tests {
         let tiny_batches = batch_region_chunk_plans(&plans, blk, blk);
         assert_eq!(tiny_batches, vec![0..1, 1..2, 2..3]);
 
-        // ObjectKeys batching deduplicates shared keys and enforces cap.
-        let obj_plans = vec![
-            RegionChunkPlan {
-                chunk_index: 0,
-                rect: PixelRect::new(0, 0, 256, 256),
-                prefetch: PrefetchPlan::ObjectKeys(vec!["c/0/0".to_owned(), "c/0/1".to_owned()]),
-            },
-            RegionChunkPlan {
-                chunk_index: 1,
-                rect: PixelRect::new(256, 0, 256, 256),
-                prefetch: PrefetchPlan::ObjectKeys(vec!["c/0/1".to_owned()]),
-            },
-            RegionChunkPlan {
-                chunk_index: 2,
-                rect: PixelRect::new(512, 0, 256, 256),
-                prefetch: PrefetchPlan::ObjectKeys(vec!["c/0/2".to_owned()]),
-            },
-        ];
         assert_eq!(
-            batch_region_chunk_plans(&obj_plans, 2 * blk, blk),
-            vec![0..2, 2..3]
-        );
-        assert_eq!(
-            collect_batch_prefetch_plan(&obj_plans, 0..2),
-            PrefetchPlan::ObjectKeys(vec!["c/0/0".to_owned(), "c/0/1".to_owned()])
+            collect_batch_prefetch_plan(&plans, 0..2),
+            PrefetchPlan::ByteRanges(vec![ByteRange {
+                offset: 0,
+                len: 160 * 1024,
+            }])
         );
     }
 }

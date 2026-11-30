@@ -14,8 +14,7 @@ use crate::sync::CancelToken;
 /// Default internal buffer size for [`BufferedByteReader`] (`64 KiB`).
 const DEFAULT_READER_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Errors returned by synchronous positioned [`ByteSource`] and
-/// [`super::ObjectStore`] operations.
+/// Errors returned by synchronous positioned [`ByteSource`] operations.
 #[derive(Debug, Error)]
 pub enum IoError {
     #[error("I/O operation cancelled")]

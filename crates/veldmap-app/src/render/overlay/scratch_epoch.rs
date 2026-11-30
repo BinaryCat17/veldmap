@@ -11,14 +11,18 @@ use crate::gpu_tiles::GpuTile;
 
 use super::super::bind_groups::TileBindGroupCache;
 use super::super::pipelines::BandMathPipelines;
+use super::super::scissor::resolve_overlay_scissor;
 use super::super::scratch::{MASK_UNCOVERED_SENTINEL, QUIET_NAN_BITS, ScratchTargetPool};
-use super::super::snapshot::{DrawOverlayPatch, DrawScratchBand, DrawScratchMask, DrawSnapshot};
-use super::super::swipe::{ResolvedSwipe, intersect_scissor_rects};
+use super::super::snapshot::{
+    DrawBandEpoch, DrawOverlayPatch, DrawScratchBand, DrawScratchMask, DrawSnapshot,
+    OverlayVertexLayout, WarpPatchSetRef,
+};
+use super::super::swipe::ResolvedSwipe;
 use super::super::uniforms::{
     DynamicUniformArena, ScratchMrtPatchUniform, ScratchSinglePatchUniform, UniformSlot,
 };
 use super::mesh::OverlayMeshPool;
-use super::sanitize_scale_offset;
+use super::{sanitize_scale_offset, stage_patch_uniforms};
 
 /// Borrowed GPU resources shared across `BandMath` and dual-epoch temporal
 /// scratch and composite pass recording.
@@ -40,6 +44,27 @@ pub(super) struct BandMathUniformCtx<'a> {
     pub(super) swipe: Option<ResolvedSwipe>,
 }
 
+impl BandMathUniformCtx<'_> {
+    pub(super) fn resolve_scissor<'a>(
+        &self,
+        layer_id: u64,
+        opacity: f32,
+        ready: bool,
+        patch_sets: impl IntoIterator<Item = WarpPatchSetRef<'a>>,
+    ) -> Option<[u32; 4]> {
+        resolve_overlay_scissor(
+            &self.snapshot.camera,
+            self.width,
+            self.height,
+            self.swipe,
+            layer_id,
+            opacity,
+            ready,
+            patch_sets,
+        )
+    }
+}
+
 /// Prepared dynamic uniform offsets for one float-band + optional `SCL` epoch.
 pub(super) struct PreparedBandEpoch {
     pub(super) mrt_patch_offsets: Option<Vec<Option<u32>>>,
@@ -48,13 +73,10 @@ pub(super) struct PreparedBandEpoch {
     pub(super) has_active_mask: bool,
 }
 
-pub(super) fn empty_prepared_epoch() -> PreparedBandEpoch {
-    PreparedBandEpoch {
-        mrt_patch_offsets: None,
-        per_band_offsets: Vec::new(),
-        mask_offsets: Vec::new(),
-        has_active_mask: false,
-    }
+/// Prepared scene index paired with its [`PreparedBandEpoch`] uniform offsets.
+pub(super) struct PreparedSceneEpoch {
+    pub(super) scene_idx: usize,
+    pub(super) prepared: PreparedBandEpoch,
 }
 
 pub(super) fn mrt_tiles_for_bands(
@@ -85,10 +107,13 @@ fn push_mrt_uniforms(
     bands: &[DrawScratchBand],
 ) -> Vec<Option<u32>> {
     let first = &bands[0].warp;
-    let mut offsets = Vec::with_capacity(first.patches.len());
-    for (patch_idx, patch) in first.patches.iter().enumerate() {
-        let off = meshes.peek(&patch.mesh_key).map(|mesh| {
-            let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
+    stage_patch_uniforms(
+        meshes,
+        arena,
+        eye,
+        &first.patches,
+        Some(OverlayVertexLayout::Standard),
+        |patch_idx, _, offset_eye| {
             let mut uv_rects = [[0.0f32; 4]; 4];
             let mut scale_offsets = [[1.0f32, 0.0, 0.0, 0.0]; 4];
             let mut mip_counts = [1u32; 4];
@@ -100,17 +125,15 @@ fn push_mrt_uniforms(
                     mip_counts[b_idx] = bp.texture.mip_level_count.max(1);
                 }
             }
-            arena.push(&ScratchMrtPatchUniform {
+            ScratchMrtPatchUniform {
                 offset_eye,
                 nan_bits: QUIET_NAN_BITS,
                 uv_rects,
                 scale_offsets,
                 mip_counts,
-            })
-        });
-        offsets.push(off);
-    }
-    offsets
+            }
+        },
+    )
 }
 
 fn push_per_band_uniforms(
@@ -122,22 +145,22 @@ fn push_per_band_uniforms(
     let mut all_band_offs = Vec::with_capacity(bands.len());
     for band in bands {
         let (sc, of) = sanitize_scale_offset(band.scale, band.offset);
-        let mut b_offs = Vec::with_capacity(band.warp.patches.len());
-        for patch in &band.warp.patches {
-            let off = meshes.peek(&patch.mesh_key).map(|mesh| {
-                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
-                arena.push(&ScratchSinglePatchUniform {
-                    offset_eye,
-                    scale: sc,
-                    uv_rect: patch.uv_rect,
-                    offset: of,
-                    mip_count: patch.texture.mip_level_count.max(1),
-                    has_nodata: 0,
-                    nodata_value: 0,
-                })
-            });
-            b_offs.push(off);
-        }
+        let b_offs = stage_patch_uniforms(
+            meshes,
+            arena,
+            eye,
+            &band.warp.patches,
+            Some(OverlayVertexLayout::Standard),
+            |_, patch, offset_eye| ScratchSinglePatchUniform {
+                offset_eye,
+                scale: sc,
+                uv_rect: patch.uv_rect,
+                offset: of,
+                mip_count: patch.texture.mip_level_count.max(1),
+                has_nodata: 0,
+                nodata_value: 0,
+            },
+        );
         all_band_offs.push(b_offs);
     }
     all_band_offs
@@ -151,27 +174,28 @@ fn push_mask_uniforms(
     scl_mask_enabled: bool,
 ) -> (Vec<Option<u32>>, bool) {
     let has_active_mask = scl.is_some_and(|m| scl_mask_enabled && !m.warp.is_empty());
-    let mut mask_offsets = Vec::new();
-    if has_active_mask && let Some(scl) = scl {
+    let mask_offsets = if has_active_mask && let Some(scl) = scl {
         let has_nodata = u32::from(scl.nodata_value.is_some());
         let nodata_value = scl.nodata_value.unwrap_or(0);
-        mask_offsets.reserve(scl.warp.patches.len());
-        for patch in &scl.warp.patches {
-            let off = meshes.peek(&patch.mesh_key).map(|mesh| {
-                let offset_eye = (mesh.origin_ecef_m - eye).as_vec3().to_array();
-                arena.push(&ScratchSinglePatchUniform {
-                    offset_eye,
-                    scale: 1.0,
-                    uv_rect: patch.uv_rect,
-                    offset: 0.0,
-                    mip_count: 1,
-                    has_nodata,
-                    nodata_value,
-                })
-            });
-            mask_offsets.push(off);
-        }
-    }
+        stage_patch_uniforms(
+            meshes,
+            arena,
+            eye,
+            &scl.warp.patches,
+            Some(OverlayVertexLayout::Standard),
+            |_, patch, offset_eye| ScratchSinglePatchUniform {
+                offset_eye,
+                scale: 1.0,
+                uv_rect: patch.uv_rect,
+                offset: 0.0,
+                mip_count: 1,
+                has_nodata,
+                nodata_value,
+            },
+        )
+    } else {
+        Vec::new()
+    };
     (mask_offsets, has_active_mask)
 }
 
@@ -202,20 +226,35 @@ pub(super) fn push_band_epoch_uniforms(
     }
 }
 
-pub(super) fn apply_swipe_scissor(
-    projected: Option<[u32; 4]>,
-    swipe: Option<ResolvedSwipe>,
-    layer_id: u64,
-    width: u32,
-    height: u32,
-) -> Option<[u32; 4]> {
-    match (projected, swipe) {
-        (Some(proj), Some(sw)) => sw
-            .scissor_for_layer(layer_id, width, height)
-            .and_then(|half| intersect_scissor_rects(proj, half)),
-        (proj, None) => proj,
-        (None, _) => None,
+pub(super) fn push_band_epochs_uniforms(
+    meshes: &OverlayMeshPool,
+    arena: &mut DynamicUniformArena,
+    eye: DVec3,
+    epochs: &[DrawBandEpoch],
+    band_count: usize,
+    scl_mask_enabled: bool,
+    mrt_flags: &[bool],
+) -> Vec<PreparedSceneEpoch> {
+    let mut prepared = Vec::new();
+    for (scene_idx, epoch) in epochs.iter().enumerate() {
+        if !epoch.has_bands(band_count) {
+            continue;
+        }
+        let use_mrt = mrt_flags.get(scene_idx).copied().unwrap_or(false);
+        prepared.push(PreparedSceneEpoch {
+            scene_idx,
+            prepared: push_band_epoch_uniforms(
+                meshes,
+                arena,
+                eye,
+                &epoch.bands[..band_count],
+                epoch.scl.as_ref(),
+                scl_mask_enabled,
+                use_mrt,
+            ),
+        });
     }
+    prepared
 }
 
 pub(super) fn color_clear_attachment(
@@ -228,6 +267,20 @@ pub(super) fn color_clear_attachment(
         resolve_target: None,
         ops: wgpu::Operations {
             load: wgpu::LoadOp::Clear(clear_color),
+            store: wgpu::StoreOp::Store,
+        },
+    })
+}
+
+pub(super) fn color_load_attachment(
+    view: &wgpu::TextureView,
+) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Load,
             store: wgpu::StoreOp::Store,
         },
     })
@@ -416,16 +469,18 @@ pub(super) fn record_band_epoch_scratch<'a>(
     true
 }
 
-/// Fill `float_views[0..count]` with quiet-NaN across `scissor` (used when one
-/// epoch of a `BandMathRgb` cross-fade has no loaded bands yet).
+/// Fill `views` (`1..=4` `R32Float` targets) with quiet-NaN across `scissor`
+/// (used both to initialize Epoch A's `float_views[n]` reduction target before
+/// `LoadOp::Load` passes and when a `BandMathRgb` cross-fade epoch has no
+/// loaded bands yet).
 pub(super) fn clear_float_scratch_to_nan<'a>(
     encoder: &mut wgpu::CommandEncoder,
     scissor: [u32; 4],
-    count: usize,
+    views: &[wgpu::TextureView],
     ctx: &BandMathPassCtx<'a>,
 ) {
     let [sx, sy, sw, sh] = scissor;
-    let (attachments, n) = float_clear_attachments(ctx.scratch.float_views(), count);
+    let (attachments, n) = float_clear_attachments(views, views.len());
     if n == 0 {
         return;
     }

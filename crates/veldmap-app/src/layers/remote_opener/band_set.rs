@@ -11,9 +11,7 @@ use veldmap_raster::ExternalBandMeta;
 
 use super::super::asset::RemoteAssetMeta;
 use super::super::runtime::OverlayRuntime;
-use super::super::{
-    BandMathAssetOpenSpec, CrsOverride, RemoteCogSourceSpec, StacItemRefreshPolicy,
-};
+use super::super::{BandMathAssetOpenSpec, CrsOverride, RemoteCogSourceSpec};
 use super::OpenedBandAsset;
 use super::single::{RemoteAssetMetaInput, build_remote_asset_meta};
 
@@ -128,7 +126,6 @@ pub(super) enum ValidatedBandAsset {
         meta: Box<RemoteAssetMeta>,
         extra_headers: Vec<(String, String)>,
         external_bands: Vec<ExternalBandMeta>,
-        refresh_policy: Option<StacItemRefreshPolicy>,
         band_index: u16,
     },
 }
@@ -188,7 +185,7 @@ fn validate_band_math_asset(
                     is_scl,
                     stac_item_href,
                     asset_key,
-                    refresh_policy: refresh_policy.clone(),
+                    refresh_policy,
                 },
                 Some(&prefix),
             )?;
@@ -199,7 +196,6 @@ fn validate_band_math_asset(
                 meta: Box::new(meta),
                 extra_headers,
                 external_bands,
-                refresh_policy,
                 band_index,
             })
         }

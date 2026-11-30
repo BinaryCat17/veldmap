@@ -122,8 +122,12 @@ impl OverlayManager {
         id: LayerId,
         target_idx: usize,
     ) -> OverlayMutation {
+        let changed = self.stack.move_to_index(id, target_idx);
+        if changed {
+            self.bump_overlay_rev();
+        }
         OverlayMutation {
-            changed: self.stack.move_to_index(id, target_idx),
+            changed,
             ..OverlayMutation::default()
         }
     }
@@ -157,6 +161,7 @@ impl OverlayManager {
             OverlayEdit::MoveUp => {
                 let changed = self.stack.move_up(id);
                 if changed {
+                    self.bump_overlay_rev();
                     self.click_inspect.clear();
                 }
                 OverlayMutation {
@@ -167,6 +172,7 @@ impl OverlayManager {
             OverlayEdit::MoveDown => {
                 let changed = self.stack.move_down(id);
                 if changed {
+                    self.bump_overlay_rev();
                     self.click_inspect.clear();
                 }
                 OverlayMutation {
@@ -211,6 +217,9 @@ impl OverlayManager {
         changed: bool,
         superseded: Vec<(SourceId, TileStreamSpec)>,
     ) -> OverlayMutation {
+        if changed {
+            self.bump_overlay_rev();
+        }
         let topology_changed = !superseded.is_empty();
         let mut prune_streams = Vec::new();
         for (source_id, old_spec) in superseded {
@@ -244,6 +253,9 @@ impl OverlayManager {
         disabled_scl_streams: Vec<veldmap_core::tile::StreamKey>,
         bm_edit: BandMathEdit,
     ) -> OverlayMutation {
+        if changed {
+            self.bump_overlay_rev();
+        }
         for sk in disabled_scl_streams {
             self.cancel_stream_if_unused(sk);
         }
@@ -281,6 +293,7 @@ impl OverlayManager {
         let relaid = alloc_seq(&mut self.next_relaid);
         layer.apply_rebound_frame(frame, crs_override, relaid);
         let footprint = layer.footprint();
+        self.bump_overlay_rev();
         self.cursor.invalidate_source(source_id);
         self.click_inspect.clear();
         Ok((
@@ -299,6 +312,7 @@ impl OverlayManager {
         let Some(mut removed) = self.stack.remove(id) else {
             return OverlayMutation::default();
         };
+        self.bump_overlay_rev();
         self.click_inspect.clear();
         removed.cancel_stats_job();
         removed.cancel_async_loading();
@@ -346,6 +360,7 @@ impl OverlayManager {
             }
             captured
         };
+        self.bump_overlay_rev();
         self.click_inspect.clear();
         let mut prune_streams = Vec::new();
         if !visible {
@@ -397,6 +412,7 @@ impl OverlayManager {
         if !changed {
             return Ok(OverlayMutation::default());
         }
+        self.bump_overlay_rev();
         self.cancel_stream_if_unused(old_stream);
         let mut prune_streams = Vec::new();
         self.prune_unused_stream_spec(source_id, old_spec, &mut prune_streams);

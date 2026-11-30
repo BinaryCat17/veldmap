@@ -29,46 +29,31 @@ use veldmap_core::geo::{Datum, ExportCrs, US_SURVEY_FOOT_M};
 use crate::RasterError;
 
 use super::georef::geokeys::{
-    CT_TRANSVERSE_MERCATOR, EPSG_UNIT_KILOMETRE, GEOKEY_GEOG_ELLIPSOID, GEOKEY_GEOG_GEODETIC_DATUM,
-    GEOKEY_GEOG_INV_FLATTENING, GEOKEY_GEOG_SEMI_MAJOR_AXIS, GEOKEY_GEOG_SEMI_MINOR_AXIS,
-    GEOKEY_GEOG_TOWGS84, GEOKEY_GEOGRAPHIC_TYPE, GEOKEY_MODEL_TYPE, GEOKEY_PCS_CITATION,
+    CT_TRANSVERSE_MERCATOR, EPSG_ANGULAR_DEGREE, EPSG_UNIT_FOOT, EPSG_UNIT_KILOMETRE,
+    EPSG_UNIT_METRE, EPSG_UNIT_US_SURVEY_FOOT, EPSG_WGS84_GEOGRAPHIC, GEOKEY_DIR_MINOR_REVISION,
+    GEOKEY_DIR_REVISION, GEOKEY_DIR_VERSION, GEOKEY_GEOG_ANGULAR_UNITS, GEOKEY_GEOG_CITATION,
+    GEOKEY_GEOG_ELLIPSOID, GEOKEY_GEOG_GEODETIC_DATUM, GEOKEY_GEOG_INV_FLATTENING,
+    GEOKEY_GEOG_SEMI_MAJOR_AXIS, GEOKEY_GEOG_SEMI_MINOR_AXIS, GEOKEY_GEOG_TOWGS84,
+    GEOKEY_GEOGRAPHIC_TYPE, GEOKEY_LOCATION_SHORT, GEOKEY_MODEL_TYPE, GEOKEY_PCS_CITATION,
     GEOKEY_PROJ_COORD_TRANS, GEOKEY_PROJ_FALSE_EASTING, GEOKEY_PROJ_FALSE_NORTHING,
     GEOKEY_PROJ_LINEAR_UNIT_SIZE, GEOKEY_PROJ_LINEAR_UNITS, GEOKEY_PROJ_NAT_ORIGIN_LAT,
     GEOKEY_PROJ_NAT_ORIGIN_LONG, GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN, GEOKEY_PROJECTED_CS_TYPE,
-    GEOKEY_RASTER_TYPE, GEOKEY_USER_DEFINED, MODEL_TYPE_GEOGRAPHIC, MODEL_TYPE_PROJECTED,
+    GEOKEY_PROJECTION, GEOKEY_RASTER_TYPE, GEOKEY_USER_DEFINED, MODEL_TYPE_GEOGRAPHIC,
+    MODEL_TYPE_PROJECTED,
 };
+use super::raw_decode::apply_floating_point_predictor_row_f32;
 use super::tag_ids::{
+    COMPRESSION_DEFLATE, COMPRESSION_NONE, COMPRESSION_ZSTD, PHOTOMETRIC_BLACK_IS_ZERO,
+    PLANAR_CHUNKY, PREDICTOR_FLOATING_POINT, PREDICTOR_NONE, SAMPLE_FORMAT_IEEE_FP,
     TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_GDAL_METADATA, TAG_GDAL_NODATA, TAG_GEO_ASCII_PARAMS,
     TAG_GEO_DOUBLE_PARAMS, TAG_GEO_KEY_DIRECTORY, TAG_IMAGE_DESCRIPTION, TAG_IMAGE_LENGTH,
     TAG_IMAGE_WIDTH, TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT, TAG_MODEL_TRANSFORMATION,
     TAG_PHOTOMETRIC, TAG_PLANAR_CONFIG, TAG_PREDICTOR, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT,
-    TAG_SAMPLES_PER_PIXEL, TAG_SOFTWARE, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS,
+    TAG_SAMPLES_PER_PIXEL, TAG_SOFTWARE, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TIFF_TYPE_ASCII,
+    TIFF_TYPE_DOUBLE, TIFF_TYPE_LONG, TIFF_TYPE_SHORT, TIFF_VERSION_CLASSIC,
 };
 
-const TIFF_TYPE_ASCII: u16 = 2;
-const TIFF_TYPE_SHORT: u16 = 3;
-const TIFF_TYPE_LONG: u16 = 4;
-const TIFF_TYPE_DOUBLE: u16 = 12;
-
-const COMPRESSION_NONE: u16 = 1;
-const COMPRESSION_DEFLATE: u16 = 8;
-const COMPRESSION_ZSTD: u16 = 50000;
-
-const PREDICTOR_NONE: u16 = 1;
-const PREDICTOR_FLOATING_POINT: u16 = 3;
-
-const PHOTOMETRIC_MIN_IS_BLACK: u16 = 1;
-const PLANAR_CHUNKY: u16 = 1;
-const SAMPLE_FORMAT_IEEE_FP: u16 = 3;
-
-const GEOKEY_GEOG_CITATION: u16 = 2049;
-const GEOKEY_GEOG_ANGULAR_UNITS: u16 = 2054;
-const GEOKEY_PROJECTION: u16 = 3074;
-const EPSG_WGS84_GEOGRAPHIC: u16 = 4326;
-const EPSG_ANGULAR_DEGREE: u16 = 9102;
-const EPSG_UNIT_METRE: u16 = 9001;
-const EPSG_UNIT_FOOT: u16 = 9002;
-const EPSG_UNIT_US_SURVEY_FOOT: u16 = 9003;
+pub use super::georef::geokeys::GeoTiffRasterType;
 
 /// Hard upper bound on strip count (`1,048,576` strips = 8 MiB for
 /// `StripOffsets` + `StripByteCounts`), preventing pathological upfront
@@ -97,32 +82,6 @@ impl GeoTiffCompression {
             Self::Deflate => COMPRESSION_DEFLATE,
             Self::Zstd => COMPRESSION_ZSTD,
             Self::None => COMPRESSION_NONE,
-        }
-    }
-}
-
-/// GeoTIFF `GTRasterTypeGeoKey` (`1025`) pixel reference convention.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GeoTiffRasterType {
-    /// Pixel `(0, 0)` represents the top-left corner of the top-left pixel cell (`1`).
-    #[default]
-    PixelIsArea,
-    /// Pixel `(0, 0)` represents the center of the top-left pixel cell (`2`).
-    PixelIsPoint,
-}
-
-impl GeoTiffRasterType {
-    const fn geokey_code(self) -> u16 {
-        match self {
-            Self::PixelIsArea => 1,
-            Self::PixelIsPoint => 2,
-        }
-    }
-
-    const fn half_pixel_shift(self) -> f64 {
-        match self {
-            Self::PixelIsArea => 0.0,
-            Self::PixelIsPoint => 0.5,
         }
     }
 }
@@ -275,7 +234,8 @@ impl<W: Write + Seek> Float32GeoTiffWriter<W> {
         spec.validate()?;
         let total_strips = spec.strip_count();
         // Classic TIFF little-endian header: "II", magic 42, placeholder IFD offset 0.
-        let header: [u8; 8] = [b'I', b'I', 42, 0, 0, 0, 0, 0];
+        let version = TIFF_VERSION_CLASSIC.to_le_bytes();
+        let header: [u8; 8] = [b'I', b'I', version[0], version[1], 0, 0, 0, 0];
         writer
             .write_all(&header)
             .map_err(|e| RasterError::Encode(format!("failed to write TIFF header: {e}")))?;
@@ -482,7 +442,7 @@ impl<W: Write + Seek> Float32GeoTiffWriter<W> {
             self.predictor_row_buf.resize(row_bytes, 0);
             for row in 0..rows {
                 let src = &pixels[row * width..(row + 1) * width];
-                encode_predictor3_row_f32(src, &mut self.predictor_row_buf);
+                apply_floating_point_predictor_row_f32(src, &mut self.predictor_row_buf);
                 self.raw_buf.extend_from_slice(&self.predictor_row_buf);
             }
         } else {
@@ -491,28 +451,6 @@ impl<W: Write + Seek> Float32GeoTiffWriter<W> {
             }
         }
         Ok(())
-    }
-}
-
-/// Forward TIFF Technical Note 3 (`Predictor = 3`) floating-point encoding for
-/// a single 1-band `f32` row:
-/// 1. Shuffle `width` big-endian `f32` values into 4 contiguous byte planes
-///    (MSB plane first, LSB plane last).
-/// 2. Apply continuous horizontal byte differencing across the entire row with
-///    stride `SamplesPerPixel = 1`.
-fn encode_predictor3_row_f32(src: &[f32], out: &mut [u8]) {
-    let width = src.len();
-    debug_assert_eq!(out.len(), width * 4);
-    for (x, &val) in src.iter().enumerate() {
-        let be = val.to_be_bytes();
-        out[x] = be[0];
-        out[width + x] = be[1];
-        out[width * 2 + x] = be[2];
-        out[width * 3 + x] = be[3];
-    }
-    // Reverse-pass in-place horizontal differencing (stride = 1).
-    for i in (1..out.len()).rev() {
-        out[i] = out[i].wrapping_sub(out[i - 1]);
     }
 }
 
@@ -634,7 +572,7 @@ fn build_ifd_tags(
     tags.push(IfdTag::long(TAG_IMAGE_LENGTH, spec.height));
     tags.push(IfdTag::short(TAG_BITS_PER_SAMPLE, 32));
     tags.push(IfdTag::short(TAG_COMPRESSION, spec.compression.tiff_code()));
-    tags.push(IfdTag::short(TAG_PHOTOMETRIC, PHOTOMETRIC_MIN_IS_BLACK));
+    tags.push(IfdTag::short(TAG_PHOTOMETRIC, PHOTOMETRIC_BLACK_IS_ZERO));
     if let Some(desc) = spec
         .description
         .as_deref()
@@ -923,7 +861,12 @@ fn build_geokeys(
         .map_err(|_| RasterError::Encode("GeoKey count exceeds u16::MAX".to_string()))?;
     let mut directory = Vec::with_capacity(4 + items.len() * 4);
     // GeoTIFF KeyDirectoryVersion=1, KeyRevision=1, MinorRevision=0, NumberOfKeys.
-    directory.extend_from_slice(&[1, 1, 0, key_count]);
+    directory.extend_from_slice(&[
+        GEOKEY_DIR_VERSION,
+        GEOKEY_DIR_REVISION,
+        GEOKEY_DIR_MINOR_REVISION,
+        key_count,
+    ]);
 
     let mut doubles: Vec<f64> = Vec::new();
     let mut ascii = String::new();
@@ -931,7 +874,7 @@ fn build_geokeys(
     for (id, item) in items {
         match item {
             GeoKeyItem::Short(v) => {
-                directory.extend_from_slice(&[id, 0, 1, v]);
+                directory.extend_from_slice(&[id, GEOKEY_LOCATION_SHORT, 1, v]);
             }
             GeoKeyItem::Doubles(vals) => {
                 let offset = u16::try_from(doubles.len()).map_err(|_| {

@@ -165,12 +165,12 @@ fn predictor3_row_encoder_matches_tiff_tn3_golden_bytes() {
     // Plane shuffle -> [3F 40 | 80 00 | 00 00 | 00 00]
     // Stride-1 diff -> [3F 01 40 80 00 00 00 00]
     let mut out = [0u8; 8];
-    encode_predictor3_row_f32(&[1.0_f32, 2.0_f32], &mut out);
+    apply_floating_point_predictor_row_f32(&[1.0_f32, 2.0_f32], &mut out);
     assert_eq!(out, [0x3F, 0x01, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00]);
 
     // [0x3F9E0652, 0xC0490FDB]: exercises all 4 mantissa/exponent byte planes & wrap-around.
     let src = [f32::from_bits(0x3F9E_0652), f32::from_bits(0xC049_0FDB)];
-    encode_predictor3_row_f32(&src, &mut out);
+    apply_floating_point_predictor_row_f32(&src, &mut out);
     assert_eq!(out, [0x3F, 0x81, 0xDE, 0xAB, 0xBD, 0x09, 0x43, 0x89]);
 }
 

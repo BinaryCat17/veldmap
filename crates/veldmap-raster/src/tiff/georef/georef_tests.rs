@@ -1,6 +1,6 @@
 use veldmap_core::geo::{DatumWarning, PULKOVO_1942};
 
-use super::geokeys::{GeoKeyValue, GeoRasterType};
+use super::geokeys::{GeoKeyValue, GeoTiffRasterType};
 use super::*;
 use crate::pipeline::{RasterDescription, frame_from_description};
 
@@ -95,7 +95,7 @@ fn geographic_crs_resolution_placement_and_basic_geo_ties_work_consistently() {
     let area_keys = GeoKeyParams {
         model_type: Some(1),
         projected_crs: Some(32637),
-        raster_type: GeoRasterType::PixelIsArea,
+        raster_type: GeoTiffRasterType::PixelIsArea,
         ..Default::default()
     };
     let tie = [0.0, 0.0, 0.0, 500_000.0, 6_000_000.0, 0.0];
@@ -108,7 +108,7 @@ fn geographic_crs_resolution_placement_and_basic_geo_ties_work_consistently() {
     );
 
     let mut point_keys = area_keys;
-    point_keys.raster_type = GeoRasterType::PixelIsPoint;
+    point_keys.raster_type = GeoTiffRasterType::PixelIsPoint;
     let p_point = geo_placement(&point_keys, &tie, &scale, &[], 100, 100).expect("point placement");
     assert_eq!(
         p_point.affine,
@@ -155,7 +155,7 @@ fn wide_and_global_pixel_is_point_geographic_geotiffs_bind_without_wrapping_or_r
     // 1. Wide 240-deg affine geographic raster `[-120, +120]` must not wrap backwards.
     let area_geo = GeoKeyParams {
         model_type: Some(2),
-        raster_type: GeoRasterType::PixelIsArea,
+        raster_type: GeoTiffRasterType::PixelIsArea,
         ..Default::default()
     };
     let wide_ties = geo_ties(
@@ -200,7 +200,7 @@ fn wide_and_global_pixel_is_point_geographic_geotiffs_bind_without_wrapping_or_r
     // 3. Global 3601x1801 PixelIsPoint rasters in both [-180, 180] and [0, 360].
     let point_geo = GeoKeyParams {
         model_type: Some(2),
-        raster_type: GeoRasterType::PixelIsPoint,
+        raster_type: GeoTiffRasterType::PixelIsPoint,
         ..Default::default()
     };
     for (lon0, expected_center_lon) in [(-180.0_f64, 0.0_f64), (0.0_f64, 180.0_f64)] {

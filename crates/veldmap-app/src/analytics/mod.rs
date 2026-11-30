@@ -2,7 +2,7 @@
 //! polygon/pixel highlighting, and RFC 4180 CSV export (`veldmap-app::analytics`).
 //!
 //! Runs analytical raster scans on a dedicated off-UI-thread
-//! [`SingleThreadWorker`] with immediate [`CancelToken`] cancellation, live
+//! [`JobController`] with immediate [`CancelToken`] cancellation, live
 //! [`Wakeup`]-driven progress updates, and deterministic shutdown joining in
 //! `VeldmapApp::drop`.
 
@@ -20,10 +20,10 @@ use veldmap_core::geo::{
 use veldmap_core::sync::{CancelToken, Wakeup};
 
 use crate::layers::LayerId;
-use crate::layers::eval::AnalyticsLayerTarget;
+use crate::layers::eval::{AnalyticsTargetKind, EvalLayerTarget};
 use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::vectors::VectorLayerId;
-use crate::worker::SingleThreadWorker;
+use crate::worker::JobController;
 
 pub(crate) use csv::export_analytics_csv;
 #[cfg(test)]
@@ -31,8 +31,8 @@ pub(crate) use csv::{export_pixel_series_csv, export_zonal_series_csv};
 #[cfg(test)]
 pub(crate) use engine::{run_pixel_series_job, run_zonal_series_job};
 pub(crate) use types::{
-    AnalyticsAoiOption, AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult,
-    EpochRowStatus, PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
+    AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
+    PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
 };
 
 const ANALYTICS_HIGHLIGHT_FILL: [f32; 4] = [0.18, 0.85, 0.98, 0.28];
@@ -49,45 +49,25 @@ enum RenderedHighlight {
 
 enum AnalyticsCmd {
     PixelSeries {
-        job_id: u64,
-        target: Box<AnalyticsLayerTarget>,
+        target: Box<EvalLayerTarget<AnalyticsTargetKind>>,
         point: GeoPoint,
         metric: AnalyticsMetric,
-        cancel: CancelToken,
     },
     ZonalSeries {
-        job_id: u64,
-        target: Box<AnalyticsLayerTarget>,
+        target: Box<EvalLayerTarget<AnalyticsTargetKind>>,
         aoi_name: String,
         collection: Arc<GeoJsonFeatureCollection>,
         weighting: WeightMode,
         metric: AnalyticsMetric,
-        cancel: CancelToken,
-    },
-}
-
-enum AnalyticsEvent {
-    Progress {
-        job_id: u64,
-        progress: AnalyticsProgress,
-    },
-    Finished {
-        job_id: u64,
-        outcome: Result<AnalyticsResult, String>,
     },
 }
 
 /// Controller managing the dedicated analytics worker thread, cancellation,
 /// live progress, cached results, and linked chart↔globe highlight geometry.
 pub(crate) struct AnalyticsController {
-    worker: SingleThreadWorker<AnalyticsCmd, AnalyticsEvent>,
-    shutdown: CancelToken,
-    active_cancel: CancelToken,
-    next_job_id: u64,
-    active_job_id: Option<u64>,
+    jobs: JobController<AnalyticsCmd, AnalyticsProgress, AnalyticsResult>,
     active_layer_id: Option<LayerId>,
     active_vector_id: Option<VectorLayerId>,
-    progress: Option<AnalyticsProgress>,
     result: Option<AnalyticsResult>,
     result_gen: u64,
     result_layer_id: Option<LayerId>,
@@ -103,82 +83,39 @@ pub(crate) struct AnalyticsController {
 
 impl AnalyticsController {
     pub(crate) fn new(wakeup: Wakeup, shutdown: CancelToken) -> Self {
-        let active_cancel = shutdown.child_token();
-        let worker = SingleThreadWorker::spawn("veldmap-analytics", move |rx, tx| {
-            while let Ok(cmd) = rx.recv() {
-                let wake_prog = Arc::clone(&wakeup);
-                let wake_done = Arc::clone(&wakeup);
-                match cmd {
-                    AnalyticsCmd::PixelSeries {
-                        job_id,
-                        target,
-                        point,
-                        metric,
-                        cancel,
-                    } => {
-                        if cancel.is_cancelled() {
-                            continue;
-                        }
-                        let res = engine::run_pixel_series_job(
-                            &target,
-                            point,
-                            metric,
-                            &cancel,
-                            |progress| {
-                                let _ = tx.send(AnalyticsEvent::Progress { job_id, progress });
-                                (wake_prog)();
-                            },
-                        )
-                        .map(AnalyticsResult::Pixel);
-                        let _ = tx.send(AnalyticsEvent::Finished {
-                            job_id,
-                            outcome: res,
-                        });
-                        (wake_done)();
-                    }
-                    AnalyticsCmd::ZonalSeries {
-                        job_id,
-                        target,
-                        aoi_name,
-                        collection,
-                        weighting,
-                        metric,
-                        cancel,
-                    } => {
-                        if cancel.is_cancelled() {
-                            continue;
-                        }
-                        let res = engine::run_zonal_series_job(
-                            &target,
-                            &aoi_name,
-                            &collection,
-                            weighting,
-                            metric,
-                            &cancel,
-                            |progress| {
-                                let _ = tx.send(AnalyticsEvent::Progress { job_id, progress });
-                                (wake_prog)();
-                            },
-                        )
-                        .map(AnalyticsResult::Zonal);
-                        let _ = tx.send(AnalyticsEvent::Finished {
-                            job_id,
-                            outcome: res,
-                        });
-                        (wake_done)();
-                    }
-                }
-            }
-        });
-        Self {
-            worker,
+        let jobs = JobController::spawn(
+            "veldmap-analytics",
+            wakeup,
             shutdown,
-            active_cancel,
-            next_job_id: 1,
-            active_job_id: None,
+            |cmd, cancel, on_progress| match cmd {
+                AnalyticsCmd::PixelSeries {
+                    target,
+                    point,
+                    metric,
+                } => engine::run_pixel_series_job(&target, point, metric, cancel, on_progress)
+                    .map(AnalyticsResult::Pixel),
+                AnalyticsCmd::ZonalSeries {
+                    target,
+                    aoi_name,
+                    collection,
+                    weighting,
+                    metric,
+                } => engine::run_zonal_series_job(
+                    &target,
+                    &aoi_name,
+                    &collection,
+                    weighting,
+                    metric,
+                    cancel,
+                    on_progress,
+                )
+                .map(AnalyticsResult::Zonal),
+            },
+        );
+        Self {
+            jobs,
             active_layer_id: None,
             active_vector_id: None,
-            progress: None,
             result: None,
             result_gen: 0,
             result_layer_id: None,
@@ -194,11 +131,11 @@ impl AnalyticsController {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.active_job_id.is_some()
+        self.jobs.is_running()
     }
 
     pub(crate) fn progress(&self) -> Option<&AnalyticsProgress> {
-        self.progress.as_ref()
+        self.jobs.progress()
     }
 
     pub(crate) fn result(&self) -> Option<&AnalyticsResult> {
@@ -231,12 +168,9 @@ impl AnalyticsController {
 
     /// Cancel any in-flight analytics scan immediately.
     pub(crate) fn cancel_active(&mut self) {
-        self.active_cancel.cancel();
-        self.active_cancel = self.shutdown.child_token();
-        self.active_job_id = None;
+        self.jobs.cancel();
         self.active_layer_id = None;
         self.active_vector_id = None;
-        self.progress = None;
     }
 
     /// Clear transient globe highlight and hover/selection state (e.g. when
@@ -308,131 +242,108 @@ impl AnalyticsController {
         had
     }
 
-    fn prepare_job(
+    fn start_job(
         &mut self,
         layer_id: LayerId,
         vector_layer_id: Option<VectorLayerId>,
         layer_name: &str,
         picked_point: Option<GeoPoint>,
-    ) -> (u64, CancelToken) {
+        cmd: AnalyticsCmd,
+    ) {
         self.cancel_active();
-        let job_id = self.next_job_id;
-        self.next_job_id = self.next_job_id.saturating_add(1);
-        let cancel = self.active_cancel.clone();
-        self.active_job_id = Some(job_id);
         self.active_layer_id = Some(layer_id);
         self.active_vector_id = vector_layer_id;
         self.last_error = None;
         self.picked_point = picked_point;
         self.selected_polygon_idx = None;
         self.hovered_polygon_idx = None;
-        self.progress = Some(AnalyticsProgress {
+        self.rebuild_highlight_geometry();
+        let initial_progress = AnalyticsProgress {
             completed_epochs: 0,
             total_epochs: 1,
             completed_chunks: 0,
             total_chunks: 1,
             current_label: layer_name.to_owned(),
-        });
-        (job_id, cancel)
+        };
+        if self.jobs.start(cmd, initial_progress).is_err() {
+            self.active_layer_id = None;
+            self.active_vector_id = None;
+            self.last_error = Some("Analytics worker is unavailable".to_owned());
+        }
     }
 
     /// Queue a 1D pixel time-series scan at `point`.
     pub(crate) fn start_pixel_series(
         &mut self,
-        target: AnalyticsLayerTarget,
+        target: EvalLayerTarget<AnalyticsTargetKind>,
         point: GeoPoint,
         metric: AnalyticsMetric,
     ) {
-        let (job_id, cancel) =
-            self.prepare_job(target.layer_id, None, &target.layer_name, Some(point));
-        self.rebuild_highlight_geometry();
-        if !self.worker.send(AnalyticsCmd::PixelSeries {
-            job_id,
-            target: Box::new(target),
-            point,
-            metric,
-            cancel,
-        }) {
-            self.active_job_id = None;
-            self.active_layer_id = None;
-            self.progress = None;
-            self.last_error = Some("Analytics worker is unavailable".to_owned());
-        }
+        let layer_id = target.layer_id;
+        let layer_name = target.layer_name.clone();
+        self.start_job(
+            layer_id,
+            None,
+            &layer_name,
+            Some(point),
+            AnalyticsCmd::PixelSeries {
+                target: Box::new(target),
+                point,
+                metric,
+            },
+        );
     }
 
     /// Queue a multi-polygon AOI zonal statistics / temporal series scan.
     pub(crate) fn start_zonal_series(
         &mut self,
-        target: AnalyticsLayerTarget,
+        target: EvalLayerTarget<AnalyticsTargetKind>,
         vector_layer_id: VectorLayerId,
         aoi_name: String,
         collection: Arc<GeoJsonFeatureCollection>,
         weighting: WeightMode,
         metric: AnalyticsMetric,
     ) {
-        let (job_id, cancel) = self.prepare_job(
-            target.layer_id,
+        let layer_id = target.layer_id;
+        let layer_name = target.layer_name.clone();
+        self.start_job(
+            layer_id,
             Some(vector_layer_id),
-            &target.layer_name,
+            &layer_name,
             None,
+            AnalyticsCmd::ZonalSeries {
+                target: Box::new(target),
+                aoi_name,
+                collection,
+                weighting,
+                metric,
+            },
         );
-        self.rebuild_highlight_geometry();
-        if !self.worker.send(AnalyticsCmd::ZonalSeries {
-            job_id,
-            target: Box::new(target),
-            aoi_name,
-            collection,
-            weighting,
-            metric,
-            cancel,
-        }) {
-            self.active_job_id = None;
-            self.active_layer_id = None;
-            self.active_vector_id = None;
-            self.progress = None;
-            self.last_error = Some("Analytics worker is unavailable".to_owned());
-        }
     }
 
     /// Drain worker events without blocking. Returns `true` if visible state
     /// or globe highlight changed.
     pub(crate) fn poll(&mut self) -> bool {
-        let mut changed = false;
-        while let Some(ev) = self.worker.try_recv() {
-            match ev {
-                AnalyticsEvent::Progress { job_id, progress } => {
-                    if self.active_job_id == Some(job_id) {
-                        self.progress = Some(progress);
-                        changed = true;
-                    }
+        let poll = self.jobs.poll();
+        if let Some((_job_id, outcome)) = poll.finished {
+            let fin_layer = self.active_layer_id.take();
+            let fin_vector = self.active_vector_id.take();
+            match outcome {
+                Ok(res) => {
+                    self.result_gen = self.result_gen.saturating_add(1);
+                    self.result_layer_id = fin_layer;
+                    self.result_vector_id = fin_vector;
+                    self.result = Some(res);
+                    self.last_error = None;
+                    self.rebuild_highlight_geometry();
                 }
-                AnalyticsEvent::Finished { job_id, outcome } => {
-                    if self.active_job_id != Some(job_id) {
-                        continue;
-                    }
-                    self.active_job_id = None;
-                    let fin_layer = self.active_layer_id.take();
-                    let fin_vector = self.active_vector_id.take();
-                    self.progress = None;
-                    match outcome {
-                        Ok(res) => {
-                            self.result_gen = self.result_gen.saturating_add(1);
-                            self.result_layer_id = fin_layer;
-                            self.result_vector_id = fin_vector;
-                            self.result = Some(res);
-                            self.last_error = None;
-                            self.rebuild_highlight_geometry();
-                        }
-                        Err(err) if err == "cancelled" => {}
-                        Err(err) => {
-                            self.last_error = Some(err);
-                        }
-                    }
-                    changed = true;
+                Err(err) if err == "cancelled" => {}
+                Err(err) => {
+                    self.last_error = Some(err);
                 }
             }
         }
-        changed
+        poll.changed
     }
 
     /// Update hovered polygon highlight from the Analytics chart/table. Returns
@@ -552,21 +463,15 @@ impl AnalyticsController {
 
     /// Phase 1 shutdown: cancel any active scan and close the command channel.
     pub(crate) fn begin_shutdown(&mut self) {
-        self.active_cancel.cancel();
-        self.worker.close_channel();
+        self.jobs.begin_shutdown();
+        self.active_layer_id = None;
+        self.active_vector_id = None;
     }
 
     /// Phase 3 shutdown: deterministically join the analytics worker thread
     /// before `NetContext` (`tokio::Runtime`) and SQLite teardown.
     pub(crate) fn join(&mut self) {
-        self.worker.join();
-    }
-}
-
-impl Drop for AnalyticsController {
-    fn drop(&mut self) {
-        self.begin_shutdown();
-        self.join();
+        self.jobs.join();
     }
 }
 

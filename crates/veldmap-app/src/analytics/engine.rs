@@ -29,12 +29,12 @@ use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RegionChunkPlan
 use crate::colormap::sentinel2_scl_class_name;
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
-    AnalyticsLayerTarget, AnalyticsTargetKind, BandInputSpec, DecodedBandWindow, EvalPixelOutcome,
-    MAX_REF_BATCH_DECODED_BYTES, ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig,
-    SlidingBandCache, collection_geocells, decode_band_rect_batched, decode_band_rects_batched,
-    eval_scalar_from_samples, map_ref_pixel_to_band, map_ref_rect_to_band_rect,
-    open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval, partition_ref_batches,
-    prefetch_band_batch_with_retry, read_region_chunk_with_retry, safe_remote_batch_cap_bytes,
+    AnalyticsTargetKind, BandInputSpec, BandWindowReader, DemMosaicTarget, EvalLayerTarget,
+    EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES, PreparedScalarEvaluator, ProjectedPolygonMask,
+    ScalarEvalSpec, SclMaskConfig, collection_geocells, eval_scalar_from_samples,
+    gather_3x3_window, open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval,
+    partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
+    safe_remote_batch_cap_bytes,
 };
 
 use super::csv::normalize_iso8601_utc;
@@ -101,7 +101,7 @@ const MAX_AOI_PIXELS_PER_EPOCH: u64 = 25_000_000;
 const MAX_AOI_MOSAIC_GEOCELLS: usize = 16;
 
 fn eval_pixel_slope_on_band(
-    target: &AnalyticsLayerTarget,
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
     input: &mut BandInputSpec,
     lat_deg: f64,
     lon_deg: f64,
@@ -118,7 +118,7 @@ fn eval_pixel_slope_on_band(
     let y1 = py.saturating_add(1).min(h.saturating_sub(1));
     let rect = PixelRect::from_bounds(x0, y0, x1.saturating_add(1), y1.saturating_add(1));
     let mut refreshed_once = false;
-    let win = decode_band_rect_batched(
+    let win = BandWindowReader::decode_rect(
         &target.ctx,
         input,
         rect,
@@ -137,36 +137,11 @@ fn eval_pixel_slope_on_band(
     })
 }
 
-#[inline]
-fn gather_3x3_window(
-    px: u32,
-    py: u32,
-    width: u32,
-    height: u32,
-    mut sample: impl FnMut(u32, u32) -> Option<f64>,
-) -> [[Option<f64>; 3]; 3] {
-    let mut window = [[None; 3]; 3];
-    for dy in -1_i32..=1 {
-        let ny = py as i64 + i64::from(dy);
-        if ny < 0 || ny >= i64::from(height) {
-            continue;
-        }
-        for dx in -1_i32..=1 {
-            let nx = px as i64 + i64::from(dx);
-            if nx < 0 || nx >= i64::from(width) {
-                continue;
-            }
-            window[(dy + 1) as usize][(dx + 1) as usize] = sample(nx as u32, ny as u32);
-        }
-    }
-    window
-}
-
 /// Evaluate a single pixel `(lat_deg, lon_deg)` on one opened [`ScalarEvalSpec`]
 /// using the chunk region reader (with remote prefetch + 1-retry `401`/`403`
 /// refresh and `ChunkCachePolicy::ReadWrite`).
 fn eval_pixel_on_spec(
-    target: &AnalyticsLayerTarget,
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
     spec: &mut ScalarEvalSpec,
     lat_deg: f64,
     lon_deg: f64,
@@ -183,7 +158,7 @@ fn eval_pixel_on_spec(
             let Some((px, py)) = input.pixel_at(lat_deg, lon_deg) else {
                 return Ok((EvalPixelOutcome::Nodata, None));
             };
-            let win = decode_band_rect_batched(
+            let win = BandWindowReader::decode_rect(
                 &target.ctx,
                 input,
                 PixelRect::new(px, py, 1, 1),
@@ -213,7 +188,7 @@ fn eval_pixel_on_spec(
             for band in bands.iter_mut() {
                 let mut band_refreshed = false;
                 if let Some((px, py)) = band.pixel_at(lat_deg, lon_deg) {
-                    let win = decode_band_rect_batched(
+                    let win = BandWindowReader::decode_rect(
                         &target.ctx,
                         band,
                         PixelRect::new(px, py, 1, 1),
@@ -229,7 +204,7 @@ fn eval_pixel_on_spec(
             let scl_class = if let Some(scl_band) = scl.as_mut() {
                 let mut scl_refreshed = false;
                 if let Some((px, py)) = scl_band.pixel_at(lat_deg, lon_deg) {
-                    let win = decode_band_rect_batched(
+                    let win = BandWindowReader::decode_rect(
                         &target.ctx,
                         scl_band,
                         PixelRect::new(px, py, 1, 1),
@@ -254,7 +229,7 @@ fn eval_pixel_on_spec(
 /// Run a complete 1D pixel time-series (or static single-pixel) scan off the UI
 /// thread, invoking `on_progress` as epochs complete.
 pub(crate) fn run_pixel_series_job(
-    target: &AnalyticsLayerTarget,
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
     point: GeoPoint,
     metric: AnalyticsMetric,
     cancel: &CancelToken,
@@ -304,13 +279,12 @@ pub(crate) fn run_pixel_series_job(
                 points: vec![pt],
             })
         }
-        AnalyticsTargetKind::DemMosaic {
+        AnalyticsTargetKind::DemMosaic(DemMosaicTarget {
             preset,
             base_url,
             open_geocells,
             negative_ocean,
-            ..
-        } => {
+        }) => {
             let (formula_or_band, unit) = match metric {
                 AnalyticsMetric::SlopeDeg => ("Slope".to_owned(), Some("°".to_owned())),
                 AnalyticsMetric::Default => ("Elevation".to_owned(), Some("m".to_owned())),
@@ -409,7 +383,7 @@ pub(crate) fn run_pixel_series_job(
                 let timestamp_utc = normalize_iso8601_utc(&ep.sort_key, &ep.date_label);
 
                 let opened = open_timeline_epoch_for_eval(
-                    target,
+                    &target.ctx,
                     ep,
                     band_math_style.as_ref(),
                     band_math_formula_label.as_deref(),
@@ -544,7 +518,7 @@ impl EpochScanError {
     }
 }
 
-/// Soft cap on decoded `f64` chunks retained in [`SlidingBandCache`] during
+/// Soft cap on decoded `f64` chunks retained in [`BandWindowReader`] during
 /// multi-chunk zonal `Slope (°)` scans (`32 MiB` = 16 `512×512` `f64` tiles,
 /// holding 2 full rows of an 8-column COP-DEM geocell so interior chunks decode
 /// ~1× instead of re-decoding 3×3 halos per chunk).
@@ -662,7 +636,7 @@ fn pixel_angular_area_deg2(frame: &Frame, width: u32, height: u32) -> f64 {
     reason = "single-band zonal scan helper shares state across static single-band and multi-geocell DemMosaic scans"
 )]
 fn scan_zonal_single_band_into(
-    target: &AnalyticsLayerTarget,
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
     ref_band: &mut BandInputSpec,
     polygons: &[AoiPolygonInfo],
     accumulators: &mut [ZonalAccumulator],
@@ -694,12 +668,12 @@ fn scan_zonal_single_band_into(
     let mut done_chunks = 0usize;
 
     if metric == AnalyticsMetric::SlopeDeg {
-        // Use a single row-major budget-aware SlidingBandCache directly over
+        // Use a single row-major budget-aware BandWindowReader directly over
         // `plans` so each chunk + 1-px halo neighbor is fetched & decoded at
         // most once under `SLOPE_CACHE_MAX_BYTES` (eliminating 4x–10x re-decode
         // amplification across tile/strip boundaries).
         let z_to_metres = ref_band.vertical_to_metres;
-        let mut halo_cache = SlidingBandCache::new();
+        let mut halo_cache = BandWindowReader::new();
         for plan in &plans {
             if ctx.cancel.is_cancelled() {
                 return Err(EpochScanError::Cancelled);
@@ -883,7 +857,7 @@ fn pixel_owned_by_geocell(
     reason = "zonal epoch scan bundles target, spec, polygons, weighting, metric, metadata, and progress callback"
 )]
 fn scan_zonal_epoch(
-    target: &AnalyticsLayerTarget,
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
     spec: &mut ScalarEvalSpec,
     polygons: &[AoiPolygonInfo],
     weighting: WeightMode,
@@ -901,57 +875,52 @@ fn scan_zonal_epoch(
         })
         .collect();
 
-    let (formula, ref_band, rest_bands, mut scl_opt, scl_mask) = match spec {
-        ScalarEvalSpec::Single { input, .. } => {
-            let mut cumulative_bbox_px = 0u64;
-            scan_zonal_single_band_into(
-                target,
-                input,
-                polygons,
-                &mut accumulators,
-                weighting,
-                metric,
-                None,
-                &mut cumulative_bbox_px,
-                &meta,
-                ctx,
-                on_progress,
-            )?;
-            return Ok(finalize_zonal_rows(
-                polygons,
-                accumulators,
-                meta.epoch_index,
-                meta.date_label,
-                meta.timestamp_utc,
-            ));
-        }
-        ScalarEvalSpec::BandMath {
-            formula,
-            bands,
-            scl,
-            scl_mask,
-            ..
-        } => {
-            if metric == AnalyticsMetric::SlopeDeg {
-                return Err(EpochScanError::Guardrail(
-                    "Slope (°) metric requires a single-band DEM/raster or global DEM mosaic layer"
-                        .to_owned(),
-                ));
-            }
-            let (first, rest) = bands.split_first_mut().ok_or_else(|| {
-                EpochScanError::EpochFailed("Band Math spec missing reference band".to_owned())
-            })?;
-            (*formula, first, rest, scl.as_mut(), *scl_mask)
-        }
+    if let ScalarEvalSpec::Single { input, .. } = spec {
+        let mut cumulative_bbox_px = 0u64;
+        scan_zonal_single_band_into(
+            target,
+            input,
+            polygons,
+            &mut accumulators,
+            weighting,
+            metric,
+            None,
+            &mut cumulative_bbox_px,
+            &meta,
+            ctx,
+            on_progress,
+        )?;
+        return Ok(finalize_zonal_rows(
+            polygons,
+            accumulators,
+            meta.epoch_index,
+            meta.date_label,
+            meta.timestamp_utc,
+        ));
+    }
+    if metric == AnalyticsMetric::SlopeDeg {
+        return Err(EpochScanError::Guardrail(
+            "Slope (°) metric requires a single-band DEM/raster or global DEM mosaic layer"
+                .to_owned(),
+        ));
+    }
+
+    let (ref_frame, ref_w, ref_h) = {
+        let ref_band = spec.reference_input();
+        (
+            Arc::clone(&ref_band.frame),
+            ref_band.width(),
+            ref_band.height(),
+        )
     };
 
-    let ref_frame = Arc::clone(&ref_band.frame);
-    let ref_w = ref_band.width();
-    let ref_h = ref_band.height();
-
     let mut bbox_px_sum = 0u64;
-    let Some(PreparedZonalGrid { projected, plans }) =
-        prepare_projected_zonal_grid(ref_band, polygons, &mut bbox_px_sum, ctx.cancel)?
+    let Some(PreparedZonalGrid { projected, plans }) = prepare_projected_zonal_grid(
+        spec.reference_input(),
+        polygons,
+        &mut bbox_px_sum,
+        ctx.cancel,
+    )?
     else {
         return Ok(finalize_zonal_rows(
             polygons,
@@ -963,42 +932,22 @@ fn scan_zonal_epoch(
     };
     let total_chunks = plans.len().max(1);
 
-    // Compose direct pixel-to-pixel affines once when secondary bands / SCL
-    // share `bands[0]`'s projected CRS (zero per-pixel trig).
-    let sec_affines: Vec<Option<[f64; 6]>> = rest_bands
-        .iter()
-        .map(|b| ref_frame.pixel_affine_to(ref_w, ref_h, &b.frame, b.width(), b.height()))
-        .collect();
-    let scl_affine: Option<[f64; 6]> = scl_opt
-        .as_deref()
-        .filter(|_| scl_mask.enabled)
-        .and_then(|s| ref_frame.pixel_affine_to(ref_w, ref_h, &s.frame, s.width(), s.height()));
+    let mut eval =
+        PreparedScalarEvaluator::new(spec.clone(), Arc::clone(&ref_frame), ref_w, ref_h, true);
+    let effective_ref_decoded_cap = ((MAX_REF_BATCH_DECODED_BYTES as f64)
+        / eval.max_secondary_area_ratio())
+    .max(65_536.0) as usize;
+    let has_secondary_or_scl = eval.has_secondary_or_scl();
 
-    // When a secondary band is finer than `bands[0]` (e.g., 60 m ref + 10 m
-    // secondary = 36x pixel area), scale down the reference decoded batch cap so
-    // secondary decoded windows stay bounded in RAM.
-    let mut max_sec_ratio = 1.0_f64;
-    for (i, band) in rest_bands.iter().enumerate() {
-        let ratio = sec_affines[i]
-            .map(|m| (m[0] * m[4] - m[1] * m[3]).abs())
-            .filter(|r| r.is_finite() && *r > 0.0)
-            .unwrap_or_else(|| {
-                let ref_px = f64::from(ref_w.max(1)) * f64::from(ref_h.max(1));
-                let dst_px = f64::from(band.width().max(1)) * f64::from(band.height().max(1));
-                dst_px / ref_px
-            });
-        max_sec_ratio = max_sec_ratio.max(ratio);
-    }
-    let effective_ref_decoded_cap =
-        ((MAX_REF_BATCH_DECODED_BYTES as f64) / max_sec_ratio).max(65_536.0) as usize;
-
-    let batch_cap = safe_remote_batch_cap_bytes(ref_band, target.net().as_ref());
+    let batch_cap = {
+        let (ref_band, _) = eval
+            .ref_band_and_refreshed_mut()
+            .ok_or_else(|| EpochScanError::EpochFailed("missing reference band".to_owned()))?;
+        safe_remote_batch_cap_bytes(ref_band, target.net().as_ref())
+    };
     let batches = partition_ref_batches(&plans, batch_cap, effective_ref_decoded_cap);
 
-    let mut ref_refreshed = false;
-    let mut sec_refreshed = vec![false; rest_bands.len()];
-    let mut scl_refreshed = false;
-    let mut band_vals: Vec<Option<f64>> = vec![None; 1 + rest_bands.len()];
+    let mut band_vals: Vec<Option<f64>> = Vec::with_capacity(4);
     let mut done_chunks = 0usize;
 
     for range in batches {
@@ -1011,102 +960,55 @@ fn scan_zonal_epoch(
         });
 
         // 1. Prefetch + decode reference band chunks for this batch, then drop pin.
-        let _pin = prefetch_band_batch_with_retry(
-            &target.ctx,
-            ref_band,
-            &plans,
-            range.clone(),
-            &mut ref_refreshed,
-            ctx.cancel,
-        )
-        .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;
         let mut ref_chunks = Vec::with_capacity(range.len());
-        for plan in &plans[range] {
-            let chunk = read_region_chunk_with_retry(
+        {
+            let (ref_band, ref_refreshed) = eval
+                .ref_band_and_refreshed_mut()
+                .ok_or_else(|| EpochScanError::EpochFailed("missing reference band".to_owned()))?;
+            let _pin = prefetch_band_batch_with_retry(
                 &target.ctx,
                 ref_band,
-                plan.chunk_index,
-                ChunkCachePolicy::ReadOnly,
-                &mut ref_refreshed,
-                ctx,
+                &plans,
+                range.clone(),
+                ref_refreshed,
+                ctx.cancel,
             )
             .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;
-            ref_chunks.push(chunk);
-            done_chunks += 1;
+            for plan in &plans[range] {
+                let chunk = read_region_chunk_with_retry(
+                    &target.ctx,
+                    ref_band,
+                    plan.chunk_index,
+                    ChunkCachePolicy::ReadOnly,
+                    ref_refreshed,
+                    ctx,
+                )
+                .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;
+                ref_chunks.push(chunk);
+                done_chunks += 1;
+            }
         }
-        drop(_pin);
 
         // Compute the tight per-(chunk ∩ polygon) reference sub-rects so
         // spatially disjoint polygons never cause BandMath secondary/SCL bands
         // to download or decode intervening empty space.
-        let active_ref_rects: Vec<PixelRect> = if rest_bands.is_empty() && !scl_mask.enabled {
-            Vec::new()
-        } else {
-            let mut rects = Vec::new();
+        if has_secondary_or_scl {
+            let mut active_ref_rects = Vec::new();
             for chunk in &ref_chunks {
                 for proj in &projected {
                     if let Some(inter) = intersect_rects(chunk.rect, proj.bounds) {
-                        rects.push(inter);
+                        active_ref_rects.push(inter);
                     }
                 }
             }
-            rects
-        };
-
-        // 2. Decode strictly intersecting secondary band windows sequentially
-        //    (dropping each RemotePin before starting the next band).
-        let mut sec_windows: Vec<Option<DecodedBandWindow>> = Vec::with_capacity(rest_bands.len());
-        for (i, band) in rest_bands.iter_mut().enumerate() {
-            let mapped_rects: Vec<PixelRect> = active_ref_rects
-                .iter()
-                .filter_map(|&r| {
-                    map_ref_rect_to_band_rect(r, &ref_frame, ref_w, ref_h, band, sec_affines[i])
-                })
-                .collect();
-            if mapped_rects.is_empty() {
-                sec_windows.push(None);
-            } else {
-                let win = decode_band_rects_batched(
-                    &target.ctx,
-                    band,
-                    &mapped_rects,
-                    ChunkCachePolicy::ReadOnly,
-                    &mut sec_refreshed[i],
-                    ctx,
-                )
-                .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;
-                sec_windows.push(Some(win));
-            }
+            eval.update_secondary_for_rects(
+                &target.ctx,
+                &active_ref_rects,
+                ChunkCachePolicy::ReadOnly,
+                ctx,
+            )
+            .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;
         }
-
-        // 3. Decode strictly intersecting `SCL` window only when masking is active.
-        let scl_window = if scl_mask.enabled
-            && let Some(scl_band) = scl_opt.as_deref_mut()
-        {
-            let mapped_rects: Vec<PixelRect> = active_ref_rects
-                .iter()
-                .filter_map(|&r| {
-                    map_ref_rect_to_band_rect(r, &ref_frame, ref_w, ref_h, scl_band, scl_affine)
-                })
-                .collect();
-            if mapped_rects.is_empty() {
-                None
-            } else {
-                Some(
-                    decode_band_rects_batched(
-                        &target.ctx,
-                        scl_band,
-                        &mapped_rects,
-                        ChunkCachePolicy::ReadOnly,
-                        &mut scl_refreshed,
-                        ctx,
-                    )
-                    .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?,
-                )
-            }
-        } else {
-            None
-        };
 
         // 4. Evaluate covered pixels across intersecting polygons.
         for chunk in &ref_chunks {
@@ -1116,37 +1018,10 @@ fn scan_zonal_epoch(
                 }
                 let acc = &mut accumulators[proj.polygon_index];
                 proj.for_each_covered_pixel(chunk.rect, |px, py| {
-                    let scl_class = match (&scl_window, scl_opt.as_deref()) {
-                        (Some(win), Some(scl_band)) => map_ref_pixel_to_band(
-                            px, py, &ref_frame, ref_w, ref_h, scl_band, scl_affine,
-                        )
-                        .and_then(|(sx, sy)| {
-                            win.sample_scl_class(sx, sy, scl_band.nodata_class_lt_32)
-                        }),
-                        _ => None,
-                    };
-                    band_vals[0] = chunk.sample_f64(px, py);
-                    for (i, band) in rest_bands.iter().enumerate() {
-                        band_vals[1 + i] = sec_windows[i].as_ref().and_then(|win| {
-                            map_ref_pixel_to_band(
-                                px,
-                                py,
-                                &ref_frame,
-                                ref_w,
-                                ref_h,
-                                band,
-                                sec_affines[i],
-                            )
-                            .and_then(|(bx, by)| win.sample_f64(bx, by))
-                        });
-                    }
-                    match eval_scalar_from_samples(
-                        Some(formula),
-                        &band_vals,
-                        false,
-                        scl_class,
-                        false,
-                        scl_mask,
+                    match eval.eval_pixel_with_band0(
+                        (px, py),
+                        chunk.sample_f64(px, py),
+                        &mut band_vals,
                     ) {
                         EvalPixelOutcome::Value(v) => {
                             let w = pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py, 1.0);
@@ -1273,7 +1148,7 @@ fn failed_zonal_rows(
 /// Run a multi-polygon AOI zonal statistics / temporal series job off the UI
 /// thread, invoking `on_progress` as epochs and chunks complete.
 pub(crate) fn run_zonal_series_job(
-    target: &AnalyticsLayerTarget,
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
     aoi_name: &str,
     collection: &GeoJsonFeatureCollection,
     weighting: WeightMode,
@@ -1334,13 +1209,12 @@ pub(crate) fn run_zonal_series_job(
                 rows,
             })
         }
-        AnalyticsTargetKind::DemMosaic {
+        AnalyticsTargetKind::DemMosaic(DemMosaicTarget {
             preset,
             base_url,
             open_geocells,
             negative_ocean,
-            ..
-        } => {
+        }) => {
             let geocells = collection_geocells(collection, MAX_AOI_MOSAIC_GEOCELLS).map_err(|_| {
                 format!(
                     "AOI spans more than {MAX_AOI_MOSAIC_GEOCELLS} DEM mosaic geocells (exceeding the {MAX_AOI_MOSAIC_GEOCELLS}-geocell safety guardrail); narrow the AOI or select fewer parcels"
@@ -1480,7 +1354,7 @@ pub(crate) fn run_zonal_series_job(
                 });
 
                 let opened = open_timeline_epoch_for_eval(
-                    target,
+                    &target.ctx,
                     ep,
                     band_math_style.as_ref(),
                     band_math_formula_label.as_deref(),

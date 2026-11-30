@@ -1,14 +1,18 @@
 //! HTTP client construction (`rustls` + `ring`), custom auth header validation,
 //! cancel-token linking, and size-capped response body reading helpers.
 
+use std::future::Future;
 use std::sync::OnceLock;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT_ENCODING, HeaderName, HeaderValue};
 use veldmap_core::sync::{CancelGuard, CancelToken};
 
 use crate::NetError;
-use crate::redact::{EncodedSecret, extract_header_secret};
+use crate::limiter::{HostLimiters, record_rate_limit_cooldown};
+use crate::redact::{EncodedSecret, extract_header_secret, redact_text_many};
 use crate::url::same_url_origin;
 
 /// Parameters for constructing a `rustls` + `ring` HTTP client with split
@@ -147,6 +151,89 @@ pub(crate) async fn read_body_capped(
 /// a malicious or misconfigured server cannot force 16 MiB upfront allocations
 /// before sending any payload bytes.
 const MAX_INITIAL_CAPACITY_BYTES: usize = 256 * 1024;
+
+/// Parameters for a single per-host-permitted HTTP attempt executed via
+/// [`execute_permitted_http`].
+pub(crate) struct PermittedHttpRequest<'a> {
+    pub(crate) host_limiters: &'a HostLimiters,
+    pub(crate) host: &'a str,
+    pub(crate) request: reqwest::RequestBuilder,
+    pub(crate) extra_headers: &'a [(HeaderName, HeaderValue)],
+    pub(crate) accept_identity: bool,
+    pub(crate) secrets: &'a [EncodedSecret],
+    pub(crate) rate_limit_default_backoff: Duration,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) request_counter: Option<&'a AtomicU64>,
+}
+
+/// Transport-level failure before response handling in [`execute_permitted_http`].
+#[derive(Debug)]
+pub(crate) enum HttpSendError {
+    Cancelled,
+    Network(String),
+}
+
+/// Acquire a per-host permit via [`HostLimiters::acquire_permit`], attach
+/// optional `Accept-Encoding: identity` and validated custom headers, execute
+/// `request` cancel-aware (`tokio::select!`), record `429`/`503` host
+/// cooldowns, and await `on_response` while still holding the permit.
+///
+/// Because the semaphore permit is owned strictly inside this function's
+/// lexical scope, it is guaranteed to drop before any caller retry sleep,
+/// cooldown wait, or post-download CPU parsing.
+pub(crate) async fn execute_permitted_http<T, Fut>(
+    mut spec: PermittedHttpRequest<'_>,
+    cancel: &CancelToken,
+    on_response: impl FnOnce(reqwest::Response) -> Fut,
+) -> Result<T, HttpSendError>
+where
+    Fut: Future<Output = T>,
+{
+    let permit = match spec.host_limiters.acquire_permit(spec.host, cancel).await {
+        Ok(permit) => permit,
+        Err(_) => return Err(HttpSendError::Cancelled),
+    };
+
+    if spec.accept_identity {
+        spec.request = spec.request.header(ACCEPT_ENCODING, "identity");
+    }
+    for (name, value) in spec.extra_headers {
+        spec.request = spec.request.header(name, value);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(counter) = spec.request_counter {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let resp_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(HttpSendError::Cancelled),
+        res = spec.request.send() => res,
+    };
+    let resp = match resp_res {
+        Ok(resp) => resp,
+        Err(err) => {
+            return Err(HttpSendError::Network(redact_text_many(
+                &err.to_string(),
+                spec.secrets,
+            )));
+        }
+    };
+
+    if matches!(resp.status().as_u16(), 429 | 503) {
+        record_rate_limit_cooldown(
+            spec.host_limiters,
+            spec.host,
+            resp.headers(),
+            spec.rate_limit_default_backoff,
+        );
+    }
+
+    let out = on_response(resp).await;
+    drop(permit);
+    Ok(out)
+}
 
 /// Compliant HTTP `User-Agent` identifying VeldMap.
 pub(crate) fn default_user_agent() -> String {

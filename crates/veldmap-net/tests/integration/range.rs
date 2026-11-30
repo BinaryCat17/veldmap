@@ -16,7 +16,7 @@ use veldmap_net::{
     HttpRangeConfig, HttpRangeSource, NetConfig, NetContext, RANGE_BLOCK_SIZE, RangeOpenError,
 };
 
-use crate::mock_http::{MockHttpServer, write_http_response};
+use veldmap_net::test_support::{MockHttpServer, write_http_response};
 
 #[derive(Clone, Debug)]
 struct RecordedReq {

@@ -7,7 +7,7 @@ use glam::DVec3;
 use crate::geo::{Frame, WGS84, unwind_lon_deg};
 
 use super::grid::MAX_WARP_SEGMENTS;
-use super::warp::{WarpPatch, build_warp_patch};
+use super::warp::{WarpPatch, build_warp_patch_with_geodetic};
 
 /// Minimum squared metric norm `(m / base-px)^2` (`1 um/px` squared) below
 /// which a Jacobian axis is treated as degenerate.
@@ -80,6 +80,17 @@ fn forward_jacobian_and_normal(
     x_px: f64,
     y_px: f64,
 ) -> (DVec3, DVec3, DVec3) {
+    forward_jacobian_from_center(frame, width, height, x_px, y_px, None)
+}
+
+fn forward_jacobian_from_center(
+    frame: &Frame,
+    width: u32,
+    height: u32,
+    x_px: f64,
+    y_px: f64,
+    cached_center: Option<(f64, f64)>,
+) -> (DVec3, DVec3, DVec3) {
     let w = f64::from(width.max(1));
     let h = f64::from(height.max(1));
     let x = x_px.clamp(0.0, w);
@@ -95,7 +106,9 @@ fn forward_jacobian_and_normal(
         return (DVec3::ZERO, DVec3::ZERO, DVec3::Z);
     }
 
-    let (lat0, lon0) = frame.geodetic(x / w, y / h);
+    let (lat0, lon0) = cached_center
+        .filter(|_| x == x_px && y == y_px)
+        .unwrap_or_else(|| frame.geodetic(x / w, y / h));
     if !(lat0.is_finite() && lon0.is_finite()) {
         return (DVec3::ZERO, DVec3::ZERO, DVec3::Z);
     }
@@ -216,9 +229,11 @@ pub fn build_relief_warp_patch(
     segments: u32,
 ) -> ReliefWarpPatch {
     let segs = segments.clamp(1, MAX_WARP_SEGMENTS);
-    let warp = build_warp_patch(frame, width, height, cell_rect, segs);
     let side = (segs + 1) as usize;
     let total = side * side;
+    let mut geodetic = vec![(0.0_f64, 0.0_f64); total];
+    let warp =
+        build_warp_patch_with_geodetic(frame, width, height, cell_rect, segs, Some(&mut geodetic));
     let mut tangent_x = Vec::with_capacity(total);
     let mut tangent_y = Vec::with_capacity(total);
 
@@ -233,13 +248,144 @@ pub fn build_relief_warp_patch(
         }
     };
 
-    for row in 0..side {
-        let y_px = along(cell_rect[1], cell_rect[3], row);
+    let w = f64::from(width.max(1));
+    let h = f64::from(height.max(1));
+    let hx = 0.5_f64.min(w * 0.25);
+    let hy = 0.5_f64.min(h * 0.25);
+    let cell_in_bounds = (0.0..=w).contains(&cell_rect[0])
+        && (0.0..=w).contains(&cell_rect[2])
+        && (0.0..=h).contains(&cell_rect[1])
+        && (0.0..=h).contains(&cell_rect[3]);
+
+    if frame.axial() && cell_in_bounds {
+        if let Some((dlon_dx_rad, dlat_dy_base_rad, scale_cos)) =
+            frame.axial_1d_deriv_params(width, height)
+        {
+            let max_patch_abs_lat = geodetic[0].0.abs().max(geodetic[(side - 1) * side].0.abs());
+            let max_dlat_deg = (2.0 * hy * dlat_dy_base_rad.abs()).to_degrees();
+            let max_dlon_deg = (2.0 * hx * dlon_dx_rad.abs()).to_degrees();
+            if max_patch_abs_lat + max_dlat_deg <= 80.0 && max_dlon_deg <= 30.0 {
+                for &(lat0, lon0) in &geodetic {
+                    if !(lat0.is_finite() && lon0.is_finite()) {
+                        tangent_x.push([0.0; 3]);
+                        tangent_y.push([0.0; 3]);
+                        continue;
+                    }
+                    let (dp_dlat, dp_dlon, _) = WGS84.surface_metric_tangents(lat0, lon0);
+                    let dlat_dy = if scale_cos {
+                        dlat_dy_base_rad * lat0.to_radians().cos()
+                    } else {
+                        dlat_dy_base_rad
+                    };
+                    let j_x = dp_dlon * dlon_dx_rad;
+                    let j_y = dp_dlat * dlat_dy;
+                    let (tx, ty) = invert_jacobian_dual(j_x, j_y);
+                    tangent_x.push(tx.as_vec3().to_array());
+                    tangent_y.push(ty.as_vec3().to_array());
+                }
+                return ReliefWarpPatch {
+                    warp,
+                    tangent_x,
+                    tangent_y,
+                };
+            }
+        }
+
+        // Axial 1D stencil fallback: preserves exact POLAR_ECEF_FALLBACK_LAT_DEG (89.9°)
+        // and >80° / >30° ECEF chord path as well as axial TieGrids using O(side)
+        // Frame::geodetic calls.
+        const MAX_STACK_SIDE: usize = MAX_WARP_SEGMENTS as usize + 1;
+        debug_assert!(side <= MAX_STACK_SIDE);
+        let mut lat_y0 = [0.0_f64; MAX_STACK_SIDE];
+        let mut lat_y1 = [0.0_f64; MAX_STACK_SIDE];
+        let mut span_y = [0.0_f64; MAX_STACK_SIDE];
+        let mut lon_x0 = [0.0_f64; MAX_STACK_SIDE];
+        let mut lon_x1 = [0.0_f64; MAX_STACK_SIDE];
+        let mut span_x = [0.0_f64; MAX_STACK_SIDE];
+
+        for row in 0..side {
+            let y = along(cell_rect[1], cell_rect[3], row);
+            let (y_lo, y_hi) = axis_stencil(y, hy, h);
+            lat_y0[row] = frame.geodetic(0.5, y_lo / h).0;
+            lat_y1[row] = frame.geodetic(0.5, y_hi / h).0;
+            span_y[row] = y_hi - y_lo;
+        }
         for col in 0..side {
-            let x_px = along(cell_rect[0], cell_rect[2], col);
-            let (tx, ty) = contravariant_tangents_at(frame, width, height, x_px, y_px);
-            tangent_x.push(tx.as_vec3().to_array());
-            tangent_y.push(ty.as_vec3().to_array());
+            let x = along(cell_rect[0], cell_rect[2], col);
+            let (x_lo, x_hi) = axis_stencil(x, hx, w);
+            lon_x0[col] = frame.geodetic(x_lo / w, 0.5).1;
+            lon_x1[col] = frame.geodetic(x_hi / w, 0.5).1;
+            span_x[col] = x_hi - x_lo;
+        }
+
+        for row in 0..side {
+            let ly0 = lat_y0[row];
+            let ly1 = lat_y1[row];
+            let sy = span_y[row];
+            for col in 0..side {
+                let (lat0, lon0) = geodetic[row * side + col];
+                let lx0 = lon_x0[col];
+                let lx1 = lon_x1[col];
+                let sx = span_x[col];
+                if sx <= 0.0
+                    || sy <= 0.0
+                    || !(lat0.is_finite()
+                        && lon0.is_finite()
+                        && lx0.is_finite()
+                        && lx1.is_finite()
+                        && ly0.is_finite()
+                        && ly1.is_finite())
+                {
+                    tangent_x.push([0.0; 3]);
+                    tangent_y.push([0.0; 3]);
+                    continue;
+                }
+                let max_abs_lat = lat0.abs().max(ly0.abs()).max(ly1.abs());
+                let dlon_x_deg = unwind_lon_deg(0.0, lx1 - lx0);
+                let use_ecef_chord = max_abs_lat > POLAR_ECEF_FALLBACK_LAT_DEG
+                    || (max_abs_lat > 80.0 && dlon_x_deg.abs() > 30.0);
+                let (j_x, j_y) = if !use_ecef_chord {
+                    let (dp_dlat, dp_dlon, _) = WGS84.surface_metric_tangents(lat0, lon0);
+                    (
+                        dp_dlon * (dlon_x_deg.to_radians() / sx),
+                        dp_dlat * ((ly1 - ly0).to_radians() / sy),
+                    )
+                } else {
+                    let (_, normal) = WGS84.surface_ecef_and_normal(lat0, lon0);
+                    let (px0, _) = WGS84.surface_ecef_and_normal(lat0, lx0);
+                    let (px1, _) = WGS84.surface_ecef_and_normal(lat0, lx1);
+                    let (py0, _) = WGS84.surface_ecef_and_normal(ly0, lon0);
+                    let (py1, _) = WGS84.surface_ecef_and_normal(ly1, lon0);
+                    let raw_jx = (px1 - px0) / sx;
+                    let raw_jy = (py1 - py0) / sy;
+                    (
+                        raw_jx - normal * raw_jx.dot(normal),
+                        raw_jy - normal * raw_jy.dot(normal),
+                    )
+                };
+                let (tx, ty) = invert_jacobian_dual(j_x, j_y);
+                tangent_x.push(tx.as_vec3().to_array());
+                tangent_y.push(ty.as_vec3().to_array());
+            }
+        }
+    } else {
+        for row in 0..side {
+            let y_px = along(cell_rect[1], cell_rect[3], row);
+            for col in 0..side {
+                let x_px = along(cell_rect[0], cell_rect[2], col);
+                let idx = row * side + col;
+                let (j_x, j_y, _) = forward_jacobian_from_center(
+                    frame,
+                    width,
+                    height,
+                    x_px,
+                    y_px,
+                    Some(geodetic[idx]),
+                );
+                let (tx, ty) = invert_jacobian_dual(j_x, j_y);
+                tangent_x.push(tx.as_vec3().to_array());
+                tangent_y.push(ty.as_vec3().to_array());
+            }
         }
     }
 

@@ -196,8 +196,8 @@ fn finish_timeline_scalar_diff(
                     stretch_max: diff.stretch_max as f32,
                     scl_mask_enabled: bm_b.style.scl_mask_enabled(),
                     scl_mask_bits: bm_b.style.scl_mask_bits(),
-                    epoch_a,
-                    epoch_b,
+                    epoch_a: vec![epoch_a],
+                    epoch_b: vec![epoch_b],
                 })),
             })
         }
@@ -231,22 +231,22 @@ fn finish_timeline_scalar_diff(
                     stretch_max: diff.stretch_max as f32,
                     scl_mask_enabled: false,
                     scl_mask_bits: 0,
-                    epoch_a: DrawBandEpoch {
+                    epoch_a: vec![DrawBandEpoch {
                         bands: vec![DrawScratchBand {
                             warp: warp_a,
                             scale: scale_a as f32,
                             offset: offset_a as f32,
                         }],
                         scl: None,
-                    },
-                    epoch_b: DrawBandEpoch {
+                    }],
+                    epoch_b: vec![DrawBandEpoch {
                         bands: vec![DrawScratchBand {
                             warp: warp_b,
                             scale: scale_b as f32,
                             offset: offset_b as f32,
                         }],
                         scl: None,
-                    },
+                    }],
                 })),
             })
         }
@@ -297,8 +297,8 @@ fn finish_timeline_cross_fade(
                             rgb_gamma: bm_b.style.rgb_gamma(),
                             scl_mask_enabled: bm_b.style.scl_mask_enabled(),
                             scl_mask_bits: bm_b.style.scl_mask_bits(),
-                            epoch_a,
-                            epoch_b,
+                            epoch_a: vec![epoch_a],
+                            epoch_b: vec![epoch_b],
                         },
                     },
                 )),

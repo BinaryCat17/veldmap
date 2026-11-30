@@ -16,6 +16,8 @@ use crate::RasterError;
 use super::ifd::{CachedIfd, ChunkDims, TiffCompression};
 use super::view::RawTiffAccess;
 
+pub(super) use predictor::apply_floating_point_predictor_row_f32;
+
 /// Result of decoding one stored TIFF chunk (or one plane of a planar chunk).
 pub(super) enum RawChunkPayload {
     /// Sparse chunk (`offset == 0 || byte_count == 0`): no bytes stored on disk.

@@ -9,7 +9,6 @@
 )]
 
 mod fetcher;
-mod mock_http;
-mod offline_and_store;
+mod offline;
 mod range;
 mod stac;

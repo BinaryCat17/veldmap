@@ -8,7 +8,6 @@ use crate::clamp_unit_ratio;
 use crate::colormap::ColormapId;
 
 use super::super::palette_cache::PaletteCache;
-use super::super::scissor::compute_patch_sets_scissor_rect;
 use super::super::scratch::QUIET_NAN_BITS;
 use super::super::snapshot::{
     DrawBandEpoch, DrawDisplayEpoch, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
@@ -24,19 +23,26 @@ use super::band_math::{
 use super::direct::push_display_patch_uniforms;
 use super::mesh::OverlayMeshPool;
 use super::scratch_epoch::{
-    BandMathPassCtx, BandMathUniformCtx, PreparedBandEpoch, apply_swipe_scissor,
+    BandMathPassCtx, BandMathUniformCtx, PreparedBandEpoch, PreparedSceneEpoch,
     begin_color_only_pass, clear_float_scratch_to_nan, color_clear_attachment,
-    empty_prepared_epoch, push_band_epoch_uniforms, record_band_epoch_scratch,
+    color_load_attachment, push_band_epochs_uniforms, record_band_epoch_scratch,
     record_scratch_single_patches,
 };
+
+/// Prepared dynamic uniform offsets for one Epoch A scene + its per-scene
+/// `BandMathReduceUniform` offset.
+pub(super) struct PreparedReduceScene {
+    pub(super) scene_idx: usize,
+    pub(super) epoch: PreparedBandEpoch,
+    pub(super) reduce_offset: u32,
+}
 
 /// Prepared dynamic uniform offsets and union scissor bounds `S_AB` for one
 /// dual-epoch scalar `TemporalDiff` layer.
 pub(super) struct PreparedTemporalDiff {
     pub(super) scissor: Option<[u32; 4]>,
-    pub(super) epoch_a: PreparedBandEpoch,
-    pub(super) reduce_offset: Option<u32>,
-    pub(super) epoch_b: PreparedBandEpoch,
+    pub(super) epoch_a: Vec<PreparedReduceScene>,
+    pub(super) epoch_b: Option<PreparedSceneEpoch>,
     pub(super) composite_offset: Option<u32>,
     pub(super) colormap: ColormapId,
 }
@@ -44,9 +50,9 @@ pub(super) struct PreparedTemporalDiff {
 /// Source-specific prepared offsets for a dual-epoch RGB cross-fade layer.
 pub(super) enum PreparedCrossFadeKind {
     BandMathRgb {
-        epoch_a: PreparedBandEpoch,
+        epoch_a: Option<PreparedSceneEpoch>,
         bake_a_offset: u32,
-        epoch_b: PreparedBandEpoch,
+        epoch_b: Option<PreparedSceneEpoch>,
     },
     DirectDisplay {
         epoch_a_offsets: Vec<Option<u32>>,
@@ -67,64 +73,69 @@ pub(super) fn push_temporal_diff_uniforms(
     arena: &mut DynamicUniformArena,
     layer_id: u64,
     diff: &DrawTemporalDiffLayer,
-    (use_mrt_a, use_mrt_b): (bool, bool),
+    (mrt_a, mrt_b): (&[bool], &[bool]),
     opacity: f32,
 ) -> PreparedTemporalDiff {
     let n = diff.required_input_bands();
-    let projected = (opacity > 0.001 && diff.is_ready())
-        .then(|| {
-            compute_patch_sets_scissor_rect(
-                &ctx.snapshot.camera,
-                ctx.width,
-                ctx.height,
-                diff.active_warp_patch_sets(false, false),
-            )
-        })
-        .flatten();
-    let scissor = apply_swipe_scissor(projected, ctx.swipe, layer_id, ctx.width, ctx.height);
+    let scissor = ctx.resolve_scissor(
+        layer_id,
+        opacity,
+        diff.is_ready(),
+        diff.active_warp_patch_sets(false, false),
+    );
     if scissor.is_none() {
         return PreparedTemporalDiff {
             scissor: None,
-            epoch_a: empty_prepared_epoch(),
-            reduce_offset: None,
-            epoch_b: empty_prepared_epoch(),
+            epoch_a: Vec::new(),
+            epoch_b: None,
             composite_offset: None,
             colormap: diff.colormap,
         };
     }
 
     let mode = diff.shader_mode();
-    let epoch_a = push_band_epoch_uniforms(
+    let scenes_a = push_band_epochs_uniforms(
         ctx.meshes,
         arena,
         ctx.eye,
-        &diff.epoch_a.bands[..n],
-        diff.epoch_a.scl.as_ref(),
+        &diff.epoch_a,
+        n,
         diff.scl_mask_enabled,
-        use_mrt_a,
+        mrt_a,
     );
-    let reduce_offset = arena.push(&BandMathReduceUniform {
-        mode: mode.as_u32(),
-        scl_mask_enabled: u32::from(epoch_a.has_active_mask),
-        scl_mask_bits: diff.scl_mask_bits,
-        nan_bits: QUIET_NAN_BITS,
-    });
-    let epoch_b = push_band_epoch_uniforms(
+    let mut epoch_a = Vec::with_capacity(scenes_a.len());
+    for scene in scenes_a {
+        let reduce_offset = arena.push(&BandMathReduceUniform {
+            mode: mode.as_u32(),
+            scl_mask_enabled: u32::from(scene.prepared.has_active_mask),
+            scl_mask_bits: diff.scl_mask_bits,
+            nan_bits: QUIET_NAN_BITS,
+        });
+        epoch_a.push(PreparedReduceScene {
+            scene_idx: scene.scene_idx,
+            epoch: scene.prepared,
+            reduce_offset,
+        });
+    }
+    let epoch_b = push_band_epochs_uniforms(
         ctx.meshes,
         arena,
         ctx.eye,
-        &diff.epoch_b.bands[..n],
-        diff.epoch_b.scl.as_ref(),
+        &diff.epoch_b,
+        n,
         diff.scl_mask_enabled,
-        use_mrt_b,
-    );
+        mrt_b,
+    )
+    .into_iter()
+    .next();
+    let has_active_mask_b = epoch_b.as_ref().is_some_and(|b| b.prepared.has_active_mask);
     let composite_offset = push_composite_uniform(
         arena,
         CompositeUniformSpec {
             stretch_min: diff.stretch_min,
             stretch_max: diff.stretch_max,
             invert_colormap: diff.invert_colormap,
-            has_active_mask: epoch_b.has_active_mask,
+            has_active_mask: has_active_mask_b,
             scl_mask_bits: diff.scl_mask_bits,
             diff_slot: n as u32,
             ..CompositeUniformSpec::new(mode, opacity)
@@ -134,49 +145,9 @@ pub(super) fn push_temporal_diff_uniforms(
     PreparedTemporalDiff {
         scissor,
         epoch_a,
-        reduce_offset: Some(reduce_offset),
         epoch_b,
         composite_offset: Some(composite_offset),
         colormap: diff.colormap,
-    }
-}
-
-fn cross_fade_projected_scissor(
-    ctx: &BandMathUniformCtx<'_>,
-    source: &DrawTemporalCrossFadeSource,
-    opacity: f32,
-) -> Option<[u32; 4]> {
-    if opacity <= 0.001 {
-        return None;
-    }
-    match source {
-        DrawTemporalCrossFadeSource::BandMathRgb {
-            scl_mask_enabled,
-            epoch_a,
-            epoch_b,
-            ..
-        } => {
-            if !epoch_a.has_bands(3) && !epoch_b.has_bands(3) {
-                return None;
-            }
-            compute_patch_sets_scissor_rect(
-                &ctx.snapshot.camera,
-                ctx.width,
-                ctx.height,
-                active_rgb_cross_fade_patch_sets(epoch_a, epoch_b, *scl_mask_enabled, false, false),
-            )
-        }
-        DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
-            if epoch_a.is_empty() && epoch_b.is_empty() {
-                return None;
-            }
-            compute_patch_sets_scissor_rect(
-                &ctx.snapshot.camera,
-                ctx.width,
-                ctx.height,
-                [epoch_a.as_ref(), epoch_b.as_ref()],
-            )
-        }
     }
 }
 
@@ -186,9 +157,9 @@ struct RgbCrossFadeUniformInputs<'a> {
     rgb_gamma: f32,
     scl_mask_enabled: bool,
     scl_mask_bits: u32,
-    epoch_a: &'a DrawBandEpoch,
-    epoch_b: &'a DrawBandEpoch,
-    use_mrt: (bool, bool),
+    epoch_a: &'a [DrawBandEpoch],
+    epoch_b: &'a [DrawBandEpoch],
+    use_mrt: (&'a [bool], &'a [bool]),
     blend_t: f32,
     opacity: f32,
 }
@@ -199,34 +170,41 @@ fn push_band_math_rgb_cross_fade_uniforms(
     scissor: [u32; 4],
     inputs: RgbCrossFadeUniformInputs<'_>,
 ) -> PreparedTemporalCrossFade {
-    let push_epoch = |arena: &mut DynamicUniformArena, epoch: &DrawBandEpoch, use_mrt: bool| {
-        if epoch.has_bands(3) {
-            push_band_epoch_uniforms(
-                ctx.meshes,
-                arena,
-                ctx.eye,
-                &epoch.bands[..3],
-                epoch.scl.as_ref(),
-                inputs.scl_mask_enabled,
-                use_mrt,
-            )
-        } else {
-            empty_prepared_epoch()
-        }
-    };
-    let prep_a = push_epoch(arena, inputs.epoch_a, inputs.use_mrt.0);
+    let prep_a = push_band_epochs_uniforms(
+        ctx.meshes,
+        arena,
+        ctx.eye,
+        inputs.epoch_a,
+        3,
+        inputs.scl_mask_enabled,
+        inputs.use_mrt.0,
+    )
+    .into_iter()
+    .next();
+    let has_active_mask_a = prep_a.as_ref().is_some_and(|a| a.prepared.has_active_mask);
     let bake_a_offset = push_composite_uniform(
         arena,
         CompositeUniformSpec {
             rgb_min: inputs.rgb_min,
             rgb_max: inputs.rgb_max,
             rgb_gamma: inputs.rgb_gamma,
-            has_active_mask: prep_a.has_active_mask,
+            has_active_mask: has_active_mask_a,
             scl_mask_bits: inputs.scl_mask_bits,
             ..CompositeUniformSpec::new(CompositeShaderMode::RgbComposite, 1.0)
         },
     );
-    let prep_b = push_epoch(arena, inputs.epoch_b, inputs.use_mrt.1);
+    let prep_b = push_band_epochs_uniforms(
+        ctx.meshes,
+        arena,
+        ctx.eye,
+        inputs.epoch_b,
+        3,
+        inputs.scl_mask_enabled,
+        inputs.use_mrt.1,
+    )
+    .into_iter()
+    .next();
+    let has_active_mask_b = prep_b.as_ref().is_some_and(|b| b.prepared.has_active_mask);
     let composite_offset = push_composite_uniform(
         arena,
         CompositeUniformSpec {
@@ -234,7 +212,7 @@ fn push_band_math_rgb_cross_fade_uniforms(
             rgb_max: inputs.rgb_max,
             rgb_gamma: inputs.rgb_gamma,
             blend_t: inputs.blend_t,
-            has_active_mask: prep_b.has_active_mask,
+            has_active_mask: has_active_mask_b,
             scl_mask_bits: inputs.scl_mask_bits,
             ..CompositeUniformSpec::new(CompositeShaderMode::BandMathRgbCrossFade, inputs.opacity)
         },
@@ -287,12 +265,36 @@ pub(super) fn push_temporal_cross_fade_uniforms(
     arena: &mut DynamicUniformArena,
     layer_id: u64,
     cf: &DrawTemporalCrossFadeLayer,
-    use_mrt: (bool, bool),
+    use_mrt: (&[bool], &[bool]),
     opacity: f32,
 ) -> PreparedTemporalCrossFade {
-    let projected = cross_fade_projected_scissor(ctx, &cf.source, opacity);
-    let Some(scissor) = apply_swipe_scissor(projected, ctx.swipe, layer_id, ctx.width, ctx.height)
-    else {
+    let scissor = match &cf.source {
+        DrawTemporalCrossFadeSource::BandMathRgb {
+            scl_mask_enabled,
+            epoch_a,
+            epoch_b,
+            ..
+        } => {
+            let ready =
+                epoch_a.iter().any(|e| e.has_bands(3)) || epoch_b.iter().any(|e| e.has_bands(3));
+            ctx.resolve_scissor(
+                layer_id,
+                opacity,
+                ready,
+                active_rgb_cross_fade_patch_sets(epoch_a, epoch_b, *scl_mask_enabled, false, false),
+            )
+        }
+        DrawTemporalCrossFadeSource::DirectDisplay { epoch_a, epoch_b } => {
+            let ready = !epoch_a.is_empty() || !epoch_b.is_empty();
+            ctx.resolve_scissor(
+                layer_id,
+                opacity,
+                ready,
+                [epoch_a.as_ref(), epoch_b.as_ref()],
+            )
+        }
+    };
+    let Some(scissor) = scissor else {
         return PreparedTemporalCrossFade {
             scissor: None,
             kind: None,
@@ -336,9 +338,10 @@ pub(super) fn push_temporal_cross_fade_uniforms(
 }
 
 /// Record the 3-step dual-epoch scalar diff scratch pipeline:
-/// 1. Rasterize Epoch A (`b0..bN` -> `scratch[0..N]`, `SCL_A` -> `mask`).
-/// 2. Reduce Epoch A via the non-overlapping read-only `reduce_bind_group(N)`
-///    into `scratch[N]` (baking masked/uncovered pixels to quiet-NaN).
+/// 1. Clear `scratch[N]` to quiet-NaN once across `scissor`.
+/// 2. For each ready Epoch A scene, rasterize (`b0..bN` -> `scratch[0..N]`,
+///    optional `SCL_A` -> `mask`) and reduce into `scratch[N]` with
+///    `LoadOp::Load` (`discard;` in `fs_reduce` preserves earlier valid pixels).
 /// 3. Rasterize Epoch B (`b0..bN` -> `scratch[0..N]`, `SCL_B` -> `mask`,
 ///    leaving `scratch[N]` intact).
 pub(super) fn record_temporal_diff_scratch_passes<'a>(
@@ -348,13 +351,20 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
     diff: &'a DrawTemporalDiffLayer,
     ctx: &BandMathPassCtx<'a>,
 ) -> bool {
-    let (Some(scissor), Some(reduce_offset)) = (prepared.scissor, prepared.reduce_offset) else {
+    let (Some(scissor), Some(scene_b)) = (prepared.scissor, &prepared.epoch_b) else {
         return false;
     };
-    if !diff.is_ready() {
+    if !diff.is_ready() || prepared.epoch_a.is_empty() {
         return false;
     }
     let n = diff.required_input_bands();
+    let Some(epoch_b) = diff
+        .epoch_b
+        .get(scene_b.scene_idx)
+        .filter(|e| e.has_bands(n))
+    else {
+        return false;
+    };
     let float_views = ctx.scratch.float_views();
     if float_views.len() <= n {
         return false;
@@ -363,26 +373,32 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
         return false;
     };
 
-    // 1. Rasterize Epoch A into `scratch[0..N]` + `mask`.
-    if !record_band_epoch_scratch(
-        meshes,
-        encoder,
-        scissor,
-        &diff.epoch_a.bands[..n],
-        diff.epoch_a.scl.as_ref(),
-        &prepared.epoch_a,
-        ctx,
-    ) {
-        return false;
-    }
+    // 1. Quiet-NaN clear `scratch[N]` once before running `LoadOp::Load` reduce
+    //    passes so pixels discarded by all Epoch A scenes remain NaN (not 0.0).
+    clear_float_scratch_to_nan(encoder, scissor, &float_views[n..=n], ctx);
 
-    // 2. Reduce Epoch A from non-overlapping `reduce_bg` into `scratch[N]`.
-    {
-        let [sx, sy, sw, sh] = scissor;
-        let attachments = [color_clear_attachment(
-            &float_views[n],
-            wgpu::Color::TRANSPARENT,
-        )];
+    // 2. Rasterize and reduce each ready Epoch A scene into `scratch[N]`.
+    let [sx, sy, sw, sh] = scissor;
+    for scene_a in &prepared.epoch_a {
+        let Some(epoch_a) = diff
+            .epoch_a
+            .get(scene_a.scene_idx)
+            .filter(|e| e.has_bands(n))
+        else {
+            continue;
+        };
+        if !record_band_epoch_scratch(
+            meshes,
+            encoder,
+            scissor,
+            &epoch_a.bands[..n],
+            epoch_a.scl.as_ref(),
+            &scene_a.epoch,
+            ctx,
+        ) {
+            continue;
+        }
+        let attachments = [color_load_attachment(&float_views[n])];
         let mut pass = begin_color_only_pass(
             encoder,
             "temporal-diff Epoch A scalar reduce pass",
@@ -394,7 +410,7 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
         pass.set_bind_group(
             1,
             ctx.arena.bind_group(UniformSlot::BandMathReduce),
-            &[reduce_offset],
+            &[scene_a.reduce_offset],
         );
         pass.draw(0..3, 0..1);
     }
@@ -404,9 +420,9 @@ pub(super) fn record_temporal_diff_scratch_passes<'a>(
         meshes,
         encoder,
         scissor,
-        &diff.epoch_b.bands[..n],
-        diff.epoch_b.scl.as_ref(),
-        &prepared.epoch_b,
+        &epoch_b.bands[..n],
+        epoch_b.scl.as_ref(),
+        &scene_b.prepared,
         ctx,
     )
 }
@@ -416,34 +432,48 @@ fn record_band_math_rgb_cross_fade_scratch<'a>(
     palettes: &'a PaletteCache,
     encoder: &mut wgpu::CommandEncoder,
     scissor: [u32; 4],
-    epochs: (&'a DrawBandEpoch, &'a DrawBandEpoch),
-    prepared: (&PreparedBandEpoch, u32, &PreparedBandEpoch),
+    epochs: (&'a [DrawBandEpoch], &'a [DrawBandEpoch]),
+    prepared: (
+        &Option<PreparedSceneEpoch>,
+        u32,
+        &Option<PreparedSceneEpoch>,
+    ),
     ctx: &BandMathPassCtx<'a>,
 ) -> bool {
     let rgba_views = ctx.scratch.rgba_views();
-    if rgba_views.is_empty() || ctx.scratch.float_views().len() < 3 {
+    let float_views = ctx.scratch.float_views();
+    if rgba_views.is_empty() || float_views.len() < 3 {
         return false;
     }
     let Some(scratch_bg) = ctx.scratch.composite_bind_group() else {
         return false;
     };
-    let (epoch_a, epoch_b) = epochs;
+    let (epochs_a, epochs_b) = epochs;
     let (prep_a, bake_a_offset, prep_b) = prepared;
     let palette_bg = palettes.dummy_bind_group();
 
     // 1. Rasterize Epoch A and bake stretched RGB + mask into
     //    `rgba_scratch[0]` (`blend: None`), or leave `rgba_scratch[0]`
     //    transparent if Epoch A is not yet loaded.
-    let baked_a = epoch_a.has_bands(3)
-        && record_band_epoch_scratch(
-            meshes,
-            encoder,
-            scissor,
-            &epoch_a.bands[..3],
-            epoch_a.scl.as_ref(),
-            prep_a,
-            ctx,
-        );
+    let baked_a = prep_a
+        .as_ref()
+        .and_then(|scene| {
+            epochs_a
+                .get(scene.scene_idx)
+                .filter(|e| e.has_bands(3))
+                .map(|e| (scene, e))
+        })
+        .is_some_and(|(scene, epoch_a)| {
+            record_band_epoch_scratch(
+                meshes,
+                encoder,
+                scissor,
+                &epoch_a.bands[..3],
+                epoch_a.scl.as_ref(),
+                &scene.prepared,
+                ctx,
+            )
+        });
     {
         let attachments = [color_clear_attachment(
             &rgba_views[0],
@@ -472,18 +502,27 @@ fn record_band_math_rgb_cross_fade_scratch<'a>(
     }
 
     // 2. Rasterize Epoch B into `scratch[0..3]` + `mask` (or quiet-NaN clear).
-    let wrote_b = epoch_b.has_bands(3)
-        && record_band_epoch_scratch(
-            meshes,
-            encoder,
-            scissor,
-            &epoch_b.bands[..3],
-            epoch_b.scl.as_ref(),
-            prep_b,
-            ctx,
-        );
+    let wrote_b = prep_b
+        .as_ref()
+        .and_then(|scene| {
+            epochs_b
+                .get(scene.scene_idx)
+                .filter(|e| e.has_bands(3))
+                .map(|e| (scene, e))
+        })
+        .is_some_and(|(scene, epoch_b)| {
+            record_band_epoch_scratch(
+                meshes,
+                encoder,
+                scissor,
+                &epoch_b.bands[..3],
+                epoch_b.scl.as_ref(),
+                &scene.prepared,
+                ctx,
+            )
+        });
     if !wrote_b {
-        clear_float_scratch_to_nan(encoder, scissor, 3, ctx);
+        clear_float_scratch_to_nan(encoder, scissor, &float_views[..3], ctx);
     }
     true
 }

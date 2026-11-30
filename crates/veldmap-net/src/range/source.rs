@@ -12,7 +12,7 @@ use veldmap_core::io::{ByteSource, IoError};
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
 use veldmap_core::tile::SourceFingerprint;
 
-use crate::context::{NetContext, NetworkGate};
+use crate::context::{NetContext, NetworkGate, OnlineGateError};
 use crate::http::{link_cancel_token, parse_custom_headers};
 use crate::limiter::HostLimiters;
 use crate::redact::{EncodedSecret, sanitize_url_for_display};
@@ -28,6 +28,15 @@ use super::transport::{RangeFetchMode, RangeFetchRequest, RangeTransportError, f
 
 /// Maximum blocks coalesced into one HTTP Range GET (`64 * 64 KiB = 4 MiB`).
 const MAX_COALESCED_SPAN_BLOCKS: u64 = 64;
+
+impl From<OnlineGateError> for RangeOpenError {
+    fn from(err: OnlineGateError) -> Self {
+        match err {
+            OnlineGateError::Cancelled => Self::Cancelled,
+            OnlineGateError::Offline => Self::Offline,
+        }
+    }
+}
 
 #[derive(Default)]
 struct ReadaheadTracker {
@@ -291,8 +300,7 @@ impl RangeInner {
         let resp = match fetch_range_http(&req_cfg, cancel).await {
             Ok(resp) => resp,
             Err(RangeTransportError::Cancelled)
-                if (online_token.is_cancelled() || self.network_gate.is_offline())
-                    && !self.shutdown.is_cancelled() =>
+                if self.network_gate.is_offline_abort(online_token, None) =>
             {
                 return Err(SharedRangeError::Transport(RangeTransportError::Offline));
             }
@@ -405,25 +413,7 @@ impl HttpRangeSource {
         config: HttpRangeConfig,
         cancel: &CancelToken,
     ) -> Result<Self, RangeOpenError> {
-        if cancel.is_cancelled() || net.shutdown_token().is_cancelled() {
-            return Err(RangeOpenError::Cancelled);
-        }
-        let Some(online_token) = net.network_gate().snapshot_online_token() else {
-            return Err(RangeOpenError::Offline);
-        };
-        let (linked_cancel, _cancel_guard) = link_cancel_token(&online_token, cancel);
-        if linked_cancel.is_cancelled() {
-            return Err(
-                if (online_token.is_cancelled() || net.is_offline())
-                    && !cancel.is_cancelled()
-                    && !net.shutdown_token().is_cancelled()
-                {
-                    RangeOpenError::Offline
-                } else {
-                    RangeOpenError::Cancelled
-                },
-            );
-        }
+        let online = net.enter_online(cancel).map_err(RangeOpenError::from)?;
         let trimmed_url = url.trim();
         let canonical = crate::url::sanitize_url_for_persistence(trimmed_url)
             .ok_or_else(|| RangeOpenError::InvalidUrl(sanitize_url_for_display(trimmed_url)))?;
@@ -452,13 +442,9 @@ impl HttpRangeSource {
             #[cfg(any(test, feature = "test-support"))]
             request_counter: &http_requests,
         };
-        let resp = match fetch_range_http(&req_cfg, &linked_cancel).await {
+        let resp = match fetch_range_http(&req_cfg, online.cancel_token()).await {
             Ok(resp) => resp,
-            Err(RangeTransportError::Cancelled)
-                if (online_token.is_cancelled() || net.is_offline())
-                    && !cancel.is_cancelled()
-                    && !net.shutdown_token().is_cancelled() =>
-            {
+            Err(RangeTransportError::Cancelled) if online.is_offline_abort() => {
                 return Err(RangeOpenError::Offline);
             }
             Err(err) => return Err(RangeOpenError::from(err)),

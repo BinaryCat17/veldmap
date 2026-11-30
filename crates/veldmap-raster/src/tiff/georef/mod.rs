@@ -12,9 +12,11 @@ use crate::sidecar::{SidecarGeoref, missing_prj_trouble};
 
 use crs::{build_user_defined_projected_crs, resolve_geographic_crs};
 use geokeys::{
-    GEOKEY_UNDEFINED, GEOKEY_USER_DEFINED, GEOKEY_VERTICAL_CITATION, GEOKEY_VERTICAL_CS_TYPE,
-    GEOKEY_VERTICAL_DATUM, GEOKEY_VERTICAL_UNITS, GeoKeyParams, MODEL_TYPE_GEOGRAPHIC,
-    MODEL_TYPE_PROJECTED, parse_geokeys,
+    EPSG_UNIT_CM, EPSG_UNIT_FOOT, EPSG_UNIT_KILOMETRE, EPSG_UNIT_METRE, EPSG_UNIT_MM,
+    EPSG_UNIT_US_SURVEY_FOOT, EPSG_WGS84_3D_GEOGRAPHIC, GEOKEY_UNDEFINED, GEOKEY_USER_DEFINED,
+    GEOKEY_VERTICAL_CITATION, GEOKEY_VERTICAL_CS_TYPE, GEOKEY_VERTICAL_DATUM,
+    GEOKEY_VERTICAL_UNITS, GeoKeyParams, MODEL_TYPE_GEOGRAPHIC, MODEL_TYPE_PROJECTED,
+    parse_geokeys,
 };
 
 /// Plain pre-extracted GeoTIFF tag payloads consumed by [`parse_georef`],
@@ -101,12 +103,12 @@ fn vertical_datum_label(code: u16) -> Option<&'static str> {
 
 fn vertical_unit_label(code: u16) -> Option<&'static str> {
     match code {
-        9001 => Some("m"),
-        9002 => Some("ft"),
-        9003 => Some("US ft"),
-        9036 => Some("km"),
-        1033 => Some("cm"),
-        1025 => Some("mm"),
+        EPSG_UNIT_METRE => Some("m"),
+        EPSG_UNIT_FOOT => Some("ft"),
+        EPSG_UNIT_US_SURVEY_FOOT => Some("US ft"),
+        EPSG_UNIT_KILOMETRE => Some("km"),
+        EPSG_UNIT_CM => Some("cm"),
+        EPSG_UNIT_MM => Some("mm"),
         _ => None,
     }
 }
@@ -151,7 +153,8 @@ fn parse_vertical_meta(geo_params: &GeoKeyParams) -> (Option<String>, Option<Str
                 .map(str::to_owned)
         })
         .or_else(|| {
-            (geo_params.geographic_crs == Some(4979)).then(|| "WGS84 ellipsoid".to_owned())
+            (geo_params.geographic_crs == Some(EPSG_WGS84_3D_GEOGRAPHIC))
+                .then(|| "WGS84 ellipsoid".to_owned())
         });
 
     (datum, vertical_units, vertical_units_explicit)

@@ -12,8 +12,6 @@
 //! - `basemap` — Bundled NASA Blue Marble tiling, map-tile decoding, and
 //!   harmonic polar-rim synthesis.
 //! - `color` — sRGB/linear conversion helpers.
-//! - `container` — Extensible [`FormatRegistry`] and multi-file [`DatasetContainer`]
-//!   yielding semantic [`BandMeta`] descriptors.
 //! - `image_codec` — PNG/JPEG magic probes, hardened decoders, RGB8/RGBA8
 //!   conversion helpers, and bounded RGBA8 PNG encoding (`encode_png_rgba8`).
 //! - `mipmap` — CPU linear-light RGBA8 and NaN-skipping `R32Float` mipmaps.
@@ -39,7 +37,6 @@ use veldmap_core::tile::TileScheme;
 mod adapters;
 mod basemap;
 mod color;
-mod container;
 mod image_codec;
 mod mipmap;
 mod open;
@@ -54,10 +51,6 @@ pub use adapters::{JpegSource, PngSource};
 pub use basemap::{
     BundledBasemap, BundledBasemapConfig, POLAR_RIM_BINS, PolarRimPyramid,
     decode_map_tile_with_mipmaps, extract_srgb_rim_row, render_harmonic_polar_cap_with_mipmaps,
-};
-pub use container::{
-    BandMeta, ByteFormatOpener, DatasetContainer, FormatRegistry, ObjectStoreBandEntry,
-    ObjectStoreContainer, SingleRasterContainer, StoreFormatOpener,
 };
 pub use image_codec::encode_png_rgba8;
 #[cfg(any(test, feature = "test-support"))]

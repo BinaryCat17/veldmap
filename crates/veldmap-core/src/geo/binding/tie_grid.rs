@@ -91,23 +91,14 @@ fn corners_within_singleton_limits(
 }
 
 impl TieGrid {
-    /// Recover an exact pixel-space geographic affine `[a0, a1, a2, a3, a4, a5]`
-    /// (`lon = a0*i + a1*j + a2`, `lat = a3*i + a4*j + a5`) from any `>= 2 × 2`
+    /// Recover a normalized fraction-space geographic affine `[a0, a1, a2, a3, a4, a5]`
+    /// (`lon = a0*fx + a1*fy + a2`, `lat = a3*fx + a4*fy + a5`) from any `>= 2 × 2`
     /// rectangular tie grid whose nodes all lie on a single non-degenerate
     /// affine plane within `1e-6` degrees.
-    ///
-    /// This recovers exact affines for subdivided global / `> 170°`-wide
-    /// geographic GeoTIFFs while still returning `None` for genuinely
-    /// curvilinear tie-point lattices.
-    pub fn recover_pixel_affine(&self, width: u32, height: u32) -> Option<[f64; 6]> {
+    pub(super) fn recover_fraction_affine(&self) -> Option<[f64; 6]> {
         let cols = self.xs.len();
         let rows = self.ys.len();
-        if width == 0
-            || height == 0
-            || cols < 2
-            || rows < 2
-            || self.nodes.len() != cols.checked_mul(rows)?
-        {
+        if cols < 2 || rows < 2 || self.nodes.len() != cols.checked_mul(rows)? {
             return None;
         }
         let fx0 = self.xs[0];
@@ -143,15 +134,34 @@ impl TieGrid {
             }
         }
 
+        let affine = [dlon_dfx, dlon_dfy, lon0, dlat_dfx, dlat_dfy, lat0];
+        let det = affine[0] * affine[4] - affine[1] * affine[3];
+        (affine.iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-18)
+            .then_some(affine)
+    }
+
+    /// Recover an exact pixel-space geographic affine `[a0, a1, a2, a3, a4, a5]`
+    /// (`lon = a0*i + a1*j + a2`, `lat = a3*i + a4*j + a5`) from any `>= 2 × 2`
+    /// rectangular tie grid whose nodes all lie on a single non-degenerate
+    /// affine plane within `1e-6` degrees.
+    ///
+    /// This recovers exact affines for subdivided global / `> 170°`-wide
+    /// geographic GeoTIFFs while still returning `None` for genuinely
+    /// curvilinear tie-point lattices.
+    pub fn recover_pixel_affine(&self, width: u32, height: u32) -> Option<[f64; 6]> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let frac = self.recover_fraction_affine()?;
         let w = f64::from(width);
         let h = f64::from(height);
         let affine = [
-            dlon_dfx / w,
-            dlon_dfy / h,
-            lon0,
-            dlat_dfx / w,
-            dlat_dfy / h,
-            lat0,
+            frac[0] / w,
+            frac[1] / h,
+            frac[2],
+            frac[3] / w,
+            frac[4] / h,
+            frac[5],
         ];
         let det = affine[0] * affine[4] - affine[1] * affine[3];
         (affine.iter().all(|v| v.is_finite()) && det.is_finite() && det != 0.0).then_some(affine)
@@ -412,6 +422,46 @@ impl TieGrid {
         None
     }
 
+    /// Validate a geographic pixel-space affine transform (`lon = a[0]*i + a[1]*j + a[2]`,
+    /// `lat = a[3]*i + a[4]*j + a[5]`) at outer pixel centers (`0.5` inset when
+    /// `dim > 1`, `0.0..dim` when `dim == 1`) against `±90°`/`±360°` singleton
+    /// limits and `<= 720°` span bounds.
+    pub(super) fn validate_geographic_pixel_affine(
+        pixel_affine: [f64; 6],
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if width == 0 || height == 0 || !pixel_affine.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let (px0, px1) = if width > 1 { (0.5, w - 0.5) } else { (0.0, w) };
+        let (py0, py1) = if height > 1 { (0.5, h - 0.5) } else { (0.0, h) };
+        Self::validate_geographic_affine_bounds(pixel_affine, width, height, (px0, px1), (py0, py1))
+    }
+
+    fn validate_geographic_affine_bounds(
+        pixel_affine: [f64; 6],
+        width: u32,
+        height: u32,
+        x_bounds: (f64, f64),
+        y_bounds: (f64, f64),
+    ) -> bool {
+        let eval = |i: f64, j: f64| {
+            let lon = pixel_affine[0] * i + pixel_affine[1] * j + pixel_affine[2];
+            let lat = pixel_affine[3] * i + pixel_affine[4] * j + pixel_affine[5];
+            (lat, lon)
+        };
+        if !corners_within_singleton_limits(pixel_affine, width, height, (x_bounds, y_bounds), eval)
+        {
+            return false;
+        }
+        let dlon_x = (pixel_affine[0] * (x_bounds.1 - x_bounds.0)).abs();
+        let dlon_y = (pixel_affine[1] * (y_bounds.1 - y_bounds.0)).abs();
+        dlon_x.is_finite() && dlon_y.is_finite() && dlon_x <= 720.0 && dlon_y <= 720.0
+    }
+
     /// Sample a geographic pixel-space affine transform
     /// (`lon = a[0]*i + a[1]*j + a[2]`, `lat = a[3]*i + a[4]*j + a[5]`) into
     /// [`PixelGeoSample`] tie points, subdividing any axis whose longitude
@@ -449,23 +499,26 @@ impl TieGrid {
             (0.0, h)
         };
 
-        if clamp_singleton_axis
-            && !corners_within_singleton_limits(
+        if clamp_singleton_axis {
+            if !Self::validate_geographic_affine_bounds(
                 pixel_affine,
                 width,
                 height,
-                ((px0, px1), (py0, py1)),
-                eval,
-            )
-        {
-            return None;
+                (px0, px1),
+                (py0, py1),
+            ) {
+                return None;
+            }
+        } else {
+            let dlon_x = (pixel_affine[0] * (px1 - px0)).abs();
+            let dlon_y = (pixel_affine[1] * (py1 - py0)).abs();
+            if !dlon_x.is_finite() || !dlon_y.is_finite() || dlon_x > 720.0 || dlon_y > 720.0 {
+                return None;
+            }
         }
 
         let dlon_x = (pixel_affine[0] * (px1 - px0)).abs();
         let dlon_y = (pixel_affine[1] * (py1 - py0)).abs();
-        if !dlon_x.is_finite() || !dlon_y.is_finite() || dlon_x > 720.0 || dlon_y > 720.0 {
-            return None;
-        }
 
         let cols = if dlon_x > 170.0 {
             (dlon_x / 90.0).ceil().max(2.0) as usize
@@ -505,39 +558,6 @@ impl TieGrid {
             }
         }
         Some(samples)
-    }
-
-    /// Synthesize a validated [`TieGrid`] from a geographic pixel-space affine
-    /// transform (`lon = a[0]*i + a[1]*j + a[2]`, `lat = a[3]*i + a[4]*j + a[5]`).
-    pub(super) fn from_geographic_affine(
-        pixel_affine: [f64; 6],
-        width: u32,
-        height: u32,
-    ) -> Option<Self> {
-        // Sample ties at outer pixel centers whenever an axis has `> 1` pixel so
-        // `PixelIsPoint` and world-file rasters whose outer pixel centers sit on
-        // `±90°` or `[0°, 360°]` stay exact (`0.0°` pixel-center error) while
-        // `TieGrid::geodetic` linearly extrapolates outer half-pixel edges (and
-        // clamps pole overshoot cleanly without compressing interior rows).
-        let samples = Self::sample_geographic_affine_pixels(
-            pixel_affine,
-            width,
-            height,
-            0.5,
-            SingletonAxisPolicy::ValidateAndClamp,
-        )?;
-        let w = f64::from(width);
-        let h = f64::from(height);
-        let ties: Vec<Tie> = samples
-            .into_iter()
-            .map(|s| Tie {
-                fx: s.px / w,
-                fy: s.py / h,
-                lat: s.lat,
-                lon: s.lon,
-            })
-            .collect();
-        Self::new(&ties)
     }
 }
 

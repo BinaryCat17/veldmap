@@ -4,16 +4,16 @@
 //! cooldowns, and cancel-aware retries).
 
 #[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE,
-};
+use reqwest::header::{CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE};
 use veldmap_core::sync::CancelToken;
 
-use crate::http::{BodyReadError, read_body_capped};
-use crate::limiter::{HostLimiters, record_rate_limit_cooldown};
+use crate::http::{
+    BodyReadError, HttpSendError, PermittedHttpRequest, execute_permitted_http, read_body_capped,
+};
+use crate::limiter::HostLimiters;
 use crate::redact::{EncodedSecret, redact_text_many};
 
 use super::RangeOpenError;
@@ -195,7 +195,7 @@ fn validate_206_response_headers(
 }
 
 fn classify_range_status(
-    req_cfg: &RangeFetchRequest<'_>,
+    mode: &RangeFetchMode<'_>,
     status: reqwest::StatusCode,
     headers: &HeaderMap,
 ) -> Option<AttemptOutcome> {
@@ -209,7 +209,7 @@ fn classify_range_status(
         ));
     }
 
-    if code == 412 && matches!(req_cfg.mode, RangeFetchMode::BlockSpan { .. }) {
+    if code == 412 && matches!(mode, RangeFetchMode::BlockSpan { .. }) {
         return Some(AttemptOutcome::Fatal(
             RangeTransportError::PreconditionFailed(
                 "ETag mismatch during byte-range fetch".to_owned(),
@@ -217,7 +217,7 @@ fn classify_range_status(
         ));
     }
 
-    if code == 416 && matches!(req_cfg.mode, RangeFetchMode::OpenProbe { .. }) {
+    if code == 416 && matches!(mode, RangeFetchMode::OpenProbe { .. }) {
         return Some(match handle_416_open_probe(headers) {
             Ok(probe) => AttemptOutcome::Done(probe),
             Err(err) => AttemptOutcome::Fatal(err),
@@ -225,12 +225,6 @@ fn classify_range_status(
     }
 
     if matches!(code, 429 | 503) {
-        record_rate_limit_cooldown(
-            req_cfg.host_limiters,
-            req_cfg.host,
-            headers,
-            DEFAULT_RATE_LIMIT_BACKOFF,
-        );
         return Some(AttemptOutcome::Retry {
             sleep_backoff: false,
             err: RangeTransportError::HttpStatus {
@@ -310,26 +304,14 @@ async fn read_range_body(
 }
 
 /// Execute a single HTTP Range attempt while owning the per-host semaphore
-/// permit strictly inside this function's lexical scope so the permit is
+/// permit strictly inside [`execute_permitted_http`] so the permit is
 /// guaranteed to drop before any retry backoff sleep or host cooldown wait.
 async fn execute_range_attempt(
     req_cfg: &RangeFetchRequest<'_>,
     range_hdr: &str,
     cancel: &CancelToken,
 ) -> AttemptOutcome {
-    let Ok(_permit) = req_cfg
-        .host_limiters
-        .acquire_permit(req_cfg.host, cancel)
-        .await
-    else {
-        return AttemptOutcome::Fatal(RangeTransportError::Cancelled);
-    };
-
-    let mut req = req_cfg
-        .client
-        .get(req_cfg.url)
-        .header(RANGE, range_hdr)
-        .header(ACCEPT_ENCODING, "identity");
+    let mut req = req_cfg.client.get(req_cfg.url).header(RANGE, range_hdr);
     if let RangeFetchMode::BlockSpan {
         strong_etag: Some(etag),
         ..
@@ -337,51 +319,49 @@ async fn execute_range_attempt(
     {
         req = req.header(IF_MATCH, etag);
     }
-    for (name, value) in req_cfg.extra_headers {
-        req = req.header(name, value);
-    }
 
-    #[cfg(any(test, feature = "test-support"))]
-    req_cfg.request_counter.fetch_add(1, Ordering::Relaxed);
-
-    let resp_res = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return AttemptOutcome::Fatal(RangeTransportError::Cancelled),
-        res = req.send() => res,
+    let spec = PermittedHttpRequest {
+        host_limiters: req_cfg.host_limiters,
+        host: req_cfg.host,
+        request: req,
+        extra_headers: req_cfg.extra_headers,
+        accept_identity: true,
+        secrets: req_cfg.secrets,
+        rate_limit_default_backoff: DEFAULT_RATE_LIMIT_BACKOFF,
+        #[cfg(any(test, feature = "test-support"))]
+        request_counter: Some(req_cfg.request_counter),
     };
 
-    let mut resp = match resp_res {
-        Ok(resp) => resp,
-        Err(err) => {
-            return AttemptOutcome::Retry {
-                sleep_backoff: true,
-                err: RangeTransportError::Network(redact_text_many(
-                    &err.to_string(),
-                    req_cfg.secrets,
-                )),
-            };
+    match execute_permitted_http(spec, cancel, |mut resp| async move {
+        if let Some(outcome) = classify_range_status(&req_cfg.mode, resp.status(), resp.headers()) {
+            return outcome;
         }
-    };
 
-    if let Some(outcome) = classify_range_status(req_cfg, resp.status(), resp.headers()) {
-        return outcome;
-    }
+        let (response_strong_etag, expected_len, total_len) =
+            match validate_206_response_headers(resp.headers(), &req_cfg.mode) {
+                Ok(parsed) => parsed,
+                Err(err) => return AttemptOutcome::Fatal(err),
+            };
 
-    let (response_strong_etag, expected_len, total_len) =
-        match validate_206_response_headers(resp.headers(), &req_cfg.mode) {
-            Ok(parsed) => parsed,
-            Err(err) => return AttemptOutcome::Fatal(err),
-        };
-
-    read_range_body(
-        &mut resp,
-        expected_len,
-        total_len,
-        response_strong_etag,
-        req_cfg.secrets,
-        cancel,
-    )
+        read_range_body(
+            &mut resp,
+            expected_len,
+            total_len,
+            response_strong_etag,
+            req_cfg.secrets,
+            cancel,
+        )
+        .await
+    })
     .await
+    {
+        Ok(outcome) => outcome,
+        Err(HttpSendError::Cancelled) => AttemptOutcome::Fatal(RangeTransportError::Cancelled),
+        Err(HttpSendError::Network(msg)) => AttemptOutcome::Retry {
+            sleep_backoff: true,
+            err: RangeTransportError::Network(msg),
+        },
+    }
 }
 
 pub(super) async fn fetch_range_http(

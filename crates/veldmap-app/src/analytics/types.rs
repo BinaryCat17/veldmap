@@ -7,7 +7,6 @@
 use veldmap_core::geo::GeoJsonGeometry;
 
 use crate::layers::LayerId;
-use crate::vectors::VectorLayerId;
 
 /// Active analytical workflow mode inside the Analytics panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,12 +230,4 @@ pub(crate) struct ZonalSeriesResult {
 pub(crate) enum AnalyticsResult {
     Pixel(PixelSeriesResult),
     Zonal(ZonalSeriesResult),
-}
-
-/// Presentation-only summary of one selectable polygon AOI vector layer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AnalyticsAoiOption {
-    pub(crate) vector_layer_id: VectorLayerId,
-    pub(crate) name: String,
-    pub(crate) polygon_count: usize,
 }

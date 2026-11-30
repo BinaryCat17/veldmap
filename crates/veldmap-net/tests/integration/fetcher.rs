@@ -10,7 +10,7 @@ use veldmap_net::{
     LiveBasemapSpec, LiveTilePipeline, NetConfig, NetContext, TileBlobStore, TileDecodeExecutor,
 };
 
-use crate::mock_http::{MockHttpServer, write_http_response};
+use veldmap_net::test_support::{MockHttpServer, write_http_response};
 
 type BlobMapKey = (String, PlanetaryScheme, u8, u32, u32);
 

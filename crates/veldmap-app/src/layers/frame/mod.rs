@@ -336,7 +336,7 @@ pub(super) fn build_band_math_draw_layer(
             rgb_gamma: style.rgb_gamma(),
             scl_mask_enabled: style.scl_mask_enabled(),
             scl_mask_bits: style.scl_mask_bits(),
-            epoch,
+            epochs: vec![epoch],
         })),
     }
 }

@@ -3,6 +3,9 @@ use std::sync::Arc;
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::sync::Wakeup;
 use veldmap_core::tile::SourceId;
+use veldmap_net::test_support::{
+    MockHttpServer, ParsedByteRange, parse_byte_range, serve_byte_range,
+};
 use veldmap_storage::StoragePaths;
 use veldmap_storage::test_support::TestTempDir;
 
@@ -155,108 +158,6 @@ fn runtime_offline_defers_net_context_attaches_on_online_and_preserves_cache_on_
     storage.finish_shutdown();
 }
 
-struct RangeTestServer {
-    addr: std::net::SocketAddr,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl RangeTestServer {
-    fn start<F>(handler: F) -> Self
-    where
-        F: Fn(&str, std::net::TcpStream, &Arc<std::sync::atomic::AtomicBool>)
-            + Send
-            + Sync
-            + 'static,
-    {
-        use std::io::Read;
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Duration;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind range test server");
-        let addr = listener.local_addr().expect("local addr");
-        listener.set_nonblocking(true).expect("set_nonblocking");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let handler = Arc::new(handler);
-        let handle = std::thread::spawn(move || {
-            let mut workers = Vec::new();
-            while !stop_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let stop_conn = Arc::clone(&stop_bg);
-                        let handler_conn = Arc::clone(&handler);
-                        workers.push(std::thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                            let mut buf = [0u8; 4096];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            if n > 0 {
-                                let req = String::from_utf8_lossy(&buf[..n]);
-                                handler_conn(&req, stream, &stop_conn);
-                            }
-                        }));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-            for w in workers {
-                let _ = w.join();
-            }
-        });
-        Self {
-            addr,
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for RangeTestServer {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn serve_range_bytes(req: &str, mut stream: std::net::TcpStream, data: &[u8]) {
-    use std::io::Write;
-    let range_hdr = req.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.eq_ignore_ascii_case("range").then_some(v.trim())
-    });
-    if let Some(span) = range_hdr.and_then(|v| v.strip_prefix("bytes="))
-        && let Some((s, e)) = span.split_once('-')
-        && let (Ok(start), Ok(end_incl)) = (s.parse::<usize>(), e.parse::<usize>())
-    {
-        let end = (end_incl + 1).min(data.len());
-        if start < end {
-            let slice = &data[start..end];
-            let hdr = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nETag: \"e2e-v1\"\r\nConnection: close\r\n\r\n",
-                end - 1,
-                data.len(),
-                slice.len()
-            );
-            let _ = stream.write_all(hdr.as_bytes());
-            let _ = stream.write_all(slice);
-            return;
-        }
-    }
-    let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        data.len()
-    );
-    let _ = stream.write_all(hdr.as_bytes());
-    let _ = stream.write_all(data);
-}
-
 #[test]
 fn rapid_online_offline_online_toggle_recovers_remote_band_stats_without_camera_move() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -286,16 +187,12 @@ fn rapid_online_offline_online_toggle_recovers_remote_band_stats_without_camera_
     let slow_started_srv = Arc::clone(&slow_started);
     let slow_hits_srv = Arc::clone(&slow_hits);
 
-    let server = RangeTestServer::start(move |req, stream, stop| {
+    let server = MockHttpServer::start_sync(move |req, stop| {
         let range_start = req
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                if !k.eq_ignore_ascii_case("range") {
-                    return None;
-                }
-                let span = v.trim().strip_prefix("bytes=")?;
-                span.split_once('-')?.0.parse::<usize>().ok()
+            .header("range")
+            .and_then(|hdr| match parse_byte_range(hdr, tif_srv.len()) {
+                ParsedByteRange::Satisfied { start, .. } => Some(start),
+                _ => None,
             })
             .unwrap_or(0);
         if range_start >= 256 * 1024 {
@@ -305,13 +202,17 @@ fn rapid_online_offline_online_toggle_recovers_remote_band_stats_without_camera_
                 // Hold the first post-head range request open briefly so the
                 // rapid Online -> Offline -> Online toggle aborts it mid-flight.
                 let wait_until = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < wait_until && !stop.load(Ordering::Relaxed) {
+                while Instant::now() < wait_until && !stop.is_cancelled() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                return;
+                return None;
             }
         }
-        serve_range_bytes(req, stream, &tif_srv);
+        Some(serve_byte_range(
+            &tif_srv,
+            req.header("range"),
+            Some("\"e2e-v1\""),
+        ))
     });
 
     let dir = TestTempDir::new("scene-rapid-toggle-band-stats");
@@ -330,7 +231,7 @@ fn rapid_online_offline_online_toggle_recovers_remote_band_stats_without_camera_
     )
     .expect("scene init");
 
-    let url = format!("http://{}/sci_dem.tif", server.addr);
+    let url = server.url("/sci_dem.tif");
     scene
         .begin_open_remote_cog(RemoteCogRequest {
             title: "Remote Sci COG".to_owned(),
@@ -437,8 +338,12 @@ fn runtime_offline_to_online_retries_failed_remote_timeline_epochs() {
             .expect("build small tiled cog"),
     );
     let tif_srv = Arc::clone(&tif_bytes);
-    let server = RangeTestServer::start(move |req, stream, _| {
-        serve_range_bytes(req, stream, &tif_srv);
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        Some(serve_byte_range(
+            &tif_srv,
+            req.header("range"),
+            Some("\"e2e-v1\""),
+        ))
     });
 
     let dir = TestTempDir::new("scene-offline-timeline-retry");
@@ -458,7 +363,7 @@ fn runtime_offline_to_online_retries_failed_remote_timeline_epochs() {
     )
     .expect("scene init");
 
-    let url = format!("http://{}/epoch1.tif", server.addr);
+    let url = server.url("/epoch1.tif");
     let layer_id = scene
         .open_timeline(TimelineOpenRequest {
             title: "Remote Timeline".to_owned(),

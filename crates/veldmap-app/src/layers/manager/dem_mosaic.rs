@@ -40,9 +40,12 @@ impl OverlayManager {
             .stack
             .get_mut(id)
             .is_some_and(|layer| layer.apply_dem_mosaic_edit(edit));
-        if changed && matches!(edit, DemMosaicEdit::RetryFailed) {
-            self.sync_dem_mosaic_geocells(id);
-            self.runtime.request_reschedule();
+        if changed {
+            self.bump_overlay_rev();
+            if matches!(edit, DemMosaicEdit::RetryFailed) {
+                self.sync_dem_mosaic_geocells(id);
+                self.runtime.request_reschedule();
+            }
         }
         OverlayMutation {
             changed,
@@ -60,19 +63,36 @@ impl OverlayManager {
         let workspace_cancel = self.workspace_cancel.clone();
 
         let offline = self.runtime.is_offline();
+        let mut state_changed = false;
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
                 layer.cancel_async_loading();
+                self.bump_overlay_rev();
                 return;
             }
             if let LayerKind::DemMosaic(dm) = layer.kind_mut() {
+                let prev_summary = dm.to_summary();
+                let prev_active_streams = dm.active_stream_count();
                 deactivated_streams = dm.take_deactivated_streams();
                 if !offline {
                     to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
                         alloc_seq(&mut self.next_async_open_seq)
                     });
                 }
+                let after_summary = dm.to_summary();
+                state_changed = prev_active_streams != dm.active_stream_count()
+                    || prev_summary.open_geocells != after_summary.open_geocells
+                    || prev_summary.loading_geocells != after_summary.loading_geocells
+                    || prev_summary.ocean_geocells_cached != after_summary.ocean_geocells_cached
+                    || prev_summary.failed_geocells != after_summary.failed_geocells
+                    || prev_summary.last_error != after_summary.last_error
+                    || prev_summary.visible_geocells != after_summary.visible_geocells
+                    || prev_summary.too_coarse != after_summary.too_coarse;
             }
+        }
+
+        if state_changed || !to_spawn.is_empty() || !deactivated_streams.is_empty() {
+            self.bump_overlay_rev();
         }
 
         for sk in deactivated_streams {
@@ -89,12 +109,11 @@ impl OverlayManager {
                 load,
             ) && let Some(layer) = self.stack.get_mut(id)
                 && let LayerKind::DemMosaic(dm) = layer.kind_mut()
+                && dm
+                    .complete_geocell_open(coord, open_seq, DemMosaicGeocellComplete::Failed(err))
+                    .is_some()
             {
-                let _ = dm.complete_geocell_open(
-                    coord,
-                    open_seq,
-                    DemMosaicGeocellComplete::Failed(err),
-                );
+                self.bump_overlay_rev();
             }
         }
     }
@@ -164,6 +183,7 @@ impl OverlayManager {
             return;
         };
 
+        self.bump_overlay_rev();
         for sk in completed.evicted_streams {
             self.cancel_stream_if_unused(sk);
         }

@@ -8,16 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use veldmap_core::budget::MemoryBudget;
-use veldmap_core::sync::{CancelToken, lock_unpoisoned};
+use veldmap_core::sync::{CancelGuard, CancelToken, lock_unpoisoned};
 
 use crate::NetError;
-use crate::http::{HttpClientConfig, build_http_client, default_user_agent};
+use crate::http::{HttpClientConfig, build_http_client, default_user_agent, link_cancel_token};
 use crate::limiter::HostLimiters;
 use crate::range::{PrefetchBudget, RangeBlockPool};
 
 /// Shared runtime online/offline network gate owned by [`NetContext`] and
 /// cloned as `Arc<NetworkGate>` into [`crate::LiveTilePipeline`],
-/// [`crate::HttpRangeSource`], [`crate::HttpObjectStore`], and
+/// [`crate::HttpRangeSource`], and
 /// [`crate::StacClient`] without extending `tokio::runtime::Runtime` lifetimes.
 ///
 /// Flipping [`Self::set_offline`] to `true` sets the atomic offline flag and
@@ -86,6 +86,83 @@ impl NetworkGate {
         } else {
             Some(token_guard.clone())
         }
+    }
+
+    /// Return whether an aborted operation tied to `online_token` was caused
+    /// by Offline Mode (including rapid Online -> Offline -> Online toggles)
+    /// rather than caller cancellation or [`NetContext`] shutdown.
+    pub(crate) fn is_offline_abort(
+        &self,
+        online_token: &CancelToken,
+        caller_cancel: Option<&CancelToken>,
+    ) -> bool {
+        (online_token.is_cancelled() || self.is_offline())
+            && !self.shutdown.is_cancelled()
+            && !caller_cancel.is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Verify online status, link `cancel` to the active online
+    /// [`CancelToken`], and return an [`OnlineScope`] whose lifetime keeps the
+    /// cancellation link armed and classifies subsequent aborts as offline vs.
+    /// cancelled.
+    pub(crate) fn enter_online<'a>(
+        &'a self,
+        cancel: &'a CancelToken,
+    ) -> Result<OnlineScope<'a>, OnlineGateError> {
+        if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(OnlineGateError::Cancelled);
+        }
+        let Some(online_token) = self.snapshot_online_token() else {
+            return Err(OnlineGateError::Offline);
+        };
+        let (linked_cancel, cancel_guard) = link_cancel_token(&online_token, cancel);
+        if linked_cancel.is_cancelled() {
+            return Err(if self.is_offline_abort(&online_token, Some(cancel)) {
+                OnlineGateError::Offline
+            } else {
+                OnlineGateError::Cancelled
+            });
+        }
+        Ok(OnlineScope {
+            gate: self,
+            caller_cancel: cancel,
+            online_token,
+            linked_cancel,
+            _cancel_guard: cancel_guard,
+        })
+    }
+}
+
+/// Rejection returned by [`NetworkGate::enter_online`] when outgoing HTTP
+/// requests are currently disabled or cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnlineGateError {
+    Cancelled,
+    Offline,
+}
+
+/// Active online-gate lease linking the current online [`CancelToken`] with a
+/// caller [`CancelToken`], automatically unregistering the link guard on drop.
+pub(crate) struct OnlineScope<'a> {
+    gate: &'a NetworkGate,
+    caller_cancel: &'a CancelToken,
+    online_token: CancelToken,
+    linked_cancel: CancelToken,
+    _cancel_guard: CancelGuard,
+}
+
+impl OnlineScope<'_> {
+    /// Combined [`CancelToken`] cancelling on caller cancel, offline toggle,
+    /// or [`NetContext`] shutdown.
+    pub(crate) fn cancel_token(&self) -> &CancelToken {
+        &self.linked_cancel
+    }
+
+    /// Return `true` when an aborted operation should be reported as
+    /// [`OnlineGateError::Offline`] rather than [`OnlineGateError::Cancelled`].
+    pub(crate) fn is_offline_abort(&self) -> bool {
+        self.gate
+            .is_offline_abort(&self.online_token, Some(self.caller_cancel))
     }
 }
 
@@ -220,6 +297,15 @@ impl NetContext {
         Arc::clone(&self.network_gate)
     }
 
+    /// Enter an online-gated scope for `cancel` backed by this context's
+    /// shared [`NetworkGate`].
+    pub(crate) fn enter_online<'a>(
+        &'a self,
+        cancel: &'a CancelToken,
+    ) -> Result<OnlineScope<'a>, OnlineGateError> {
+        self.network_gate.enter_online(cancel)
+    }
+
     /// Borrow the Tokio runtime [`tokio::runtime::Handle`] for spawning async tasks.
     pub fn handle(&self) -> &tokio::runtime::Handle {
         &self.handle
@@ -310,5 +396,79 @@ impl NetContext {
 impl Drop for NetContext {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_online_rejects_pre_cancelled_and_offline_states() {
+        let shutdown = CancelToken::new();
+        let gate = NetworkGate::new(shutdown.clone());
+
+        let pre_cancelled = CancelToken::new();
+        pre_cancelled.cancel();
+        assert!(matches!(
+            gate.enter_online(&pre_cancelled),
+            Err(OnlineGateError::Cancelled)
+        ));
+
+        let caller = CancelToken::new();
+        assert!(gate.set_offline(true));
+        assert!(matches!(
+            gate.enter_online(&caller),
+            Err(OnlineGateError::Offline)
+        ));
+
+        assert!(gate.set_offline(false));
+        assert!(gate.enter_online(&caller).is_ok());
+
+        shutdown.cancel();
+        assert!(matches!(
+            gate.enter_online(&caller),
+            Err(OnlineGateError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn online_scope_distinguishes_rapid_offline_toggle_from_caller_cancel_and_shutdown() {
+        let shutdown = CancelToken::new();
+        let gate = NetworkGate::new(shutdown.clone());
+        let caller = CancelToken::new();
+
+        // Rapid Online -> Offline -> Online toggle while scope is held.
+        let scope = match gate.enter_online(&caller) {
+            Ok(scope) => scope,
+            Err(err) => panic!("expected online scope, got {err:?}"),
+        };
+        assert!(gate.set_offline(true));
+        assert!(gate.set_offline(false));
+        assert!(scope.cancel_token().is_cancelled());
+        assert!(scope.is_offline_abort());
+        drop(scope);
+
+        // Caller cancellation while offline must classify as caller cancel, not offline.
+        let caller2 = CancelToken::new();
+        let scope2 = match gate.enter_online(&caller2) {
+            Ok(scope) => scope,
+            Err(err) => panic!("expected online scope, got {err:?}"),
+        };
+        assert!(gate.set_offline(true));
+        caller2.cancel();
+        assert!(!scope2.is_offline_abort());
+        drop(scope2);
+
+        // Shutdown cancellation while offline must classify as shutdown cancel, not offline.
+        assert!(gate.set_offline(false));
+        let caller3 = CancelToken::new();
+        let scope3 = match gate.enter_online(&caller3) {
+            Ok(scope) => scope,
+            Err(err) => panic!("expected online scope, got {err:?}"),
+        };
+        assert!(gate.set_offline(true));
+        shutdown.cancel();
+        assert!(!scope3.is_offline_abort());
     }
 }

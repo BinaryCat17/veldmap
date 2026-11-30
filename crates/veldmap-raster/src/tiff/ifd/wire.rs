@@ -15,6 +15,13 @@ use veldmap_core::sync::CancelToken;
 
 use crate::RasterError;
 
+use super::super::tag_ids::{
+    TIFF_TYPE_ASCII, TIFF_TYPE_BYTE, TIFF_TYPE_DOUBLE, TIFF_TYPE_FLOAT, TIFF_TYPE_IFD,
+    TIFF_TYPE_IFD8, TIFF_TYPE_LONG, TIFF_TYPE_LONG8, TIFF_TYPE_RATIONAL, TIFF_TYPE_SBYTE,
+    TIFF_TYPE_SHORT, TIFF_TYPE_SLONG, TIFF_TYPE_SLONG8, TIFF_TYPE_SRATIONAL, TIFF_TYPE_SSHORT,
+    TIFF_TYPE_UNDEFINED, TIFF_VERSION_BIG, TIFF_VERSION_CLASSIC,
+};
+
 /// Initial header prefix window (`256 KiB`, matching `HttpRangeSource`'s head
 /// probe) read once on open so typical COG headers, GeoKeys, and tile offset
 /// tables resolve in zero extra `read_at`s.
@@ -66,10 +73,11 @@ impl_order_reads!(
 /// Byte width of one element for a standard Classic/BigTIFF `field_type` code.
 pub(super) const fn field_type_size(field_type: u16) -> Option<u64> {
     match field_type {
-        1 | 2 | 6 | 7 => Some(1),              // BYTE, ASCII, SBYTE, UNDEFINED
-        3 | 8 => Some(2),                      // SHORT, SSHORT
-        4 | 9 | 11 | 13 => Some(4),            // LONG, SLONG, FLOAT, IFD
-        5 | 10 | 12 | 16 | 17 | 18 => Some(8), // RATIONAL, SRATIONAL, DOUBLE, LONG8, SLONG8, IFD8
+        TIFF_TYPE_BYTE | TIFF_TYPE_ASCII | TIFF_TYPE_SBYTE | TIFF_TYPE_UNDEFINED => Some(1),
+        TIFF_TYPE_SHORT | TIFF_TYPE_SSHORT => Some(2),
+        TIFF_TYPE_LONG | TIFF_TYPE_SLONG | TIFF_TYPE_FLOAT | TIFF_TYPE_IFD => Some(4),
+        TIFF_TYPE_RATIONAL | TIFF_TYPE_SRATIONAL | TIFF_TYPE_DOUBLE | TIFF_TYPE_LONG8
+        | TIFF_TYPE_SLONG8 | TIFF_TYPE_IFD8 => Some(8),
         _ => None,
     }
 }
@@ -395,8 +403,8 @@ impl SinglePassIfdReader {
         };
         let version = byte_order.read_u16(&prefix[2..4]);
         let (big_tiff, first_ifd) = match version {
-            42 => (false, u64::from(byte_order.read_u32(&prefix[4..8]))),
-            43 => {
+            TIFF_VERSION_CLASSIC => (false, u64::from(byte_order.read_u32(&prefix[4..8]))),
+            TIFF_VERSION_BIG => {
                 if file_len < 16 {
                     return Err(RasterError::Decode("truncated BigTIFF header".to_owned()));
                 }

@@ -16,6 +16,13 @@ use std::sync::Arc;
 use crate::RasterError;
 use crate::pipeline::{PixelLayout, SampleType};
 
+use super::tag_ids::{
+    COMPRESSION_DEFLATE, COMPRESSION_JPEG, COMPRESSION_LZW, COMPRESSION_NONE,
+    COMPRESSION_OLD_DEFLATE, COMPRESSION_PACKBITS, COMPRESSION_WEBP, COMPRESSION_ZSTD,
+    PHOTOMETRIC_BLACK_IS_ZERO, PHOTOMETRIC_PALETTE, PHOTOMETRIC_RGB, PHOTOMETRIC_WHITE_IS_ZERO,
+    PHOTOMETRIC_YCBCR, PLANAR_CHUNKY, PLANAR_PLANAR, PREDICTOR_FLOATING_POINT,
+    PREDICTOR_HORIZONTAL, PREDICTOR_NONE, SUBFILE_TYPE_MASK, SUBFILE_TYPE_REDUCED_IMAGE,
+};
 use super::ycbcr::YCbCrParams;
 
 pub(super) use budget::IfdParseBudget;
@@ -29,9 +36,7 @@ pub(super) const MAX_SINGLE_CHUNK_BYTES: u64 = 256 * 1024 * 1024;
 /// Return whether `NewSubfileType` marks a reduced-resolution overview (and
 /// not a transparency mask).
 pub(super) fn is_overview(subfile_type: u32) -> bool {
-    const REDUCED: u32 = 1;
-    const MASK: u32 = 4;
-    subfile_type & REDUCED != 0 && subfile_type & MASK == 0
+    subfile_type & SUBFILE_TYPE_REDUCED_IMAGE != 0 && subfile_type & SUBFILE_TYPE_MASK == 0
 }
 
 /// Stored (on-disk padded) and valid (cropped) dimensions of a single TIFF chunk.
@@ -75,13 +80,13 @@ pub(super) enum TiffCompression {
 impl TiffCompression {
     pub(super) fn from_code(code: u16) -> Result<Self, RasterError> {
         match code {
-            1 => Ok(Self::None),
-            5 => Ok(Self::Lzw),
-            7 => Ok(Self::Jpeg),
-            8 | 0x80B2 => Ok(Self::Deflate),
-            0x8005 => Ok(Self::PackBits),
-            0xC350 => Ok(Self::Zstd),
-            0xC351 => Ok(Self::WebP),
+            COMPRESSION_NONE => Ok(Self::None),
+            COMPRESSION_LZW => Ok(Self::Lzw),
+            COMPRESSION_JPEG => Ok(Self::Jpeg),
+            COMPRESSION_DEFLATE | COMPRESSION_OLD_DEFLATE => Ok(Self::Deflate),
+            COMPRESSION_PACKBITS => Ok(Self::PackBits),
+            COMPRESSION_ZSTD => Ok(Self::Zstd),
+            COMPRESSION_WEBP => Ok(Self::WebP),
             other => Err(RasterError::Decode(format!(
                 "unsupported TIFF compression code {other}"
             ))),
@@ -100,9 +105,9 @@ pub(super) enum TiffPredictor {
 impl TiffPredictor {
     pub(super) fn from_code(code: u16, sample_type: SampleType) -> Result<Self, RasterError> {
         match code {
-            1 => Ok(Self::None),
-            2 => Ok(Self::Horizontal),
-            3 => match sample_type {
+            PREDICTOR_NONE => Ok(Self::None),
+            PREDICTOR_HORIZONTAL => Ok(Self::Horizontal),
+            PREDICTOR_FLOATING_POINT => match sample_type {
                 SampleType::F16 | SampleType::F32 | SampleType::F64 => Ok(Self::FloatingPoint),
                 _ => Err(RasterError::Decode(format!(
                     "floating-point predictor (3) is incompatible with {sample_type:?}"
@@ -122,6 +127,18 @@ pub(super) enum PlanarConfig {
     Planar,
 }
 
+impl PlanarConfig {
+    pub(super) fn from_code(code: u16) -> Result<Self, RasterError> {
+        match code {
+            PLANAR_CHUNKY => Ok(Self::Chunky),
+            PLANAR_PLANAR => Ok(Self::Planar),
+            other => Err(RasterError::Decode(format!(
+                "unsupported TIFF PlanarConfiguration {other}"
+            ))),
+        }
+    }
+}
+
 /// TIFF photometric interpretation (Tag `262`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Photometric {
@@ -136,11 +153,11 @@ pub(super) enum Photometric {
 impl Photometric {
     pub(super) fn from_code(code: u16) -> Self {
         match code {
-            0 => Self::WhiteIsZero,
-            1 => Self::BlackIsZero,
-            2 => Self::Rgb,
-            3 => Self::Palette,
-            6 => Self::YCbCr,
+            PHOTOMETRIC_WHITE_IS_ZERO => Self::WhiteIsZero,
+            PHOTOMETRIC_BLACK_IS_ZERO => Self::BlackIsZero,
+            PHOTOMETRIC_RGB => Self::Rgb,
+            PHOTOMETRIC_PALETTE => Self::Palette,
+            PHOTOMETRIC_YCBCR => Self::YCbCr,
             other => Self::Other(other),
         }
     }

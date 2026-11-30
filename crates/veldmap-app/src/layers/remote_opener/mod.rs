@@ -28,7 +28,7 @@ use super::prefetch::RemotePrefetcher;
 use super::runtime::OverlayRuntime;
 use super::{
     BandMathPreset, BandMathStyleSpec, CrsOverride, LayerId, LayerInitOptions,
-    RemoteBandMathRequest, RemoteCogRequest, RemoteCogSourceSpec, StacItemRefreshPolicy,
+    RemoteBandMathRequest, RemoteCogRequest, RemoteCogSourceSpec,
 };
 
 use self::band_set::{
@@ -37,7 +37,7 @@ use self::band_set::{
 };
 pub(super) use self::dem_mosaic::{DemMosaicGeocellOpenPayload, DemMosaicGeocellOutcome};
 pub(super) use self::single::{
-    RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
+    RemoteAssetMetaInput, RemoteOpenError, RemoteRefreshContext, build_remote_asset_meta,
     fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
 };
 use self::single::{RemoteAssetOpenSpec, spawn_local_band_open, spawn_remote_asset_open};
@@ -156,25 +156,6 @@ impl RemoteOpenTracker {
         self.item_flight_cache.clone()
     }
 
-    fn build_refresh_ctx(
-        &self,
-        epoch: u64,
-        meta: &RemoteAssetMeta,
-        policy: Option<StacItemRefreshPolicy>,
-    ) -> Option<RemoteRefreshContext> {
-        let policy = policy?;
-        let stac_item_href = meta.stac_item_href.clone()?;
-        let asset_key = meta.asset_key.clone()?;
-        Some(RemoteRefreshContext {
-            epoch,
-            stac_item_href,
-            asset_key,
-            expected_canonical_url: meta.canonical_url.clone(),
-            policy,
-            flight_cache: self.item_flight_cache.clone(),
-        })
-    }
-
     /// Validate a single [`RemoteCogSourceSpec`] and spawn its non-blocking
     /// HTTP Range + IFD open onto `NetContext` + `remote_pool`, passing the
     /// resolved [`RemoteAssetMeta`] and open outcome into `on_done`.
@@ -212,11 +193,11 @@ impl RemoteOpenTracker {
                 is_scl,
                 stac_item_href,
                 asset_key,
-                refresh_policy: refresh_policy.clone(),
+                refresh_policy,
             },
             None,
         )?;
-        let refresh = self.build_refresh_ctx(epoch, &meta, refresh_policy);
+        let refresh = RemoteRefreshContext::from_meta(epoch, &meta, &self.item_flight_cache);
         let open_id = self.alloc_open_id();
 
         spawn_remote_asset_open(
@@ -339,10 +320,13 @@ impl RemoteOpenTracker {
                 meta,
                 extra_headers,
                 external_bands,
-                refresh_policy,
                 band_index,
             } => {
-                let refresh = self.build_refresh_ctx(workspace_epoch, &meta, refresh_policy);
+                let refresh = RemoteRefreshContext::from_meta(
+                    workspace_epoch,
+                    &meta,
+                    &self.item_flight_cache,
+                );
                 let meta = *meta;
                 spawn_remote_asset_open(
                     RemoteAssetOpenSpec {

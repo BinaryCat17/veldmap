@@ -18,7 +18,7 @@ use super::super::asset::{RemoteAssetMeta, StacCogAuthMode};
 use super::super::opener::{open_local_raster, open_remote_cog_source};
 use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
-use super::super::{CrsOverride, StacItemRefreshPolicy};
+use super::super::{CrsOverride, RemoteCogSourceSpec, StacItemRefreshPolicy};
 
 type OpenCallback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 
@@ -182,6 +182,34 @@ pub(in crate::layers) fn validate_refreshed_asset_href(
     Ok((trimmed.to_owned(), headers))
 }
 
+/// Typed failure returned by single-asset remote COG opening and STAC `401`/`403` refresh.
+#[derive(Debug)]
+pub(in crate::layers) enum RemoteOpenError {
+    Range(RangeOpenError),
+    Refresh(String),
+}
+
+impl RemoteOpenError {
+    pub(in crate::layers) fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Range(err) if err.is_cancelled())
+    }
+}
+
+impl std::fmt::Display for RemoteOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Range(err) => err.fmt(f),
+            Self::Refresh(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<RangeOpenError> for RemoteOpenError {
+    fn from(err: RangeOpenError) -> Self {
+        Self::Range(err)
+    }
+}
+
 pub(in crate::layers) struct RemoteRefreshContext {
     pub(in crate::layers) epoch: u64,
     pub(in crate::layers) stac_item_href: String,
@@ -189,6 +217,57 @@ pub(in crate::layers) struct RemoteRefreshContext {
     pub(in crate::layers) expected_canonical_url: String,
     pub(in crate::layers) policy: StacItemRefreshPolicy,
     pub(in crate::layers) flight_cache: StacItemFlightCache,
+}
+
+impl RemoteRefreshContext {
+    pub(in crate::layers) fn from_meta(
+        epoch: u64,
+        meta: &RemoteAssetMeta,
+        flight_cache: &StacItemFlightCache,
+    ) -> Option<Self> {
+        let policy = meta.refresh_policy.clone()?;
+        let stac_item_href = meta.stac_item_href.clone()?;
+        let asset_key = meta.asset_key.clone()?;
+        Some(Self {
+            epoch,
+            stac_item_href,
+            asset_key,
+            expected_canonical_url: meta.canonical_url.clone(),
+            policy,
+            flight_cache: flight_cache.clone(),
+        })
+    }
+
+    pub(in crate::layers) fn from_source_spec(
+        epoch: u64,
+        remote: &RemoteCogSourceSpec,
+        flight_cache: &StacItemFlightCache,
+    ) -> Result<Self, String> {
+        let Some(policy) = remote.refresh_policy.as_ref() else {
+            return Err("remote asset has no STAC refresh policy".to_owned());
+        };
+        let Some(stac_item_href) = remote
+            .stac_item_href
+            .as_deref()
+            .and_then(sanitize_url_for_persistence)
+        else {
+            return Err("remote asset missing stac_item_href".to_owned());
+        };
+        let Some(asset_key) = remote.asset_key.as_deref() else {
+            return Err("remote asset missing asset_key".to_owned());
+        };
+        let Some(expected_canonical_url) = sanitize_url_for_persistence(&remote.url) else {
+            return Err("remote asset URL cannot be canonicalized".to_owned());
+        };
+        Ok(Self {
+            epoch,
+            stac_item_href,
+            asset_key: asset_key.to_owned(),
+            expected_canonical_url,
+            policy: policy.clone(),
+            flight_cache: flight_cache.clone(),
+        })
+    }
 }
 
 pub(super) struct RemoteAssetOpenSpec {
@@ -208,9 +287,9 @@ pub(in crate::layers) async fn fetch_refreshed_prefetcher(
     net: &Arc<NetContext>,
     ref_ctx: &RemoteRefreshContext,
     cancel: &CancelToken,
-) -> Result<RemotePrefetcher, Result<RangeOpenError, String>> {
+) -> Result<RemotePrefetcher, RemoteOpenError> {
     if cancel.is_cancelled() {
-        return Err(Ok(RangeOpenError::Cancelled));
+        return Err(RemoteOpenError::Range(RangeOpenError::Cancelled));
     }
     let client = StacClient::new(Arc::clone(net));
     let item = match ref_ctx
@@ -227,14 +306,16 @@ pub(in crate::layers) async fn fetch_refreshed_prefetcher(
         Ok(item) => item,
         Err(refresh_err) => {
             if refresh_err.is_cancelled() || cancel.is_cancelled() {
-                return Err(Ok(RangeOpenError::Cancelled));
+                return Err(RemoteOpenError::Range(RangeOpenError::Cancelled));
             }
-            return Err(Err(format!("STAC item refresh failed: {refresh_err}")));
+            return Err(RemoteOpenError::Refresh(format!(
+                "STAC item refresh failed: {refresh_err}"
+            )));
         }
     };
 
     let Some(asset) = item.assets.iter().find(|a| a.key == ref_ctx.asset_key) else {
-        return Err(Err(format!(
+        return Err(RemoteOpenError::Refresh(format!(
             "STAC item refresh missing asset '{}'",
             ref_ctx.asset_key
         )));
@@ -246,12 +327,16 @@ pub(in crate::layers) async fn fetch_refreshed_prefetcher(
         &ref_ctx.policy,
     ) {
         Ok(pair) => pair,
-        Err(reason) => return Err(Err(format!("STAC item refresh rejected: {reason}"))),
+        Err(reason) => {
+            return Err(RemoteOpenError::Refresh(format!(
+                "STAC item refresh rejected: {reason}"
+            )));
+        }
     };
 
     RemotePrefetcher::open_http_range_async(net, &refreshed_url, refreshed_headers, cancel)
         .await
-        .map_err(Ok)
+        .map_err(RemoteOpenError::from)
 }
 
 pub(in crate::layers) async fn open_prefetcher_with_optional_refresh(
@@ -260,11 +345,11 @@ pub(in crate::layers) async fn open_prefetcher_with_optional_refresh(
     extra_headers: Vec<(String, String)>,
     refresh: Option<RemoteRefreshContext>,
     cancel: &CancelToken,
-) -> Result<RemotePrefetcher, Result<RangeOpenError, String>> {
+) -> Result<RemotePrefetcher, RemoteOpenError> {
     let first_err =
         match RemotePrefetcher::open_http_range_async(net, url, extra_headers, cancel).await {
             Ok(src) => return Ok(src),
-            Err(err) if err.is_cancelled() => return Err(Ok(err)),
+            Err(err) if err.is_cancelled() => return Err(RemoteOpenError::Range(err)),
             Err(err) => err,
         };
 
@@ -276,14 +361,16 @@ pub(in crate::layers) async fn open_prefetcher_with_optional_refresh(
         }
     );
     let Some(ref_ctx) = refresh.filter(|_| is_auth_expired) else {
-        return Err(Ok(first_err));
+        return Err(RemoteOpenError::Range(first_err));
     };
 
     fetch_refreshed_prefetcher(net, &ref_ctx, cancel)
         .await
         .map_err(|err| match err {
-            Ok(open_err) => Ok(open_err),
-            Err(msg) => Err(format!("{first_err} ({msg})")),
+            RemoteOpenError::Range(open_err) => RemoteOpenError::Range(open_err),
+            RemoteOpenError::Refresh(msg) => {
+                RemoteOpenError::Refresh(format!("{first_err} ({msg})"))
+            }
         })
 }
 
@@ -316,13 +403,9 @@ where
         .await
         {
             Ok(src) => src,
-            Err(Ok(err)) if err.is_cancelled() => return,
-            Err(Ok(err)) => {
+            Err(err) if err.is_cancelled() => return,
+            Err(err) => {
                 guard.resolve(Err(err.to_string()));
-                return;
-            }
-            Err(Err(msg)) => {
-                guard.resolve(Err(msg));
                 return;
             }
         };

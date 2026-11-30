@@ -133,8 +133,8 @@ impl VeldmapApp {
             needs_repaint = true;
         }
         if self.panels.export_geotiff.open {
-            let layers = self.scene.geotiff_layer_options();
-            let aois = self.scene.geotiff_aoi_options();
+            let layers = self.scene.overlays().layer_list_entries();
+            let aois = self.scene.vectors().polygon_aoi_options();
             let bounds = self
                 .panels
                 .export_geotiff
@@ -247,7 +247,7 @@ impl VeldmapApp {
         let vector_summaries = self.scene.vectors().summaries();
         let wb_out = match self.panels.workbench_tab {
             WorkbenchTab::Layers => {
-                let layer_summaries = self.scene.overlays().layer_summaries();
+                let layer_summaries = self.scene.overlays().layer_summaries_arc();
                 let visible_notices = self.restore_tracker.visible_notices();
                 show_workbench_panel(
                     ui,

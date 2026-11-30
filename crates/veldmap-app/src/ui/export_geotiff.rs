@@ -10,11 +10,11 @@
 use eframe::egui;
 
 use crate::export::{
-    GeoTiffAoiOption, GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome,
-    GeoTiffExportPreview, GeoTiffExportProgress, GeoTiffLayerOption,
+    GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome, GeoTiffExportPreview,
+    GeoTiffExportProgress,
 };
-use crate::layers::LayerId;
-use crate::vectors::VectorLayerId;
+use crate::layers::{LayerId, LayerListEntry};
+use crate::vectors::{PolygonAoiOption, VectorLayerId};
 
 use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
@@ -56,7 +56,7 @@ impl ExportGeoTiffModalState {
     pub(crate) fn open_for_layer(
         &mut self,
         layer_id: Option<LayerId>,
-        aoi_options: &[GeoTiffAoiOption],
+        aoi_options: &[PolygonAoiOption],
     ) {
         self.open = true;
         if let Some(id) = layer_id {
@@ -79,8 +79,8 @@ impl ExportGeoTiffModalState {
     /// return the active [`GeoTiffExportBounds`].
     pub(crate) fn sync_and_resolve_bounds(
         &mut self,
-        layers: &[GeoTiffLayerOption],
-        aois: &[GeoTiffAoiOption],
+        layers: &[LayerListEntry],
+        aois: &[PolygonAoiOption],
     ) -> GeoTiffExportBounds {
         if !layers.iter().any(|l| Some(l.id) == self.selected_layer) {
             self.selected_layer = layers.last().map(|l| l.id);
@@ -114,8 +114,8 @@ pub(crate) struct ExportGeoTiffAction {
 
 /// Read-only inputs rendered inside the Export GeoTIFF modal.
 pub(crate) struct ExportGeoTiffInputs<'a> {
-    pub(crate) layers: &'a [GeoTiffLayerOption],
-    pub(crate) aois: &'a [GeoTiffAoiOption],
+    pub(crate) layers: &'a [LayerListEntry],
+    pub(crate) aois: &'a [PolygonAoiOption],
     pub(crate) preview: Option<&'a Result<GeoTiffExportPreview, String>>,
     pub(crate) progress: Option<&'a GeoTiffExportProgress>,
     pub(crate) last_outcome: Option<&'a Result<GeoTiffExportOutcome, String>>,

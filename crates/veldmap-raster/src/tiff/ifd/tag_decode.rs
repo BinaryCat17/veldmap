@@ -2,10 +2,24 @@
 
 use crate::RasterError;
 
+use super::super::tag_ids::{
+    TIFF_TYPE_ASCII, TIFF_TYPE_BYTE, TIFF_TYPE_DOUBLE, TIFF_TYPE_FLOAT, TIFF_TYPE_IFD,
+    TIFF_TYPE_IFD8, TIFF_TYPE_LONG, TIFF_TYPE_LONG8, TIFF_TYPE_RATIONAL, TIFF_TYPE_SBYTE,
+    TIFF_TYPE_SHORT, TIFF_TYPE_SLONG, TIFF_TYPE_SLONG8, TIFF_TYPE_SRATIONAL, TIFF_TYPE_SSHORT,
+    TIFF_TYPE_UNDEFINED,
+};
 use super::wire::{IfdDirectory, SinglePassIfdReader, TiffByteOrder, field_type_size};
 
 fn unsigned_elem_size(tag: u16, field_type: u16) -> Result<usize, RasterError> {
-    if !matches!(field_type, 1 | 3 | 4 | 13 | 16 | 18) {
+    if !matches!(
+        field_type,
+        TIFF_TYPE_BYTE
+            | TIFF_TYPE_SHORT
+            | TIFF_TYPE_LONG
+            | TIFF_TYPE_IFD
+            | TIFF_TYPE_LONG8
+            | TIFF_TYPE_IFD8
+    ) {
         return Err(RasterError::Decode(format!(
             "TIFF tag {tag} has unexpected non-unsigned field type {field_type}"
         )));
@@ -26,22 +40,22 @@ fn for_each_unsigned_value(
     mut visit: impl FnMut(u64) -> Result<(), RasterError>,
 ) -> Result<(), RasterError> {
     match field_type {
-        1 => {
+        TIFF_TYPE_BYTE => {
             for &b in bytes.iter().take(count) {
                 visit(u64::from(b))?;
             }
         }
-        3 => {
+        TIFF_TYPE_SHORT => {
             for chunk in bytes.chunks_exact(2).take(count) {
                 visit(u64::from(order.read_u16(chunk)))?;
             }
         }
-        4 | 13 => {
+        TIFF_TYPE_LONG | TIFF_TYPE_IFD => {
             for chunk in bytes.chunks_exact(4).take(count) {
                 visit(u64::from(order.read_u32(chunk)))?;
             }
         }
-        16 | 18 => {
+        TIFF_TYPE_LONG8 | TIFF_TYPE_IFD8 => {
             for chunk in bytes.chunks_exact(8).take(count) {
                 visit(order.read_u64(chunk))?;
             }
@@ -184,7 +198,7 @@ impl IfdDirectory {
             return Ok(None);
         };
         let field_type = entry.field_type();
-        if !matches!(field_type, 1 | 7) {
+        if !matches!(field_type, TIFF_TYPE_BYTE | TIFF_TYPE_UNDEFINED) {
             return Err(RasterError::Decode(format!(
                 "TIFF tag {tag} expected BYTE/UNDEFINED, got field type {field_type}"
             )));
@@ -200,7 +214,7 @@ impl IfdDirectory {
     ) -> Option<Vec<f64>> {
         let entry = self.entry(tag)?;
         let field_type = entry.field_type();
-        if matches!(field_type, 2 | 7) {
+        if matches!(field_type, TIFF_TYPE_ASCII | TIFF_TYPE_UNDEFINED) {
             return None;
         }
         let elem_size = field_type_size(field_type)? as usize;
@@ -211,33 +225,34 @@ impl IfdDirectory {
         let order = self.byte_order();
         let mut out = Vec::with_capacity(count);
         match field_type {
-            1 | 3 | 4 | 13 | 16 | 18 => {
+            TIFF_TYPE_BYTE | TIFF_TYPE_SHORT | TIFF_TYPE_LONG | TIFF_TYPE_IFD | TIFF_TYPE_LONG8
+            | TIFF_TYPE_IFD8 => {
                 for_each_unsigned_value(order, field_type, bytes, count, |v| {
                     out.push(v as f64);
                     Ok(())
                 })
                 .ok()?;
             }
-            6 => out.extend(bytes.iter().take(count).map(|&b| f64::from(b as i8))),
-            8 => out.extend(
+            TIFF_TYPE_SBYTE => out.extend(bytes.iter().take(count).map(|&b| f64::from(b as i8))),
+            TIFF_TYPE_SSHORT => out.extend(
                 bytes
                     .chunks_exact(2)
                     .take(count)
                     .map(|c| f64::from(order.read_i16(c))),
             ),
-            9 => out.extend(
+            TIFF_TYPE_SLONG => out.extend(
                 bytes
                     .chunks_exact(4)
                     .take(count)
                     .map(|c| f64::from(order.read_i32(c))),
             ),
-            17 => out.extend(
+            TIFF_TYPE_SLONG8 => out.extend(
                 bytes
                     .chunks_exact(8)
                     .take(count)
                     .map(|c| order.read_i64(c) as f64),
             ),
-            5 => {
+            TIFF_TYPE_RATIONAL => {
                 for c in bytes.chunks_exact(8).take(count) {
                     let n = order.read_u32(&c[0..4]);
                     let d = order.read_u32(&c[4..8]);
@@ -247,7 +262,7 @@ impl IfdDirectory {
                     out.push(f64::from(n) / f64::from(d));
                 }
             }
-            10 => {
+            TIFF_TYPE_SRATIONAL => {
                 for c in bytes.chunks_exact(8).take(count) {
                     let n = order.read_i32(&c[0..4]);
                     let d = order.read_i32(&c[4..8]);
@@ -257,13 +272,15 @@ impl IfdDirectory {
                     out.push(f64::from(n) / f64::from(d));
                 }
             }
-            11 => out.extend(
+            TIFF_TYPE_FLOAT => out.extend(
                 bytes
                     .chunks_exact(4)
                     .take(count)
                     .map(|c| f64::from(order.read_f32(c))),
             ),
-            12 => out.extend(bytes.chunks_exact(8).take(count).map(|c| order.read_f64(c))),
+            TIFF_TYPE_DOUBLE => {
+                out.extend(bytes.chunks_exact(8).take(count).map(|c| order.read_f64(c)))
+            }
             _ => return None,
         }
         Some(out)
@@ -277,7 +294,7 @@ impl IfdDirectory {
         let Some(entry) = self.entry(tag) else {
             return Vec::new();
         };
-        if !matches!(entry.field_type(), 11 | 12) {
+        if !matches!(entry.field_type(), TIFF_TYPE_FLOAT | TIFF_TYPE_DOUBLE) {
             return Vec::new();
         }
         self.read_numeric_f64_vec_opt(reader, tag)
@@ -292,7 +309,10 @@ impl IfdDirectory {
         let Some(entry) = self.entry(tag) else {
             return Vec::new();
         };
-        if !matches!(entry.field_type(), 2 | 1 | 7) {
+        if !matches!(
+            entry.field_type(),
+            TIFF_TYPE_ASCII | TIFF_TYPE_BYTE | TIFF_TYPE_UNDEFINED
+        ) {
             return Vec::new();
         }
         let Ok(bytes) = self.resolve_bytes(&entry, reader) else {

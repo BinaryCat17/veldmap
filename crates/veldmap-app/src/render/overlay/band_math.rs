@@ -6,7 +6,6 @@ use crate::band_math::clamp_rgb_gamma;
 use crate::colormap::ColormapId;
 
 use super::super::palette_cache::PaletteCache;
-use super::super::scissor::compute_band_math_scissor_rect;
 use super::super::snapshot::DrawBandMathLayer;
 use super::super::uniforms::{
     BandMathCompositeUniform, CompositeShaderMode, DynamicUniformArena, UniformSlot,
@@ -14,8 +13,8 @@ use super::super::uniforms::{
 use super::mesh::OverlayMeshPool;
 use super::safe_inv_range;
 use super::scratch_epoch::{
-    BandMathPassCtx, BandMathUniformCtx, PreparedBandEpoch, apply_swipe_scissor,
-    empty_prepared_epoch, push_band_epoch_uniforms, record_band_epoch_scratch,
+    BandMathPassCtx, BandMathUniformCtx, PreparedSceneEpoch, push_band_epochs_uniforms,
+    record_band_epoch_scratch,
 };
 
 /// Shared inputs for packing and pushing one [`BandMathCompositeUniform`]
@@ -82,7 +81,7 @@ pub(super) fn push_composite_uniform(
 /// `BandMath` layer.
 pub(super) struct PreparedBandMath {
     pub(super) scissor: Option<[u32; 4]>,
-    pub(super) epoch: PreparedBandEpoch,
+    pub(super) scene: Option<PreparedSceneEpoch>,
     pub(super) composite_offset: Option<u32>,
     pub(super) colormap: ColormapId,
 }
@@ -92,37 +91,37 @@ pub(super) fn push_band_math_uniforms(
     arena: &mut DynamicUniformArena,
     layer_id: u64,
     bm: &DrawBandMathLayer,
-    use_mrt: bool,
+    mrt_flags: &[bool],
     opacity: f32,
 ) -> PreparedBandMath {
-    let projected_scissor = (opacity > 0.001 && bm.is_ready())
-        .then(|| compute_band_math_scissor_rect(&ctx.snapshot.camera, ctx.width, ctx.height, bm))
-        .flatten();
-    let scissor = apply_swipe_scissor(
-        projected_scissor,
-        ctx.swipe,
+    let scissor = ctx.resolve_scissor(
         layer_id,
-        ctx.width,
-        ctx.height,
+        opacity,
+        bm.is_ready(),
+        bm.active_warp_patch_sets(false),
     );
     if scissor.is_none() {
         return PreparedBandMath {
             scissor: None,
-            epoch: empty_prepared_epoch(),
+            scene: None,
             composite_offset: None,
             colormap: bm.colormap,
         };
     }
 
-    let epoch = push_band_epoch_uniforms(
+    let n = bm.formula.required_bands();
+    let scene = push_band_epochs_uniforms(
         ctx.meshes,
         arena,
         ctx.eye,
-        bm.active_bands(),
-        bm.epoch.scl.as_ref(),
+        &bm.epochs,
+        n,
         bm.scl_mask_enabled,
-        use_mrt,
-    );
+        mrt_flags,
+    )
+    .into_iter()
+    .next();
+    let has_active_mask = scene.as_ref().is_some_and(|s| s.prepared.has_active_mask);
     let composite_offset = push_composite_uniform(
         arena,
         CompositeUniformSpec {
@@ -132,7 +131,7 @@ pub(super) fn push_band_math_uniforms(
             rgb_max: bm.rgb_max,
             rgb_gamma: bm.rgb_gamma,
             invert_colormap: bm.invert_colormap,
-            has_active_mask: epoch.has_active_mask,
+            has_active_mask,
             scl_mask_bits: bm.scl_mask_bits,
             ..CompositeUniformSpec::new(CompositeShaderMode::from_formula(bm.formula), opacity)
         },
@@ -140,7 +139,7 @@ pub(super) fn push_band_math_uniforms(
 
     PreparedBandMath {
         scissor,
-        epoch,
+        scene,
         composite_offset: Some(composite_offset),
         colormap: bm.colormap,
     }
@@ -153,19 +152,20 @@ pub(super) fn record_scratch_passes<'a>(
     bm: &'a DrawBandMathLayer,
     ctx: &BandMathPassCtx<'a>,
 ) -> bool {
-    let Some(scissor) = prepared.scissor else {
+    let (Some(scissor), Some(scene)) = (prepared.scissor, &prepared.scene) else {
         return false;
     };
-    if !bm.is_ready() {
+    let n = bm.formula.required_bands();
+    let Some(epoch) = bm.epochs.get(scene.scene_idx).filter(|e| e.has_bands(n)) else {
         return false;
-    }
+    };
     record_band_epoch_scratch(
         meshes,
         encoder,
         scissor,
-        bm.active_bands(),
-        bm.epoch.scl.as_ref(),
-        &prepared.epoch,
+        &epoch.bands[..n],
+        epoch.scl.as_ref(),
+        &scene.prepared,
         ctx,
     )
 }

@@ -267,6 +267,7 @@ impl OverlayManager {
             return Err("overlay I/O worker is unavailable".to_owned());
         }
 
+        self.bump_overlay_rev();
         Ok(OverlayMutation {
             changed: true,
             topology_changed: true,
@@ -324,8 +325,13 @@ impl OverlayManager {
             }
         }
 
-        if self.band_stats.drain_into(&mut self.stack) {
+        let (stats_scene_changed, stats_summary_changed) =
+            self.band_stats.drain_into(&mut self.stack);
+        if stats_scene_changed {
             mutation.changed = true;
+        }
+        if stats_summary_changed {
+            self.bump_overlay_rev();
         }
         let _ = self.click_inspect.poll();
 
@@ -566,6 +572,7 @@ impl OverlayManager {
                                     error,
                                     can_assign_crs: true,
                                 });
+                                self.bump_overlay_rev();
                                 return;
                             }
                         }
@@ -588,6 +595,7 @@ impl OverlayManager {
                         error: err.message,
                         can_assign_crs: err.can_assign_crs,
                     });
+                    self.bump_overlay_rev();
                     return;
                 }
             }
@@ -606,6 +614,7 @@ impl OverlayManager {
                 &mut mutation.prune_streams,
             );
         }
+        self.bump_overlay_rev();
         self.click_inspect.clear();
         self.purge_source(new_src);
         mutation.purge_sources.push(new_src);

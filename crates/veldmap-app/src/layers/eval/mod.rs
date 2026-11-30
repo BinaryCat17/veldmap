@@ -18,8 +18,8 @@ use std::sync::Arc;
 use veldmap_core::geo::{Frame, FrameExportGeoref};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, PixelFormat};
-use veldmap_net::{NetContext, RangeOpenError, StacItemFlightCache, sanitize_url_for_persistence};
-use veldmap_raster::{DecodeContext, ExternalBandMeta, RasterSource};
+use veldmap_net::{NetContext, RangeOpenError, StacItemFlightCache};
+use veldmap_raster::{ChunkCachePolicy, DecodeContext, ExternalBandMeta, PixelRect, RasterSource};
 
 use crate::band_math::BandMathFormula;
 
@@ -32,7 +32,7 @@ use super::layer::{LayerKind, OverlayLayer};
 use super::opener::{open_local_raster, open_remote_cog_source};
 use super::prefetch::RemotePrefetcher;
 use super::remote_opener::{
-    RemoteAssetMetaInput, RemoteRefreshContext, build_remote_asset_meta,
+    RemoteAssetMetaInput, RemoteOpenError, RemoteRefreshContext, build_remote_asset_meta,
     fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
 };
 use super::runtime::OverlayRuntime;
@@ -42,12 +42,38 @@ use super::timeline::{
 use super::{BandMathAssetOpenSpec, LayerId, RemoteCogSourceSpec};
 
 pub(crate) use batch::{
-    DecodedBandWindow, MAX_REF_BATCH_DECODED_BYTES, SlidingBandCache, decode_band_rect_batched,
-    decode_band_rects_batched, map_ref_pixel_to_band, map_ref_rect_to_band_rect,
-    partition_ref_batches, prefetch_band_batch_with_retry, read_region_chunk_with_retry,
-    safe_remote_batch_cap_bytes,
+    BandWindowReader, MAX_REF_BATCH_DECODED_BYTES, map_ref_pixel_to_band,
+    map_ref_rect_to_band_rect, partition_ref_batches, prefetch_band_batch_with_retry,
+    read_region_chunk_with_retry, safe_remote_batch_cap_bytes,
 };
+pub(in crate::layers) use batch::{EvalRemoteError, RemoteRetryFailure, with_remote_retry};
 pub(crate) use polygon_mask::{ProjectedPolygonMask, collection_geocells};
+
+/// Gather a 3×3 spatial neighborhood centered at `(px, py)` with bounds checks.
+#[inline]
+pub(crate) fn gather_3x3_window(
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    mut sample: impl FnMut(u32, u32) -> Option<f64>,
+) -> [[Option<f64>; 3]; 3] {
+    let mut window = [[None; 3]; 3];
+    for dy in -1_i32..=1 {
+        let ny = py as i64 + i64::from(dy);
+        if ny < 0 || ny >= i64::from(height) {
+            continue;
+        }
+        for dx in -1_i32..=1 {
+            let nx = px as i64 + i64::from(dx);
+            if nx < 0 || nx >= i64::from(width) {
+                continue;
+            }
+            window[(dy + 1) as usize][(dx + 1) as usize] = sample(nx as u32, ny as u32);
+        }
+    }
+    window
+}
 
 /// Map WGS84 `(lat_deg, lon_deg)` to integer pixel coordinates `(px, py)` on a
 /// `width × height` raster bound by `frame` (`None` outside the raster footprint).
@@ -203,6 +229,297 @@ pub(crate) fn eval_temporal_delta(
             }
         }
         _ => EvalPixelOutcome::Nodata,
+    }
+}
+
+/// Prepared evaluation state for one [`ScalarEvalSpec`] relative to a
+/// canonical output grid `(out_frame, out_w, out_h)`, backed by per-band
+/// [`BandWindowReader`]s so sequential strip exports and zonal scans reuse
+/// decoded tile chunks without re-decoding or bloating `SharedChunkCache`.
+pub(crate) struct PreparedScalarEvaluator {
+    out_frame: Arc<Frame>,
+    out_w: u32,
+    out_h: u32,
+    formula: Option<BandMathFormula>,
+    bands: Vec<BandInputSpec>,
+    band_affines: Vec<Option<[f64; 6]>>,
+    band_is_identity: Vec<bool>,
+    band_refreshed: Vec<bool>,
+    band_readers: Vec<BandWindowReader>,
+    scl: Option<BandInputSpec>,
+    scl_affine: Option<[f64; 6]>,
+    scl_mask: SclMaskConfig,
+    scl_refreshed: bool,
+    scl_reader: BandWindowReader,
+}
+
+impl PreparedScalarEvaluator {
+    pub(crate) fn new(
+        spec: ScalarEvalSpec,
+        out_frame: Arc<Frame>,
+        out_w: u32,
+        out_h: u32,
+        band0_is_canonical: bool,
+    ) -> Self {
+        let (formula, bands, scl, scl_mask) = match spec {
+            ScalarEvalSpec::Single { input, .. } => {
+                (None, vec![input], None, SclMaskConfig::DISABLED)
+            }
+            ScalarEvalSpec::BandMath {
+                formula,
+                bands,
+                scl,
+                scl_mask,
+                ..
+            } => (Some(formula), bands, scl, scl_mask),
+        };
+        let band_is_identity: Vec<bool> = bands
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                (band0_is_canonical && i == 0)
+                    || (b.width() == out_w
+                        && b.height() == out_h
+                        && b.frame.as_ref() == out_frame.as_ref())
+            })
+            .collect();
+        let band_affines: Vec<Option<[f64; 6]>> = bands
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if band_is_identity[i] {
+                    None
+                } else {
+                    out_frame.pixel_affine_to(out_w, out_h, &b.frame, b.width(), b.height())
+                }
+            })
+            .collect();
+        let scl_affine = scl
+            .as_ref()
+            .filter(|_| scl_mask.enabled)
+            .and_then(|s| out_frame.pixel_affine_to(out_w, out_h, &s.frame, s.width(), s.height()));
+        let n = bands.len();
+        let band_readers = (0..n).map(|_| BandWindowReader::new()).collect();
+        Self {
+            out_frame,
+            out_w,
+            out_h,
+            formula,
+            bands,
+            band_affines,
+            band_is_identity,
+            band_refreshed: vec![false; n],
+            band_readers,
+            scl,
+            scl_affine,
+            scl_mask,
+            scl_refreshed: false,
+            scl_reader: BandWindowReader::new(),
+        }
+    }
+
+    pub(crate) fn ref_band_and_refreshed_mut(&mut self) -> Option<(&mut BandInputSpec, &mut bool)> {
+        let band = self.bands.first_mut()?;
+        let refreshed = self.band_refreshed.first_mut()?;
+        Some((band, refreshed))
+    }
+
+    /// Maximum pixel-area density ratio of any secondary band (`1..`) relative to
+    /// the canonical reference grid (`>= 1.0`).
+    pub(crate) fn max_secondary_area_ratio(&self) -> f64 {
+        let mut max_ratio = 1.0_f64;
+        for (i, band) in self.bands.iter().enumerate().skip(1) {
+            let ratio = self.band_affines[i]
+                .map(|m| (m[0] * m[4] - m[1] * m[3]).abs())
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or_else(|| {
+                    let ref_px = f64::from(self.out_w.max(1)) * f64::from(self.out_h.max(1));
+                    let dst_px = f64::from(band.width().max(1)) * f64::from(band.height().max(1));
+                    dst_px / ref_px
+                });
+            max_ratio = max_ratio.max(ratio);
+        }
+        max_ratio
+    }
+
+    pub(crate) fn has_secondary_or_scl(&self) -> bool {
+        self.bands.len() > 1 || self.scl_mask.enabled
+    }
+
+    /// Update all bands (`0..`) and active `SCL` readers for `ref_rects`.
+    pub(crate) fn update_for_rects(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        ref_rects: &[PixelRect],
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<(), String> {
+        self.update_bands_range(0, eval_ctx, ref_rects, cache_policy, ctx)
+    }
+
+    /// Update only secondary bands (`1..`) and active `SCL` readers for
+    /// `ref_rects` (leaving `bands[0]` for callers that stream reference chunks
+    /// directly).
+    pub(crate) fn update_secondary_for_rects(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        ref_rects: &[PixelRect],
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<(), String> {
+        self.update_bands_range(1, eval_ctx, ref_rects, cache_policy, ctx)
+    }
+
+    fn update_bands_range(
+        &mut self,
+        start_idx: usize,
+        eval_ctx: &EvalRuntimeCtx,
+        ref_rects: &[PixelRect],
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<(), String> {
+        for i in start_idx..self.bands.len() {
+            let band = &mut self.bands[i];
+            if self.band_is_identity[i] {
+                self.band_readers[i].update_for_rects(
+                    eval_ctx,
+                    band,
+                    ref_rects,
+                    cache_policy,
+                    &mut self.band_refreshed[i],
+                    ctx,
+                )?;
+            } else {
+                let mapped: Vec<PixelRect> = ref_rects
+                    .iter()
+                    .filter_map(|&r| {
+                        map_ref_rect_to_band_rect(
+                            r,
+                            &self.out_frame,
+                            self.out_w,
+                            self.out_h,
+                            band,
+                            self.band_affines[i],
+                        )
+                    })
+                    .collect();
+                self.band_readers[i].update_for_rects(
+                    eval_ctx,
+                    band,
+                    &mapped,
+                    cache_policy,
+                    &mut self.band_refreshed[i],
+                    ctx,
+                )?;
+            }
+        }
+
+        if self.scl_mask.enabled
+            && let Some(scl_band) = self.scl.as_mut()
+        {
+            let mapped: Vec<PixelRect> = ref_rects
+                .iter()
+                .filter_map(|&r| {
+                    map_ref_rect_to_band_rect(
+                        r,
+                        &self.out_frame,
+                        self.out_w,
+                        self.out_h,
+                        scl_band,
+                        self.scl_affine,
+                    )
+                })
+                .collect();
+            self.scl_reader.update_for_rects(
+                eval_ctx,
+                scl_band,
+                &mapped,
+                cache_policy,
+                &mut self.scl_refreshed,
+                ctx,
+            )?;
+        } else {
+            self.scl_reader.clear();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn eval_pixel(
+        &self,
+        pixel: (u32, u32),
+        scratch: &mut Vec<Option<f64>>,
+    ) -> EvalPixelOutcome {
+        self.eval_pixel_inner(pixel, None, scratch)
+    }
+
+    #[inline]
+    pub(crate) fn eval_pixel_with_band0(
+        &self,
+        pixel: (u32, u32),
+        band0_val: Option<f64>,
+        scratch: &mut Vec<Option<f64>>,
+    ) -> EvalPixelOutcome {
+        self.eval_pixel_inner(pixel, Some(band0_val), scratch)
+    }
+
+    #[inline]
+    fn eval_pixel_inner(
+        &self,
+        pixel: (u32, u32),
+        band0_override: Option<Option<f64>>,
+        scratch: &mut Vec<Option<f64>>,
+    ) -> EvalPixelOutcome {
+        let (px, py) = pixel;
+        let scl_class = if self.scl_mask.enabled
+            && let Some(scl_band) = self.scl.as_ref()
+        {
+            map_ref_pixel_to_band(
+                px,
+                py,
+                &self.out_frame,
+                self.out_w,
+                self.out_h,
+                scl_band,
+                self.scl_affine,
+            )
+            .and_then(|(sx, sy)| {
+                self.scl_reader
+                    .sample_scl_class(sx, sy, scl_band.nodata_class_lt_32)
+            })
+        } else {
+            None
+        };
+        scratch.clear();
+        for (i, band) in self.bands.iter().enumerate() {
+            let val = if i == 0
+                && let Some(v0) = band0_override
+            {
+                v0
+            } else if self.band_is_identity[i] {
+                self.band_readers[i].sample_f64(px, py)
+            } else {
+                map_ref_pixel_to_band(
+                    px,
+                    py,
+                    &self.out_frame,
+                    self.out_w,
+                    self.out_h,
+                    band,
+                    self.band_affines[i],
+                )
+                .and_then(|(bx, by)| self.band_readers[i].sample_f64(bx, by))
+            };
+            scratch.push(val);
+        }
+        eval_scalar_from_samples(
+            self.formula,
+            scratch,
+            false,
+            scl_class,
+            false,
+            self.scl_mask,
+        )
     }
 }
 
@@ -510,7 +827,18 @@ pub(crate) struct AnalyticsEpochPlan {
     pub(crate) source: TimelineEpochSourceSpec,
 }
 
-/// Target evaluation topology snapshotted from [`super::OverlayManager`].
+/// Shared `DemMosaic` evaluation target snapshot (used by both Analytics and
+/// Float32 GeoTIFF export).
+#[derive(Clone)]
+pub(crate) struct DemMosaicTarget {
+    pub(crate) preset: DemMosaicPreset,
+    pub(crate) base_url: String,
+    pub(crate) open_geocells: HashMap<GeocellCoord, BandInputSpec>,
+    pub(crate) negative_ocean: HashSet<GeocellCoord>,
+}
+
+/// Target evaluation topology snapshotted from [`super::OverlayManager`] for
+/// analytics.
 #[derive(Clone)]
 pub(crate) enum AnalyticsTargetKind {
     Static(ScalarEvalSpec),
@@ -521,12 +849,7 @@ pub(crate) enum AnalyticsTargetKind {
         preferred_band_index: Option<u16>,
         single_nodata_override: veldmap_core::tile::NodataOverride,
     },
-    DemMosaic {
-        preset: DemMosaicPreset,
-        base_url: String,
-        open_geocells: HashMap<GeocellCoord, BandInputSpec>,
-        negative_ocean: HashSet<GeocellCoord>,
-    },
+    DemMosaic(DemMosaicTarget),
 }
 
 /// Shared off-UI-thread runtime context handed to analytical scan and Float32
@@ -554,16 +877,17 @@ impl EvalRuntimeCtx {
     }
 }
 
-/// Immutable, `Send + 'static` snapshot handed to `crate::analytics` workers
-/// so off-UI-thread zonal stats and 1D time-series never borrow `LayerStack`.
-pub(crate) struct AnalyticsLayerTarget {
+/// Immutable, `Send + 'static` layer snapshot handed to off-UI-thread
+/// evaluation workers (`crate::analytics` and `crate::export::geotiff`).
+#[derive(Clone)]
+pub(crate) struct EvalLayerTarget<K> {
     pub(crate) layer_id: LayerId,
     pub(crate) layer_name: String,
     pub(crate) ctx: EvalRuntimeCtx,
-    pub(crate) kind: AnalyticsTargetKind,
+    pub(crate) kind: K,
 }
 
-impl AnalyticsLayerTarget {
+impl<K> EvalLayerTarget<K> {
     /// Build a [`DecodeContext`] borrowing the shared `SharedChunkCache`,
     /// `DecodeBudgetTracker`, and `MemoryBudget` with the caller's `cancel`.
     pub(crate) fn decode_context<'a>(&'a self, cancel: &'a CancelToken) -> DecodeContext<'a> {
@@ -596,12 +920,7 @@ pub(crate) enum GeoTiffExportKind {
     /// Global virtual DEM mosaic (`LayerKind::DemMosaic`) — supports
     /// single-geocell Float32 GeoTIFF export (AOI or viewport strictly inside
     /// one `1°×1°` geocell); rejects multi-geocell stitching explicitly.
-    DemMosaic {
-        preset: DemMosaicPreset,
-        base_url: String,
-        open_geocells: HashMap<GeocellCoord, BandInputSpec>,
-        negative_ocean: HashSet<GeocellCoord>,
-    },
+    DemMosaic(DemMosaicTarget),
 }
 
 impl GeoTiffExportKind {
@@ -612,7 +931,7 @@ impl GeoTiffExportKind {
         match self {
             Self::Single(spec) => Some(spec.reference_input()),
             Self::TemporalDiff { epoch_b, .. } => Some(epoch_b.reference_input()),
-            Self::DemMosaic { .. } => None,
+            Self::DemMosaic(_) => None,
         }
     }
 
@@ -622,7 +941,7 @@ impl GeoTiffExportKind {
             Self::TemporalDiff {
                 epoch_a, epoch_b, ..
             } => epoch_a.is_remote() || epoch_b.is_remote(),
-            Self::DemMosaic { .. } => true,
+            Self::DemMosaic(_) => true,
         }
     }
 
@@ -630,7 +949,7 @@ impl GeoTiffExportKind {
         match self {
             Self::Single(spec) => spec.output_units(),
             Self::TemporalDiff { epoch_b, .. } => epoch_b.output_units(),
-            Self::DemMosaic { .. } => Some("m".to_owned()),
+            Self::DemMosaic(_) => Some("m".to_owned()),
         }
     }
 
@@ -646,22 +965,12 @@ impl GeoTiffExportKind {
                 "{} delta ({label_b} - {label_a})",
                 epoch_b.formula_or_band_label()
             ),
-            Self::DemMosaic { preset, .. } => preset.default_title().to_owned(),
+            Self::DemMosaic(dm) => dm.preset.default_title().to_owned(),
         }
     }
 }
 
-/// Immutable, `Send + 'static` snapshot handed to `crate::export::geotiff`
-/// workers and export-modal preview calculation.
-#[derive(Clone)]
-pub(crate) struct GeoTiffExportTarget {
-    pub(crate) layer_id: LayerId,
-    pub(crate) layer_name: String,
-    pub(crate) ctx: EvalRuntimeCtx,
-    pub(crate) kind: GeoTiffExportKind,
-}
-
-impl GeoTiffExportTarget {
+impl EvalLayerTarget<GeoTiffExportKind> {
     /// Canonical output raster dimensions `(width, height)` in pixels (`None`
     /// for unresolved `DemMosaic`).
     pub(crate) fn dimensions(&self) -> Option<(u32, u32)> {
@@ -705,30 +1014,29 @@ fn snapshot_dem_mosaic_open_geocells(
         .collect()
 }
 
-/// Snapshot an [`OverlayLayer`] into an immutable [`GeoTiffExportTarget`] for
-/// Float32 GeoTIFF export.
-pub(super) fn snapshot_layer_for_geotiff_export(
+fn snapshot_layer_target<K>(
     layer: &OverlayLayer,
     workspace_epoch: u64,
     flight_cache: StacItemFlightCache,
     runtime: Arc<OverlayRuntime>,
-) -> Result<GeoTiffExportTarget, String> {
+    map_single: fn(ScalarEvalSpec) -> K,
+    map_dem: fn(DemMosaicTarget) -> K,
+    map_timeline: fn(&TimelineLayerData) -> Result<K, String>,
+) -> Result<EvalLayerTarget<K>, String> {
     let kind = match layer.kind() {
         LayerKind::SingleRaster { asset, .. } => {
-            GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::from_single_asset(asset, None)?))
+            map_single(ScalarEvalSpec::from_single_asset(asset, None)?)
         }
-        LayerKind::BandMath(bm) => {
-            GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::from_band_math(bm, &[], None)?))
-        }
-        LayerKind::Timeline(tl) => snapshot_timeline_for_geotiff_export(tl)?,
-        LayerKind::DemMosaic(dm) => GeoTiffExportKind::DemMosaic {
+        LayerKind::BandMath(bm) => map_single(ScalarEvalSpec::from_band_math(bm, &[], None)?),
+        LayerKind::Timeline(tl) => map_timeline(tl)?,
+        LayerKind::DemMosaic(dm) => map_dem(DemMosaicTarget {
             preset: dm.preset(),
             base_url: dm.base_url().to_owned(),
             open_geocells: snapshot_dem_mosaic_open_geocells(dm),
             negative_ocean: dm.negative_ocean_snapshot(),
-        },
+        }),
     };
-    Ok(GeoTiffExportTarget {
+    Ok(EvalLayerTarget {
         layer_id: layer.id(),
         layer_name: layer.name().to_owned(),
         ctx: EvalRuntimeCtx {
@@ -738,6 +1046,25 @@ pub(super) fn snapshot_layer_for_geotiff_export(
         },
         kind,
     })
+}
+
+/// Snapshot an [`OverlayLayer`] into an immutable [`EvalLayerTarget<GeoTiffExportKind>`]
+/// for Float32 GeoTIFF export.
+pub(super) fn snapshot_layer_for_geotiff_export(
+    layer: &OverlayLayer,
+    workspace_epoch: u64,
+    flight_cache: StacItemFlightCache,
+    runtime: Arc<OverlayRuntime>,
+) -> Result<EvalLayerTarget<GeoTiffExportKind>, String> {
+    snapshot_layer_target(
+        layer,
+        workspace_epoch,
+        flight_cache,
+        runtime,
+        |s| GeoTiffExportKind::Single(Box::new(s)),
+        GeoTiffExportKind::DemMosaic,
+        snapshot_timeline_for_geotiff_export,
+    )
 }
 
 fn snapshot_timeline_for_geotiff_export(
@@ -791,38 +1118,22 @@ fn snapshot_timeline_for_geotiff_export(
     }
 }
 
-/// Snapshot an [`OverlayLayer`] into an immutable [`AnalyticsLayerTarget`].
+/// Snapshot an [`OverlayLayer`] into an immutable [`EvalLayerTarget<AnalyticsTargetKind>`].
 pub(super) fn snapshot_layer_for_analytics(
     layer: &OverlayLayer,
     workspace_epoch: u64,
     flight_cache: StacItemFlightCache,
     runtime: Arc<OverlayRuntime>,
-) -> Result<AnalyticsLayerTarget, String> {
-    let kind = match layer.kind() {
-        LayerKind::SingleRaster { asset, .. } => {
-            AnalyticsTargetKind::Static(ScalarEvalSpec::from_single_asset(asset, None)?)
-        }
-        LayerKind::BandMath(bm) => {
-            AnalyticsTargetKind::Static(ScalarEvalSpec::from_band_math(bm, &[], None)?)
-        }
-        LayerKind::Timeline(tl) => snapshot_timeline_for_analytics(tl)?,
-        LayerKind::DemMosaic(dm) => AnalyticsTargetKind::DemMosaic {
-            preset: dm.preset(),
-            base_url: dm.base_url().to_owned(),
-            open_geocells: snapshot_dem_mosaic_open_geocells(dm),
-            negative_ocean: dm.negative_ocean_snapshot(),
-        },
-    };
-    Ok(AnalyticsLayerTarget {
-        layer_id: layer.id(),
-        layer_name: layer.name().to_owned(),
-        ctx: EvalRuntimeCtx {
-            workspace_epoch,
-            flight_cache,
-            runtime,
-        },
-        kind,
-    })
+) -> Result<EvalLayerTarget<AnalyticsTargetKind>, String> {
+    snapshot_layer_target(
+        layer,
+        workspace_epoch,
+        flight_cache,
+        runtime,
+        AnalyticsTargetKind::Static,
+        AnalyticsTargetKind::DemMosaic,
+        snapshot_timeline_for_analytics,
+    )
 }
 
 fn snapshot_timeline_for_analytics(tl: &TimelineLayerData) -> Result<AnalyticsTargetKind, String> {
@@ -902,21 +1213,7 @@ fn open_remote_cog_blocking(
         },
         None,
     )?;
-    let refresh = match (
-        &remote.refresh_policy,
-        &meta.stac_item_href,
-        &meta.asset_key,
-    ) {
-        (Some(policy), Some(item_href), Some(asset_key)) => Some(RemoteRefreshContext {
-            epoch: workspace_epoch,
-            stac_item_href: item_href.clone(),
-            asset_key: asset_key.clone(),
-            expected_canonical_url: meta.canonical_url.clone(),
-            policy: policy.clone(),
-            flight_cache: flight_cache.clone(),
-        }),
-        _ => None,
-    };
+    let refresh = RemoteRefreshContext::from_meta(workspace_epoch, &meta, flight_cache);
     let extra_headers = remote.extra_headers.clone();
     let prefetcher = net
         .handle()
@@ -927,16 +1224,7 @@ fn open_remote_cog_blocking(
             refresh,
             cancel,
         ))
-        .map_err(|res| {
-            if cancel.is_cancelled() {
-                return "cancelled".to_owned();
-            }
-            match res {
-                Ok(err) if err.is_cancelled() => "cancelled".to_owned(),
-                Ok(err) => err.to_string(),
-                Err(msg) => msg,
-            }
-        })?;
+        .map_err(|err| map_remote_open_err(err, cancel))?;
     let (source, frame) =
         open_remote_cog_source(&prefetcher, &remote.external_bands, &rt.budget, cancel).map_err(
             |e| {
@@ -948,6 +1236,14 @@ fn open_remote_cog_blocking(
             },
         )?;
     Ok((prefetcher, source, frame))
+}
+
+fn map_remote_open_err(err: RemoteOpenError, cancel: &CancelToken) -> String {
+    if cancel.is_cancelled() || err.is_cancelled() {
+        "cancelled".to_owned()
+    } else {
+        err.to_string()
+    }
 }
 
 /// Perform a single-attempt STAC `stac_item_href` refresh and reopen for one
@@ -963,45 +1259,12 @@ pub(super) fn refresh_remote_cog_blocking(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let Some(policy) = remote.refresh_policy.as_ref() else {
-        return Err("remote asset has no STAC refresh policy".to_owned());
-    };
-    let Some(item_href) = remote
-        .stac_item_href
-        .as_deref()
-        .and_then(sanitize_url_for_persistence)
-    else {
-        return Err("remote asset missing stac_item_href".to_owned());
-    };
-    let Some(asset_key) = remote.asset_key.as_deref() else {
-        return Err("remote asset missing asset_key".to_owned());
-    };
-    let Some(expected_canonical) = sanitize_url_for_persistence(&remote.url) else {
-        return Err("remote asset URL cannot be canonicalized".to_owned());
-    };
+    let ref_ctx = RemoteRefreshContext::from_source_spec(workspace_epoch, remote, flight_cache)?;
     let net = rt.online_net()?;
-
-    let ref_ctx = RemoteRefreshContext {
-        epoch: workspace_epoch,
-        stac_item_href: item_href,
-        asset_key: asset_key.to_owned(),
-        expected_canonical_url: expected_canonical,
-        policy: policy.clone(),
-        flight_cache: flight_cache.clone(),
-    };
     let prefetcher = net
         .handle()
         .block_on(fetch_refreshed_prefetcher(&net, &ref_ctx, cancel))
-        .map_err(|res| {
-            if cancel.is_cancelled() {
-                return "cancelled".to_owned();
-            }
-            match res {
-                Ok(err) if err.is_cancelled() => "cancelled".to_owned(),
-                Ok(err) => err.to_string(),
-                Err(msg) => msg,
-            }
-        })?;
+        .map_err(|err| map_remote_open_err(err, cancel))?;
     let (source, frame) =
         open_remote_cog_source(&prefetcher, &remote.external_bands, &rt.budget, cancel).map_err(
             |e| {
@@ -1056,7 +1319,7 @@ pub(crate) fn refresh_and_reopen_remote_band_ctx(
     reason = "explicit timeline epoch parameters keep off-UI-thread opening stateless and decoupled from TimelineLayerData"
 )]
 pub(crate) fn open_timeline_epoch_for_eval(
-    target: &AnalyticsLayerTarget,
+    eval_ctx: &EvalRuntimeCtx,
     epoch: &AnalyticsEpochPlan,
     band_math_style: Option<&BandMathStyleSpec>,
     band_math_formula_label: Option<&str>,
@@ -1071,7 +1334,7 @@ pub(crate) fn open_timeline_epoch_for_eval(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let rt = &target.ctx.runtime;
+    let rt = &eval_ctx.runtime;
     match &epoch.source {
         TimelineEpochSourceSpec::LocalSingle { path, crs_override } => {
             let (source, frame) = open_local_raster(
@@ -1096,8 +1359,8 @@ pub(crate) fn open_timeline_epoch_for_eval(
         TimelineEpochSourceSpec::RemoteSingle { remote, is_scl } => {
             let (range, source, frame) = open_remote_cog_blocking(
                 rt,
-                target.ctx.workspace_epoch,
-                &target.ctx.flight_cache,
+                eval_ctx.workspace_epoch,
+                &eval_ctx.flight_cache,
                 remote,
                 *is_scl,
                 cancel,
@@ -1123,8 +1386,8 @@ pub(crate) fn open_timeline_epoch_for_eval(
             for spec in bands {
                 opened_bands.push(open_band_asset_for_eval(
                     rt,
-                    target.ctx.workspace_epoch,
-                    &target.ctx.flight_cache,
+                    eval_ctx.workspace_epoch,
+                    &eval_ctx.flight_cache,
                     spec,
                     false,
                     cancel,
@@ -1137,8 +1400,8 @@ pub(crate) fn open_timeline_epoch_for_eval(
                 Some(spec) if style.scl_mask_enabled => Some(
                     open_band_asset_for_eval(
                         rt,
-                        target.ctx.workspace_epoch,
-                        &target.ctx.flight_cache,
+                        eval_ctx.workspace_epoch,
+                        &eval_ctx.flight_cache,
                         spec,
                         true,
                         cancel,
@@ -1153,8 +1416,8 @@ pub(crate) fn open_timeline_epoch_for_eval(
                 ),
                 Some(spec) if open_optional_scl => match open_band_asset_for_eval(
                     rt,
-                    target.ctx.workspace_epoch,
-                    &target.ctx.flight_cache,
+                    eval_ctx.workspace_epoch,
+                    &eval_ctx.flight_cache,
                     spec,
                     true,
                     cancel,

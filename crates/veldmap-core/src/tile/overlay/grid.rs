@@ -39,6 +39,11 @@ pub(super) fn sample_frame_grid(
     debug_assert!(side >= 2);
     debug_assert!(points.len() >= side * side);
     debug_assert!(normals.len() >= side * side);
+    debug_assert!(
+        geodetic_out
+            .as_deref()
+            .is_none_or(|out| out.len() >= side * side)
+    );
 
     let w = f64::from(width.max(1));
     let h = f64::from(height.max(1));

@@ -9,8 +9,8 @@ mod geotiff_types;
 
 pub(crate) use geotiff::{GeoTiffExportController, preview_geotiff_export};
 pub(crate) use geotiff_types::{
-    GeoTiffAoiOption, GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome,
-    GeoTiffExportPreview, GeoTiffExportProgress, GeoTiffLayerOption,
+    GeoTiffCompressionChoice, GeoTiffExportBounds, GeoTiffExportOutcome, GeoTiffExportPreview,
+    GeoTiffExportProgress,
 };
 
 use crate::colormap::{ColorbarInfo, sample_colormap_srgb};
