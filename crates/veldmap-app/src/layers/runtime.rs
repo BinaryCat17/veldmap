@@ -233,21 +233,28 @@ impl OverlayRuntime {
         (self.wakeup)();
     }
 
-    pub(super) fn note_submit_backoff(&self) {
+    fn arm_submit_backoff(&self) -> bool {
         let now = Instant::now();
-        let should_wake = {
-            let mut until = lock_unpoisoned(&self.submit_backoff_until);
-            let was_idle = until.is_none_or(|prev| prev <= now);
-            let next = now + SUBMIT_BACKOFF_DELAY;
-            *until = Some(until.map_or(next, |prev| prev.min(next)));
-            was_idle
-        };
+        let mut until = lock_unpoisoned(&self.submit_backoff_until);
+        let was_idle = until.is_none_or(|prev| prev <= now);
+        let next = now + SUBMIT_BACKOFF_DELAY;
+        *until = Some(until.map_or(next, |prev| prev.min(next)));
+        was_idle
+    }
+
+    pub(super) fn note_submit_backoff(&self) {
         // Wake an idle UI loop once per backoff window so background pool
         // rejections (e.g. remote pointwise handoff to `fast_pool`) schedule a
         // timed repaint via `retry_delay()`.
-        if should_wake {
+        if self.arm_submit_backoff() {
             (self.wakeup)();
         }
+    }
+
+    /// Return `true` while the short queue-full submit backoff window is active.
+    pub(super) fn is_submit_backoff_active(&self) -> bool {
+        lock_unpoisoned(&self.submit_backoff_until)
+            .is_some_and(|deadline| Instant::now() < deadline)
     }
 
     /// Submit `job` to `pool`, guaranteeing that on rejection `on_reject` runs
@@ -255,8 +262,36 @@ impl OverlayRuntime {
     /// guard inside its closure) is dropped so `Drop` cannot trigger a 100% CPU
     /// repaint spin loop.
     ///
-    /// When `backoff_on_full` is `true` and `pool` rejects with
-    /// [`SubmitError::Full`], records a short retry backoff window.
+    /// Passes `is_full` (`true` for [`SubmitError::Full`], `false` for
+    /// [`SubmitError::Closed`]) into `on_reject`. When `backoff_on_full` is
+    /// `true` and `is_full` is `true`, arms the retry backoff deadline **before**
+    /// `on_reject` (preventing a race where a UI thread woken by `on_reject`
+    /// observes `is_submit_backoff_active() == false` and immediately respawns),
+    /// then triggers a wakeup after `err` drops if transitioning from idle.
+    pub(super) fn try_submit_guarded_with_reason(
+        &self,
+        pool: &DecodePoolHandle,
+        job: DecodeJob,
+        backoff_on_full: bool,
+        on_reject: impl FnOnce(bool),
+    ) -> bool {
+        match pool.try_submit(job) {
+            Ok(()) => true,
+            Err(err) => {
+                let is_full = matches!(err, SubmitError::Full(_));
+                let should_wake = backoff_on_full && is_full && self.arm_submit_backoff();
+                on_reject(is_full);
+                drop(err);
+                if should_wake {
+                    (self.wakeup)();
+                }
+                false
+            }
+        }
+    }
+
+    /// Convenience wrapper around [`Self::try_submit_guarded_with_reason`] for
+    /// callers that do not distinguish `Full` from `Closed`.
     pub(super) fn try_submit_guarded(
         &self,
         pool: &DecodePoolHandle,
@@ -264,18 +299,7 @@ impl OverlayRuntime {
         backoff_on_full: bool,
         on_reject: impl FnOnce(),
     ) -> bool {
-        match pool.try_submit(job) {
-            Ok(()) => true,
-            Err(err) => {
-                let is_full = matches!(err, SubmitError::Full(_));
-                on_reject();
-                drop(err);
-                if backoff_on_full && is_full {
-                    self.note_submit_backoff();
-                }
-                false
-            }
-        }
+        self.try_submit_guarded_with_reason(pool, job, backoff_on_full, |_| on_reject())
     }
 
     /// Return `true` if a background overlay event requires re-running
@@ -621,6 +645,12 @@ impl OverlayRuntime {
     pub(super) fn purge_source_runtime(&self, source_id: SourceId) {
         self.cancel_sources([source_id]);
         self.chunk_cache.invalidate_source(source_id);
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_in_flight_for_stream(&self, stream: StreamKey) -> usize {
+        let sched = lock_unpoisoned(&self.scheduler);
+        sched.in_flight_count_for_stream(stream)
     }
 }
 

@@ -53,12 +53,12 @@ pub(super) fn prepare_dem_mosaic_layer(
     plans
 }
 
-pub(super) fn finish_dem_mosaic_layer(
+pub(super) fn finish_dem_mosaic_layer<'layers>(
     layer_id: u64,
     opacity: f32,
-    dm: &DemMosaicLayerData,
+    dm: &'layers DemMosaicLayerData,
     plans: Vec<(GeocellCoord, PreparedAssetPlan)>,
-    ctx: &mut LayerFrameCtx<'_>,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) -> Option<DrawOverlayLayer> {
     if dm.too_coarse() || plans.is_empty() {
         return None;

@@ -1,7 +1,8 @@
 //! Cloud filtering, active/reference epoch scrubbing, comparison-mode
-//! transitions, shared style synchronization, and GPU [`ScratchDemand`]
-//! calculations for [`TimelineLayerData`].
+//! transitions, parent-owned style edits, `SceneClock` synchronization, and GPU
+//! [`ScratchDemand`] calculations for [`TimelineLayerData`].
 
+use veldmap_core::clock::{UtcDate, nearest_date_index};
 use veldmap_core::tile::StreamKey;
 
 use crate::clamp_unit_ratio;
@@ -9,9 +10,10 @@ use crate::colormap::ColormapId;
 use crate::render::ScratchDemand;
 
 use super::super::band_math::BandMathStyle;
+use super::super::scene_content::SceneContent;
 use super::super::style::normalize_stretch_range;
 use super::TimelineLayerData;
-use super::epoch::{ReadyComparePair, TimelineEpochContent, TimelineEpochState};
+use super::epoch::ReadyComparePair;
 use super::types::TimelineCompareMode;
 
 impl TimelineLayerData {
@@ -78,33 +80,40 @@ impl TimelineLayerData {
     /// are ready and mutually compatible with `self.compare`.
     fn ready_compare_pair(&self) -> Option<ReadyComparePair<'_>> {
         let (active, ref_c) = self.active_and_ref_content()?;
+        let bm_style = self.band_math_style.as_ref();
         match self.compare {
             TimelineCompareMode::Single => None,
             TimelineCompareMode::ScalarDiff { .. } => {
-                if !ref_c.supports_scalar_diff() || !active.supports_scalar_diff() {
+                if !ref_c.supports_scalar_diff(bm_style) || !active.supports_scalar_diff(bm_style) {
                     return None;
                 }
                 match (ref_c, active) {
                     (
-                        TimelineEpochContent::BandMath(epoch_a),
-                        TimelineEpochContent::BandMath(epoch_b),
-                    ) => Some(ReadyComparePair::ScalarDiffBandMath { epoch_a, epoch_b }),
-                    (TimelineEpochContent::Single { .. }, TimelineEpochContent::Single { .. }) => {
+                        SceneContent::BandSet { scl: scl_a, .. },
+                        SceneContent::BandSet { scl: scl_b, .. },
+                    ) => Some(ReadyComparePair::ScalarDiffBandSet {
+                        scl_a: scl_a.as_deref(),
+                        scl_b: scl_b.as_deref(),
+                    }),
+                    (SceneContent::Single(_), SceneContent::Single(_)) => {
                         Some(ReadyComparePair::ScalarDiffSingle)
                     }
                     _ => None,
                 }
             }
             TimelineCompareMode::CrossFade { .. } => {
-                if !ref_c.supports_cross_fade() || !active.supports_cross_fade() {
+                if !ref_c.supports_cross_fade(bm_style) || !active.supports_cross_fade(bm_style) {
                     return None;
                 }
                 match (ref_c, active) {
                     (
-                        TimelineEpochContent::BandMath(epoch_a),
-                        TimelineEpochContent::BandMath(epoch_b),
-                    ) => Some(ReadyComparePair::CrossFadeBandMath { epoch_a, epoch_b }),
-                    (TimelineEpochContent::Single { .. }, TimelineEpochContent::Single { .. }) => {
+                        SceneContent::BandSet { scl: scl_a, .. },
+                        SceneContent::BandSet { scl: scl_b, .. },
+                    ) => Some(ReadyComparePair::CrossFadeBandSet {
+                        scl_a: scl_a.as_deref(),
+                        scl_b: scl_b.as_deref(),
+                    }),
+                    (SceneContent::Single(_), SceneContent::Single(_)) => {
                         Some(ReadyComparePair::CrossFadeSingle)
                     }
                     _ => None,
@@ -116,7 +125,7 @@ impl TimelineLayerData {
     pub(in crate::layers) fn is_scalar_diff_ready(&self) -> bool {
         matches!(
             self.ready_compare_pair(),
-            Some(ReadyComparePair::ScalarDiffBandMath { .. } | ReadyComparePair::ScalarDiffSingle)
+            Some(ReadyComparePair::ScalarDiffBandSet { .. } | ReadyComparePair::ScalarDiffSingle)
         )
     }
 
@@ -124,13 +133,15 @@ impl TimelineLayerData {
         let Some(active) = self.active_ready_content() else {
             return ScratchDemand::NONE;
         };
+        let bm_style = self.band_math_style.as_ref();
         match self.ready_compare_pair() {
-            Some(ReadyComparePair::ScalarDiffBandMath { epoch_a, epoch_b }) => {
-                let n = epoch_b.style.formula().required_bands().clamp(1, 3);
+            Some(ReadyComparePair::ScalarDiffBandSet { scl_a, scl_b }) => {
+                let n = bm_style
+                    .map_or(2, |s| s.formula().required_bands())
+                    .clamp(1, 3);
                 ScratchDemand {
                     float_bands: (n + 1).min(4),
-                    needs_u8_mask: epoch_b.style.scl_mask_enabled()
-                        && (epoch_a.scl.is_some() || epoch_b.scl.is_some()),
+                    needs_u8_mask: self.scl_mask_enabled() && (scl_a.is_some() || scl_b.is_some()),
                     rgba_targets: 0,
                 }
             }
@@ -139,10 +150,9 @@ impl TimelineLayerData {
                 needs_u8_mask: false,
                 rgba_targets: 0,
             },
-            Some(ReadyComparePair::CrossFadeBandMath { epoch_a, epoch_b }) => ScratchDemand {
+            Some(ReadyComparePair::CrossFadeBandSet { scl_a, scl_b }) => ScratchDemand {
                 float_bands: 3,
-                needs_u8_mask: epoch_b.style.scl_mask_enabled()
-                    && (epoch_a.scl.is_some() || epoch_b.scl.is_some()),
+                needs_u8_mask: self.scl_mask_enabled() && (scl_a.is_some() || scl_b.is_some()),
                 rgba_targets: 1,
             },
             Some(ReadyComparePair::CrossFadeSingle) => ScratchDemand {
@@ -150,12 +160,13 @@ impl TimelineLayerData {
                 needs_u8_mask: false,
                 rgba_targets: 2,
             },
-            None => active.scratch_requirements(),
+            None => active.scratch_requirements(bm_style),
         }
     }
 
-    /// Apply a shared `BandMathStyle` edit and synchronize it to all ready
-    /// BandMath epochs, returning `(changed, disabled_scl_streams)`.
+    /// Apply a shared `BandMathStyle` edit owned once on the timeline layer,
+    /// clearing wanted `SCL` streams across ready epochs if cloud masking was
+    /// toggled off. Returns `(changed, disabled_scl_streams)`.
     pub(in crate::layers) fn apply_band_math_style_edit(
         &mut self,
         edit: impl FnOnce(&mut BandMathStyle) -> bool,
@@ -163,36 +174,25 @@ impl TimelineLayerData {
         let Some(style) = self.band_math_style.as_mut() else {
             return (false, Vec::new());
         };
+        let was_enabled = style.scl_mask_enabled();
         if !edit(style) {
             return (false, Vec::new());
         }
-        (true, self.sync_band_math_style_to_epochs())
-    }
-
-    /// Synchronize shared `BandMathStyle` into all currently loaded BandMath epochs.
-    fn sync_band_math_style_to_epochs(&mut self) -> Vec<StreamKey> {
-        let Some(style) = self.band_math_style.clone() else {
-            return Vec::new();
-        };
+        let now_enabled = style.scl_mask_enabled();
         let mut disabled_scl = Vec::new();
-        for epoch in &mut self.epochs {
-            if let Some(TimelineEpochContent::BandMath(bm)) = epoch.ready_content_mut() {
-                let was_enabled = bm.style.scl_mask_enabled();
-                bm.style = style.clone();
-                if was_enabled
-                    && !bm.style.scl_mask_enabled()
-                    && let Some(sk) = bm.disable_scl_wanted()
-                {
+        if was_enabled && !now_enabled {
+            for content in self.slots.ready_values_mut() {
+                if let Some(sk) = content.disable_scl_wanted() {
                     disabled_scl.push(sk);
                 }
             }
         }
-        disabled_scl
+        (true, disabled_scl)
     }
 
     pub(super) fn supports_scalar_diff(&self) -> bool {
         if let Some(content) = self.any_ready_content() {
-            return content.supports_scalar_diff();
+            return content.supports_scalar_diff(self.band_math_style.as_ref());
         }
         self.band_math_style
             .as_ref()
@@ -201,7 +201,7 @@ impl TimelineLayerData {
 
     pub(super) fn supports_cross_fade(&self) -> bool {
         if let Some(content) = self.any_ready_content() {
-            return content.supports_cross_fade();
+            return content.supports_cross_fade(self.band_math_style.as_ref());
         }
         self.band_math_style
             .as_ref()
@@ -242,36 +242,40 @@ impl TimelineLayerData {
         true
     }
 
-    pub(in crate::layers) fn retry_epoch(&mut self, idx: usize) -> bool {
-        let Some(epoch) = self.epochs.get_mut(idx) else {
+    /// Synchronize `active_idx` to the filtered ISO-dated epoch nearest to
+    /// `target` (used by global [`veldmap_core::clock::SceneClock`] scrubbing).
+    pub(in crate::layers) fn sync_to_scene_date(&mut self, target: UtcDate) -> bool {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            return false;
+        }
+        let dates: Vec<Option<UtcDate>> = filtered
+            .iter()
+            .map(|&idx| {
+                self.epochs
+                    .get(idx)
+                    .and_then(|ep| UtcDate::parse_iso(ep.date_label()))
+            })
+            .collect();
+        let Some(pos) = nearest_date_index(target, &dates) else {
             return false;
         };
-        if matches!(epoch.state, TimelineEpochState::Failed(_)) {
-            epoch.state = TimelineEpochState::Unloaded;
-            true
-        } else {
-            false
-        }
+        self.set_active_epoch(filtered[pos])
+    }
+
+    pub(in crate::layers) fn retry_epoch(&mut self, idx: usize) -> bool {
+        self.slots.clear_failed_key(&idx)
     }
 
     /// Reset all failed epochs back to `Unloaded` (used when returning online
     /// after Offline Mode failed or deferred remote epoch opens).
     pub(in crate::layers) fn retry_all_failed(&mut self) -> bool {
-        let mut retried = false;
-        for epoch in &mut self.epochs {
-            if matches!(epoch.state, TimelineEpochState::Failed(_)) {
-                epoch.state = TimelineEpochState::Unloaded;
-                retried = true;
-            }
-        }
-        retried
+        self.slots.clear_failed() > 0
     }
 
-    /// Apply a single-raster style mutation across all currently-ready `Single`
-    /// epochs and sync `self.single_style` so newly opened epochs and saved
-    /// sessions inherit the edit. Returns `(changed, superseded_streams)` where
-    /// `superseded_streams` lists any `(source_id, old_spec)` whose `decode_rev`
-    /// changed due to a decode-time NoData override commit.
+    /// Apply a single-raster style mutation to the timeline's parent-owned
+    /// `LayerStyle` and propagate decode-time `NodataOverride` across ready
+    /// `Single` epoch assets. Returns `(changed, superseded_streams)`.
     pub(in crate::layers) fn apply_single_raster_edit(
         &mut self,
         edit: super::super::manager::SingleRasterEdit,
@@ -287,23 +291,16 @@ impl TimelineLayerData {
         }
         let mut changed = false;
         let mut superseded = Vec::new();
-        for epoch in &mut self.epochs {
-            if let Some(TimelineEpochContent::Single { asset, style }) = epoch.ready_content_mut() {
-                if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
-                    let sanitized = nodata.sanitized();
+        if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
+            let sanitized = nodata.sanitized();
+            for content in self.slots.ready_values_mut() {
+                if let SceneContent::Single(asset) = content {
                     match asset.set_nodata_override(sanitized) {
                         Ok(Some(old)) => {
                             superseded.push(old);
-                            style.set_nodata_override(sanitized);
-                            style.scientific_mut().reset_stats();
                             changed = true;
                         }
-                        Ok(None) => {
-                            if style.set_nodata_override(sanitized) {
-                                style.scientific_mut().reset_stats();
-                                changed = true;
-                            }
-                        }
+                        Ok(None) => {}
                         Err(err) => {
                             tracing::warn!(
                                 error = %err,
@@ -311,14 +308,16 @@ impl TimelineLayerData {
                             );
                         }
                     }
-                } else {
-                    changed |= style.apply_edit(edit);
                 }
             }
-        }
-        if let super::super::manager::SingleRasterEdit::SetNodataOverride(nodata) = edit {
-            let sanitized = nodata.sanitized();
-            if !changed && self.any_ready_content().is_none() {
+            if let Some(style) = self.single_layer_style.as_mut() {
+                let style_changed = style.set_nodata_override(sanitized);
+                if style_changed || changed {
+                    self.loading_stats_target = None;
+                    style.scientific_mut().reset_stats();
+                    changed = true;
+                }
+            } else {
                 let cur = self
                     .single_style
                     .as_ref()
@@ -332,9 +331,13 @@ impl TimelineLayerData {
                     changed = true;
                 }
             }
+        } else if let Some(style) = self.single_layer_style.as_mut() {
+            changed = style.apply_edit(edit);
         }
+
         if changed
-            && let Some(TimelineEpochContent::Single { asset, style }) = self.any_ready_content()
+            && let (Some(SceneContent::Single(asset)), Some(style)) =
+                (self.any_ready_content(), self.single_layer_style.as_ref())
         {
             self.single_style = style.saved_style(asset.source().as_ref(), asset.meta().spec);
         }

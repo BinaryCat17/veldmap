@@ -13,9 +13,10 @@ use super::super::asset::RemoteAssetMeta;
 use super::super::runtime::OverlayRuntime;
 use super::super::{BandMathAssetOpenSpec, CrsOverride, RemoteCogSourceSpec};
 use super::OpenedBandAsset;
-use super::single::{RemoteAssetMetaInput, build_remote_asset_meta};
+use super::single::{OpenSlotError, RemoteAssetMetaInput, build_remote_asset_meta};
 
-pub(super) type BandSetOutcome = Result<(Vec<OpenedBandAsset>, Option<OpenedBandAsset>), String>;
+pub(super) type BandSetOutcome =
+    Result<(Vec<OpenedBandAsset>, Option<OpenedBandAsset>), OpenSlotError>;
 
 /// Shared synchronization barrier joining N concurrent required band opens +
 /// optional `SCL` open and invoking `on_finish` exactly once.
@@ -66,7 +67,7 @@ where
     pub(super) fn on_slot_done(
         &mut self,
         slot: Option<usize>,
-        res: Result<OpenedBandAsset, String>,
+        res: Result<OpenedBandAsset, OpenSlotError>,
     ) {
         if self.settled {
             return;
@@ -89,7 +90,14 @@ where
                 self.waiting_scl = false;
                 match res {
                     Ok(asset) => self.scl = Some(asset),
-                    Err(err) => {
+                    Err(err @ (OpenSlotError::Busy | OpenSlotError::Offline)) => {
+                        // Never silently strip cloud masking on transient queue
+                        // saturation or Offline abort: defer the whole band set.
+                        self.cancel.cancel();
+                        self.emit(Err(err));
+                        return;
+                    }
+                    Err(OpenSlotError::Failed(err)) => {
                         tracing::warn!(
                             context = %self.context_label,
                             error = %err,
@@ -230,4 +238,58 @@ pub(super) struct BandSetOpenSpec {
     pub(super) context_label: String,
     pub(super) validated: ValidatedBandSet,
     pub(super) cancel: CancelToken,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use veldmap_core::sync::{CancelToken, lock_unpoisoned};
+
+    use super::{BandSetCollector, BandSetOutcome, OpenSlotError};
+
+    #[test]
+    fn optional_scl_busy_or_offline_cancels_band_set_and_defers_instead_of_dropping_mask() {
+        for err in [OpenSlotError::Busy, OpenSlotError::Offline] {
+            let cancel = CancelToken::new();
+            let result: Arc<Mutex<Option<BandSetOutcome>>> = Arc::new(Mutex::new(None));
+            let res_slot = Arc::clone(&result);
+            let mut collector = BandSetCollector::new(
+                "test-band-set".to_owned(),
+                2,
+                true,
+                cancel.clone(),
+                move |outcome| {
+                    *lock_unpoisoned(&res_slot) = Some(outcome);
+                },
+            );
+
+            // Optional SCL returns Busy/Offline -> must cancel sibling required
+            // bands and emit the retryable error rather than silently stripping SCL.
+            collector.on_slot_done(None, Err(err.clone()));
+            assert!(cancel.is_cancelled());
+            let settled = lock_unpoisoned(&result).take().expect("settled");
+            assert!(matches!(settled, Err(e) if e == err));
+        }
+    }
+
+    #[test]
+    fn optional_scl_terminal_failure_does_not_cancel_required_bands() {
+        let cancel = CancelToken::new();
+        let result: Arc<Mutex<Option<BandSetOutcome>>> = Arc::new(Mutex::new(None));
+        let res_slot = Arc::clone(&result);
+        let mut collector = BandSetCollector::new(
+            "test-band-set".to_owned(),
+            2,
+            true,
+            cancel.clone(),
+            move |outcome| {
+                *lock_unpoisoned(&res_slot) = Some(outcome);
+            },
+        );
+
+        collector.on_slot_done(None, Err(OpenSlotError::Failed("404 missing".to_owned())));
+        assert!(!cancel.is_cancelled());
+        assert!(lock_unpoisoned(&result).is_none());
+    }
 }

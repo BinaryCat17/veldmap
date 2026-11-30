@@ -136,6 +136,24 @@ pub(crate) fn format_scalar(v: f64) -> String {
     }
 }
 
+/// Format a byte count cleanly in `B`, `KB`, `MB`, or `GB` for session network
+/// transfer indicators.
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Format area cleanly in `m²`, `ha`, or `km²`.
 pub(crate) fn format_area_m2(area_m2: f64) -> String {
     if !area_m2.is_finite() || area_m2 <= 0.0 {
@@ -219,6 +237,11 @@ mod tests {
         assert_eq!(format_area_m2(450.5), "450.5 m²");
         assert_eq!(format_area_m2(25_000.0), "2.500 ha");
         assert_eq!(format_area_m2(3_500_000.0), "3.500 km²");
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
         assert_eq!(format_scalar(0.0), "0.000");
         assert_eq!(format_scalar(1.5e-6), "1.50e-6");
         assert_eq!(format_scalar(42.125), "42.125");

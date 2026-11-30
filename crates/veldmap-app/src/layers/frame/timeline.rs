@@ -1,4 +1,4 @@
-//! Per-frame `Timeline` epoch preparation, adjacent-epoch prefetch scheduling,
+//! Per-frame `Timeline` epoch preparation, adjacent-epoch prefetch enqueueing,
 //! and dual-epoch scalar diff / 0%-bleed-through RGB cross-fade draw assembly.
 
 use crate::render::{
@@ -6,30 +6,37 @@ use crate::render::{
     DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer,
 };
 
-use super::super::jobs::schedule_asset_rungs;
+use super::super::band_math::BandMathStyle;
+use super::super::jobs::ScheduledAssetWork;
 use super::super::layer::OverlayLayer;
+use super::super::scene_content::SceneContent;
+use super::super::style::LayerStyle;
 use super::super::timeline::{
-    TIMELINE_PREFETCH_CAP_TILES, TimelineCompareMode, TimelineDiffStyle, TimelineEpochContent,
-    TimelineLayerData,
+    TIMELINE_PREFETCH_CAP_TILES, TimelineCompareMode, TimelineDiffStyle, TimelineLayerData,
 };
 use super::{
     LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, PreparedLayerPlan,
-    build_band_math_draw_layer, build_direct_draw_layer, finish_band_math_epoch,
-    finish_single_asset, prepare_band_math_plan, prepare_single_asset_with_cap,
+    build_band_math_draw_layer, build_direct_draw_layer, finish_band_set_epoch,
+    finish_single_asset, prepare_band_set_plan, prepare_single_asset_with_cap,
 };
 
 fn prepare_epoch_content(
-    content: &mut TimelineEpochContent,
+    content: &mut SceneContent,
+    scl_enabled: bool,
     ctx: &PrepareFrameCtx<'_>,
     cap_override: Option<usize>,
 ) -> PreparedEpochPlan {
     match content {
-        TimelineEpochContent::Single { asset, .. } => {
+        SceneContent::Single(asset) => {
             PreparedEpochPlan::Single(prepare_single_asset_with_cap(asset, ctx, cap_override))
         }
-        TimelineEpochContent::BandMath(bm) => {
-            let (bands, scl) = prepare_band_math_plan(bm, ctx, cap_override);
-            PreparedEpochPlan::BandMath { bands, scl }
+        SceneContent::BandSet { bands, scl } => {
+            let (band_plans, scl_plan) =
+                prepare_band_set_plan(bands, scl.as_deref_mut(), scl_enabled, ctx, cap_override);
+            PreparedEpochPlan::BandMath {
+                bands: band_plans,
+                scl: scl_plan,
+            }
         }
     }
 }
@@ -41,24 +48,25 @@ pub(super) fn prepare_timeline_layer(
     let [active_idx, ref_idx] = tl.render_epoch_indices();
     let prefetch_indices = tl.adjacent_prefetch_indices();
     let needed = tl.needed_epoch_indices();
+    let scl_enabled = tl.scl_mask_enabled();
 
     // Clear `wanted` on all open epochs outside {active, ref, prev, next}.
     tl.clear_unneeded_wanted(&needed);
 
     let active = active_idx.and_then(|idx| {
         let content = tl.epoch_content_mut(idx)?;
-        Some((idx, prepare_epoch_content(content, ctx, None)))
+        Some((idx, prepare_epoch_content(content, scl_enabled, ctx, None)))
     });
     let ref_epoch = ref_idx.and_then(|idx| {
         let content = tl.epoch_content_mut(idx)?;
-        Some((idx, prepare_epoch_content(content, ctx, None)))
+        Some((idx, prepare_epoch_content(content, scl_enabled, ctx, None)))
     });
     let mut prefetch = Vec::with_capacity(2);
     for idx in prefetch_indices.into_iter().flatten() {
         if let Some(content) = tl.epoch_content_mut(idx) {
             prefetch.push((
                 idx,
-                prepare_epoch_content(content, ctx, Some(TIMELINE_PREFETCH_CAP_TILES)),
+                prepare_epoch_content(content, scl_enabled, ctx, Some(TIMELINE_PREFETCH_CAP_TILES)),
             ));
         }
     }
@@ -69,145 +77,155 @@ pub(super) fn prepare_timeline_layer(
     }
 }
 
-fn schedule_prefetch_epoch(
-    content: &TimelineEpochContent,
+fn enqueue_prefetch_epoch<'layers>(
+    content: &'layers SceneContent,
     plan: PreparedEpochPlan,
-    ctx: &mut LayerFrameCtx<'_>,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) {
     match (content, plan) {
-        (TimelineEpochContent::Single { asset, .. }, PreparedEpochPlan::Single(asset_plan))
+        (SceneContent::Single(asset), PreparedEpochPlan::Single(asset_plan))
             if !asset_plan.target_cells.is_empty() =>
         {
-            schedule_asset_rungs(
+            ctx.scheduled_work.push(ScheduledAssetWork {
                 asset,
-                &asset_plan.ladder_cells,
-                ctx.runtime,
-                ctx.gpu_cache,
-                ctx.pending,
-            );
+                ladder_cells: asset_plan.ladder_cells,
+                is_prefetch: true,
+            });
         }
-        (TimelineEpochContent::BandMath(bm), PreparedEpochPlan::BandMath { bands, scl }) => {
-            for (asset, band_plan) in bm.bands.iter().zip(bands) {
+        (
+            SceneContent::BandSet { bands, scl },
+            PreparedEpochPlan::BandMath { bands: bp, scl: sp },
+        ) => {
+            for (asset, band_plan) in bands.iter().zip(bp) {
                 if !band_plan.target_cells.is_empty() {
-                    schedule_asset_rungs(
+                    ctx.scheduled_work.push(ScheduledAssetWork {
                         asset,
-                        &band_plan.ladder_cells,
-                        ctx.runtime,
-                        ctx.gpu_cache,
-                        ctx.pending,
-                    );
+                        ladder_cells: band_plan.ladder_cells,
+                        is_prefetch: true,
+                    });
                 }
             }
-            if let (Some(scl_asset), Some(scl_plan)) = (&bm.scl, scl)
+            if let (Some(scl_asset), Some(scl_plan)) = (scl.as_deref(), sp)
                 && !scl_plan.target_cells.is_empty()
             {
-                schedule_asset_rungs(
-                    scl_asset,
-                    &scl_plan.ladder_cells,
-                    ctx.runtime,
-                    ctx.gpu_cache,
-                    ctx.pending,
-                );
+                ctx.scheduled_work.push(ScheduledAssetWork {
+                    asset: scl_asset,
+                    ladder_cells: scl_plan.ladder_cells,
+                    is_prefetch: true,
+                });
             }
         }
         _ => {}
     }
 }
 
-fn finish_single_epoch_draw(
+fn finish_single_epoch_draw<'layers>(
     layer_id: u64,
     opacity: f32,
-    content: &TimelineEpochContent,
+    content: &'layers SceneContent,
+    single_style: Option<&LayerStyle>,
+    bm_style: Option<&BandMathStyle>,
     plan: PreparedEpochPlan,
-    ctx: &mut LayerFrameCtx<'_>,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) -> Option<DrawOverlayLayer> {
     match (content, plan) {
-        (TimelineEpochContent::Single { asset, style }, PreparedEpochPlan::Single(asset_plan)) => {
+        (SceneContent::Single(asset), PreparedEpochPlan::Single(asset_plan)) => {
             let warp = finish_single_asset(asset, asset_plan, ctx);
+            let style = single_style?;
             build_direct_draw_layer(layer_id, opacity, asset, style, warp)
         }
-        (TimelineEpochContent::BandMath(bm), PreparedEpochPlan::BandMath { bands, scl }) => {
-            let (epoch, all_ready) = finish_band_math_epoch(bm, bands, scl, ctx);
-            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, &bm.style, epoch))
+        (
+            SceneContent::BandSet { bands, scl },
+            PreparedEpochPlan::BandMath { bands: bp, scl: sp },
+        ) => {
+            let (epoch, all_ready) = finish_band_set_epoch(bands, scl.as_deref(), bp, sp, ctx);
+            let style = bm_style?;
+            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, style, epoch))
         }
         _ => None,
     }
 }
 
-struct TimelineDrawPair<'a> {
+struct TimelineDrawPair<'layers> {
     layer_id: u64,
     opacity: f32,
-    ref_content: &'a TimelineEpochContent,
+    single_style: Option<&'layers LayerStyle>,
+    bm_style: Option<&'layers BandMathStyle>,
+    ref_content: &'layers SceneContent,
     ref_plan: PreparedEpochPlan,
-    active_content: &'a TimelineEpochContent,
+    active_content: &'layers SceneContent,
     active_plan: PreparedEpochPlan,
 }
 
-fn finish_timeline_scalar_diff(
-    pair: TimelineDrawPair<'_>,
+fn finish_timeline_scalar_diff<'layers>(
+    pair: TimelineDrawPair<'layers>,
     diff: TimelineDiffStyle,
-    ctx: &mut LayerFrameCtx<'_>,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) -> Option<DrawOverlayLayer> {
     let TimelineDrawPair {
         layer_id,
         opacity,
+        single_style,
+        bm_style,
         ref_content,
         ref_plan,
         active_content,
         active_plan,
     } = pair;
-    let can_diff = ref_content.supports_scalar_diff() && active_content.supports_scalar_diff();
+    let can_diff =
+        ref_content.supports_scalar_diff(bm_style) && active_content.supports_scalar_diff(bm_style);
     match (ref_content, ref_plan, active_content, active_plan) {
         (
-            TimelineEpochContent::BandMath(bm_a),
+            SceneContent::BandSet {
+                bands: bands_a_assets,
+                scl: scl_a_asset,
+            },
             PreparedEpochPlan::BandMath {
                 bands: bands_a,
                 scl: scl_a,
             },
-            TimelineEpochContent::BandMath(bm_b),
+            SceneContent::BandSet {
+                bands: bands_b_assets,
+                scl: scl_b_asset,
+            },
             PreparedEpochPlan::BandMath {
                 bands: bands_b,
                 scl: scl_b,
             },
         ) if can_diff => {
-            let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
-            let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
+            let style = bm_style?;
+            let (epoch_a, ready_a) =
+                finish_band_set_epoch(bands_a_assets, scl_a_asset.as_deref(), bands_a, scl_a, ctx);
+            let (epoch_b, ready_b) =
+                finish_band_set_epoch(bands_b_assets, scl_b_asset.as_deref(), bands_b, scl_b, ctx);
             if !ready_b {
                 return None;
             }
             if !ready_a {
-                // Fall back to already-scheduled Epoch B while Epoch A's
-                // first tiles upload, preventing a blank-frame flash.
                 return Some(build_band_math_draw_layer(
-                    layer_id,
-                    opacity,
-                    &bm_b.style,
-                    epoch_b,
+                    layer_id, opacity, style, epoch_b,
                 ));
             }
             Some(DrawOverlayLayer {
                 layer_id,
                 opacity,
                 content: DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
-                    formula: Some(bm_b.style.formula()),
+                    formula: Some(style.formula()),
                     colormap: diff.colormap,
                     invert_colormap: diff.invert_colormap,
                     stretch_min: diff.stretch_min as f32,
                     stretch_max: diff.stretch_max as f32,
-                    scl_mask_enabled: bm_b.style.scl_mask_enabled(),
-                    scl_mask_bits: bm_b.style.scl_mask_bits(),
+                    scl_mask_enabled: style.scl_mask_enabled(),
+                    scl_mask_bits: style.scl_mask_bits(),
                     epoch_a: vec![epoch_a],
                     epoch_b: vec![epoch_b],
                 })),
             })
         }
         (
-            TimelineEpochContent::Single { asset: asset_a, .. },
+            SceneContent::Single(asset_a),
             PreparedEpochPlan::Single(plan_a),
-            TimelineEpochContent::Single {
-                asset: asset_b,
-                style: style_b,
-            },
+            SceneContent::Single(asset_b),
             PreparedEpochPlan::Single(plan_b),
         ) if can_diff => {
             let warp_a = finish_single_asset(asset_a, plan_a, ctx);
@@ -216,6 +234,7 @@ fn finish_timeline_scalar_diff(
                 return None;
             }
             if warp_a.is_empty() {
+                let style_b = single_style?;
                 return build_direct_draw_layer(layer_id, opacity, asset_b, style_b, warp_b);
             }
             let (scale_a, offset_a) = asset_a.band_scale_offset();
@@ -250,41 +269,59 @@ fn finish_timeline_scalar_diff(
                 })),
             })
         }
-        (_, _, active_c, active_p) => {
-            finish_single_epoch_draw(layer_id, opacity, active_c, active_p, ctx)
-        }
+        (_, _, active_c, active_p) => finish_single_epoch_draw(
+            layer_id,
+            opacity,
+            active_c,
+            single_style,
+            bm_style,
+            active_p,
+            ctx,
+        ),
     }
 }
 
-fn finish_timeline_cross_fade(
-    pair: TimelineDrawPair<'_>,
+fn finish_timeline_cross_fade<'layers>(
+    pair: TimelineDrawPair<'layers>,
     blend_t: f32,
-    ctx: &mut LayerFrameCtx<'_>,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) -> Option<DrawOverlayLayer> {
     let TimelineDrawPair {
         layer_id,
         opacity,
+        single_style,
+        bm_style,
         ref_content,
         ref_plan,
         active_content,
         active_plan,
     } = pair;
-    let can_fade = ref_content.supports_cross_fade() && active_content.supports_cross_fade();
+    let can_fade =
+        ref_content.supports_cross_fade(bm_style) && active_content.supports_cross_fade(bm_style);
     match (ref_content, ref_plan, active_content, active_plan) {
         (
-            TimelineEpochContent::BandMath(bm_a),
+            SceneContent::BandSet {
+                bands: bands_a_assets,
+                scl: scl_a_asset,
+            },
             PreparedEpochPlan::BandMath {
                 bands: bands_a,
                 scl: scl_a,
             },
-            TimelineEpochContent::BandMath(bm_b),
+            SceneContent::BandSet {
+                bands: bands_b_assets,
+                scl: scl_b_asset,
+            },
             PreparedEpochPlan::BandMath {
                 bands: bands_b,
                 scl: scl_b,
             },
         ) if can_fade => {
-            let (epoch_a, ready_a) = finish_band_math_epoch(bm_a, bands_a, scl_a, ctx);
-            let (epoch_b, ready_b) = finish_band_math_epoch(bm_b, bands_b, scl_b, ctx);
+            let style = bm_style?;
+            let (epoch_a, ready_a) =
+                finish_band_set_epoch(bands_a_assets, scl_a_asset.as_deref(), bands_a, scl_a, ctx);
+            let (epoch_b, ready_b) =
+                finish_band_set_epoch(bands_b_assets, scl_b_asset.as_deref(), bands_b, scl_b, ctx);
             (ready_a || ready_b).then(|| DrawOverlayLayer {
                 layer_id,
                 opacity,
@@ -292,11 +329,11 @@ fn finish_timeline_cross_fade(
                     DrawTemporalCrossFadeLayer {
                         blend_t,
                         source: DrawTemporalCrossFadeSource::BandMathRgb {
-                            rgb_min: bm_b.style.rgb_min().map(|v| v as f32),
-                            rgb_max: bm_b.style.rgb_max().map(|v| v as f32),
-                            rgb_gamma: bm_b.style.rgb_gamma(),
-                            scl_mask_enabled: bm_b.style.scl_mask_enabled(),
-                            scl_mask_bits: bm_b.style.scl_mask_bits(),
+                            rgb_min: style.rgb_min().map(|v| v as f32),
+                            rgb_max: style.rgb_max().map(|v| v as f32),
+                            rgb_gamma: style.rgb_gamma(),
+                            scl_mask_enabled: style.scl_mask_enabled(),
+                            scl_mask_bits: style.scl_mask_bits(),
                             epoch_a: vec![epoch_a],
                             epoch_b: vec![epoch_b],
                         },
@@ -305,9 +342,9 @@ fn finish_timeline_cross_fade(
             })
         }
         (
-            TimelineEpochContent::Single { asset: asset_a, .. },
+            SceneContent::Single(asset_a),
             PreparedEpochPlan::Single(plan_a),
-            TimelineEpochContent::Single { asset: asset_b, .. },
+            SceneContent::Single(asset_b),
             PreparedEpochPlan::Single(plan_b),
         ) if can_fade => {
             let epoch_a = finish_single_asset(asset_a, plan_a, ctx);
@@ -323,25 +360,31 @@ fn finish_timeline_cross_fade(
                 )),
             })
         }
-        (_, _, active_c, active_p) => {
-            finish_single_epoch_draw(layer_id, opacity, active_c, active_p, ctx)
-        }
+        (_, _, active_c, active_p) => finish_single_epoch_draw(
+            layer_id,
+            opacity,
+            active_c,
+            single_style,
+            bm_style,
+            active_p,
+            ctx,
+        ),
     }
 }
 
-pub(super) fn finish_timeline_layer(
-    layer: &OverlayLayer,
-    tl: &TimelineLayerData,
+pub(super) fn finish_timeline_layer<'layers>(
+    layer: &'layers OverlayLayer,
+    tl: &'layers TimelineLayerData,
     active_plan: Option<(usize, PreparedEpochPlan)>,
     ref_plan: Option<(usize, PreparedEpochPlan)>,
     prefetch_plans: Vec<(usize, PreparedEpochPlan)>,
-    ctx: &mut LayerFrameCtx<'_>,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) -> Option<DrawOverlayLayer> {
-    // Always schedule adjacent prefetched epochs (`active_idx ± 1`) onto the
-    // decode/remote pools while keeping them out of the rendered DrawSnapshot.
+    // Enqueue adjacent prefetched epochs (`active_idx ± 1`) with `is_prefetch = true`
+    // so two-sweep round-robin schedules them strictly after primary rendered assets.
     for (idx, p_plan) in prefetch_plans {
         if let Some(content) = tl.epoch_content(idx) {
-            schedule_prefetch_epoch(content, p_plan, ctx);
+            enqueue_prefetch_epoch(content, p_plan, ctx);
         }
     }
 
@@ -349,6 +392,8 @@ pub(super) fn finish_timeline_layer(
     let opacity = layer.opacity();
     let (active_idx, active_plan) = active_plan?;
     let active_content = tl.epoch_content(active_idx)?;
+    let single_style = tl.single_layer_style();
+    let bm_style = tl.band_math_style();
 
     let resolved_ref = ref_plan.and_then(|(ref_idx, plan)| {
         let content = tl.epoch_content(ref_idx)?;
@@ -361,6 +406,8 @@ pub(super) fn finish_timeline_layer(
                 TimelineDrawPair {
                     layer_id,
                     opacity,
+                    single_style,
+                    bm_style,
                     ref_content,
                     ref_plan,
                     active_content,
@@ -375,6 +422,8 @@ pub(super) fn finish_timeline_layer(
                 TimelineDrawPair {
                     layer_id,
                     opacity,
+                    single_style,
+                    bm_style,
                     ref_content,
                     ref_plan,
                     active_content,
@@ -384,6 +433,14 @@ pub(super) fn finish_timeline_layer(
                 ctx,
             )
         }
-        _ => finish_single_epoch_draw(layer_id, opacity, active_content, active_plan, ctx),
+        _ => finish_single_epoch_draw(
+            layer_id,
+            opacity,
+            active_content,
+            single_style,
+            bm_style,
+            active_plan,
+            ctx,
+        ),
     }
 }

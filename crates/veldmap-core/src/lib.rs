@@ -6,6 +6,7 @@
 //!
 //! ## Modules
 //! - [`budget`] — Pure host-RAM-scaled [`budget::MemoryBudget`] math.
+//! - [`clock`] — Pure UTC date math and global [`clock::SceneClock`] temporal state.
 //! - [`geo`] — WGS84 geodesy, Krueger & pure-Rust `proj4rs`/`proj4wkt` CRS
 //!   projections, MGRS/DD/DMS parsing & formatting, Karney geodesics, GeoJSON/WKT &
 //!   spherical tessellation, encapsulated raster [`geo::Frame`] bindings,
@@ -25,6 +26,7 @@ pub use glam;
 pub const APP_NAME: &str = "VeldMap";
 
 pub mod budget;
+pub mod clock;
 pub mod geo;
 pub mod io;
 pub mod sync;

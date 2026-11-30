@@ -1,42 +1,28 @@
 //! Bounded LRU open-epoch lifecycle, cancellation, and eviction for
-//! [`TimelineLayerData`].
+//! [`TimelineLayerData`], backed by [`super::super::slot_cache::AsyncSlotCache`].
+
+use std::collections::HashSet;
 
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::StreamKey;
 
+use super::super::scene_content::SceneContent;
+use super::TimelineLayerData;
 use super::epoch::{
-    CompletedEpochOpen, LoadingEpochBuildContext, PendingEpochLoad, TimelineEpochContent,
-    TimelineEpochState,
+    CompletedEpochOpen, LoadingEpochBuildContext, PendingEpochLoad, ReadyTimelineEpoch,
+    TimelineEpochComplete,
 };
-use super::{MAX_OPEN_TIMELINE_EPOCHS, TimelineLayerData};
 
 impl TimelineLayerData {
-    /// Record all `SourceId`s and `StreamKey`s belonging to a newly opened
-    /// epoch so later LRU eviction does not prevent full cache purge on layer
-    /// removal or workspace reset.
-    fn record_opened_content(&mut self, content: &TimelineEpochContent) {
-        content.for_each_asset(|a| {
-            let src = a.source_id();
-            if !self.seen_source_ids.contains(&src) {
-                self.seen_source_ids.push(src);
-            }
-            let sk = a.meta().stream_key();
-            if !self.seen_stream_keys.contains(&sk) {
-                self.seen_stream_keys.push(sk);
-            }
-        });
-    }
-
-    fn next_use_seq(&mut self) -> u64 {
-        let seq = self.use_seq;
-        self.use_seq = self.use_seq.saturating_add(1);
-        seq
-    }
-
     /// Cancel/evict unneeded epochs and transition any `Unloaded` needed epochs
     /// into `Loading`, returning `(to_load, cancelled_streams)`.
+    ///
+    /// When `skip_remote` is `true` (Offline Mode or `Pause / Metered`),
+    /// unloaded remote epochs are left cleanly `Unloaded` without allocating
+    /// tokens or bumping `overlay_rev`, while local epochs still open offline.
     pub(in crate::layers) fn take_epochs_to_load(
         &mut self,
+        skip_remote: bool,
         workspace_cancel: &CancelToken,
         mut alloc_open_seq: impl FnMut() -> u64,
     ) -> (Vec<PendingEpochLoad>, Vec<StreamKey>) {
@@ -44,23 +30,25 @@ impl TimelineLayerData {
         let needed = self.needed_epoch_indices();
         let mut to_load = Vec::new();
         for epoch_idx in needed {
-            let Some(epoch) = self.epochs.get_mut(epoch_idx) else {
+            let Some(source) = self.epochs.get(epoch_idx).map(|e| e.source.clone()) else {
                 continue;
             };
-            if matches!(epoch.state, TimelineEpochState::Unloaded) {
-                let open_seq = alloc_open_seq();
-                let cancel = workspace_cancel.child_token();
-                epoch.state = TimelineEpochState::Loading {
-                    open_seq,
-                    cancel: cancel.clone(),
-                };
-                to_load.push(PendingEpochLoad {
-                    epoch_idx,
-                    open_seq,
-                    source: epoch.source.clone(),
-                    cancel,
-                });
+            if skip_remote && source.is_remote() {
+                continue;
             }
+            if !self.slots.is_unloaded(&epoch_idx) {
+                continue;
+            }
+            let open_seq = alloc_open_seq();
+            let Some(cancel) = self.slots.begin_load(epoch_idx, open_seq, workspace_cancel) else {
+                break;
+            };
+            to_load.push(PendingEpochLoad {
+                epoch_idx,
+                open_seq,
+                source,
+                cancel,
+            });
         }
         (to_load, cancelled_streams)
     }
@@ -73,15 +61,7 @@ impl TimelineLayerData {
         open_seq: u64,
         error: String,
     ) -> bool {
-        let Some(epoch) = self.epochs.get_mut(epoch_idx) else {
-            return false;
-        };
-        if matches!(epoch.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq) {
-            epoch.state = TimelineEpochState::Failed(error);
-            true
-        } else {
-            false
-        }
+        self.slots.complete_err(&epoch_idx, open_seq, error)
     }
 
     /// Inspect style and label context for `(epoch_idx, open_seq)` if it still
@@ -92,14 +72,13 @@ impl TimelineLayerData {
         open_seq: u64,
     ) -> Option<LoadingEpochBuildContext> {
         let epoch = self.epochs.get(epoch_idx)?;
-        if !matches!(epoch.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq)
-        {
+        if !self.slots.has_loading_seq(&epoch_idx, open_seq) {
             return None;
         }
         Some(LoadingEpochBuildContext {
             label: epoch.label.clone(),
             single_style: self.single_style.clone(),
-            band_math_style: self.band_math_style.clone(),
+            needs_band_math_style: self.band_math_style.is_none(),
             recipe_preset: self.recipe_preset,
         })
     }
@@ -111,29 +90,54 @@ impl TimelineLayerData {
         &mut self,
         epoch_idx: usize,
         open_seq: u64,
-        outcome: Result<TimelineEpochContent, String>,
+        outcome: TimelineEpochComplete,
     ) -> Option<CompletedEpochOpen> {
-        let is_matching = self.epochs.get(epoch_idx).is_some_and(
-            |e| matches!(e.state, TimelineEpochState::Loading { open_seq: s, .. } if s == open_seq),
-        );
-        if !is_matching {
+        if !self.slots.has_loading_seq(&epoch_idx, open_seq) {
             return None;
         }
         match outcome {
-            Ok(content) => {
-                let opened_single = matches!(content, TimelineEpochContent::Single { .. });
+            TimelineEpochComplete::Ready(ready) => {
+                let ReadyTimelineEpoch {
+                    content,
+                    initial_single_style,
+                    initial_band_math_style,
+                } = *ready;
+                let opened_single = matches!(content, SceneContent::Single(_));
+                if self.single_layer_style.is_none()
+                    && let Some(style) = initial_single_style
+                {
+                    self.single_layer_style = Some(style);
+                }
+                if self.band_math_style.is_none()
+                    && let Some(style) = initial_band_math_style
+                {
+                    self.band_math_style = Some(style);
+                }
                 if self.last_known_footprint.is_none() {
                     self.last_known_footprint = content.footprint();
                 }
-                self.record_opened_content(&content);
-                let seq = self.next_use_seq();
-                if let Some(epoch) = self.epochs.get_mut(epoch_idx) {
-                    epoch.state = TimelineEpochState::Ready {
-                        content,
-                        last_used_seq: seq,
-                    };
+                content.record_seen_into(&mut self.slots);
+                let pinned: HashSet<usize> = self.needed_epoch_indices().into_iter().collect();
+                let mut evicted_streams = Vec::new();
+                if let Ok(evicted) = self
+                    .slots
+                    .complete_ok(epoch_idx, open_seq, content, &pinned)
+                {
+                    for (_, evicted_content) in evicted {
+                        self.cancel_stats_if_evicted(&evicted_content);
+                        evicted_content.for_each_asset(|a| {
+                            let sk = a.meta().stream_key();
+                            if !evicted_streams.contains(&sk) {
+                                evicted_streams.push(sk);
+                            }
+                        });
+                    }
                 }
-                let evicted_streams = self.trim_and_cancel_unneeded();
+                for sk in self.trim_and_cancel_unneeded() {
+                    if !evicted_streams.contains(&sk) {
+                        evicted_streams.push(sk);
+                    }
+                }
                 let first_ready_fly_to = if self.fly_to_on_first_ready {
                     self.fly_to_on_first_ready = false;
                     Some(self.footprint())
@@ -142,16 +146,25 @@ impl TimelineLayerData {
                 };
                 Some(CompletedEpochOpen {
                     opened_single,
+                    deferred: false,
                     evicted_streams,
                     first_ready_fly_to,
                 })
             }
-            Err(err) => {
-                if let Some(epoch) = self.epochs.get_mut(epoch_idx) {
-                    epoch.state = TimelineEpochState::Failed(err);
-                }
+            TimelineEpochComplete::Deferred => {
+                let _ = self.slots.defer_retry(&epoch_idx, open_seq);
                 Some(CompletedEpochOpen {
                     opened_single: false,
+                    deferred: true,
+                    evicted_streams: Vec::new(),
+                    first_ready_fly_to: None,
+                })
+            }
+            TimelineEpochComplete::Failed(err) => {
+                let _ = self.slots.complete_err(&epoch_idx, open_seq, err);
+                Some(CompletedEpochOpen {
+                    opened_single: false,
+                    deferred: false,
                     evicted_streams: Vec::new(),
                     first_ready_fly_to: None,
                 })
@@ -160,71 +173,40 @@ impl TimelineLayerData {
     }
 
     pub(in crate::layers) fn cancel_all_loading(&mut self) {
-        for epoch in &mut self.epochs {
-            if let TimelineEpochState::Loading { cancel, .. } = &epoch.state {
-                cancel.cancel();
-                epoch.state = TimelineEpochState::Unloaded;
-            }
-        }
+        self.slots.cancel_all_loading();
     }
 
     /// Cancel in-flight opens for epochs no longer in `needed_epoch_indices()`
-    /// and evict oldest non-needed ready epochs above [`MAX_OPEN_TIMELINE_EPOCHS`],
+    /// and evict oldest non-needed ready epochs above [`super::MAX_OPEN_TIMELINE_EPOCHS`],
     /// returning the `StreamKey`s of unneeded ready epochs so the manager can
     /// cancel their decode jobs (while intentionally leaving `GpuTileCache` warm).
     fn trim_and_cancel_unneeded(&mut self) -> Vec<StreamKey> {
-        let needed = self.needed_epoch_indices();
-        let mut cancelled_streams = Vec::new();
+        let pinned: HashSet<usize> = self.needed_epoch_indices().into_iter().collect();
+        self.slots.cancel_loading_except(&pinned);
 
-        for (idx, epoch) in self.epochs.iter_mut().enumerate() {
-            if needed.contains(&idx) {
+        let mut cancelled_streams = Vec::new();
+        for (&idx, content) in self.slots.ready_iter_mut() {
+            if pinned.contains(&idx) {
                 continue;
             }
-            match &mut epoch.state {
-                TimelineEpochState::Loading { cancel, .. } => {
-                    cancel.cancel();
-                    epoch.state = TimelineEpochState::Unloaded;
+            content.clear_wanted();
+            content.for_each_asset(|a| {
+                let sk = a.meta().stream_key();
+                if !cancelled_streams.contains(&sk) {
+                    cancelled_streams.push(sk);
                 }
-                TimelineEpochState::Ready { content, .. } => {
-                    content.clear_wanted();
-                    content.for_each_asset(|a| {
-                        let sk = a.meta().stream_key();
-                        if !cancelled_streams.contains(&sk) {
-                            cancelled_streams.push(sk);
-                        }
-                    });
-                }
-                TimelineEpochState::Unloaded | TimelineEpochState::Failed(_) => {}
-            }
+            });
         }
 
-        // Enforce bounded LRU of open epochs (never evicting needed epochs;
-        // every non-needed ready victim's streams were already recorded above).
-        loop {
-            let ready_count = self
-                .epochs
-                .iter()
-                .filter(|e| matches!(e.state, TimelineEpochState::Ready { .. }))
-                .count();
-            if ready_count <= MAX_OPEN_TIMELINE_EPOCHS {
-                break;
-            }
-            let victim = self
-                .epochs
-                .iter()
-                .enumerate()
-                .filter(|(idx, e)| {
-                    !needed.contains(idx) && matches!(e.state, TimelineEpochState::Ready { .. })
-                })
-                .min_by_key(|(_, e)| match &e.state {
-                    TimelineEpochState::Ready { last_used_seq, .. } => *last_used_seq,
-                    _ => u64::MAX,
-                })
-                .map(|(idx, _)| idx);
-            let Some(victim_idx) = victim else {
-                break;
-            };
-            self.epochs[victim_idx].state = TimelineEpochState::Unloaded;
+        let evicted = self.slots.evict_excess(&pinned);
+        for (_, evicted_content) in evicted {
+            self.cancel_stats_if_evicted(&evicted_content);
+            evicted_content.for_each_asset(|a| {
+                let sk = a.meta().stream_key();
+                if !cancelled_streams.contains(&sk) {
+                    cancelled_streams.push(sk);
+                }
+            });
         }
 
         cancelled_streams
@@ -234,13 +216,6 @@ impl TimelineLayerData {
     /// preserves active, ref, and adjacent epochs.
     pub(super) fn touch_needed_ready(&mut self) {
         let needed = self.needed_epoch_indices();
-        for idx in needed {
-            let seq = self.next_use_seq();
-            if let Some(epoch) = self.epochs.get_mut(idx)
-                && let TimelineEpochState::Ready { last_used_seq, .. } = &mut epoch.state
-            {
-                *last_used_seq = seq;
-            }
-        }
+        self.slots.touch_all(needed.iter());
     }
 }

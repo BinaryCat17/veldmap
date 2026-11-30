@@ -3,7 +3,6 @@
 //! response `ETag` verification, `Content-Range` validation, `429`/`503`
 //! cooldowns, and cancel-aware retries).
 
-#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
@@ -46,6 +45,7 @@ pub(super) struct RangeFetchRequest<'a> {
     pub(super) secrets: &'a [EncodedSecret],
     pub(super) max_retries: usize,
     pub(super) mode: RangeFetchMode<'a>,
+    pub(super) received_bytes: &'a AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) request_counter: &'a AtomicU64,
 }
@@ -267,8 +267,17 @@ async fn read_range_body(
     strong_etag: Option<String>,
     secrets: &[EncodedSecret],
     cancel: &CancelToken,
+    received_bytes: &AtomicU64,
 ) -> AttemptOutcome {
-    let body = match read_body_capped(resp, expected_len, expected_len, cancel).await {
+    let body = match read_body_capped(
+        resp,
+        expected_len,
+        expected_len,
+        cancel,
+        Some(received_bytes),
+    )
+    .await
+    {
         Ok(body) => body,
         Err(BodyReadError::Cancelled) => {
             return AttemptOutcome::Fatal(RangeTransportError::Cancelled);
@@ -350,6 +359,7 @@ async fn execute_range_attempt(
             response_strong_etag,
             req_cfg.secrets,
             cancel,
+            req_cfg.received_bytes,
         )
         .await
     })

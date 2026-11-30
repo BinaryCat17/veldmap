@@ -1,10 +1,11 @@
 //! UI summary and persistence snapshot projections for [`TimelineLayerData`].
 
 use super::super::band_math::BandMathStyle;
+use super::super::scene_content::SceneContent;
+use super::super::slot_cache::SlotState;
 use super::super::summary::{build_band_math_summary, build_scientific_categorical_summaries};
 use super::super::{OverlayPersistEntry, TimelinePersistEntry};
 use super::TimelineLayerData;
-use super::epoch::{TimelineEpochContent, TimelineEpochState};
 use super::types::{
     TimelineEpochLoadState, TimelineEpochPersistEntry, TimelineEpochSummary, TimelineSummary,
 };
@@ -50,12 +51,13 @@ impl TimelineLayerData {
         let epochs = self
             .epochs
             .iter()
-            .map(|e| {
-                let (load_state, error) = match &e.state {
-                    TimelineEpochState::Unloaded => (TimelineEpochLoadState::Unloaded, None),
-                    TimelineEpochState::Loading { .. } => (TimelineEpochLoadState::Loading, None),
-                    TimelineEpochState::Ready { .. } => (TimelineEpochLoadState::Ready, None),
-                    TimelineEpochState::Failed(err) => {
+            .enumerate()
+            .map(|(idx, e)| {
+                let (load_state, error) = match self.slots.get(&idx) {
+                    None => (TimelineEpochLoadState::Unloaded, None),
+                    Some(SlotState::Loading { .. }) => (TimelineEpochLoadState::Loading, None),
+                    Some(SlotState::Ready { .. }) => (TimelineEpochLoadState::Ready, None),
+                    Some(SlotState::Failed(err)) => {
                         (TimelineEpochLoadState::Failed, Some(err.clone()))
                     }
                 };
@@ -75,18 +77,24 @@ impl TimelineLayerData {
         });
 
         let band_math = self.band_math_style.as_ref().map(|style| {
-            let ready_bm = self.any_ready_content().and_then(|c| match c {
-                TimelineEpochContent::BandMath(bm) => Some(bm.as_ref()),
-                TimelineEpochContent::Single { .. } => None,
+            let ready_assets = self.any_ready_content().and_then(|c| match c {
+                SceneContent::BandSet { bands, scl } => Some((bands.as_slice(), scl.as_deref())),
+                SceneContent::Single(_) => None,
             });
             let (width, height) = dims.unwrap_or((0, 0));
-            build_band_math_summary(style, width, height, ready_bm, self.has_any_scl_source())
+            build_band_math_summary(
+                style,
+                width,
+                height,
+                ready_assets,
+                self.has_any_scl_source(),
+            )
         });
 
         let (scientific, categorical, is_display, nodata_override, source_nodata) =
             if band_math.is_none() {
-                match self.any_ready_content() {
-                    Some(TimelineEpochContent::Single { asset, style }) => {
+                match (self.any_ready_content(), self.single_layer_style.as_ref()) {
+                    (Some(SceneContent::Single(asset)), Some(style)) => {
                         let (sci, cat) = build_scientific_categorical_summaries(asset, style);
                         let is_display = asset.meta().spec.format
                             == veldmap_core::tile::PixelFormat::Rgba8UnormSrgb;

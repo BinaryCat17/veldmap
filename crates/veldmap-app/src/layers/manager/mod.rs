@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use veldmap_core::budget::MemoryBudget;
+use veldmap_core::clock::UtcDate;
 use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey, TileKey, TileStreamSpec};
@@ -35,7 +36,7 @@ use super::cursor::CursorProber;
 use super::disk_cache::TileWriteWorker;
 use super::frame::{LayerFrameCtx, PrepareFrameCtx, finish_scheduled_layer, prepare_layer_wanted};
 use super::io_worker::{OverlayIoCmd, OverlayIoResult, spawn_overlay_io_worker};
-use super::jobs::BandStatsTracker;
+use super::jobs::{BandStatsTracker, ScheduledAssetWork, schedule_assets_two_sweep_round_robin};
 use super::layer::LayerKind;
 use super::remote_opener::RemoteOpenTracker;
 use super::runtime::{OverlayRuntime, OverlayRuntimeDeps};
@@ -666,19 +667,27 @@ impl OverlayManager {
         };
         let mut stats_needed_ids = Vec::new();
         let mut dem_mosaic_sync_ids = Vec::new();
+        let mut timeline_sync_ids = Vec::new();
         let mut dem_summary_changed = false;
         let mut prepared = Vec::with_capacity(self.stack.layers().len());
         for layer in self.stack.layers_mut() {
             if layer.needs_band_stats().is_some() {
                 stats_needed_ids.push(layer.id());
             }
-            let prev_dem_state = if let super::layer::LayerKind::DemMosaic(dm) = layer.kind() {
-                if layer.is_active() {
-                    dem_mosaic_sync_ids.push(layer.id());
+            let prev_dem_state = match layer.kind() {
+                super::layer::LayerKind::DemMosaic(dm) => {
+                    if layer.is_active() {
+                        dem_mosaic_sync_ids.push(layer.id());
+                    }
+                    Some(DemMosaicFrameSnapshot::capture(dm))
                 }
-                Some(DemMosaicFrameSnapshot::capture(dm))
-            } else {
-                None
+                super::layer::LayerKind::Timeline(_) => {
+                    if layer.is_active() {
+                        timeline_sync_ids.push(layer.id());
+                    }
+                    None
+                }
+                _ => None,
             };
             prepared.push(prepare_layer_wanted(layer, &prep_ctx));
             if let (Some(prev), super::layer::LayerKind::DemMosaic(dm)) =
@@ -697,28 +706,90 @@ impl OverlayManager {
         self.reconcile(ctx.gpu_cache, ctx.pending);
 
         // Phase 3: build draw patches from cached carriers and schedule missing
-        // tiles onto `fast_pool` / `bulk_pool`.
-        let mut layer_ctx = LayerFrameCtx {
-            runtime: &self.runtime,
-            gpu_cache: ctx.gpu_cache,
-            pending: ctx.pending,
-            carrier_keys: ctx.carrier_keys,
-        };
+        // tiles frame-wide via two-sweep round-robin (Sweep 1 coarse roots across
+        // all active scenes/bands + SCL, then Sweep 2 finer rungs).
+        let mut scheduled_work: Vec<ScheduledAssetWork<'_>> = Vec::new();
         let mut draw_layers = Vec::new();
-        for (layer, plan) in self.stack.layers().iter().zip(prepared) {
-            if let Some(plan) = plan
-                && let Some(draw_layer) = finish_scheduled_layer(layer, plan, &mut layer_ctx)
-            {
-                draw_layers.push(draw_layer);
+        {
+            let mut layer_ctx = LayerFrameCtx {
+                gpu_cache: ctx.gpu_cache,
+                carrier_keys: ctx.carrier_keys,
+                scheduled_work: &mut scheduled_work,
+            };
+            for (layer, plan) in self.stack.layers().iter().zip(prepared) {
+                if let Some(plan) = plan
+                    && let Some(draw_layer) = finish_scheduled_layer(layer, plan, &mut layer_ctx)
+                {
+                    draw_layers.push(draw_layer);
+                }
             }
         }
+        schedule_assets_two_sweep_round_robin(
+            &scheduled_work,
+            &self.runtime,
+            ctx.gpu_cache,
+            ctx.pending,
+        );
         for id in stats_needed_ids {
             self.request_band_stats_if_needed(id);
         }
-        for id in dem_mosaic_sync_ids {
-            self.sync_dem_mosaic_geocells(id);
+        if !self.runtime.is_submit_backoff_active() {
+            for id in dem_mosaic_sync_ids {
+                self.sync_dem_mosaic_geocells(id);
+            }
+            for id in timeline_sync_ids {
+                self.sync_timeline_epochs(id);
+            }
         }
         draw_layers
+    }
+
+    /// Synchronize every dated `Timeline` layer to the filtered epoch nearest
+    /// to `target`, returning `true` if any timeline changed active epoch.
+    pub(crate) fn sync_timelines_to_scene_date(&mut self, target: UtcDate) -> bool {
+        let mut synced_ids = Vec::new();
+        for layer in self.stack.layers_mut() {
+            if let LayerKind::Timeline(tl) = layer.kind_mut()
+                && tl.sync_to_scene_date(target)
+            {
+                synced_ids.push(layer.id());
+            }
+        }
+        if synced_ids.is_empty() {
+            return false;
+        }
+        self.bump_overlay_rev();
+        self.click_inspect.clear();
+        for id in synced_ids {
+            self.sync_timeline_epochs(id);
+            self.request_band_stats_if_needed(id);
+        }
+        true
+    }
+
+    /// Return the combined `(min_date, max_date)` UTC date span across all
+    /// loaded ISO-dated `Timeline` layers, if any.
+    pub(crate) fn timeline_date_bounds(&self) -> Option<(UtcDate, UtcDate)> {
+        let mut min_d: Option<UtcDate> = None;
+        let mut max_d: Option<UtcDate> = None;
+        for layer in self.stack.layers() {
+            if let LayerKind::Timeline(tl) = layer.kind()
+                && let Some((lo, hi)) = tl.date_bounds()
+            {
+                min_d = Some(min_d.map_or(lo, |cur| cur.min(lo)));
+                max_d = Some(max_d.map_or(hi, |cur| cur.max(hi)));
+            }
+        }
+        Some((min_d?, max_d?))
+    }
+
+    /// Return the active epoch's parsed UTC date for timeline `id`, if any.
+    pub(crate) fn timeline_active_date(&self, id: LayerId) -> Option<UtcDate> {
+        let layer = self.stack.get(id)?;
+        let LayerKind::Timeline(tl) = layer.kind() else {
+            return None;
+        };
+        tl.active_epoch_date()
     }
 
     pub(crate) fn cancel_cursor_readout(&self) {

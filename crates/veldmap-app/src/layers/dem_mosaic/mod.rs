@@ -1,12 +1,12 @@
 //! Global COP-DEM GLO-30 virtual mosaic (`DemMosaicLayer`) state machine:
-//! bounded open-geocell LRU (`<= 16`), bounded `404` ocean negative cache,
-//! off-screen stream deactivation, and single-logical-pyramid VRAM appetite
-//! accounting.
+//! bounded open-geocell LRU (`<= 16`) via [`AsyncSlotCache`], bounded `404`
+//! ocean negative cache, off-screen stream deactivation, and
+//! single-logical-pyramid VRAM appetite accounting.
 
 mod geocell;
 mod types;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{SourceId, StreamKey};
@@ -16,6 +16,8 @@ use crate::terrain::ReliefBlendMode;
 
 use super::asset::{LayerStream, RasterAsset};
 use super::manager::ReliefEdit;
+use super::scene_content::SceneContent;
+use super::slot_cache::AsyncSlotCache;
 use super::style::ReliefStyle;
 use super::summary::ReliefSummary;
 
@@ -45,35 +47,20 @@ pub(crate) const MAX_NEGATIVE_CACHE_ENTRIES: usize = 1024;
 /// DEM tiles (`1,056,784` B) used for single-logical-pyramid appetite accounting.
 pub(crate) const DEFAULT_MOSAIC_LOGICAL_TILE_BYTES: usize = 514 * 514 * 4;
 
-struct OpenGeocell {
-    asset: RasterAsset,
-    last_used_tick: u64,
-    was_visible: bool,
-}
-
-struct LoadingGeocell {
-    open_seq: u64,
-    cancel: CancelToken,
-}
-
 /// Core state for a global virtual `1°×1°` DEM mosaic layer (`LayerKind::DemMosaic`).
 pub(in crate::layers) struct DemMosaicLayerData {
     preset: DemMosaicPreset,
     base_url: String,
     custom_base_url: Option<String>,
     style: ReliefStyle,
-    open_geocells: HashMap<GeocellCoord, OpenGeocell>,
-    loading_geocells: HashMap<GeocellCoord, LoadingGeocell>,
+    slots: AsyncSlotCache<GeocellCoord, SceneContent>,
+    was_visible: HashSet<GeocellCoord>,
     negative_ocean_order: VecDeque<GeocellCoord>,
     negative_ocean_set: HashSet<GeocellCoord>,
-    failed_geocells: HashMap<GeocellCoord, String>,
     visible_geocells: Vec<GeocellCoord>,
     deactivated_streams: Vec<StreamKey>,
     too_coarse: bool,
-    lru_tick: u64,
     observed_tile_bytes: usize,
-    seen_source_ids: HashSet<SourceId>,
-    seen_stream_keys: HashSet<StreamKey>,
 }
 
 impl DemMosaicLayerData {
@@ -96,18 +83,14 @@ impl DemMosaicLayerData {
             base_url,
             custom_base_url,
             style,
-            open_geocells: HashMap::new(),
-            loading_geocells: HashMap::new(),
+            slots: AsyncSlotCache::new(MAX_OPEN_GEOCELLS, MAX_IN_FLIGHT_GEOCELL_OPENS),
+            was_visible: HashSet::new(),
             negative_ocean_order: VecDeque::new(),
             negative_ocean_set: HashSet::new(),
-            failed_geocells: HashMap::new(),
             visible_geocells: Vec::new(),
             deactivated_streams: Vec::new(),
             too_coarse: true,
-            lru_tick: 0,
             observed_tile_bytes: DEFAULT_MOSAIC_LOGICAL_TILE_BYTES,
-            seen_source_ids: HashSet::new(),
-            seen_stream_keys: HashSet::new(),
         }
     }
 
@@ -132,11 +115,7 @@ impl DemMosaicLayerData {
     }
 
     pub(in crate::layers) fn retry_failed(&mut self) -> bool {
-        if self.failed_geocells.is_empty() {
-            return false;
-        }
-        self.failed_geocells.clear();
-        true
+        self.slots.clear_failed() > 0
     }
 
     pub(in crate::layers) fn vertical_label(&self) -> &'static str {
@@ -152,20 +131,26 @@ impl DemMosaicLayerData {
     }
 
     pub(in crate::layers) fn open_asset(&self, coord: GeocellCoord) -> Option<&RasterAsset> {
-        self.open_geocells.get(&coord).map(|g| &g.asset)
+        self.slots
+            .get_ready(&coord)
+            .and_then(SceneContent::single_asset)
     }
 
     pub(in crate::layers) fn open_asset_mut(
         &mut self,
         coord: GeocellCoord,
     ) -> Option<&mut RasterAsset> {
-        self.open_geocells.get_mut(&coord).map(|g| &mut g.asset)
+        self.slots
+            .get_ready_mut(&coord)
+            .and_then(SceneContent::single_asset_mut)
     }
 
     pub(in crate::layers) fn open_assets_iter(
         &self,
     ) -> impl Iterator<Item = (GeocellCoord, &RasterAsset)> {
-        self.open_geocells.iter().map(|(&c, g)| (c, &g.asset))
+        self.slots
+            .ready_iter()
+            .filter_map(|(&c, content)| content.single_asset().map(|a| (c, a)))
     }
 
     pub(in crate::layers) fn visible_geocells(&self) -> &[GeocellCoord] {
@@ -182,7 +167,7 @@ impl DemMosaicLayerData {
         }
         self.visible_geocells
             .iter()
-            .filter(|c| self.open_geocells.contains_key(c))
+            .filter(|c| self.slots.is_ready(c))
             .count()
     }
 
@@ -195,29 +180,31 @@ impl DemMosaicLayerData {
             VisibleGeocellQuery::TooCoarse => {
                 self.too_coarse = true;
                 self.visible_geocells.clear();
-                for g in self.open_geocells.values_mut() {
-                    if g.was_visible {
-                        g.was_visible = false;
-                        self.deactivated_streams.push(g.asset.meta().stream_key());
+                for (&coord, content) in self.slots.ready_iter_mut() {
+                    if self.was_visible.remove(&coord)
+                        && let Some(asset) = content.single_asset()
+                    {
+                        self.deactivated_streams.push(asset.meta().stream_key());
                     }
-                    g.asset.clear_wanted();
+                    content.clear_wanted();
                 }
             }
             VisibleGeocellQuery::Geocells(coords) => {
                 self.too_coarse = false;
                 self.visible_geocells = coords;
-                self.lru_tick = self.lru_tick.saturating_add(1);
-                let tick = self.lru_tick;
-                for (&coord, g) in &mut self.open_geocells {
-                    if self.visible_geocells.contains(&coord) {
-                        g.last_used_tick = tick;
-                        g.was_visible = true;
+                let visible_set: HashSet<GeocellCoord> =
+                    self.visible_geocells.iter().copied().collect();
+                self.slots.touch_all(visible_set.iter());
+                for (&coord, content) in self.slots.ready_iter_mut() {
+                    if visible_set.contains(&coord) {
+                        self.was_visible.insert(coord);
                     } else {
-                        if g.was_visible {
-                            g.was_visible = false;
-                            self.deactivated_streams.push(g.asset.meta().stream_key());
+                        if self.was_visible.remove(&coord)
+                            && let Some(asset) = content.single_asset()
+                        {
+                            self.deactivated_streams.push(asset.meta().stream_key());
                         }
-                        g.asset.clear_wanted();
+                        content.clear_wanted();
                     }
                 }
             }
@@ -238,47 +225,35 @@ impl DemMosaicLayerData {
         parent_cancel: &CancelToken,
         mut alloc_seq: impl FnMut() -> u64,
     ) -> Vec<PendingGeocellLoad> {
+        let keep: HashSet<GeocellCoord> = if self.too_coarse {
+            HashSet::new()
+        } else {
+            self.visible_geocells.iter().copied().collect()
+        };
         // Cancel stale in-flight opens no longer visible (or when too coarse).
-        self.loading_geocells.retain(|coord, entry| {
-            let keep = !self.too_coarse && self.visible_geocells.contains(coord);
-            if !keep {
-                entry.cancel.cancel();
-            }
-            keep
-        });
+        self.slots.cancel_loading_except(&keep);
         // Drop transient errors for geocells that panned away so panning back
         // retries cleanly without requiring a manual click.
-        if !self.failed_geocells.is_empty() {
-            self.failed_geocells
-                .retain(|coord, _| self.visible_geocells.contains(coord));
-        }
+        self.slots.clear_failed_except(&keep);
 
         if self.too_coarse {
             return Vec::new();
         }
 
         let mut to_spawn = Vec::new();
-        for &coord in &self.visible_geocells {
-            if self.loading_geocells.len() >= MAX_IN_FLIGHT_GEOCELL_OPENS {
+        let candidates = self.visible_geocells.clone();
+        for coord in candidates {
+            if self.slots.in_flight_count() >= MAX_IN_FLIGHT_GEOCELL_OPENS {
                 break;
             }
-            if self.open_geocells.contains_key(&coord)
-                || self.loading_geocells.contains_key(&coord)
-                || self.negative_ocean_set.contains(&coord)
-                || self.failed_geocells.contains_key(&coord)
-            {
+            if !self.slots.is_unloaded(&coord) || self.negative_ocean_set.contains(&coord) {
                 continue;
             }
             let open_seq = alloc_seq();
-            let cancel = parent_cancel.child_token();
+            let Some(cancel) = self.slots.begin_load(coord, open_seq, parent_cancel) else {
+                continue;
+            };
             let url = self.geocell_url(coord);
-            self.loading_geocells.insert(
-                coord,
-                LoadingGeocell {
-                    open_seq,
-                    cancel: cancel.clone(),
-                },
-            );
             to_spawn.push(PendingGeocellLoad {
                 coord,
                 open_seq,
@@ -290,49 +265,54 @@ impl DemMosaicLayerData {
     }
 
     pub(in crate::layers) fn has_loading_seq(&self, coord: GeocellCoord, open_seq: u64) -> bool {
-        self.loading_geocells
-            .get(&coord)
-            .is_some_and(|e| e.open_seq == open_seq)
+        self.slots.has_loading_seq(&coord, open_seq)
     }
 
     /// Record completion of an asynchronous geocell open, updating the open LRU,
-    /// bounded `404` ocean negative cache, or transient failure map.
+    /// bounded `404` ocean negative cache, retryable backoff reset, or transient
+    /// failure map.
     pub(in crate::layers) fn complete_geocell_open(
         &mut self,
         coord: GeocellCoord,
         open_seq: u64,
         outcome: DemMosaicGeocellComplete,
     ) -> Option<CompletedGeocellOpen> {
-        if !self.has_loading_seq(coord, open_seq) {
+        if !self.slots.has_loading_seq(&coord, open_seq) {
             return None;
         }
-        self.loading_geocells.remove(&coord);
 
         let mut evicted_streams = Vec::new();
         match outcome {
             DemMosaicGeocellComplete::Opened(asset) => {
-                self.seen_source_ids.insert(asset.source_id());
-                self.seen_stream_keys.insert(asset.meta().stream_key());
-                self.failed_geocells.remove(&coord);
-                self.lru_tick = self.lru_tick.saturating_add(1);
-                let tick = self.lru_tick;
-                let visible_now = !self.too_coarse && self.visible_geocells.contains(&coord);
-                self.open_geocells.insert(
-                    coord,
-                    OpenGeocell {
-                        asset: *asset,
-                        last_used_tick: tick,
-                        was_visible: visible_now,
-                    },
-                );
-                self.evict_excess_open_geocells(&mut evicted_streams);
+                let content = SceneContent::Single(asset);
+                content.record_seen_into(&mut self.slots);
+                let visible_set: HashSet<GeocellCoord> = if self.too_coarse {
+                    HashSet::new()
+                } else {
+                    self.visible_geocells.iter().copied().collect()
+                };
+                if visible_set.contains(&coord) {
+                    self.was_visible.insert(coord);
+                } else {
+                    self.was_visible.remove(&coord);
+                }
+                if let Ok(evicted) = self
+                    .slots
+                    .complete_ok(coord, open_seq, content, &visible_set)
+                {
+                    for (evicted_coord, evicted_content) in evicted {
+                        self.was_visible.remove(&evicted_coord);
+                        evicted_content
+                            .for_each_asset(|a| evicted_streams.push(a.meta().stream_key()));
+                    }
+                }
             }
             DemMosaicGeocellComplete::NotFound => {
-                self.failed_geocells.remove(&coord);
+                let _ = self.slots.defer_retry(&coord, open_seq);
                 self.record_negative_ocean(coord);
             }
-            DemMosaicGeocellComplete::Offline => {
-                self.failed_geocells.remove(&coord);
+            DemMosaicGeocellComplete::Offline | DemMosaicGeocellComplete::Busy => {
+                let _ = self.slots.defer_retry(&coord, open_seq);
             }
             DemMosaicGeocellComplete::Failed(err) => {
                 tracing::warn!(
@@ -340,7 +320,7 @@ impl DemMosaicLayerData {
                     error = %err,
                     "DEM mosaic geocell open failed"
                 );
-                self.failed_geocells.insert(coord, err);
+                let _ = self.slots.complete_err(&coord, open_seq, err);
             }
         }
         Some(CompletedGeocellOpen { evicted_streams })
@@ -358,43 +338,16 @@ impl DemMosaicLayerData {
         }
     }
 
-    fn evict_excess_open_geocells(&mut self, evicted_streams: &mut Vec<StreamKey>) {
-        while self.open_geocells.len() > MAX_OPEN_GEOCELLS {
-            // Prefer evicting non-visible geocells first; fall back to oldest
-            // overall if all open geocells are visible (invariant: visible <= 16).
-            let victim = self
-                .open_geocells
-                .iter()
-                .filter(|(c, _)| !self.visible_geocells.contains(c))
-                .min_by_key(|(c, g)| (g.last_used_tick, **c))
-                .map(|(&c, _)| c)
-                .or_else(|| {
-                    self.open_geocells
-                        .iter()
-                        .min_by_key(|(c, g)| (g.last_used_tick, **c))
-                        .map(|(&c, _)| c)
-                });
-            let Some(victim_coord) = victim else {
-                break;
-            };
-            if let Some(removed) = self.open_geocells.remove(&victim_coord) {
-                evicted_streams.push(removed.asset.meta().stream_key());
-            }
-        }
-    }
-
     pub(in crate::layers) fn cancel_all_loading(&mut self) {
-        for (_, entry) in self.loading_geocells.drain() {
-            entry.cancel.cancel();
-        }
+        self.slots.cancel_all_loading();
     }
 
     pub(in crate::layers) fn clear_all_wanted(&mut self) {
         self.visible_geocells.clear();
         self.deactivated_streams.clear();
-        for g in self.open_geocells.values_mut() {
-            g.was_visible = false;
-            g.asset.clear_wanted();
+        self.was_visible.clear();
+        for content in self.slots.ready_values_mut() {
+            content.clear_wanted();
         }
     }
 
@@ -405,7 +358,7 @@ impl DemMosaicLayerData {
         }
         self.visible_geocells
             .iter()
-            .filter_map(|c| self.open_geocells.get(c).map(|g| g.asset.stream()))
+            .filter_map(|c| self.open_asset(*c).map(RasterAsset::stream))
             .collect()
     }
 
@@ -414,24 +367,26 @@ impl DemMosaicLayerData {
     }
 
     pub(in crate::layers) fn all_source_ids(&self) -> Vec<SourceId> {
-        self.seen_source_ids.iter().copied().collect()
+        self.slots.seen_source_ids()
     }
 
     pub(in crate::layers) fn all_stream_keys(&self) -> Vec<StreamKey> {
-        self.seen_stream_keys.iter().copied().collect()
+        self.slots.seen_stream_keys()
     }
 
     pub(in crate::layers) fn has_source(&self, source_id: SourceId) -> bool {
-        self.seen_source_ids.contains(&source_id)
+        self.slots.has_seen_source(source_id)
     }
 
     pub(in crate::layers) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
         let mut matched = false;
-        for g in self.open_geocells.values_mut() {
-            if g.asset.stream().stream_key() == stream {
-                g.asset.observe_stream_tile_bytes(stream, bytes);
-                matched = true;
-            }
+        for content in self.slots.ready_values_mut() {
+            content.for_each_asset_mut(|asset| {
+                if asset.stream().stream_key() == stream {
+                    asset.observe_stream_tile_bytes(stream, bytes);
+                    matched = true;
+                }
+            });
         }
         if matched && bytes > self.observed_tile_bytes {
             self.observed_tile_bytes = bytes;
@@ -454,7 +409,7 @@ impl DemMosaicLayerData {
     /// pan/zoom while `GlobeRenderer` still allocates the GPU texture lazily
     /// per drawn frame).
     pub(in crate::layers) fn scratch_requirements(&self) -> ScratchDemand {
-        if self.open_geocells.is_empty() {
+        if self.slots.ready_count() == 0 {
             ScratchDemand::NONE
         } else {
             ScratchDemand {
@@ -469,8 +424,8 @@ impl DemMosaicLayerData {
         if let Some(first) = self
             .visible_geocells
             .iter()
-            .find_map(|c| self.open_geocells.get(c))
-            && let Some(gsd) = first.asset.geo().source_pixel_size_m()
+            .find_map(|c| self.open_asset(*c))
+            && let Some(gsd) = first.geo().source_pixel_size_m()
         {
             return Some(gsd);
         }
@@ -479,13 +434,12 @@ impl DemMosaicLayerData {
 
     pub(in crate::layers) fn to_summary(&self) -> DemMosaicSummary {
         let gutter_fallback = self
-            .open_geocells
-            .values()
-            .any(|g| g.asset.meta().spec.gutter == 0);
+            .slots
+            .ready_values()
+            .any(|c| c.any_asset(|a| a.meta().spec.gutter == 0));
         let last_error = self
-            .failed_geocells
-            .iter()
-            .min_by_key(|(c, _)| **c)
+            .slots
+            .first_failed_entry()
             .map(|(c, err)| format!("{}: {err}", c.short_label()));
         DemMosaicSummary {
             preset: self.preset,
@@ -503,10 +457,10 @@ impl DemMosaicLayerData {
                 vertical_label: Some(self.preset.vertical_label().to_owned()),
                 gutter_fallback,
             },
-            open_geocells: self.open_geocells.len(),
-            loading_geocells: self.loading_geocells.len(),
+            open_geocells: self.slots.ready_count(),
+            loading_geocells: self.slots.in_flight_count(),
             ocean_geocells_cached: self.negative_ocean_set.len(),
-            failed_geocells: self.failed_geocells.len(),
+            failed_geocells: self.slots.failed_count(),
             last_error,
             visible_geocells: self.visible_geocells.len(),
             too_coarse: self.too_coarse,

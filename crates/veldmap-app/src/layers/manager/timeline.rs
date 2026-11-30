@@ -2,13 +2,17 @@
 //! and asynchronous epoch completion handling for [`OverlayManager`].
 
 use super::super::asset::LayerOrigin;
-use super::super::band_math::{BandMathLayerData, BandMathPreset, BandMathStyle};
+use super::super::band_math::{BandMathPreset, BandMathStyle};
 use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster_parts};
-use super::super::remote_opener::{TimelineEpochOpenPayload, TimelineEpochOpenedData};
+use super::super::remote_opener::{
+    OpenSlotError, TimelineEpochOpenPayload, TimelineEpochOpenedData,
+};
+use super::super::scene_content::SceneContent;
 use super::super::stack::OverlayLayer;
+use super::super::style::LayerStyle;
 use super::super::timeline::{
-    LoadingEpochBuildContext, PendingEpochLoad, TimelineEpochContent, TimelineLayerData,
-    TimelineOpenRequest,
+    LoadingEpochBuildContext, PendingEpochLoad, ReadyTimelineEpoch, TimelineEpochComplete,
+    TimelineLayerData, TimelineOpenRequest,
 };
 use super::super::{LayerId, OverlayIoEvent};
 use super::{OverlayManager, OverlayMutation, TimelineEdit, alloc_seq};
@@ -137,6 +141,7 @@ impl OverlayManager {
         let workspace_epoch = self.workspace_epoch;
         let workspace_cancel = self.workspace_cancel.clone();
 
+        let offline = self.runtime.is_offline();
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
                 layer.cancel_async_loading();
@@ -144,9 +149,10 @@ impl OverlayManager {
                 return;
             }
             if let LayerKind::Timeline(tl) = layer.kind_mut() {
-                let (pending, cancelled) = tl.take_epochs_to_load(&workspace_cancel, || {
-                    alloc_seq(&mut self.next_async_open_seq)
-                });
+                let (pending, cancelled) =
+                    tl.take_epochs_to_load(offline, &workspace_cancel, || {
+                        alloc_seq(&mut self.next_async_open_seq)
+                    });
                 cancelled_streams = cancelled;
                 to_spawn = pending;
             }
@@ -180,13 +186,10 @@ impl OverlayManager {
     fn build_single_timeline_epoch_content(
         &mut self,
         mut input: SingleRasterPartsInput,
-    ) -> TimelineEpochContent {
+    ) -> (SceneContent, LayerStyle) {
         input.relaid = alloc_seq(&mut self.next_relaid);
         let (asset, style) = build_single_raster_parts(input);
-        TimelineEpochContent::Single {
-            asset: Box::new(asset),
-            style,
-        }
+        (SceneContent::Single(Box::new(asset)), style)
     }
 
     pub(super) fn handle_timeline_epoch_result(
@@ -207,7 +210,7 @@ impl OverlayManager {
         let LoadingEpochBuildContext {
             label: epoch_label,
             single_style: saved_single_style,
-            band_math_style: shared_bm_style,
+            needs_band_math_style,
             recipe_preset,
         } = {
             let Some(layer) = self.stack.get(layer_id) else {
@@ -222,32 +225,38 @@ impl OverlayManager {
             ctx
         };
 
-        let built: Result<TimelineEpochContent, String> = outcome.and_then(|data| match data {
-            TimelineEpochOpenedData::LocalSingle {
+        let built = match outcome {
+            Ok(TimelineEpochOpenedData::LocalSingle {
                 path,
                 crs_override,
                 source,
                 frame,
-            } => Ok(
-                self.build_single_timeline_epoch_content(SingleRasterPartsInput {
-                    name: epoch_label,
-                    origin: LayerOrigin::Local { path },
-                    source,
-                    frame,
-                    crs_override,
-                    style: saved_single_style,
-                    is_scl: false,
-                    relaid: 0,
-                }),
-            ),
-            TimelineEpochOpenedData::RemoteSingle {
+            }) => {
+                let (content, style) =
+                    self.build_single_timeline_epoch_content(SingleRasterPartsInput {
+                        name: epoch_label,
+                        origin: LayerOrigin::Local { path },
+                        source,
+                        frame,
+                        crs_override,
+                        style: saved_single_style,
+                        is_scl: false,
+                        relaid: 0,
+                    });
+                TimelineEpochComplete::Ready(Box::new(ReadyTimelineEpoch {
+                    content,
+                    initial_single_style: Some(style),
+                    initial_band_math_style: None,
+                }))
+            }
+            Ok(TimelineEpochOpenedData::RemoteSingle {
                 meta,
                 prefetcher,
                 source,
                 frame,
-            } => {
+            }) => {
                 let is_scl = meta.is_scl;
-                Ok(
+                let (content, style) =
                     self.build_single_timeline_epoch_content(SingleRasterPartsInput {
                         name: epoch_label,
                         origin: LayerOrigin::Remote { meta, prefetcher },
@@ -257,28 +266,38 @@ impl OverlayManager {
                         style: saved_single_style,
                         is_scl,
                         relaid: 0,
-                    }),
-                )
+                    });
+                TimelineEpochComplete::Ready(Box::new(ReadyTimelineEpoch {
+                    content,
+                    initial_single_style: Some(style),
+                    initial_band_math_style: None,
+                }))
             }
-            TimelineEpochOpenedData::BandMath { bands, scl } => {
+            Ok(TimelineEpochOpenedData::BandMath { bands, scl }) => {
                 let ctx_label = format!("timeline {layer_id:?} epoch {epoch_idx}");
-                let (band_assets, scl_asset) =
-                    self.build_band_math_assets(bands, scl, &ctx_label)?;
-                let style = shared_bm_style.unwrap_or_else(|| {
-                    BandMathStyle::from_preset(
-                        recipe_preset.unwrap_or(BandMathPreset::Ndvi),
-                        scl_asset.is_some(),
-                    )
-                });
-                Ok(TimelineEpochContent::BandMath(Box::new(
-                    BandMathLayerData {
-                        bands: band_assets,
-                        scl: scl_asset,
-                        style,
-                    },
-                )))
+                match self.build_band_math_assets(bands, scl, &ctx_label) {
+                    Ok((band_assets, scl_asset)) => {
+                        let initial_band_math_style = needs_band_math_style.then(|| {
+                            BandMathStyle::from_preset(
+                                recipe_preset.unwrap_or(BandMathPreset::Ndvi),
+                                scl_asset.is_some(),
+                            )
+                        });
+                        TimelineEpochComplete::Ready(Box::new(ReadyTimelineEpoch {
+                            content: SceneContent::BandSet {
+                                bands: band_assets,
+                                scl: scl_asset.map(Box::new),
+                            },
+                            initial_single_style: None,
+                            initial_band_math_style,
+                        }))
+                    }
+                    Err(err) => TimelineEpochComplete::Failed(err),
+                }
             }
-        });
+            Err(OpenSlotError::Busy | OpenSlotError::Offline) => TimelineEpochComplete::Deferred,
+            Err(OpenSlotError::Failed(err)) => TimelineEpochComplete::Failed(err),
+        };
 
         let completed = self.stack.get_mut(layer_id).and_then(|layer| {
             let LayerKind::Timeline(tl) = layer.kind_mut() else {
@@ -291,20 +310,22 @@ impl OverlayManager {
         };
 
         self.bump_overlay_rev();
-        mutation.changed = true;
-        mutation.topology_changed = true;
         for sk in completed.evicted_streams {
             self.cancel_stream_if_unused(sk);
         }
-        if completed.opened_single {
-            self.request_band_stats_if_needed(layer_id);
-        }
-        if let Some(bounds) = completed.first_ready_fly_to {
-            events.push(OverlayIoEvent::TimelineOpened {
-                id: layer_id,
-                bounds,
-                fly_to: true,
-            });
+        if !completed.deferred {
+            mutation.changed = true;
+            mutation.topology_changed = true;
+            if completed.opened_single {
+                self.request_band_stats_if_needed(layer_id);
+            }
+            if let Some(bounds) = completed.first_ready_fly_to {
+                events.push(OverlayIoEvent::TimelineOpened {
+                    id: layer_id,
+                    bounds,
+                    fly_to: true,
+                });
+            }
         }
     }
 }

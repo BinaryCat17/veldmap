@@ -20,9 +20,9 @@ use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAsse
 use super::band_math::{BandMathLayerData, BandMathStyle};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_LOAD_MPP};
 use super::prefetch::RemotePrefetcher;
-use super::style::{LayerStyle, LayerStyleSpec, TrackKind};
 #[cfg(test)]
-use super::timeline::TimelineEpochContent;
+use super::scene_content::SceneContent;
+use super::style::{LayerStyle, LayerStyleSpec, TrackKind};
 use super::timeline::{TimelineLayerData, TimelineOpenRequest};
 use super::{CrsOverride, LayerId, LayerInitOptions};
 
@@ -750,11 +750,11 @@ impl OverlayLayer {
                 let active_idx = tl.active_idx();
                 if let Some(content) = tl.epoch_content_mut(active_idx) {
                     match content {
-                        TimelineEpochContent::Single { asset, .. } => {
+                        SceneContent::Single(asset) => {
                             asset.stream_mut().replace_wanted(tiles);
                         }
-                        TimelineEpochContent::BandMath(bm) => {
-                            bm.bands[0].stream_mut().replace_wanted(tiles);
+                        SceneContent::BandSet { bands, .. } => {
+                            bands[0].stream_mut().replace_wanted(tiles);
                         }
                     }
                 }

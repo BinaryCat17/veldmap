@@ -12,7 +12,7 @@ mod state;
 mod workers;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,7 @@ struct PipelineShared {
 struct PipelineContext {
     shared: Arc<PipelineShared>,
     client: reqwest::Client,
+    received_bytes: Arc<AtomicU64>,
     disk_cache: Option<DiskCacheGate>,
     decoder: Arc<dyn TileDecodeExecutor>,
     wakeup: Wakeup,
@@ -124,6 +125,7 @@ impl LiveTilePipeline {
         let ctx = Arc::new(PipelineContext {
             shared: Arc::clone(&shared),
             client: net.range_client().clone(),
+            received_bytes: net.received_bytes_counter(),
             disk_cache: disk_cache.map(DiskCacheGate::new),
             decoder,
             wakeup,

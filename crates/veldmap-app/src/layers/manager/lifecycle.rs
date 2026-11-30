@@ -479,9 +479,11 @@ impl OverlayManager {
             outcome,
             ..
         } = payload;
-        let built = outcome.and_then(|(opened_bands, opened_scl)| {
-            self.build_band_math_assets(opened_bands, opened_scl, &title)
-        });
+        let built = outcome
+            .map_err(super::super::remote_opener::OpenSlotError::into_message)
+            .and_then(|(opened_bands, opened_scl)| {
+                self.build_band_math_assets(opened_bands, opened_scl, &title)
+            });
 
         match built {
             Ok((band_assets, scl_asset)) => {

@@ -3,7 +3,6 @@
 
 use std::future::Future;
 use std::sync::OnceLock;
-#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -119,12 +118,14 @@ pub(crate) enum BodyReadError {
 }
 
 /// Stream a `reqwest::Response` body into a `Vec<u8>` up to `max_bytes`,
-/// cancelling promptly via `cancel`.
+/// cancelling promptly via `cancel` and optionally accumulating received
+/// payload bytes into `received_bytes`.
 pub(crate) async fn read_body_capped(
     resp: &mut reqwest::Response,
     max_bytes: usize,
     initial_cap: usize,
     cancel: &CancelToken,
+    received_bytes: Option<&AtomicU64>,
 ) -> Result<Vec<u8>, BodyReadError> {
     let cap = initial_cap.min(max_bytes).min(MAX_INITIAL_CAPACITY_BYTES);
     let mut body = Vec::with_capacity(cap);
@@ -136,6 +137,9 @@ pub(crate) async fn read_body_capped(
         };
         match chunk_res {
             Ok(Some(chunk)) => {
+                if let Some(counter) = received_bytes {
+                    counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                }
                 if body.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(BodyReadError::TooLarge);
                 }

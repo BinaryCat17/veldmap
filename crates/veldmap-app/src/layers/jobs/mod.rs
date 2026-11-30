@@ -1,6 +1,6 @@
-//! Two-lane pointwise/pass decode scheduling, RAII flight guards, shared
-//! remote-COG range coalescing/prefetching, and worker execution over
-//! [`super::disk_cache`].
+//! Two-lane pointwise/pass decode scheduling (two-sweep round-robin across
+//! active scenes and bands), RAII flight guards, shared remote-COG range
+//! coalescing/prefetching, and worker execution over [`super::disk_cache`].
 
 mod band_stats;
 mod pass;
@@ -8,12 +8,13 @@ mod pointwise;
 
 pub(super) use band_stats::BandStatsTracker;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use veldmap_core::io::IoError;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::TileKey;
-use veldmap_raster::{DEFAULT_COALESCE_GAP_BYTES, PrefetchPlan, ServeMode};
+use veldmap_raster::{AdmittedTile, DEFAULT_COALESCE_GAP_BYTES, PrefetchPlan, ServeMode};
 
 use crate::gpu_tiles::{GpuTileCache, PendingUploads};
 
@@ -23,6 +24,17 @@ use super::runtime::OverlayRuntime;
 
 use self::pass::{PassJobSpec, submit_pass_job};
 use self::pointwise::submit_pointwise_job;
+
+/// Deferred per-asset ladder scheduling work collected during Phase 3 patch
+/// assembly so all active scenes, bands, and `SCL` masks schedule together via
+/// [`schedule_assets_two_sweep_round_robin`].
+pub(super) struct ScheduledAssetWork<'a> {
+    pub(super) asset: &'a RasterAsset,
+    pub(super) ladder_cells: Vec<(u8, Vec<(u32, u32)>)>,
+    /// `true` for background adjacent-epoch prefetch (`active_idx ± 1`), which
+    /// schedules strictly after primary rendered assets.
+    pub(super) is_prefetch: bool,
+}
 
 /// Coalesce `plan` and asynchronously prefetch/pin all needed remote blocks or
 /// objects on `prefetcher`, returning `Ok(None)` when `plan` is empty.
@@ -36,78 +48,234 @@ async fn prefetch_remote_plan(
         .await
 }
 
-pub(super) fn schedule_asset_rungs(
-    asset: &RasterAsset,
-    ladder_cells: &[(u8, Vec<(u32, u32)>)],
+/// Schedule missing tiles across all active scenes, bands, and `SCL` masks in
+/// two sweeps:
+/// - **Sweep 1 (`depth = 0`)**: coarsest fitting rung round-robin across every
+///   asset so multi-band recipes and multi-scene mosaics flip `all_ready`
+///   immediately instead of letting one band's finer rungs starve sibling
+///   bands or `SCL`.
+/// - **Sweep 2 (`depth >= 1`)**: finer rungs round-robin across unblocked
+///   assets whose coarser rungs are already resident in `GpuTileCache`.
+///
+/// Primary rendered assets (`is_prefetch == false`) always schedule ahead of
+/// adjacent background prefetch assets (`is_prefetch == true`). Local and
+/// remote saturation flags stay independent, and any unsubmitted admitted
+/// tiles on saturation are deterministically cancelled from `TileScheduler`.
+pub(super) fn schedule_assets_two_sweep_round_robin(
+    work: &[ScheduledAssetWork<'_>],
     runtime: &Arc<OverlayRuntime>,
     gpu_cache: &GpuTileCache,
     pending: &PendingUploads,
 ) {
-    // Walk the ladder coarsest-first so coarse root coverage lands before fine
-    // tiles queue up, while never letting a terminally failed tile on a coarse
-    // rung block finer rungs.
-    for (rung, rung_cells) in ladder_cells {
-        let rung = *rung;
-        let Some(plan) = asset.meta().level(rung) else {
-            continue;
-        };
-        if !plan.fits || rung_cells.is_empty() {
-            continue;
-        }
-        let candidates: Vec<TileKey> = rung_cells
-            .iter()
-            .map(|&(x, y)| asset.meta().tile_key(rung, x, y))
-            .collect();
+    schedule_assets_two_sweep_round_robin_with(
+        work,
+        runtime,
+        gpu_cache,
+        pending,
+        |asset, tile, rt| {
+            submit_pointwise_job(
+                tile,
+                asset.source(),
+                asset.remote_prefetcher(),
+                asset.fingerprint_hex(),
+                asset.nodata_override(),
+                rt,
+            )
+        },
+    );
+}
 
-        match plan.serve {
-            ServeMode::Pointwise => {
-                let (admitted, rung_unfinished) = runtime.admit_pointwise_rung(
-                    asset.meta(),
-                    rung,
-                    &candidates,
-                    gpu_cache,
-                    pending,
-                );
-                for tile in admitted {
-                    if !submit_pointwise_job(
-                        tile,
-                        asset.source(),
-                        asset.remote_prefetcher(),
-                        asset.fingerprint_hex(),
-                        asset.nodata_override(),
-                        runtime,
-                    ) {
-                        break;
+fn schedule_assets_two_sweep_round_robin_with<F>(
+    work: &[ScheduledAssetWork<'_>],
+    runtime: &Arc<OverlayRuntime>,
+    gpu_cache: &GpuTileCache,
+    pending: &PendingUploads,
+    mut submit_pointwise: F,
+) where
+    F: FnMut(&RasterAsset, AdmittedTile, &Arc<OverlayRuntime>) -> bool,
+{
+    if work.is_empty() {
+        return;
+    }
+    let primary: Vec<&ScheduledAssetWork<'_>> = work.iter().filter(|w| !w.is_prefetch).collect();
+    let prefetch: Vec<&ScheduledAssetWork<'_>> = work.iter().filter(|w| w.is_prefetch).collect();
+
+    let mut local_saturated = false;
+    let mut remote_saturated = false;
+    if !primary.is_empty() {
+        schedule_group_two_sweep(
+            &primary,
+            runtime,
+            gpu_cache,
+            pending,
+            &mut local_saturated,
+            &mut remote_saturated,
+            &mut submit_pointwise,
+        );
+    }
+    if !prefetch.is_empty() {
+        schedule_group_two_sweep(
+            &prefetch,
+            runtime,
+            gpu_cache,
+            pending,
+            &mut local_saturated,
+            &mut remote_saturated,
+            &mut submit_pointwise,
+        );
+    }
+}
+
+struct FittingRung<'a> {
+    rung: u8,
+    cells: &'a [(u32, u32)],
+    serve: ServeMode,
+}
+
+fn schedule_group_two_sweep<F>(
+    items: &[&ScheduledAssetWork<'_>],
+    runtime: &Arc<OverlayRuntime>,
+    gpu_cache: &GpuTileCache,
+    pending: &PendingUploads,
+    local_saturated: &mut bool,
+    remote_saturated: &mut bool,
+    submit_pointwise: &mut F,
+) where
+    F: FnMut(&RasterAsset, AdmittedTile, &Arc<OverlayRuntime>) -> bool,
+{
+    let fitting_rungs: Vec<Vec<FittingRung<'_>>> = items
+        .iter()
+        .map(|item| {
+            item.ladder_cells
+                .iter()
+                .filter_map(|(rung, cells)| {
+                    if cells.is_empty() {
+                        return None;
+                    }
+                    let plan = item.asset.meta().level(*rung)?;
+                    plan.fits.then_some(FittingRung {
+                        rung: *rung,
+                        cells: cells.as_slice(),
+                        serve: plan.serve,
+                    })
+                })
+                .collect()
+        })
+        .collect();
+
+    let max_depth = fitting_rungs.iter().map(Vec::len).max().unwrap_or(0);
+    if max_depth == 0 {
+        return;
+    }
+
+    let mut blocked = vec![false; items.len()];
+
+    for depth in 0..max_depth {
+        let mut rr_queues: Vec<(usize, VecDeque<AdmittedTile>)> = Vec::new();
+
+        for (idx, item) in items.iter().enumerate() {
+            if blocked[idx] {
+                continue;
+            }
+            let Some(&FittingRung {
+                rung,
+                cells: rung_cells,
+                serve,
+            }) = fitting_rungs[idx].get(depth)
+            else {
+                continue;
+            };
+            let asset = item.asset;
+            let is_remote = asset.source().is_remote();
+            let candidates: Vec<TileKey> = rung_cells
+                .iter()
+                .map(|&(x, y)| asset.meta().tile_key(rung, x, y))
+                .collect();
+
+            match serve {
+                ServeMode::Pointwise => {
+                    if (is_remote && *remote_saturated) || (!is_remote && *local_saturated) {
+                        blocked[idx] = true;
+                        continue;
+                    }
+                    let (admitted, rung_unfinished) = runtime.admit_pointwise_rung(
+                        asset.meta(),
+                        rung,
+                        &candidates,
+                        gpu_cache,
+                        pending,
+                    );
+                    if rung_unfinished {
+                        blocked[idx] = true;
+                    }
+                    if !admitted.is_empty() {
+                        rr_queues.push((idx, VecDeque::from(admitted)));
                     }
                 }
-                if rung_unfinished {
-                    break;
+                ServeMode::Pass { from } => {
+                    let (admitted_pass, pass_active) = runtime.admit_pass_rung(
+                        asset.meta(),
+                        rung,
+                        from,
+                        &candidates,
+                        gpu_cache,
+                        pending,
+                    );
+                    if let Some(admitted) = admitted_pass {
+                        submit_pass_job(PassJobSpec {
+                            admitted,
+                            wanted_shared: asset.stream().wanted_shared(),
+                            source: Arc::clone(asset.source()),
+                            meta: asset.meta().clone(),
+                            fingerprint_hex: asset.fingerprint_hex().to_owned(),
+                            nodata_override: asset.nodata_override(),
+                            runtime: Arc::clone(runtime),
+                        });
+                    }
+                    if pass_active {
+                        blocked[idx] = true;
+                    }
                 }
             }
-            ServeMode::Pass { from } => {
-                let (admitted_pass, pass_active) = runtime.admit_pass_rung(
-                    asset.meta(),
-                    rung,
-                    from,
-                    &candidates,
-                    gpu_cache,
-                    pending,
-                );
-                if let Some(admitted) = admitted_pass {
-                    submit_pass_job(PassJobSpec {
-                        admitted,
-                        wanted_shared: asset.stream().wanted_shared(),
-                        source: Arc::clone(asset.source()),
-                        meta: asset.meta().clone(),
-                        fingerprint_hex: asset.fingerprint_hex().to_owned(),
-                        nodata_override: asset.nodata_override(),
-                        runtime: Arc::clone(runtime),
-                    });
+        }
+
+        // Submit pointwise tiles round-robin 1 tile per asset across scenes,
+        // bands, and SCL at this ladder depth.
+        loop {
+            let mut progressed = false;
+            for (asset_idx, queue) in &mut rr_queues {
+                let Some(tile) = queue.pop_front() else {
+                    continue;
+                };
+                progressed = true;
+                let asset = items[*asset_idx].asset;
+                let is_remote = asset.source().is_remote();
+                let saturated = if is_remote {
+                    *remote_saturated
+                } else {
+                    *local_saturated
+                };
+                if saturated {
+                    let _ = runtime.cancel_pointwise_in_flight(&tile.key, tile.job_id);
+                    blocked[*asset_idx] = true;
+                    continue;
                 }
-                if pass_active {
-                    break;
+                if !submit_pointwise(asset, tile, runtime) {
+                    if is_remote {
+                        *remote_saturated = true;
+                    } else {
+                        *local_saturated = true;
+                    }
+                    blocked[*asset_idx] = true;
                 }
+            }
+            if !progressed {
+                break;
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "jobs_tests.rs"]
+mod tests;

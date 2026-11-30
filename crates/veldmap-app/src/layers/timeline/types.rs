@@ -62,7 +62,7 @@ pub(crate) enum TimelineEpochSourceSpec {
 }
 
 impl TimelineEpochSourceSpec {
-    pub(super) fn is_remote(&self) -> bool {
+    pub(in crate::layers) fn is_remote(&self) -> bool {
         match self {
             Self::LocalSingle { .. } => false,
             Self::RemoteSingle { .. } => true,

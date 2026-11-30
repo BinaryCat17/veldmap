@@ -6,13 +6,14 @@ use eframe::egui;
 
 use crate::analytics::AnalyticsMode;
 use crate::format;
-use crate::layers::{DemMosaicOpenRequest, LayerId, OverlayEdit};
+use crate::layers::{DemMosaicOpenRequest, LayerId, OverlayEdit, TimelineEdit};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
 use crate::ui::analytics::AnalyticsUiAction;
 use crate::ui::basemap::BasemapUiAction;
+use crate::ui::clock_bar::ClockBarAction;
 use crate::ui::crs_picker::CrsPickerAction;
 use crate::ui::hud::SwipeHudAction;
 use crate::ui::layers::{EditPersist, LayerUiAction};
@@ -64,7 +65,18 @@ impl VeldmapApp {
                 }
                 LayerUiAction::EditRaster { id, edit, persist } => {
                     let exists = self.scene.overlays().has_layer(id);
+                    let is_timeline_scrub = matches!(
+                        edit,
+                        OverlayEdit::Timeline(
+                            TimelineEdit::SetActiveEpoch(_) | TimelineEdit::StepEpoch(_)
+                        )
+                    );
                     let changed = self.scene.edit_overlay(id, edit);
+                    if changed && is_timeline_scrub && self.scene.sync_clock_from_timeline(id) {
+                        let iso = self.scene.scene_clock().active_date_iso();
+                        let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
+                        self.panels.settings.set_draft_gibs_date(iso);
+                    }
                     needs_repaint |= changed;
                     if exists {
                         session_dirty |= match persist {
@@ -590,6 +602,54 @@ impl VeldmapApp {
                 }
                 ToolbarAction::Basemap(basemap_action) => {
                     needs_repaint |= self.apply_basemap_action(basemap_action);
+                }
+            }
+        }
+        needs_repaint
+    }
+
+    pub(super) fn apply_clock_bar_actions(&mut self, actions: Vec<ClockBarAction>) -> bool {
+        let mut needs_repaint = false;
+        for action in actions {
+            match action {
+                ClockBarAction::SetDate(date) => {
+                    if self.scene.set_scene_clock_date(date) {
+                        let iso = self.scene.scene_clock().active_date_iso();
+                        let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
+                        self.panels.settings.set_draft_gibs_date(iso);
+                        needs_repaint = true;
+                    }
+                }
+                ClockBarAction::StepDays(delta) => {
+                    let next = self.scene.scene_clock().active_date().add_days(delta);
+                    if self.scene.set_scene_clock_date(next) {
+                        let iso = self.scene.scene_clock().active_date_iso();
+                        let _ = self.storage.mutate_settings(|s| s.gibs_date = iso.clone());
+                        self.panels.settings.set_draft_gibs_date(iso);
+                        needs_repaint = true;
+                    }
+                }
+                ClockBarAction::SetMode(mode) => {
+                    needs_repaint |= self.scene.set_scene_clock_mode(mode);
+                }
+                ClockBarAction::SetAutoStreamPaused(paused) => {
+                    match self.scene.set_scene_clock_paused(paused) {
+                        Ok(changed) => {
+                            if changed {
+                                self.set_status_notice(if paused {
+                                    "Live streaming paused (Metered; serving warm caches)."
+                                        .to_owned()
+                                } else {
+                                    "Live streaming resumed.".to_owned()
+                                });
+                                needs_repaint = true;
+                            }
+                        }
+                        Err(err) => {
+                            self.set_status_notice(err);
+                            needs_repaint = true;
+                        }
+                    }
                 }
             }
         }

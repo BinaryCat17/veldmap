@@ -226,6 +226,7 @@ pub struct NetContext {
     range_pool: Arc<RangeBlockPool>,
     prefetch_budget: Arc<PrefetchBudget>,
     next_instance_id: AtomicU64,
+    received_bytes: Arc<AtomicU64>,
 }
 
 impl NetContext {
@@ -273,6 +274,7 @@ impl NetContext {
             range_pool: Arc::new(RangeBlockPool::new(config.range_block_pool_bytes)),
             prefetch_budget: Arc::new(PrefetchBudget::new(config.remote_prefetch_bytes)),
             next_instance_id: AtomicU64::new(1),
+            received_bytes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -363,6 +365,23 @@ impl NetContext {
     /// across this [`NetContext`] (`>= RANGE_BLOCK_SIZE`).
     pub fn prefetch_budget_cap_bytes(&self) -> usize {
         self.prefetch_budget.cap_bytes()
+    }
+
+    /// Total HTTP response body bytes received across all pipelines, range
+    /// readers, and STAC/catalog requests on this [`NetContext`] during the
+    /// current session.
+    pub fn received_bytes(&self) -> u64 {
+        self.received_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Reset the session received-bytes counter to `0`.
+    pub fn reset_received_bytes(&self) {
+        self.received_bytes.store(0, Ordering::Relaxed);
+    }
+
+    /// Clone the shared atomic received-bytes counter for internal workers.
+    pub(crate) fn received_bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.received_bytes)
     }
 
     /// Allocate a process-unique instance ID for isolating weak/missing-ETag

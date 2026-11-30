@@ -6,7 +6,7 @@ use super::super::LayerId;
 use super::super::runtime::OverlayRuntime;
 use super::super::timeline::{PendingEpochLoad, TimelineEpochSourceSpec};
 use super::band_set::{BandSetOpenSpec, validate_band_set_inputs};
-use super::single::spawn_local_band_open;
+use super::single::{OpenSlotError, spawn_local_band_open};
 use super::{
     RemoteOpenResult, RemoteOpenTracker, TimelineEpochOpenPayload, TimelineEpochOpenedData,
 };
@@ -29,7 +29,7 @@ impl RemoteOpenTracker {
         } = load;
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);
-        let send_epoch = move |outcome: Result<TimelineEpochOpenedData, String>| {
+        let send_epoch = move |outcome: Result<TimelineEpochOpenedData, OpenSlotError>| {
             let _ = tx.send(RemoteOpenResult::TimelineEpoch(TimelineEpochOpenPayload {
                 epoch: workspace_epoch,
                 layer_id,

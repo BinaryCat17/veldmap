@@ -303,7 +303,14 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
         }
     };
 
-    let fetch_res = download_capped(&ctx.client, &url, ctx.max_tile_bytes, &cancel).await;
+    let fetch_res = download_capped(
+        &ctx.client,
+        &url,
+        ctx.max_tile_bytes,
+        &cancel,
+        Some(ctx.received_bytes.as_ref()),
+    )
+    .await;
 
     // Release the per-host HTTP permit BEFORE submitting CPU decode / disk put.
     drop(permit_guard);

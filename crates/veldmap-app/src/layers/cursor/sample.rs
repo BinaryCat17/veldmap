@@ -22,7 +22,7 @@ use crate::colormap::{CategoricalPaletteId, sentinel2_scl_class_name};
 use super::super::RemoteCogSourceSpec;
 use super::super::asset::RasterAsset;
 use super::super::band_math::{
-    BandChannelSample, BandMathLayerData, BandMathReadout, is_scl_class_masked,
+    BandChannelSample, BandMathReadout, BandMathStyle, is_scl_class_masked,
     scl_cpu_maskable_nodata_class,
 };
 use super::super::eval::{
@@ -31,7 +31,7 @@ use super::super::eval::{
 };
 use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
-use super::super::timeline::TimelineEpochContent;
+use super::super::scene_content::SceneContent;
 use super::resolve::{
     ProbeTarget, ResolvedProbe, ResolvedProbeTarget, asset_pixel_at, content_is_remote,
 };
@@ -140,12 +140,12 @@ pub(super) enum LayerProbeJob {
 }
 
 fn make_bm_inputs(
-    bm: &BandMathLayerData,
+    bands: &[RasterAsset],
+    scl: Option<&RasterAsset>,
     target: ProbeTarget,
     capture_remote_refresh: bool,
 ) -> (Vec<ProbeBandInput>, Option<ProbeBandInput>) {
-    let bands = bm
-        .bands
+    let band_inputs = bands
         .iter()
         .map(|a| {
             ProbeBandInput::from_asset(
@@ -156,7 +156,7 @@ fn make_bm_inputs(
             )
         })
         .collect();
-    let scl = bm.scl.as_ref().map(|a| {
+    let scl_input = scl.map(|a| {
         ProbeBandInput::from_asset(
             a,
             asset_pixel_at(a, target.lat_deg, target.lon_deg),
@@ -164,16 +164,17 @@ fn make_bm_inputs(
             capture_remote_refresh,
         )
     });
-    (bands, scl)
+    (band_inputs, scl_input)
 }
 
 fn make_diff_epoch(
-    content: &TimelineEpochContent,
+    content: &SceneContent,
+    style: Option<&BandMathStyle>,
     target: ProbeTarget,
     capture_remote_refresh: bool,
 ) -> DiffEpochProbeSpec {
     match content {
-        TimelineEpochContent::Single { asset, .. } => DiffEpochProbeSpec {
+        SceneContent::Single(asset) => DiffEpochProbeSpec {
             formula: None,
             scl_mask_enabled: false,
             scl_mask_bits: 0,
@@ -185,14 +186,15 @@ fn make_diff_epoch(
             )],
             scl: None,
         },
-        TimelineEpochContent::BandMath(bm) => {
-            let (bands, scl) = make_bm_inputs(bm, target, capture_remote_refresh);
+        SceneContent::BandSet { bands, scl } => {
+            let (band_inputs, scl_input) =
+                make_bm_inputs(bands, scl.as_deref(), target, capture_remote_refresh);
             DiffEpochProbeSpec {
-                formula: Some(bm.style.formula()),
-                scl_mask_enabled: bm.style.scl_mask_enabled(),
-                scl_mask_bits: bm.style.scl_mask_bits(),
-                bands,
-                scl,
+                formula: style.map(BandMathStyle::formula),
+                scl_mask_enabled: style.is_some_and(BandMathStyle::scl_mask_enabled),
+                scl_mask_bits: style.map_or(0, BandMathStyle::scl_mask_bits),
+                bands: band_inputs,
+                scl: scl_input,
             }
         }
     }
@@ -238,17 +240,21 @@ pub(super) fn build_layer_probe_job(
                 )
             }
         }
-        ResolvedProbeTarget::BandMath(bm) => {
-            let any_remote = bm.assets().any(|a| a.source().is_remote());
-            let (bands, scl) = make_bm_inputs(bm, resolved.target, capture_remote_refresh);
+        ResolvedProbeTarget::BandMath { bands, scl, style } => {
+            let any_remote = bands
+                .iter()
+                .chain(scl.iter().copied())
+                .any(|a| a.source().is_remote());
+            let (band_inputs, scl_input) =
+                make_bm_inputs(bands, *scl, resolved.target, capture_remote_refresh);
             (
                 LayerProbeJob::BandMath {
-                    formula: bm.style.formula(),
-                    formula_label: bm.style.recipe_label().to_owned(),
-                    scl_mask_enabled: bm.style.scl_mask_enabled(),
-                    scl_mask_bits: bm.style.scl_mask_bits(),
-                    bands,
-                    scl,
+                    formula: style.formula(),
+                    formula_label: style.recipe_label().to_owned(),
+                    scl_mask_enabled: style.scl_mask_enabled(),
+                    scl_mask_bits: style.scl_mask_bits(),
+                    bands: band_inputs,
+                    scl: scl_input,
                 },
                 any_remote,
             )
@@ -258,12 +264,15 @@ pub(super) fn build_layer_probe_job(
             label_b,
             content_a,
             content_b,
+            band_math_style,
             ..
         } => {
             let any_remote = content_is_remote(content_a) || content_is_remote(content_b);
-            let formula_label = match content_b {
-                TimelineEpochContent::BandMath(bm) => format!("Δ{}", bm.style.recipe_label()),
-                TimelineEpochContent::Single { .. } => "Δ".to_owned(),
+            let formula_label = match (content_b, band_math_style) {
+                (SceneContent::BandSet { .. }, Some(style)) => {
+                    format!("Δ{}", style.recipe_label())
+                }
+                _ => "Δ".to_owned(),
             };
             (
                 LayerProbeJob::TemporalDiff {
@@ -272,11 +281,13 @@ pub(super) fn build_layer_probe_job(
                     label_b: (*label_b).to_owned(),
                     epoch_a: Box::new(make_diff_epoch(
                         content_a,
+                        *band_math_style,
                         resolved.target,
                         capture_remote_refresh,
                     )),
                     epoch_b: Box::new(make_diff_epoch(
                         content_b,
+                        *band_math_style,
                         resolved.target,
                         capture_remote_refresh,
                     )),
@@ -839,7 +850,7 @@ pub(super) fn build_probe_job(
     let (ref_asset, queued_bytes) = match &resolved.kind {
         ResolvedProbeTarget::Single { asset, .. }
         | ResolvedProbeTarget::DemMosaicOpen { asset, .. } => (*asset, 4096),
-        ResolvedProbeTarget::BandMath(bm) => (bm.reference_asset(), 8192),
+        ResolvedProbeTarget::BandMath { bands, .. } => (&bands[0], 8192),
         ResolvedProbeTarget::TemporalDiff { content_b, .. } => {
             (content_b.reference_asset(), 12_288)
         }

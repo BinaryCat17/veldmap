@@ -37,8 +37,8 @@ use self::band_set::{
 };
 pub(super) use self::dem_mosaic::{DemMosaicGeocellOpenPayload, DemMosaicGeocellOutcome};
 pub(super) use self::single::{
-    RemoteAssetMetaInput, RemoteOpenError, RemoteRefreshContext, build_remote_asset_meta,
-    fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
+    OpenSlotError, RemoteAssetMetaInput, RemoteOpenError, RemoteRefreshContext,
+    build_remote_asset_meta, fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
 };
 use self::single::{RemoteAssetOpenSpec, spawn_local_band_open, spawn_remote_asset_open};
 
@@ -115,7 +115,7 @@ pub(super) struct TimelineEpochOpenPayload {
     pub(super) layer_id: LayerId,
     pub(super) epoch_idx: usize,
     pub(super) open_seq: u64,
-    pub(super) outcome: Result<TimelineEpochOpenedData, String>,
+    pub(super) outcome: Result<TimelineEpochOpenedData, OpenSlotError>,
 }
 
 /// Completed outcome of a background remote COG, Band Math, Timeline epoch, or
@@ -171,7 +171,7 @@ impl RemoteOpenTracker {
     where
         F: FnOnce(
                 RemoteAssetMeta,
-                Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String>,
+                Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), OpenSlotError>,
             ) + Send
             + 'static,
     {
@@ -265,7 +265,7 @@ impl RemoteOpenTracker {
                     options,
                     fly_to,
                     restore_id,
-                    outcome,
+                    outcome: outcome.map_err(OpenSlotError::into_message),
                 }));
                 (wakeup)();
             },
@@ -278,7 +278,7 @@ impl RemoteOpenTracker {
         workspace_epoch: u64,
         asset: ValidatedBandAsset,
         cancel: CancelToken,
-        on_done: impl FnOnce(Result<OpenedBandAsset, String>) + Send + 'static,
+        on_done: impl FnOnce(Result<OpenedBandAsset, OpenSlotError>) + Send + 'static,
     ) {
         let open_id = self.alloc_open_id();
         match asset {
@@ -308,7 +308,7 @@ impl RemoteOpenTracker {
                                 frame,
                                 band_index,
                             })
-                            .map_err(|err| format!("{label}: {err}"));
+                            .map_err(|err| err.with_prefix(&label));
                         on_done(mapped);
                     },
                 );
@@ -348,7 +348,7 @@ impl RemoteOpenTracker {
                                 frame,
                                 band_index,
                             })
-                            .map_err(|err| format!("{label}: {err}"));
+                            .map_err(|err| err.with_prefix(&label));
                         on_done(mapped);
                     },
                 );

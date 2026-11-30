@@ -20,7 +20,40 @@ use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
 use super::super::{CrsOverride, RemoteCogSourceSpec, StacItemRefreshPolicy};
 
-type OpenCallback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
+/// Typed error returned by asynchronous single-asset and band-set opens,
+/// keeping retryable queue-full `Busy` and `Offline` rejections distinct from
+/// sticky terminal errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::layers) enum OpenSlotError {
+    /// Worker pool (`veldmap-remote-io` or `fast_pool`) rejected the job on
+    /// queue saturation (`SubmitError::Full`); caller should defer and retry
+    /// after `OverlayRuntime`'s submit backoff window.
+    Busy,
+    /// Aborted because Offline Mode is active.
+    Offline,
+    /// Terminal or non-backoff failure message.
+    Failed(String),
+}
+
+impl OpenSlotError {
+    pub(super) fn with_prefix(self, prefix: &str) -> Self {
+        match self {
+            Self::Busy => Self::Busy,
+            Self::Offline => Self::Offline,
+            Self::Failed(msg) => Self::Failed(format!("{prefix}: {msg}")),
+        }
+    }
+
+    pub(in crate::layers) fn into_message(self) -> String {
+        match self {
+            Self::Busy => "remote I/O pool is busy; retry shortly".to_owned(),
+            Self::Offline => "Offline Mode is enabled".to_owned(),
+            Self::Failed(msg) => msg,
+        }
+    }
+}
+
+type OpenCallback<T> = Box<dyn FnOnce(Result<T, OpenSlotError>) + Send>;
 
 /// RAII drop guard guaranteeing every spawned remote COG or local band-math /
 /// timeline asset open settles its callback even if the async task panics or
@@ -35,7 +68,7 @@ pub(super) struct OpenCallbackGuard<T> {
 impl<T: Send + 'static> OpenCallbackGuard<T> {
     pub(super) fn new<F>(on_done: F, cancel: &CancelToken, interrupted_msg: &'static str) -> Self
     where
-        F: FnOnce(Result<T, String>) + Send + 'static,
+        F: FnOnce(Result<T, OpenSlotError>) + Send + 'static,
     {
         Self {
             done: Arc::new(Mutex::new(Some(Box::new(on_done)))),
@@ -44,7 +77,7 @@ impl<T: Send + 'static> OpenCallbackGuard<T> {
         }
     }
 
-    pub(super) fn resolve(self, res: Result<T, String>) {
+    pub(super) fn resolve(self, res: Result<T, OpenSlotError>) {
         let cb = lock_unpoisoned(&self.done).take();
         if !self.cancel.is_cancelled()
             && let Some(cb) = cb
@@ -58,10 +91,10 @@ impl<T: Send + 'static> OpenCallbackGuard<T> {
         rt: &OverlayRuntime,
         pool: &DecodePoolHandle,
         open_id: u64,
-        busy_msg: &'static str,
+        closed_msg: &'static str,
         work: W,
     ) where
-        W: FnOnce() -> Result<T, String> + Send + 'static,
+        W: FnOnce() -> Result<T, OpenSlotError> + Send + 'static,
     {
         let done = Arc::clone(&self.done);
         let cancel = self.cancel.clone();
@@ -74,12 +107,17 @@ impl<T: Send + 'static> OpenCallbackGuard<T> {
                 self.resolve(work());
             }),
         };
-        let _ = rt.try_submit_guarded(pool, job, false, move || {
+        let _ = rt.try_submit_guarded_with_reason(pool, job, true, move |is_full| {
             let cb = lock_unpoisoned(&done).take();
             if !reject_cancel.is_cancelled()
                 && let Some(cb) = cb
             {
-                cb(Err(busy_msg.to_owned()));
+                let err = if is_full {
+                    OpenSlotError::Busy
+                } else {
+                    OpenSlotError::Failed(closed_msg.to_owned())
+                };
+                cb(Err(err));
             }
         });
     }
@@ -91,7 +129,7 @@ impl<T> Drop for OpenCallbackGuard<T> {
         if !self.cancel.is_cancelled()
             && let Some(cb) = cb
         {
-            cb(Err(self.interrupted_msg.to_owned()));
+            cb(Err(OpenSlotError::Failed(self.interrupted_msg.to_owned())));
         }
     }
 }
@@ -305,6 +343,9 @@ pub(in crate::layers) async fn fetch_refreshed_prefetcher(
     {
         Ok(item) => item,
         Err(refresh_err) => {
+            if matches!(*refresh_err, veldmap_net::StacError::Offline) {
+                return Err(RemoteOpenError::Range(RangeOpenError::Offline));
+            }
             if refresh_err.is_cancelled() || cancel.is_cancelled() {
                 return Err(RemoteOpenError::Range(RangeOpenError::Cancelled));
             }
@@ -378,7 +419,9 @@ pub(in crate::layers) async fn open_prefetcher_with_optional_refresh(
 /// invoking `on_done` exactly once (unless `cancel` is already triggered).
 pub(super) fn spawn_remote_asset_open<F>(spec: RemoteAssetOpenSpec, on_done: F)
 where
-    F: FnOnce(Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String>) + Send + 'static,
+    F: FnOnce(Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), OpenSlotError>)
+        + Send
+        + 'static,
 {
     let RemoteAssetOpenSpec {
         net,
@@ -404,8 +447,12 @@ where
         {
             Ok(src) => src,
             Err(err) if err.is_cancelled() => return,
+            Err(RemoteOpenError::Range(RangeOpenError::Offline)) => {
+                guard.resolve(Err(OpenSlotError::Offline));
+                return;
+            }
             Err(err) => {
-                guard.resolve(Err(err.to_string()));
+                guard.resolve(Err(OpenSlotError::Failed(err.to_string())));
                 return;
             }
         };
@@ -419,11 +466,11 @@ where
             &rt,
             &rt.remote_pool,
             open_id,
-            "remote I/O pool is busy or shutting down",
+            "remote I/O pool is shutting down",
             move || {
                 open_remote_cog_source(&prefetcher, &external_bands, &job_rt.budget, &job_cancel)
                     .map(|(source, frame)| (prefetcher, source, frame))
-                    .map_err(|e| e.message)
+                    .map_err(|e| OpenSlotError::Failed(e.message))
             },
         );
     });
@@ -440,7 +487,7 @@ pub(super) fn spawn_local_band_open<F>(
     cancel: CancelToken,
     on_done: F,
 ) where
-    F: FnOnce(Result<(Arc<dyn RasterSource>, Frame), String>) + Send + 'static,
+    F: FnOnce(Result<(Arc<dyn RasterSource>, Frame), OpenSlotError>) + Send + 'static,
 {
     let guard = OpenCallbackGuard::new(
         on_done,
@@ -453,7 +500,7 @@ pub(super) fn spawn_local_band_open<F>(
         &rt,
         rt.pool_for_source(false),
         open_id,
-        "fast decode pool is busy or shutting down",
+        "fast decode pool is shutting down",
         move || {
             open_local_raster(
                 &path,
@@ -463,7 +510,7 @@ pub(super) fn spawn_local_band_open<F>(
                 crs_override.as_ref(),
                 &job_cancel,
             )
-            .map_err(|e| e.message)
+            .map_err(|e| OpenSlotError::Failed(e.message))
         },
     );
 }

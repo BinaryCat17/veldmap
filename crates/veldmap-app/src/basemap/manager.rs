@@ -422,6 +422,25 @@ impl BasemapManager {
         }
     }
 
+    /// Synchronize the active `NASA GIBS VIIRS` date with global `SceneClock`,
+    /// returning explicit eviction intent when the active live source changes.
+    /// No-op when another basemap preset is active.
+    pub(crate) fn sync_gibs_date(&mut self, date: &str) -> BasemapSyncOutcome {
+        if self.active_basemap != BasemapSelection::NasaGibsViirs {
+            return BasemapSyncOutcome {
+                changed: false,
+                evict_source: None,
+                evict_polar_revs: false,
+            };
+        }
+        let default_custom = crate::storage::settings::CustomXyzSettings::default();
+        self.sync_settings(BasemapConfigView {
+            active_basemap: BasemapSelection::NasaGibsViirs,
+            gibs_date: date,
+            custom_xyz: &default_custom,
+        })
+    }
+
     /// Synchronize active basemap providers with updated [`BasemapConfigView`],
     /// returning explicit eviction intent so the caller (`SceneState`) owns
     /// GPU cache and upload queue purging.

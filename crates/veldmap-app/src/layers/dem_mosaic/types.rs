@@ -137,6 +137,9 @@ pub(in crate::layers) enum DemMosaicGeocellComplete {
     /// Aborted because Offline Mode is active; leave geocell unloaded without
     /// poisoning `failed_geocells`.
     Offline,
+    /// Remote I/O worker pool was momentarily saturated; leave geocell unloaded
+    /// without poisoning `failed_geocells` and retry after submit backoff.
+    Busy,
     Failed(String),
 }
 

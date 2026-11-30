@@ -138,6 +138,10 @@ impl OverlayManager {
             return;
         }
 
+        let is_deferred = matches!(
+            outcome,
+            DemMosaicGeocellOutcome::Busy | DemMosaicGeocellOutcome::Offline
+        );
         let complete = match outcome {
             DemMosaicGeocellOutcome::Opened(opened) => {
                 let relaid = alloc_seq(&mut self.next_relaid);
@@ -170,6 +174,7 @@ impl OverlayManager {
             }
             DemMosaicGeocellOutcome::NotFound => DemMosaicGeocellComplete::NotFound,
             DemMosaicGeocellOutcome::Offline => DemMosaicGeocellComplete::Offline,
+            DemMosaicGeocellOutcome::Busy => DemMosaicGeocellComplete::Busy,
             DemMosaicGeocellOutcome::Failed(err) => DemMosaicGeocellComplete::Failed(err),
         };
 
@@ -187,9 +192,11 @@ impl OverlayManager {
         for sk in completed.evicted_streams {
             self.cancel_stream_if_unused(sk);
         }
-        mutation.changed = true;
-        mutation.topology_changed = true;
-        self.sync_dem_mosaic_geocells(layer_id);
-        self.runtime.request_reschedule();
+        if !is_deferred {
+            mutation.changed = true;
+            mutation.topology_changed = true;
+            self.sync_dem_mosaic_geocells(layer_id);
+            self.runtime.request_reschedule();
+        }
     }
 }

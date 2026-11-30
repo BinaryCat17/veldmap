@@ -1,6 +1,7 @@
 //! Asynchronous STAC `/search` HTTP client sharing [`NetContext`].
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -205,6 +206,7 @@ pub struct StacClient {
     api_auth_client: reqwest::Client,
     host_limiters: Arc<HostLimiters>,
     network_gate: Arc<NetworkGate>,
+    received_bytes: Arc<AtomicU64>,
 }
 
 impl StacClient {
@@ -214,6 +216,7 @@ impl StacClient {
             api_auth_client: net.api_auth_client().clone(),
             host_limiters: net.host_limiters(),
             network_gate: net.network_gate(),
+            received_bytes: net.received_bytes_counter(),
         }
     }
 
@@ -258,12 +261,22 @@ impl StacClient {
             let code = status.as_u16();
             if !status.is_success() {
                 let detail =
-                    read_error_detail(&mut resp, status, cancel, |msg| prepared.redact(msg))
-                        .await?;
+                    read_error_detail(&mut resp, status, cancel, &self.received_bytes, |msg| {
+                        prepared.redact(msg)
+                    })
+                    .await?;
                 return Err(StacError::HttpStatus { code, detail });
             }
 
-            match read_body_capped(&mut resp, MAX_STAC_RESPONSE_BYTES, 16 * 1024, cancel).await {
+            match read_body_capped(
+                &mut resp,
+                MAX_STAC_RESPONSE_BYTES,
+                16 * 1024,
+                cancel,
+                Some(&self.received_bytes),
+            )
+            .await
+            {
                 Ok(bytes) => Ok((bytes, final_url)),
                 Err(BodyReadError::Cancelled) => Err(StacError::Cancelled),
                 Err(BodyReadError::TooLarge) => Err(StacError::ResponseTooLarge {
@@ -371,6 +384,7 @@ async fn read_error_detail(
     resp: &mut reqwest::Response,
     status: reqwest::StatusCode,
     cancel: &CancelToken,
+    received_bytes: &AtomicU64,
     redact_msg: impl Fn(&str) -> String,
 ) -> Result<String, StacError> {
     let reason = status
@@ -382,6 +396,7 @@ async fn read_error_detail(
         MAX_STAC_ERROR_SNIPPET_BYTES,
         MAX_STAC_ERROR_SNIPPET_BYTES,
         cancel,
+        Some(received_bytes),
     )
     .await
     {

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use thiserror::Error;
+use veldmap_core::clock::UtcDate;
 use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::Wakeup;
 use veldmap_storage::detect_memory_budget;
@@ -42,6 +43,7 @@ use crate::storage::session::{
 };
 use crate::storage::settings::AppSettings;
 use crate::ui::analytics::AnalyticsPanelState;
+use crate::ui::clock_bar::{self, ClockBarInputs};
 use crate::ui::crs_picker::CrsPickerState;
 use crate::ui::export_geotiff::ExportGeoTiffModalState;
 use crate::ui::hud;
@@ -175,6 +177,7 @@ pub struct VeldmapApp {
     geotiff_preview_cache: Option<(GeoTiffPreviewKey, Result<GeoTiffExportPreview, String>)>,
     context_menu_geo: Option<(f64, f64)>,
     status_notice: StatusNotice,
+    clock_anchor_date: UtcDate,
 }
 
 impl Drop for VeldmapApp {
@@ -377,6 +380,7 @@ impl VeldmapApp {
             .last_camera
             .map_or_else(Camera::default, SavedCameraPose::to_camera);
 
+        let clock_anchor_date = scene.scene_clock().active_date();
         let mut app = Self {
             adapter_label,
             device,
@@ -395,6 +399,7 @@ impl VeldmapApp {
             geotiff_preview_cache: None,
             context_menu_geo: None,
             status_notice: StatusNotice::default(),
+            clock_anchor_date,
         };
 
         if startup_files.iter().any(|p| is_project_path(p)) {
@@ -569,6 +574,28 @@ impl eframe::App for VeldmapApp {
                 status_notice: status_notice.as_deref(),
             },
         );
+
+        let clock = self.scene.scene_clock();
+        let active_date = clock.active_date();
+        let date_range = match self.scene.overlays().timeline_date_bounds() {
+            Some((lo, hi)) => (lo.min(active_date), hi.max(active_date)),
+            None => {
+                let lo = self.clock_anchor_date.add_days(-365).min(active_date);
+                let hi = self.clock_anchor_date.max(active_date);
+                (lo, hi)
+            }
+        };
+        let clock_actions = clock_bar::show_clock_bar(
+            ui,
+            ClockBarInputs {
+                clock,
+                date_range,
+                received_bytes: self.scene.received_bytes(),
+                offline_mode: self.scene.is_offline(),
+                offline_locked: self.scene.is_offline_locked(),
+            },
+        );
+        needs_repaint |= self.apply_clock_bar_actions(clock_actions);
 
         needs_repaint |= self.show_workbench_if_open(&ctx, ui, frame);
         needs_repaint |= self.show_analytics_if_open(ui, frame);

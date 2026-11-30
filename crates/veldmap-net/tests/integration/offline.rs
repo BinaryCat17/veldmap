@@ -390,3 +390,109 @@ fn http_range_source_classifies_rapid_offline_online_toggle_as_offline_and_recov
 
     net.shutdown();
 }
+
+#[test]
+fn net_context_received_bytes_accumulates_across_tiles_range_and_stac() {
+    let tile_body: Arc<Vec<u8>> = Arc::new(vec![0xAB; 256]);
+    let cog_body: Arc<Vec<u8>> = Arc::new(vec![0xCD; 4096]);
+    let stac_body: Arc<Vec<u8>> =
+        Arc::new(br#"{"type":"FeatureCollection","features":[],"links":[]}"#.to_vec());
+
+    let tile_srv = Arc::clone(&tile_body);
+    let cog_srv = Arc::clone(&cog_body);
+    let stac_srv = Arc::clone(&stac_body);
+    let server = MockHttpServer::start(move |req, mut stream, _stop| {
+        let tile = Arc::clone(&tile_srv);
+        let cog = Arc::clone(&cog_srv);
+        let stac = Arc::clone(&stac_srv);
+        async move {
+            if req.path_and_query.starts_with("/tiles/") {
+                write_http_response(&mut stream, 200, "OK", "", &tile).await;
+            } else if req.path_and_query.starts_with("/cog.tif") {
+                let resp = serve_byte_range(&cog, req.header("range"), Some("\"rb-v1\""));
+                write_mock_response(&mut stream, &resp).await;
+            } else if req.path_and_query.starts_with("/search") {
+                write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "Content-Type: application/json\r\n",
+                    &stac,
+                )
+                .await;
+            } else {
+                write_http_response(&mut stream, 404, "Not Found", "", &[]).await;
+            }
+        }
+    });
+
+    let base = format!("http://{}", server.addr());
+    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net context"));
+    assert_eq!(net.received_bytes(), 0);
+
+    // 1. LiveTilePipeline fetch
+    let decoder = Arc::new(RecordingDecoder::default());
+    let wakeup: Wakeup = Arc::new(|| {});
+    let spec = LiveBasemapSpec::custom(CustomBasemapConfig {
+        name: "BytesTest",
+        url_template: &format!("{base}/tiles/{{z}}/{{x}}/{{y}}.bin"),
+        api_key: "",
+        tms_flip_y: false,
+        max_level: 4,
+        attribution: "Test",
+    })
+    .expect("spec");
+    let tile_key = spec.tile_key(QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 1,
+        x: 0,
+        y: 0,
+    });
+    let pipeline = LiveTilePipeline::spawn_with_context(
+        Arc::clone(&net),
+        FetcherConfig::default(),
+        None,
+        Arc::clone(&decoder) as _,
+        wakeup,
+    );
+    pipeline.set_active_spec(Some(spec));
+    pipeline.reconcile_wanted(&HashSet::from([tile_key]), |_| false);
+    assert!(wait_until(Duration::from_secs(2), || {
+        decoder.decoded_keys().contains(&tile_key)
+    }));
+    let after_tile = net.received_bytes();
+    assert_eq!(after_tile, tile_body.len() as u64);
+
+    // 2. HttpRangeSource open probe
+    let cancel = CancelToken::new();
+    let _src = HttpRangeSource::open(
+        Arc::clone(&net),
+        &format!("{base}/cog.tif"),
+        HttpRangeConfig::default(),
+        &cancel,
+    )
+    .expect("open cog");
+    let after_cog = net.received_bytes();
+    assert_eq!(after_cog, after_tile + cog_body.len() as u64);
+
+    // 3. StacClient search
+    let stac = StacClient::new(Arc::clone(&net));
+    let catalog = StacCatalogConfig {
+        endpoint: base,
+        collection: "sentinel-2-l2a".to_owned(),
+        auth: veldmap_net::StacAuth::None,
+    };
+    let _res = net
+        .handle()
+        .block_on(stac.search_async(&catalog, &StacSearchQuery::default(), &cancel))
+        .expect("stac search");
+    let after_stac = net.received_bytes();
+    assert_eq!(after_stac, after_cog + stac_body.len() as u64);
+
+    // 4. Reset works cleanly.
+    net.reset_received_bytes();
+    assert_eq!(net.received_bytes(), 0);
+
+    pipeline.shutdown();
+    net.shutdown();
+}

@@ -13,19 +13,21 @@ use crate::clamp_opacity;
 use super::super::CrsOverride;
 use super::super::asset::RasterAsset;
 use super::super::manager::{BandMathEdit, DemMosaicEdit, SingleRasterEdit};
+use super::super::scene_content::SceneContent;
 use super::super::style::{LayerStyle, ScientificStyle};
-use super::super::timeline::TimelineEpochContent;
 use super::{LayerKind, OverlayLayer};
 
 impl OverlayLayer {
     /// Return the active single-raster [`RasterAsset`] that should receive
     /// background band statistics (`SingleRaster` or active ready `Single`
-    /// epoch of a `Timeline`).
+    /// epoch of a `Timeline`). Multi-scene mosaics (`DemMosaic`, upcoming
+    /// `DynamicSceneMosaic`) are explicitly excluded so mosaic child scenes
+    /// never trigger automatic `BandStats` scans.
     pub(in crate::layers) fn stats_target_asset(&self) -> Option<&RasterAsset> {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => Some(asset),
             LayerKind::Timeline(tl) => match tl.active_ready_content() {
-                Some(TimelineEpochContent::Single { asset, .. }) => Some(asset),
+                Some(SceneContent::Single(asset)) => Some(asset),
                 _ => None,
             },
             LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => None,
@@ -59,10 +61,12 @@ impl OverlayLayer {
         };
         match &self.kind {
             LayerKind::SingleRaster { asset, style, .. } => check(asset, style),
-            LayerKind::Timeline(tl) => match tl.active_ready_content() {
-                Some(TimelineEpochContent::Single { asset, style }) => check(asset, style),
+            LayerKind::Timeline(tl) => match (tl.active_ready_content(), tl.single_layer_style()) {
+                (Some(SceneContent::Single(asset)), Some(style)) => check(asset, style),
                 _ => None,
             },
+            // Multi-scene mosaic layers (`DemMosaic` and upcoming `DynamicSceneMosaic`)
+            // never run automatic `BandStats` scans on child scenes.
             LayerKind::BandMath(_) | LayerKind::DemMosaic(_) => None,
         }
     }

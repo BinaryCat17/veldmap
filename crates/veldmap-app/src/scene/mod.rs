@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use veldmap_core::budget::MemoryBudget;
+use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate};
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{SourceId, StreamKey, TileStreamSpec};
 use veldmap_net::{
@@ -98,6 +99,7 @@ pub(crate) struct SceneState {
     budget: MemoryBudget,
     offline_locked: bool,
     offline_mode: bool,
+    scene_clock: SceneClock,
     gpu_tile_cache: GpuTileCache,
     vram_budget: VramBudgetState,
     pending_uploads: PendingUploads,
@@ -203,12 +205,14 @@ impl SceneState {
                 catalog_cache_store.clone(),
             )));
 
+        let scene_clock = SceneClock::from_iso_date(basemap_config.gibs_date).unwrap_or_default();
         let vram_budget =
             VramBudgetState::new(budget.gpu_tile_cache_bytes, gpu_tile_cache_override_bytes);
         let scene = Self {
             budget: *budget,
             offline_locked,
             offline_mode,
+            scene_clock,
             gpu_tile_cache: GpuTileCache::new(vram_budget.total_budget_bytes()),
             vram_budget,
             pending_uploads,
@@ -251,32 +255,35 @@ impl SceneState {
         self.net.is_some()
     }
 
-    /// Toggle runtime Offline Mode.
-    ///
-    /// - Under [`OfflinePolicy::AirGapped`], switching online returns `Err`.
-    /// - Switching Online → Offline calls [`NetContext::set_offline`] with `true`,
-    ///   cancelling in-flight HTTP jobs while continuing to serve warm SQLite
-    ///   caches.
-    /// - Switching Offline → Online lazily constructs [`NetContext`] and calls
-    ///   `attach_net(Arc<NetContext>)` on `BasemapManager`, `OverlayManager`,
-    ///   and `StacSession` if it was deferred at startup, or flips the gate
-    ///   back online if already constructed.
-    pub(crate) fn set_offline_mode(&mut self, offline: bool) -> Result<bool, String> {
-        if self.offline_locked {
-            if offline {
-                return Ok(false);
-            }
-            return Err(
-                "Offline Mode is locked by --offline / VELDMAP_OFFLINE for this session."
-                    .to_owned(),
-            );
-        }
-        if self.offline_mode == offline {
+    /// Return the global [`SceneClock`] state (active UTC timestamp,
+    /// `SinglePass` vs `CloudFreeComposite` provenance mode, pinned A↔B
+    /// comparison state, and ephemeral `Pause / Metered` flag).
+    pub(crate) const fn scene_clock(&self) -> SceneClock {
+        self.scene_clock
+    }
+
+    /// Return cumulative HTTP response payload bytes received during this
+    /// session across all live tile, COG range, and STAC/catalog requests.
+    pub(crate) fn received_bytes(&self) -> u64 {
+        self.net.as_ref().map_or(0, |net| net.received_bytes())
+    }
+
+    /// Return `true` when outgoing network traffic is currently halted by
+    /// either persistent/air-gap Offline Mode or ephemeral `Pause / Metered`.
+    pub(crate) const fn is_network_halted(&self) -> bool {
+        self.offline_mode || self.scene_clock.auto_stream_paused()
+    }
+
+    /// Synchronize the live network gate and downstream managers whenever the
+    /// effective halted state (`offline_mode || scene_clock.auto_stream_paused()`)
+    /// changes.
+    fn apply_network_gate(&mut self, was_halted: bool) -> Result<bool, String> {
+        let now_halted = self.is_network_halted();
+        if was_halted == now_halted {
             return Ok(false);
         }
 
-        if offline {
-            self.offline_mode = true;
+        if now_halted {
             if let Some(net) = &self.net {
                 net.set_offline(true);
             }
@@ -287,7 +294,7 @@ impl SceneState {
             return Ok(true);
         }
 
-        // Switching Offline -> Online.
+        // Switching Halted -> Online.
         let mut basemap_outcome = None;
         if self.net.is_none() {
             let ctx = NetContext::new(NetConfig::from_budget(&self.budget))
@@ -306,7 +313,6 @@ impl SceneState {
             net.set_offline(false);
         }
 
-        self.offline_mode = false;
         self.basemap.set_offline_mode(false);
         self.overlays.on_offline_mode_changed(false);
 
@@ -327,6 +333,97 @@ impl SceneState {
         }
         self.reconcile_providers();
         Ok(true)
+    }
+
+    /// Toggle runtime Offline Mode.
+    ///
+    /// - Under [`OfflinePolicy::AirGapped`], switching online returns `Err`.
+    /// - Switching Online → Offline calls [`NetContext::set_offline`] with `true`,
+    ///   cancelling in-flight HTTP jobs while continuing to serve warm SQLite
+    ///   caches.
+    /// - Switching Offline → Online lazily constructs [`NetContext`] and calls
+    ///   `attach_net(Arc<NetContext>)` on `BasemapManager`, `OverlayManager`,
+    ///   and `StacSession` if it was deferred at startup, or flips the gate
+    ///   back online if already constructed (provided `Pause / Metered` is not
+    ///   also active).
+    pub(crate) fn set_offline_mode(&mut self, offline: bool) -> Result<bool, String> {
+        if self.offline_locked {
+            if offline {
+                return Ok(false);
+            }
+            return Err(
+                "Offline Mode is locked by --offline / VELDMAP_OFFLINE for this session."
+                    .to_owned(),
+            );
+        }
+        if self.offline_mode == offline {
+            return Ok(false);
+        }
+        let was_halted = self.is_network_halted();
+        self.offline_mode = offline;
+        if let Err(err) = self.apply_network_gate(was_halted) {
+            self.offline_mode = !offline;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Toggle ephemeral `Pause / Metered` streaming on [`SceneClock`] without
+    /// modifying persistent `settings.offline_mode`.
+    pub(crate) fn set_scene_clock_paused(&mut self, paused: bool) -> Result<bool, String> {
+        if self.offline_locked {
+            return Ok(false);
+        }
+        let was_halted = self.is_network_halted();
+        if !self.scene_clock.set_auto_stream_paused(paused) {
+            return Ok(false);
+        }
+        if let Err(err) = self.apply_network_gate(was_halted) {
+            self.scene_clock.set_auto_stream_paused(!paused);
+            return Err(err);
+        }
+        self.mark_dirty();
+        Ok(true)
+    }
+
+    /// Update the active [`SceneClock`] UTC date and synchronize both dated
+    /// basemaps (`NASA GIBS {time}`) and all loaded dated `Timeline` layers.
+    pub(crate) fn set_scene_clock_date(&mut self, date: UtcDate) -> bool {
+        let clock_changed = self.scene_clock.set_active_date(date);
+        let iso = self.scene_clock.active_date_iso();
+        let basemap_outcome = self.basemap.sync_gibs_date(&iso);
+        if let Some(evict) = basemap_outcome.evict_source {
+            self.purge_source_caches(evict);
+        }
+        if basemap_outcome.evict_polar_revs {
+            self.purge_stale_polar_caches();
+        }
+        let timelines_changed = self.overlays.sync_timelines_to_scene_date(date);
+        if basemap_outcome.changed || timelines_changed {
+            self.mark_topology_changed();
+        } else if clock_changed {
+            self.mark_dirty();
+        }
+        clock_changed || basemap_outcome.changed || timelines_changed
+    }
+
+    /// Update the global [`SceneClock`] temporal provenance mode (`SinglePass`
+    /// vs `CloudFreeComposite`).
+    pub(crate) fn set_scene_clock_mode(&mut self, mode: SceneTemporalMode) -> bool {
+        let changed = self.scene_clock.set_mode(mode);
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// Sync [`SceneClock`] (and dated `NASA GIBS` basemaps / sibling timelines)
+    /// to a timeline layer's newly selected active epoch date, if ISO-dated.
+    pub(crate) fn sync_clock_from_timeline(&mut self, id: LayerId) -> bool {
+        let Some(date) = self.overlays.timeline_active_date(id) else {
+            return false;
+        };
+        self.set_scene_clock_date(date)
     }
 
     fn pinned_root_streams(&self) -> Vec<StreamKey> {
@@ -885,18 +982,26 @@ impl SceneState {
             .vram_budget
             .sync_override(gpu_tile_cache_override_bytes, &mut self.gpu_tile_cache);
         let outcome = self.basemap.sync_settings(basemap_config);
+        let mut timelines_changed = false;
+        if basemap_config.active_basemap
+            == crate::storage::settings::BasemapSelection::NasaGibsViirs
+            && let Some(date) = UtcDate::parse_iso(basemap_config.gibs_date)
+            && self.scene_clock.set_active_date(date)
+        {
+            timelines_changed = self.overlays.sync_timelines_to_scene_date(date);
+        }
         if let Some(evict) = outcome.evict_source {
             self.purge_source_caches(evict);
         }
         if outcome.evict_polar_revs {
             self.purge_stale_polar_caches();
         }
-        if outcome.changed {
+        if outcome.changed || timelines_changed {
             self.mark_topology_changed();
         } else if gpu_changed {
             self.mark_dirty();
         }
-        outcome.changed || gpu_changed
+        outcome.changed || timelines_changed || gpu_changed
     }
 
     /// Retry failed/offline live tile requests and reconcile providers.

@@ -18,10 +18,9 @@ use super::asset::{RasterAsset, is_non_identity_affine};
 use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicSummary};
 use super::layer::{LayerKind, OverlayLayer};
+use super::scene_content::SceneContent;
 use super::style::{LayerBandOption, LayerStyle, StretchPreset, TrackKind, format_band_label};
-use super::timeline::{
-    TimelineCompareMode, TimelineEpoch, TimelineEpochContent, TimelineLayerData, TimelineSummary,
-};
+use super::timeline::{TimelineCompareMode, TimelineEpoch, TimelineLayerData, TimelineSummary};
 
 /// Read-only scientific track summary projected into [`LayerSummary`].
 #[derive(Clone, Debug)]
@@ -217,13 +216,13 @@ pub(super) fn build_band_math_summary(
     style: &BandMathStyle,
     width: u32,
     height: u32,
-    ready_bm: Option<&BandMathLayerData>,
+    ready_assets: Option<(&[RasterAsset], Option<&RasterAsset>)>,
     fallback_has_scl: bool,
 ) -> BandMathSummary {
-    let has_scl = ready_bm.map_or(fallback_has_scl, |bm| bm.scl.is_some());
-    let inputs = ready_bm
-        .map(|bm| {
-            bm.bands
+    let has_scl = ready_assets.map_or(fallback_has_scl, |(_, scl)| scl.is_some());
+    let inputs = ready_assets
+        .map(|(bands, _)| {
+            bands
                 .iter()
                 .enumerate()
                 .map(|(idx, a)| BandMathInputSummary {
@@ -234,8 +233,8 @@ pub(super) fn build_band_math_summary(
                 .collect()
         })
         .unwrap_or_default();
-    let scl_label = ready_bm
-        .and_then(|bm| bm.scl.as_ref().map(|a| a.label().to_owned()))
+    let scl_label = ready_assets
+        .and_then(|(_, scl)| scl.map(|a| a.label().to_owned()))
         .or_else(|| has_scl.then(|| "SCL".to_owned()));
     BandMathSummary {
         width,
@@ -361,7 +360,7 @@ fn band_math_summary_fields(
         &bm.style,
         ref_desc.width,
         ref_desc.height,
-        Some(bm),
+        Some((bm.bands.as_slice(), bm.scl.as_ref())),
         bm.scl.is_some(),
     );
     LayerKindSummaryFields {
@@ -378,9 +377,7 @@ fn band_math_summary_fields(
 }
 
 fn timeline_summary_fields(layer: &OverlayLayer, tl: &TimelineLayerData) -> LayerKindSummaryFields {
-    let ref_asset = tl
-        .any_ready_content()
-        .map(TimelineEpochContent::reference_asset);
+    let ref_asset = tl.any_ready_content().map(SceneContent::reference_asset);
     let crs_label = ref_asset
         .map(|a| a.geo().frame().crs_label())
         .unwrap_or_else(|| "Loading…".to_owned());
@@ -479,18 +476,22 @@ fn single_colorbar_info(
     })
 }
 
-fn band_math_colorbar_info(title: String, bm: &BandMathLayerData) -> Option<ColorbarInfo> {
-    if !bm.style.formula().is_scalar() {
+fn band_math_colorbar_info(
+    title: String,
+    style: &BandMathStyle,
+    units: Option<String>,
+) -> Option<ColorbarInfo> {
+    if !style.formula().is_scalar() {
         return None;
     }
     Some(ColorbarInfo {
         title,
-        units: bm.output_units(),
-        min: bm.style.stretch_min(),
-        max: bm.style.stretch_max(),
+        units,
+        min: style.stretch_min(),
+        max: style.stretch_max(),
         log10_db: false,
-        colormap: bm.style.colormap(),
-        invert_colormap: bm.style.invert_colormap(),
+        colormap: style.colormap(),
+        invert_colormap: style.invert_colormap(),
     })
 }
 
@@ -511,16 +512,16 @@ impl OverlayLayer {
             }
             LayerKind::BandMath(bm) => band_math_colorbar_info(
                 format!("{} · {}", self.name(), bm.style.recipe_label()),
-                bm,
+                &bm.style,
+                bm.output_units(),
             ),
             LayerKind::Timeline(tl) => match tl.compare() {
                 TimelineCompareMode::ScalarDiff { ref_idx } if tl.is_scalar_diff_ready() => {
                     let a_date = tl.epoch(ref_idx).map_or("A", TimelineEpoch::date_label);
                     let b_date = tl.active_epoch().map_or("B", TimelineEpoch::date_label);
-                    let units = tl.active_ready_content().and_then(|c| match c {
-                        TimelineEpochContent::BandMath(bm) => bm.output_units(),
-                        TimelineEpochContent::Single { asset, .. } => asset.band_units(),
-                    });
+                    let units = tl
+                        .active_ready_content()
+                        .and_then(|c| c.output_units(tl.band_math_style()));
                     let diff = tl.diff_style();
                     Some(ColorbarInfo {
                         title: format!("Δ {} ({b_date} − {a_date})", self.name()),
@@ -537,8 +538,12 @@ impl OverlayLayer {
                     let date = tl.active_epoch().map_or("", TimelineEpoch::date_label);
                     let title = format!("{} [{date}]", self.name());
                     match active {
-                        TimelineEpochContent::BandMath(bm) => band_math_colorbar_info(title, bm),
-                        TimelineEpochContent::Single { asset, style } => {
+                        SceneContent::BandSet { .. } => {
+                            let style = tl.band_math_style()?;
+                            band_math_colorbar_info(title, style, active.output_units(Some(style)))
+                        }
+                        SceneContent::Single(asset) => {
+                            let style = tl.single_layer_style()?;
                             single_colorbar_info(title, asset, style)
                         }
                     }

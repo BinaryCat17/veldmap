@@ -22,6 +22,8 @@ mod persist;
 mod prefetch;
 mod remote_opener;
 mod runtime;
+mod scene_content;
+mod slot_cache;
 mod stack;
 mod style;
 mod summary;

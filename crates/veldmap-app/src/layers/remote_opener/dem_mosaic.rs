@@ -14,7 +14,9 @@ use super::super::dem_mosaic::{GeocellCoord, PendingGeocellLoad};
 use super::super::opener::open_remote_cog_source;
 use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
-use super::single::{OpenCallbackGuard, RemoteAssetMetaInput, build_remote_asset_meta};
+use super::single::{
+    OpenCallbackGuard, OpenSlotError, RemoteAssetMetaInput, build_remote_asset_meta,
+};
 use super::{RemoteOpenResult, RemoteOpenTracker};
 
 /// Opened remote geocell payload boxed inside [`DemMosaicGeocellOutcome::Opened`].
@@ -32,6 +34,9 @@ pub(in crate::layers) enum DemMosaicGeocellOutcome {
     NotFound,
     /// Aborted because Offline Mode is active.
     Offline,
+    /// Remote I/O worker pool was momentarily full (`SubmitError::Full`);
+    /// reset slot to `Unloaded` and retry after submit backoff.
+    Busy,
     Failed(String),
 }
 
@@ -91,7 +96,9 @@ impl RemoteOpenTracker {
             move |res| {
                 let outcome = match res {
                     Ok(outcome) => outcome,
-                    Err(err) => DemMosaicGeocellOutcome::Failed(err),
+                    Err(OpenSlotError::Busy) => DemMosaicGeocellOutcome::Busy,
+                    Err(OpenSlotError::Offline) => DemMosaicGeocellOutcome::Offline,
+                    Err(OpenSlotError::Failed(err)) => DemMosaicGeocellOutcome::Failed(err),
                 };
                 let _ = tx.send(RemoteOpenResult::DemMosaicGeocell(
                     DemMosaicGeocellOpenPayload {
@@ -128,7 +135,7 @@ impl RemoteOpenTracker {
                     return;
                 }
                 Err(err) => {
-                    guard.resolve(Err(err.to_string()));
+                    guard.resolve(Err(OpenSlotError::Failed(err.to_string())));
                     return;
                 }
             };
@@ -142,7 +149,7 @@ impl RemoteOpenTracker {
                 &rt,
                 &rt.remote_pool,
                 open_id,
-                "remote I/O pool is busy or shutting down",
+                "remote I/O pool is shutting down",
                 move || {
                     open_remote_cog_source(
                         &prefetcher,
@@ -158,7 +165,7 @@ impl RemoteOpenTracker {
                             frame,
                         }))
                     })
-                    .map_err(|e| e.message)
+                    .map_err(|e| OpenSlotError::Failed(e.message))
                 },
             );
         });

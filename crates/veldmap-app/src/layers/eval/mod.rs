@@ -25,7 +25,8 @@ use crate::band_math::BandMathFormula;
 
 use super::asset::RasterAsset;
 use super::band_math::{
-    BandMathLayerData, BandMathStyleSpec, is_scl_class_masked, scl_cpu_maskable_nodata_class,
+    BandMathLayerData, BandMathStyle, BandMathStyleSpec, is_scl_class_masked,
+    scl_cpu_maskable_nodata_class,
 };
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicPreset, GeocellCoord};
 use super::layer::{LayerKind, OverlayLayer};
@@ -36,9 +37,8 @@ use super::remote_opener::{
     fetch_refreshed_prefetcher, open_prefetcher_with_optional_refresh,
 };
 use super::runtime::OverlayRuntime;
-use super::timeline::{
-    TimelineCompareMode, TimelineEpochContent, TimelineEpochSourceSpec, TimelineLayerData,
-};
+use super::scene_content::SceneContent;
+use super::timeline::{TimelineCompareMode, TimelineEpochSourceSpec, TimelineLayerData};
 use super::{BandMathAssetOpenSpec, LayerId, RemoteCogSourceSpec};
 
 pub(crate) use batch::{
@@ -730,25 +730,26 @@ impl ScalarEvalSpec {
         Ok(Self::Single { input, band_label })
     }
 
-    pub(super) fn from_band_math(
-        bm: &BandMathLayerData,
+    pub(super) fn from_band_set(
+        bands: &[RasterAsset],
+        scl: Option<&RasterAsset>,
+        style: &BandMathStyle,
         band_remotes: &[Option<RemoteCogSourceSpec>],
         scl_remote: Option<RemoteCogSourceSpec>,
     ) -> Result<Self, String> {
-        let formula = bm.style.formula();
+        let formula = style.formula();
         if !formula.is_scalar() {
             return Err(format!(
                 "'{}' is an RGB composite; switch to a scalar formula (NDVI, NDWI, NBR, NDSI, Difference, or Ratio) for quantitative statistics",
-                bm.style.recipe_label()
+                style.recipe_label()
             ));
         }
-        if bm.bands.len() < 2 {
+        if bands.len() < 2 {
             return Err(
                 "Band Math layer requires at least 2 bands for scalar evaluation".to_owned(),
             );
         }
-        let bands = bm
-            .bands
+        let band_inputs = bands
             .iter()
             .enumerate()
             .map(|(i, a)| {
@@ -757,35 +758,52 @@ impl ScalarEvalSpec {
                 BandInputSpec::from_asset(a, s.band, PixelFormat::R32Float, false, remote)
             })
             .collect();
-        let scl = bm.scl.as_ref().map(|a| {
+        let scl_input = scl.map(|a| {
             let s = a.meta().spec;
             BandInputSpec::from_asset(a, s.band, s.format, true, scl_remote)
         });
         Ok(Self::BandMath {
             formula,
-            formula_label: bm.style.recipe_label().to_owned(),
-            bands,
-            scl,
+            formula_label: style.recipe_label().to_owned(),
+            bands: band_inputs,
+            scl: scl_input,
             scl_mask: SclMaskConfig {
-                enabled: bm.style.scl_mask_enabled(),
-                mask_bits: bm.style.scl_mask_bits(),
+                enabled: style.scl_mask_enabled(),
+                mask_bits: style.scl_mask_bits(),
             },
         })
     }
 
+    pub(super) fn from_band_math(
+        bm: &BandMathLayerData,
+        band_remotes: &[Option<RemoteCogSourceSpec>],
+        scl_remote: Option<RemoteCogSourceSpec>,
+    ) -> Result<Self, String> {
+        Self::from_band_set(
+            &bm.bands,
+            bm.scl.as_ref(),
+            &bm.style,
+            band_remotes,
+            scl_remote,
+        )
+    }
+
     pub(super) fn from_timeline_content(
-        content: &TimelineEpochContent,
+        content: &SceneContent,
+        band_math_style: Option<&BandMathStyle>,
         source: &TimelineEpochSourceSpec,
     ) -> Result<Self, String> {
         match content {
-            TimelineEpochContent::Single { asset, .. } => {
+            SceneContent::Single(asset) => {
                 let remote = match source {
                     TimelineEpochSourceSpec::RemoteSingle { remote, .. } => Some(remote.clone()),
                     _ => None,
                 };
                 Self::from_single_asset(asset, remote)
             }
-            TimelineEpochContent::BandMath(bm) => {
+            SceneContent::BandSet { bands, scl } => {
+                let style = band_math_style
+                    .ok_or_else(|| "Timeline Band Math layer is missing its style".to_owned())?;
                 let (band_remotes, scl_remote) = match source {
                     TimelineEpochSourceSpec::BandMath { bands, scl } => {
                         let br = bands
@@ -805,7 +823,7 @@ impl ScalarEvalSpec {
                     }
                     _ => (Vec::new(), None),
                 };
-                Self::from_band_math(bm, &band_remotes, scl_remote)
+                Self::from_band_set(bands, scl.as_deref(), style, &band_remotes, scl_remote)
             }
         }
     }
@@ -1083,26 +1101,34 @@ fn snapshot_timeline_for_geotiff_export(
     let active_ep = tl
         .epoch(active_idx)
         .ok_or_else(|| "Timeline has no active epoch to export".to_owned())?;
-    let active_content = active_ep.ready_content().ok_or_else(|| {
+    let active_content = tl.epoch_content(active_idx).ok_or_else(|| {
         format!(
             "Active epoch '{}' is still loading; wait for it to finish opening before exporting",
             active_ep.date_label()
         )
     })?;
-    let active_spec = ScalarEvalSpec::from_timeline_content(active_content, active_ep.source())?;
+    let active_spec = ScalarEvalSpec::from_timeline_content(
+        active_content,
+        tl.band_math_style(),
+        active_ep.source(),
+    )?;
 
     match tl.compare() {
         TimelineCompareMode::ScalarDiff { ref_idx } if ref_idx != active_idx => {
             let ref_ep = tl
                 .epoch(ref_idx)
                 .ok_or_else(|| "Timeline reference epoch A is missing".to_owned())?;
-            let ref_content = ref_ep.ready_content().ok_or_else(|| {
+            let ref_content = tl.epoch_content(ref_idx).ok_or_else(|| {
                 format!(
                     "Reference epoch '{}' is still loading; wait for both epochs to finish opening before exporting diff",
                     ref_ep.date_label()
                 )
             })?;
-            let ref_spec = ScalarEvalSpec::from_timeline_content(ref_content, ref_ep.source())?;
+            let ref_spec = ScalarEvalSpec::from_timeline_content(
+                ref_content,
+                tl.band_math_style(),
+                ref_ep.source(),
+            )?;
             Ok(GeoTiffExportKind::TemporalDiff {
                 epoch_a: Box::new(ref_spec),
                 epoch_b: Box::new(active_spec),
@@ -1159,9 +1185,9 @@ fn snapshot_timeline_for_analytics(tl: &TimelineLayerData) -> Result<AnalyticsTa
         let Some(ep) = tl.epoch(idx) else {
             continue;
         };
-        let ready = ep
-            .ready_content()
-            .and_then(|c| ScalarEvalSpec::from_timeline_content(c, ep.source()).ok());
+        let ready = tl.epoch_content(idx).and_then(|c| {
+            ScalarEvalSpec::from_timeline_content(c, tl.band_math_style(), ep.source()).ok()
+        });
         epochs.push(AnalyticsEpochPlan {
             epoch_idx: idx,
             label: ep.label().to_owned(),

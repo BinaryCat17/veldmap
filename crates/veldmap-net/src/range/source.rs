@@ -101,6 +101,7 @@ pub(super) struct RangeInner {
     host_limiters: Arc<HostLimiters>,
     range_pool: Arc<RangeBlockPool>,
     prefetch_budget: Arc<PrefetchBudget>,
+    received_bytes: Arc<AtomicU64>,
     meta: RangeMeta,
     pinned_head: Mutex<Option<Arc<[u8]>>>,
     pinned_head_len: AtomicU64,
@@ -294,6 +295,7 @@ impl RangeInner {
                 total_len: self.meta.len,
                 strong_etag: self.meta.strong_etag.as_deref(),
             },
+            received_bytes: &self.received_bytes,
             #[cfg(any(test, feature = "test-support"))]
             request_counter: &self.http_requests,
         };
@@ -426,6 +428,7 @@ impl HttpRangeSource {
 
         let client = net.range_client_for(!parsed_headers.is_empty()).clone();
         let host_limiters = net.host_limiters();
+        let received_bytes = net.received_bytes_counter();
         #[cfg(any(test, feature = "test-support"))]
         let http_requests = AtomicU64::new(0);
         let req_cfg = RangeFetchRequest {
@@ -439,6 +442,7 @@ impl HttpRangeSource {
             mode: RangeFetchMode::OpenProbe {
                 probe_len: config.head_probe_bytes.max(1),
             },
+            received_bytes: &received_bytes,
             #[cfg(any(test, feature = "test-support"))]
             request_counter: &http_requests,
         };
@@ -486,6 +490,7 @@ impl HttpRangeSource {
             host_limiters,
             range_pool: net.range_pool(),
             prefetch_budget: net.prefetch_budget(),
+            received_bytes,
             meta,
             pinned_head: Mutex::new(pinned_head),
             pinned_head_len: AtomicU64::new(head_len),

@@ -406,17 +406,17 @@ fn runtime_offline_to_online_retries_failed_remote_timeline_epochs() {
         .expect("open timeline");
 
     // Confirm the remote epoch failed while offline.
-    let failed_offline = scene.overlays().layer_summaries().into_iter().any(|s| {
+    let deferred_offline = scene.overlays().layer_summaries().into_iter().any(|s| {
         s.id == layer_id
             && matches!(
                 s.kind,
                 LayerSummaryKind::Timeline(tl)
-                    if tl.epochs[tl.active_idx].load_state == TimelineEpochLoadState::Failed
+                    if tl.epochs[tl.active_idx].load_state == TimelineEpochLoadState::Unloaded
             )
     });
     assert!(
-        failed_offline,
-        "remote Timeline epoch should be marked Failed while offline"
+        deferred_offline,
+        "remote Timeline epoch should remain cleanly Unloaded (deferred, not sticky Failed) while offline"
     );
 
     // Switching Offline -> Online must automatically retry and load the epoch.
@@ -442,8 +442,196 @@ fn runtime_offline_to_online_retries_failed_remote_timeline_epochs() {
     }
     assert!(
         epoch_ready,
-        "switching Offline -> Online must automatically retry and load failed remote Timeline epochs"
+        "switching Offline -> Online must automatically retry and load deferred remote Timeline epochs"
     );
+
+    scene.begin_shutdown();
+    storage.begin_shutdown();
+    scene.close_uploads();
+    scene.finish_shutdown();
+    storage.finish_shutdown();
+}
+
+#[test]
+fn scene_clock_syncs_nasa_gibs_local_dated_timeline_and_pause_metered_gate() {
+    use std::path::PathBuf;
+    use veldmap_core::clock::{SceneTemporalMode, UtcDate};
+
+    use crate::layers::{
+        LayerSummaryKind, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+    };
+
+    let dir = TestTempDir::new("scene-clock-sync");
+    let paths = StoragePaths::with_root(dir.path());
+    let mut initial = AppSettings::default();
+    initial.active_basemap = BasemapSelection::NasaGibsViirs;
+    initial.gibs_date = "2024-06-01".to_owned();
+    initial.save_for_test(&paths).expect("save settings");
+
+    let wakeup: Wakeup = Arc::new(|| {});
+    let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+    let budget = MemoryBudget::default();
+
+    let mut scene = SceneState::new(
+        storage.settings().basemap_config(),
+        None,
+        storage.disk_cache(),
+        storage.catalog_cache(),
+        wakeup,
+        &budget,
+        OfflinePolicy::Online,
+    )
+    .expect("scene init");
+
+    assert_eq!(scene.scene_clock().active_date_iso(), "2024-06-01");
+    let src_june1 = scene.basemap.active_source();
+    assert!(
+        scene
+            .basemap
+            .attribution()
+            .is_some_and(|a| a.contains("2024-06-01")),
+        "NASA GIBS VIIRS attribution must reflect initial SceneClock date"
+    );
+
+    // Open a local dated-folder Timeline with 3 chronological epochs.
+    let make_local = |date: &str| TimelineEpochSpec {
+        label: format!("local_{date}"),
+        date_label: date.to_owned(),
+        sort_key: format!("0:{date}:local_{date}.tif"),
+        cloud_cover: None,
+        source: TimelineEpochSourceSpec::LocalSingle {
+            path: PathBuf::from(format!("{date}.tif")),
+            crs_override: None,
+        },
+    };
+    let req = TimelineOpenRequest {
+        active_idx: Some(2),
+        fly_to: false,
+        ..TimelineOpenRequest::new_default(
+            "Local Dated Folder".to_owned(),
+            vec![
+                make_local("2024-05-01"),
+                make_local("2024-06-10"),
+                make_local("2024-07-20"),
+            ],
+        )
+    };
+    let layer_id = scene.open_timeline(req).expect("open local timeline");
+
+    // Scrubbing global SceneClock to 2024-06-12 updates BOTH NASA GIBS VIIRS
+    // (new SourceId + attribution) AND snaps the local dated Timeline to 2024-06-10 (idx 1).
+    let target = UtcDate::new(2024, 6, 12).expect("2024-06-12");
+    assert!(scene.set_scene_clock_date(target));
+    assert_eq!(scene.scene_clock().active_date(), target);
+    assert_ne!(
+        scene.basemap.active_source(),
+        src_june1,
+        "NASA GIBS VIIRS must switch SourceId when SceneClock date changes"
+    );
+    assert!(
+        scene
+            .basemap
+            .attribution()
+            .is_some_and(|a| a.contains("2024-06-12")),
+        "NASA GIBS VIIRS attribution must update to 2024-06-12"
+    );
+    let active_idx = scene
+        .overlays()
+        .layer_summaries()
+        .into_iter()
+        .find_map(|s| match s.kind {
+            LayerSummaryKind::Timeline(tl) if s.id == layer_id => Some(tl.active_idx),
+            _ => None,
+        })
+        .expect("timeline summary");
+    assert_eq!(
+        active_idx, 1,
+        "local dated Timeline must snap to nearest epoch (2024-06-10)"
+    );
+
+    // Explicit provenance mode toggle works cleanly.
+    assert!(scene.set_scene_clock_mode(SceneTemporalMode::cloud_free_composite(14)));
+    assert_eq!(scene.scene_clock().mode().window_days(), Some(14));
+
+    // Pause / Metered halts live streaming on NetContext without mutating `is_offline()`.
+    assert!(!scene.is_offline());
+    assert!(!scene.is_network_halted());
+    assert_eq!(scene.set_scene_clock_paused(true), Ok(true));
+    assert!(
+        !scene.is_offline(),
+        "Pause/Metered must not overwrite Offline Mode"
+    );
+    assert!(scene.is_network_halted());
+    assert!(scene.basemap.status_snapshot().offline_mode);
+
+    // Resuming Pause / Metered restores live streaming cleanly.
+    assert_eq!(scene.set_scene_clock_paused(false), Ok(true));
+    assert!(!scene.is_network_halted());
+    assert!(!scene.basemap.status_snapshot().offline_mode);
+
+    scene.begin_shutdown();
+    storage.begin_shutdown();
+    scene.close_uploads();
+    scene.finish_shutdown();
+    storage.finish_shutdown();
+}
+
+#[test]
+fn runtime_offline_and_pause_metered_combine_without_leaking_net_context() {
+    let dir = TestTempDir::new("scene-offline-pause-combo");
+    let paths = StoragePaths::with_root(dir.path());
+    let mut initial = AppSettings::default();
+    initial.offline_mode = true;
+    initial.save_for_test(&paths).expect("save settings");
+
+    let wakeup: Wakeup = Arc::new(|| {});
+    let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+    let budget = MemoryBudget::default();
+
+    // 1. AirGapped ignores Pause / Metered and never constructs NetContext.
+    let mut airgap = SceneState::new(
+        storage.settings().basemap_config(),
+        None,
+        storage.disk_cache(),
+        storage.catalog_cache(),
+        Arc::clone(&wakeup),
+        &budget,
+        OfflinePolicy::AirGapped,
+    )
+    .expect("airgap init");
+    assert_eq!(airgap.set_scene_clock_paused(true), Ok(false));
+    assert!(!airgap.has_net_context());
+    airgap.begin_shutdown();
+    airgap.close_uploads();
+    airgap.finish_shutdown();
+
+    // 2. RuntimeOffline + Pause/Metered: turning Offline Mode OFF while Paused
+    //    must keep NetContext unconstructed until Pause/Metered is resumed.
+    let mut scene = SceneState::new(
+        storage.settings().basemap_config(),
+        None,
+        storage.disk_cache(),
+        storage.catalog_cache(),
+        wakeup,
+        &budget,
+        OfflinePolicy::RuntimeOffline,
+    )
+    .expect("runtime offline init");
+    assert!(!scene.has_net_context());
+    assert_eq!(scene.set_scene_clock_paused(true), Ok(true));
+    assert_eq!(scene.set_offline_mode(false), Ok(true));
+    assert!(
+        !scene.has_net_context(),
+        "NetContext must stay unconstructed while Pause/Metered is still active"
+    );
+    assert!(scene.is_network_halted());
+
+    assert_eq!(scene.set_scene_clock_paused(false), Ok(true));
+    assert!(
+        scene.has_net_context(),
+        "unpausing Pause/Metered when online must lazily construct NetContext"
+    );
+    assert!(!scene.is_network_halted());
 
     scene.begin_shutdown();
     storage.begin_shutdown();

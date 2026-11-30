@@ -10,7 +10,7 @@ use crate::band_math::{BandMathFormula, clamp_rgb_gamma};
 use crate::colormap::{ColormapId, DEFAULT_SCL_MASK_BITS};
 use crate::render::ScratchDemand;
 
-use super::asset::{LayerStream, RasterAsset};
+use super::asset::RasterAsset;
 use super::manager::BandMathEdit;
 use super::style::{ensure_non_degenerate_max, normalize_stretch_range};
 
@@ -425,8 +425,7 @@ pub(super) const fn is_scl_class_masked(enabled: bool, mask_bits: u32, scl_class
     enabled && (scl_class as u32) < MAX_SCL_MASK_CLASSES && ((mask_bits & (1u32 << scl_class)) != 0)
 }
 
-/// Multi-asset data owned by [`super::layer::LayerKind::BandMath`] or
-/// [`super::timeline::TimelineEpochContent::BandMath`].
+/// Multi-asset data owned by [`super::layer::LayerKind::BandMath`].
 pub(super) struct BandMathLayerData {
     /// Active float band assets (`2` for index/diff/ratio, `3` for RGB).
     pub(super) bands: Vec<RasterAsset>,
@@ -464,17 +463,6 @@ impl BandMathLayerData {
 
     pub(super) fn active_stream_count(&self) -> usize {
         self.bands.len() + usize::from(self.scl.is_some() && self.style.scl_mask_enabled)
-    }
-
-    pub(super) fn push_active_streams<'a>(&'a self, out: &mut Vec<&'a LayerStream>) {
-        for b in &self.bands {
-            out.push(b.stream());
-        }
-        if self.style.scl_mask_enabled
-            && let Some(scl) = &self.scl
-        {
-            out.push(scl.stream());
-        }
     }
 
     pub(super) fn scratch_requirements(&self) -> ScratchDemand {

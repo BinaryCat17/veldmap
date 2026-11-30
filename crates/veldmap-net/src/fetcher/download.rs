@@ -1,6 +1,7 @@
 //! Size-capped, cancel-aware HTTP tile download and error classification
 //! helpers for [`crate::LiveTilePipeline`].
 
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use veldmap_core::sync::CancelToken;
@@ -77,6 +78,7 @@ pub(super) async fn download_capped(
     url: &str,
     max_bytes: usize,
     cancel: &CancelToken,
+    received_bytes: Option<&AtomicU64>,
 ) -> Result<FetchOutcome, FetchFailure> {
     if cancel.is_cancelled() {
         return Ok(FetchOutcome::Cancelled);
@@ -112,16 +114,17 @@ pub(super) async fn download_capped(
     let initial_cap = resp
         .content_length()
         .map_or(16 * 1024, |n| (n as usize).min(max_bytes));
-    let buf = match read_body_capped(&mut resp, max_bytes, initial_cap, cancel).await {
-        Ok(buf) => buf,
-        Err(BodyReadError::Cancelled) => return Ok(FetchOutcome::Cancelled),
-        Err(BodyReadError::TooLarge) => {
-            return Err(FetchFailure::Terminal(format!(
-                "tile payload exceeded limit {max_bytes} B"
-            )));
-        }
-        Err(BodyReadError::Network(err)) => return Err(map_reqwest_err(err)),
-    };
+    let buf =
+        match read_body_capped(&mut resp, max_bytes, initial_cap, cancel, received_bytes).await {
+            Ok(buf) => buf,
+            Err(BodyReadError::Cancelled) => return Ok(FetchOutcome::Cancelled),
+            Err(BodyReadError::TooLarge) => {
+                return Err(FetchFailure::Terminal(format!(
+                    "tile payload exceeded limit {max_bytes} B"
+                )));
+            }
+            Err(BodyReadError::Network(err)) => return Err(map_reqwest_err(err)),
+        };
 
     if buf.is_empty() {
         return Err(FetchFailure::Terminal("empty tile response".to_owned()));

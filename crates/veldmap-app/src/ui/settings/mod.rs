@@ -94,6 +94,12 @@ impl SettingsWindowState {
         self.draft.offline_mode = offline;
     }
 
+    /// Update only the draft's `gibs_date` (preserving unsaved edits in an open
+    /// Settings window when the user scrubs `SceneClock` or a dated timeline).
+    pub(crate) fn set_draft_gibs_date(&mut self, date: String) {
+        self.draft.gibs_date = date;
+    }
+
     #[cfg(test)]
     pub(crate) fn draft_offline_mode(&self) -> bool {
         self.draft.offline_mode
