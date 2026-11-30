@@ -692,6 +692,12 @@ fn short_geodesic_edge_fast_path_handles_short_long_and_antimeridian_edges() {
         GeoPoint::new(47.2, 39.0),
         0.1,
     ));
+    // Non-finite coordinates must not take the short-edge fast path.
+    assert!(!is_short_geodesic_edge(
+        GeoPoint::new(f64::NAN, 39.0),
+        GeoPoint::new(47.0, 39.0),
+        DEFAULT_VECTOR_MAX_CHORD_DEG,
+    ));
 }
 
 #[test]

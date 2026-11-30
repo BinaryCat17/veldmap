@@ -350,7 +350,7 @@ pub(super) fn ring_signed_area_m2(ring: &[GeoPoint]) -> f64 {
 #[inline]
 pub(super) fn is_short_geodesic_edge(from: GeoPoint, to: GeoPoint, max_chord_deg: f64) -> bool {
     if !(from.is_finite() && to.is_finite()) {
-        return true;
+        return false;
     }
     let step_deg = if max_chord_deg.is_finite() {
         max_chord_deg.clamp(0.05, 10.0)

@@ -326,10 +326,12 @@ pub(crate) fn evaluate_feature_fill_colors(
                 ]);
             };
             let auto_range = col.numeric_min_max();
-            let (lo, hi) = match (min_override, max_override, auto_range) {
-                (Some(a), Some(b), _) => (*a, *b),
-                (Some(a), None, Some((_, b))) => (*a, b),
-                (None, Some(b), Some((a, _))) => (a, *b),
+            let min_ov = min_override.filter(|v| v.is_finite());
+            let max_ov = max_override.filter(|v| v.is_finite());
+            let (lo, hi) = match (min_ov, max_ov, auto_range) {
+                (Some(a), Some(b), _) => (a.min(b), a.max(b)),
+                (Some(a), None, Some((_, b))) => (a, b.max(a)),
+                (None, Some(b), Some((a, _))) => (a.min(b), b),
                 (None, None, Some((a, b))) => (a, b),
                 _ => {
                     return Some(vec![
@@ -345,8 +347,23 @@ pub(crate) fn evaluate_feature_fill_colors(
                     out.push([nodata_rgb[0], nodata_rgb[1], nodata_rgb[2], alpha_u8]);
                     continue;
                 };
-                let t = if span.abs() <= 1e-12 {
-                    0.5
+                let t = if span <= 1e-12 {
+                    if v < lo {
+                        0.0
+                    } else if v > hi {
+                        1.0
+                    } else {
+                        0.5
+                    }
+                } else if v <= lo {
+                    0.0
+                } else if v >= hi {
+                    1.0
+                } else if !span.is_finite() {
+                    // Prevent `inf` denominator when extreme overrides span > f64::MAX.
+                    let half_lo = lo * 0.5;
+                    let half_span = (hi * 0.5) - half_lo;
+                    ((v * 0.5 - half_lo) / half_span).clamp(0.0, 1.0) as f32
                 } else {
                     ((v - lo) / span).clamp(0.0, 1.0) as f32
                 };

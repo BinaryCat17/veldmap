@@ -70,15 +70,11 @@ fn write_minimal_point_shapefile(path: &Path, lon: f64, lat: f64) {
 }
 
 #[test]
-fn is_geojson_and_vector_path_match_case_insensitively() {
-    assert!(is_geojson_path(Path::new("parcels.geojson")));
-    assert!(is_geojson_path(Path::new("PARCELS.GEOJSON")));
-    assert!(is_geojson_path(Path::new("features.json")));
-    assert!(!is_geojson_path(Path::new("parcels.gpkg")));
-    assert!(!is_geojson_path(Path::new("ortho.tif")));
-    assert!(!is_geojson_path(Path::new("no_extension")));
-
+fn is_vector_path_matches_supported_extensions_case_insensitively() {
     assert!(is_vector_path(Path::new("parcels.geojson")));
+    assert!(is_vector_path(Path::new("PARCELS.GEOJSON")));
+    assert!(is_vector_path(Path::new("features.json")));
+    assert!(is_vector_path(Path::new("cadastre.gpkg")));
     assert!(is_vector_path(Path::new("cadastre.GPKG")));
     assert!(is_vector_path(Path::new("fields.shp")));
     assert!(is_vector_path(Path::new("FIELDS.SHP")));
@@ -419,7 +415,7 @@ fn style_edits_bump_only_style_rev_and_evaluate_categorized_and_graduated_colors
         fill_alpha: 1.0,
         ..VectorStyle::default()
     };
-    assert!(stack.set_style(id, grad_style));
+    assert!(stack.set_style(id, grad_style.clone()));
     let draw2 = stack.draw_layers();
     assert_eq!(draw2[0].geometry_rev, 1);
     assert_eq!(draw2[0].style_rev, 3);
@@ -430,6 +426,72 @@ fn style_edits_bump_only_style_rev_and_evaluate_categorized_and_graduated_colors
     // Low NDVI (0.2) is reddish (R > G); high NDVI (0.8) is greenish (G > R).
     assert!(colors2[0][0] > colors2[0][1]);
     assert!(colors2[1][1] > colors2[1][0]);
+
+    // Stroke-width or label-only edits must NOT bump style_rev (no slot-1 GPU upload).
+    let mut stroke_and_label = grad_style.clone();
+    stroke_and_label.stroke_width_px = 3.5;
+    stroke_and_label.label.column = Some("zone".to_owned());
+    assert!(stack.set_style(id, stroke_and_label));
+    let draw2b = stack.draw_layers();
+    assert_eq!(draw2b[0].geometry_rev, 1);
+    assert_eq!(draw2b[0].style_rev, 3);
+    assert_eq!(draw2b[0].stroke_width_px, 3.5);
+
+    // One-sided min_override above data max (0.8) must clamp all rows to the low
+    // end of RdYlGn (reddish), never invert the ramp via a negative span.
+    let min_above_data = VectorStyle {
+        fill_mode: VectorFillMode::Graduated {
+            column: "ndvi".to_owned(),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            min_override: Some(1.5),
+            max_override: None,
+            nodata_rgb: [128, 128, 128],
+        },
+        fill_alpha: 1.0,
+        ..VectorStyle::default()
+    };
+    assert!(stack.set_style(id, min_above_data));
+    let draw2c = stack.draw_layers();
+    assert_eq!(draw2c[0].style_rev, 4);
+    let colors2c = draw2c[0]
+        .feature_fill_colors
+        .as_ref()
+        .expect("min_above_data colors");
+    assert_eq!(colors2c[0], colors2c[1]);
+    assert!(
+        colors2c[0][0] > colors2c[0][1],
+        "values below min_override must map to bottom (red) of RdYlGn, got {:?}",
+        colors2c[0]
+    );
+
+    // One-sided max_override below data min (0.2) must clamp all rows to the high
+    // end of RdYlGn (greenish).
+    let max_below_data = VectorStyle {
+        fill_mode: VectorFillMode::Graduated {
+            column: "ndvi".to_owned(),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            min_override: None,
+            max_override: Some(-0.5),
+            nodata_rgb: [128, 128, 128],
+        },
+        fill_alpha: 1.0,
+        ..VectorStyle::default()
+    };
+    assert!(stack.set_style(id, max_below_data));
+    let draw2d = stack.draw_layers();
+    assert_eq!(draw2d[0].style_rev, 5);
+    let colors2d = draw2d[0]
+        .feature_fill_colors
+        .as_ref()
+        .expect("max_below_data colors");
+    assert_eq!(colors2d[0], colors2d[1]);
+    assert!(
+        colors2d[0][1] > colors2d[0][0],
+        "values above max_override must map to top (green) of RdYlGn, got {:?}",
+        colors2d[0]
+    );
 
     // Outline-only zeroes fill alpha even when per-feature fill colors exist.
     assert!(stack.set_outline_only(id, true));
@@ -535,5 +597,58 @@ fn projected_labels_clip_behind_horizon_and_decollide_overlapping_boxes() {
         stack
             .project_labels(&high_cam, [0.0, 0.0, 1000.0, 800.0], 1000.0 / 800.0)
             .is_empty()
+    );
+}
+
+#[test]
+fn antimeridian_polyline_label_anchor_unwinds_longitude() {
+    let mut builder = FeatureTableBuilder::new(
+        CrsSpec::wgs84(),
+        vec![ColumnSchema::new("route", AttributeType::Text)],
+    )
+    .expect("builder");
+    builder
+        .push_row(
+            Some("r0".into()),
+            None,
+            Some(GeoJsonGeometry::LineString(vec![
+                GeoPoint::new(10.0, 179.0),
+                GeoPoint::new(10.0, -179.0),
+            ])),
+            vec![AttributeValue::Text("DATELINE".into())],
+        )
+        .expect("row 0");
+    let loaded = loader::finalize_loaded_table(
+        PathBuf::from("/tmp/dateline.geojson"),
+        VectorFormatKind::GeoJson,
+        builder.finish(),
+        None,
+    )
+    .expect("finalize");
+    let mut stack = VectorLayerStack::default();
+    let style = VectorStyle {
+        label: VectorLabelStyle {
+            column: Some("route".to_owned()),
+            ..VectorLabelStyle::default()
+        },
+        ..VectorStyle::default()
+    };
+    stack.push_loaded(loaded, true, 1.0, false, style);
+
+    let dateline_cam = Camera::at(10.0, 180.0, 400_000.0);
+    let visible = stack.project_labels(&dateline_cam, [0.0, 0.0, 1000.0, 800.0], 1000.0 / 800.0);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].text, "DATELINE");
+
+    let prime_meridian_cam = Camera::at(10.0, 0.0, 400_000.0);
+    assert!(
+        stack
+            .project_labels(
+                &prime_meridian_cam,
+                [0.0, 0.0, 1000.0, 800.0],
+                1000.0 / 800.0
+            )
+            .is_empty(),
+        "antimeridian polyline midpoint must not project to prime meridian"
     );
 }

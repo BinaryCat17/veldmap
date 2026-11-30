@@ -188,12 +188,15 @@ impl RawPrimitives {
 
     pub(super) fn push_line_segment(&mut self, a: (DVec3, DVec3), b: (DVec3, DVec3)) -> bool {
         let key = undirected_segment_key(a.0, b.0);
-        if !self.seen_line_segs.insert(key) {
-            return true;
-        }
         if self.line_segs.len().saturating_mul(2) + 2 > MAX_LINE_VERTICES {
+            if self.seen_line_segs.contains(&key) {
+                return true;
+            }
             self.truncated.line_vertices = true;
             return false;
+        }
+        if !self.seen_line_segs.insert(key) {
+            return true;
         }
         self.line_segs.push([a, b]);
         true

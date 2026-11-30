@@ -103,17 +103,19 @@ fn polyline_anchor(pts: &[GeoPoint]) -> Option<(GeoPoint, f64)> {
     }
     let mut total = 0.0;
     for w in finite.windows(2) {
-        total += (w[1].lat - w[0].lat).hypot(w[1].lon - w[0].lon);
+        let dlon = normalize_lon(w[1].lon - w[0].lon);
+        total += (w[1].lat - w[0].lat).hypot(dlon);
     }
     let half = total * 0.5;
     let mut acc = 0.0;
     for w in finite.windows(2) {
-        let seg = (w[1].lat - w[0].lat).hypot(w[1].lon - w[0].lon);
+        let dlon = normalize_lon(w[1].lon - w[0].lon);
+        let seg = (w[1].lat - w[0].lat).hypot(dlon);
         if acc + seg >= half && seg > 1e-12 {
             let t = ((half - acc) / seg).clamp(0.0, 1.0);
             let mid = GeoPoint::new(
                 w[0].lat + (w[1].lat - w[0].lat) * t,
-                w[0].lon + (w[1].lon - w[0].lon) * t,
+                normalize_lon(w[0].lon + dlon * t),
             );
             return Some((mid, total));
         }
@@ -323,14 +325,12 @@ impl CollisionGrid {
     }
 }
 
+#[derive(Clone, Copy)]
 struct CandidateLabel {
     layer_order: usize,
     priority: f64,
     row: usize,
-    text: String,
     screen_pos: [f32; 2],
-    font_size_pt: f32,
-    accent_rgb: [u8; 3],
 }
 
 /// Project visible vector layer labels onto `viewport_rect = [left, top, width, height]`
@@ -364,15 +364,14 @@ pub(super) fn project_and_decollide_labels(
     let mut candidates: Vec<CandidateLabel> = Vec::new();
 
     for (layer_order, layer) in layers.iter().enumerate() {
-        let Some(column) = layer.label_style.column.as_deref() else {
+        if layer.label_style.column.is_none() {
             continue;
-        };
+        }
         if let Some(max_h) = layer.label_style.max_camera_height_m
             && cam_height_m > max_h
         {
             continue;
         }
-        let font_size_pt = layer.label_style.font_size_pt.clamp(9.0, 20.0);
 
         for (row, anchor) in layer.anchors.iter().enumerate() {
             let Some(anchor) = anchor else {
@@ -397,19 +396,13 @@ pub(super) fn project_and_decollide_labels(
             {
                 continue;
             }
-            let Some(text) = format_label_text(layer.table, row, column) else {
-                continue;
-            };
             let x_pt = rect_left + ((ndc_x + 1.0) * 0.5) as f32 * rect_w;
             let y_pt = rect_top + ((1.0 - ndc_y) * 0.5) as f32 * rect_h;
             candidates.push(CandidateLabel {
                 layer_order,
                 priority: anchor.priority,
                 row,
-                text,
                 screen_pos: [x_pt, y_pt],
-                font_size_pt,
-                accent_rgb: layer.accent_rgb,
             });
         }
     }
@@ -432,14 +425,24 @@ pub(super) fn project_and_decollide_labels(
     let rect_right = rect_left + rect_w;
     let rect_bottom = rect_top + rect_h;
 
+    // Format label text lazily after sorting so dense cadastres stop allocating
+    // strings once `MAX_VISIBLE_LABELS` have been placed.
     for cand in candidates {
         if placed.len() >= MAX_VISIBLE_LABELS {
             break;
         }
-        let char_count = cand.text.chars().count().max(1) as f32;
+        let layer = &layers[cand.layer_order];
+        let Some(column) = layer.label_style.column.as_deref() else {
+            continue;
+        };
+        let Some(text) = format_label_text(layer.table, cand.row, column) else {
+            continue;
+        };
+        let font_size_pt = layer.label_style.font_size_pt.clamp(9.0, 20.0);
+        let char_count = text.chars().count().max(1) as f32;
         // Conservative proportional-font width estimate (~0.62 em/char).
-        let text_w = char_count * cand.font_size_pt * 0.62;
-        let text_h = cand.font_size_pt * 1.25;
+        let text_w = char_count * font_size_pt * 0.62;
+        let text_h = font_size_pt * 1.25;
         let half_w = text_w * 0.5 + LABEL_PAD_X_PT + LABEL_MARGIN_PT;
         let half_h = text_h * 0.5 + LABEL_PAD_Y_PT + LABEL_MARGIN_PT;
 
@@ -461,10 +464,10 @@ pub(super) fn project_and_decollide_labels(
         };
         if grid.try_insert(bbox) {
             placed.push(ProjectedVectorLabel {
-                text: cand.text,
+                text,
                 screen_pos: cand.screen_pos,
-                font_size_pt: cand.font_size_pt,
-                accent_rgb: cand.accent_rgb,
+                font_size_pt,
+                accent_rgb: layer.accent_rgb,
             });
         }
     }

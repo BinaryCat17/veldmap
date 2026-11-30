@@ -37,14 +37,6 @@ impl VectorFormatKind {
     }
 }
 
-/// Check whether `path` has a GeoJSON extension (`.geojson` or `.json`).
-#[cfg(test)]
-pub(crate) fn is_geojson_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("geojson") || e.eq_ignore_ascii_case("json"))
-}
-
 /// Check whether `path` has a supported local vector extension
 /// (`.geojson`, `.json`, `.gpkg`, or `.shp`).
 ///

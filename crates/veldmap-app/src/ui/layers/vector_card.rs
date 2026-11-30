@@ -88,7 +88,7 @@ fn show_style_and_label_controls(
 
         match &mut style.fill_mode {
             VectorFillMode::Uniform => {}
-            VectorFillMode::Categorized { column, .. } => {
+            VectorFillMode::Categorized { column, rules, .. } => {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Field:").small());
                     egui::ComboBox::from_id_salt(("vec_cat_col", layer.id))
@@ -102,6 +102,7 @@ fn show_style_and_label_controls(
                                     && column != &col_info.name
                                 {
                                     *column = col_info.name.clone();
+                                    rules.clear();
                                     changed = true;
                                 }
                             }
@@ -112,6 +113,8 @@ fn show_style_and_label_controls(
                 column,
                 colormap,
                 invert_colormap,
+                min_override,
+                max_override,
                 ..
             } => {
                 ui.horizontal(|ui| {
@@ -127,6 +130,8 @@ fn show_style_and_label_controls(
                                     && column != &col_info.name
                                 {
                                     *column = col_info.name.clone();
+                                    *min_override = None;
+                                    *max_override = None;
                                     changed = true;
                                 }
                             }

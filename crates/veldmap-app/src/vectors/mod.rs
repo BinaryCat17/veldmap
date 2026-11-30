@@ -23,8 +23,6 @@ use crate::worker::SingleThreadWorker;
 use crate::{clamp_opacity, display_name_from_path};
 
 pub(crate) use labels::ProjectedVectorLabel;
-#[cfg(test)]
-pub(crate) use loader::is_geojson_path;
 pub(crate) use loader::{VectorFormatKind, is_vector_path};
 pub(crate) use style::{
     LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorColumnInfo, VectorFillMode, VectorStyle,
@@ -446,8 +444,17 @@ impl VectorLayerStack {
         if layer.style == style {
             return false;
         }
+        // Only recompute the slot-1 per-vertex color table and bump `style_rev`
+        // when per-feature fill colors actually change (stroke width, label, or
+        // uniform color/alpha edits flow through `VectorUniform` without a GPU
+        // color-buffer write).
+        let fill_colors_changed = layer.style.fill_mode != style.fill_mode
+            || (!matches!(style.fill_mode, VectorFillMode::Uniform)
+                && layer.style.fill_alpha != style.fill_alpha);
         layer.style = style;
-        layer.recompute_style_colors();
+        if fill_colors_changed {
+            layer.recompute_style_colors();
+        }
         true
     }
 

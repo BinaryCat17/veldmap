@@ -20,7 +20,7 @@ pub(crate) const PROJECT_FILE_SUFFIX: &str = ".veldmap.json";
 const MAX_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Return whether `path` is a `.veldmap.json` project file (checked before
-/// `is_geojson_path`, which matches generic `.json`).
+/// `is_vector_path`, which matches generic `.json`).
 pub(crate) fn is_project_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())

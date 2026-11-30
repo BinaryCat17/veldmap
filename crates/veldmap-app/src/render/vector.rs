@@ -200,7 +200,7 @@ impl VectorRenderer {
             let fill_alpha = fill_linear[3];
             let line_alpha = line_linear[3];
             let stroke_half_width_px =
-                (layer.stroke_width_px.max(1.0) * ppp * 0.5).clamp(0.5, 16.0);
+                (layer.stroke_width_px.max(0.5) * ppp * 0.5).clamp(0.5, 16.0);
             let hatch_spacing_px = if layer.hatch_spacing_px > 0.5 {
                 (layer.hatch_spacing_px * ppp).clamp(4.0, 128.0)
             } else {
