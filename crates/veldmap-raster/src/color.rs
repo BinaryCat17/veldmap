@@ -142,15 +142,16 @@ pub(crate) fn average_premul_srgb_rgba8_block(
             *acc += f64::from(to_lin[usize::from(src[off + ch])]);
         }
     }
-    if a_sum <= 1e-9 {
+    let count = offsets.len().max(1) as f64;
+    let out_a = ((a_sum / count) * 255.0).round().clamp(0.0, 255.0) as u8;
+    if out_a == 0 {
         out[..4].copy_from_slice(&[0, 0, 0, 0]);
         return;
     }
-    let count = offsets.len().max(1) as f64;
     for (ch, acc) in lin_rgb.iter().enumerate() {
         out[ch] = linear_to_srgb_u8((*acc / count) as f32, to_srgb);
     }
-    out[3] = ((a_sum / count) * 255.0).round().clamp(0.0, 255.0) as u8;
+    out[3] = out_a;
 }
 
 #[cfg(test)]

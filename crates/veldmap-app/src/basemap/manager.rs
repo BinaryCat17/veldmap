@@ -23,7 +23,7 @@ use super::bundled::{
     BUNDLED_MAX_LEVEL, BUNDLED_POLAR_MAX_LEVEL, BUNDLED_TILE_PX, BundledBasemapProvider,
 };
 use super::polar_rim::PolarRimTracker;
-use super::policy::BasemapCarrierPolicy;
+use super::policy::{BasemapCarrierPolicy, PASS2_XYZ_DECODE_REV};
 use super::{
     BasemapStatusSnapshot, BasemapSyncOutcome, LiveStreamStatus, XyzOverlayEdit, XyzOverlayId,
     XyzOverlayMutation, XyzOverlaySummary,
@@ -307,9 +307,27 @@ impl TileStreamManager {
         manager
     }
 
-    /// Push the full combined active spec list (Pass-1 basemap + visible Pass-2
+    /// Prune stale `wanted_live` keys for removed/hidden streams and push the
+    /// full combined active spec list (Pass-1 basemap + visible Pass-2
     /// transparent XYZ overlays) into [`LiveTilePipeline`].
-    fn sync_pipeline_specs(&self) {
+    fn sync_pipeline_specs(&mut self) {
+        let pass1_source = self
+            .active_live_spec
+            .as_ref()
+            .map(LiveBasemapSpec::source_id);
+        self.wanted_live.retain(|key| {
+            if key.decode_rev == PASS2_XYZ_DECODE_REV {
+                self.xyz_overlays.iter().any(|ov| {
+                    ov.visible
+                        && ov
+                            .active_spec
+                            .as_ref()
+                            .is_some_and(|s| s.source_id() == key.source)
+                })
+            } else {
+                pass1_source == Some(key.source)
+            }
+        });
         let Some(pipeline) = &self.live_pipeline else {
             return;
         };

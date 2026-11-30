@@ -484,19 +484,26 @@ impl VeldmapApp {
                     .settings
                     .sync_from_settings(self.storage.settings());
             }
-            SettingsAction::AddActiveXyzAsOverlay { draft, profile } => {
+            SettingsAction::AddActiveXyzAsOverlay(draft) => {
+                let xyz_valid = draft.xyz.validation_error().is_none();
                 let _ = self.storage.mutate_settings(|s| draft.apply_into(s));
                 let _ = self.sync_scene_settings();
-                let xyz_settings = self.storage.settings().xyz.clone();
-                self.scene.add_xyz_overlay(
-                    crate::basemap::XyzOverlayOpenSpec::from_profile(&profile),
-                    &xyz_settings,
-                );
-                self.persist_session_snapshot(false, &[]);
+                if xyz_valid {
+                    let xyz_settings = self.storage.settings().xyz.clone();
+                    if let Some(profile) =
+                        xyz_settings.active_profile().filter(|p| p.is_configured())
+                    {
+                        self.scene.add_xyz_overlay(
+                            crate::basemap::XyzOverlayOpenSpec::from_profile(profile),
+                            &xyz_settings,
+                        );
+                        self.persist_session_snapshot(false, &[]);
+                        self.open_workbench_tab(WorkbenchTab::Layers);
+                    }
+                }
                 self.panels
                     .settings
                     .sync_from_settings(self.storage.settings());
-                self.open_workbench_tab(WorkbenchTab::Layers);
                 needs_repaint = true;
             }
             SettingsAction::ClearDiskCache => {

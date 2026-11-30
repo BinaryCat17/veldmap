@@ -399,4 +399,24 @@ fn premultiplied_decode_premultiplies_in_linear_light_and_builds_fringe_free_mip
         (lin_r / a - 1.0).abs() < 0.03,
         "premul mip must preserve pure white energy without dark fringe: mip1={mip1:?}, lin_r={lin_r}, a={a}"
     );
+
+    // Sub-LSB alpha average (1/255 across 4 pixels rounds to alpha=0) must emit
+    // strictly `[0, 0, 0, 0]` rather than non-zero RGB with zero alpha.
+    let mut faint_png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut faint_png, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("header");
+        writer
+            .write_image_data(&[255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .expect("write");
+    }
+    let faint_premul =
+        decode_map_tile_premultiplied_with_mipmaps(&faint_png).expect("faint premul");
+    assert_eq!(
+        faint_premul.mip_data(1).expect("faint mip1"),
+        &[0, 0, 0, 0],
+        "premul mip rounding to alpha=0 must zero RGB to prevent additive glow"
+    );
 }

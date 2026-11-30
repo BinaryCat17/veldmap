@@ -55,11 +55,12 @@ pub(crate) fn strip_http_scheme(url: &str) -> Option<&str> {
 }
 
 /// Split `after_scheme` (the slice immediately following `"://"`) at the first
-/// `/`, `?`, or `#` into authority and `tail`, then split optional `userinfo@`
-/// using the rightmost `@` within the authority.
+/// `/`, `\`, `?`, or `#` (matching WHATWG special-scheme authority termination)
+/// into authority and `tail`, then split optional `userinfo@` using the
+/// rightmost `@` within the authority.
 pub(crate) fn split_authority_and_userinfo(after_scheme: &str) -> AuthorityParts<'_> {
     let auth_end = after_scheme
-        .find(['/', '?', '#'])
+        .find(['/', '\\', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
     let tail = &after_scheme[auth_end..];

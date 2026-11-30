@@ -232,4 +232,18 @@ fn xyz_template_sanitization_preserves_placeholders_and_benign_params_and_strips
         "https://evil.example.com/{z}/{x}/{y}.png",
         "https://tiles.example.com/{z}/{x}/{y}.png"
     ));
+    // Backslash terminates authority under WHATWG http(s) URL parsing; a
+    // `evil\@trusted` authority-confusion payload must NEVER match `trusted` or
+    // be rewritten into `trusted` during persistence sanitization.
+    assert!(!same_xyz_template_origin(
+        "https://evil.example.com\\@tiles.example.com/{z}/{x}/{y}.png?key={key}",
+        "https://tiles.example.com/{z}/{x}/{y}.png?key={key}"
+    ));
+    assert_eq!(
+        sanitize_xyz_url_template_for_persistence(
+            "https://evil.example.com\\@tiles.example.com/{z}/{x}/{y}.png?key={key}"
+        )
+        .as_deref(),
+        Some("https://evil.example.com\\@tiles.example.com/{z}/{x}/{y}.png?key={key}")
+    );
 }

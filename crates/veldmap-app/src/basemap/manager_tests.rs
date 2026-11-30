@@ -663,6 +663,61 @@ fn ellipsoid_only_schedules_pass2_xyz_overlays_with_independent_high_zoom_and_pr
     assert!(mut_out.evict_pass2_source.is_some());
     assert!(!h.manager.has_active_xyz_overlays());
     assert_eq!(h.manager.appetite_weight_bytes(), 0);
+    assert!(
+        h.manager.wanted_live.is_empty(),
+        "removing Pass-2 overlay must prune its PASS2_XYZ_DECODE_REV keys from wanted_live"
+    );
+}
+
+#[test]
+fn hiding_or_removing_shared_source_pass2_overlay_prunes_only_pass2_wanted_keys() {
+    let profile = XyzProfile {
+        name: "Shared Feed".to_owned(),
+        url_template: "https://shared.example.test/{z}/{x}/{y}.png".to_owned(),
+        api_key: String::new(),
+        tms_flip_y: false,
+        max_level: 14,
+        attribution: "Shared".to_owned(),
+    };
+    let mut settings = settings_with_basemap(BasemapSelection::CustomXyz);
+    settings.xyz = XyzSettings::from_single_profile(profile.clone());
+    let mut h = BasemapTestHarness::without_storage(&settings);
+    let shared_src = h.manager.active_source();
+
+    let ov_id = h
+        .manager
+        .add_xyz_overlay(XyzOverlayOpenSpec::from_profile(&profile), &settings.xyz);
+    let tile_id = QuadTileId {
+        scheme: PlanetaryScheme::WebMercator,
+        level: 4,
+        x: 8,
+        y: 5,
+    };
+    let pass1_key = source_tile_key(shared_src, tile_id);
+    let pass2_key = super::super::policy::pass2_xyz_tile_key(shared_src, tile_id);
+    h.manager.wanted_live.insert(pass1_key);
+    h.manager.wanted_live.insert(pass2_key);
+
+    // Hiding the Pass-2 overlay prunes PASS2_XYZ_DECODE_REV without touching Pass-1.
+    assert!(
+        h.manager
+            .edit_xyz_overlay(ov_id, XyzOverlayEdit::SetVisible(false))
+            .changed
+    );
+    assert!(h.manager.wanted_live.contains(&pass1_key));
+    assert!(!h.manager.wanted_live.contains(&pass2_key));
+
+    // Re-showing and removing likewise prunes only Pass-2 keys on the shared SourceId.
+    assert!(
+        h.manager
+            .edit_xyz_overlay(ov_id, XyzOverlayEdit::SetVisible(true))
+            .changed
+    );
+    h.manager.wanted_live.insert(pass2_key);
+    let mut_out = h.manager.edit_xyz_overlay(ov_id, XyzOverlayEdit::Remove);
+    assert_eq!(mut_out.evict_pass2_source, Some(shared_src));
+    assert!(h.manager.wanted_live.contains(&pass1_key));
+    assert!(!h.manager.wanted_live.contains(&pass2_key));
 }
 
 #[test]

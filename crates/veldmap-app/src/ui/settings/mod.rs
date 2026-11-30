@@ -35,10 +35,7 @@ pub(crate) enum SettingsAction {
     ApplyDraft(Box<AppSettingsDraft>),
     /// Save the current draft and add the active BYOK XYZ profile as a Pass-2
     /// transparent XYZ tile overlay.
-    AddActiveXyzAsOverlay {
-        draft: Box<AppSettingsDraft>,
-        profile: XyzProfile,
-    },
+    AddActiveXyzAsOverlay(Box<AppSettingsDraft>),
     /// Request an asynchronous SQLite disk cache clear off the UI thread.
     ClearDiskCache,
 }
@@ -186,33 +183,19 @@ pub(crate) fn show_settings_window(
                         &mut state.draft.gpu_tile_cache_max_mb,
                         &mut actions,
                     );
-                    let custom_ok = state.custom_validation().is_ok();
-                    let active_ready = custom_ok
-                        && state
-                            .draft
-                            .xyz
-                            .active_profile()
-                            .is_some_and(XyzProfile::is_configured);
                     (
                         validate_gibs_date(&state.draft.gibs_date),
-                        custom_ok,
-                        active_ready,
+                        state.custom_validation().is_ok(),
+                        false,
                         state.draft.stac.validation_error().is_none(),
                     )
                 }
                 SettingsTab::StacCloud => {
                     let stac_valid = show_stac_tab(ui, &mut state.draft.stac);
-                    let custom_ok = state.custom_validation().is_ok();
-                    let active_ready = custom_ok
-                        && state
-                            .draft
-                            .xyz
-                            .active_profile()
-                            .is_some_and(XyzProfile::is_configured);
                     (
                         validate_gibs_date(&state.draft.gibs_date),
-                        custom_ok,
-                        active_ready,
+                        state.custom_validation().is_ok(),
+                        false,
                         stac_valid,
                     )
                 }
@@ -244,7 +227,7 @@ pub(crate) fn show_settings_window(
                     actions.push(SettingsAction::ApplyDraft(Box::new(next)));
                 }
                 if state.active_tab == SettingsTab::Basemap
-                    && let Some(profile) = state.draft.xyz.active_profile().cloned()
+                    && state.draft.xyz.active_profile().is_some()
                     && ui
                         .add_enabled(
                             active_custom_ready && stac_valid,
@@ -255,10 +238,9 @@ pub(crate) fn show_settings_window(
                         )
                         .clicked()
                 {
-                    actions.push(SettingsAction::AddActiveXyzAsOverlay {
-                        draft: Box::new(state.draft.clone()),
-                        profile,
-                    });
+                    actions.push(SettingsAction::AddActiveXyzAsOverlay(Box::new(
+                        state.draft.clone(),
+                    )));
                 }
                 if !basemap_valid && state.active_tab != SettingsTab::Basemap {
                     ui.colored_label(

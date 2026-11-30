@@ -9,8 +9,8 @@
 use veldmap_core::tile::{DecodedTile, PixelFormat, max_mip_levels, mip_dimensions};
 
 use crate::color::{
-    average_premul_srgb_rgba8_block, average_srgb_rgba8_block, linear_to_srgb_lut,
-    srgb_to_linear_lut,
+    LINEAR_TO_SRGB_LUT_LEN, average_premul_srgb_rgba8_block, average_srgb_rgba8_block,
+    linear_to_srgb_lut, srgb_to_linear_lut,
 };
 
 /// Target-dimension rounding policy for 2x box downsampling.
@@ -46,17 +46,16 @@ impl DownsampleRounding {
     }
 }
 
-/// Alpha-weighted linear-light 2x box downsample for `Rgba8UnormSrgb` under
-/// `rounding` (`Ceil` for `1..=2` pyramid cascades; `Floor` for `1..=3` GPU
-/// mipmap chains folding trailing odd edges).
-///
-/// Keeps fully transparent blocks deterministic `[0, 0, 0, 0]`.
-pub(crate) fn downsample_rgba8_2x(
+fn downsample_rgba8_2x_with<F>(
     src: &[u8],
     w: u32,
     h: u32,
     rounding: DownsampleRounding,
-) -> Vec<u8> {
+    mut avg_block: F,
+) -> Vec<u8>
+where
+    F: FnMut(&[u8], &[usize], &[f32; 256], &[u8; LINEAR_TO_SRGB_LUT_LEN], &mut [u8]),
+{
     if w == 0 || h == 0 {
         return Vec::new();
     }
@@ -81,7 +80,7 @@ pub(crate) fn downsample_rgba8_2x(
                 }
             }
             let out_px = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
-            average_srgb_rgba8_block(
+            avg_block(
                 src,
                 &offsets[..n],
                 to_lin,
@@ -91,6 +90,20 @@ pub(crate) fn downsample_rgba8_2x(
         }
     }
     out
+}
+
+/// Alpha-weighted linear-light 2x box downsample for `Rgba8UnormSrgb` under
+/// `rounding` (`Ceil` for `1..=2` pyramid cascades; `Floor` for `1..=3` GPU
+/// mipmap chains folding trailing odd edges).
+///
+/// Keeps fully transparent blocks deterministic `[0, 0, 0, 0]`.
+pub(crate) fn downsample_rgba8_2x(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    rounding: DownsampleRounding,
+) -> Vec<u8> {
+    downsample_rgba8_2x_with(src, w, h, rounding, average_srgb_rgba8_block)
 }
 
 #[inline]
@@ -227,39 +240,7 @@ fn generate_scientific_mipmaps(tile: &mut DecodedTile) {
 /// alpha so hardware `FilterMode::Linear` sampling across mip levels remains
 /// fringe-free.
 fn downsample_premul_rgba8_2x(src: &[u8], w: u32, h: u32, rounding: DownsampleRounding) -> Vec<u8> {
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    debug_assert_eq!(src.len(), (w as usize) * (h as usize) * 4);
-
-    let to_lin = srgb_to_linear_lut();
-    let to_srgb = linear_to_srgb_lut();
-    let (dw, dh) = (rounding.target_dim(w), rounding.target_dim(h));
-    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    for dy in 0..dh {
-        let (y0, y1) = rounding.span(dy, dh, h);
-        for dx in 0..dw {
-            let (x0, x1) = rounding.span(dx, dw, w);
-            let mut offsets = [0usize; 9];
-            let mut n = 0usize;
-            for y in y0..y1 {
-                let row = (y as usize) * (w as usize);
-                for x in x0..x1 {
-                    offsets[n] = (row + (x as usize)) * 4;
-                    n += 1;
-                }
-            }
-            let out_px = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
-            average_premul_srgb_rgba8_block(
-                src,
-                &offsets[..n],
-                to_lin,
-                to_srgb,
-                &mut out[out_px..out_px + 4],
-            );
-        }
-    }
-    out
+    downsample_rgba8_2x_with(src, w, h, rounding, average_premul_srgb_rgba8_block)
 }
 
 /// Populate the complete CPU premultiplied linear-light mipmap chain on `tile`
