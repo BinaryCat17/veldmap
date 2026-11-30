@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
 use veldmap_core::sync::lock_unpoisoned;
 use veldmap_core::tile::{
@@ -20,7 +21,8 @@ use super::prefetch::RemotePrefetcher;
 use super::{BandAssetPersistEntry, CrsOverride, RemoteAssetPersistInfo};
 
 /// Authentication policy for opening a remote Cloud-Optimized GeoTIFF.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum StacCogAuthMode {
     /// Zero-auth public scene (built-in sample scenes).
     None,
@@ -376,21 +378,28 @@ impl RasterAsset {
 
     /// Snapshot this constituent band asset for workspace persistence.
     pub(super) fn persist_band_asset(&self) -> BandAssetPersistEntry {
-        let band_index = match self.stream.meta().spec.band {
-            veldmap_core::tile::BandKey::Index(idx) => idx,
-            _ => 0,
-        };
+        let band = self.stream.meta().spec.band;
+        let band_name = matches!(band, veldmap_core::tile::BandKey::Named(_))
+            .then(|| {
+                self.source
+                    .description()
+                    .band_info(band)
+                    .and_then(|info| info.name.clone())
+            })
+            .flatten();
         match &self.origin {
             LayerOrigin::Local { path } => BandAssetPersistEntry::Local {
                 label: self.label.clone(),
                 path: path.clone(),
                 crs_override: self.geo.crs_override().cloned(),
-                band_index,
+                band,
+                band_name,
             },
             LayerOrigin::Remote { meta, .. } => BandAssetPersistEntry::Remote {
                 label: self.label.clone(),
                 remote: meta.to_persist_info(),
-                band_index,
+                band,
+                band_name,
             },
         }
     }

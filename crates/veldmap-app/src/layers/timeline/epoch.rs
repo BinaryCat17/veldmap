@@ -1,12 +1,13 @@
 //! Epoch metadata, completion outcomes, and canonical dual-epoch comparison
 //! eligibility for [`super::TimelineLayerData`].
 
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::StreamKey;
 
 use super::super::asset::RasterAsset;
-use super::super::band_math::{BandMathPreset, BandMathStyle};
+use super::super::band_math::BandMathStyle;
 use super::super::scene_content::SceneContent;
 use super::super::style::{LayerStyle, LayerStyleSpec};
 use super::types::TimelineEpochSourceSpec;
@@ -25,7 +26,8 @@ pub(in crate::layers) struct LoadingEpochBuildContext {
     pub(in crate::layers) label: String,
     pub(in crate::layers) single_style: Option<LayerStyleSpec>,
     pub(in crate::layers) needs_band_math_style: bool,
-    pub(in crate::layers) recipe_preset: Option<BandMathPreset>,
+    pub(in crate::layers) recipe_id: Option<String>,
+    pub(in crate::layers) qa_schema: Option<QaMaskSchema>,
 }
 
 /// Opened epoch payload boxed inside [`TimelineEpochComplete::Ready`].
@@ -58,13 +60,13 @@ pub(in crate::layers) struct CompletedEpochOpen {
 /// gating stays consistent.
 pub(super) enum ReadyComparePair<'a> {
     ScalarDiffBandSet {
-        scl_a: Option<&'a RasterAsset>,
-        scl_b: Option<&'a RasterAsset>,
+        qa_a: Option<&'a RasterAsset>,
+        qa_b: Option<&'a RasterAsset>,
     },
     ScalarDiffSingle,
     CrossFadeBandSet {
-        scl_a: Option<&'a RasterAsset>,
-        scl_b: Option<&'a RasterAsset>,
+        qa_a: Option<&'a RasterAsset>,
+        qa_b: Option<&'a RasterAsset>,
     },
     CrossFadeSingle,
 }

@@ -47,6 +47,34 @@ pub(crate) use self::frame::SceneRepaintHint;
 use self::frame::{CachedFrameSnapshot, FrameState};
 use self::vram::VramBudgetState;
 
+/// Unified layer-open specification dispatching every raster layer kind through
+/// [`SceneState::open_layer`].
+#[derive(Clone, Debug)]
+pub(crate) enum LayerOpenSpec {
+    LocalRaster {
+        path: std::path::PathBuf,
+        fly_to: bool,
+        visible: bool,
+        opacity: f32,
+        crs_override: Option<CrsOverride>,
+        style: Option<crate::layers::LayerStyleSpec>,
+        restore_id: Option<u64>,
+    },
+    RemoteCog(RemoteCogRequest),
+    BandMath(RemoteBandMathRequest),
+    Timeline(crate::layers::TimelineOpenRequest),
+    DemMosaic(crate::layers::DemMosaicOpenRequest),
+    CatalogMosaic(crate::layers::CatalogMosaicOpenRequest),
+}
+
+/// Outcome of [`SceneState::open_layer`]: either queued for background I/O or
+/// synchronously created with a live [`LayerId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenLayerOutcome {
+    Queued,
+    Opened(LayerId),
+}
+
 /// Unified background I/O event drained from both raster and vector managers at
 /// the start of each frame.
 #[derive(Clone, Debug)]
@@ -450,6 +478,66 @@ impl SceneState {
             self.mark_dirty();
         }
         changed || mosaics_changed
+    }
+
+    /// Restore a persisted [`SceneClock`] snapshot (date, provenance mode,
+    /// pinned comparison, and non-locked `auto_stream_paused`), synchronizing
+    /// dated basemaps, timelines, mosaics, and the network gate.
+    pub(crate) fn restore_scene_clock(&mut self, clock: SceneClock) {
+        let _ = self.set_scene_clock_date(clock.active_date());
+        let _ = self.set_scene_clock_mode(clock.mode());
+        if let Some(cmp) = clock.comparison() {
+            let _ = self.pin_scene_clock_comparison(cmp.epoch_a_date(), cmp.epoch_b_date());
+        } else {
+            let _ = self.clear_scene_clock_comparison();
+        }
+        if !self.offline_locked {
+            let _ = self.set_scene_clock_paused(clock.auto_stream_paused());
+        }
+    }
+
+    /// Dispatch any raster [`LayerOpenSpec`] through a single entry point,
+    /// returning [`OpenLayerOutcome::Queued`] for async opens or
+    /// [`OpenLayerOutcome::Opened`] for synchronous layers (`Timeline`,
+    /// `DemMosaic`, `CatalogMosaic`).
+    pub(crate) fn open_layer(&mut self, spec: LayerOpenSpec) -> Result<OpenLayerOutcome, String> {
+        match spec {
+            LayerOpenSpec::LocalRaster {
+                path,
+                fly_to,
+                visible,
+                opacity,
+                crs_override,
+                style,
+                restore_id,
+            } => {
+                self.begin_open_overlay(OpenOverlayRequest {
+                    path: &path,
+                    fly_to,
+                    visible,
+                    opacity,
+                    crs_override,
+                    style,
+                    restore_id,
+                })?;
+                Ok(OpenLayerOutcome::Queued)
+            }
+            LayerOpenSpec::RemoteCog(req) => {
+                self.begin_open_remote_cog(req)?;
+                Ok(OpenLayerOutcome::Queued)
+            }
+            LayerOpenSpec::BandMath(req) => {
+                self.begin_open_remote_band_math(req)?;
+                Ok(OpenLayerOutcome::Queued)
+            }
+            LayerOpenSpec::Timeline(req) => self.open_timeline(req).map(OpenLayerOutcome::Opened),
+            LayerOpenSpec::DemMosaic(req) => {
+                self.open_dem_mosaic(req).map(OpenLayerOutcome::Opened)
+            }
+            LayerOpenSpec::CatalogMosaic(req) => {
+                self.open_catalog_mosaic(req).map(OpenLayerOutcome::Opened)
+            }
+        }
     }
 
     /// Open a live Sentinel-2 L2A `CatalogTemporalMosaic` layer synced to the

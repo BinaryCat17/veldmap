@@ -706,6 +706,12 @@ impl OverlayManager {
                     }
                     super::mosaic::DynamicSceneMosaic::CatalogTemporal(_) => None,
                 },
+                super::layer::LayerKind::BandMath(bm) => {
+                    if layer.is_active() && bm.has_dem_mosaic_operand() {
+                        dem_mosaic_sync_ids.push(layer.id());
+                    }
+                    None
+                }
                 super::layer::LayerKind::Timeline(_) => {
                     if layer.is_active() {
                         timeline_sync_ids.push(layer.id());
@@ -752,7 +758,7 @@ impl OverlayManager {
 
         // Phase 3: build draw patches from cached carriers and schedule missing
         // tiles frame-wide via two-sweep round-robin (Sweep 1 coarse roots across
-        // all active scenes/bands + SCL, then Sweep 2 finer rungs).
+        // all active scenes/bands + QA, then Sweep 2 finer rungs).
         let mut scheduled_work: Vec<ScheduledAssetWork<'_>> = Vec::new();
         let mut draw_layers = Vec::new();
         {

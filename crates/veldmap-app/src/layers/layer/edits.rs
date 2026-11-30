@@ -229,7 +229,7 @@ impl OverlayLayer {
 
     /// Apply a `BandMath` style edit strictly to `BandMath` layers, rejecting
     /// `SingleRaster`, `Timeline`, and `DynamicMosaic` layers cleanly.
-    /// Returns `(changed, disabled_scl_streams)`.
+    /// Returns `(changed, disabled_qa_streams)`.
     pub(in crate::layers) fn apply_band_math_edit(
         &mut self,
         edit: BandMathEdit,
@@ -240,8 +240,8 @@ impl OverlayLayer {
                     return (false, Vec::new());
                 }
                 let mut disabled = Vec::new();
-                if matches!(edit, BandMathEdit::SetSclEnabled(false))
-                    && let Some(sk) = bm.disable_scl_wanted()
+                if matches!(edit, BandMathEdit::SetQaMaskEnabled(false))
+                    && let Some(sk) = bm.disable_qa_wanted()
                 {
                     disabled.push(sk);
                 }
@@ -267,7 +267,7 @@ impl OverlayLayer {
     }
 
     /// Apply a `BandMath` style edit strictly to `Timeline` layers.
-    /// Returns `(changed, disabled_scl_streams)`.
+    /// Returns `(changed, disabled_qa_streams)`.
     pub(in crate::layers) fn apply_timeline_band_math_edit(
         &mut self,
         edit: BandMathEdit,

@@ -1,8 +1,9 @@
-//! Tagged persisted raster layer entries (`local_raster`, `remote_cog`,
-//! `band_math`, `timeline`) shared between `session.json` and portable
-//! `.veldmap.json` project files.
+//! Tagged v3 persisted raster layer entries (`local_raster`, `remote_cog`,
+//! `band_math`, `timeline`, `dem_mosaic`, `catalog_mosaic`) shared between
+//! `session.json` and portable `.veldmap.json` project files.
 
 mod band_math;
+mod catalog_mosaic;
 mod dem_mosaic;
 mod remote;
 mod single;
@@ -10,7 +11,7 @@ mod timeline;
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use crate::layers::{CrsOverride, LayerStyleSpec};
@@ -20,6 +21,7 @@ use crate::layers::{OverlayPersistEntry, StacCogAuthMode};
 use super::wire::{SavedCrsOverride, SavedLayerStyle};
 
 pub(crate) use band_math::{SavedBandAssetSource, SavedBandMathEntry};
+pub(crate) use catalog_mosaic::SavedCatalogMosaicEntry;
 pub(crate) use dem_mosaic::SavedDemMosaicEntry;
 pub(crate) use remote::SavedRemoteAssetRef;
 pub(crate) use single::{SavedLocalRasterEntry, SavedRemoteCogEntry};
@@ -33,72 +35,33 @@ pub(super) fn default_one_f32() -> f32 {
     1.0
 }
 
-/// Tagged persisted raster layer entry in painter's order (bottom-to-top).
-///
-/// Serializes strictly as tagged JSON (`"kind": "local_raster" | "remote_cog" | "band_math" | "timeline"`),
-/// while deserializing both the tagged v2 schema and legacy v1 untagged local
-/// raster entries seamlessly.
-#[derive(Clone, Debug, PartialEq)]
+pub(super) fn default_diff_min() -> f64 {
+    -0.5
+}
+
+pub(super) fn default_diff_max() -> f64 {
+    0.5
+}
+
+pub(super) fn sanitize_diff_stretch(min: &mut f64, max: &mut f64) {
+    if !min.is_finite() || !max.is_finite() || (*max - *min).abs() <= 1e-12 {
+        *min = -0.5;
+        *max = 0.5;
+    } else if *min > *max {
+        std::mem::swap(min, max);
+    }
+}
+
+/// Tagged v3 persisted raster layer entry in painter's order (bottom-to-top).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum SavedLayerEntry {
     LocalRaster(SavedLocalRasterEntry),
     RemoteCog(SavedRemoteCogEntry),
-    BandMath(SavedBandMathEntry),
+    BandMath(Box<SavedBandMathEntry>),
     Timeline(Box<SavedTimelineEntry>),
     DemMosaic(SavedDemMosaicEntry),
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum SavedLayerEntryRef<'a> {
-    LocalRaster(&'a SavedLocalRasterEntry),
-    RemoteCog(&'a SavedRemoteCogEntry),
-    BandMath(&'a SavedBandMathEntry),
-    Timeline(&'a SavedTimelineEntry),
-    DemMosaic(&'a SavedDemMosaicEntry),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum SavedLayerEntryTagged {
-    LocalRaster(SavedLocalRasterEntry),
-    RemoteCog(SavedRemoteCogEntry),
-    BandMath(SavedBandMathEntry),
-    Timeline(Box<SavedTimelineEntry>),
-    DemMosaic(SavedDemMosaicEntry),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SavedLayerEntryWire {
-    Tagged(SavedLayerEntryTagged),
-    LegacyLocal(SavedLocalRasterEntry),
-}
-
-impl Serialize for SavedLayerEntry {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let tagged = match self {
-            Self::LocalRaster(e) => SavedLayerEntryRef::LocalRaster(e),
-            Self::RemoteCog(e) => SavedLayerEntryRef::RemoteCog(e),
-            Self::BandMath(e) => SavedLayerEntryRef::BandMath(e),
-            Self::Timeline(e) => SavedLayerEntryRef::Timeline(e),
-            Self::DemMosaic(e) => SavedLayerEntryRef::DemMosaic(e),
-        };
-        tagged.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for SavedLayerEntry {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = SavedLayerEntryWire::deserialize(deserializer)?;
-        Ok(match wire {
-            SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::LocalRaster(e))
-            | SavedLayerEntryWire::LegacyLocal(e) => Self::LocalRaster(e),
-            SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::RemoteCog(e)) => Self::RemoteCog(e),
-            SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::BandMath(e)) => Self::BandMath(e),
-            SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::Timeline(e)) => Self::Timeline(e),
-            SavedLayerEntryWire::Tagged(SavedLayerEntryTagged::DemMosaic(e)) => Self::DemMosaic(e),
-        })
-    }
+    CatalogMosaic(Box<SavedCatalogMosaicEntry>),
 }
 
 impl SavedLayerEntry {
@@ -159,21 +122,24 @@ impl SavedLayerEntry {
                 visible,
                 opacity,
                 bands,
-                scl,
+                qa,
                 style,
-            } => Self::BandMath(SavedBandMathEntry::from_persist(
+            } => Self::BandMath(Box::new(SavedBandMathEntry::from_persist(
                 title,
                 visible,
                 opacity,
                 &bands,
-                scl.as_ref(),
+                qa.as_ref(),
                 &style,
-            )),
+            ))),
             OverlayPersistEntry::Timeline(entry) => {
                 Self::Timeline(Box::new(SavedTimelineEntry::from_persist(*entry)))
             }
             OverlayPersistEntry::DemMosaic(entry) => {
                 Self::DemMosaic(SavedDemMosaicEntry::from_persist(entry))
+            }
+            OverlayPersistEntry::CatalogMosaic(entry) => {
+                Self::CatalogMosaic(Box::new(SavedCatalogMosaicEntry::from_persist(*entry)))
             }
         }
     }
@@ -185,6 +151,7 @@ impl SavedLayerEntry {
             Self::BandMath(e) => e.title.clone(),
             Self::Timeline(e) => e.title.clone(),
             Self::DemMosaic(e) => e.title.clone(),
+            Self::CatalogMosaic(e) => e.title.clone(),
         }
     }
 
@@ -194,11 +161,12 @@ impl SavedLayerEntry {
             Self::RemoteCog(e) => e.url().to_owned(),
             Self::BandMath(e) => {
                 let n = e.bands.len();
-                let scl_part = if e.scl.is_some() { " + SCL" } else { "" };
-                format!("Band Math ({n} bands{scl_part})")
+                let qa_part = if e.qa.is_some() { " + QA" } else { "" };
+                format!("Band Math ({n} bands{qa_part})")
             }
             Self::Timeline(e) => format!("Timeline ({} epochs)", e.epochs.len()),
             Self::DemMosaic(e) => format!("Global DEM ({})", e.preset().default_title()),
+            Self::CatalogMosaic(e) => format!("Live Mosaic ({})", e.lens().label()),
         }
     }
 
@@ -206,7 +174,11 @@ impl SavedLayerEntry {
     pub(crate) fn crs_override(&self) -> Option<CrsOverride> {
         match self {
             Self::LocalRaster(e) => e.crs_override(),
-            Self::RemoteCog(_) | Self::BandMath(_) | Self::Timeline(_) | Self::DemMosaic(_) => None,
+            Self::RemoteCog(_)
+            | Self::BandMath(_)
+            | Self::Timeline(_)
+            | Self::DemMosaic(_)
+            | Self::CatalogMosaic(_) => None,
         }
     }
 
@@ -215,7 +187,9 @@ impl SavedLayerEntry {
         match self {
             Self::LocalRaster(e) => e.style(),
             Self::RemoteCog(e) => e.style(),
-            Self::BandMath(_) | Self::Timeline(_) | Self::DemMosaic(_) => None,
+            Self::BandMath(_) | Self::Timeline(_) | Self::DemMosaic(_) | Self::CatalogMosaic(_) => {
+                None
+            }
         }
     }
 
@@ -226,6 +200,7 @@ impl SavedLayerEntry {
             Self::BandMath(e) => e.sanitize(),
             Self::Timeline(e) => e.sanitize(),
             Self::DemMosaic(e) => e.sanitize(),
+            Self::CatalogMosaic(e) => e.sanitize(),
         }
     }
 
@@ -234,7 +209,7 @@ impl SavedLayerEntry {
     pub(super) fn visit_local_paths_mut(&mut self, mut f: impl FnMut(&mut PathBuf)) {
         match self {
             Self::LocalRaster(e) => f(&mut e.path),
-            Self::RemoteCog(_) | Self::DemMosaic(_) => {}
+            Self::RemoteCog(_) | Self::DemMosaic(_) | Self::CatalogMosaic(_) => {}
             Self::BandMath(e) => {
                 e.for_each_band_asset_mut(|src| src.visit_local_path_mut(&mut f));
             }
@@ -250,7 +225,7 @@ impl SavedLayerEntry {
         mut map_mode: impl FnMut(&str, StacCogAuthMode) -> StacCogAuthMode,
     ) {
         match self {
-            Self::LocalRaster(_) | Self::DemMosaic(_) => {}
+            Self::LocalRaster(_) | Self::DemMosaic(_) | Self::CatalogMosaic(_) => {}
             Self::RemoteCog(e) => {
                 e.remote.map_auth_mode(&mut map_mode);
             }

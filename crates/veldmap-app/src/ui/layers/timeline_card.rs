@@ -1,7 +1,7 @@
 //! Multi-temporal `Timeline` overlay controls inside the Layer List panel:
 //! date scrubber, prev/next stepping, cloud-cover filter, dual-epoch comparison
 //! controls ([`super::timeline_compare`]), and shared Band Math / Single-raster
-//! scientific & categorical / `SCL` controls.
+//! scientific & categorical / `QA` controls.
 
 use eframe::egui;
 
@@ -193,9 +193,9 @@ pub(super) fn show_timeline_controls(
         show_compare_mode_controls(ui, id, tl, is_scalar_diff, actions);
     }
 
-    // Shared BandMath / SCL controls when BandMath-backed (suppressing
+    // Shared BandMath / QA controls when BandMath-backed (suppressing
     // redundant single-epoch colormap/stretch controls while in ScalarDiff
-    // mode, while keeping band labels and SCL cloud/shadow masking visible).
+    // mode, while keeping band labels and QA cloud/shadow masking visible).
     if let Some(ref bm) = tl.band_math {
         show_band_math_controls_with_options(ui, id, bm, !is_scalar_diff, actions, |edit| {
             OverlayEdit::Timeline(TimelineEdit::BandMath(edit))

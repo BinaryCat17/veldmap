@@ -20,7 +20,7 @@ pub(in crate::layers) enum SceneContent {
     Single(Box<RasterAsset>),
     BandSet {
         bands: Vec<RasterAsset>,
-        scl: Option<Box<RasterAsset>>,
+        qa: Option<Box<RasterAsset>>,
     },
 }
 
@@ -39,11 +39,14 @@ impl SceneContent {
         }
     }
 
-    /// Primary reference asset (single asset or `bands[0]` for a `BandSet`).
+    /// Primary reference asset (single asset or finest-GSD band in a `BandSet`).
     pub(in crate::layers) fn reference_asset(&self) -> &RasterAsset {
         match self {
             Self::Single(asset) => asset,
-            Self::BandSet { bands, .. } => &bands[0],
+            Self::BandSet { bands, .. } => {
+                let idx = super::band_math::finest_gsd_asset_index(bands);
+                &bands[idx]
+            }
         }
     }
 
@@ -58,20 +61,18 @@ impl SceneContent {
     pub(in crate::layers) fn any_asset(&self, mut f: impl FnMut(&RasterAsset) -> bool) -> bool {
         match self {
             Self::Single(asset) => f(asset),
-            Self::BandSet { bands, scl } => {
-                bands.iter().any(&mut f) || scl.as_deref().is_some_and(f)
-            }
+            Self::BandSet { bands, qa } => bands.iter().any(&mut f) || qa.as_deref().is_some_and(f),
         }
     }
 
     pub(in crate::layers) fn for_each_asset(&self, mut f: impl FnMut(&RasterAsset)) {
         match self {
             Self::Single(asset) => f(asset),
-            Self::BandSet { bands, scl } => {
+            Self::BandSet { bands, qa } => {
                 for a in bands {
                     f(a);
                 }
-                if let Some(s) = scl {
+                if let Some(s) = qa {
                     f(s);
                 }
             }
@@ -81,51 +82,51 @@ impl SceneContent {
     pub(in crate::layers) fn for_each_asset_mut(&mut self, mut f: impl FnMut(&mut RasterAsset)) {
         match self {
             Self::Single(asset) => f(asset),
-            Self::BandSet { bands, scl } => {
+            Self::BandSet { bands, qa } => {
                 for a in bands {
                     f(a);
                 }
-                if let Some(s) = scl {
+                if let Some(s) = qa {
                     f(s);
                 }
             }
         }
     }
 
-    /// Push every active [`LayerStream`] (omitting `SCL` when `scl_enabled` is
+    /// Push every active [`LayerStream`] (omitting QA when `qa_enabled` is
     /// `false`).
     pub(in crate::layers) fn push_active_streams<'a>(
         &'a self,
-        scl_enabled: bool,
+        qa_enabled: bool,
         out: &mut Vec<&'a LayerStream>,
     ) {
         match self {
             Self::Single(asset) => out.push(asset.stream()),
-            Self::BandSet { bands, scl } => {
+            Self::BandSet { bands, qa } => {
                 for b in bands {
                     out.push(b.stream());
                 }
-                if scl_enabled && let Some(s) = scl {
+                if qa_enabled && let Some(s) = qa {
                     out.push(s.stream());
                 }
             }
         }
     }
 
-    /// Push every active [`StreamKey`] (omitting `SCL` when `scl_enabled` is
+    /// Push every active [`StreamKey`] (omitting QA when `qa_enabled` is
     /// `false`) directly into `out` without an intermediate `Vec<&LayerStream>`.
     pub(in crate::layers) fn push_active_stream_keys(
         &self,
-        scl_enabled: bool,
+        qa_enabled: bool,
         out: &mut Vec<StreamKey>,
     ) {
         match self {
             Self::Single(asset) => out.push(asset.meta().stream_key()),
-            Self::BandSet { bands, scl } => {
+            Self::BandSet { bands, qa } => {
                 for b in bands {
                     out.push(b.meta().stream_key());
                 }
-                if scl_enabled && let Some(s) = scl {
+                if qa_enabled && let Some(s) = qa {
                     out.push(s.meta().stream_key());
                 }
             }
@@ -146,10 +147,10 @@ impl SceneContent {
         matched
     }
 
-    pub(in crate::layers) fn active_stream_count(&self, scl_enabled: bool) -> usize {
+    pub(in crate::layers) fn active_stream_count(&self, qa_enabled: bool) -> usize {
         match self {
             Self::Single(_) => 1,
-            Self::BandSet { bands, scl } => bands.len() + usize::from(scl_enabled && scl.is_some()),
+            Self::BandSet { bands, qa } => bands.len() + usize::from(qa_enabled && qa.is_some()),
         }
     }
 
@@ -159,15 +160,15 @@ impl SceneContent {
     ) -> ScratchDemand {
         match self {
             Self::Single(_) => ScratchDemand::NONE,
-            Self::BandSet { bands, scl } => {
+            Self::BandSet { bands, qa } => {
                 let Some(style) = band_math_style else {
                     return ScratchDemand::NONE;
                 };
-                ScratchDemand {
-                    float_bands: bands.len().min(4),
-                    needs_u8_mask: style.scl_mask_enabled() && scl.is_some(),
-                    rgba_targets: 0,
-                }
+                ScratchDemand::band_math(
+                    style.required_bands().min(bands.len()),
+                    style.qa_mask_enabled() && qa.is_some(),
+                    false,
+                )
             }
         }
     }
@@ -180,9 +181,8 @@ impl SceneContent {
             Self::Single(asset) => asset.band_units(),
             Self::BandSet { bands, .. } => {
                 let style = band_math_style?;
-                (style.formula() == crate::band_math::BandMathFormula::Difference)
-                    .then(|| bands.first().and_then(RasterAsset::band_units))
-                    .flatten()
+                let ref_idx = super::band_math::finest_gsd_asset_index(bands);
+                style.resolve_output_units(bands.get(ref_idx))
             }
         }
     }
@@ -190,14 +190,14 @@ impl SceneContent {
     pub(in crate::layers) fn intersects_frustum(&mut self, frustum: &CullFrustum) -> bool {
         match self {
             Self::Single(asset) => asset.geo_mut().intersects_frustum(frustum),
-            Self::BandSet { bands, scl } => {
+            Self::BandSet { bands, qa } => {
                 let any_band = bands
                     .iter_mut()
                     .any(|b| b.geo_mut().intersects_frustum(frustum));
-                let any_scl = scl
+                let any_qa = qa
                     .as_mut()
                     .is_some_and(|s| s.geo_mut().intersects_frustum(frustum));
-                any_band || any_scl
+                any_band || any_qa
             }
         }
     }
@@ -206,12 +206,12 @@ impl SceneContent {
         self.for_each_asset_mut(RasterAsset::clear_wanted);
     }
 
-    /// Clear `wanted` on the optional `SCL` mask asset (if present) and return
+    /// Clear `wanted` on the optional QA mask asset (if present) and return
     /// its [`StreamKey`] so the manager can cancel any in-flight mask jobs.
-    pub(in crate::layers) fn disable_scl_wanted(&mut self) -> Option<StreamKey> {
-        if let Self::BandSet { scl: Some(scl), .. } = self {
-            scl.clear_wanted();
-            Some(scl.meta().stream_key())
+    pub(in crate::layers) fn disable_qa_wanted(&mut self) -> Option<StreamKey> {
+        if let Self::BandSet { qa: Some(qa), .. } = self {
+            qa.clear_wanted();
+            Some(qa.meta().stream_key())
         } else {
             None
         }
@@ -223,7 +223,7 @@ impl SceneContent {
     ) -> bool {
         match self {
             Self::Single(asset) => asset.meta().spec.format == PixelFormat::R32Float,
-            Self::BandSet { .. } => band_math_style.is_some_and(|s| s.formula().is_scalar()),
+            Self::BandSet { .. } => band_math_style.is_some_and(BandMathStyle::is_diffable),
         }
     }
 
@@ -234,7 +234,7 @@ impl SceneContent {
         match self {
             Self::Single(asset) => asset.meta().spec.format == PixelFormat::Rgba8UnormSrgb,
             Self::BandSet { bands, .. } => {
-                bands.len() >= 3 && band_math_style.is_some_and(|s| !s.formula().is_scalar())
+                bands.len() >= 3 && band_math_style.is_some_and(|s| !s.is_scalar())
             }
         }
     }

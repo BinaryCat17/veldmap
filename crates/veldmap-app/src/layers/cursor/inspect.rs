@@ -211,7 +211,7 @@ fn probe_remote_region_single_pixel(
                 if let Some(cls) = chunk.sample_u16_raw(px, py)
                     && *nodata != Some(u32::from(cls))
                 {
-                    ProbeStep::Ok(BandSample::Categorical(cls))
+                    ProbeStep::Ok(BandSample::Categorical(u32::from(cls)))
                 } else {
                     ProbeStep::Ok(BandSample::Nodata)
                 }
@@ -415,7 +415,8 @@ impl ProbeSampler for ClickInspectSampler<'_> {
             refresh_remote: None,
             pixel: Some((px, py)),
             scale_offset,
-            nodata_class_lt_32: None,
+            value_scale: 1.0,
+            qa_maskable_nodata: None,
         };
         let (window, has_unavailable) =
             match self.probe_remote_terrain_3x3(&mut input, px, py, desc.width, desc.height) {

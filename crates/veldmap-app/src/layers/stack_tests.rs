@@ -236,7 +236,7 @@ fn layer_stack_reorder_visibility_opacity_and_reload_transitions() {
 #[test]
 fn multi_stream_appetite_weight_and_opt_in_pin_root() {
     use crate::layers::asset::{GeoBinding, LayerOrigin, RasterAsset};
-    use crate::layers::band_math::{BandMathPreset, BandMathStyle};
+    use crate::layers::band_math::BandMathStyle;
     use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
 
     let mut stack = LayerStack::default();
@@ -278,7 +278,7 @@ fn multi_stream_appetite_weight_and_opt_in_pin_root() {
     assert_eq!(pinned.len(), 1);
 
     // Multi-asset BandMath layer tracks independent per-stream tile bytes,
-    // excludes disabled SCL from active streams / appetite / pinned roots, and
+    // excludes disabled QA from active streams / appetite / pinned roots, and
     // deduplicates shared StreamKeys across the stack.
     let make_asset = |tag: u8, band: u16, format: PixelFormat| {
         let src = StubSource::arc(tag, 512, 512);
@@ -310,7 +310,7 @@ fn multi_stream_appetite_weight_and_opt_in_pin_root() {
             make_asset(21, 1, PixelFormat::R32Float),
         ],
         Some(make_asset(22, 0, PixelFormat::R8Uint)),
-        BandMathStyle::from_preset(BandMathPreset::Ndvi, true),
+        BandMathStyle::from_recipe_id("ndvi", None, true),
         true,
         1.0,
     );
@@ -339,7 +339,7 @@ fn multi_stream_appetite_weight_and_opt_in_pin_root() {
             make_asset(23, 0, PixelFormat::R32Float),
         ],
         None,
-        BandMathStyle::from_preset(BandMathPreset::Ndvi, false),
+        BandMathStyle::from_recipe_id("ndvi", None, false),
         true,
         1.0,
     );
@@ -352,10 +352,10 @@ fn multi_stream_appetite_weight_and_opt_in_pin_root() {
         2_500_000 + 1_500_000 + 262_144 + 1_600_000
     );
 
-    // Disabling SCL removes it from active streams, appetite weight, and pinned roots.
+    // Disabling QA removes it from active streams, appetite weight, and pinned roots.
     let bm_ref = bm_stack.get_mut(LayerId(20)).expect("bm");
     assert_eq!(
-        bm_ref.apply_band_math_edit(crate::layers::BandMathEdit::SetSclEnabled(false)),
+        bm_ref.apply_band_math_edit(crate::layers::BandMathEdit::SetQaMaskEnabled(false)),
         (true, vec![kscl])
     );
     assert_eq!(bm_ref.active_stream_count(), 2);

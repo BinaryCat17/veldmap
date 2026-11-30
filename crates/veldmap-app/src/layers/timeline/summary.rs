@@ -32,7 +32,7 @@ impl TimelineLayerData {
                     source: e.source.to_persist(),
                 })
                 .collect(),
-            recipe_preset: self.recipe_preset,
+            recipe_id: self.recipe_id.clone(),
             band_math_style: self.band_math_style.as_ref().map(BandMathStyle::to_spec),
             single_style: self.single_style.clone(),
             active_idx: self.active_idx,
@@ -78,7 +78,7 @@ impl TimelineLayerData {
 
         let band_math = self.band_math_style.as_ref().map(|style| {
             let ready_assets = self.any_ready_content().and_then(|c| match c {
-                SceneContent::BandSet { bands, scl } => Some((bands.as_slice(), scl.as_deref())),
+                SceneContent::BandSet { bands, qa } => Some((bands.as_slice(), qa.as_deref())),
                 SceneContent::Single(_) => None,
             });
             let (width, height) = dims.unwrap_or((0, 0));
@@ -87,7 +87,8 @@ impl TimelineLayerData {
                 width,
                 height,
                 ready_assets,
-                self.has_any_scl_source(),
+                self.has_any_qa_source(),
+                None,
             )
         });
 

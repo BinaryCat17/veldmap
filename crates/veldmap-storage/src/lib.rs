@@ -1,9 +1,10 @@
-//! Durable atomic state persistence, injectable storage paths, platform host
-//! RAM probing, positioned local file I/O, BLAKE3 fingerprinting, and
+//! Durable atomic state persistence, canonical `serde` wire DTOs for
+//! `serde`-free `veldmap-core` domain types, injectable storage paths, platform
+//! host RAM probing, positioned local file I/O, BLAKE3 fingerprinting, and
 //! crash-safe SQLite WAL LRU tile disk caching for VeldMap.
 //!
-//! Focused strictly on storage mechanics: application-level preference,
-//! session, and project schemas live in `veldmap-app` and persist through
+//! Application-level preference, session, and project schemas live in
+//! `veldmap-app`, embed [`wire`] DTOs, and persist through
 //! [`read_json_or_default_with_backup`], [`write_json_durable_private`],
 //! [`read_json_limited`], and [`write_json_durable`].
 //!
@@ -19,6 +20,7 @@
 //!   monotonic LRU timestamp helpers for [`TileDiskCache`] and
 //!   [`CatalogDiskCache`].
 //! - `tile_cache` — Crash-safe vertically partitioned SQLite WAL LRU cache.
+//! - [`wire`] — Canonical `serde` wire DTOs for `veldmap-core` domain types.
 
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 #![cfg_attr(target_os = "windows", deny(unsafe_code))]
@@ -34,6 +36,7 @@ mod host;
 mod paths;
 mod sqlite_util;
 mod tile_cache;
+pub mod wire;
 
 pub use atomic::{
     read_json_limited, read_json_or_default_with_backup, write_atomic_durable,

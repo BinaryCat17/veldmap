@@ -226,16 +226,15 @@ fn stac_settings_round_trip_and_redact_secrets_in_debug() {
 }
 
 #[test]
-fn stac_settings_forward_compat_legacy_migration_validation_and_secret_scrub() {
-    // Legacy v0.5 flat JSON migrates seamlessly into profiles[0], and unknown
-    // future StacAuthKind deserializes forward-compatibly to None (scrubbing secret).
+fn stac_settings_forward_compat_validation_and_secret_scrub() {
+    // Unknown future StacAuthKind deserializes forward-compatibly to None (scrubbing secret).
     let dir = TestTempDir::new("settings-stac-compat");
     let paths = StoragePaths::with_root(dir.path());
     let settings_path = paths.settings_path();
     std::fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(
         &settings_path,
-        br#"{"stac":{"custom_endpoint":"  https://stac.example/v1  ","auth_kind":"sigv4_future","auth_secret":"leftover"}}"#,
+        br#"{"stac":{"profiles":[{"endpoint":"  https://stac.example/v1  ","auth_kind":"sigv4_future","auth_secret":"leftover"}]}}"#,
     )
     .expect("write future auth");
     let loaded = AppSettings::load_or_default(&paths);

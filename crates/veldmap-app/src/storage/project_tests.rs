@@ -1,9 +1,14 @@
+use veldmap_core::domain::QaMaskSchema;
+use veldmap_core::expr::{BandExpr, DiffSign};
+use veldmap_core::tile::BandKey;
 use veldmap_storage::test_support::TestTempDir;
 
 use super::*;
+use crate::band_math::BandMathMode;
 use crate::layers::{
     BandAssetPersistEntry, BandMathStyleSpec, OverlayPersistEntry, StacCogAuthMode,
 };
+use crate::storage::session::{SavedSwipeState, SavedVectorEntry};
 
 #[test]
 fn project_path_detection_distinguishes_veldmap_project_from_generic_json() {
@@ -91,7 +96,8 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
                     label: "NIR".to_owned(),
                     path: local_tif.clone(),
                     crs_override: None,
-                    band_index: 3,
+                    band: BandKey::Index(3),
+                    band_name: None,
                 },
                 BandAssetPersistEntry::Remote {
                     label: "Red".to_owned(),
@@ -102,25 +108,30 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
                         stac_item_href: None,
                         asset_key: Some("B04".to_owned()),
                     },
-                    band_index: 0,
+                    band: BandKey::Index(0),
+                    band_name: None,
                 },
             ],
-            scl: None,
-            style: BandMathStyleSpec {
-                preset: crate::layers::BandMathPreset::Ndvi,
-                formula: crate::layers::BandMathFormula::NormalizedDiff,
+            qa: None,
+            style: Box::new(BandMathStyleSpec {
+                recipe_id: Some("ndvi".to_owned()),
+                mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
                 recipe_label: "NDVI".to_owned(),
+                output_unit: None,
+                requires_vertical_metres: false,
                 colormap: crate::colormap::ColormapId::RdYlGn,
                 invert_colormap: false,
                 stretch_min: -0.2,
                 stretch_max: 0.85,
+                default_scalar_range: (-0.2, 0.85),
                 rgb_min: [0.0; 3],
                 rgb_max: [0.35; 3],
                 default_rgb_range: ([0.0; 3], [0.35; 3]),
                 rgb_gamma: 1.0,
-                scl_mask_enabled: false,
-                scl_mask_bits: 0,
-            },
+                qa_schema: QaMaskSchema::sentinel2_scl(),
+                qa_mask_enabled: false,
+                qa_mask_bits: 0,
+            }),
         },
     ));
     proj.open_vectors.push(SavedVectorEntry {

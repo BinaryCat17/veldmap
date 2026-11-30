@@ -2,6 +2,8 @@
 //! `ReliefBlendMode`) and parameter clamping helpers shared across
 //! `render`, `layers`, `ui`, and `storage`.
 
+use serde::{Deserialize, Serialize};
+
 /// Default sun azimuth in degrees clockwise from geodetic North (`315 deg` = NW).
 pub(crate) const DEFAULT_SUN_AZIMUTH_DEG: f32 = 315.0;
 /// Default sun altitude in degrees above the horizon (`45 deg`).
@@ -17,7 +19,8 @@ pub(crate) const MIN_SLOPE_MAX_DEG: f32 = 5.0;
 pub(crate) const MAX_SLOPE_MAX_DEG: f32 = 90.0;
 
 /// Analytical GPU terrain relief shading mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReliefMode {
     /// Directional Lambertian shaded relief driven by sun azimuth/altitude and Z-factor.
     #[default]
@@ -41,7 +44,8 @@ impl ReliefMode {
 }
 
 /// Compositing blend mode for `Hillshade` terrain relief layers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReliefBlendMode {
     /// Standard linear-light alpha blending over underlying layers.
     #[default]

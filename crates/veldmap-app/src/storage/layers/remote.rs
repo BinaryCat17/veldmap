@@ -9,7 +9,7 @@ use veldmap_raster::ExternalBandMeta;
 
 use crate::layers::{RemoteAssetPersistInfo, StacCogAuthMode};
 
-use super::super::wire::{SavedExternalBandMeta, WireStacCogAuthMode, deserialize_lossy_opt};
+use super::super::wire::{SavedExternalBandMeta, deserialize_lossy_opt};
 
 /// Persisted remote COG identity, auth mode, external band metadata, and STAC
 /// item-refresh coordinates (never stores query tokens, `user:pass@`, or
@@ -19,7 +19,7 @@ use super::super::wire::{SavedExternalBandMeta, WireStacCogAuthMode, deserialize
 pub(crate) struct SavedRemoteAssetRef {
     url: String,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
-    auth_mode: Option<WireStacCogAuthMode>,
+    auth_mode: Option<StacCogAuthMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     external_bands: Vec<SavedExternalBandMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,7 +32,7 @@ impl Default for SavedRemoteAssetRef {
     fn default() -> Self {
         Self {
             url: String::new(),
-            auth_mode: Some(WireStacCogAuthMode::None),
+            auth_mode: Some(StacCogAuthMode::None),
             external_bands: Vec::new(),
             stac_item_href: None,
             asset_key: None,
@@ -44,7 +44,7 @@ impl SavedRemoteAssetRef {
     pub(super) fn from_persist(info: &RemoteAssetPersistInfo) -> Self {
         Self {
             url: info.canonical_url.clone(),
-            auth_mode: Some(WireStacCogAuthMode::from(info.auth_mode)),
+            auth_mode: Some(info.auth_mode),
             external_bands: info
                 .external_bands
                 .iter()
@@ -60,8 +60,7 @@ impl SavedRemoteAssetRef {
     }
 
     pub(crate) fn auth_mode(&self) -> StacCogAuthMode {
-        self.auth_mode
-            .map_or(StacCogAuthMode::None, StacCogAuthMode::from)
+        self.auth_mode.unwrap_or(StacCogAuthMode::None)
     }
 
     pub(crate) fn external_band_metas(&self) -> Vec<ExternalBandMeta> {
@@ -96,6 +95,6 @@ impl SavedRemoteAssetRef {
         map_mode: &mut impl FnMut(&str, StacCogAuthMode) -> StacCogAuthMode,
     ) {
         let next = map_mode(&self.url, self.auth_mode());
-        self.auth_mode = Some(WireStacCogAuthMode::from(next));
+        self.auth_mode = Some(next);
     }
 }

@@ -5,17 +5,19 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use veldmap_core::expr::DiffSign;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_core::tile::{PixelFormat, TileStreamSpec};
 use veldmap_raster::{BandStats, RasterDescription};
 
-use crate::band_math::BandMathFormula;
 use crate::colormap::{CategoricalPaletteId, ColorbarInfo, ColormapId};
 use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::LayerId;
 use super::asset::{RasterAsset, is_non_identity_affine};
-use super::band_math::{BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary};
+use super::band_math::{
+    BandMathBand, BandMathInputSummary, BandMathLayerData, BandMathStyle, BandMathSummary,
+};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicSummary};
 use super::layer::{LayerKind, OverlayLayer};
 use super::mosaic::{
@@ -170,13 +172,22 @@ struct LayerKindSummaryFields {
     kind: LayerSummaryKind,
 }
 
-fn band_slot_name(formula: BandMathFormula, idx: usize) -> &'static str {
-    formula.slot_names().get(idx).copied().unwrap_or(match idx {
-        0 => "Band A",
-        1 => "Band B",
-        2 => "Band C",
-        _ => "Band D",
-    })
+fn band_slot_name(style: &BandMathStyle, idx: usize) -> String {
+    if !style.is_scalar() {
+        return match idx {
+            0 => "Red".to_owned(),
+            1 => "Green".to_owned(),
+            2 => "Blue".to_owned(),
+            _ => format!("b{idx}"),
+        };
+    }
+    if let Some(rid) = style.recipe_id()
+        && let Some(recipe) = veldmap_core::domain::find_product_recipe(rid)
+        && let Some(role) = recipe.required_roles.get(idx)
+    {
+        return format!("b{idx} ({role})");
+    }
+    format!("b{idx}")
 }
 
 /// Project the active stream's optional scientific and categorical summaries
@@ -217,36 +228,89 @@ pub(super) fn build_scientific_categorical_summaries(
     (scientific, categorical)
 }
 
-/// Project a [`BandMathSummary`] shared by `BandMath` layers and BandMath
-/// `Timeline` layers (gracefully handling pre-open timelines via `ready_bm = None`).
+/// Project a [`BandMathSummary`] shared by `BandMath` layers, BandMath
+/// `Timeline` layers, and `CatalogTemporalMosaic` layers.
 pub(super) fn build_band_math_summary(
     style: &BandMathStyle,
     width: u32,
     height: u32,
     ready_assets: Option<(&[RasterAsset], Option<&RasterAsset>)>,
-    fallback_has_scl: bool,
+    fallback_has_qa: bool,
+    unit_warning: Option<String>,
 ) -> BandMathSummary {
-    let has_scl = ready_assets.map_or(fallback_has_scl, |(_, scl)| scl.is_some());
+    let has_qa = ready_assets.map_or(fallback_has_qa, |(_, qa)| qa.is_some());
     let inputs = ready_assets
         .map(|(bands, _)| {
             bands
                 .iter()
                 .enumerate()
                 .map(|(idx, a)| BandMathInputSummary {
-                    slot_name: band_slot_name(style.formula(), idx).to_owned(),
+                    slot_name: band_slot_name(style, idx),
                     label: a.label().to_owned(),
                     source_pixel_size_m: a.geo().source_pixel_size_m(),
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let scl_label = ready_assets
-        .and_then(|(_, scl)| scl.map(|a| a.label().to_owned()))
-        .or_else(|| has_scl.then(|| "SCL".to_owned()));
+    let qa_label = ready_assets
+        .and_then(|(_, qa)| qa.map(|a| a.label().to_owned()))
+        .or_else(|| has_qa.then(|| style.qa_schema().name().to_owned()));
+    build_band_math_summary_from_inputs(
+        style,
+        width,
+        height,
+        inputs,
+        has_qa,
+        qa_label,
+        unit_warning,
+    )
+}
+
+fn build_band_math_summary_from_operands(
+    style: &BandMathStyle,
+    width: u32,
+    height: u32,
+    bands: &[BandMathBand],
+    qa: Option<&RasterAsset>,
+    unit_warning: Option<String>,
+) -> BandMathSummary {
+    let inputs = bands
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| BandMathInputSummary {
+            slot_name: band_slot_name(style, idx),
+            label: b.label(),
+            source_pixel_size_m: b.source_pixel_size_m(),
+        })
+        .collect();
+    let has_qa = qa.is_some();
+    let qa_label = qa.map(|a| a.label().to_owned());
+    build_band_math_summary_from_inputs(
+        style,
+        width,
+        height,
+        inputs,
+        has_qa,
+        qa_label,
+        unit_warning,
+    )
+}
+
+fn build_band_math_summary_from_inputs(
+    style: &BandMathStyle,
+    width: u32,
+    height: u32,
+    inputs: Vec<BandMathInputSummary>,
+    has_qa: bool,
+    qa_label: Option<String>,
+    unit_warning: Option<String>,
+) -> BandMathSummary {
     BandMathSummary {
         width,
         height,
-        formula: style.formula(),
+        is_scalar: style.is_scalar(),
+        formula_display: style.formula_display(),
+        diff_sign: style.diff_sign(),
         recipe_label: style.recipe_label().to_owned(),
         colormap: style.colormap(),
         invert_colormap: style.invert_colormap(),
@@ -255,11 +319,13 @@ pub(super) fn build_band_math_summary(
         rgb_min: style.rgb_min(),
         rgb_max: style.rgb_max(),
         rgb_gamma: style.rgb_gamma(),
-        has_scl,
-        scl_mask_enabled: style.scl_mask_enabled(),
-        scl_mask_bits: style.scl_mask_bits(),
+        has_qa,
+        qa_schema: style.qa_schema().clone(),
+        qa_mask_enabled: style.qa_mask_enabled(),
+        qa_mask_bits: style.qa_mask_bits(),
         inputs,
-        scl_label,
+        qa_label,
+        unit_warning,
     }
 }
 
@@ -336,11 +402,24 @@ fn band_math_summary_fields(
     layer: &OverlayLayer,
     bm: &BandMathLayerData,
 ) -> LayerKindSummaryFields {
-    let ref_asset = bm.reference_asset();
-    let ref_desc = ref_asset.source().description();
-    let ref_geo = ref_asset.geo();
+    let (width, height, source_pixel_size_m, footprint, crs_label, datum_warning) =
+        if let Some(ref_asset) = bm.reference_asset() {
+            let ref_desc = ref_asset.source().description();
+            let ref_geo = ref_asset.geo();
+            (
+                ref_desc.width,
+                ref_desc.height,
+                ref_geo.source_pixel_size_m(),
+                ref_geo.footprint(),
+                ref_geo.frame().crs_label(),
+                ref_geo.frame().datum_warning().map(|w| w.message()),
+            )
+        } else {
+            (0, 0, None, None, String::new(), None)
+        };
     let detail_limit_level = bm
         .assets()
+        .into_iter()
         .map(|a| {
             a.meta()
                 .finest_fitting_level()
@@ -352,22 +431,27 @@ fn band_math_summary_fields(
         "{} ({} bands{})",
         bm.style.recipe_label(),
         bm.bands.len(),
-        if bm.scl.is_some() { " + SCL" } else { "" }
+        if bm.qa.is_some() {
+            format!(" + {}", bm.style.qa_schema().name())
+        } else {
+            String::new()
+        }
     );
-    let summary = build_band_math_summary(
+    let summary = build_band_math_summary_from_operands(
         &bm.style,
-        ref_desc.width,
-        ref_desc.height,
-        Some((bm.bands.as_slice(), bm.scl.as_ref())),
-        bm.scl.is_some(),
+        width,
+        height,
+        bm.bands.as_slice(),
+        bm.qa.as_ref(),
+        bm.unit_warning.clone(),
     );
     LayerKindSummaryFields {
         is_remote: layer.is_remote(),
         remote_url: layer.remote_url().map(str::to_owned),
-        source_pixel_size_m: ref_geo.source_pixel_size_m(),
-        footprint: ref_geo.footprint(),
-        crs_label: ref_geo.frame().crs_label(),
-        datum_warning: ref_geo.frame().datum_warning().map(|w| w.message()),
+        source_pixel_size_m,
+        footprint,
+        crs_label,
+        datum_warning,
         sample_info,
         detail_limit_level,
         kind: LayerSummaryKind::BandMath(summary),
@@ -515,7 +599,7 @@ fn band_math_colorbar_info(
     style: &BandMathStyle,
     units: Option<String>,
 ) -> Option<ColorbarInfo> {
-    if !style.formula().is_scalar() {
+    if !style.is_scalar() {
         return None;
     }
     Some(ColorbarInfo {
@@ -553,12 +637,19 @@ impl OverlayLayer {
                 TimelineCompareMode::ScalarDiff { ref_idx } if tl.is_scalar_diff_ready() => {
                     let a_date = tl.epoch(ref_idx).map_or("A", TimelineEpoch::date_label);
                     let b_date = tl.active_epoch().map_or("B", TimelineEpoch::date_label);
+                    let diff_sign = tl
+                        .band_math_style()
+                        .map_or(DiffSign::PostMinusPre, BandMathStyle::diff_sign);
+                    let diff_pair = match diff_sign {
+                        DiffSign::PostMinusPre => format!("{b_date} − {a_date}"),
+                        DiffSign::PreMinusPost => format!("{a_date} − {b_date}"),
+                    };
                     let units = tl
                         .active_ready_content()
                         .and_then(|c| c.output_units(tl.band_math_style()));
                     let diff = tl.diff_style();
                     Some(ColorbarInfo {
-                        title: format!("Δ {} ({b_date} − {a_date})", self.name()),
+                        title: format!("Δ {} ({diff_pair})", self.name()),
                         units,
                         min: diff.stretch_min,
                         max: diff.stretch_max,
@@ -597,12 +688,12 @@ impl OverlayLayer {
                     let style = cm.band_math_style();
                     if cm.has_active_comparison()
                         && matches!(cm.compare(), CatalogMosaicCompareMode::ScalarDiff)
-                        && style.formula().is_scalar()
+                        && style.is_diffable()
                     {
                         let diff = cm.diff_style();
                         return Some(ColorbarInfo {
                             title: format!("Δ {} ({})", self.name(), cm.lens().label()),
-                            units: None,
+                            units: style.resolve_output_units(None),
                             min: diff.stretch_min,
                             max: diff.stretch_max,
                             log10_db: false,
@@ -610,11 +701,11 @@ impl OverlayLayer {
                             invert_colormap: diff.invert_colormap,
                         });
                     }
-                    if cm.lens().is_analytical() && style.formula().is_scalar() {
+                    if cm.lens().is_analytical() && style.is_scalar() {
                         band_math_colorbar_info(
                             format!("{} · {}", self.name(), cm.lens().label()),
                             style,
-                            None,
+                            style.resolve_output_units(None),
                         )
                     } else {
                         None

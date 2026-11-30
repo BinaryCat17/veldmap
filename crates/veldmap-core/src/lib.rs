@@ -7,6 +7,10 @@
 //! ## Modules
 //! - [`budget`] — Pure host-RAM-scaled [`budget::MemoryBudget`] math.
 //! - [`clock`] — Pure UTC date math and global [`clock::SceneClock`] temporal state.
+//! - [`domain`] — Data-driven [`domain::QaMaskSchema`], [`domain::SensorProfile`],
+//!   [`domain::ProductRecipe`], and [`domain::DomainPack`] registries.
+//! - [`expr`] — Bounded stack-machine [`expr::BandExpr`] AST, compiler, and
+//!   native-`f64` evaluator with [`expr::DiffSign`].
 //! - [`geo`] — WGS84 geodesy, Krueger & pure-Rust `proj4rs`/`proj4wkt` CRS
 //!   projections, MGRS/DD/DMS parsing & formatting, Karney geodesics, GeoJSON/WKT &
 //!   spherical tessellation, encapsulated raster [`geo::Frame`] bindings,
@@ -27,6 +31,8 @@ pub const APP_NAME: &str = "VeldMap";
 
 pub mod budget;
 pub mod clock;
+pub mod domain;
+pub mod expr;
 pub mod geo;
 pub mod io;
 pub mod sync;

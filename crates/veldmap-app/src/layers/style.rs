@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use veldmap_raster::{
@@ -27,7 +28,8 @@ use super::manager::{ReliefEdit, SingleRasterEdit};
 use super::summary::ReliefSummary;
 
 /// High-level track classification for a selectable raster stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum TrackKind {
     Display,
     Scientific,
@@ -54,7 +56,8 @@ impl TrackKind {
 }
 
 /// Live contrast stretch mode for `R32Float` scientific layers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum StretchPreset {
     #[default]
     Percentile2_98,

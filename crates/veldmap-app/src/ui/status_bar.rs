@@ -46,22 +46,22 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
         .map(|(lbl, sample)| format!("{lbl}: {}", format_band_channel_sample(*sample)))
         .collect::<Vec<_>>()
         .join(", ");
-    let detailed_scl = match bm.scl_class {
-        Some(cls) => match bm.scl_class_name {
-            Some(name) => format!("\nSCL {cls}: {name}"),
-            None => format!("\nSCL {cls}"),
+    let detailed_qa = match bm.qa_value {
+        Some(val) => match &bm.qa_label {
+            Some(name) => format!("\nQA {val}: {name}"),
+            None => format!("\nQA {val}"),
         },
         None => String::new(),
     };
     let hover_extra = format!(
-        "{detailed_channels}{detailed_scl}{}",
+        "{detailed_channels}{detailed_qa}{}",
         format_pixel_suffix(readout.pixel)
     );
 
-    let masked_tag = if bm.scl_masked { " [masked]" } else { "" };
-    let short_scl = bm
-        .scl_class
-        .map(|cls| format!(" · SCL {cls}"))
+    let masked_tag = if bm.qa_masked { " [masked]" } else { "" };
+    let short_qa = bm
+        .qa_value
+        .map(|val| format!(" · QA {val}"))
         .unwrap_or_default();
     let main_str = if bm.is_scalar {
         match bm.computed {
@@ -77,7 +77,6 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
                 let missing = if bm
                     .channels
                     .iter()
-                    .take(2)
                     .any(|(_, s)| matches!(s, BandChannelSample::Unavailable))
                 {
                     "n/a"
@@ -96,7 +95,7 @@ fn format_band_math_readout(readout: &CursorReadout, bm: &BandMathReadout) -> (S
             .join(", ");
         format!("{}: ({compact_vals}){masked_tag}", bm.formula_label)
     };
-    (format!("{main_str}{short_scl}"), hover_extra)
+    (format!("{main_str}{short_qa}"), hover_extra)
 }
 
 /// Format one epoch's sample ([`crate::layers::DiffEpochSample`]) for a
@@ -405,9 +404,9 @@ mod tests {
                     ("NIR".to_owned(), BandChannelSample::Value(0.6)),
                     ("Red".to_owned(), BandChannelSample::Value(0.2)),
                 ],
-                scl_class: None,
-                scl_class_name: None,
-                scl_masked: false,
+                qa_value: None,
+                qa_label: None,
+                qa_masked: false,
                 has_unavailable: true,
             }),
             ..base

@@ -1,19 +1,21 @@
 //! Owned persistence snapshot DTOs ([`BandAssetPersistEntry`],
-//! [`OverlayPersistEntry`]) and [`OverlayLayer`] projection methods for
-//! `session.json` and `.veldmap.json` serialization without coupling `layers/`
-//! to `crate::storage`.
+//! [`OverlayPersistEntry`], [`CatalogMosaicPersistEntry`]) and [`OverlayLayer`]
+//! projection methods for `session.json` and `.veldmap.json` serialization
+//! without coupling `layers/` to `crate::storage`.
 
 use std::path::PathBuf;
 
+use veldmap_core::tile::BandKey;
 use veldmap_raster::ExternalBandMeta;
 
 use crate::colormap::ColormapId;
 
 use super::asset::{LayerOrigin, RasterAsset, StacCogAuthMode};
-use super::band_math::{BandMathPreset, BandMathStyleSpec};
+use super::band_math::{BandMathOperand, BandMathStyleSpec};
 use super::crs_override::CrsOverride;
-use super::dem_mosaic::DemMosaicPersistEntry;
+use super::dem_mosaic::{DemMosaicPersistEntry, DemMosaicPreset};
 use super::layer::{LayerKind, OverlayLayer};
+use super::mosaic::{CatalogMosaicCompareMode, CatalogMosaicLens, DynamicSceneMosaic};
 use super::style::LayerStyleSpec;
 use super::timeline::{TimelineCompareMode, TimelineEpochPersistEntry};
 
@@ -29,7 +31,7 @@ pub(crate) struct RemoteAssetPersistInfo {
     pub(crate) asset_key: Option<String>,
 }
 
-/// Constituent local or remote asset snapshot inside
+/// Constituent local, remote, or virtual DEM mosaic operand snapshot inside
 /// [`OverlayPersistEntry::BandMath`].
 #[derive(Clone, Debug)]
 pub(crate) enum BandAssetPersistEntry {
@@ -37,12 +39,18 @@ pub(crate) enum BandAssetPersistEntry {
         label: String,
         path: PathBuf,
         crs_override: Option<CrsOverride>,
-        band_index: u16,
+        band: BandKey,
+        band_name: Option<String>,
     },
     Remote {
         label: String,
         remote: RemoteAssetPersistInfo,
-        band_index: u16,
+        band: BandKey,
+        band_name: Option<String>,
+    },
+    DemMosaic {
+        label: String,
+        preset: DemMosaicPreset,
     },
 }
 
@@ -54,7 +62,7 @@ pub(crate) struct TimelinePersistEntry {
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) epochs: Vec<TimelineEpochPersistEntry>,
-    pub(crate) recipe_preset: Option<BandMathPreset>,
+    pub(crate) recipe_id: Option<String>,
     pub(crate) band_math_style: Option<BandMathStyleSpec>,
     pub(crate) single_style: Option<LayerStyleSpec>,
     pub(crate) active_idx: usize,
@@ -66,10 +74,27 @@ pub(crate) struct TimelinePersistEntry {
     pub(crate) diff_stretch_max: f64,
 }
 
+/// Owned persistence snapshot payload for a live [`super::mosaic::CatalogTemporalMosaic`]
+/// layer inside [`OverlayPersistEntry::CatalogMosaic`].
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogMosaicPersistEntry {
+    pub(crate) title: String,
+    pub(crate) lens: CatalogMosaicLens,
+    pub(crate) visible: bool,
+    pub(crate) opacity: f32,
+    pub(crate) max_cloud_cover: f32,
+    pub(crate) compare: CatalogMosaicCompareMode,
+    pub(crate) style: BandMathStyleSpec,
+    pub(crate) diff_colormap: ColormapId,
+    pub(crate) diff_invert_colormap: bool,
+    pub(crate) diff_stretch_min: f64,
+    pub(crate) diff_stretch_max: f64,
+}
+
 /// Owned persistence snapshot of a loaded raster overlay layer (local raster,
-/// remote COG, multi-asset `BandMath` recipe, or multi-temporal `Timeline`)
-/// for `session.json` and `.veldmap.json` serialization without coupling
-/// `layers` to `crate::storage::wire` or `crate::storage::layers`.
+/// remote COG, multi-asset `BandMath` recipe, multi-temporal `Timeline`,
+/// `DemMosaic`, or `CatalogMosaic`) for `session.json` and `.veldmap.json`
+/// serialization without coupling `layers` to `crate::storage`.
 #[derive(Clone, Debug)]
 pub(crate) enum OverlayPersistEntry {
     LocalRaster {
@@ -92,11 +117,12 @@ pub(crate) enum OverlayPersistEntry {
         visible: bool,
         opacity: f32,
         bands: Vec<BandAssetPersistEntry>,
-        scl: Option<BandAssetPersistEntry>,
-        style: BandMathStyleSpec,
+        qa: Option<BandAssetPersistEntry>,
+        style: Box<BandMathStyleSpec>,
     },
     Timeline(Box<TimelinePersistEntry>),
     DemMosaic(DemMosaicPersistEntry),
+    CatalogMosaic(Box<CatalogMosaicPersistEntry>),
 }
 
 impl OverlayLayer {
@@ -135,21 +161,43 @@ impl OverlayLayer {
                 bands: bm
                     .bands
                     .iter()
-                    .map(RasterAsset::persist_band_asset)
+                    .map(|b| match &b.operand {
+                        BandMathOperand::Asset(a) => a.persist_band_asset(),
+                        BandMathOperand::DemMosaic(dm) => BandAssetPersistEntry::DemMosaic {
+                            label: dm.preset().default_title().to_owned(),
+                            preset: dm.preset(),
+                        },
+                    })
                     .collect(),
-                scl: bm.scl.as_ref().map(RasterAsset::persist_band_asset),
-                style: bm.style.to_spec(),
+                qa: bm.qa.as_ref().map(RasterAsset::persist_band_asset),
+                style: Box::new(bm.style.to_spec()),
             }),
             LayerKind::Timeline(tl) => {
                 Some(tl.to_persist_entry(self.name().to_owned(), self.is_visible(), self.opacity()))
             }
-            LayerKind::DynamicMosaic(mosaic) => mosaic.as_static_grid().map(|dm| {
-                OverlayPersistEntry::DemMosaic(dm.to_persist_entry(
-                    self.name().to_owned(),
-                    self.is_visible(),
-                    self.opacity(),
-                ))
-            }),
+            LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
+                DynamicSceneMosaic::StaticGrid(dm) => Some(OverlayPersistEntry::DemMosaic(
+                    dm.to_persist_entry(self.name().to_owned(), self.is_visible(), self.opacity()),
+                )),
+                DynamicSceneMosaic::CatalogTemporal(cm) => {
+                    let diff = cm.diff_style();
+                    Some(OverlayPersistEntry::CatalogMosaic(Box::new(
+                        CatalogMosaicPersistEntry {
+                            title: self.name().to_owned(),
+                            lens: cm.lens().clone(),
+                            visible: self.is_visible(),
+                            opacity: self.opacity(),
+                            max_cloud_cover: cm.max_cloud_cover(),
+                            compare: cm.compare(),
+                            style: cm.band_math_style().to_spec(),
+                            diff_colormap: diff.colormap,
+                            diff_invert_colormap: diff.invert_colormap,
+                            diff_stretch_min: diff.stretch_min,
+                            diff_stretch_max: diff.stretch_max,
+                        },
+                    )))
+                }
+            },
         }
     }
 }

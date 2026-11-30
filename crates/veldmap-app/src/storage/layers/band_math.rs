@@ -4,16 +4,40 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use veldmap_core::tile::BandKey;
 
 use crate::clamp_opacity;
-use crate::layers::{BandAssetPersistEntry, BandMathStyleSpec, CrsOverride, StacCogAuthMode};
+use crate::layers::{
+    BandAssetPersistEntry, BandMathStyleSpec, CrsOverride, DemMosaicPreset, StacCogAuthMode,
+};
 
-use super::super::wire::{OpaqueCrsOverride, SavedBandMathStyle};
+use super::super::wire::{SavedBandMathStyle, SavedCrsOverride, deserialize_lossy_opt};
 use super::remote::SavedRemoteAssetRef;
 use super::{default_one_f32, default_true};
 
-/// Constituent local or sanitized remote band asset inside
-/// [`SavedBandMathEntry`].
+fn split_band_key(band: BandKey, band_name: Option<&str>) -> (u16, Option<String>) {
+    match band {
+        BandKey::Display => (0, None),
+        BandKey::Index(i) => (i, None),
+        BandKey::Named(_) => (
+            0,
+            band_name
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned),
+        ),
+    }
+}
+
+fn join_band_key(band_index: u16, band_name: Option<&str>) -> BandKey {
+    match band_name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => BandKey::named(name),
+        None => BandKey::Index(band_index),
+    }
+}
+
+/// Constituent local, sanitized remote, or virtual `DemMosaic` band operand
+/// inside [`SavedBandMathEntry`] or [`super::SavedTimelineEpochSource`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub(crate) enum SavedBandAssetSource {
@@ -21,9 +45,11 @@ pub(crate) enum SavedBandAssetSource {
         label: String,
         path: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        crs_override: Option<OpaqueCrsOverride>,
+        crs_override: Option<SavedCrsOverride>,
         #[serde(default)]
         band_index: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        band_name: Option<String>,
     },
     Remote {
         label: String,
@@ -31,6 +57,13 @@ pub(crate) enum SavedBandAssetSource {
         remote: SavedRemoteAssetRef,
         #[serde(default)]
         band_index: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        band_name: Option<String>,
+    },
+    DemMosaic {
+        label: String,
+        #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+        preset: Option<DemMosaicPreset>,
     },
 }
 
@@ -41,29 +74,59 @@ impl SavedBandAssetSource {
                 label,
                 path,
                 crs_override,
-                band_index,
-            } => Self::Local {
-                label: label.clone(),
-                path: path.clone(),
-                crs_override: crs_override.as_ref().map(OpaqueCrsOverride::from),
-                band_index: *band_index,
-            },
+                band,
+                band_name,
+            } => {
+                let (band_index, band_name) = split_band_key(*band, band_name.as_deref());
+                Self::Local {
+                    label: label.clone(),
+                    path: path.clone(),
+                    crs_override: crs_override.as_ref().map(SavedCrsOverride::from),
+                    band_index,
+                    band_name,
+                }
+            }
             BandAssetPersistEntry::Remote {
                 label,
                 remote,
-                band_index,
-            } => Self::Remote {
+                band,
+                band_name,
+            } => {
+                let (band_index, band_name) = split_band_key(*band, band_name.as_deref());
+                Self::Remote {
+                    label: label.clone(),
+                    remote: SavedRemoteAssetRef::from_persist(remote),
+                    band_index,
+                    band_name,
+                }
+            }
+            BandAssetPersistEntry::DemMosaic { label, preset } => Self::DemMosaic {
                 label: label.clone(),
-                remote: SavedRemoteAssetRef::from_persist(remote),
-                band_index: *band_index,
+                preset: Some(*preset),
             },
+        }
+    }
+
+    pub(crate) fn band_key(&self) -> BandKey {
+        match self {
+            Self::Local {
+                band_index,
+                band_name,
+                ..
+            }
+            | Self::Remote {
+                band_index,
+                band_name,
+                ..
+            } => join_band_key(*band_index, band_name.as_deref()),
+            Self::DemMosaic { .. } => BandKey::Index(0),
         }
     }
 
     pub(crate) fn local_crs_override(&self) -> Option<CrsOverride> {
         match self {
             Self::Local { crs_override, .. } => crs_override.as_ref().map(CrsOverride::from),
-            Self::Remote { .. } => None,
+            Self::Remote { .. } | Self::DemMosaic { .. } => None,
         }
     }
 
@@ -86,12 +149,20 @@ impl SavedBandAssetSource {
         match self {
             Self::Local { path, .. } => !path.as_os_str().is_empty(),
             Self::Remote { remote, .. } => remote.sanitize(),
+            Self::DemMosaic { label, preset } => {
+                let p = preset.unwrap_or(DemMosaicPreset::CopDemGlo30);
+                *preset = Some(p);
+                if label.trim().is_empty() {
+                    *label = p.default_title().to_owned();
+                }
+                true
+            }
         }
     }
 }
 
 /// Saved multi-asset Band Math / RGB Composite recipe (supporting local,
-/// remote, and heterogeneous local + remote assets).
+/// remote, virtual DEM mosaic, and heterogeneous operand combinations).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedBandMathEntry {
@@ -102,8 +173,8 @@ pub(crate) struct SavedBandMathEntry {
     pub(crate) opacity: f32,
     pub(crate) bands: Vec<SavedBandAssetSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) scl: Option<SavedBandAssetSource>,
-    pub(super) style: SavedBandMathStyle,
+    pub(crate) qa: Option<SavedBandAssetSource>,
+    pub(in crate::storage) style: SavedBandMathStyle,
 }
 
 impl Default for SavedBandMathEntry {
@@ -113,7 +184,7 @@ impl Default for SavedBandMathEntry {
             visible: true,
             opacity: 1.0,
             bands: Vec::new(),
-            scl: None,
+            qa: None,
             style: SavedBandMathStyle::default(),
         }
     }
@@ -125,7 +196,7 @@ impl SavedBandMathEntry {
         visible: bool,
         opacity: f32,
         bands: &[BandAssetPersistEntry],
-        scl: Option<&BandAssetPersistEntry>,
+        qa: Option<&BandAssetPersistEntry>,
         style: &BandMathStyleSpec,
     ) -> Self {
         Self {
@@ -136,7 +207,7 @@ impl SavedBandMathEntry {
                 .iter()
                 .map(SavedBandAssetSource::from_persist)
                 .collect(),
-            scl: scl.map(SavedBandAssetSource::from_persist),
+            qa: qa.map(SavedBandAssetSource::from_persist),
             style: SavedBandMathStyle::from(style),
         }
     }
@@ -146,25 +217,27 @@ impl SavedBandMathEntry {
     }
 
     pub(super) fn for_each_band_asset_mut(&mut self, mut f: impl FnMut(&mut SavedBandAssetSource)) {
-        for src in self.bands.iter_mut().chain(self.scl.iter_mut()) {
+        for src in self.bands.iter_mut().chain(self.qa.iter_mut()) {
             f(src);
         }
     }
 
     pub(super) fn sanitize(&mut self) -> bool {
         self.opacity = clamp_opacity(self.opacity);
-        self.style.sanitize();
+        if !self.style.sanitize() {
+            return false;
+        }
         let spec = self.style.to_spec();
-        if self.bands.len() != spec.formula.required_bands() {
+        if self.bands.len() != spec.mode.required_bands() {
             return false;
         }
         if !self.bands.iter_mut().all(SavedBandAssetSource::sanitize) {
             return false;
         }
-        if let Some(scl) = &mut self.scl
-            && !scl.sanitize()
+        if let Some(qa) = &mut self.qa
+            && !qa.sanitize()
         {
-            self.scl = None;
+            self.qa = None;
         }
         if self.title.trim().is_empty() {
             self.title = spec.recipe_label;

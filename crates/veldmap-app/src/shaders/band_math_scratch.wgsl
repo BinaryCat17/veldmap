@@ -7,8 +7,18 @@
 // fragments so uncovered pixels keep their quiet-NaN sentinel while valid
 // `0.0` reflectance is preserved intact.
 
+struct ScratchBandPatchUniform {
+    offset_eye: vec3<f32>,
+    scale: f32,
+    uv_rect: vec4<f32>,
+    offset: f32,
+    mip_count: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
-@group(1) @binding(0) var<uniform> tile: ScratchSinglePatchUniform;
+@group(1) @binding(0) var<uniform> tile: ScratchBandPatchUniform;
 @group(2) @binding(0) var tile_tex: texture_2d<f32>;
 
 @fragment

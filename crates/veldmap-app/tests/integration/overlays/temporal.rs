@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::{GpuTile, GpuTileCache};
 use veldmap_app::render::{
-    BandMathFormula, ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawDisplayEpoch,
+    ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawDisplayEpoch,
     DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
-    DrawOverlayTrack, DrawScratchMask, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
-    DrawTemporalDiffLayer, OverlayMeshKey, RenderParams, SwipeRenderState, WarpPatchSet,
+    DrawOverlayTrack, DrawQaMaskConfig, DrawScratchMask, DrawTemporalCrossFadeLayer,
+    DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, OverlayMeshKey, RenderParams,
+    SwipeRenderState, WarpPatchSet,
 };
+use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::geo::{Camera, Frame, Projection};
 use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
 
@@ -120,13 +122,17 @@ fn temporal_scalar_diff_n1_and_n2_preserve_zero_diff_and_independent_scl_masks()
     );
 
     let diff_n2 = DrawTemporalDiffLayer {
-        formula: Some(BandMathFormula::NormalizedDiff),
+        expr: BandExpr::normalized_diff(0, 1).compile().expect("ndvi"),
+        diff_sign: DiffSign::PostMinusPre,
         colormap: ColormapId::RdBu,
         invert_colormap: false,
         stretch_min: -1.0,
         stretch_max: 1.0,
-        scl_mask_enabled: true,
-        scl_mask_bits: 1u32 << 9,
+        qa_mask: DrawQaMaskConfig {
+            enabled: true,
+            gpu_mode: 0,
+            mask_bits: 1u32 << 9,
+        },
         epoch_a: vec![DrawBandEpoch {
             bands: vec![
                 scratch_band(
@@ -150,7 +156,7 @@ fn temporal_scalar_diff_n1_and_n2_preserve_zero_diff_and_independent_scl_masks()
                     Arc::clone(&tex_a_red),
                 ),
             ],
-            scl: Some(DrawScratchMask {
+            qa: Some(DrawScratchMask {
                 warp: WarpPatchSet {
                     frame: Arc::clone(&frame_a),
                     image_width: 512,
@@ -197,7 +203,7 @@ fn temporal_scalar_diff_n1_and_n2_preserve_zero_diff_and_independent_scl_masks()
                     Arc::clone(&tex_b_red),
                 ),
             ],
-            scl: None,
+            qa: None,
         }],
     };
 
@@ -272,24 +278,24 @@ fn temporal_scalar_diff_n1_and_n2_preserve_zero_diff_and_independent_scl_masks()
         |x, _| if x < 16 { 10.0 } else { 12.0 },
     );
     let diff_n1 = DrawTemporalDiffLayer {
-        formula: None,
+        expr: BandExpr::single_band().compile().expect("b0"),
+        diff_sign: DiffSign::PostMinusPre,
         colormap: ColormapId::Grayscale,
         invert_colormap: false,
         stretch_min: -10.0,
         stretch_max: 10.0,
-        scl_mask_enabled: false,
-        scl_mask_bits: 0,
+        qa_mask: DrawQaMaskConfig::default(),
         epoch_a: vec![DrawBandEpoch {
             bands: vec![scratch_band(
                 &frame_a, src_s_a, 6, 512, 512, 1.0, 0.0, tex_s_a,
             )],
-            scl: None,
+            qa: None,
         }],
         epoch_b: vec![DrawBandEpoch {
             bands: vec![scratch_band(
                 &frame_b, src_s_b, 7, 256, 256, 1.0, 0.0, tex_s_b,
             )],
-            scl: None,
+            qa: None,
         }],
     };
     let mut snap_n1 = build_empty_snapshot(cam, width, height, &config);
@@ -453,7 +459,7 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
         "DirectDisplay single-valid left half must fade Epoch A smoothly over green base, got {disp_left:?}"
     );
 
-    // 2. BandMathRgb cross-fade (`float_bands = 3`, `needs_u8_mask = true`, `rgba_targets = 1`, 17 B/px):
+    // 2. BandMathRgb cross-fade (`float_bands = 3`, `needs_u8_mask = true`, `rgba_targets = 2`, 21 B/px):
     //   Epoch A: pure red (1.0, 0.0, 0.0), SCL = 4 everywhere
     //   Epoch B: pure blue (0.0, 0.0, 1.0), SCL = 9 (Cloud) on left half, 4 on right half
     //   At blend_t = 0.5:
@@ -504,15 +510,18 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
             rgb_min: [0.0; 3],
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
-            scl_mask_enabled: true,
-            scl_mask_bits: 1u32 << 9,
+            qa_mask: DrawQaMaskConfig {
+                enabled: true,
+                gpu_mode: 0,
+                mask_bits: 1u32 << 9,
+            },
             epoch_a: vec![DrawBandEpoch {
                 bands: vec![
                     scratch_band(&frame, sa_r, 10, 512, 512, 1.0, 0.0, Arc::clone(&tex_one)),
                     scratch_band(&frame, sa_g, 11, 512, 512, 1.0, 0.0, Arc::clone(&tex_zero)),
                     scratch_band(&frame, sa_b, 12, 512, 512, 1.0, 0.0, Arc::clone(&tex_zero)),
                 ],
-                scl: Some(DrawScratchMask {
+                qa: Some(DrawScratchMask {
                     warp: WarpPatchSet {
                         frame: Arc::clone(&frame),
                         image_width: 512,
@@ -542,7 +551,7 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
                     scratch_band(&frame, sb_g, 15, 512, 512, 1.0, 0.0, Arc::clone(&tex_zero)),
                     scratch_band(&frame, sb_b, 16, 512, 512, 1.0, 0.0, Arc::clone(&tex_one)),
                 ],
-                scl: Some(DrawScratchMask {
+                qa: Some(DrawScratchMask {
                     warp: WarpPatchSet {
                         frame: Arc::clone(&frame),
                         image_width: 512,
@@ -586,8 +595,8 @@ fn temporal_rgb_cross_fade_band_math_and_direct_display_have_zero_basemap_bleed_
     let pixels_bm = render_srgb(&mut globe, device, queue, width, height, &snap_bm);
     assert_eq!(
         globe.renderer.scratch_vram_bytes(),
-        (width * height * 17) as usize,
-        "BandMathRgb cross-fade with SCL must allocate exact 3x R32Float + 1x R8Uint + 1x Rgba8 (17 B/px)"
+        (width * height * 21) as usize,
+        "BandMathRgb cross-fade with SCL must allocate exact 3x R32Float + 1x R8Uint + 2x Rgba8 (21 B/px)"
     );
     let bm_right = pixel_at(&pixels_bm, width, width / 2 + 20, height / 2);
     assert!(
@@ -736,32 +745,36 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
     );
 
     let diff_multi_n1 = DrawTemporalDiffLayer {
-        formula: None,
+        expr: BandExpr::single_band().compile().expect("b0"),
+        diff_sign: DiffSign::PostMinusPre,
         colormap: ColormapId::RdBu,
         invert_colormap: false,
         stretch_min: -1.0,
         stretch_max: 1.0,
-        scl_mask_enabled: true,
-        scl_mask_bits: 1u32 << 9,
+        qa_mask: DrawQaMaskConfig {
+            enabled: true,
+            gpu_mode: 0,
+            mask_bits: 1u32 << 9,
+        },
         epoch_a: vec![
             DrawBandEpoch {
                 bands: vec![scratch_band(
                     &frame, s1_val, 1, 512, 512, 1.0, 0.0, tex_s1_val,
                 )],
-                scl: Some(make_scl_mask(s1_scl, 2, tex_s1_scl)),
+                qa: Some(make_scl_mask(s1_scl, 2, tex_s1_scl)),
             },
             DrawBandEpoch {
                 bands: vec![scratch_band(
                     &frame, s2_val, 3, 512, 512, 1.0, 0.0, tex_s2_val,
                 )],
-                scl: Some(make_scl_mask(s2_scl, 4, tex_s2_scl)),
+                qa: Some(make_scl_mask(s2_scl, 4, tex_s2_scl)),
             },
         ],
         epoch_b: vec![DrawBandEpoch {
             bands: vec![scratch_band(
                 &frame, sb_val, 5, 512, 512, 1.0, 0.0, tex_sb_val,
             )],
-            scl: None,
+            qa: None,
         }],
     };
 
@@ -804,7 +817,7 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
 
     // 2. N = 2 NormalizedDiff with mixed `scl: Some` (Scene 1) and `scl: None` (Scene 2):
     //    verifies `float_views[2]` quiet-NaN clear, `reduce_bind_group(2)`, and
-    //    per-scene `BandMathReduceUniform.scl_mask_enabled` (so Scene 1's SCL=9
+    //    per-scene `BandMathReduceUniform.qa_mask_enabled` (so Scene 1's SCL=9
     //    at TR never leaks into Scene 2 which has `scl: None`).
     //   Epoch B: NIR = 0.5, Red = 0.5 -> NDVI_B = 0.0.
     //   - TL: Scene 1 NDVI=+0.5 (SCL=4), Scene 2 NIR=NaN (scl: None) -> preserves Scene 1 -> B-A = -0.5 (RdBu red).
@@ -890,27 +903,31 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
     );
 
     let diff_multi_n2 = DrawTemporalDiffLayer {
-        formula: Some(BandMathFormula::NormalizedDiff),
+        expr: BandExpr::normalized_diff(0, 1).compile().expect("ndvi"),
+        diff_sign: DiffSign::PostMinusPre,
         colormap: ColormapId::RdBu,
         invert_colormap: false,
         stretch_min: -1.0,
         stretch_max: 1.0,
-        scl_mask_enabled: true,
-        scl_mask_bits: 1u32 << 9,
+        qa_mask: DrawQaMaskConfig {
+            enabled: true,
+            gpu_mode: 0,
+            mask_bits: 1u32 << 9,
+        },
         epoch_a: vec![
             DrawBandEpoch {
                 bands: vec![
                     scratch_band(&frame, n2_s1_nir, 10, 512, 512, 1.0, 0.0, tex_n2_s1_nir),
                     scratch_band(&frame, n2_s1_red, 11, 512, 512, 1.0, 0.0, tex_n2_s1_red),
                 ],
-                scl: Some(make_scl_mask(n2_s1_scl, 12, tex_n2_s1_scl)),
+                qa: Some(make_scl_mask(n2_s1_scl, 12, tex_n2_s1_scl)),
             },
             DrawBandEpoch {
                 bands: vec![
                     scratch_band(&frame, n2_s2_nir, 13, 512, 512, 1.0, 0.0, tex_n2_s2_nir),
                     scratch_band(&frame, n2_s2_red, 14, 512, 512, 1.0, 0.0, tex_n2_s2_red),
                 ],
-                scl: None,
+                qa: None,
             },
         ],
         epoch_b: vec![DrawBandEpoch {
@@ -918,7 +935,7 @@ fn temporal_diff_multi_scene_fs_reduce_discard_and_nan_clear() {
                 scratch_band(&frame, n2_b_nir, 15, 512, 512, 1.0, 0.0, tex_n2_b_nir),
                 scratch_band(&frame, n2_b_red, 16, 512, 512, 1.0, 0.0, tex_n2_b_red),
             ],
-            scl: None,
+            qa: None,
         }],
     };
 
@@ -1067,7 +1084,7 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
     });
 
     let multi_bm = DrawBandMathLayer {
-        formula: BandMathFormula::NormalizedDiff,
+        mode: DrawBandMathMode::scalar(BandExpr::normalized_diff(0, 1).compile().expect("ndvi")),
         colormap: ColormapId::RdBu,
         invert_colormap: false,
         stretch_min: -0.5,
@@ -1075,22 +1092,25 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
         rgb_min: [0.0; 3],
         rgb_max: [1.0; 3],
         rgb_gamma: 1.0,
-        scl_mask_enabled: true,
-        scl_mask_bits: 1u32 << 9,
+        qa_mask: DrawQaMaskConfig {
+            enabled: true,
+            gpu_mode: 0,
+            mask_bits: 1u32 << 9,
+        },
         epochs: vec![
             DrawBandEpoch {
                 bands: vec![
                     scratch_band(&frame, s1_nir, 1, 512, 512, 1.0, 0.0, Arc::clone(&t1_nir)),
                     scratch_band(&frame, s1_red, 2, 512, 512, 1.0, 0.0, Arc::clone(&t1_red)),
                 ],
-                scl: None,
+                qa: None,
             },
             DrawBandEpoch {
                 bands: vec![
                     scratch_band(&frame, s2_nir, 3, 512, 512, 1.0, 0.0, Arc::clone(&t2_nir)),
                     scratch_band(&frame, s2_red, 4, 512, 512, 1.0, 0.0, Arc::clone(&t2_red)),
                 ],
-                scl: Some(make_scl_mask(s2_scl, 5, Arc::clone(&t2_scl))),
+                qa: Some(make_scl_mask(s2_scl, 5, Arc::clone(&t2_scl))),
             },
         ],
     };
@@ -1102,7 +1122,7 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
                 scratch_band(&frame, s2_nir, 3, 512, 512, 1.0, 0.0, Arc::clone(&t2_nir)),
                 scratch_band(&frame, s2_red, 4, 512, 512, 1.0, 0.0, Arc::clone(&t2_red)),
             ],
-            scl: None,
+            qa: None,
         }],
         ..multi_bm.clone()
     };
@@ -1309,7 +1329,7 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
             scratch_band(&frame, sg, 11, 512, 512, 1.0, 0.0, Arc::clone(&t_zero)),
             scratch_band(&frame, sg, 12, 512, 512, 1.0, 0.0, Arc::clone(&t_zero)),
         ],
-        scl: Some(make_scl_mask(sb, 13, Arc::clone(&t_scl_clear))),
+        qa: Some(make_scl_mask(sb, 13, Arc::clone(&t_scl_clear))),
     };
     let rgb_blue_ep = || DrawBandEpoch {
         bands: vec![
@@ -1317,7 +1337,7 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
             scratch_band(&frame, sg, 15, 512, 512, 1.0, 0.0, Arc::clone(&t_zero)),
             scratch_band(&frame, sr, 16, 512, 512, 1.0, 0.0, Arc::clone(&t_one)),
         ],
-        scl: None,
+        qa: None,
     };
 
     let mut snap_cf = build_empty_snapshot(cam, width, height, &config);
@@ -1338,8 +1358,11 @@ fn multi_scene_band_math_display_mosaic_and_crossfade_zero_double_blend_and_clou
                 rgb_min: [0.0; 3],
                 rgb_max: [1.0; 3],
                 rgb_gamma: 1.0,
-                scl_mask_enabled: true,
-                scl_mask_bits: 1u32 << 9,
+                qa_mask: DrawQaMaskConfig {
+                    enabled: true,
+                    gpu_mode: 0,
+                    mask_bits: 1u32 << 9,
+                },
                 epoch_a: vec![rgb_red_ep(), rgb_red_ep()],
                 epoch_b: vec![rgb_blue_ep(), rgb_blue_ep()],
             },
@@ -1523,18 +1546,22 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
                 Arc::clone(&ta_red),
             ),
         ],
-        scl: None,
+        qa: None,
     }];
 
     // Single-scene Epoch B reference at opacity = 0.5.
     let diff_single_b = DrawTemporalDiffLayer {
-        formula: Some(BandMathFormula::NormalizedDiff),
+        expr: BandExpr::normalized_diff(0, 1).compile().expect("ndvi"),
+        diff_sign: DiffSign::PostMinusPre,
         colormap: ColormapId::RdBu,
         invert_colormap: false,
         stretch_min: -1.0,
         stretch_max: 1.0,
-        scl_mask_enabled: true,
-        scl_mask_bits: 1u32 << 9,
+        qa_mask: DrawQaMaskConfig {
+            enabled: true,
+            gpu_mode: 0,
+            mask_bits: 1u32 << 9,
+        },
         epoch_a: epoch_a_single.clone(),
         epoch_b: vec![DrawBandEpoch {
             bands: vec![
@@ -1559,7 +1586,7 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
                     Arc::clone(&tb2_red),
                 ),
             ],
-            scl: None,
+            qa: None,
         }],
     };
     let mut snap_ref = build_empty_snapshot(cam, width, height, &config);
@@ -1587,13 +1614,17 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
 
     // Multi-scene Epoch B (2 overlapping scenes: Scene 1 with SCL=9 on top, Scene 2 with scl=None).
     let diff_multi_b = DrawTemporalDiffLayer {
-        formula: Some(BandMathFormula::NormalizedDiff),
+        expr: BandExpr::normalized_diff(0, 1).compile().expect("ndvi"),
+        diff_sign: DiffSign::PostMinusPre,
         colormap: ColormapId::RdBu,
         invert_colormap: false,
         stretch_min: -1.0,
         stretch_max: 1.0,
-        scl_mask_enabled: true,
-        scl_mask_bits: 1u32 << 9,
+        qa_mask: DrawQaMaskConfig {
+            enabled: true,
+            gpu_mode: 0,
+            mask_bits: 1u32 << 9,
+        },
         epoch_a: epoch_a_single,
         epoch_b: vec![
             DrawBandEpoch {
@@ -1619,7 +1650,7 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
                         Arc::clone(&tb1_red),
                     ),
                 ],
-                scl: Some(scl_mask),
+                qa: Some(scl_mask),
             },
             DrawBandEpoch {
                 bands: vec![
@@ -1644,7 +1675,7 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
                         Arc::clone(&tb2_red),
                     ),
                 ],
-                scl: None,
+                qa: None,
             },
         ],
     };
@@ -1699,4 +1730,117 @@ fn temporal_diff_multi_scene_epoch_b_zero_double_blend_and_non_overlapping_sb_mi
             "Multi-scene Epoch B at opacity=0.5 must not double-blend (multi={tr_multi:?}, ref={tr_ref:?})"
         );
     }
+}
+
+#[test]
+fn temporal_diff_pre_minus_post_dnbr_flips_sign() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (96u32, 96u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(16 * 1024 * 1024);
+
+    let frame = utm37_test_frame();
+    let (clat, clon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(clat, clon, 25_000.0);
+    let config = QuadtreeConfig::default();
+
+    // Epoch A (Pre-fire): NIR=0.75, SWIR2=0.25 -> NBR_A = +0.5
+    // Epoch B (Post-fire): NIR=0.25, SWIR2=0.75 -> NBR_B = -0.5
+    // PostMinusPre (B - A) = -1.0 (RdBu low = red)
+    // PreMinusPost (A - B, dNBR) = +1.0 (RdBu high = blue)
+    let (sa_nir, sa_swir, sb_nir, sb_swir) = (
+        SourceId::new(1991),
+        SourceId::new(1992),
+        SourceId::new(1993),
+        SourceId::new(1994),
+    );
+    let (_, ta_nir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sa_nir,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.75,
+    );
+    let (_, ta_swir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sa_swir,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.25,
+    );
+    let (_, tb_nir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sb_nir,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.25,
+    );
+    let (_, tb_swir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        sb_swir,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.75,
+    );
+
+    let nbr_expr = BandExpr::normalized_diff(0, 1).compile().expect("nbr");
+    let render_with_sign = |globe: &mut TestGlobe, sign: DiffSign| {
+        let mut snap = build_empty_snapshot(cam, width, height, &config);
+        snap.overlays.push(DrawOverlayLayer {
+            layer_id: 9910,
+            opacity: 1.0,
+            content: DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
+                expr: nbr_expr,
+                diff_sign: sign,
+                colormap: ColormapId::RdBu,
+                invert_colormap: false,
+                stretch_min: -1.0,
+                stretch_max: 1.0,
+                qa_mask: DrawQaMaskConfig::default(),
+                epoch_a: vec![DrawBandEpoch {
+                    bands: vec![
+                        scratch_band(&frame, sa_nir, 1, 512, 512, 1.0, 0.0, Arc::clone(&ta_nir)),
+                        scratch_band(&frame, sa_swir, 2, 512, 512, 1.0, 0.0, Arc::clone(&ta_swir)),
+                    ],
+                    qa: None,
+                }],
+                epoch_b: vec![DrawBandEpoch {
+                    bands: vec![
+                        scratch_band(&frame, sb_nir, 3, 512, 512, 1.0, 0.0, Arc::clone(&tb_nir)),
+                        scratch_band(&frame, sb_swir, 4, 512, 512, 1.0, 0.0, Arc::clone(&tb_swir)),
+                    ],
+                    qa: None,
+                }],
+            })),
+        });
+        let px = render_srgb(globe, device, queue, width, height, &Arc::new(snap));
+        pixel_at(&px, width, width / 2, height / 2)
+    };
+
+    let post_minus_pre = render_with_sign(&mut globe, DiffSign::PostMinusPre);
+    let pre_minus_post = render_with_sign(&mut globe, DiffSign::PreMinusPost);
+
+    assert!(
+        post_minus_pre[0] > post_minus_pre[2] + 50,
+        "PostMinusPre (B - A = -1.0) must map to RdBu red, got {post_minus_pre:?}"
+    );
+    assert!(
+        pre_minus_post[2] > pre_minus_post[0] + 50,
+        "PreMinusPost (A - B = +1.0, dNBR) must map to RdBu blue, got {pre_minus_post:?}"
+    );
 }

@@ -2,7 +2,7 @@
 //! and asynchronous epoch completion handling for [`OverlayManager`].
 
 use super::super::asset::LayerOrigin;
-use super::super::band_math::{BandMathPreset, BandMathStyle};
+use super::super::band_math::BandMathStyle;
 use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster_parts};
 use super::super::remote_opener::{OpenSlotError, OpenedSceneData, TimelineEpochOpenPayload};
 use super::super::scene_content::SceneContent;
@@ -61,11 +61,11 @@ impl OverlayManager {
                 self.finish_nodata_superseded_edit(id, changed, superseded)
             }
             TimelineEdit::BandMath(bm_edit) => {
-                let (changed, disabled_scl_streams) =
+                let (changed, disabled_qa_streams) =
                     self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
                         layer.apply_timeline_band_math_edit(bm_edit)
                     });
-                self.finish_band_math_edit(changed, disabled_scl_streams, bm_edit)
+                self.finish_band_math_edit(changed, disabled_qa_streams, bm_edit)
             }
             TimelineEdit::SetBlendT(blend_t) => {
                 self.mutate_timeline_style(id, |tl| tl.set_blend_t(blend_t))
@@ -209,7 +209,8 @@ impl OverlayManager {
             label: epoch_label,
             single_style: saved_single_style,
             needs_band_math_style,
-            recipe_preset,
+            recipe_id,
+            qa_schema,
         } = {
             let Some(layer) = self.stack.get(layer_id) else {
                 return;
@@ -271,20 +272,21 @@ impl OverlayManager {
                     initial_band_math_style: None,
                 }))
             }
-            Ok(OpenedSceneData::BandMath { bands, scl }) => {
+            Ok(OpenedSceneData::BandMath { bands, qa }) => {
                 let ctx_label = format!("timeline {layer_id:?} epoch {epoch_idx}");
-                match self.build_band_math_assets(bands, scl, &ctx_label) {
-                    Ok((band_assets, scl_asset)) => {
+                match self.build_band_math_assets(bands, qa, &ctx_label) {
+                    Ok((band_assets, qa_asset)) => {
                         let initial_band_math_style = needs_band_math_style.then(|| {
-                            BandMathStyle::from_preset(
-                                recipe_preset.unwrap_or(BandMathPreset::Ndvi),
-                                scl_asset.is_some(),
+                            BandMathStyle::from_recipe_id(
+                                recipe_id.as_deref().unwrap_or("ndvi"),
+                                qa_schema,
+                                qa_asset.is_some(),
                             )
                         });
                         TimelineEpochComplete::Ready(Box::new(ReadyTimelineEpoch {
                             content: SceneContent::BandSet {
                                 bands: band_assets,
-                                scl: scl_asset.map(Box::new),
+                                qa: qa_asset.map(Box::new),
                             },
                             initial_single_style: None,
                             initial_band_math_style,

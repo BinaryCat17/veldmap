@@ -1,24 +1,27 @@
 //! Persisted multi-temporal `Timeline` entries (`SavedTimelineEpochSource`,
-//! `SavedTimelineEpoch`, `SavedTimelineCompareMode`, `SavedTimelineEntry`).
+//! `SavedTimelineEpoch`, `SavedTimelineEntry`).
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use veldmap_core::domain::find_product_recipe;
 
 use crate::colormap::ColormapId;
 use crate::layers::{
-    BandMathPreset, BandMathStyleSpec, CrsOverride, LayerStyleSpec, StacCogAuthMode,
-    TimelineCompareMode, TimelineEpochPersistSource, TimelinePersistEntry,
+    BandMathStyleSpec, CrsOverride, LayerStyleSpec, StacCogAuthMode, TimelineCompareMode,
+    TimelineEpochPersistSource, TimelinePersistEntry,
 };
 use crate::{clamp_opacity, clamp_unit_ratio};
 
 use super::super::wire::{
-    OpaqueCrsOverride, SavedBandMathStyle, SavedLayerStyle, WireBandMathPreset, WireColormapId,
-    deserialize_lossy_opt,
+    SavedBandMathStyle, SavedCrsOverride, SavedLayerStyle, deserialize_lossy_opt,
+    deserialize_lossy_tagged_default,
 };
 use super::band_math::SavedBandAssetSource;
 use super::remote::SavedRemoteAssetRef;
-use super::{default_one_f32, default_true};
+use super::{
+    default_diff_max, default_diff_min, default_one_f32, default_true, sanitize_diff_stretch,
+};
 
 /// Saved epoch source inside [`SavedTimelineEpoch`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -27,7 +30,7 @@ pub(crate) enum SavedTimelineEpochSource {
     LocalSingle {
         path: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        crs_override: Option<OpaqueCrsOverride>,
+        crs_override: Option<SavedCrsOverride>,
     },
     RemoteSingle {
         #[serde(flatten)]
@@ -38,7 +41,7 @@ pub(crate) enum SavedTimelineEpochSource {
     BandMath {
         bands: Vec<SavedBandAssetSource>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        scl: Option<SavedBandAssetSource>,
+        qa: Option<SavedBandAssetSource>,
     },
 }
 
@@ -47,18 +50,18 @@ impl SavedTimelineEpochSource {
         match src {
             TimelineEpochPersistSource::LocalSingle { path, crs_override } => Self::LocalSingle {
                 path: path.clone(),
-                crs_override: crs_override.as_ref().map(OpaqueCrsOverride::from),
+                crs_override: crs_override.as_ref().map(SavedCrsOverride::from),
             },
             TimelineEpochPersistSource::RemoteSingle { remote, is_scl } => Self::RemoteSingle {
                 remote: SavedRemoteAssetRef::from_persist(remote),
                 is_scl: *is_scl,
             },
-            TimelineEpochPersistSource::BandMath { bands, scl } => Self::BandMath {
+            TimelineEpochPersistSource::BandMath { bands, qa } => Self::BandMath {
                 bands: bands
                     .iter()
                     .map(SavedBandAssetSource::from_persist)
                     .collect(),
-                scl: scl.as_ref().map(SavedBandAssetSource::from_persist),
+                qa: qa.as_ref().map(SavedBandAssetSource::from_persist),
             },
         }
     }
@@ -71,8 +74,8 @@ impl SavedTimelineEpochSource {
     }
 
     pub(super) fn for_each_band_asset_mut(&mut self, mut f: impl FnMut(&mut SavedBandAssetSource)) {
-        if let Self::BandMath { bands, scl } = self {
-            for src in bands.iter_mut().chain(scl.iter_mut()) {
+        if let Self::BandMath { bands, qa } = self {
+            for src in bands.iter_mut().chain(qa.iter_mut()) {
                 f(src);
             }
         }
@@ -82,14 +85,14 @@ impl SavedTimelineEpochSource {
         match self {
             Self::LocalSingle { path, .. } => !path.as_os_str().is_empty(),
             Self::RemoteSingle { remote, .. } => remote.sanitize(),
-            Self::BandMath { bands, scl } => {
+            Self::BandMath { bands, qa } => {
                 if bands.is_empty() || !bands.iter_mut().all(SavedBandAssetSource::sanitize) {
                     return false;
                 }
-                if let Some(s) = scl
-                    && !s.sanitize()
+                if let Some(q) = qa
+                    && !q.sanitize()
                 {
-                    *scl = None;
+                    *qa = None;
                 }
                 true
             }
@@ -109,51 +112,6 @@ pub(crate) struct SavedTimelineEpoch {
     pub(crate) source: SavedTimelineEpochSource,
 }
 
-/// Wire representation of [`TimelineCompareMode`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub(crate) enum SavedTimelineCompareMode {
-    #[default]
-    Single,
-    ScalarDiff {
-        ref_idx: usize,
-    },
-    CrossFade {
-        ref_idx: usize,
-        blend_t: f32,
-    },
-    EpochSwipe {
-        ref_idx: usize,
-    },
-}
-
-impl From<TimelineCompareMode> for SavedTimelineCompareMode {
-    fn from(m: TimelineCompareMode) -> Self {
-        match m {
-            TimelineCompareMode::Single => Self::Single,
-            TimelineCompareMode::ScalarDiff { ref_idx } => Self::ScalarDiff { ref_idx },
-            TimelineCompareMode::CrossFade { ref_idx, blend_t } => {
-                Self::CrossFade { ref_idx, blend_t }
-            }
-            TimelineCompareMode::EpochSwipe { ref_idx } => Self::EpochSwipe { ref_idx },
-        }
-    }
-}
-
-impl From<SavedTimelineCompareMode> for TimelineCompareMode {
-    fn from(m: SavedTimelineCompareMode) -> Self {
-        match m {
-            SavedTimelineCompareMode::Single => Self::Single,
-            SavedTimelineCompareMode::ScalarDiff { ref_idx } => Self::ScalarDiff { ref_idx },
-            SavedTimelineCompareMode::CrossFade { ref_idx, blend_t } => Self::CrossFade {
-                ref_idx,
-                blend_t: clamp_unit_ratio(blend_t),
-            },
-            SavedTimelineCompareMode::EpochSwipe { ref_idx } => Self::EpochSwipe { ref_idx },
-        }
-    }
-}
-
 /// Saved multi-temporal `Timeline` layer entry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -164,34 +122,26 @@ pub(crate) struct SavedTimelineEntry {
     #[serde(default = "default_one_f32")]
     pub(crate) opacity: f32,
     pub(crate) epochs: Vec<SavedTimelineEpoch>,
-    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
-    pub(super) recipe_preset: Option<WireBandMathPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) band_math_style: Option<SavedBandMathStyle>,
+    pub(crate) recipe_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) single_style: Option<SavedLayerStyle>,
+    pub(in crate::storage) band_math_style: Option<SavedBandMathStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::storage) single_style: Option<SavedLayerStyle>,
     #[serde(default)]
     pub(crate) active_idx: usize,
-    #[serde(default)]
-    pub(crate) compare: SavedTimelineCompareMode,
+    #[serde(default, deserialize_with = "deserialize_lossy_tagged_default")]
+    pub(crate) compare: TimelineCompareMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_cloud_cover: Option<f32>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
-    pub(super) diff_colormap: Option<WireColormapId>,
+    pub(in crate::storage) diff_colormap: Option<ColormapId>,
     #[serde(default)]
     pub(crate) diff_invert_colormap: bool,
     #[serde(default = "default_diff_min")]
     pub(crate) diff_stretch_min: f64,
     #[serde(default = "default_diff_max")]
     pub(crate) diff_stretch_max: f64,
-}
-
-fn default_diff_min() -> f64 {
-    -0.5
-}
-
-fn default_diff_max() -> f64 {
-    0.5
 }
 
 impl Default for SavedTimelineEntry {
@@ -201,13 +151,13 @@ impl Default for SavedTimelineEntry {
             visible: true,
             opacity: 1.0,
             epochs: Vec::new(),
-            recipe_preset: None,
+            recipe_id: None,
             band_math_style: None,
             single_style: None,
             active_idx: 0,
-            compare: SavedTimelineCompareMode::Single,
+            compare: TimelineCompareMode::Single,
             max_cloud_cover: None,
-            diff_colormap: Some(WireColormapId::RdBu),
+            diff_colormap: Some(ColormapId::RdBu),
             diff_invert_colormap: false,
             diff_stretch_min: -0.5,
             diff_stretch_max: 0.5,
@@ -232,13 +182,13 @@ impl SavedTimelineEntry {
                     source: SavedTimelineEpochSource::from_persist(&e.source),
                 })
                 .collect(),
-            recipe_preset: entry.recipe_preset.map(WireBandMathPreset::from),
+            recipe_id: entry.recipe_id,
             band_math_style: entry.band_math_style.as_ref().map(SavedBandMathStyle::from),
             single_style: entry.single_style.as_ref().map(SavedLayerStyle::from),
             active_idx: entry.active_idx,
-            compare: SavedTimelineCompareMode::from(entry.compare),
+            compare: entry.compare,
             max_cloud_cover: entry.max_cloud_cover,
-            diff_colormap: Some(WireColormapId::from(entry.diff_colormap)),
+            diff_colormap: Some(entry.diff_colormap),
             diff_invert_colormap: entry.diff_invert_colormap,
             diff_stretch_min: entry.diff_stretch_min,
             diff_stretch_max: entry.diff_stretch_max,
@@ -274,10 +224,6 @@ impl SavedTimelineEntry {
         }
     }
 
-    pub(crate) fn recipe_preset(&self) -> Option<BandMathPreset> {
-        self.recipe_preset.map(BandMathPreset::from)
-    }
-
     pub(crate) fn band_math_style(&self) -> Option<BandMathStyleSpec> {
         self.band_math_style
             .as_ref()
@@ -289,14 +235,20 @@ impl SavedTimelineEntry {
     }
 
     pub(crate) fn diff_colormap(&self) -> ColormapId {
-        self.diff_colormap
-            .map_or(ColormapId::RdBu, ColormapId::from)
+        self.diff_colormap.unwrap_or(ColormapId::RdBu)
     }
 
     pub(super) fn sanitize(&mut self) -> bool {
         self.opacity = clamp_opacity(self.opacity);
-        if let Some(bm) = &mut self.band_math_style {
-            bm.sanitize();
+        self.recipe_id = self
+            .recipe_id
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(bm) = &mut self.band_math_style
+            && !bm.sanitize()
+        {
+            self.band_math_style = None;
         }
         if let Some(style) = &mut self.single_style {
             style.sanitize();
@@ -304,10 +256,12 @@ impl SavedTimelineEntry {
         let required_bm_bands = self
             .band_math_style
             .as_ref()
-            .map(|s| s.to_spec().formula.required_bands())
+            .map(|s| s.to_spec().mode.required_bands())
             .or_else(|| {
-                self.recipe_preset
-                    .map(|p| BandMathPreset::from(p).formula().required_bands())
+                self.recipe_id
+                    .as_deref()
+                    .and_then(find_product_recipe)
+                    .map(|r| r.required_roles.len())
             });
 
         let mut kept = Vec::with_capacity(self.epochs.len());
@@ -342,35 +296,35 @@ impl SavedTimelineEntry {
         };
         self.active_idx = remap(self.active_idx);
         self.compare = if self.epochs.len() < 2 {
-            SavedTimelineCompareMode::Single
+            TimelineCompareMode::Single
         } else {
             match self.compare {
-                SavedTimelineCompareMode::Single => SavedTimelineCompareMode::Single,
-                SavedTimelineCompareMode::ScalarDiff { ref_idx } => {
+                TimelineCompareMode::Single => TimelineCompareMode::Single,
+                TimelineCompareMode::ScalarDiff { ref_idx } => {
                     let r = remap(ref_idx);
                     if r == self.active_idx {
-                        SavedTimelineCompareMode::Single
+                        TimelineCompareMode::Single
                     } else {
-                        SavedTimelineCompareMode::ScalarDiff { ref_idx: r }
+                        TimelineCompareMode::ScalarDiff { ref_idx: r }
                     }
                 }
-                SavedTimelineCompareMode::CrossFade { ref_idx, blend_t } => {
+                TimelineCompareMode::CrossFade { ref_idx, blend_t } => {
                     let r = remap(ref_idx);
                     if r == self.active_idx {
-                        SavedTimelineCompareMode::Single
+                        TimelineCompareMode::Single
                     } else {
-                        SavedTimelineCompareMode::CrossFade {
+                        TimelineCompareMode::CrossFade {
                             ref_idx: r,
                             blend_t: clamp_unit_ratio(blend_t),
                         }
                     }
                 }
-                SavedTimelineCompareMode::EpochSwipe { ref_idx } => {
+                TimelineCompareMode::EpochSwipe { ref_idx } => {
                     let r = remap(ref_idx);
                     if r == self.active_idx {
-                        SavedTimelineCompareMode::Single
+                        TimelineCompareMode::Single
                     } else {
-                        SavedTimelineCompareMode::EpochSwipe { ref_idx: r }
+                        TimelineCompareMode::EpochSwipe { ref_idx: r }
                     }
                 }
             }
@@ -379,15 +333,7 @@ impl SavedTimelineEntry {
             .max_cloud_cover
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0));
-        if !self.diff_stretch_min.is_finite()
-            || !self.diff_stretch_max.is_finite()
-            || (self.diff_stretch_max - self.diff_stretch_min).abs() <= 1e-12
-        {
-            self.diff_stretch_min = -0.5;
-            self.diff_stretch_max = 0.5;
-        } else if self.diff_stretch_min > self.diff_stretch_max {
-            std::mem::swap(&mut self.diff_stretch_min, &mut self.diff_stretch_max);
-        }
+        sanitize_diff_stretch(&mut self.diff_stretch_min, &mut self.diff_stretch_max);
         if self.title.trim().is_empty() {
             self.title = "Timeline".to_owned();
         }

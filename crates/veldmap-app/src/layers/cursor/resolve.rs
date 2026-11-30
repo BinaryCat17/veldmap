@@ -1,14 +1,16 @@
 //! Topmost overlay hit-testing, single-pass [`ResolvedProbe`] resolution,
 //! cache-key generation, and [`CursorReadout`] metadata construction.
 
+use veldmap_core::expr::DiffSign;
 use veldmap_core::tile::PixelFormat;
 
-use crate::band_math::BandMathFormula;
 use crate::colormap::CategoricalPaletteId;
 
 use super::super::LayerId;
 use super::super::asset::{RasterAsset, has_affine_scaling};
-use super::super::band_math::BandMathStyle;
+use super::super::band_math::{
+    BandMathBand, BandMathOperand, BandMathStyle, finest_gsd_asset_index, finest_gsd_band_index,
+};
 use super::super::dem_mosaic::GeocellCoord;
 pub(super) use super::super::eval::asset_pixel_at;
 use super::super::layer::{LayerKind, OverlayLayer};
@@ -38,7 +40,11 @@ pub(super) enum ResolvedSceneContent<'a> {
     Single(&'a RasterAsset),
     BandSet {
         bands: &'a [RasterAsset],
-        scl: Option<&'a RasterAsset>,
+        qa: Option<&'a RasterAsset>,
+    },
+    BandOperands {
+        bands: &'a [BandMathBand],
+        qa: Option<&'a RasterAsset>,
     },
 }
 
@@ -46,36 +52,67 @@ impl<'a> ResolvedSceneContent<'a> {
     fn from_scene_content(content: &'a SceneContent) -> Self {
         match content {
             SceneContent::Single(asset) => Self::Single(asset),
-            SceneContent::BandSet { bands, scl } => Self::BandSet {
+            SceneContent::BandSet { bands, qa } => Self::BandSet {
                 bands: bands.as_slice(),
-                scl: scl.as_deref(),
+                qa: qa.as_deref(),
             },
         }
     }
 
-    pub(super) fn reference_asset(self) -> &'a RasterAsset {
+    pub(super) fn reference_asset(self) -> Option<&'a RasterAsset> {
         match self {
-            Self::Single(asset) => asset,
-            Self::BandSet { bands, .. } => &bands[0],
+            Self::Single(asset) => Some(asset),
+            Self::BandSet { bands, .. } => bands.get(finest_gsd_asset_index(bands)),
+            Self::BandOperands { bands, .. } => {
+                let idx = finest_gsd_band_index(bands);
+                bands
+                    .get(idx)
+                    .and_then(|b| b.as_asset())
+                    .or_else(|| bands.iter().find_map(|b| b.as_asset()))
+            }
         }
     }
 
     pub(super) fn is_remote(self) -> bool {
         match self {
             Self::Single(asset) => asset.source().is_remote(),
-            Self::BandSet { bands, scl } => bands.iter().chain(scl).any(|a| a.source().is_remote()),
+            Self::BandSet { bands, qa } => bands.iter().chain(qa).any(|a| a.source().is_remote()),
+            Self::BandOperands { bands, qa } => {
+                bands.iter().any(|b| match &b.operand {
+                    BandMathOperand::Asset(a) => a.source().is_remote(),
+                    BandMathOperand::DemMosaic(_) => true,
+                }) || qa.is_some_and(|a| a.source().is_remote())
+            }
         }
     }
 
-    fn for_each_asset(self, mut f: impl FnMut(&'a RasterAsset)) {
+    fn for_each_asset_at(self, lat_deg: f64, lon_deg: f64, mut f: impl FnMut(&'a RasterAsset)) {
         match self {
             Self::Single(asset) => f(asset),
-            Self::BandSet { bands, scl } => {
+            Self::BandSet { bands, qa } => {
                 for a in bands {
                     f(a);
                 }
-                if let Some(s) = scl {
+                if let Some(s) = qa {
                     f(s);
+                }
+            }
+            Self::BandOperands { bands, qa } => {
+                let coord = GeocellCoord::from_lat_lon(lat_deg, lon_deg);
+                for b in bands {
+                    match &b.operand {
+                        BandMathOperand::Asset(a) => f(a),
+                        BandMathOperand::DemMosaic(dm) => {
+                            if let Some(c) = coord
+                                && let Some(a) = dm.open_asset(c)
+                            {
+                                f(a);
+                            }
+                        }
+                    }
+                }
+                if let Some(q) = qa {
+                    f(q);
                 }
             }
         }
@@ -86,9 +123,14 @@ impl<'a> ResolvedSceneContent<'a> {
             Self::Single(asset) => asset.band_units(),
             Self::BandSet { bands, .. } => {
                 let style = band_math_style?;
-                (style.formula() == BandMathFormula::Difference)
-                    .then(|| bands.first().and_then(RasterAsset::band_units))
-                    .flatten()
+                style.resolve_output_units(bands.get(finest_gsd_asset_index(bands)))
+            }
+            Self::BandOperands { bands, .. } => {
+                let style = band_math_style?;
+                let ref_asset = bands
+                    .get(finest_gsd_band_index(bands))
+                    .and_then(BandMathBand::as_asset);
+                style.resolve_output_units(ref_asset)
             }
         }
     }
@@ -117,12 +159,13 @@ pub(super) enum ResolvedProbeTarget<'a> {
         log10_db: bool,
         source_pixel_size_m: Option<(f64, f64)>,
     },
-    /// Dual-epoch scalar difference (`Δ = B − A`): 1-element stacks for
-    /// `Timeline` `ScalarDiff`, or 1..N topmost-first stacks for
-    /// `CatalogMosaicDiff`.
+    /// Dual-epoch scalar difference (`B - A` or `A - B` per `diff_sign`):
+    /// 1-element stacks for `Timeline` `ScalarDiff`, or 1..N topmost-first
+    /// stacks for `CatalogMosaicDiff`.
     DiffStack {
         label_a: String,
         label_b: String,
+        diff_sign: DiffSign,
         scenes_a: Vec<ResolvedScene<'a>>,
         scenes_b: Vec<ResolvedScene<'a>>,
         band_math_style: Option<&'a BandMathStyle>,
@@ -278,7 +321,8 @@ fn resolve_layer_probe(
             })
         }
         LayerKind::BandMath(bm) => {
-            let pixel = asset_pixel_at(bm.reference_asset(), lat_deg, lon_deg)?;
+            let ref_asset = bm.reference_asset()?;
+            let pixel = asset_pixel_at(ref_asset, lat_deg, lon_deg)?;
             Some(ResolvedProbe {
                 layer_id,
                 display_name: layer.name().to_owned(),
@@ -291,9 +335,9 @@ fn resolve_layer_probe(
                 provenance: None,
                 kind: ResolvedProbeTarget::SceneStack {
                     scenes: vec![ResolvedScene {
-                        content: ResolvedSceneContent::BandSet {
+                        content: ResolvedSceneContent::BandOperands {
                             bands: bm.bands.as_slice(),
-                            scl: bm.scl.as_ref(),
+                            qa: bm.qa.as_ref(),
                         },
                         pixel: Some(pixel),
                         provenance: None,
@@ -303,10 +347,7 @@ fn resolve_layer_probe(
                     is_scl_palette: false,
                     has_affine_scaling: false,
                     log10_db: false,
-                    source_pixel_size_m: bm
-                        .bands
-                        .first()
-                        .and_then(|a| a.geo().source_pixel_size_m()),
+                    source_pixel_size_m: ref_asset.geo().source_pixel_size_m(),
                 },
             })
         }
@@ -339,6 +380,9 @@ fn resolve_layer_probe(
                     .map_or("B", TimelineEpoch::date_label)
                     .to_owned();
                 let style_rev = tl.band_math_style().map_or(0, BandMathStyle::style_rev);
+                let diff_sign = tl
+                    .band_math_style()
+                    .map_or(DiffSign::PostMinusPre, BandMathStyle::diff_sign);
                 let prov_a = tl.epoch(ref_idx).map(timeline_epoch_provenance);
                 let prov_b = tl.active_epoch().map(timeline_epoch_provenance);
                 let pixel_a = asset_pixel_at(content_a.reference_asset(), lat_deg, lon_deg);
@@ -351,6 +395,7 @@ fn resolve_layer_probe(
                     kind: ResolvedProbeTarget::DiffStack {
                         label_a,
                         label_b,
+                        diff_sign,
                         scenes_a: vec![ResolvedScene {
                             content: ResolvedSceneContent::from_scene_content(content_a),
                             pixel: pixel_a,
@@ -378,13 +423,13 @@ fn resolve_layer_probe(
                     pixel,
                     Some(prov.clone()),
                 ),
-                SceneContent::BandSet { bands, scl } => {
+                SceneContent::BandSet { bands, qa } => {
                     let style = tl.band_math_style()?;
                     ResolvedProbeTarget::SceneStack {
                         scenes: vec![ResolvedScene {
                             content: ResolvedSceneContent::BandSet {
                                 bands: bands.as_slice(),
-                                scl: scl.as_deref(),
+                                qa: qa.as_deref(),
                             },
                             pixel: Some(pixel),
                             provenance: Some(prov.clone()),
@@ -394,9 +439,7 @@ fn resolve_layer_probe(
                         is_scl_palette: false,
                         has_affine_scaling: false,
                         log10_db: false,
-                        source_pixel_size_m: bands
-                            .first()
-                            .and_then(|a| a.geo().source_pixel_size_m()),
+                        source_pixel_size_m: content.source_pixel_size_m(),
                     }
                 }
             };
@@ -486,7 +529,12 @@ fn resolve_layer_probe(
                         .any(|s| s.content.is_remote());
                     let label_a = date_a.unwrap_or_else(|| "A".to_owned());
                     let label_b = date_b;
-                    let display_name = format!("{} [Δ {label_b} - {label_a}]", layer.name());
+                    let diff_sign = style.diff_sign();
+                    let diff_pair = match diff_sign {
+                        DiffSign::PostMinusPre => format!("{label_b} - {label_a}"),
+                        DiffSign::PreMinusPost => format!("{label_a} - {label_b}"),
+                    };
+                    let display_name = format!("{} [Δ {diff_pair}]", layer.name());
                     return Some(ResolvedProbe {
                         layer_id,
                         display_name,
@@ -500,6 +548,7 @@ fn resolve_layer_probe(
                         kind: ResolvedProbeTarget::DiffStack {
                             label_a,
                             label_b,
+                            diff_sign,
                             scenes_a,
                             scenes_b,
                             band_math_style: Some(style),
@@ -621,21 +670,17 @@ fn band_probe_key(asset: &RasterAsset, pixel: (u32, u32)) -> BandProbeKey {
 fn scene_probe_key(scene: &ResolvedScene<'_>, target: ProbeTarget) -> SceneProbeKey {
     let mut bands = [None; 5];
     let mut idx = 0usize;
-    scene.content.for_each_asset(|asset| {
-        if idx < 5 {
-            let pixel = if idx == 0 {
-                scene
-                    .pixel
-                    .or_else(|| asset_pixel_at(asset, target.lat_deg, target.lon_deg))
-            } else {
-                asset_pixel_at(asset, target.lat_deg, target.lon_deg)
-            };
-            if let Some(px) = pixel {
-                bands[idx] = Some(band_probe_key(asset, px));
+    scene
+        .content
+        .for_each_asset_at(target.lat_deg, target.lon_deg, |asset| {
+            if idx < 5 {
+                let pixel = asset_pixel_at(asset, target.lat_deg, target.lon_deg);
+                if let Some(px) = pixel {
+                    bands[idx] = Some(band_probe_key(asset, px));
+                }
+                idx += 1;
             }
-            idx += 1;
-        }
-    });
+        });
     SceneProbeKey { bands }
 }
 

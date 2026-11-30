@@ -73,6 +73,7 @@ struct DeferredStartupSession {
     open_layers: Vec<SavedLayerEntry>,
     open_vectors: Vec<SavedVectorEntry>,
     swipe: Option<SavedSwipeState>,
+    scene_clock: Option<veldmap_storage::wire::SceneClockWire>,
 }
 
 /// Auto-expiring status-bar toast notification.
@@ -404,15 +405,17 @@ impl VeldmapApp {
 
         if startup_files.iter().any(|p| is_project_path(p)) {
             app.deferred_startup_session = Some(DeferredStartupSession {
-                open_layers: restored_session.open_layers,
-                open_vectors: restored_session.open_vectors,
-                swipe: restored_session.swipe,
+                open_layers: restored_session.workspace.open_layers,
+                open_vectors: restored_session.workspace.open_vectors,
+                swipe: restored_session.workspace.swipe,
+                scene_clock: restored_session.workspace.scene_clock,
             });
         } else {
             app.queue_restored_session(
-                restored_session.open_layers,
-                restored_session.open_vectors,
-                restored_session.swipe,
+                restored_session.workspace.open_layers,
+                restored_session.workspace.open_vectors,
+                restored_session.workspace.swipe,
+                restored_session.workspace.scene_clock,
                 AuthTrust::LocalSession,
             );
         }

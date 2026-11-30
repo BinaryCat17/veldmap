@@ -121,7 +121,7 @@ fn scalar_sample(raw: f64, nodata: Option<f64>, scale: f64, offset: f64) -> Band
     }
 }
 
-fn categorical_sample(value: u16, nodata: Option<f64>) -> BandSample {
+fn categorical_sample(value: u32, nodata: Option<f64>) -> BandSample {
     if !is_data_f64(f64::from(value), nodata) {
         BandSample::Nodata
     } else {
@@ -217,9 +217,9 @@ fn sample_cached_band(
     let slice = &chunk.data[off..end];
     let band_nodata = view.nodata_for_band(band_idx);
     match spec.format {
-        PixelFormat::R8Uint => Ok(categorical_sample(u16::from(slice[0]), band_nodata)),
+        PixelFormat::R8Uint => Ok(categorical_sample(u32::from(slice[0]), band_nodata)),
         PixelFormat::R16Uint => {
-            let v = u16::from_ne_bytes([slice[0], slice[1]]);
+            let v = u32::from(u16::from_ne_bytes([slice[0], slice[1]]));
             Ok(categorical_sample(v, band_nodata))
         }
         PixelFormat::R32Float => {

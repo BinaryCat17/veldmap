@@ -20,7 +20,7 @@ fn make_dummy_epoch(date: &str, cloud: Option<f32>) -> TimelineEpochSpec {
 #[test]
 fn cloud_filter_and_adjacent_prefetch_indices_skip_cloudy_epochs() {
     let req = TimelineOpenRequest {
-        recipe_preset: Some(BandMathPreset::Ndvi),
+        recipe_id: Some("ndvi".to_owned()),
         active_idx: Some(2),
         max_cloud_cover: Some(20.0),
         fly_to: false,

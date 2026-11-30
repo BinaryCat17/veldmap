@@ -4,11 +4,12 @@
 //!
 //! Both passive hover (`CursorProber`) and on-click multi-layer probing
 //! (`ClickInspector`) share [`LayerProbeJob`] and [`eval_layer_probe_job`] so
-//! Band Math formulas, `SCL` masking, and dual-epoch delta rules stay strictly
-//! identical across hover and Click-to-Inspect.
+//! `BandExpr` evaluation, `QaMaskSchema` masking, and `DiffSign` delta rules
+//! stay strictly identical across hover and Click-to-Inspect.
 
 use std::sync::Arc;
 
+use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3};
@@ -17,17 +18,17 @@ use veldmap_raster::{
     RegionChunkValues, SampleType,
 };
 
-use crate::band_math::BandMathFormula;
 use crate::colormap::sentinel2_scl_class_name;
 
 use super::super::RemoteCogSourceSpec;
 use super::super::asset::RasterAsset;
 use super::super::band_math::{
-    BandChannelSample, BandMathReadout, BandMathStyle, is_scl_class_masked,
-    scl_cpu_maskable_nodata_class,
+    BandChannelSample, BandMathBand, BandMathOperand, BandMathReadout, BandMathStyle,
+    qa_cpu_maskable_nodata_value,
 };
+use super::super::dem_mosaic::GeocellCoord;
 use super::super::eval::{
-    EvalPixelOutcome, SclMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
+    EvalPixelOutcome, QaMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
     gather_3x3_window,
 };
 use super::super::mosaic::SceneProvenance;
@@ -73,23 +74,28 @@ pub(super) struct ProbeBandInput {
     pub(super) refresh_remote: Option<RemoteCogSourceSpec>,
     pub(super) pixel: Option<(u32, u32)>,
     pub(super) scale_offset: (f64, f64),
-    /// For `SCL` masks whose TIFF/STAC metadata declares a maskable class ID
-    /// (`< 32`, e.g. `nodata = 0` = ESA "No Data"), preserve that class on
-    /// `BandSample::Nodata` so CPU cursor readouts match GPU `SCL` bitmasking.
-    pub(super) nodata_class_lt_32: Option<u16>,
+    /// Multiplier applied to physical samples during `BandMath` evaluation
+    /// (e.g. feet→metres normalization for `CHM`; `1.0` otherwise).
+    pub(super) value_scale: f64,
+    /// For QA masks whose TIFF/STAC metadata declares a maskable nodata code
+    /// (e.g. Sentinel-2 `SCL` `nodata = 0` or Landsat `QA_PIXEL` Fill `= 1`),
+    /// preserve that code on `BandSample::Nodata` so CPU cursor readouts match
+    /// GPU boolean QA masking.
+    pub(super) qa_maskable_nodata: Option<u32>,
 }
 
 impl ProbeBandInput {
     pub(super) fn from_asset(
         asset: &RasterAsset,
         pixel: Option<(u32, u32)>,
-        is_scl: bool,
+        qa_mask: Option<&QaMaskConfig>,
+        value_scale: f64,
         capture_remote_refresh: bool,
     ) -> Self {
+        let is_qa = qa_mask.is_some();
         let spec = asset.meta().spec;
-        let nodata_class_lt_32 = is_scl
-            .then(|| scl_cpu_maskable_nodata_class(asset))
-            .flatten();
+        let qa_maskable_nodata =
+            qa_mask.and_then(|cfg| qa_cpu_maskable_nodata_value(asset, &cfg.schema, cfg.mask_bits));
         let (prefetcher, refresh_remote) = if capture_remote_refresh {
             (
                 asset.remote_prefetcher().cloned(),
@@ -102,7 +108,7 @@ impl ProbeBandInput {
             label: asset.label().to_owned(),
             source: Arc::clone(asset.source()),
             spec,
-            nodata_override: if is_scl {
+            nodata_override: if is_qa {
                 NodataOverride::Source
             } else {
                 asset.nodata_override()
@@ -111,31 +117,37 @@ impl ProbeBandInput {
             refresh_remote,
             pixel,
             scale_offset: asset.band_scale_offset(),
-            nodata_class_lt_32,
+            value_scale,
+            qa_maskable_nodata,
         }
     }
 }
 
+/// One band entry in a `BandMath` probe job: either an open raster asset or an
+/// unavailable virtual `DemMosaic` geocell placeholder.
+pub(super) enum ProbeBandSlot {
+    Open(Box<ProbeBandInput>),
+    Unavailable { label: String },
+}
+
 pub(super) struct DiffEpochProbeSpec {
-    pub(super) formula: Option<BandMathFormula>,
-    pub(super) scl_mask_enabled: bool,
-    pub(super) scl_mask_bits: u32,
+    pub(super) expr: Option<CompiledBandExpr>,
+    pub(super) qa_mask: QaMaskConfig,
     pub(super) bands: Vec<ProbeBandInput>,
-    pub(super) scl: Option<ProbeBandInput>,
+    pub(super) qa: Option<ProbeBandInput>,
 }
 
 pub(super) enum SceneProbeContent {
     Single {
-        input: ProbeBandInput,
+        input: Box<ProbeBandInput>,
         is_scl_palette: bool,
     },
     BandMath {
-        formula: BandMathFormula,
+        expr: Option<Box<CompiledBandExpr>>,
         formula_label: String,
-        scl_mask_enabled: bool,
-        scl_mask_bits: u32,
-        bands: Vec<ProbeBandInput>,
-        scl: Option<ProbeBandInput>,
+        qa_mask: QaMaskConfig,
+        bands: Vec<ProbeBandSlot>,
+        qa: Option<Box<ProbeBandInput>>,
     },
 }
 
@@ -155,12 +167,14 @@ pub(super) enum LayerProbeJob {
     /// 1 scene (`SingleRaster`, `BandMath`, non-diff `Timeline`) or 1..N
     /// topmost-first scenes (`CatalogMosaic`) with cloud-hole/nodata fallthrough.
     SceneStack { scenes: Vec<SceneProbeJob> },
-    /// Dual-epoch scalar diff (`Δ = B − A`): 1-element stacks for `Timeline`
-    /// `ScalarDiff` or 1..N topmost-first stacks for `CatalogMosaicDiff`.
+    /// Dual-epoch scalar diff (`B - A` or `A - B` per `diff_sign`): 1-element
+    /// stacks for `Timeline` `ScalarDiff` or 1..N topmost-first stacks for
+    /// `CatalogMosaicDiff`.
     DiffStack {
         formula_label: String,
         label_a: String,
         label_b: String,
+        diff_sign: DiffSign,
         scenes_a: Vec<DiffSceneJob>,
         scenes_b: Vec<DiffSceneJob>,
     },
@@ -184,7 +198,8 @@ pub(super) enum LayerProbeJob {
 
 fn make_bm_inputs(
     bands: &[RasterAsset],
-    scl: Option<&RasterAsset>,
+    qa: Option<&RasterAsset>,
+    qa_mask: &QaMaskConfig,
     target: ProbeTarget,
     capture_remote_refresh: bool,
 ) -> (Vec<ProbeBandInput>, Option<ProbeBandInput>) {
@@ -194,20 +209,70 @@ fn make_bm_inputs(
             ProbeBandInput::from_asset(
                 a,
                 asset_pixel_at(a, target.lat_deg, target.lon_deg),
-                false,
+                None,
+                1.0,
                 capture_remote_refresh,
             )
         })
         .collect();
-    let scl_input = scl.map(|a| {
+    let qa_input = qa.map(|a| {
         ProbeBandInput::from_asset(
             a,
             asset_pixel_at(a, target.lat_deg, target.lon_deg),
-            true,
+            Some(qa_mask),
+            1.0,
             capture_remote_refresh,
         )
     });
-    (band_inputs, scl_input)
+    (band_inputs, qa_input)
+}
+
+fn make_bm_operand_slots(
+    bands: &[BandMathBand],
+    qa: Option<&RasterAsset>,
+    qa_mask: &QaMaskConfig,
+    target: ProbeTarget,
+    capture_remote_refresh: bool,
+) -> (Vec<ProbeBandSlot>, Option<ProbeBandInput>) {
+    let coord = GeocellCoord::from_lat_lon(target.lat_deg, target.lon_deg);
+    let band_slots = bands
+        .iter()
+        .map(|b| match &b.operand {
+            BandMathOperand::Asset(a) => ProbeBandSlot::Open(Box::new(ProbeBandInput::from_asset(
+                a,
+                asset_pixel_at(a, target.lat_deg, target.lon_deg),
+                None,
+                b.value_scale,
+                capture_remote_refresh,
+            ))),
+            BandMathOperand::DemMosaic(dm) => {
+                if let Some(c) = coord
+                    && let Some(a) = dm.open_asset(c)
+                {
+                    let scale = a.vertical_to_metres() * b.value_scale;
+                    ProbeBandSlot::Open(Box::new(ProbeBandInput::from_asset(
+                        a,
+                        asset_pixel_at(a, target.lat_deg, target.lon_deg),
+                        None,
+                        scale,
+                        capture_remote_refresh,
+                    )))
+                } else {
+                    ProbeBandSlot::Unavailable { label: b.label() }
+                }
+            }
+        })
+        .collect();
+    let qa_input = qa.map(|a| {
+        ProbeBandInput::from_asset(
+            a,
+            asset_pixel_at(a, target.lat_deg, target.lon_deg),
+            Some(qa_mask),
+            1.0,
+            capture_remote_refresh,
+        )
+    });
+    (band_slots, qa_input)
 }
 
 fn build_scene_probe_job(
@@ -219,31 +284,58 @@ fn build_scene_probe_job(
 ) -> SceneProbeJob {
     let content = match scene.content {
         ResolvedSceneContent::Single(asset) => SceneProbeContent::Single {
-            input: ProbeBandInput::from_asset(asset, scene.pixel, false, capture_remote_refresh),
+            input: Box::new(ProbeBandInput::from_asset(
+                asset,
+                scene.pixel,
+                None,
+                1.0,
+                capture_remote_refresh,
+            )),
             is_scl_palette,
         },
-        ResolvedSceneContent::BandSet { bands, scl } => {
+        ResolvedSceneContent::BandSet { bands, qa } => {
             if let Some(style) = band_math_style {
-                let (band_inputs, scl_input) =
-                    make_bm_inputs(bands, scl, target, capture_remote_refresh);
+                let qa_mask = QaMaskConfig::from_style(style);
+                let (band_inputs, qa_input) =
+                    make_bm_inputs(bands, qa, &qa_mask, target, capture_remote_refresh);
                 SceneProbeContent::BandMath {
-                    formula: style.formula(),
+                    expr: style.compiled_expr().map(Box::new),
                     formula_label: style.recipe_label().to_owned(),
-                    scl_mask_enabled: style.scl_mask_enabled(),
-                    scl_mask_bits: style.scl_mask_bits(),
-                    bands: band_inputs,
-                    scl: scl_input,
+                    qa_mask,
+                    bands: band_inputs
+                        .into_iter()
+                        .map(|b| ProbeBandSlot::Open(Box::new(b)))
+                        .collect(),
+                    qa: qa_input.map(Box::new),
                 }
             } else {
                 SceneProbeContent::Single {
-                    input: ProbeBandInput::from_asset(
+                    input: Box::new(ProbeBandInput::from_asset(
                         &bands[0],
                         scene.pixel,
-                        false,
+                        None,
+                        1.0,
                         capture_remote_refresh,
-                    ),
+                    )),
                     is_scl_palette,
                 }
+            }
+        }
+        ResolvedSceneContent::BandOperands { bands, qa } => {
+            let qa_mask =
+                band_math_style.map_or_else(QaMaskConfig::disabled, QaMaskConfig::from_style);
+            let (band_slots, qa_input) =
+                make_bm_operand_slots(bands, qa, &qa_mask, target, capture_remote_refresh);
+            SceneProbeContent::BandMath {
+                expr: band_math_style
+                    .and_then(BandMathStyle::compiled_expr)
+                    .map(Box::new),
+                formula_label: band_math_style
+                    .map(|s| s.recipe_label().to_owned())
+                    .unwrap_or_default(),
+                qa_mask,
+                bands: band_slots,
+                qa: qa_input.map(Box::new),
             }
         }
     };
@@ -262,28 +354,63 @@ fn build_diff_scene_job(
 ) -> DiffSceneJob {
     let spec = match scene.content {
         ResolvedSceneContent::Single(asset) => DiffEpochProbeSpec {
-            formula: None,
-            scl_mask_enabled: false,
-            scl_mask_bits: 0,
+            expr: None,
+            qa_mask: QaMaskConfig::disabled(),
             bands: vec![ProbeBandInput::from_asset(
                 asset,
                 scene
                     .pixel
                     .or_else(|| asset_pixel_at(asset, target.lat_deg, target.lon_deg)),
-                false,
+                None,
+                1.0,
                 capture_remote_refresh,
             )],
-            scl: None,
+            qa: None,
         },
-        ResolvedSceneContent::BandSet { bands, scl } => {
-            let (band_inputs, scl_input) =
-                make_bm_inputs(bands, scl, target, capture_remote_refresh);
+        ResolvedSceneContent::BandSet { bands, qa } => {
+            let qa_mask = band_math_style
+                .map(QaMaskConfig::from_style)
+                .unwrap_or_else(QaMaskConfig::disabled);
+            let (band_inputs, qa_input) =
+                make_bm_inputs(bands, qa, &qa_mask, target, capture_remote_refresh);
             DiffEpochProbeSpec {
-                formula: band_math_style.map(BandMathStyle::formula),
-                scl_mask_enabled: band_math_style.is_some_and(BandMathStyle::scl_mask_enabled),
-                scl_mask_bits: band_math_style.map_or(0, BandMathStyle::scl_mask_bits),
+                expr: band_math_style.and_then(BandMathStyle::compiled_expr),
+                qa_mask,
                 bands: band_inputs,
-                scl: scl_input,
+                qa: qa_input,
+            }
+        }
+        ResolvedSceneContent::BandOperands { bands, qa } => {
+            let qa_mask = band_math_style
+                .map(QaMaskConfig::from_style)
+                .unwrap_or_else(QaMaskConfig::disabled);
+            let band_inputs = bands
+                .iter()
+                .filter_map(|b| b.as_asset().map(|a| (a, b.value_scale)))
+                .map(|(a, vs)| {
+                    ProbeBandInput::from_asset(
+                        a,
+                        asset_pixel_at(a, target.lat_deg, target.lon_deg),
+                        None,
+                        vs,
+                        capture_remote_refresh,
+                    )
+                })
+                .collect();
+            let qa_input = qa.map(|a| {
+                ProbeBandInput::from_asset(
+                    a,
+                    asset_pixel_at(a, target.lat_deg, target.lon_deg),
+                    Some(&qa_mask),
+                    1.0,
+                    capture_remote_refresh,
+                )
+            });
+            DiffEpochProbeSpec {
+                expr: band_math_style.and_then(BandMathStyle::compiled_expr),
+                qa_mask,
+                bands: band_inputs,
+                qa: qa_input,
             }
         }
     };
@@ -326,6 +453,7 @@ pub(super) fn build_layer_probe_job(
         ResolvedProbeTarget::DiffStack {
             label_a,
             label_b,
+            diff_sign,
             scenes_a,
             scenes_b,
             band_math_style,
@@ -342,7 +470,13 @@ pub(super) fn build_layer_probe_job(
                     .map(|s| s.content),
                 *band_math_style,
             ) {
-                (Some(ResolvedSceneContent::BandSet { .. }), Some(style)) => {
+                (
+                    Some(
+                        ResolvedSceneContent::BandSet { .. }
+                        | ResolvedSceneContent::BandOperands { .. },
+                    ),
+                    Some(style),
+                ) => {
                     format!("Δ{}", style.recipe_label())
                 }
                 _ => "Δ".to_owned(),
@@ -374,6 +508,7 @@ pub(super) fn build_layer_probe_job(
                     formula_label,
                     label_a: label_a.clone(),
                     label_b: label_b.clone(),
+                    diff_sign: *diff_sign,
                     scenes_a: jobs_a,
                     scenes_b: jobs_b,
                 },
@@ -388,7 +523,8 @@ pub(super) fn build_layer_probe_job(
             let input = ProbeBandInput::from_asset(
                 asset,
                 Some(resolved.target.pixel),
-                false,
+                None,
+                1.0,
                 capture_remote_refresh,
             );
             let desc = asset.source().description();
@@ -419,20 +555,20 @@ pub(super) fn build_layer_probe_job(
     }
 }
 
-fn eval_scl_band(
-    scl: Option<&mut ProbeBandInput>,
+fn eval_qa_band(
+    qa: Option<&mut ProbeBandInput>,
     sample_band: &mut impl FnMut(&mut ProbeBandInput) -> ProbeStep<BandSample>,
-) -> ProbeStep<(Option<u16>, bool)> {
-    let Some(scl) = scl else {
+) -> ProbeStep<(Option<u32>, bool)> {
+    let Some(qa) = qa else {
         return ProbeStep::Ok((None, false));
     };
-    if scl.pixel.is_none() {
+    if qa.pixel.is_none() {
         return ProbeStep::Ok((None, false));
     }
-    match sample_band(scl) {
+    match sample_band(qa) {
         ProbeStep::Cancelled => ProbeStep::Cancelled,
         ProbeStep::Ok(BandSample::Categorical(c)) => ProbeStep::Ok((Some(c), false)),
-        ProbeStep::Ok(BandSample::Nodata) => ProbeStep::Ok((scl.nodata_class_lt_32, false)),
+        ProbeStep::Ok(BandSample::Nodata) => ProbeStep::Ok((qa.qa_maskable_nodata, false)),
         ProbeStep::Ok(BandSample::Unavailable) => ProbeStep::Ok((None, true)),
         ProbeStep::Ok(_) => ProbeStep::Ok((None, false)),
     }
@@ -447,7 +583,9 @@ fn eval_diff_epoch(
     for b in &mut ep.bands {
         match sample_band(b) {
             ProbeStep::Cancelled => return ProbeStep::Cancelled,
-            ProbeStep::Ok(BandSample::Scalar { physical, .. }) => vals.push(Some(physical)),
+            ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
+                vals.push(Some(physical * b.value_scale));
+            }
             ProbeStep::Ok(BandSample::Nodata) => vals.push(None),
             ProbeStep::Ok(_) => {
                 has_unavailable = true;
@@ -455,8 +593,8 @@ fn eval_diff_epoch(
             }
         }
     }
-    let (scl_class, scl_unavail) = if ep.scl_mask_enabled {
-        let ProbeStep::Ok(res) = eval_scl_band(ep.scl.as_mut(), sample_band) else {
+    let (qa_value, qa_unavail) = if ep.qa_mask.enabled {
+        let ProbeStep::Ok(res) = eval_qa_band(ep.qa.as_mut(), sample_band) else {
             return ProbeStep::Cancelled;
         };
         res
@@ -464,22 +602,19 @@ fn eval_diff_epoch(
         (None, false)
     };
     ProbeStep::Ok(eval_scalar_from_samples(
-        ep.formula,
+        ep.expr.as_ref(),
         &vals,
         has_unavailable,
-        scl_class,
-        scl_unavail,
-        SclMaskConfig {
-            enabled: ep.scl_mask_enabled,
-            mask_bits: ep.scl_mask_bits,
-        },
+        qa_value,
+        qa_unavail,
+        &ep.qa_mask,
     ))
 }
 
 fn outcome_to_diff_sample(o: EvalPixelOutcome) -> DiffEpochSample {
     match o {
         EvalPixelOutcome::Value(v) => DiffEpochSample::Value(v),
-        EvalPixelOutcome::SclMasked(_) => DiffEpochSample::Masked,
+        EvalPixelOutcome::QaMasked(_) => DiffEpochSample::Masked,
         EvalPixelOutcome::Nodata => DiffEpochSample::Nodata,
         EvalPixelOutcome::Unavailable => DiffEpochSample::Unavailable,
     }
@@ -710,69 +845,81 @@ pub(super) fn terrain_readout_from_window(
 }
 
 fn eval_band_math_inputs(
-    formula: BandMathFormula,
+    expr: Option<&CompiledBandExpr>,
     formula_label: String,
-    scl_mask_enabled: bool,
-    scl_mask_bits: u32,
-    bands: &mut [ProbeBandInput],
-    scl: Option<&mut ProbeBandInput>,
+    qa_mask: &QaMaskConfig,
+    bands: &mut [ProbeBandSlot],
+    qa: Option<&mut ProbeBandInput>,
     sampler: &mut impl ProbeSampler,
 ) -> ProbeStep<CursorReadoutValue> {
     let mut channels = Vec::with_capacity(bands.len());
     let mut has_unavailable = false;
-    for b in bands {
-        match sampler.sample_band(b) {
-            ProbeStep::Cancelled => return ProbeStep::Cancelled,
-            ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
-                channels.push((b.label.clone(), BandChannelSample::Value(physical)));
-            }
-            ProbeStep::Ok(BandSample::Nodata) => {
-                channels.push((b.label.clone(), BandChannelSample::Nodata));
-            }
-            ProbeStep::Ok(_) => {
+    for slot in bands {
+        match slot {
+            ProbeBandSlot::Open(b) => match sampler.sample_band(b) {
+                ProbeStep::Cancelled => return ProbeStep::Cancelled,
+                ProbeStep::Ok(BandSample::Scalar { physical, .. }) => {
+                    channels.push((
+                        b.label.clone(),
+                        BandChannelSample::Value(physical * b.value_scale),
+                    ));
+                }
+                ProbeStep::Ok(BandSample::Nodata) => {
+                    channels.push((b.label.clone(), BandChannelSample::Nodata));
+                }
+                ProbeStep::Ok(_) => {
+                    has_unavailable = true;
+                    channels.push((b.label.clone(), BandChannelSample::Unavailable));
+                }
+            },
+            ProbeBandSlot::Unavailable { label } => {
                 has_unavailable = true;
-                channels.push((b.label.clone(), BandChannelSample::Unavailable));
+                channels.push((label.clone(), BandChannelSample::Unavailable));
             }
         }
     }
-    // Always sample SCL when present so the readout can display the
-    // ESA SCL class name even when cloud masking is toggled off.
-    let ProbeStep::Ok((scl_class, scl_unavail)) =
-        eval_scl_band(scl, &mut |b| sampler.sample_band(b))
+    // Always sample QA when present so the readout can display the
+    // QA class/flag description even when cloud masking is toggled off.
+    let ProbeStep::Ok((qa_value, qa_unavail)) = eval_qa_band(qa, &mut |b| sampler.sample_band(b))
     else {
         return ProbeStep::Cancelled;
     };
-    if scl_unavail && scl_mask_enabled {
+    if qa_unavail && qa_mask.enabled {
         has_unavailable = true;
     }
     if channels
         .iter()
         .all(|(_, v)| matches!(v, BandChannelSample::Unavailable))
-        && scl_class.is_none()
+        && qa_value.is_none()
     {
         return ProbeStep::Ok(CursorReadoutValue::Unavailable);
     }
-    let scl_masked =
-        scl_class.is_some_and(|c| is_scl_class_masked(scl_mask_enabled, scl_mask_bits, c));
-    // Intentionally compute scalar formula even when `scl_masked` is true so
+    let qa_masked = qa_value.is_some_and(|v| qa_mask.is_masked(v));
+    // Intentionally compute scalar expression even when `qa_masked` is true so
     // hover and Click-to-Inspect readouts show the underlying index alongside
-    // the masked SCL badge.
-    let computed = if formula.is_scalar() && channels.len() >= 2 {
-        match (channels[0].1.value(), channels[1].1.value()) {
-            (Some(a), Some(b)) => formula.evaluate_scalar(a, b),
-            _ => None,
+    // the masked QA badge.
+    let computed = expr.and_then(|compiled| {
+        let n = compiled.required_bands();
+        if channels.len() < n {
+            return None;
         }
-    } else {
-        None
-    };
+        let mut vals = [f64::NAN; 4];
+        for (i, slot) in vals.iter_mut().enumerate().take(n) {
+            if let Some(v) = channels[i].1.value() {
+                *slot = v;
+            }
+        }
+        let v = compiled.eval_f64(&vals);
+        v.is_finite().then_some(v)
+    });
     ProbeStep::Ok(CursorReadoutValue::BandMath(BandMathReadout {
         formula_label,
-        is_scalar: formula.is_scalar(),
+        is_scalar: expr.is_some(),
         computed,
         channels,
-        scl_class,
-        scl_class_name: scl_class.and_then(sentinel2_scl_class_name),
-        scl_masked,
+        qa_value,
+        qa_label: qa_value.and_then(|v| qa_mask.schema.describe_value(v)),
+        qa_masked,
         has_unavailable,
     }))
 }
@@ -802,7 +949,7 @@ fn eval_diff_stack(
                     pixel: scene.pixel,
                 });
             }
-            EvalPixelOutcome::SclMasked(_) | EvalPixelOutcome::Nodata => {
+            EvalPixelOutcome::QaMasked(_) | EvalPixelOutcome::Nodata => {
                 if fallback.is_none() {
                     fallback = Some(DiffStackEval {
                         outcome,
@@ -862,7 +1009,11 @@ pub(super) fn eval_layer_probe_job(
                                 value: CursorReadoutValue::Categorical {
                                     class_id,
                                     class_name: (*is_scl_palette)
-                                        .then(|| sentinel2_scl_class_name(class_id))
+                                        .then(|| {
+                                            u16::try_from(class_id)
+                                                .ok()
+                                                .and_then(sentinel2_scl_class_name)
+                                        })
                                         .flatten(),
                                 },
                                 provenance: scene.provenance.clone(),
@@ -878,20 +1029,18 @@ pub(super) fn eval_layer_probe_job(
                         }
                     },
                     SceneProbeContent::BandMath {
-                        formula,
+                        expr,
                         formula_label,
-                        scl_mask_enabled,
-                        scl_mask_bits,
+                        qa_mask,
                         bands,
-                        scl,
+                        qa,
                     } => {
                         let ProbeStep::Ok(val) = eval_band_math_inputs(
-                            *formula,
+                            expr.as_deref(),
                             formula_label.clone(),
-                            *scl_mask_enabled,
-                            *scl_mask_bits,
+                            qa_mask,
                             bands,
-                            scl.as_mut(),
+                            qa.as_deref_mut(),
                             sampler,
                         ) else {
                             return None;
@@ -919,7 +1068,7 @@ pub(super) fn eval_layer_probe_job(
                                         pixel: scene.pixel,
                                     });
                                 }
-                                let is_valid_unmasked = !bm.scl_masked
+                                let is_valid_unmasked = !bm.qa_masked
                                     && if bm.is_scalar {
                                         bm.computed.is_some()
                                     } else {
@@ -953,6 +1102,7 @@ pub(super) fn eval_layer_probe_job(
             formula_label,
             label_a,
             label_b,
+            diff_sign,
             mut scenes_a,
             mut scenes_b,
         } => {
@@ -978,7 +1128,7 @@ pub(super) fn eval_layer_probe_job(
                     pixel: px_b,
                 });
             }
-            let delta = match eval_temporal_delta(outcome_a, outcome_b) {
+            let delta = match eval_temporal_delta(outcome_a, outcome_b, diff_sign) {
                 EvalPixelOutcome::Value(d) => Some(d),
                 _ => None,
             };
@@ -1097,10 +1247,11 @@ pub(super) fn build_probe_job(
             } else {
                 match first.content {
                     ResolvedSceneContent::Single(_) => 4096,
-                    ResolvedSceneContent::BandSet { .. } => 8192,
+                    ResolvedSceneContent::BandSet { .. }
+                    | ResolvedSceneContent::BandOperands { .. } => 8192,
                 }
             };
-            (first.content.reference_asset(), bytes)
+            (first.content.reference_asset()?, bytes)
         }
         ResolvedProbeTarget::DiffStack {
             scenes_a, scenes_b, ..
@@ -1111,7 +1262,7 @@ pub(super) fn build_probe_job(
             } else {
                 12_288
             };
-            (first.content.reference_asset(), bytes)
+            (first.content.reference_asset()?, bytes)
         }
         ResolvedProbeTarget::Terrain { asset, .. } => (*asset, 4096),
         ResolvedProbeTarget::DemMosaicUnopened { .. } => return None,

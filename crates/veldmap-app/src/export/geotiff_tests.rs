@@ -16,13 +16,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
+use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::geo::{
     CrsSpec, Frame, FrameExportGeoref, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
     GeoPoint, Polygon, Projection, Ring, Tie, TieGrid,
 };
 use veldmap_core::io::testing::MemoryByteSource;
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_core::tile::{NodataOverride, PixelFormat, SourceFingerprint};
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, SourceFingerprint};
 use veldmap_net::test_support::{MockHttpResponse, MockHttpServer, serve_byte_range};
 use veldmap_net::{NetConfig, NetContext};
 use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
@@ -32,13 +33,13 @@ use veldmap_raster::{
     TwoLaneDecodePool, TwoLaneDecodePoolConfig, frame_from_description, stream_spec_for_band,
 };
 
-use crate::band_math::BandMathFormula;
+use crate::band_math::BandMathMode;
 use crate::gpu_tiles::PendingUploads;
 use crate::layers::{
-    BandMathAssetOpenSpec, BandMathEdit, BandMathPreset, LayerId, LocalBandMathInput,
-    LocalBandMathSpec, OpenOverlayRequest, OverlayEdit, OverlayIoEvent, OverlayManager,
-    OverlayManagerDeps, SingleRasterEdit, TimelineCompareMode, TimelineEdit,
-    TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+    BandMathAssetOpenSpec, BandMathEdit, LayerId, LocalBandMathInput, LocalBandMathSpec,
+    OpenOverlayRequest, OverlayEdit, OverlayIoEvent, OverlayManager, OverlayManagerDeps,
+    SingleRasterEdit, TimelineCompareMode, TimelineEdit, TimelineEpochSourceSpec,
+    TimelineEpochSpec, TimelineOpenRequest,
 };
 use crate::vectors::VectorLayerId;
 
@@ -340,29 +341,33 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
         .overlays
         .create_band_math_from_loaded(LocalBandMathSpec {
             title: "NDVI_B".to_owned(),
-            formula: BandMathFormula::NormalizedDiff,
+            recipe_id: Some("ndvi".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
+            requires_vertical_metres: false,
+            output_unit: None,
             inputs: vec![
                 LocalBandMathInput {
                     layer_id: nir_b_id,
-                    band_index: 0,
+                    band: BandKey::Index(0),
                     label: "NIR".to_owned(),
                 },
                 LocalBandMathInput {
                     layer_id: red_b_id,
-                    band_index: 0,
+                    band: BandKey::Index(0),
                     label: "Red".to_owned(),
                 },
             ],
-            scl: Some(LocalBandMathInput {
+            qa: Some(LocalBandMathInput {
                 layer_id: scl_b_id,
-                band_index: 0,
+                band: BandKey::Index(0),
                 label: "SCL".to_owned(),
             }),
+            qa_schema: None,
         })
         .expect("create BandMath");
     let _ = h.overlays.edit_layer(
         bm_id,
-        OverlayEdit::BandMath(BandMathEdit::SetSclEnabled(true)),
+        OverlayEdit::BandMath(BandMathEdit::SetQaMaskEnabled(true)),
     );
     let bm_target = h
         .overlays
@@ -431,20 +436,20 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
                                 label: "NIR A".to_owned(),
                                 path: nir_a_path,
                                 crs_override: None,
-                                band_index: 0,
+                                band: BandKey::Index(0),
                             },
                             BandMathAssetOpenSpec::Local {
                                 label: "Red A".to_owned(),
                                 path: red_a_path,
                                 crs_override: None,
-                                band_index: 0,
+                                band: BandKey::Index(0),
                             },
                         ],
-                        scl: Some(BandMathAssetOpenSpec::Local {
+                        qa: Some(BandMathAssetOpenSpec::Local {
                             label: "SCL A".to_owned(),
                             path: scl_a_path,
                             crs_override: None,
-                            band_index: 0,
+                            band: BandKey::Index(0),
                         }),
                     },
                 },
@@ -459,27 +464,28 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
                                 label: "NIR B".to_owned(),
                                 path: nir_b_path,
                                 crs_override: None,
-                                band_index: 0,
+                                band: BandKey::Index(0),
                             },
                             BandMathAssetOpenSpec::Local {
                                 label: "Red B".to_owned(),
                                 path: red_b_path,
                                 crs_override: None,
-                                band_index: 0,
+                                band: BandKey::Index(0),
                             },
                         ],
-                        scl: Some(BandMathAssetOpenSpec::Local {
+                        qa: Some(BandMathAssetOpenSpec::Local {
                             label: "SCL B".to_owned(),
                             path: scl_b_path,
                             crs_override: None,
-                            band_index: 0,
+                            band: BandKey::Index(0),
                         }),
                     },
                 },
             ],
             active_idx: Some(1),
             compare: Some(TimelineCompareMode::ScalarDiff { ref_idx: 0 }),
-            recipe_preset: Some(BandMathPreset::Ndvi),
+            recipe_id: Some("ndvi".to_owned()),
+            qa_schema: None,
             band_math_style: None,
             single_style: None,
             max_cloud_cover: None,
@@ -494,7 +500,7 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
         .expect("open timeline");
     let _ = h.overlays.edit_layer(
         tl_id,
-        OverlayEdit::Timeline(TimelineEdit::BandMath(BandMathEdit::SetSclEnabled(true))),
+        OverlayEdit::Timeline(TimelineEdit::BandMath(BandMathEdit::SetQaMaskEnabled(true))),
     );
     h.wait_timeline_ready(tl_id);
 
@@ -924,9 +930,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
 
 #[test]
 fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_or_multi_scene() {
-    use crate::layers::{
-        BandMathPreset, CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance,
-    };
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance};
     use veldmap_core::clock::{SceneClock, UtcDate};
 
     let mut h = ExportHarness::new("catalog_mosaic_export");
@@ -941,8 +945,8 @@ fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_o
         .open_catalog_mosaic(
             CatalogMosaicOpenRequest {
                 title: "S2 Live NDVI".to_owned(),
-                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
-                scl_mask_enabled: true,
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: true,
                 ..CatalogMosaicOpenRequest::default()
             },
             clock,

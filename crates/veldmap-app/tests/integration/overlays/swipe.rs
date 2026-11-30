@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::GpuTileCache;
 use veldmap_app::render::{
-    BandMathFormula, ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent,
-    DrawOverlayLayer, DrawOverlayTrack, DrawTemporalEpochSwipeLayer, RenderParams,
-    SwipeRenderState,
+    ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawOverlayContent,
+    DrawOverlayLayer, DrawOverlayTrack, DrawQaMaskConfig, DrawTemporalEpochSwipeLayer,
+    RenderParams, SwipeRenderState,
 };
 use veldmap_core::geo::{Camera, Frame};
 use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
@@ -86,7 +86,7 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
         layer_id: 202,
         opacity: 1.0,
         content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-            formula: BandMathFormula::RgbComposite,
+            mode: DrawBandMathMode::Rgb,
             colormap: ColormapId::Grayscale,
             invert_colormap: false,
             stretch_min: 0.0,
@@ -94,15 +94,14 @@ fn split_screen_swipe_clips_direct_and_band_math_without_rebuilding_snapshot_or_
             rgb_min: [0.0; 3],
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
-            scl_mask_enabled: false,
-            scl_mask_bits: 0,
+            qa_mask: DrawQaMaskConfig::default(),
             epochs: vec![DrawBandEpoch {
                 bands: vec![
                     scratch_band(&frame, src_r, 2, 512, 512, 1.0, 0.0, tex_r),
                     scratch_band(&frame, src_g, 3, 512, 512, 1.0, 0.0, tex_g),
                     scratch_band(&frame, src_b, 4, 512, 512, 1.0, 0.0, tex_b),
                 ],
-                scl: None,
+                qa: None,
             }],
         })),
     };
@@ -269,7 +268,7 @@ fn intra_layer_epoch_swipe_zero_extra_vram_and_instant_drag_without_rebuilding_s
     // Epoch A = cyan (0.0, 1.0, 1.0), Epoch B = orange (1.0, 0.5, 0.0).
     let make_rgb_bm = |r: Arc<_>, g: Arc<_>, b: Arc<_>, base_relaid: u64| {
         DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-            formula: BandMathFormula::RgbComposite,
+            mode: DrawBandMathMode::Rgb,
             colormap: ColormapId::Grayscale,
             invert_colormap: false,
             stretch_min: 0.0,
@@ -277,15 +276,14 @@ fn intra_layer_epoch_swipe_zero_extra_vram_and_instant_drag_without_rebuilding_s
             rgb_min: [0.0; 3],
             rgb_max: [1.0; 3],
             rgb_gamma: 1.0,
-            scl_mask_enabled: false,
-            scl_mask_bits: 0,
+            qa_mask: DrawQaMaskConfig::default(),
             epochs: vec![DrawBandEpoch {
                 bands: vec![
                     scratch_band(&frame, src_one, base_relaid, 512, 512, 1.0, 0.0, r),
                     scratch_band(&frame, src_half, base_relaid + 1, 512, 512, 1.0, 0.0, g),
                     scratch_band(&frame, src_zero, base_relaid + 2, 512, 512, 1.0, 0.0, b),
                 ],
-                scl: None,
+                qa: None,
             }],
         }))
     };

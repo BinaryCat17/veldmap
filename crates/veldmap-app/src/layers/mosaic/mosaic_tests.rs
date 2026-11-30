@@ -9,7 +9,6 @@ use veldmap_net::{
     YearMonth,
 };
 
-use crate::layers::BandMathPreset;
 use crate::layers::mosaic::catalog_mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogSceneSlotKey,
     CatalogTemporalMosaic,
@@ -76,7 +75,7 @@ fn cascade_enforces_dual_gsd_and_mgrs_tile_cutoffs_and_skips_visual_for_analytic
     // 1. Orbital zoom: both visual and analytical lenses defer to basemap (TooCoarse).
     assert!(matches!(
         plan_catalog_cascade(
-            CatalogMosaicLens::TrueColor,
+            &CatalogMosaicLens::TrueColor,
             false,
             500.0,
             make_mgrs_list(4)
@@ -85,7 +84,7 @@ fn cascade_enforces_dual_gsd_and_mgrs_tile_cutoffs_and_skips_visual_for_analytic
     ));
     assert!(matches!(
         plan_catalog_cascade(
-            CatalogMosaicLens::TrueColor,
+            &CatalogMosaicLens::TrueColor,
             false,
             100.0,
             make_mgrs_list(VISUAL_MAX_MGRS_TILES + 1)
@@ -93,10 +92,10 @@ fn cascade_enforces_dual_gsd_and_mgrs_tile_cutoffs_and_skips_visual_for_analytic
         CatalogCascadeDecision::TooCoarse { .. }
     ));
 
-    // 2. TrueColor without SCL mask streams Visual at <= 200 m/px & <= 9 MGRS tiles.
+    // 2. TrueColor without QA mask streams Visual at <= 200 m/px & <= 9 MGRS tiles.
     assert!(matches!(
         plan_catalog_cascade(
-            CatalogMosaicLens::TrueColor,
+            &CatalogMosaicLens::TrueColor,
             false,
             VISUAL_MAX_MPP,
             make_mgrs_list(VISUAL_MAX_MGRS_TILES)
@@ -107,29 +106,11 @@ fn cascade_enforces_dual_gsd_and_mgrs_tile_cutoffs_and_skips_visual_for_analytic
         }
     ));
 
-    // 3. TrueColor WITH SCL mask skips unmasked Visual at 180 m/px (preventing
-    //    double-download) and streams physical BandMath(TrueColor) + SCL at <= 150 m/px & <= 6 tiles.
-    assert!(matches!(
-        plan_catalog_cascade(CatalogMosaicLens::TrueColor, true, 180.0, make_mgrs_list(4)),
-        CatalogCascadeDecision::TooCoarse { .. }
-    ));
+    // 3. TrueColor WITH QA mask skips unmasked Visual at 180 m/px (preventing
+    //    double-download) and streams physical BandMath("true_color") + QA at <= 150 m/px & <= 6 tiles.
     assert!(matches!(
         plan_catalog_cascade(
-            CatalogMosaicLens::TrueColor,
-            true,
-            ANALYTICAL_MAX_MPP,
-            make_mgrs_list(ANALYTICAL_MAX_MGRS_TILES)
-        ),
-        CatalogCascadeDecision::Stream {
-            kind: CatalogStreamKind::BandMath(BandMathPreset::TrueColor),
-            ..
-        }
-    ));
-
-    // 4. Analytical lens (NDVI) skips visual completely: TooCoarse at 180 m/px or > 6 MGRS tiles.
-    assert!(matches!(
-        plan_catalog_cascade(
-            CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            &CatalogMosaicLens::TrueColor,
             true,
             180.0,
             make_mgrs_list(4)
@@ -138,7 +119,26 @@ fn cascade_enforces_dual_gsd_and_mgrs_tile_cutoffs_and_skips_visual_for_analytic
     ));
     assert!(matches!(
         plan_catalog_cascade(
-            CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            &CatalogMosaicLens::TrueColor,
+            true,
+            ANALYTICAL_MAX_MPP,
+            make_mgrs_list(ANALYTICAL_MAX_MGRS_TILES)
+        ),
+        CatalogCascadeDecision::Stream {
+            kind: CatalogStreamKind::BandMath(ref id),
+            ..
+        } if id == "true_color"
+    ));
+
+    // 4. Analytical lens (NDVI) skips visual completely: TooCoarse at 180 m/px or > 6 MGRS tiles.
+    let ndvi_lens = CatalogMosaicLens::analytical("ndvi");
+    assert!(matches!(
+        plan_catalog_cascade(&ndvi_lens, true, 180.0, make_mgrs_list(4)),
+        CatalogCascadeDecision::TooCoarse { .. }
+    ));
+    assert!(matches!(
+        plan_catalog_cascade(
+            &ndvi_lens,
             true,
             100.0,
             make_mgrs_list(ANALYTICAL_MAX_MGRS_TILES + 1)
@@ -147,15 +147,15 @@ fn cascade_enforces_dual_gsd_and_mgrs_tile_cutoffs_and_skips_visual_for_analytic
     ));
     assert!(matches!(
         plan_catalog_cascade(
-            CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            &ndvi_lens,
             true,
             ANALYTICAL_MAX_MPP,
             make_mgrs_list(ANALYTICAL_MAX_MGRS_TILES)
         ),
         CatalogCascadeDecision::Stream {
-            kind: CatalogStreamKind::BandMath(BandMathPreset::Ndvi),
+            kind: CatalogStreamKind::BandMath(ref id),
             ..
-        }
+        } if id == "ndvi"
     ));
 }
 
@@ -256,21 +256,18 @@ fn settle_debouncer_enforces_300ms_and_allows_explicit_bypass() {
 #[test]
 fn stac_item_open_plan_maps_visual_and_analytical_presets_without_stac_module() {
     let item = make_s2_stac_item("S2A_32TLS_20250715");
-    assert!(resolve_stac_item_open_plan(&item, CatalogStreamKind::Visual).is_some());
+    assert!(resolve_stac_item_open_plan(&item, &CatalogStreamKind::Visual).is_some());
     assert!(
-        resolve_stac_item_open_plan(&item, CatalogStreamKind::BandMath(BandMathPreset::Ndvi))
+        resolve_stac_item_open_plan(&item, &CatalogStreamKind::BandMath("ndvi".to_owned()))
             .is_some()
     );
     assert!(
-        resolve_stac_item_open_plan(&item, CatalogStreamKind::BandMath(BandMathPreset::Nbr))
+        resolve_stac_item_open_plan(&item, &CatalogStreamKind::BandMath("nbr".to_owned()))
             .is_some()
     );
     assert!(
-        resolve_stac_item_open_plan(
-            &item,
-            CatalogStreamKind::BandMath(BandMathPreset::TrueColor)
-        )
-        .is_some()
+        resolve_stac_item_open_plan(&item, &CatalogStreamKind::BandMath("true_color".to_owned()))
+            .is_some()
     );
 }
 
@@ -283,7 +280,7 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
 
     let mut mosaic = CatalogTemporalMosaic::from_request(
         CatalogMosaicOpenRequest {
-            lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+            lens: CatalogMosaicLens::analytical("ndvi"),
             ..CatalogMosaicOpenRequest::default()
         },
         clock,
@@ -296,7 +293,7 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
     let tiles = vec!["32TLS".to_owned(), "32TLT".to_owned(), "32TMT".to_owned()];
     mosaic.set_test_viewport_state(
         tiles.clone(),
-        CatalogStreamKind::BandMath(BandMathPreset::Ndvi),
+        CatalogStreamKind::BandMath("ndvi".to_owned()),
     );
 
     let july = YearMonth::new(2025, 7).expect("ym");
@@ -367,7 +364,7 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
     }
     let dummy_key = CatalogSceneSlotKey {
         item_id: "S2_32TLS_20250715".to_owned(),
-        stream_kind: CatalogStreamKind::BandMath(BandMathPreset::Ndvi),
+        stream_kind: CatalogStreamKind::BandMath("ndvi".to_owned()),
     };
     assert!(mosaic.planned_epoch_b().iter().any(|p| p.key == dummy_key));
     assert!(!mosaic.planned_epoch_a().is_empty());
@@ -391,7 +388,7 @@ fn catalog_mosaic_offline_and_errors_never_leak_slots_or_spin_retry_and_set_lens
     let mut mosaic = CatalogTemporalMosaic::from_request(
         CatalogMosaicOpenRequest {
             lens: CatalogMosaicLens::TrueColor,
-            scl_mask_enabled: false,
+            qa_mask_enabled: false,
             ..CatalogMosaicOpenRequest::default()
         },
         clock,
@@ -501,7 +498,7 @@ fn catalog_mosaic_offline_and_errors_never_leak_slots_or_spin_retry_and_set_lens
     // 4. Switching lens from TrueColor (visual @ 190 m/px) to Analytical(NDVI) immediately
     //    re-evaluates cascade to TooCoarse (active_stream_kind == None) before next frame.
     let (changed, _) = mosaic.apply_edit(CatalogMosaicEdit::SetLens(
-        CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+        CatalogMosaicLens::analytical("ndvi"),
     ));
     assert!(changed);
     assert!(
@@ -580,7 +577,7 @@ fn discover_cache_revalidates_expired_active_pages_online_and_preserves_stale_pa
     let mut mosaic = CatalogTemporalMosaic::from_request(
         CatalogMosaicOpenRequest {
             lens: CatalogMosaicLens::TrueColor,
-            scl_mask_enabled: false,
+            qa_mask_enabled: false,
             ..CatalogMosaicOpenRequest::default()
         },
         SceneClock::from_utc_date(target_date),

@@ -127,7 +127,7 @@ enum DiskCacheCmd {
     SetMaxBytes(u64),
     Clear,
     SaveSettings(Box<AppSettings>),
-    SaveSession(AppSession),
+    SaveSession(Box<AppSession>),
 }
 
 struct DiskWorkerCtx<'a> {
@@ -239,7 +239,7 @@ fn handle_disk_cmd(
             });
             ctx.persist_json(
                 "session",
-                &latest,
+                latest.as_ref(),
                 AppSession::save,
                 PersistenceFaults::set_session_result,
             );
@@ -326,7 +326,9 @@ impl DiskCacheWorker {
     }
 
     pub(super) fn request_save_session(&self, session: AppSession) -> bool {
-        self.worker.send(DiskCacheCmd::SaveSession(session)).is_ok()
+        self.worker
+            .send(DiskCacheCmd::SaveSession(Box::new(session)))
+            .is_ok()
     }
 
     pub(super) fn request_clear(&self) {

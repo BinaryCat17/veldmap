@@ -53,6 +53,7 @@ impl VeldmapApp {
                 deferred.open_layers,
                 deferred.open_vectors,
                 deferred.swipe,
+                deferred.scene_clock,
                 AuthTrust::LocalSession,
             );
         }

@@ -2,7 +2,7 @@
 //! [`super::GlobeRenderer`], [`super::overlay::OverlayRenderer`], and
 //! [`super::vector::VectorRenderer`].
 
-mod band_math;
+mod scratch;
 
 use super::bind_groups::TileBindGroupCache;
 use super::mesh::TileVertex;
@@ -14,8 +14,8 @@ use super::{
     OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL, VECTOR_WGSL,
 };
 
-pub(super) use band_math::BandMathPipelines;
-use band_math::create_band_math_pipelines;
+pub(super) use scratch::ScratchPipelines;
+use scratch::create_scratch_pipelines;
 
 fn wgsl_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -48,7 +48,7 @@ fn color_target(
 }
 
 /// Shadow-calibrated linear-light Multiply blend state shared between direct
-/// `relief_multiply` and scratch-composited `composite_multiply`:
+/// `relief_multiply` and `scratch_present_multiply`:
 /// shader outputs `(factor * alpha, alpha)` -> hardware computes
 /// `dst.rgb * (factor * alpha) + dst.rgb * (1 - alpha) = dst.rgb * mix(1, factor, alpha)`.
 pub(super) const fn relief_multiply_blend_state() -> wgpu::BlendState {
@@ -182,7 +182,7 @@ pub(super) struct GlobePipelines {
     pub(super) layouts: SharedLayouts,
     pub(super) body: BodyPipelines,
     pub(super) overlay: OverlayPipelines,
-    pub(super) band_math: BandMathPipelines,
+    pub(super) scratch: ScratchPipelines,
     pub(super) vector: VectorPipelines,
     pub(super) composite: CompositePipelines,
 }
@@ -402,7 +402,7 @@ fn create_overlay_pipelines(
     device: &wgpu::Device,
     layouts: &SharedLayouts,
     tile_bind_groups: &TileBindGroupCache,
-) -> (OverlayPipelines, wgpu::RenderPipeline, wgpu::RenderPipeline) {
+) -> OverlayPipelines {
     let display_shader = wgsl_module(device, "overlay warp-mesh wgsl", OVERLAY_WGSL);
     let display_layout = pipeline_layout(
         device,
@@ -424,21 +424,6 @@ fn create_overlay_pipelines(
             vertex_layout: OverlayVertex::LAYOUT,
             fragment_entry: "fs_overlay",
             targets: &alpha,
-            cull_mode: Some(wgpu::Face::Back),
-            depth_stencil: None,
-        },
-    );
-    let no_blend = [color_target(wgpu::TextureFormat::Rgba8UnormSrgb, None)];
-    let display_scratch = create_mesh_pipeline(
-        device,
-        &display_shader,
-        &display_layout,
-        MeshPipelineSpec {
-            label: "overlay display scratch warp-mesh pipeline (blend: None)",
-            vertex_entry: "vs_main",
-            vertex_layout: OverlayVertex::LAYOUT,
-            fragment_entry: "fs_overlay",
-            targets: &no_blend,
             cull_mode: Some(wgpu::Face::Back),
             depth_stencil: None,
         },
@@ -512,32 +497,14 @@ fn create_overlay_pipelines(
             depth_stencil: None,
         },
     );
-    let relief_scratch = create_mesh_pipeline(
-        device,
-        &relief_shader,
-        &relief_layout,
-        MeshPipelineSpec {
-            label: "overlay terrain relief scratch pipeline (blend: None)",
-            vertex_entry: "vs_relief",
-            vertex_layout: ReliefVertex::LAYOUT,
-            fragment_entry: "fs_relief",
-            targets: &no_blend,
-            cull_mode: Some(wgpu::Face::Back),
-            depth_stencil: None,
-        },
-    );
 
-    (
-        OverlayPipelines {
-            display,
-            scientific,
-            categorical,
-            relief_alpha,
-            relief_multiply,
-        },
-        display_scratch,
-        relief_scratch,
-    )
+    OverlayPipelines {
+        display,
+        scientific,
+        categorical,
+        relief_alpha,
+        relief_multiply,
+    }
 }
 
 fn create_vector_pipelines(device: &wgpu::Device, layouts: &SharedLayouts) -> VectorPipelines {
@@ -635,15 +602,8 @@ impl GlobePipelines {
     ) -> Self {
         let layouts = create_shared_layouts(device);
         let body = create_body_pipelines(device, &layouts, tile_bind_groups.rgba8_layout());
-        let (overlay, display_scratch, relief_scratch) =
-            create_overlay_pipelines(device, &layouts, tile_bind_groups);
-        let band_math = create_band_math_pipelines(
-            device,
-            &layouts,
-            tile_bind_groups,
-            display_scratch,
-            relief_scratch,
-        );
+        let overlay = create_overlay_pipelines(device, &layouts, tile_bind_groups);
+        let scratch = create_scratch_pipelines(device, &layouts, tile_bind_groups);
         let vector = create_vector_pipelines(device, &layouts);
         let composite = create_composite_pipelines(device, target_format);
 
@@ -651,7 +611,7 @@ impl GlobePipelines {
             layouts,
             body,
             overlay,
-            band_math,
+            scratch,
             vector,
             composite,
         }

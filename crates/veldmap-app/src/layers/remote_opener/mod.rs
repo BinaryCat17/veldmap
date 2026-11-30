@@ -17,19 +17,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use veldmap_core::domain::{QaMaskSchema, find_product_recipe};
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
+use veldmap_core::tile::BandKey;
 use veldmap_net::StacItemFlightCache;
 use veldmap_raster::RasterSource;
 
 use crate::clamp_opacity;
 
 use super::asset::RemoteAssetMeta;
+use super::dem_mosaic::DemMosaicPreset;
 use super::prefetch::RemotePrefetcher;
 use super::runtime::OverlayRuntime;
 use super::{
-    BandMathPreset, BandMathStyleSpec, CrsOverride, LayerId, LayerInitOptions,
-    RemoteBandMathRequest, RemoteCogRequest, RemoteCogSourceSpec,
+    BandMathStyleSpec, CrsOverride, LayerId, LayerInitOptions, RemoteBandMathRequest,
+    RemoteCogRequest, RemoteCogSourceSpec,
 };
 
 use self::band_set::{
@@ -65,7 +68,17 @@ pub(super) struct OpenedBandAsset {
     pub(super) origin: OpenedBandAssetOrigin,
     pub(super) source: Arc<dyn RasterSource>,
     pub(super) frame: Frame,
-    pub(super) band_index: u16,
+    pub(super) band: BandKey,
+}
+
+/// One opened constituent operand for a `BandMath` layer: either a concrete
+/// local/remote raster asset or a virtual DEM mosaic preset.
+pub(super) enum OpenedBandOperand {
+    Asset(Box<OpenedBandAsset>),
+    DemMosaic {
+        preset: DemMosaicPreset,
+        base_url: String,
+    },
 }
 
 /// Completed payload of a single remote COG open.
@@ -84,7 +97,8 @@ pub(super) struct RemoteBandMathOpenPayload {
     pub(super) epoch: u64,
     pub(super) title: String,
     pub(super) display_url: String,
-    pub(super) preset: BandMathPreset,
+    pub(super) recipe_id: Option<String>,
+    pub(super) qa_schema: Option<QaMaskSchema>,
     pub(super) visible: bool,
     pub(super) opacity: f32,
     pub(super) style: Option<BandMathStyleSpec>,
@@ -110,8 +124,31 @@ pub(super) enum OpenedSceneData {
     },
     BandMath {
         bands: Vec<OpenedBandAsset>,
-        scl: Option<OpenedBandAsset>,
+        qa: Option<OpenedBandAsset>,
     },
+}
+
+/// Unpack a completed band-set open result into [`OpenedSceneData::BandMath`],
+/// rejecting virtual `DemMosaic` operands (unsupported inside multi-epoch
+/// `Timeline` and `CatalogMosaic` scenes).
+pub(super) fn unpack_band_set_scene_data(
+    res: Result<(Vec<OpenedBandOperand>, Option<OpenedBandAsset>), OpenSlotError>,
+    context: &str,
+) -> Result<OpenedSceneData, OpenSlotError> {
+    res.and_then(|(operands, qa)| {
+        let mut assets = Vec::with_capacity(operands.len());
+        for op in operands {
+            match op {
+                OpenedBandOperand::Asset(a) => assets.push(*a),
+                OpenedBandOperand::DemMosaic { .. } => {
+                    return Err(OpenSlotError::Failed(format!(
+                        "DEM mosaic operands are not supported in {context}"
+                    )));
+                }
+            }
+        }
+        Ok(OpenedSceneData::BandMath { bands: assets, qa })
+    })
 }
 
 /// Completed payload of a single `Timeline` epoch background open.
@@ -127,7 +164,7 @@ pub(super) struct TimelineEpochOpenPayload {
 /// `DemMosaic` geocell, or `CatalogTemporalMosaic` discovery/hydration/scene open.
 pub(super) enum RemoteOpenResult {
     Single(RemoteSingleOpenPayload),
-    BandMath(RemoteBandMathOpenPayload),
+    BandMath(Box<RemoteBandMathOpenPayload>),
     TimelineEpoch(TimelineEpochOpenPayload),
     DemMosaicGeocell(DemMosaicGeocellOpenPayload),
     CatalogDiscover(CatalogDiscoverPayload),
@@ -294,7 +331,7 @@ impl RemoteOpenTracker {
                 label,
                 path,
                 crs_override,
-                band_index,
+                band,
             } => {
                 let path_for_origin = path.clone();
                 let crs_for_origin = crs_override.clone();
@@ -314,7 +351,7 @@ impl RemoteOpenTracker {
                                 },
                                 source,
                                 frame,
-                                band_index,
+                                band,
                             })
                             .map_err(|err| err.with_prefix(&label));
                         on_done(mapped);
@@ -328,7 +365,7 @@ impl RemoteOpenTracker {
                 meta,
                 extra_headers,
                 external_bands,
-                band_index,
+                band,
             } => {
                 let refresh = RemoteRefreshContext::from_meta(
                     workspace_epoch,
@@ -354,12 +391,17 @@ impl RemoteOpenTracker {
                                 origin: OpenedBandAssetOrigin::Remote { meta, prefetcher },
                                 source,
                                 frame,
-                                band_index,
+                                band,
                             })
                             .map_err(|err| err.with_prefix(&label));
                         on_done(mapped);
                     },
                 );
+            }
+            ValidatedBandAsset::DemMosaic { label, .. } => {
+                on_done(Err(OpenSlotError::Failed(format!(
+                    "band '{label}' DEM mosaic cannot be opened as a single raster asset"
+                ))));
             }
         }
     }
@@ -375,30 +417,43 @@ impl RemoteOpenTracker {
         let BandSetOpenSpec {
             workspace_epoch,
             context_label,
-            validated: ValidatedBandSet { bands, scl },
+            validated: ValidatedBandSet { bands, qa },
             cancel,
         } = spec;
         let collector = Arc::new(Mutex::new(BandSetCollector::new(
             context_label,
             bands.len(),
-            scl.is_some(),
+            qa.is_some(),
             cancel.clone(),
             on_finish,
         )));
 
         for (slot, asset) in bands.into_iter().enumerate() {
-            let col = Arc::clone(&collector);
-            self.spawn_validated_band_asset(
-                runtime,
-                workspace_epoch,
-                asset,
-                cancel.clone(),
-                move |mapped| {
-                    lock_unpoisoned(&col).on_slot_done(Some(slot), mapped);
-                },
-            );
+            match asset {
+                ValidatedBandAsset::DemMosaic {
+                    preset, base_url, ..
+                } => {
+                    lock_unpoisoned(&collector)
+                        .on_band_done(slot, Ok(OpenedBandOperand::DemMosaic { preset, base_url }));
+                }
+                other => {
+                    let col = Arc::clone(&collector);
+                    self.spawn_validated_band_asset(
+                        runtime,
+                        workspace_epoch,
+                        other,
+                        cancel.clone(),
+                        move |mapped| {
+                            lock_unpoisoned(&col).on_band_done(
+                                slot,
+                                mapped.map(|a| OpenedBandOperand::Asset(Box::new(a))),
+                            );
+                        },
+                    );
+                }
+            }
         }
-        if let Some(asset) = scl {
+        if let Some(asset) = qa {
             let col = Arc::clone(&collector);
             self.spawn_validated_band_asset(
                 runtime,
@@ -406,7 +461,7 @@ impl RemoteOpenTracker {
                 asset,
                 cancel,
                 move |mapped| {
-                    lock_unpoisoned(&col).on_slot_done(None, mapped);
+                    lock_unpoisoned(&col).on_qa_done(mapped);
                 },
             );
         }
@@ -424,35 +479,40 @@ impl RemoteOpenTracker {
     ) -> Result<(), String> {
         let RemoteBandMathRequest {
             title,
-            preset,
+            recipe_id,
+            qa_schema,
             bands,
-            scl,
+            qa,
             visible,
             opacity,
             style,
             fly_to,
             restore_id,
         } = request;
-        let formula = style
-            .as_ref()
-            .map_or_else(|| preset.formula(), |s| s.formula);
-        let required = formula.required_bands();
+        let (required, fallback_label) = if let Some(s) = style.as_ref() {
+            (s.mode.required_bands(), s.recipe_label.clone())
+        } else if let Some(rid) = recipe_id.as_deref()
+            && let Some(recipe) = find_product_recipe(rid)
+        {
+            (recipe.required_roles.len(), recipe.short_label)
+        } else {
+            return Err("band-math request requires either a valid recipe_id or style".to_owned());
+        };
         if bands.len() != required {
             return Err(format!(
-                "recipe '{}' requires {required} bands, got {}",
-                preset.short_label(),
+                "recipe '{fallback_label}' requires {required} bands, got {}",
                 bands.len()
             ));
         }
 
-        let validated = validate_band_set_inputs(runtime, bands, scl)?;
+        let validated = validate_band_set_inputs(runtime, bands, qa)?;
         let display_url = validated
             .bands
             .first()
             .map(ValidatedBandAsset::display_label)
             .unwrap_or_default();
         let title = if title.trim().is_empty() {
-            preset.short_label().to_owned()
+            fallback_label
         } else {
             title.trim().to_owned()
         };
@@ -471,18 +531,21 @@ impl RemoteOpenTracker {
                 cancel,
             },
             move |outcome| {
-                let _ = tx.send(RemoteOpenResult::BandMath(RemoteBandMathOpenPayload {
-                    epoch,
-                    title,
-                    display_url,
-                    preset,
-                    visible,
-                    opacity,
-                    style,
-                    fly_to,
-                    restore_id,
-                    outcome,
-                }));
+                let _ = tx.send(RemoteOpenResult::BandMath(Box::new(
+                    RemoteBandMathOpenPayload {
+                        epoch,
+                        title,
+                        display_url,
+                        recipe_id,
+                        qa_schema,
+                        visible,
+                        opacity,
+                        style,
+                        fly_to,
+                        restore_id,
+                        outcome,
+                    },
+                )));
                 (wakeup)();
             },
         );

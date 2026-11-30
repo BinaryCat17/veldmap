@@ -161,7 +161,7 @@ pub(crate) fn show_export_geotiff_modal(
         win = win.open(&mut is_open);
     }
     win.show(ctx, |ui| {
-            ui.weak("Exports a 1-band IEEE-754 Float32 GeoTIFF (GDAL_NODATA = nan) preserving CRS provenance and SCL/NoData masks.");
+            ui.weak("Exports a 1-band IEEE-754 Float32 GeoTIFF (GDAL_NODATA = nan) preserving CRS provenance and QA/NoData masks.");
             ui.add_space(6.0);
 
             // 1. Target layer selector.

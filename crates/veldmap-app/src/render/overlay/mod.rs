@@ -5,7 +5,7 @@
 //! Slope / Aspect), multi-geocell `DemMosaic` (`Rgba8UnormSrgb` `blend: None`
 //! scratch + single fullscreen Multiply/Alpha composite), multi-asset
 //! screen-space `BandMath` (`1..=4` `R32Float` scratch passes with MRT fast
-//! path + optional `R8Uint` `SCL` mask + fullscreen composite), and dual-epoch
+//! path + optional `R8Uint` `QA` mask + fullscreen composite), and dual-epoch
 //! `TemporalDiff` / 0%-bleed-through `TemporalCrossFade` layers.
 
 mod band_math;
@@ -31,7 +31,7 @@ use super::swipe::ResolvedSwipe;
 use super::uniforms::DynamicUniformArena;
 
 use band_math::{
-    CompositeDrawSpec, PreparedBandMath, push_band_math_uniforms, record_composite_draw,
+    PreparedBandMath, ScratchCompositeDrawSpec, push_band_math_uniforms, record_composite_draw,
     record_scratch_passes,
 };
 use dem_mosaic::{
@@ -42,8 +42,8 @@ use dem_mosaic::{
 use direct::{DirectDrawCtx, push_direct_uniforms, record_direct_layer};
 use mesh::OverlayMeshPool;
 pub(super) use mesh::{OverlayVertex, ReliefVertex};
-pub(super) use scratch_epoch::{BandMathPassCtx, begin_color_only_pass};
 use scratch_epoch::{BandMathUniformCtx, mrt_tiles_for_bands};
+pub(super) use scratch_epoch::{ScratchPassCtx, begin_color_only_pass};
 use temporal::{
     PreparedTemporalCrossFade, PreparedTemporalDiff, push_temporal_cross_fade_uniforms,
     push_temporal_diff_uniforms, record_temporal_cross_fade_scratch_passes,
@@ -119,7 +119,7 @@ impl LayerMrtPlan {
             | DrawOverlayContent::DisplayMosaic(_)
             | DrawOverlayContent::DemMosaic(_) => Self::None,
             DrawOverlayContent::BandMath(bm) => {
-                let n = bm.formula.required_bands();
+                let n = bm.mode.required_bands();
                 Self::Epochs {
                     a: bm.epochs.iter().map(|e| e.can_use_mrt_for(n)).collect(),
                     b: Vec::new(),
@@ -153,7 +153,7 @@ impl LayerMrtPlan {
             DrawOverlayContent::TemporalEpochSwipe(es) => {
                 let half_mrt = |half: &DrawOverlayContent| match half {
                     DrawOverlayContent::BandMath(bm) => {
-                        let n = bm.formula.required_bands();
+                        let n = bm.mode.required_bands();
                         bm.epochs.iter().map(|e| e.can_use_mrt_for(n)).collect()
                     }
                     _ => Vec::new(),
@@ -200,54 +200,62 @@ enum PreparedLayerDraw {
 }
 
 impl PreparedLayerDraw {
-    fn composite_spec(&self, viewport: [u32; 2]) -> Option<CompositeDrawSpec> {
+    fn composite_spec(&self, viewport: [u32; 2]) -> Option<ScratchCompositeDrawSpec> {
         match self {
             Self::Direct { .. } | Self::TemporalEpochSwipe { .. } => None,
-            Self::DisplayMosaic(p) => Some(CompositeDrawSpec {
-                scissor: p.scissor,
-                composite_offset: p.composite_offset,
-                colormap: None,
-                use_rgba_scratch: true,
+            Self::DisplayMosaic(p) => Some(ScratchCompositeDrawSpec::Present {
+                scissor: p.scissor?,
+                present_offset: p.composite_offset?,
                 multiply_blend: false,
                 viewport,
             }),
-            Self::BandMath(p) => Some(CompositeDrawSpec {
-                scissor: p.scissor,
-                composite_offset: p.composite_offset,
-                colormap: if p.use_rgba_scratch {
-                    None
+            Self::BandMath(p) => {
+                let scissor = p.scissor?;
+                let offset = p.final_offset?;
+                if p.use_rgba_present {
+                    Some(ScratchCompositeDrawSpec::Present {
+                        scissor,
+                        present_offset: offset,
+                        multiply_blend: false,
+                        viewport,
+                    })
                 } else {
-                    Some(p.colormap)
-                },
-                use_rgba_scratch: p.use_rgba_scratch,
-                multiply_blend: false,
-                viewport,
-            }),
-            Self::TemporalDiff(p) => Some(CompositeDrawSpec {
-                scissor: p.scissor,
-                composite_offset: p.composite_offset,
-                colormap: if p.use_rgba_scratch {
-                    None
+                    Some(ScratchCompositeDrawSpec::BandMath {
+                        scissor,
+                        composite_offset: offset,
+                        colormap: p.colormap,
+                        viewport,
+                    })
+                }
+            }
+            Self::TemporalDiff(p) => {
+                let scissor = p.scissor?;
+                let offset = p.final_offset?;
+                if p.use_rgba_present {
+                    Some(ScratchCompositeDrawSpec::Present {
+                        scissor,
+                        present_offset: offset,
+                        multiply_blend: false,
+                        viewport,
+                    })
                 } else {
-                    Some(p.colormap)
-                },
-                use_rgba_scratch: p.use_rgba_scratch,
+                    Some(ScratchCompositeDrawSpec::BandMath {
+                        scissor,
+                        composite_offset: offset,
+                        colormap: p.colormap,
+                        viewport,
+                    })
+                }
+            }
+            Self::TemporalCrossFade(p) => Some(ScratchCompositeDrawSpec::Present {
+                scissor: p.scissor?,
+                present_offset: p.present_offset?,
                 multiply_blend: false,
                 viewport,
             }),
-            Self::TemporalCrossFade(p) => Some(CompositeDrawSpec {
-                scissor: p.scissor,
-                composite_offset: p.composite_offset,
-                colormap: None,
-                use_rgba_scratch: true,
-                multiply_blend: false,
-                viewport,
-            }),
-            Self::DemMosaic(p) => Some(CompositeDrawSpec {
-                scissor: p.scissor,
-                composite_offset: p.composite_offset,
-                colormap: None,
-                use_rgba_scratch: true,
+            Self::DemMosaic(p) => Some(ScratchCompositeDrawSpec::Present {
+                scissor: p.scissor?,
+                present_offset: p.composite_offset?,
                 multiply_blend: p.multiply_blend,
                 viewport,
             }),
@@ -545,7 +553,7 @@ impl OverlayRenderer {
         encoder: &mut wgpu::CommandEncoder,
         layer_idx: usize,
         content: &'a DrawOverlayContent,
-        ctx: &BandMathPassCtx<'a>,
+        ctx: &ScratchPassCtx<'a>,
     ) -> bool {
         let Some(prepared) = self.prepared_layers.get(layer_idx) else {
             return false;
@@ -570,7 +578,7 @@ impl OverlayRenderer {
         layer_idx: usize,
         full_width: u32,
         full_height: u32,
-        ctx: &BandMathPassCtx<'a>,
+        ctx: &ScratchPassCtx<'a>,
     ) {
         if let Some(spec) = self
             .prepared_layers
@@ -606,7 +614,7 @@ impl OverlayRenderer {
         layer_idx: usize,
         half_idx: usize,
         content: &'a DrawOverlayContent,
-        ctx: &BandMathPassCtx<'a>,
+        ctx: &ScratchPassCtx<'a>,
     ) -> bool {
         let Some(draw) = self
             .prepared_swipe_half(layer_idx, half_idx)
@@ -633,7 +641,7 @@ impl OverlayRenderer {
         content: &'a DrawOverlayContent,
         target_dims: [u32; 2],
         pipelines: &'a OverlayPipelines,
-        bm_ctx: Option<&BandMathPassCtx<'a>>,
+        bm_ctx: Option<&ScratchPassCtx<'a>>,
         arena: &'a DynamicUniformArena,
         bind_groups: &'a TileBindGroupCache,
     ) {
@@ -743,7 +751,7 @@ fn record_prepared_scratch_passes<'a>(
     encoder: &mut wgpu::CommandEncoder,
     content: &'a DrawOverlayContent,
     prepared: &PreparedLayerDraw,
-    ctx: &BandMathPassCtx<'a>,
+    ctx: &ScratchPassCtx<'a>,
 ) -> bool {
     match (content, prepared) {
         (DrawOverlayContent::DisplayMosaic(dm), PreparedLayerDraw::DisplayMosaic(prepared)) => {

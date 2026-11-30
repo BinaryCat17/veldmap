@@ -178,6 +178,40 @@ pub(super) fn upload_r8u_tile(
     (key, gpu_tile)
 }
 
+pub(super) fn upload_r16u_tile(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut GpuTileCache,
+    source: SourceId,
+    width: u32,
+    height: u32,
+    fill: impl Fn(u32, u32) -> u16,
+) -> (TileKey, Arc<GpuTile>) {
+    let key = TileKey {
+        source,
+        band: BandKey::Index(0),
+        scheme: TileScheme::RasterPyramid { max_level: 0 },
+        format: PixelFormat::R16Uint,
+        gutter: 0,
+        decode_rev: 1,
+        level: 0,
+        x: 0,
+        y: 0,
+    };
+    let mut bytes = Vec::with_capacity((width * height * 2) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            bytes.extend_from_slice(&fill(x, y).to_le_bytes());
+        }
+    }
+    let decoded = DecodedTile::try_new(width, height, PixelFormat::R16Uint, bytes)
+        .expect("valid R16Uint decoded tile");
+    let (gpu_tile, _) = cache
+        .upload_and_insert(device, queue, key, &decoded)
+        .expect("upload r16u");
+    (key, gpu_tile)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Concise headless GPU test helper for building DrawScratchBand fixtures."
@@ -192,8 +226,8 @@ pub(super) fn scratch_band(
     offset: f32,
     texture: Arc<GpuTile>,
 ) -> DrawScratchBand {
-    DrawScratchBand {
-        warp: WarpPatchSet {
+    DrawScratchBand::new(
+        WarpPatchSet {
             frame: Arc::clone(frame),
             image_width: img_w,
             image_height: img_h,
@@ -215,5 +249,5 @@ pub(super) fn scratch_band(
         },
         scale,
         offset,
-    }
+    )
 }

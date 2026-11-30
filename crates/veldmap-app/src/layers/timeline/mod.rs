@@ -13,6 +13,7 @@ mod summary;
 mod types;
 
 use veldmap_core::clock::UtcDate;
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey};
@@ -21,7 +22,7 @@ use crate::clamp_unit_ratio;
 use crate::colormap::ColormapId;
 
 use super::asset::LayerStream;
-use super::band_math::{BandMathPreset, BandMathStyle};
+use super::band_math::BandMathStyle;
 use super::scene_content::SceneContent;
 use super::slot_cache::AsyncSlotCache;
 use super::style::{LayerStyle, LayerStyleSpec, ScientificStyle};
@@ -52,11 +53,11 @@ pub(super) const TIMELINE_PREFETCH_CAP_TILES: usize = 4;
 /// Read-only snapshot of a `Timeline` layer's scalar-diff colormap & stretch
 /// parameters.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct TimelineDiffStyle {
-    pub(super) colormap: ColormapId,
-    pub(super) invert_colormap: bool,
-    pub(super) stretch_min: f64,
-    pub(super) stretch_max: f64,
+pub(crate) struct TimelineDiffStyle {
+    pub(crate) colormap: ColormapId,
+    pub(crate) invert_colormap: bool,
+    pub(crate) stretch_min: f64,
+    pub(crate) stretch_max: f64,
 }
 
 fn normalize_initial_diff_range(
@@ -65,7 +66,7 @@ fn normalize_initial_diff_range(
     req_max: Option<f64>,
 ) -> (f64, f64) {
     let (default_min, default_max) = match band_math_style {
-        Some(s) if s.formula().is_scalar() => (-0.5, 0.5),
+        Some(s) if s.is_scalar() => (-0.5, 0.5),
         _ => (-10.0, 10.0),
     };
     let raw_min = req_min.filter(|v| v.is_finite()).unwrap_or(default_min);
@@ -92,7 +93,7 @@ fn normalize_initial_compare_mode(
     match req_compare.unwrap_or(TimelineCompareMode::Single) {
         TimelineCompareMode::Single => TimelineCompareMode::Single,
         TimelineCompareMode::ScalarDiff { ref_idx } => {
-            if band_math_style.is_some_and(|s| !s.formula().is_scalar()) {
+            if band_math_style.is_some_and(|s| !s.is_diffable()) {
                 TimelineCompareMode::Single
             } else {
                 TimelineCompareMode::ScalarDiff {
@@ -101,7 +102,7 @@ fn normalize_initial_compare_mode(
             }
         }
         TimelineCompareMode::CrossFade { ref_idx, blend_t } => {
-            if band_math_style.is_some_and(|s| s.formula().is_scalar()) {
+            if band_math_style.is_some_and(BandMathStyle::is_scalar) {
                 TimelineCompareMode::Single
             } else {
                 TimelineCompareMode::CrossFade {
@@ -120,7 +121,8 @@ fn normalize_initial_compare_mode(
 pub(super) struct TimelineLayerData {
     epochs: Vec<TimelineEpoch>,
     slots: AsyncSlotCache<usize, SceneContent>,
-    recipe_preset: Option<BandMathPreset>,
+    recipe_id: Option<String>,
+    qa_schema: Option<QaMaskSchema>,
     band_math_style: Option<BandMathStyle>,
     single_style: Option<LayerStyleSpec>,
     single_layer_style: Option<LayerStyle>,
@@ -146,19 +148,20 @@ impl TimelineLayerData {
             .active_idx
             .unwrap_or_else(|| len.saturating_sub(1))
             .min(len.saturating_sub(1));
-        let has_scl = req.epochs.iter().any(|e| {
+        let has_qa = req.epochs.iter().any(|e| {
             matches!(
                 &e.source,
-                TimelineEpochSourceSpec::BandMath { scl: Some(_), .. }
+                TimelineEpochSourceSpec::BandMath { qa: Some(_), .. }
             )
         });
         let band_math_style = req
             .band_math_style
             .as_ref()
-            .map(|spec| BandMathStyle::from_spec(spec, has_scl))
+            .map(|spec| BandMathStyle::from_spec(spec, has_qa))
             .or_else(|| {
-                req.recipe_preset
-                    .map(|preset| BandMathStyle::from_preset(preset, has_scl))
+                req.recipe_id
+                    .as_deref()
+                    .map(|rid| BandMathStyle::from_recipe_id(rid, req.qa_schema.clone(), has_qa))
             });
         let (diff_stretch_min, diff_stretch_max) = normalize_initial_diff_range(
             band_math_style.as_ref(),
@@ -181,7 +184,8 @@ impl TimelineLayerData {
         let mut data = Self {
             epochs,
             slots: AsyncSlotCache::new(MAX_OPEN_TIMELINE_EPOCHS, MAX_IN_FLIGHT_TIMELINE_OPENS),
-            recipe_preset: req.recipe_preset,
+            recipe_id: req.recipe_id,
+            qa_schema: req.qa_schema,
             band_math_style,
             single_style: req.single_style,
             single_layer_style: None,
@@ -204,19 +208,19 @@ impl TimelineLayerData {
         data
     }
 
-    pub(super) fn has_any_scl_source(&self) -> bool {
+    pub(super) fn has_any_qa_source(&self) -> bool {
         self.epochs.iter().any(|e| {
             matches!(
                 &e.source,
-                TimelineEpochSourceSpec::BandMath { scl: Some(_), .. }
+                TimelineEpochSourceSpec::BandMath { qa: Some(_), .. }
             )
         })
     }
 
-    pub(super) fn scl_mask_enabled(&self) -> bool {
+    pub(super) fn qa_mask_enabled(&self) -> bool {
         self.band_math_style
             .as_ref()
-            .is_some_and(BandMathStyle::scl_mask_enabled)
+            .is_some_and(BandMathStyle::qa_mask_enabled)
     }
 
     pub(super) fn active_idx(&self) -> usize {
@@ -388,11 +392,11 @@ impl TimelineLayerData {
     }
 
     pub(super) fn active_streams(&self) -> Vec<&LayerStream> {
-        let scl_enabled = self.scl_mask_enabled();
+        let qa_enabled = self.qa_mask_enabled();
         let mut out = Vec::new();
         for idx in self.needed_epoch_indices() {
             if let Some(content) = self.epoch_content(idx) {
-                content.push_active_streams(scl_enabled, &mut out);
+                content.push_active_streams(qa_enabled, &mut out);
             }
         }
         out
@@ -400,22 +404,22 @@ impl TimelineLayerData {
 
     /// Collect active streams strictly for rendered epochs (`active` + comparison `ref`).
     pub(super) fn render_streams(&self) -> Vec<&LayerStream> {
-        let scl_enabled = self.scl_mask_enabled();
+        let qa_enabled = self.qa_mask_enabled();
         let mut out = Vec::new();
         for idx in self.render_epoch_indices().into_iter().flatten() {
             if let Some(content) = self.epoch_content(idx) {
-                content.push_active_streams(scl_enabled, &mut out);
+                content.push_active_streams(qa_enabled, &mut out);
             }
         }
         out
     }
 
     pub(super) fn active_stream_count(&self) -> usize {
-        let scl_enabled = self.scl_mask_enabled();
+        let qa_enabled = self.qa_mask_enabled();
         self.needed_epoch_indices()
             .into_iter()
             .filter_map(|idx| self.epoch_content(idx))
-            .map(|c| c.active_stream_count(scl_enabled))
+            .map(|c| c.active_stream_count(qa_enabled))
             .sum()
     }
 

@@ -53,7 +53,7 @@ impl XorShift64 {
 pub(crate) struct ZonalAccumulator {
     area_m2: f64,
     valid_px: u64,
-    scl_masked_px: u64,
+    qa_masked_px: u64,
     nodata_px: u64,
     sum_w: f64,
     mean: f64,
@@ -75,7 +75,7 @@ impl ZonalAccumulator {
         Self {
             area_m2,
             valid_px: 0,
-            scl_masked_px: 0,
+            qa_masked_px: 0,
             nodata_px: 0,
             sum_w: 0.0,
             mean: 0.0,
@@ -90,8 +90,8 @@ impl ZonalAccumulator {
     }
 
     #[inline]
-    pub(crate) fn push_scl_masked(&mut self) {
-        self.scl_masked_px = self.scl_masked_px.saturating_add(1);
+    pub(crate) fn push_qa_masked(&mut self) {
+        self.qa_masked_px = self.qa_masked_px.saturating_add(1);
     }
 
     #[inline]
@@ -213,7 +213,7 @@ impl ZonalAccumulator {
         if self.valid_px == 0 || self.sum_w <= 0.0 || !self.mean.is_finite() {
             return PolygonZonalStats {
                 valid_px: 0,
-                scl_masked_px: self.scl_masked_px,
+                qa_masked_px: self.qa_masked_px,
                 nodata_px: self.nodata_px,
                 area_m2: self.area_m2,
                 quantiles_approx: self.approximate,
@@ -238,7 +238,7 @@ impl ZonalAccumulator {
 
         PolygonZonalStats {
             valid_px: self.valid_px,
-            scl_masked_px: self.scl_masked_px,
+            qa_masked_px: self.qa_masked_px,
             nodata_px: self.nodata_px,
             area_m2: self.area_m2,
             quantiles_approx: self.approximate,
@@ -319,11 +319,11 @@ mod tests {
         for v in [10.0, 20.0, 30.0, 40.0, 50.0] {
             acc.push_valid(v, 1.0);
         }
-        acc.push_scl_masked();
+        acc.push_qa_masked();
         acc.push_nodata();
         let st = acc.finish();
         assert_eq!(st.valid_px, 5);
-        assert_eq!(st.scl_masked_px, 1);
+        assert_eq!(st.qa_masked_px, 1);
         assert_eq!(st.nodata_px, 1);
         assert!(!st.quantiles_approx);
         assert!((st.mean.unwrap() - 30.0).abs() < 1e-12);

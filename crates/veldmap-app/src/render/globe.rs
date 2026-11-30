@@ -10,7 +10,7 @@
 //!    globe body. Consecutive direct display / scientific (`R32Float`) /
 //!    categorical (`R8Uint`/`R16Uint`) warp meshes batch together, while each
 //!    multi-asset `BandMath`, dual-epoch `TemporalDiff`, or `TemporalCrossFade`
-//!    layer interleaves lazy shared `R32Float` + `R8Uint` `SCL` +
+//!    layer interleaves lazy shared `R32Float` + `R8Uint` `QA` +
 //!    `Rgba8UnormSrgb` scratch passes ([`super::scratch::ScratchTargetPool`])
 //!    and a scissored fullscreen composite in exact painter's order (intersected
 //!    with [`super::swipe::ResolvedSwipe`] before scratch passes) before
@@ -23,7 +23,7 @@ use super::CLEAR_COLOR_LINEAR;
 use super::bind_groups::TileBindGroupCache;
 use super::graticule::{TILE_KIND_GEO, tile_graticule_uniform};
 use super::mesh::TileMeshCache;
-use super::overlay::{BandMathPassCtx, OverlayRenderer, begin_color_only_pass};
+use super::overlay::{OverlayRenderer, ScratchPassCtx, begin_color_only_pass};
 use super::pipelines::GlobePipelines;
 use super::readback::{OffscreenReadback, encode_offscreen_readback};
 use super::scratch::ScratchDemand;
@@ -113,7 +113,7 @@ impl GlobeRenderer {
         self.viewport.ensure_scratch(
             device,
             queue,
-            &self.pipelines.band_math,
+            &self.pipelines.scratch,
             width,
             height,
             scratch_demand,
@@ -448,9 +448,9 @@ impl GlobeRenderer {
                         let Some(scratch) = self.viewport.scratch() else {
                             continue;
                         };
-                        let ctx = BandMathPassCtx {
+                        let ctx = ScratchPassCtx {
                             camera_bg: self.viewport.camera_bind_group(),
-                            pipelines: &self.pipelines.band_math,
+                            pipelines: &self.pipelines.scratch,
                             scratch,
                             arena: self.viewport.uniform_arena(),
                             bind_groups,
@@ -502,9 +502,9 @@ impl GlobeRenderer {
                 let Some(scratch) = self.viewport.scratch() else {
                     continue;
                 };
-                let bm_ctx = BandMathPassCtx {
+                let bm_ctx = ScratchPassCtx {
                     camera_bg: self.viewport.camera_bind_group(),
-                    pipelines: &self.pipelines.band_math,
+                    pipelines: &self.pipelines.scratch,
                     scratch,
                     arena: self.viewport.uniform_arena(),
                     bind_groups,

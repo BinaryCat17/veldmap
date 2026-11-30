@@ -29,7 +29,7 @@ use veldmap_net::{NetConfig, NetContext, StacAuth};
 use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
 use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 
-use crate::band_math::BandMathFormula;
+use crate::band_math::BandMathMode;
 use crate::gpu_tiles::PendingUploads;
 use crate::layers::{
     DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord, LayerId, LocalBandMathInput,
@@ -37,6 +37,8 @@ use crate::layers::{
     StacCogAuthMode, StacItemRefreshPolicy, TimelineEpochSourceSpec, TimelineEpochSpec,
     TimelineOpenRequest,
 };
+use veldmap_core::expr::{BandExpr, DiffSign};
+use veldmap_core::tile::BandKey;
 
 use super::{
     AnalyticsController, AnalyticsMetric, AnalyticsResult, EpochRowStatus, WeightMode,
@@ -196,24 +198,28 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
         .overlays
         .create_band_math_from_loaded(LocalBandMathSpec {
             title: "Mixed-GSD NDVI".to_owned(),
-            formula: BandMathFormula::NormalizedDiff,
+            recipe_id: Some("ndvi".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
+            requires_vertical_metres: false,
+            output_unit: None,
             inputs: vec![
                 LocalBandMathInput {
                     layer_id: nir_id,
-                    band_index: 0,
+                    band: BandKey::Index(0),
                     label: "NIR".to_owned(),
                 },
                 LocalBandMathInput {
                     layer_id: red_id,
-                    band_index: 0,
+                    band: BandKey::Index(0),
                     label: "Red".to_owned(),
                 },
             ],
-            scl: Some(LocalBandMathInput {
+            qa: Some(LocalBandMathInput {
                 layer_id: scl_id,
-                band_index: 0,
+                band: BandKey::Index(0),
                 label: "SCL".to_owned(),
             }),
+            qa_schema: None,
         })
         .expect("create BandMath");
 
@@ -263,7 +269,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
     assert_eq!(r1.polygon_id, "PARCEL-1");
     assert_eq!(r1.status, EpochRowStatus::Ok);
     assert_eq!(r1.stats.valid_px, 44);
-    assert_eq!(r1.stats.scl_masked_px, 40);
+    assert_eq!(r1.stats.qa_masked_px, 40);
     assert_eq!(r1.stats.nodata_px, 0);
     assert!((r1.stats.mean.expect("mean") - 0.6).abs() < 1e-6);
     assert!((r1.stats.median.expect("median") - 0.6).abs() < 1e-6);
@@ -271,9 +277,9 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
 
     let r2 = &res.rows[1];
     assert_eq!(r2.polygon_id, "PARCEL-2");
-    assert_eq!(r2.status, EpochRowStatus::SclMasked);
+    assert_eq!(r2.status, EpochRowStatus::QaMasked);
     assert_eq!(r2.stats.valid_px, 0);
-    assert_eq!(r2.stats.scl_masked_px, 8);
+    assert_eq!(r2.stats.qa_masked_px, 8);
     assert_eq!(r2.stats.mean, None);
 
     // Latitude-varying raster verifies CosLat actually differs from Unweighted.
@@ -328,7 +334,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
     let csv = export_zonal_series_csv(&res);
     assert!(csv.contains("\r\n"));
     assert!(csv.contains("PARCEL-1,North Plot,0,,ok,44,40,0,"));
-    assert!(csv.contains("PARCEL-2,Clouded Strip,0,,scl_masked,0,8,0,"));
+    assert!(csv.contains("PARCEL-2,Clouded Strip,0,,qa_masked,0,8,0,"));
     assert!(csv.contains("unweighted,false,0.60000000"));
     assert!(csv.contains("EPSG:32637"));
 }
@@ -400,7 +406,8 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
                     },
                 },
             ],
-            recipe_preset: None,
+            recipe_id: None,
+            qa_schema: None,
             band_math_style: None,
             single_style: None,
             active_idx: None,
@@ -613,7 +620,8 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
                     is_scl: false,
                 },
             }],
-            recipe_preset: None,
+            recipe_id: None,
+            qa_schema: None,
             band_math_style: None,
             single_style: None,
             active_idx: None,
@@ -1116,9 +1124,7 @@ fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighti
 #[test]
 fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_scene_provenance_csv()
  {
-    use crate::layers::{
-        BandMathPreset, CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance,
-    };
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance};
     use veldmap_core::clock::{SceneClock, UtcDate};
 
     let mut h = TestHarness::new("catalog_mosaic_analytics", 2 * 1024 * 1024);
@@ -1144,8 +1150,8 @@ fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_s
         .open_catalog_mosaic(
             CatalogMosaicOpenRequest {
                 title: "S2 Composite NDVI".to_owned(),
-                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
-                scl_mask_enabled: true,
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: true,
                 ..CatalogMosaicOpenRequest::default()
             },
             clock,
@@ -1233,7 +1239,7 @@ fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_s
     let row = &zonal.rows[0];
     assert_eq!(row.status, EpochRowStatus::Ok);
     assert_eq!(row.stats.valid_px, 64);
-    assert_eq!(row.stats.scl_masked_px, 0);
+    assert_eq!(row.stats.qa_masked_px, 0);
     assert!(
         row.stats.mean.expect("mean").abs() < 1e-4,
         "equal +0.5 and -0.5 halves must average to 0.0, got {:?}",
@@ -1246,4 +1252,126 @@ fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_s
     );
     let zonal_csv = export_zonal_series_csv(&zonal);
     assert!(zonal_csv.contains("S2A_37TCN_20250710"));
+}
+
+#[test]
+fn finest_gsd_canonical_grid_and_chm_vertical_unit_normalization_in_eval_and_zonal() {
+    use crate::layers::LayerSummaryKind;
+
+    let mut h = TestHarness::new("chm_finest_gsd_units", 2 * 1024 * 1024);
+
+    // 1. Coarser 20 m b0 (16x16, 320x320 m) paired with finer 10 m b1 (32x32, 320x320 m):
+    //    Canonical output grid MUST select the finest-GSD band (10 m, 32x32), NOT band 0!
+    //    Also test vertical-unit normalization: b0 = DSM in International Feet (100.0 ft = 30.48 m),
+    //    b1 = DEM in metres (20.0 m) -> CHM = b0 - b1 = 10.48 m!
+    let dsm_ft_path = h.tmp_dir.join("dsm_20m_ft.tif");
+    write_tiled_f32_geotiff(
+        &dsm_ft_path,
+        16,
+        16,
+        16,
+        20.0,
+        None,
+        Some((1.0, 0.0, "ft")),
+        |_, _| 100.0,
+    )
+    .expect("write DSM ft");
+    let dem_m_path = h.tmp_dir.join("dem_10m_m.tif");
+    write_tiled_f32_geotiff(
+        &dem_m_path,
+        32,
+        32,
+        16,
+        10.0,
+        None,
+        Some((1.0, 0.0, "m")),
+        |_, _| 20.0,
+    )
+    .expect("write DEM m");
+
+    let dsm_id = h.open_local_sync(&dsm_ft_path);
+    let dem_id = h.open_local_sync(&dem_m_path);
+
+    let (chm_id, _, _) = h
+        .overlays
+        .create_band_math_from_loaded(LocalBandMathSpec {
+            title: "Canopy Height (ft - m)".to_owned(),
+            recipe_id: Some("chm".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::difference(0, 1), DiffSign::PostMinusPre),
+            requires_vertical_metres: true,
+            output_unit: Some("m".to_owned()),
+            inputs: vec![
+                LocalBandMathInput {
+                    layer_id: dsm_id,
+                    band: BandKey::Index(0),
+                    label: "DSM".to_owned(),
+                },
+                LocalBandMathInput {
+                    layer_id: dem_id,
+                    band: BandKey::Index(0),
+                    label: "DEM".to_owned(),
+                },
+            ],
+            qa: None,
+            qa_schema: None,
+        })
+        .expect("create CHM BandMath");
+
+    let summary = h
+        .overlays
+        .layer_summaries()
+        .into_iter()
+        .find(|s| s.id == chm_id)
+        .expect("CHM summary");
+    let LayerSummaryKind::BandMath(bm_sum) = summary.kind else {
+        panic!("expected BandMath summary");
+    };
+    // Canonical grid must be the 10 m 32x32 finest-GSD band (b1), NOT the 20 m 16x16 band (b0)!
+    assert_eq!((bm_sum.width, bm_sum.height), (32, 32));
+    assert!(
+        bm_sum
+            .unit_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Mixed vertical units") && w.contains("metres")),
+        "expected mixed vertical units normalization notice, got {:?}",
+        bm_sum.unit_warning
+    );
+
+    let target = h
+        .overlays
+        .snapshot_analytics_target(chm_id)
+        .expect("snapshot CHM target");
+
+    let frame_10m = utm37_frame(32, 32, 10.0);
+    let col = GeoJsonFeatureCollection {
+        features: vec![GeoJsonFeature::new(
+            Some("Stand 1".into()),
+            GeoJsonGeometry::Polygon(Polygon {
+                exterior: rect_ring_on_frame(&frame_10m, 32, 32, 0.0, 0.0, 10.0, 10.0),
+                holes: Vec::new(),
+            }),
+        )],
+    };
+    let cancel = CancelToken::new();
+    let zonal = run_zonal_series_job(
+        &target,
+        "stand_aoi",
+        &col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("CHM zonal");
+    assert_eq!(zonal.unit.as_deref(), Some("m"));
+    assert_eq!(zonal.rows.len(), 1);
+    let row = &zonal.rows[0];
+    assert_eq!(row.status, EpochRowStatus::Ok);
+    // 10x10 region at 10 m canonical grid = 100 pixels (would be 25 if 20 m grid were wrongly chosen!).
+    assert_eq!(row.stats.valid_px, 100);
+    let mean = row.stats.mean.expect("CHM mean");
+    assert!(
+        (mean - 10.48).abs() < 1e-4,
+        "expected CHM = 100 ft (30.48 m) - 20.0 m = 10.48 m, got {mean}"
+    );
 }

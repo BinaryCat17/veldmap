@@ -70,17 +70,38 @@ impl OverlayManager {
                 self.bump_overlay_rev();
                 return;
             }
-            if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-                && let Some(dm) = mosaic.as_static_grid_mut()
-            {
-                let prev_snapshot = dm.sync_snapshot();
-                deactivated_streams = dm.take_deactivated_streams();
-                if !offline {
-                    to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
-                        alloc_seq(&mut self.next_async_open_seq)
-                    });
+            match layer.kind_mut() {
+                LayerKind::DynamicMosaic(mosaic) => {
+                    if let Some(dm) = mosaic.as_static_grid_mut() {
+                        let prev_snapshot = dm.sync_snapshot();
+                        deactivated_streams = dm.take_deactivated_streams();
+                        if !offline {
+                            to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
+                                alloc_seq(&mut self.next_async_open_seq)
+                            });
+                        }
+                        state_changed = prev_snapshot != dm.sync_snapshot();
+                    }
                 }
-                state_changed = prev_snapshot != dm.sync_snapshot();
+                LayerKind::BandMath(bm) => {
+                    for band in &mut bm.bands {
+                        if let Some(dm) = band.as_dem_mosaic_mut() {
+                            let prev_snapshot = dm.sync_snapshot();
+                            deactivated_streams.extend(dm.take_deactivated_streams());
+                            if !offline {
+                                to_spawn.extend(
+                                    dm.take_geocells_to_load(&workspace_cancel, || {
+                                        alloc_seq(&mut self.next_async_open_seq)
+                                    }),
+                                );
+                            }
+                            if prev_snapshot != dm.sync_snapshot() {
+                                state_changed = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -101,13 +122,41 @@ impl OverlayManager {
                 id,
                 load,
             ) && let Some(layer) = self.stack.get_mut(id)
-                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-                && let Some(dm) = mosaic.as_static_grid_mut()
-                && dm
-                    .complete_geocell_open(coord, open_seq, DemMosaicGeocellComplete::Failed(err))
-                    .is_some()
             {
-                self.bump_overlay_rev();
+                let mut failed = false;
+                match layer.kind_mut() {
+                    LayerKind::DynamicMosaic(mosaic) => {
+                        if let Some(dm) = mosaic.as_static_grid_mut() {
+                            failed = dm
+                                .complete_geocell_open(
+                                    coord,
+                                    open_seq,
+                                    DemMosaicGeocellComplete::Failed(err),
+                                )
+                                .is_some();
+                        }
+                    }
+                    LayerKind::BandMath(bm) => {
+                        for band in &mut bm.bands {
+                            if let Some(dm) = band.as_dem_mosaic_mut()
+                                && dm.has_loading_seq(coord, open_seq)
+                            {
+                                failed = dm
+                                    .complete_geocell_open(
+                                        coord,
+                                        open_seq,
+                                        DemMosaicGeocellComplete::Failed(err),
+                                    )
+                                    .is_some();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if failed {
+                    self.bump_overlay_rev();
+                }
             }
         }
     }
@@ -125,9 +174,20 @@ impl OverlayManager {
             ..
         } = payload;
 
-        let still_expected = self.stack.get(layer_id).is_some_and(|layer| {
-            matches!(layer.kind(), LayerKind::DynamicMosaic(m) if m.as_static_grid().is_some_and(|dm| dm.has_loading_seq(coord, open_seq)))
-        });
+        let still_expected = self
+            .stack
+            .get(layer_id)
+            .is_some_and(|layer| match layer.kind() {
+                LayerKind::DynamicMosaic(m) => m
+                    .as_static_grid()
+                    .is_some_and(|dm| dm.has_loading_seq(coord, open_seq)),
+                LayerKind::BandMath(bm) => bm
+                    .bands
+                    .iter()
+                    .filter_map(|b| b.as_dem_mosaic())
+                    .any(|dm| dm.has_loading_seq(coord, open_seq)),
+                _ => false,
+            });
         if !still_expected {
             return;
         }
@@ -172,14 +232,23 @@ impl OverlayManager {
             DemMosaicGeocellOutcome::Failed(err) => DemMosaicGeocellComplete::Failed(err),
         };
 
-        let completed = self.stack.get_mut(layer_id).and_then(|layer| {
-            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
-                return None;
-            };
-            mosaic
-                .as_static_grid_mut()?
-                .complete_geocell_open(coord, open_seq, complete)
-        });
+        let completed = self
+            .stack
+            .get_mut(layer_id)
+            .and_then(|layer| match layer.kind_mut() {
+                LayerKind::DynamicMosaic(mosaic) => mosaic
+                    .as_static_grid_mut()?
+                    .complete_geocell_open(coord, open_seq, complete),
+                LayerKind::BandMath(bm) => {
+                    let dm = bm
+                        .bands
+                        .iter_mut()
+                        .filter_map(|b| b.as_dem_mosaic_mut())
+                        .find(|dm| dm.has_loading_seq(coord, open_seq))?;
+                    dm.complete_geocell_open(coord, open_seq, complete)
+                }
+                _ => None,
+            });
         let Some(completed) = completed else {
             return;
         };

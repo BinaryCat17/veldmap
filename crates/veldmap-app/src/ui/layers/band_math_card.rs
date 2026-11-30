@@ -1,11 +1,12 @@
 //! Band Math / RGB Composite layer-card controls (colormap, reflectance stretch,
-//! gamma, and `SCL` cloud/shadow mask class toggles).
+//! gamma, formula/unit notices, and data-driven [`QaMaskSchema`] mask toggles).
 
 use eframe::egui;
+use veldmap_core::domain::QaMaskSchema;
 
-use crate::colormap::{DEFAULT_SCL_MASK_BITS, SENTINEL2_SCL_NAMES};
 use crate::format;
 use crate::layers::{BandMathEdit, BandMathSummary, LayerId, OverlayEdit};
+use crate::ui::WARN_TEXT_COLOR;
 use crate::ui::widgets::track_response_drag_commit;
 
 use super::LayerUiAction;
@@ -13,26 +14,17 @@ use super::style_controls::{
     MinMaxEvent, show_colormap_picker, show_min_max_drag, show_min_max_drag_labeled,
 };
 
-/// Quick-toggle ESA Sentinel-2 `SCL` classes `(class_id, compact_label)`.
-const QUICK_SCL_CLASSES: [(u8, &str); 6] = [
-    (0, "0 NoData"),
-    (1, "1 Defective"),
-    (3, "3 Shadow"),
-    (8, "8 Cloud Med"),
-    (9, "9 Cloud High"),
-    (10, "10 Cirrus"),
-];
-/// Remaining non-quick ESA Sentinel-2 `SCL` classes shown under "Other SCL Classes".
-const OTHER_SCL_CLASSES: [u8; 6] = [2, 4, 5, 6, 7, 11];
-
-fn toggle_scl_checkbox(
+fn toggle_mask_bit(
     ui: &mut egui::Ui,
-    cls: u8,
+    bit_index: u8,
     label: &str,
     hover: Option<String>,
     bits: &mut u32,
 ) -> bool {
-    let bit = 1u32 << cls;
+    if bit_index >= 32 {
+        return false;
+    }
+    let bit = 1u32 << bit_index;
     let mut checked = (*bits & bit) != 0;
     let resp = ui.checkbox(&mut checked, egui::RichText::new(label).small());
     let resp = if let Some(tip) = hover {
@@ -52,7 +44,7 @@ fn toggle_scl_checkbox(
     }
 }
 
-/// Render live Band Math styling, stretch, and `SCL` mask controls inside a
+/// Render live Band Math styling, stretch, and QA mask controls inside a
 /// raster layer card.
 pub(super) fn show_band_math_controls(
     ui: &mut egui::Ui,
@@ -210,77 +202,110 @@ fn show_rgb_stretch_controls(
     });
 }
 
-fn show_scl_mask_controls(
+fn show_qa_mask_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     bm: &BandMathSummary,
     actions: &mut Vec<LayerUiAction>,
     wrap_edit: &mut impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
+    let default_bits = bm.qa_schema.default_masked_bits();
+    let header_title = format!("{} Mask", bm.qa_schema.name());
     ui.separator();
     ui.horizontal(|ui| {
-        let mut enabled = bm.scl_mask_enabled;
+        let mut enabled = bm.qa_mask_enabled;
         if ui
             .checkbox(
                 &mut enabled,
-                egui::RichText::new("SCL Cloud/Shadow Mask")
-                    .small()
-                    .strong(),
+                egui::RichText::new(&header_title).small().strong(),
             )
             .changed()
         {
             actions.push(LayerUiAction::edit_raster(
                 layer_id,
-                wrap_edit(BandMathEdit::SetSclEnabled(enabled)),
+                wrap_edit(BandMathEdit::SetQaMaskEnabled(enabled)),
             ));
         }
-        if enabled
-            && bm.scl_mask_bits != DEFAULT_SCL_MASK_BITS
-            && ui.small_button("Default").clicked()
-        {
+        if enabled && bm.qa_mask_bits != default_bits && ui.small_button("Default").clicked() {
             actions.push(LayerUiAction::edit_raster(
                 layer_id,
-                wrap_edit(BandMathEdit::SetSclMaskBits(DEFAULT_SCL_MASK_BITS)),
+                wrap_edit(BandMathEdit::SetQaMaskBits(default_bits)),
             ));
         }
     });
-    if bm.scl_mask_enabled {
-        let mut bits = bm.scl_mask_bits;
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            for (cls, short) in QUICK_SCL_CLASSES {
-                changed |= toggle_scl_checkbox(
-                    ui,
-                    cls,
-                    short,
-                    Some(format!("SCL {cls}: {}", SENTINEL2_SCL_NAMES[cls as usize])),
-                    &mut bits,
-                );
+    if !bm.qa_mask_enabled {
+        return;
+    }
+
+    let mut bits = bm.qa_mask_bits;
+    let mut changed = false;
+    let (entries, other_heading): (Vec<(u8, String, String, bool)>, &str) = match &bm.qa_schema {
+        QaMaskSchema::ClassIndexMask { classes, .. } => (
+            classes
+                .iter()
+                .map(|c| {
+                    (
+                        c.value,
+                        format!("{} {}", c.value, c.label),
+                        format!("Class {}: {}", c.value, c.label),
+                        c.quick_toggle,
+                    )
+                })
+                .collect(),
+            "Other Classes",
+        ),
+        QaMaskSchema::BitfieldMask { bits: defs, .. } => (
+            defs.iter()
+                .map(|b| {
+                    (
+                        b.bit,
+                        format!("b{} {}", b.bit, b.label),
+                        format!(
+                            "Bit {} (mask 0x{:04X}): {}",
+                            b.bit,
+                            1u32.checked_shl(u32::from(b.bit)).unwrap_or(0),
+                            b.label
+                        ),
+                        b.quick_toggle,
+                    )
+                })
+                .collect(),
+            "Other Flags",
+        ),
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        for (idx, short, tip, quick) in &entries {
+            if *quick {
+                changed |= toggle_mask_bit(ui, *idx, short, Some(tip.clone()), &mut bits);
             }
-        });
-        egui::CollapsingHeader::new(egui::RichText::new("Other SCL Classes").small())
-            .id_salt(("bm_scl_other", layer_id))
+        }
+    });
+    let has_other = entries.iter().any(|(_, _, _, quick)| !*quick);
+    if has_other {
+        egui::CollapsingHeader::new(egui::RichText::new(other_heading).small())
+            .id_salt(("bm_qa_other", layer_id))
             .default_open(false)
             .show(ui, |ui| {
-                for cls in OTHER_SCL_CLASSES {
-                    let name = SENTINEL2_SCL_NAMES[cls as usize];
-                    changed |=
-                        toggle_scl_checkbox(ui, cls, &format!("{cls}: {name}"), None, &mut bits);
+                for (idx, short, tip, quick) in &entries {
+                    if !*quick {
+                        changed |= toggle_mask_bit(ui, *idx, short, Some(tip.clone()), &mut bits);
+                    }
                 }
             });
-        if changed {
-            actions.push(LayerUiAction::edit_raster(
-                layer_id,
-                wrap_edit(BandMathEdit::SetSclMaskBits(bits)),
-            ));
-        }
+    }
+    if changed {
+        actions.push(LayerUiAction::edit_raster(
+            layer_id,
+            wrap_edit(BandMathEdit::SetQaMaskBits(bits)),
+        ));
     }
 }
 
 /// Render Band Math input summaries, optional single-epoch colormap/stretch
 /// controls (`show_style_controls = false` suppresses redundant single-epoch
-/// ramps when a Timeline layer is in `ScalarDiff` mode), and `SCL` mask toggles,
-/// wrapping every emitted [`BandMathEdit`] via `wrap_edit`.
+/// ramps when a Timeline layer is in `ScalarDiff` mode), and data-driven QA
+/// mask toggles, wrapping every emitted [`BandMathEdit`] via `wrap_edit`.
 pub(super) fn show_band_math_controls_with_options(
     ui: &mut egui::Ui,
     layer_id: LayerId,
@@ -289,6 +314,9 @@ pub(super) fn show_band_math_controls_with_options(
     actions: &mut Vec<LayerUiAction>,
     mut wrap_edit: impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
+    if bm.is_scalar && !bm.formula_display.is_empty() {
+        ui.weak(egui::RichText::new(&bm.formula_display).small().monospace());
+    }
     for input in &bm.inputs {
         let gsd = input
             .source_pixel_size_m
@@ -296,11 +324,14 @@ pub(super) fn show_band_math_controls_with_options(
             .unwrap_or_default();
         ui.weak(egui::RichText::new(format!("{}: {}{gsd}", input.slot_name, input.label)).small());
     }
-    if let Some(scl_label) = &bm.scl_label {
-        ui.weak(egui::RichText::new(format!("Mask: {scl_label}")).small());
+    if let Some(qa_label) = &bm.qa_label {
+        ui.weak(egui::RichText::new(format!("Mask: {qa_label}")).small());
+    }
+    if let Some(warn) = &bm.unit_warning {
+        ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(warn).small());
     }
 
-    if show_style_controls && bm.formula.is_scalar() {
+    if show_style_controls && bm.is_scalar {
         show_colormap_picker(
             ui,
             ("bm_colormap", layer_id),
@@ -339,7 +370,7 @@ pub(super) fn show_band_math_controls_with_options(
         show_rgb_stretch_controls(ui, layer_id, bm, actions, &mut wrap_edit);
     }
 
-    if bm.has_scl {
-        show_scl_mask_controls(ui, layer_id, bm, actions, &mut wrap_edit);
+    if bm.has_qa {
+        show_qa_mask_controls(ui, layer_id, bm, actions, &mut wrap_edit);
     }
 }

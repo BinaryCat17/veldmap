@@ -52,32 +52,115 @@ fn build_item_view_generates_seven_stac_recipes_badges_and_scl_detection() {
         view.meta_line.as_deref(),
         Some("2024-08-01 · 2.5% cloud · 32TMS")
     );
-    let presets: Vec<BandMathPreset> = view.recipes.iter().map(|r| r.preset).collect();
-    assert_eq!(
-        presets,
-        vec![
-            BandMathPreset::TrueColor,
-            BandMathPreset::Ndvi,
-            BandMathPreset::Ndwi,
-            BandMathPreset::Nbr,
-            BandMathPreset::Ndsi,
-            BandMathPreset::FalseColorNir,
-            BandMathPreset::Swir,
-        ]
-    );
+    let recipe_ids: Vec<&str> = view.recipes.iter().map(|r| r.recipe_id.as_str()).collect();
+    for expected in [
+        "true_color",
+        "ndvi",
+        "ndmi",
+        "evi",
+        "savi",
+        "msavi",
+        "ndwi",
+        "nbr",
+        "ndsi",
+        "false_color_nir",
+        "swir",
+    ] {
+        assert!(
+            recipe_ids.contains(&expected),
+            "expected recipe '{expected}' in {recipe_ids:?}"
+        );
+    }
     let ndvi = view
         .recipes
         .iter()
-        .find(|r| r.preset == BandMathPreset::Ndvi)
+        .find(|r| r.recipe_id == "ndvi")
         .expect("ndvi recipe");
     assert!(ndvi.button_label.contains("SCL"));
     assert_eq!(ndvi.bands.len(), 2);
-    assert!(ndvi.scl.is_some());
+    assert!(ndvi.qa.is_some());
+    assert_eq!(
+        ndvi.qa_schema.as_ref().map(|s| s.id()),
+        Some("sentinel2_scl")
+    );
     assert!(
         view.cog_assets
             .iter()
             .find(|a| a.key == "scl")
             .is_some_and(|a| a.is_scl)
+    );
+}
+
+#[test]
+fn build_item_view_resolves_landsat_c2_recipes_with_qa_pixel_bitfield_schema() {
+    let item = StacItem {
+        id: "LC09_L2SP_195028_20240801_02_T1".to_owned(),
+        collection: Some("landsat-c2-l2".to_owned()),
+        self_href: None,
+        datetime: Some("2024-08-01T10:15:00Z".to_owned()),
+        cloud_cover: Some(4.0),
+        platform: Some("landsat-9".to_owned()),
+        processing_level: Some("L2SP".to_owned()),
+        bbox: Some([7.5, 45.8, 9.2, 47.1]),
+        geometry: None,
+        mgrs_tile: None,
+        assets: vec![
+            cog_asset("blue", &["blue"], &["data"]),
+            cog_asset("green", &["green"], &["data"]),
+            cog_asset("red", &["red"], &["data"]),
+            cog_asset("B05", &["nir08"], &["data"]),
+            cog_asset("swir16", &["swir16"], &["data"]),
+            cog_asset("swir22", &["swir22"], &["data"]),
+            cog_asset("qa_pixel", &[], &["cloud"]),
+        ],
+    };
+    let view = build_item_view(&item);
+    let ndvi = view
+        .recipes
+        .iter()
+        .find(|r| r.recipe_id == "ndvi")
+        .expect("landsat ndvi");
+    assert!(ndvi.button_label.contains("QA_PIXEL"));
+    assert!(ndvi.qa.is_some());
+    assert_eq!(
+        ndvi.qa_schema.as_ref().map(|s| s.id()),
+        Some("landsat_qa_pixel")
+    );
+    assert!(view.recipes.iter().any(|r| r.recipe_id == "evi"));
+    // Landsat B05 (NIR) must NEVER cross-contaminate into Sentinel-2 B05 (rededge1) to fabricate NDRE!
+    assert!(
+        !view.recipes.iter().any(|r| r.recipe_id == "ndre"),
+        "Landsat C2 L2 has no rededge1 band and must not surface NDRE: {:?}",
+        view.recipes
+            .iter()
+            .map(|r| &r.recipe_id)
+            .collect::<Vec<_>>()
+    );
+
+    // Sentinel-1 platform fallback must resolve the built-in `sentinel-1-rtc` profile and SAR VV/VH ratio.
+    let s1_item = StacItem {
+        id: "S1A_IW_GRDH_20250715".to_owned(),
+        collection: None,
+        datetime: Some("2025-07-15T05:00:00Z".to_owned()),
+        cloud_cover: None,
+        platform: Some("sentinel-1a".to_owned()),
+        processing_level: None,
+        self_href: None,
+        bbox: Some([10.0, 45.0, 11.0, 46.0]),
+        geometry: None,
+        mgrs_tile: None,
+        assets: vec![
+            cog_asset("vv", &["vv"], &["data"]),
+            cog_asset("vh", &["vh"], &["data"]),
+        ],
+    };
+    let s1_view = build_item_view(&s1_item);
+    assert!(
+        s1_view
+            .recipes
+            .iter()
+            .any(|r| r.recipe_id == "sar_vv_vh_db"),
+        "Sentinel-1 platform fallback must resolve sar_vv_vh_db recipe"
     );
 }
 
@@ -104,10 +187,10 @@ fn builtin_samples_and_recipes_use_https_cog_urls() {
                 s2_prefixes.insert(prefix.to_owned());
             }
         }
-        if let Some(scl) = &r.scl {
-            assert!(scl.href.as_str().starts_with("https://"));
-            assert!(scl.href.as_str().ends_with(".tif"));
-            if let Some((prefix, _)) = scl.href.as_str().rsplit_once('/')
+        if let Some(qa) = &r.qa {
+            assert!(qa.href.as_str().starts_with("https://"));
+            assert!(qa.href.as_str().ends_with(".tif"));
+            if let Some((prefix, _)) = qa.href.as_str().rsplit_once('/')
                 && prefix.contains("sentinel-s2-l2a-cogs")
             {
                 s2_prefixes.insert(prefix.to_owned());

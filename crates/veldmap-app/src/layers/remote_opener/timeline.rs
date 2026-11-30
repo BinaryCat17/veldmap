@@ -82,11 +82,11 @@ impl RemoteOpenTracker {
                 )?;
                 Ok(())
             }
-            TimelineEpochSourceSpec::BandMath { bands, scl } => {
+            TimelineEpochSourceSpec::BandMath { bands, qa } => {
                 if bands.is_empty() {
                     return Err("timeline BandMath epoch has no bands".to_owned());
                 }
-                let validated = validate_band_set_inputs(runtime, bands, scl)?;
+                let validated = validate_band_set_inputs(runtime, bands, qa)?;
                 self.spawn_band_set_open(
                     runtime,
                     BandSetOpenSpec {
@@ -96,9 +96,7 @@ impl RemoteOpenTracker {
                         cancel,
                     },
                     move |res| {
-                        send_epoch(
-                            res.map(|(bands, scl)| OpenedSceneData::BandMath { bands, scl }),
-                        );
+                        send_epoch(super::unpack_band_set_scene_data(res, "Timeline epochs"));
                     },
                 );
                 Ok(())

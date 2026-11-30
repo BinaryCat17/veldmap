@@ -1,5 +1,5 @@
 //! Lazy shared viewport-sized `R32Float` + `R8Uint` + `Rgba8UnormSrgb` scratch
-//! target pool ([`ScratchTargetPool`]) for screen-space Band Math, `SCL`
+//! target pool ([`ScratchTargetPool`]) for screen-space Band Math, `QA`
 //! masking, and dual-epoch `TemporalDiff` / `TemporalCrossFade` passes.
 //!
 //! Scratch targets strictly use `RENDER_ATTACHMENT | TEXTURE_BINDING` (never
@@ -10,26 +10,21 @@
 
 use wgpu::util::DeviceExt;
 
-use super::pipelines::BandMathPipelines;
+use super::pipelines::ScratchPipelines;
 use super::uniforms::ScratchClearUniform;
 
 /// Quiet-NaN bit pattern (`0x7FC0_0000u`) passed via runtime uniform to
 /// `scratch_nan_fill.wgsl` (avoiding WGSL compile-time NaN const-eval).
 pub(super) const QUIET_NAN_BITS: u32 = 0x7FC0_0000;
 
-/// Uncovered sentinel written via `LoadOp::Clear(255.0)` into the `R8Uint`
-/// `SCL` scratch target so pixels outside the mask footprint are never falsely
-/// masked by `SCL` class `0`.
-pub(super) const MASK_UNCOVERED_SENTINEL: u8 = 255;
-
 /// Viewport scratch target requirements aggregated across active analytical
 /// layers (Band Math, dual-epoch scalar diff, dual-epoch RGB cross-fade, and
-/// Slice 5B DEM relief scratch targets).
+/// DEM/Display mosaic scratch targets).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScratchDemand {
     /// Maximum concurrent `R32Float` band targets required (`0..=4`).
     pub(crate) float_bands: usize,
-    /// Whether an `R8Uint` `SCL` mask target is required.
+    /// Whether a boolean `R8Uint` QA mask target is required.
     pub(crate) needs_u8_mask: bool,
     /// Maximum concurrent `Rgba8UnormSrgb` scratch targets required (`0..=2`).
     pub(crate) rgba_targets: usize,
@@ -42,6 +37,72 @@ impl ScratchDemand {
         needs_u8_mask: false,
         rgba_targets: 0,
     };
+
+    /// Single `Rgba8UnormSrgb` scratch target (`DisplayMosaic`, `DemMosaic`).
+    pub(crate) const SINGLE_RGBA: Self = Self {
+        float_bands: 0,
+        needs_u8_mask: false,
+        rgba_targets: 1,
+    };
+
+    /// Dual `Rgba8UnormSrgb` scratch targets (`DirectDisplay` cross-fade).
+    pub(crate) const DUAL_RGBA: Self = Self {
+        float_bands: 0,
+        needs_u8_mask: false,
+        rgba_targets: 2,
+    };
+
+    /// Single-epoch Band Math scratch demand (`1..=4` `R32Float`, optional
+    /// boolean `R8Uint` mask, `1` `Rgba8UnormSrgb` when multi-scene).
+    pub(crate) const fn band_math(
+        required_bands: usize,
+        needs_u8_mask: bool,
+        multi_scene: bool,
+    ) -> Self {
+        let fb = if required_bands > 4 {
+            4
+        } else {
+            required_bands
+        };
+        Self {
+            float_bands: fb,
+            needs_u8_mask,
+            rgba_targets: if multi_scene { 1 } else { 0 },
+        }
+    }
+
+    /// Dual-epoch scalar diff scratch demand (`1..=3` input bands + `1`
+    /// Epoch A reduction slot = `<= 4` `R32Float`, optional boolean `R8Uint`
+    /// mask, `1` `Rgba8UnormSrgb` when Epoch B is multi-scene).
+    pub(crate) const fn temporal_diff(
+        input_bands: usize,
+        needs_u8_mask: bool,
+        multi_scene_b: bool,
+    ) -> Self {
+        let clamped = if input_bands < 1 {
+            1
+        } else if input_bands > 3 {
+            3
+        } else {
+            input_bands
+        };
+        Self {
+            float_bands: clamped + 1,
+            needs_u8_mask,
+            rgba_targets: if multi_scene_b { 1 } else { 0 },
+        }
+    }
+
+    /// Dual-epoch 3-band `BandMathRgb` cross-fade scratch demand (always bakes
+    /// Epoch A → `rgba_views[0]` and Epoch B → `rgba_views[1]` and presents via
+    /// `scratch_present.wgsl`).
+    pub(crate) const fn band_math_rgb_cross_fade(needs_u8_mask: bool) -> Self {
+        Self {
+            float_bands: 3,
+            needs_u8_mask,
+            rgba_targets: 2,
+        }
+    }
 
     /// Whether zero scratch targets of any kind are requested.
     pub(crate) const fn is_empty(self) -> bool {
@@ -91,8 +152,8 @@ struct AllocatedScratch {
     float_views: Vec<wgpu::TextureView>,
     mask_view: Option<wgpu::TextureView>,
     rgba_views: Vec<wgpu::TextureView>,
-    composite_bind_group: wgpu::BindGroup,
-    rgba_bind_group: wgpu::BindGroup,
+    composite_bind_group: Option<wgpu::BindGroup>,
+    rgba_bind_group: Option<wgpu::BindGroup>,
     /// Non-overlapping read-only reduce bind groups for `N = 1, 2, 3` input
     /// bands (`index = N - 1`): binds ONLY `float_views[0..N]` + `mask` (never
     /// `float_views[N]`, which is the render attachment).
@@ -111,15 +172,14 @@ impl AllocatedScratch {
 }
 
 /// Lazily allocated shared viewport scratch targets (`0..=4` `R32Float`,
-/// optional `R8Uint` mask, `0..=2` `Rgba8UnormSrgb`) plus immutable 1×1 dummy
-/// textures and the runtime quiet-NaN clear uniform buffer.
+/// optional boolean `R8Uint` QA mask, `0..=2` `Rgba8UnormSrgb`) plus immutable
+/// 1×1 dummy textures and the runtime quiet-NaN clear uniform buffer.
 pub(super) struct ScratchTargetPool {
     _nan_clear_buffer: wgpu::Buffer,
     nan_clear_bind_group: wgpu::BindGroup,
     dummy_float_view: wgpu::TextureView,
     dummy_mask_view: wgpu::TextureView,
     dummy_rgba_view: wgpu::TextureView,
-    dummy_rgba_bind_group: wgpu::BindGroup,
     allocated: Option<AllocatedScratch>,
 }
 
@@ -203,7 +263,7 @@ impl ScratchTargetPool {
     pub(super) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        pipelines: &BandMathPipelines,
+        pipelines: &ScratchPipelines,
     ) -> Self {
         let clear_u = ScratchClearUniform {
             nan_bits: QUIET_NAN_BITS,
@@ -232,12 +292,13 @@ impl ScratchTargetPool {
             wgpu::TextureFormat::R32Float,
             &QUIET_NAN_BITS.to_ne_bytes(),
         );
+        // Boolean QA mask scratch: `0u` = clear / uncovered.
         let dummy_mask_view = create_dummy_1x1_view(
             device,
             queue,
             "scratch 1x1 dummy R8Uint",
             wgpu::TextureFormat::R8Uint,
-            &[MASK_UNCOVERED_SENTINEL],
+            &[0u8],
         );
         let dummy_rgba_view = create_dummy_1x1_view(
             device,
@@ -246,12 +307,6 @@ impl ScratchTargetPool {
             wgpu::TextureFormat::Rgba8UnormSrgb,
             &[0, 0, 0, 0],
         );
-        let dummy_rgba_bind_group = create_texture_views_bind_group(
-            device,
-            "scratch dummy rgba bind group (@group(3))",
-            &pipelines.rgba_scratch_layout,
-            &[&dummy_rgba_view, &dummy_rgba_view],
-        );
 
         Self {
             _nan_clear_buffer: nan_clear_buffer,
@@ -259,7 +314,6 @@ impl ScratchTargetPool {
             dummy_float_view,
             dummy_mask_view,
             dummy_rgba_view,
-            dummy_rgba_bind_group,
             allocated: None,
         }
     }
@@ -269,7 +323,7 @@ impl ScratchTargetPool {
     pub(super) fn ensure(
         &mut self,
         device: &wgpu::Device,
-        pipelines: &BandMathPipelines,
+        pipelines: &ScratchPipelines,
         width: u32,
         height: u32,
         demand: ScratchDemand,
@@ -303,7 +357,7 @@ impl ScratchTargetPool {
     fn build_allocated_scratch(
         &self,
         device: &wgpu::Device,
-        pipelines: &BandMathPipelines,
+        pipelines: &ScratchPipelines,
         width: u32,
         height: u32,
         demand: ScratchDemand,
@@ -332,7 +386,7 @@ impl ScratchTargetPool {
         let mask_view = needs_mask.then(|| {
             create_scratch_view(
                 device,
-                "band-math scratch R8Uint SCL mask",
+                "band-math scratch R8Uint QA mask",
                 size,
                 wgpu::TextureFormat::R8Uint,
             )
@@ -350,28 +404,32 @@ impl ScratchTargetPool {
             float_views.get(idx).unwrap_or(&self.dummy_float_view)
         };
         let mask_binding = mask_view.as_ref().unwrap_or(&self.dummy_mask_view);
-        let composite_bind_group = create_texture_views_bind_group(
-            device,
-            "band-math composite scratch textures bind group",
-            &pipelines.composite_scratch_layout,
-            &[
-                view_for(0),
-                view_for(1),
-                view_for(2),
-                view_for(3),
-                mask_binding,
-            ],
-        );
+        let composite_bind_group = (float_bands > 0 || needs_mask).then(|| {
+            create_texture_views_bind_group(
+                device,
+                "band-math composite scratch textures bind group",
+                &pipelines.composite_scratch_layout,
+                &[
+                    view_for(0),
+                    view_for(1),
+                    view_for(2),
+                    view_for(3),
+                    mask_binding,
+                ],
+            )
+        });
 
         let rgba_for = |idx: usize| -> &wgpu::TextureView {
             rgba_views.get(idx).unwrap_or(&self.dummy_rgba_view)
         };
-        let rgba_bind_group = create_texture_views_bind_group(
-            device,
-            "scratch rgba bind group (@group(3))",
-            &pipelines.rgba_scratch_layout,
-            &[rgba_for(0), rgba_for(1)],
-        );
+        let rgba_bind_group = (rgba_targets > 0).then(|| {
+            create_texture_views_bind_group(
+                device,
+                "scratch present rgba bind group (@group(0))",
+                &pipelines.rgba_scratch_layout,
+                &[rgba_for(0), rgba_for(1)],
+            )
+        });
 
         // Build non-overlapping reduce bind groups for `N = 1, 2, 3` whenever
         // `float_bands >= N + 1`: bind ONLY `float_views[0..N]` + `mask`, NEVER
@@ -445,15 +503,15 @@ impl ScratchTargetPool {
     }
 
     pub(super) fn composite_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.allocated.as_ref().map(|a| &a.composite_bind_group)
+        self.allocated
+            .as_ref()
+            .and_then(|a| a.composite_bind_group.as_ref())
     }
 
     pub(super) fn rgba_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.allocated.as_ref().map(|a| &a.rgba_bind_group)
-    }
-
-    pub(super) fn dummy_rgba_bind_group(&self) -> &wgpu::BindGroup {
-        &self.dummy_rgba_bind_group
+        self.allocated
+            .as_ref()
+            .and_then(|a| a.rgba_bind_group.as_ref())
     }
 
     /// Return the non-overlapping read-only reduce bind group for `input_bands`

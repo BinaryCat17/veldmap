@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use veldmap_core::expr::DiffSign;
 use veldmap_core::geo::{Frame, FrameExportGeoref};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
@@ -71,6 +72,7 @@ pub(crate) struct CatalogMosaicEvalTarget {
     /// Ready scenes for Epoch A (when comparing), ordered topmost-first.
     pub(crate) scenes_a: Vec<CatalogMosaicEvalScene>,
     pub(crate) is_scalar_diff: bool,
+    pub(crate) diff_sign: DiffSign,
     pub(crate) epoch_a_label: Option<String>,
     pub(crate) epoch_b_label: String,
     pub(crate) formula_label: String,
@@ -147,13 +149,14 @@ pub(crate) enum GeoTiffExportKind {
     /// Single scientific band or scalar Band Math recipe (including Timeline
     /// active single epoch).
     Single(Box<ScalarEvalSpec>),
-    /// Dual-epoch temporal difference `Δ = B − A` rendered onto **Epoch B's**
-    /// canonical `Frame` and pixel grid, resampling Epoch A via `Frame`
-    /// (same-CRS affine or cross-CRS `geodetic -> fraction_at`) and applying
-    /// independent `SCL` masks on both epochs.
+    /// Dual-epoch temporal difference (`B - A` or `A - B` per `diff_sign`)
+    /// rendered onto **Epoch B's** canonical finest-GSD `Frame` and pixel grid,
+    /// resampling Epoch A via `Frame` (same-CRS affine or cross-CRS `geodetic ->
+    /// fraction_at`) and applying independent QA masks on both epochs.
     TemporalDiff {
         epoch_a: Box<ScalarEvalSpec>,
         epoch_b: Box<ScalarEvalSpec>,
+        diff_sign: DiffSign,
         label_a: String,
         label_b: String,
     },
@@ -209,19 +212,27 @@ impl GeoTiffExportKind {
             Self::Single(spec) => spec.formula_or_band_label(),
             Self::TemporalDiff {
                 epoch_b,
+                diff_sign,
                 label_a,
                 label_b,
                 ..
-            } => format!(
-                "{} delta ({label_b} - {label_a})",
-                epoch_b.formula_or_band_label()
-            ),
+            } => {
+                let pair = match diff_sign {
+                    DiffSign::PostMinusPre => format!("{label_b} - {label_a}"),
+                    DiffSign::PreMinusPost => format!("{label_a} - {label_b}"),
+                };
+                format!("{} delta ({pair})", epoch_b.formula_or_band_label())
+            }
             Self::DemMosaic(dm) => dm.preset.default_title().to_owned(),
             Self::CatalogMosaic(cm) => {
                 if cm.is_scalar_diff
                     && let Some(la) = &cm.epoch_a_label
                 {
-                    format!("{} delta ({} - {la})", cm.formula_label, cm.epoch_b_label)
+                    let pair = match cm.diff_sign {
+                        DiffSign::PostMinusPre => format!("{} - {la}", cm.epoch_b_label),
+                        DiffSign::PreMinusPost => format!("{la} - {}", cm.epoch_b_label),
+                    };
+                    format!("{} delta ({pair})", cm.formula_label)
                 } else {
                     format!("{} ({})", cm.formula_label, cm.epoch_b_label)
                 }
@@ -266,7 +277,7 @@ fn snapshot_dem_mosaic_open_geocells(
                 asset,
                 BandKey::Index(0),
                 PixelFormat::R32Float,
-                false,
+                None,
                 None,
             );
             (coord, input)
@@ -274,13 +285,22 @@ fn snapshot_dem_mosaic_open_geocells(
         .collect()
 }
 
+pub(in crate::layers) fn snapshot_dem_mosaic_target(dm: &DemMosaicLayerData) -> DemMosaicTarget {
+    DemMosaicTarget {
+        preset: dm.preset(),
+        base_url: dm.base_url().to_owned(),
+        open_geocells: snapshot_dem_mosaic_open_geocells(dm),
+        negative_ocean: dm.negative_ocean_snapshot(),
+    }
+}
+
 fn snapshot_catalog_mosaic_target(
     cm: &CatalogTemporalMosaic,
 ) -> Result<CatalogMosaicEvalTarget, String> {
     let style = cm.band_math_style();
-    if !cm.lens().is_analytical() || !style.formula().is_scalar() {
+    if !cm.lens().is_analytical() || !style.is_scalar() {
         return Err(format!(
-            "'{}' is an RGB / visual view; switch to a scalar analytical lens (NDVI, NDWI, NBR, or NDSI) for quantitative statistics and Float32 GeoTIFF export",
+            "'{}' is an RGB / visual view; switch to a scalar analytical lens (NDVI, NDRE, NDMI, EVI, SAVI, NBR, or NDSI) for quantitative statistics and Float32 GeoTIFF export",
             cm.lens().label()
         ));
     }
@@ -293,8 +313,8 @@ fn snapshot_catalog_mosaic_target(
         // Reverse back-to-front painter's order so index 0 is topmost/last-drawn.
         for (_, slot) in iter.rev() {
             let spec = match &slot.content {
-                SceneContent::BandSet { bands, scl } => {
-                    ScalarEvalSpec::from_band_set(bands, scl.as_deref(), style, &[], None)?
+                SceneContent::BandSet { bands, qa } => {
+                    ScalarEvalSpec::from_band_set(bands, qa.as_deref(), style, &[], None)?
                 }
                 SceneContent::Single(asset) => ScalarEvalSpec::from_single_asset(asset, None)?,
             };
@@ -335,6 +355,7 @@ fn snapshot_catalog_mosaic_target(
         scenes_b,
         scenes_a,
         is_scalar_diff,
+        diff_sign: style.diff_sign(),
         epoch_a_label,
         epoch_b_label,
         formula_label: style.recipe_label().to_owned(),
@@ -362,12 +383,7 @@ fn snapshot_layer_target<K>(
         LayerKind::BandMath(bm) => (mappers.single)(ScalarEvalSpec::from_band_math(bm, &[], None)?),
         LayerKind::Timeline(tl) => (mappers.timeline)(tl)?,
         LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-            DynamicSceneMosaic::StaticGrid(dm) => (mappers.dem)(DemMosaicTarget {
-                preset: dm.preset(),
-                base_url: dm.base_url().to_owned(),
-                open_geocells: snapshot_dem_mosaic_open_geocells(dm),
-                negative_ocean: dm.negative_ocean_snapshot(),
-            }),
+            DynamicSceneMosaic::StaticGrid(dm) => (mappers.dem)(snapshot_dem_mosaic_target(dm)),
             DynamicSceneMosaic::CatalogTemporal(cm) => {
                 (mappers.catalog)(snapshot_catalog_mosaic_target(cm)?)
             }
@@ -411,12 +427,12 @@ fn snapshot_timeline_for_geotiff_export(
     tl: &TimelineLayerData,
 ) -> Result<GeoTiffExportKind, String> {
     if let Some(style) = tl.band_math_style()
-        && !style.formula().is_scalar()
+        && !style.is_scalar()
     {
         return Err(format!(
             "Timeline '{}' uses RGB composite '{}'; Float32 GeoTIFF export requires a scalar formula or scientific band",
             style.recipe_label(),
-            style.formula().short_label()
+            style.formula_display()
         ));
     }
     let active_idx = tl.active_idx();
@@ -451,9 +467,11 @@ fn snapshot_timeline_for_geotiff_export(
                 tl.band_math_style(),
                 ref_ep.source(),
             )?;
+            let diff_sign = active_spec.diff_sign();
             Ok(GeoTiffExportKind::TemporalDiff {
                 epoch_a: Box::new(ref_spec),
                 epoch_b: Box::new(active_spec),
+                diff_sign,
                 label_a: ref_ep.date_label().to_owned(),
                 label_b: active_ep.date_label().to_owned(),
             })
@@ -490,12 +508,12 @@ pub(in crate::layers) fn snapshot_layer_for_analytics(
 
 fn snapshot_timeline_for_analytics(tl: &TimelineLayerData) -> Result<AnalyticsTargetKind, String> {
     if let Some(style) = tl.band_math_style()
-        && !style.formula().is_scalar()
+        && !style.is_scalar()
     {
         return Err(format!(
-            "Timeline '{}' uses RGB composite '{}'; select a scalar timeline (e.g. NDVI/NDWI/NBR/NDSI or single-band scientific) for quantitative analytics",
+            "Timeline '{}' uses RGB composite '{}'; select a scalar timeline (e.g. NDVI/NDRE/NDMI/EVI/NBR/NDSI or single-band scientific) for quantitative analytics",
             style.recipe_label(),
-            style.formula().short_label()
+            style.formula_display()
         ));
     }
     let filtered = tl.filtered_indices();

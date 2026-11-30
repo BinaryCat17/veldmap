@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 
+use veldmap_core::domain::builtin_product_recipes_ref;
 use veldmap_net::StacItem;
 
 use crate::layers::{
-    BandMathPreset, RemoteCogSourceSpec, StacCogAuthMode, TimelineEpochSourceSpec,
-    TimelineEpochSpec, TimelineOpenRequest,
+    RemoteCogSourceSpec, StacCogAuthMode, TimelineEpochSourceSpec, TimelineEpochSpec,
+    TimelineOpenRequest,
 };
 use crate::storage::settings::StacSettings;
 
@@ -17,17 +18,17 @@ use super::requests::to_remote_band_spec;
 use super::{StacItemView, StacRecipeView, short_iso_date};
 
 /// Asset/recipe mode available when constructing a STAC multi-temporal timeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum StacTimelineMode {
     VisualCog,
-    Recipe(BandMathPreset),
+    Recipe { recipe_id: String, label: String },
 }
 
 impl StacTimelineMode {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(&self) -> &str {
         match self {
             Self::VisualCog => "Visual / Preferred COG",
-            Self::Recipe(preset) => preset.short_label(),
+            Self::Recipe { label, .. } => label.as_str(),
         }
     }
 }
@@ -103,6 +104,7 @@ pub(super) fn build_timeline_groups(
         *keys.entry(group_key_for_item(item)).or_insert(0) += 1;
     }
 
+    let recipes = builtin_product_recipes_ref();
     let mut groups = Vec::new();
     for (group_key, raw_count) in keys {
         if raw_count < 2 {
@@ -120,21 +122,16 @@ pub(super) fn build_timeline_groups(
         if visual_count >= 2 {
             available_modes.push(StacTimelineMode::VisualCog);
         }
-        for preset in [
-            BandMathPreset::Ndvi,
-            BandMathPreset::Nbr,
-            BandMathPreset::Ndwi,
-            BandMathPreset::Ndsi,
-            BandMathPreset::TrueColor,
-            BandMathPreset::FalseColorNir,
-            BandMathPreset::Swir,
-        ] {
+        for recipe in recipes {
             let recipe_count = filtered
                 .iter()
-                .filter(|(_, v)| v.recipes.iter().any(|r| r.preset == preset))
+                .filter(|(_, v)| v.recipes.iter().any(|r| r.recipe_id == recipe.id))
                 .count();
             if recipe_count >= 2 {
-                available_modes.push(StacTimelineMode::Recipe(preset));
+                available_modes.push(StacTimelineMode::Recipe {
+                    recipe_id: recipe.id.clone(),
+                    label: recipe.short_label.clone(),
+                });
             }
         }
         if available_modes.is_empty() {
@@ -166,8 +163,8 @@ pub(super) fn build_timeline_groups(
     groups
 }
 
-fn find_recipe(view: &StacItemView, preset: BandMathPreset) -> Option<&StacRecipeView> {
-    view.recipes.iter().find(|r| r.preset == preset)
+fn find_recipe<'a>(view: &'a StacItemView, recipe_id: &str) -> Option<&'a StacRecipeView> {
+    view.recipes.iter().find(|r| r.recipe_id == recipe_id)
 }
 
 /// Construct a [`TimelineOpenRequest`] from currently loaded STAC search
@@ -184,10 +181,11 @@ pub(super) fn build_stac_timeline_request(
 ) -> Result<TimelineOpenRequest, String> {
     let filtered = filter_group_items(items, views, group_key);
     let mut epochs = Vec::new();
+    let mut qa_schema = None;
     for (item, view) in filtered {
         let date_label = short_date_for_item(item);
         let sort_key = sort_key_for_item(item);
-        let source = match mode {
+        let source = match &mode {
             StacTimelineMode::VisualCog => {
                 let Some(asset) = &view.preferred_cog else {
                     continue;
@@ -212,20 +210,23 @@ pub(super) fn build_stac_timeline_request(
                     is_scl: asset.is_scl,
                 }
             }
-            StacTimelineMode::Recipe(preset) => {
-                let Some(recipe) = find_recipe(view, preset) else {
+            StacTimelineMode::Recipe { recipe_id, .. } => {
+                let Some(recipe) = find_recipe(view, recipe_id) else {
                     continue;
                 };
+                if qa_schema.is_none() {
+                    qa_schema = recipe.qa_schema.clone();
+                }
                 let bands = recipe
                     .bands
                     .iter()
                     .map(|b| to_remote_band_spec(b, auth_mode, stac_settings, &resolve_auth))
                     .collect();
-                let scl = recipe
-                    .scl
+                let qa = recipe
+                    .qa
                     .as_ref()
                     .map(|s| to_remote_band_spec(s, auth_mode, stac_settings, &resolve_auth));
-                TimelineEpochSourceSpec::BandMath { bands, scl }
+                TimelineEpochSourceSpec::BandMath { bands, qa }
             }
         };
         epochs.push(TimelineEpochSpec {
@@ -244,13 +245,14 @@ pub(super) fn build_stac_timeline_request(
         ));
     }
 
-    let recipe_preset = match mode {
-        StacTimelineMode::VisualCog => None,
-        StacTimelineMode::Recipe(p) => Some(p),
-    };
     let title = format!("{} · {} Timeline", group_key, mode.label());
+    let recipe_id = match mode {
+        StacTimelineMode::VisualCog => None,
+        StacTimelineMode::Recipe { recipe_id, .. } => Some(recipe_id),
+    };
     let mut req = TimelineOpenRequest::new_default(title, epochs);
-    req.recipe_preset = recipe_preset;
+    req.recipe_id = recipe_id;
+    req.qa_schema = qa_schema;
     Ok(req)
 }
 
@@ -311,17 +313,17 @@ mod tests {
                 .available_modes
                 .contains(&StacTimelineMode::VisualCog)
         );
-        assert!(
-            groups[0]
-                .available_modes
-                .contains(&StacTimelineMode::Recipe(BandMathPreset::Ndvi))
-        );
+        let ndvi_mode = StacTimelineMode::Recipe {
+            recipe_id: "ndvi".to_owned(),
+            label: "NDVI".to_owned(),
+        };
+        assert!(groups[0].available_modes.contains(&ndvi_mode));
 
         let req = build_stac_timeline_request(
             &items,
             &views,
             "32TMS",
-            StacTimelineMode::Recipe(BandMathPreset::Ndvi),
+            ndvi_mode,
             StacCogAuthMode::None,
             &StacSettings::default(),
             |u, _| (u.to_owned(), Vec::new()),
@@ -330,5 +332,6 @@ mod tests {
         assert_eq!(req.epochs.len(), 2);
         assert_eq!(req.epochs[0].date_label, "2024-05-10");
         assert_eq!(req.epochs[1].date_label, "2024-08-20");
+        assert_eq!(req.recipe_id.as_deref(), Some("ndvi"));
     }
 }

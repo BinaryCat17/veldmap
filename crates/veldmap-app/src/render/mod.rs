@@ -6,7 +6,7 @@
 //! rendering in exact painter's order: direct display / scientific (`R32Float`)
 //! / categorical (`R8Uint`/`R16Uint`) / analytical terrain relief (`R32Float`
 //! 56 B contravariant-tangent) raster warp meshes, multi-asset
-//! screen-space `BandMath` + `SCL` masking, dual-epoch `TemporalDiff`
+//! screen-space `BandMath` + `QA` masking, dual-epoch `TemporalDiff`
 //! (`band_math_reduce.wgsl`) and `TemporalCrossFade` (backed by the lazy shared
 //! `R32Float` + `R8Uint` + `Rgba8UnormSrgb` `ScratchTargetPool` with co-grid
 //! MRT & clamped scissor bounds), split-screen swipe curtain scissor clipping
@@ -35,8 +35,6 @@ mod vector_pack;
 mod viewport;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use crate::band_math::BandMathFormula;
-#[cfg(any(test, feature = "test-support"))]
 pub use crate::colormap::{CategoricalPaletteId, ColormapId};
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::terrain::{ReliefBlendMode, ReliefMode};
@@ -49,12 +47,13 @@ pub(crate) use scratch::{ScratchDemand, estimate_viewport_target_vram_bytes};
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot::DrawTile;
 pub use snapshot::{
-    DrawBandEpoch, DrawBandMathLayer, DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawDisplayEpoch,
-    DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
-    DrawOverlayTrack, DrawScratchBand, DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer,
-    DrawTemporalCrossFadeSource, DrawTemporalDiffLayer, DrawTemporalEpochSwipeLayer, DrawVectorId,
-    DrawVectorLayer, OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, SnapshotBuildParams,
-    TileCarrierPolicy, WarpPatchSet,
+    DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawDemMosaicGeocell, DrawDemMosaicLayer,
+    DrawDisplayEpoch, DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
+    DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScratchBand, DrawScratchBandPiece,
+    DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
+    DrawTemporalDiffLayer, DrawTemporalEpochSwipeLayer, DrawVectorId, DrawVectorLayer,
+    OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams, SnapshotBuildParams, TileCarrierPolicy,
+    WarpPatchSet,
 };
 pub use swipe::{SwipeRenderState, snap_split_x};
 pub(crate) use swipe::{SwipeSide, swipe_excluded_side_at_divider};
@@ -156,8 +155,6 @@ pub const BAND_MATH_SCRATCH_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/r32f_common.wgsl"),
     "\n",
-    include_str!("../shaders/scratch_single_common.wgsl"),
-    "\n",
     include_str!("../shaders/band_math_scratch.wgsl"),
     "\n",
     include_str!("../shaders/warp_vertex_common.wgsl"),
@@ -174,13 +171,11 @@ pub const BAND_MATH_SCRATCH_MRT_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/warp_vertex_common.wgsl"),
 );
-/// Embedded WGSL source for nearest-neighbor `R8Uint` `SCL` mask scratch rasterization.
+/// Embedded WGSL source for nearest-neighbor boolean `R8Uint` QA mask scratch rasterization.
 pub const BAND_MATH_MASK_WGSL: &str = concat!(
     include_str!("../shaders/camera_common.wgsl"),
     "\n",
     include_str!("../shaders/uint_common.wgsl"),
-    "\n",
-    include_str!("../shaders/scratch_single_common.wgsl"),
     "\n",
     include_str!("../shaders/band_math_mask.wgsl"),
     "\n",
@@ -196,7 +191,7 @@ pub const BAND_MATH_REDUCE_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/band_math_reduce.wgsl"),
 );
-/// Embedded WGSL source for fullscreen screen-space Band Math + `SCL` mask + colormap compositing.
+/// Embedded WGSL source for fullscreen screen-space Band Math (`BandExpr` / RGB) compositing.
 pub const BAND_MATH_COMPOSITE_WGSL: &str = concat!(
     include_str!("../shaders/fullscreen_pos_vs.wgsl"),
     "\n",
@@ -208,6 +203,13 @@ pub const BAND_MATH_COMPOSITE_WGSL: &str = concat!(
     "\n",
     include_str!("../shaders/band_math_composite.wgsl"),
 );
+/// Embedded WGSL source for fullscreen `Rgba8UnormSrgb` scratch presentation
+/// (`Rgba0Passthrough`, `Rgba0Multiply`, `RgbaCrossFade`).
+pub const SCRATCH_PRESENT_WGSL: &str = concat!(
+    include_str!("../shaders/fullscreen_pos_vs.wgsl"),
+    "\n",
+    include_str!("../shaders/scratch_present.wgsl"),
+);
 /// Embedded WGSL source for depth-less post-body draped vector geometry.
 pub const VECTOR_WGSL: &str = concat!(
     include_str!("../shaders/camera_common.wgsl"),
@@ -216,6 +218,26 @@ pub const VECTOR_WGSL: &str = concat!(
 );
 /// Embedded WGSL source for 1:1 nearest-neighbor offscreen compositing.
 pub const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
+
+/// Canonical registry of all WGSL shaders for automatic `naga` SPV/HLSL/MSL
+/// codegen, uniform layout parity, and `downlevel_defaults()` validation.
+#[cfg(any(test, feature = "test-support"))]
+pub const ALL_SHADERS: &[(&str, &str)] = &[
+    ("globe.wgsl", GLOBE_WGSL),
+    ("overlay.wgsl", OVERLAY_WGSL),
+    ("overlay_scientific.wgsl", OVERLAY_SCIENTIFIC_WGSL),
+    ("overlay_categorical.wgsl", OVERLAY_CATEGORICAL_WGSL),
+    ("overlay_relief.wgsl", OVERLAY_RELIEF_WGSL),
+    ("vector.wgsl", VECTOR_WGSL),
+    ("composite.wgsl", COMPOSITE_WGSL),
+    ("scratch_nan_fill.wgsl", SCRATCH_NAN_FILL_WGSL),
+    ("band_math_scratch.wgsl", BAND_MATH_SCRATCH_WGSL),
+    ("band_math_scratch_mrt.wgsl", BAND_MATH_SCRATCH_MRT_WGSL),
+    ("band_math_mask.wgsl", BAND_MATH_MASK_WGSL),
+    ("band_math_reduce.wgsl", BAND_MATH_REDUCE_WGSL),
+    ("band_math_composite.wgsl", BAND_MATH_COMPOSITE_WGSL),
+    ("scratch_present.wgsl", SCRATCH_PRESENT_WGSL),
+];
 
 /// Deep-space clear color in exact linear RGB (`#0B1320` in sRGB).
 const CLEAR_COLOR_LINEAR: wgpu::Color = wgpu::Color {

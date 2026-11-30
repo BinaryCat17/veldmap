@@ -77,7 +77,7 @@ pub(crate) enum CursorReadoutValue {
         physical: f64,
     },
     Categorical {
-        class_id: u16,
+        class_id: u32,
         class_name: Option<&'static str>,
     },
     BandMath(BandMathReadout),

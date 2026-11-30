@@ -748,14 +748,17 @@ impl BandWindowReader {
     }
 
     #[inline]
-    pub(crate) fn sample_scl_class(
+    pub(crate) fn sample_qa_value(
         &mut self,
         px: u32,
         py: u32,
-        nodata_class_lt_32: Option<u16>,
-    ) -> Option<u16> {
+        maskable_nodata: Option<u32>,
+    ) -> Option<u32> {
         let chunk = self.find_chunk(px, py)?;
-        chunk.sample_u16_raw(px, py).or(nodata_class_lt_32)
+        chunk
+            .sample_u16_raw(px, py)
+            .map(u32::from)
+            .or(maskable_nodata)
     }
 }
 
@@ -1039,9 +1042,10 @@ mod tests {
             spec: stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
             nodata_override: NodataOverride::Source,
             prefetcher: None,
-            nodata_class_lt_32: None,
+            qa_maskable_nodata: None,
             units: None,
             vertical_to_metres: 1.0,
+            value_scale: 1.0,
             refresh_remote: None,
         };
         let decode_ctx = eval_ctx.decode_context(&shutdown);

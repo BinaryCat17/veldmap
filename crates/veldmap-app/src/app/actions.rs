@@ -335,17 +335,21 @@ impl VeldmapApp {
                 }
                 StacUiAction::OpenRecipe {
                     title,
-                    preset,
+                    recipe_id,
+                    qa_schema,
                     auth_mode,
                     bands,
-                    scl,
+                    qa,
                 } => {
                     let req = self.scene.stac().build_recipe_request(
-                        title,
-                        preset,
-                        auth_mode,
-                        bands,
-                        scl,
+                        crate::stac::StacRecipeStreamSpec {
+                            title,
+                            recipe_id,
+                            qa_schema,
+                            auth_mode,
+                            bands,
+                            qa,
+                        },
                         &self.storage.settings().stac,
                     );
                     if let Err(err) = self.scene.begin_open_remote_band_math(req) {
@@ -402,6 +406,7 @@ impl VeldmapApp {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
                             self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.persist_session_snapshot(false, &[]);
                             self.set_status_notice(
                                 "Added Sentinel-2 L2A Live Mosaic. Zoom in to stream 10 m scenes."
                                     .to_owned(),
@@ -672,11 +677,15 @@ impl VeldmapApp {
                     }
                 }
                 ClockBarAction::SetMode(mode) => {
-                    needs_repaint |= self.scene.set_scene_clock_mode(mode);
+                    if self.scene.set_scene_clock_mode(mode) {
+                        self.persist_session_snapshot(false, &[]);
+                        needs_repaint = true;
+                    }
                 }
                 ClockBarAction::ToggleCompare => {
+                    let mut changed = false;
                     if self.scene.scene_clock().comparison().is_some() {
-                        needs_repaint |= self.scene.clear_scene_clock_comparison();
+                        changed |= self.scene.clear_scene_clock_comparison();
                         if let Some(swipe_id) = self.swipe.intra_layer_id() {
                             let is_catalog_mosaic =
                                 self.scene.overlays().layer_summaries_arc().iter().any(|s| {
@@ -688,13 +697,17 @@ impl VeldmapApp {
                                 });
                             if is_catalog_mosaic {
                                 self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                                needs_repaint = true;
+                                changed = true;
                             }
                         }
                     } else {
                         let date_b = self.scene.scene_clock().active_date();
                         let date_a = date_b.add_days(-30);
-                        needs_repaint |= self.scene.pin_scene_clock_comparison(date_a, date_b);
+                        changed |= self.scene.pin_scene_clock_comparison(date_a, date_b);
+                    }
+                    if changed {
+                        self.persist_session_snapshot(false, &[]);
+                        needs_repaint = true;
                     }
                 }
                 ClockBarAction::SetAutoStreamPaused(paused) => {
@@ -707,6 +720,7 @@ impl VeldmapApp {
                                 } else {
                                     "Live streaming resumed.".to_owned()
                                 });
+                                self.persist_session_snapshot(false, &[]);
                                 needs_repaint = true;
                             }
                         }

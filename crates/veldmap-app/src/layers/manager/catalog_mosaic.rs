@@ -18,7 +18,7 @@ use super::super::remote_opener::{
 };
 use super::super::scene_content::SceneContent;
 use super::super::stack::OverlayLayer;
-use super::{OverlayManager, OverlayMutation, alloc_seq};
+use super::{BandMathEdit, OverlayManager, OverlayMutation, alloc_seq};
 
 impl OverlayManager {
     /// Attach or replace the active [`CatalogProvider`] consumed by
@@ -103,19 +103,39 @@ impl OverlayManager {
         id: LayerId,
         edit: CatalogMosaicEdit,
     ) -> OverlayMutation {
-        let (changed, disabled_scl) = self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
+        let is_topology_edit = matches!(
+            edit,
+            CatalogMosaicEdit::SetLens(_)
+                | CatalogMosaicEdit::SetCompareMode(_)
+                | CatalogMosaicEdit::BandMath(BandMathEdit::SetQaMaskEnabled(_))
+        );
+        let clears_inspect = matches!(
+            edit,
+            CatalogMosaicEdit::SetLens(_)
+                | CatalogMosaicEdit::SetMaxCloudCover(_)
+                | CatalogMosaicEdit::SetCompareMode(_)
+                | CatalogMosaicEdit::BandMath(
+                    BandMathEdit::SetQaMaskEnabled(_) | BandMathEdit::SetQaMaskBits(_)
+                )
+        );
+        let (changed, disabled_qa) = self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
             layer.apply_catalog_mosaic_edit(edit)
         });
-        for sk in disabled_scl {
+        for sk in disabled_qa {
             self.cancel_stream_if_unused(sk);
         }
+        let topology_changed = changed && is_topology_edit;
         if changed {
+            if clears_inspect {
+                self.click_inspect.clear();
+            }
             self.bump_overlay_rev();
             self.sync_catalog_mosaic(id, true);
             self.runtime.request_reschedule();
         }
         OverlayMutation {
             changed,
+            topology_changed,
             ..OverlayMutation::default()
         }
     }
@@ -341,12 +361,12 @@ impl OverlayManager {
                 });
                 Ok(SceneContent::Single(Box::new(asset)))
             }
-            Ok(OpenedSceneData::BandMath { bands, scl }) => {
+            Ok(OpenedSceneData::BandMath { bands, qa }) => {
                 let ctx_label = format!("mosaic {layer_id:?} scene {}", slot_key.item_id);
-                match self.build_band_math_assets(bands, scl, &ctx_label) {
-                    Ok((band_assets, scl_asset)) => Ok(SceneContent::BandSet {
+                match self.build_band_math_assets(bands, qa, &ctx_label) {
+                    Ok((band_assets, qa_asset)) => Ok(SceneContent::BandSet {
                         bands: band_assets,
-                        scl: scl_asset.map(Box::new),
+                        qa: qa_asset.map(Box::new),
                     }),
                     Err(err) => Err(OpenSlotError::Failed(err)),
                 }
@@ -427,7 +447,7 @@ impl OverlayManager {
                 },
                 source,
                 frame,
-                band_index: 0,
+                band: veldmap_core::tile::BandKey::Index(0),
             }
         };
         let bands: Vec<OpenedBandAsset> =
@@ -438,14 +458,14 @@ impl OverlayManager {
             .expect("build test band_math assets");
         let content = SceneContent::BandSet {
             bands: band_assets,
-            scl: scl_asset.map(Box::new),
+            qa: scl_asset.map(Box::new),
         };
         let layer = self.stack.get_mut(layer_id).expect("catalog mosaic layer");
         let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
             panic!("expected DynamicMosaic");
         };
         let cm = mosaic.as_catalog_mut().expect("CatalogTemporal");
-        let stream_kind = CatalogStreamKind::BandMath(cm.lens().physical_preset());
+        let stream_kind = CatalogStreamKind::BandMath(cm.lens().physical_recipe_id().to_owned());
         let key = CatalogSceneSlotKey {
             item_id: provenance.scene_id.clone(),
             stream_kind,

@@ -1,9 +1,12 @@
 //! Authenticated, refresh-capable open request builders (`RemoteCogRequest`,
 //! `RemoteBandMathRequest`, `TimelineOpenRequest`) for [`StacSession`].
 
+use veldmap_core::domain::QaMaskSchema;
+use veldmap_core::tile::BandKey;
+
 use crate::layers::{
-    BandMathAssetOpenSpec, BandMathPreset, RemoteBandMathRequest, RemoteCogRequest,
-    RemoteCogSourceSpec, StacCogAuthMode, TimelineOpenRequest,
+    BandMathAssetOpenSpec, RemoteBandMathRequest, RemoteCogRequest, RemoteCogSourceSpec,
+    StacCogAuthMode, TimelineOpenRequest,
 };
 use crate::storage::settings::StacSettings;
 
@@ -41,7 +44,7 @@ pub(super) fn to_remote_band_spec(
             asset_key: asset.asset_key.clone(),
             refresh_policy,
         },
-        band_index: 0,
+        band: BandKey::Index(0),
     }
 }
 
@@ -108,32 +111,43 @@ impl StacSession {
             restore_id: None,
         }
     }
+}
 
+/// Parameters for opening a 1-click STAC Scene Recipe or built-in sample recipe.
+pub(crate) struct StacRecipeStreamSpec {
+    pub(crate) title: String,
+    pub(crate) recipe_id: String,
+    pub(crate) qa_schema: Option<QaMaskSchema>,
+    pub(crate) auth_mode: StacCogAuthMode,
+    pub(crate) bands: Vec<StacRecipeAssetView>,
+    pub(crate) qa: Option<StacRecipeAssetView>,
+}
+
+impl StacSession {
     /// Build an authenticated, refresh-capable [`RemoteBandMathRequest`] for a
     /// 1-click STAC Scene Recipe or built-in sample recipe.
     pub(crate) fn build_recipe_request(
         &self,
-        title: String,
-        preset: BandMathPreset,
-        auth_mode: StacCogAuthMode,
-        bands: Vec<StacRecipeAssetView>,
-        scl: Option<StacRecipeAssetView>,
+        spec: StacRecipeStreamSpec,
         stac_settings: &StacSettings,
     ) -> RemoteBandMathRequest {
-        let persisted_auth = self.effective_persisted_auth_mode(auth_mode);
+        let persisted_auth = self.effective_persisted_auth_mode(spec.auth_mode);
         let resolve = |url: &str, m: StacCogAuthMode| self.resolve_cog_auth(url, m, stac_settings);
-        let resolved_bands = bands
+        let resolved_bands = spec
+            .bands
             .iter()
             .map(|b| to_remote_band_spec(b, persisted_auth, stac_settings, &resolve))
             .collect();
-        let resolved_scl = scl
+        let resolved_qa = spec
+            .qa
             .as_ref()
-            .map(|s| to_remote_band_spec(s, persisted_auth, stac_settings, &resolve));
+            .map(|q| to_remote_band_spec(q, persisted_auth, stac_settings, &resolve));
         RemoteBandMathRequest {
-            title,
-            preset,
+            title: spec.title,
+            recipe_id: Some(spec.recipe_id),
+            qa_schema: spec.qa_schema,
             bands: resolved_bands,
-            scl: resolved_scl,
+            qa: resolved_qa,
             visible: true,
             opacity: 1.0,
             style: None,

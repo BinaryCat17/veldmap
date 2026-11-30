@@ -167,6 +167,27 @@ impl DemMosaicLayerData {
             .filter_map(|(&c, content)| content.single_asset().map(|a| (c, a)))
     }
 
+    pub(in crate::layers) fn visible_open_assets(&self) -> Vec<&RasterAsset> {
+        if self.too_coarse {
+            return Vec::new();
+        }
+        self.visible_geocells
+            .iter()
+            .filter_map(|c| self.open_asset(*c))
+            .collect()
+    }
+
+    pub(in crate::layers) fn all_open_assets_mut(&mut self) -> Vec<&mut RasterAsset> {
+        self.slots
+            .ready_iter_mut()
+            .filter_map(|(_, content)| content.single_asset_mut())
+            .collect()
+    }
+
+    pub(in crate::layers) fn clear_wanted(&mut self) {
+        self.clear_all_wanted();
+    }
+
     pub(in crate::layers) fn visible_geocells(&self) -> &[GeocellCoord] {
         &self.visible_geocells
     }

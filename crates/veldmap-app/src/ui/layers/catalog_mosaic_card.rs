@@ -1,13 +1,17 @@
 //! Live catalog-backed temporal mosaic (`CatalogMosaic`) controls inside the
-//! Layer List panel: zoom/streaming status, lens selector, cloud-cover slider,
-//! dual-epoch comparison controls (sharing [`super::timeline_compare`] widgets),
-//! and Band Math / `SCL` cloud-mask styling.
+//! Layer List panel: zoom/streaming status, data-driven lens selector,
+//! cloud-cover slider, dual-epoch comparison controls (sharing
+//! [`super::timeline_compare`] widgets), and Band Math / QA mask styling.
+
+use std::sync::OnceLock;
 
 use eframe::egui;
+use veldmap_core::domain::{builtin_product_recipes_ref, find_sensor_profile};
+use veldmap_core::expr::DiffSign;
 
 use crate::layers::{
-    BandMathPreset, CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, LayerSummary,
-    LayerSummaryKind, OverlayEdit,
+    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, LayerSummary, LayerSummaryKind,
+    OverlayEdit,
 };
 use crate::ui::widgets::track_response_drag_commit;
 use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
@@ -18,17 +22,26 @@ use super::timeline_compare::{
     DiffRampControls, show_cross_fade_slider, show_diff_colormap_and_stretch,
 };
 
-const CATALOG_MOSAIC_LENSES: [CatalogMosaicLens; 6] = [
-    CatalogMosaicLens::TrueColor,
-    CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
-    CatalogMosaicLens::Analytical(BandMathPreset::Ndwi),
-    CatalogMosaicLens::Analytical(BandMathPreset::Nbr),
-    CatalogMosaicLens::Analytical(BandMathPreset::Ndsi),
-    CatalogMosaicLens::Analytical(BandMathPreset::FalseColorNir),
-];
+fn sentinel2_mosaic_lenses() -> &'static [CatalogMosaicLens] {
+    static LENSES: OnceLock<Vec<CatalogMosaicLens>> = OnceLock::new();
+    LENSES.get_or_init(|| {
+        let mut lenses = vec![CatalogMosaicLens::TrueColor];
+        let s2 = find_sensor_profile("sentinel-2-l2a");
+        for recipe in builtin_product_recipes_ref() {
+            if recipe.id == "true_color" {
+                continue;
+            }
+            let supported = s2.as_ref().is_none_or(|p| p.supports_recipe(recipe));
+            if supported {
+                lenses.push(CatalogMosaicLens::analytical(recipe.id.clone()));
+            }
+        }
+        lenses
+    })
+}
 
 /// Render live `CatalogMosaic` streaming status, lens, cloud-cover, dual-epoch
-/// comparison, and Band Math / `SCL` controls inside a raster layer card.
+/// comparison, and Band Math / QA controls inside a raster layer card.
 pub(super) fn show_catalog_mosaic_controls(
     ui: &mut egui::Ui,
     layer: &LayerSummary,
@@ -89,16 +102,17 @@ pub(super) fn show_catalog_mosaic_controls(
 
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Lens").small());
-        for lens in CATALOG_MOSAIC_LENSES {
-            let active = cm.lens == lens;
+        for lens in sentinel2_mosaic_lenses() {
+            let active = cm.lens == *lens;
+            let label = lens.label();
             if ui
-                .selectable_label(active, egui::RichText::new(lens.label()).small())
+                .selectable_label(active, egui::RichText::new(label).small())
                 .clicked()
                 && !active
             {
                 actions.push(LayerUiAction::edit_raster(
                     id,
-                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(lens)),
+                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(lens.clone())),
                 ));
             }
         }
@@ -125,14 +139,18 @@ pub(super) fn show_catalog_mosaic_controls(
     let is_scalar_diff =
         cm.has_clock_comparison && matches!(cm.compare, CatalogMosaicCompareMode::ScalarDiff);
     if cm.has_clock_comparison {
-        let is_scalar_lens = cm.lens.is_analytical() && cm.band_math.formula.is_scalar();
+        let is_scalar_lens = cm.lens.is_analytical() && cm.band_math.is_scalar;
+        let diff_label = match cm.band_math.diff_sign {
+            DiffSign::PostMinusPre => "Diff (B−A)",
+            DiffSign::PreMinusPost => "Diff (A−B)",
+        };
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Compare").small());
             let modes: &[(&str, CatalogMosaicCompareMode)] = if is_scalar_lens {
                 &[
                     ("Single", CatalogMosaicCompareMode::Single),
                     ("Swipe A↔B", CatalogMosaicCompareMode::EpochSwipe),
-                    ("Diff (B−A)", CatalogMosaicCompareMode::ScalarDiff),
+                    (diff_label, CatalogMosaicCompareMode::ScalarDiff),
                 ]
             } else {
                 &[
@@ -188,7 +206,7 @@ pub(super) fn show_catalog_mosaic_controls(
         }
     }
 
-    if cm.lens.is_analytical() || cm.band_math.scl_mask_enabled {
+    if cm.lens.is_analytical() || cm.band_math.qa_mask_enabled {
         show_band_math_controls_with_options(
             ui,
             id,

@@ -89,11 +89,11 @@ impl TimelineLayerData {
                 }
                 match (ref_c, active) {
                     (
-                        SceneContent::BandSet { scl: scl_a, .. },
-                        SceneContent::BandSet { scl: scl_b, .. },
+                        SceneContent::BandSet { qa: qa_a, .. },
+                        SceneContent::BandSet { qa: qa_b, .. },
                     ) => Some(ReadyComparePair::ScalarDiffBandSet {
-                        scl_a: scl_a.as_deref(),
-                        scl_b: scl_b.as_deref(),
+                        qa_a: qa_a.as_deref(),
+                        qa_b: qa_b.as_deref(),
                     }),
                     (SceneContent::Single(_), SceneContent::Single(_)) => {
                         Some(ReadyComparePair::ScalarDiffSingle)
@@ -107,11 +107,11 @@ impl TimelineLayerData {
                 }
                 match (ref_c, active) {
                     (
-                        SceneContent::BandSet { scl: scl_a, .. },
-                        SceneContent::BandSet { scl: scl_b, .. },
+                        SceneContent::BandSet { qa: qa_a, .. },
+                        SceneContent::BandSet { qa: qa_b, .. },
                     ) => Some(ReadyComparePair::CrossFadeBandSet {
-                        scl_a: scl_a.as_deref(),
-                        scl_b: scl_b.as_deref(),
+                        qa_a: qa_a.as_deref(),
+                        qa_b: qa_b.as_deref(),
                     }),
                     (SceneContent::Single(_), SceneContent::Single(_)) => {
                         Some(ReadyComparePair::CrossFadeSingle)
@@ -138,31 +138,23 @@ impl TimelineLayerData {
         };
         let bm_style = self.band_math_style.as_ref();
         match self.ready_compare_pair() {
-            Some(ReadyComparePair::ScalarDiffBandSet { scl_a, scl_b }) => {
-                let n = bm_style
-                    .map_or(2, |s| s.formula().required_bands())
-                    .clamp(1, 3);
-                ScratchDemand {
-                    float_bands: (n + 1).min(4),
-                    needs_u8_mask: self.scl_mask_enabled() && (scl_a.is_some() || scl_b.is_some()),
-                    rgba_targets: 0,
-                }
+            Some(ReadyComparePair::ScalarDiffBandSet { qa_a, qa_b }) => {
+                let n = bm_style.map_or(2, BandMathStyle::required_bands);
+                ScratchDemand::temporal_diff(
+                    n,
+                    self.qa_mask_enabled() && (qa_a.is_some() || qa_b.is_some()),
+                    false,
+                )
             }
-            Some(ReadyComparePair::ScalarDiffSingle) => ScratchDemand {
-                float_bands: 2,
-                needs_u8_mask: false,
-                rgba_targets: 0,
-            },
-            Some(ReadyComparePair::CrossFadeBandSet { scl_a, scl_b }) => ScratchDemand {
-                float_bands: 3,
-                needs_u8_mask: self.scl_mask_enabled() && (scl_a.is_some() || scl_b.is_some()),
-                rgba_targets: 1,
-            },
-            Some(ReadyComparePair::CrossFadeSingle) => ScratchDemand {
-                float_bands: 0,
-                needs_u8_mask: false,
-                rgba_targets: 2,
-            },
+            Some(ReadyComparePair::ScalarDiffSingle) => {
+                ScratchDemand::temporal_diff(1, false, false)
+            }
+            Some(ReadyComparePair::CrossFadeBandSet { qa_a, qa_b }) => {
+                ScratchDemand::band_math_rgb_cross_fade(
+                    self.qa_mask_enabled() && (qa_a.is_some() || qa_b.is_some()),
+                )
+            }
+            Some(ReadyComparePair::CrossFadeSingle) => ScratchDemand::DUAL_RGBA,
             None => {
                 let active_req = active.scratch_requirements(bm_style);
                 if matches!(self.compare, TimelineCompareMode::EpochSwipe { .. })
@@ -177,8 +169,8 @@ impl TimelineLayerData {
     }
 
     /// Apply a shared `BandMathStyle` edit owned once on the timeline layer,
-    /// clearing wanted `SCL` streams across ready epochs if cloud masking was
-    /// toggled off. Returns `(changed, disabled_scl_streams)`.
+    /// clearing wanted QA streams across ready epochs if cloud masking was
+    /// toggled off. Returns `(changed, disabled_qa_streams)`.
     pub(in crate::layers) fn apply_band_math_style_edit(
         &mut self,
         edit: impl FnOnce(&mut BandMathStyle) -> bool,
@@ -186,20 +178,20 @@ impl TimelineLayerData {
         let Some(style) = self.band_math_style.as_mut() else {
             return (false, Vec::new());
         };
-        let was_enabled = style.scl_mask_enabled();
+        let was_enabled = style.qa_mask_enabled();
         if !edit(style) {
             return (false, Vec::new());
         }
-        let now_enabled = style.scl_mask_enabled();
-        let mut disabled_scl = Vec::new();
+        let now_enabled = style.qa_mask_enabled();
+        let mut disabled_qa = Vec::new();
         if was_enabled && !now_enabled {
             for content in self.slots.ready_values_mut() {
-                if let Some(sk) = content.disable_scl_wanted() {
-                    disabled_scl.push(sk);
+                if let Some(sk) = content.disable_qa_wanted() {
+                    disabled_qa.push(sk);
                 }
             }
         }
-        (true, disabled_scl)
+        (true, disabled_qa)
     }
 
     pub(super) fn supports_scalar_diff(&self) -> bool {
@@ -208,16 +200,14 @@ impl TimelineLayerData {
         }
         self.band_math_style
             .as_ref()
-            .is_some_and(|s| s.formula().is_scalar())
+            .is_some_and(BandMathStyle::is_diffable)
     }
 
     pub(super) fn supports_cross_fade(&self) -> bool {
         if let Some(content) = self.any_ready_content() {
             return content.supports_cross_fade(self.band_math_style.as_ref());
         }
-        self.band_math_style
-            .as_ref()
-            .is_none_or(|s| !s.formula().is_scalar())
+        self.band_math_style.as_ref().is_none_or(|s| !s.is_scalar())
     }
 
     fn pick_default_ref_idx(&self) -> usize {

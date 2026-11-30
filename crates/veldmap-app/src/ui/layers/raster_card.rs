@@ -226,7 +226,7 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
                     let stream_label = match cm.active_stream_kind {
                         Some(crate::layers::CatalogStreamKind::Visual) => "Visual TCI (1 COG)",
                         Some(crate::layers::CatalogStreamKind::BandMath(_)) => {
-                            "Physical BandSet + SCL"
+                            "Physical BandSet + QA"
                         }
                         None => "Deferred to basemap (coarse zoom)",
                     };
@@ -289,7 +289,7 @@ fn show_layer_actions(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Vec
         }
         if ui
             .small_button("GeoTIFF…")
-            .on_hover_text("Export Float32 GeoTIFF (preserving CRS, Band Math, SCL/NoData masks)")
+            .on_hover_text("Export Float32 GeoTIFF (preserving CRS, Band Math, QA/NoData masks)")
             .clicked()
         {
             actions.push(LayerUiAction::OpenExportGeoTiff(layer.id));

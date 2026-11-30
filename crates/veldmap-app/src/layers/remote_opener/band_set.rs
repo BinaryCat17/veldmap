@@ -6,29 +6,31 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use veldmap_core::sync::CancelToken;
+use veldmap_core::tile::BandKey;
 use veldmap_net::NetContext;
 use veldmap_raster::ExternalBandMeta;
 
 use super::super::asset::RemoteAssetMeta;
+use super::super::dem_mosaic::DemMosaicPreset;
 use super::super::runtime::OverlayRuntime;
 use super::super::{BandMathAssetOpenSpec, CrsOverride, RemoteCogSourceSpec};
-use super::OpenedBandAsset;
 use super::single::{OpenSlotError, RemoteAssetMetaInput, build_remote_asset_meta};
+use super::{OpenedBandAsset, OpenedBandOperand};
 
 pub(super) type BandSetOutcome =
-    Result<(Vec<OpenedBandAsset>, Option<OpenedBandAsset>), OpenSlotError>;
+    Result<(Vec<OpenedBandOperand>, Option<OpenedBandAsset>), OpenSlotError>;
 
 /// Shared synchronization barrier joining N concurrent required band opens +
-/// optional `SCL` open and invoking `on_finish` exactly once.
+/// optional QA mask open and invoking `on_finish` exactly once.
 pub(super) struct BandSetCollector<F>
 where
     F: FnOnce(BandSetOutcome) + Send + 'static,
 {
     context_label: String,
     remaining_required: usize,
-    waiting_scl: bool,
-    bands: Vec<Option<OpenedBandAsset>>,
-    scl: Option<OpenedBandAsset>,
+    waiting_qa: bool,
+    bands: Vec<Option<OpenedBandOperand>>,
+    qa: Option<OpenedBandAsset>,
     settled: bool,
     cancel: CancelToken,
     on_finish: Option<F>,
@@ -41,16 +43,16 @@ where
     pub(super) fn new(
         context_label: String,
         required_count: usize,
-        has_scl: bool,
+        has_qa: bool,
         cancel: CancelToken,
         on_finish: F,
     ) -> Self {
         Self {
             context_label,
             remaining_required: required_count,
-            waiting_scl: has_scl,
+            waiting_qa: has_qa,
             bands: (0..required_count).map(|_| None).collect(),
-            scl: None,
+            qa: None,
             settled: false,
             cancel,
             on_finish: Some(on_finish),
@@ -64,59 +66,62 @@ where
         }
     }
 
-    pub(super) fn on_slot_done(
+    pub(super) fn on_band_done(
         &mut self,
-        slot: Option<usize>,
-        res: Result<OpenedBandAsset, OpenSlotError>,
+        slot: usize,
+        res: Result<OpenedBandOperand, OpenSlotError>,
     ) {
         if self.settled {
             return;
         }
-        match slot {
-            Some(idx) => match res {
-                Ok(asset) => {
-                    if let Some(entry) = self.bands.get_mut(idx) {
-                        *entry = Some(asset);
-                    }
-                    self.remaining_required = self.remaining_required.saturating_sub(1);
-                    self.maybe_finish();
+        match res {
+            Ok(operand) => {
+                if let Some(entry) = self.bands.get_mut(slot) {
+                    *entry = Some(operand);
                 }
-                Err(err) => {
-                    self.cancel.cancel();
-                    self.emit(Err(err));
-                }
-            },
-            None => {
-                self.waiting_scl = false;
-                match res {
-                    Ok(asset) => self.scl = Some(asset),
-                    Err(err @ (OpenSlotError::Busy | OpenSlotError::Offline)) => {
-                        // Never silently strip cloud masking on transient queue
-                        // saturation or Offline abort: defer the whole band set.
-                        self.cancel.cancel();
-                        self.emit(Err(err));
-                        return;
-                    }
-                    Err(OpenSlotError::NotFound(err) | OpenSlotError::Failed(err)) => {
-                        tracing::warn!(
-                            context = %self.context_label,
-                            error = %err,
-                            "Optional SCL mask asset failed to open; continuing without cloud mask"
-                        );
-                    }
-                }
+                self.remaining_required = self.remaining_required.saturating_sub(1);
                 self.maybe_finish();
+            }
+            Err(err) => {
+                self.cancel.cancel();
+                self.emit(Err(err));
             }
         }
     }
 
-    fn maybe_finish(&mut self) {
-        if self.settled || self.remaining_required > 0 || self.waiting_scl {
+    pub(super) fn on_qa_done(&mut self, res: Result<OpenedBandAsset, OpenSlotError>) {
+        if self.settled {
             return;
         }
-        let bands: Vec<OpenedBandAsset> = self.bands.iter_mut().filter_map(Option::take).collect();
-        let scl = self.scl.take();
-        self.emit(Ok((bands, scl)));
+        self.waiting_qa = false;
+        match res {
+            Ok(asset) => self.qa = Some(asset),
+            Err(err @ (OpenSlotError::Busy | OpenSlotError::Offline)) => {
+                // Never silently strip cloud masking on transient queue
+                // saturation or Offline abort: defer the whole band set.
+                self.cancel.cancel();
+                self.emit(Err(err));
+                return;
+            }
+            Err(OpenSlotError::NotFound(err) | OpenSlotError::Failed(err)) => {
+                tracing::warn!(
+                    context = %self.context_label,
+                    error = %err,
+                    "Optional QA mask asset failed to open; continuing without cloud mask"
+                );
+            }
+        }
+        self.maybe_finish();
+    }
+
+    fn maybe_finish(&mut self) {
+        if self.settled || self.remaining_required > 0 || self.waiting_qa {
+            return;
+        }
+        let bands: Vec<OpenedBandOperand> =
+            self.bands.iter_mut().filter_map(Option::take).collect();
+        let qa = self.qa.take();
+        self.emit(Ok((bands, qa)));
     }
 }
 
@@ -125,7 +130,7 @@ pub(super) enum ValidatedBandAsset {
         label: String,
         path: PathBuf,
         crs_override: Option<CrsOverride>,
-        band_index: u16,
+        band: BandKey,
     },
     Remote {
         net: Arc<NetContext>,
@@ -134,7 +139,12 @@ pub(super) enum ValidatedBandAsset {
         meta: Box<RemoteAssetMeta>,
         extra_headers: Vec<(String, String)>,
         external_bands: Vec<ExternalBandMeta>,
-        band_index: u16,
+        band: BandKey,
+    },
+    DemMosaic {
+        label: String,
+        preset: DemMosaicPreset,
+        base_url: String,
     },
 }
 
@@ -143,6 +153,7 @@ impl ValidatedBandAsset {
         match self {
             Self::Local { path, .. } => path.display().to_string(),
             Self::Remote { meta, .. } => meta.display_url.clone(),
+            Self::DemMosaic { label, .. } => label.clone(),
         }
     }
 }
@@ -150,14 +161,14 @@ impl ValidatedBandAsset {
 fn validate_band_math_asset(
     runtime: &OverlayRuntime,
     spec: BandMathAssetOpenSpec,
-    is_scl: bool,
+    is_qa: bool,
 ) -> Result<ValidatedBandAsset, String> {
     match spec {
         BandMathAssetOpenSpec::Local {
             label,
             path,
             crs_override,
-            band_index,
+            band,
         } => {
             if path.as_os_str().is_empty() {
                 return Err(format!("band '{label}' local path cannot be empty"));
@@ -166,7 +177,7 @@ fn validate_band_math_asset(
                 label,
                 path,
                 crs_override,
-                band_index,
+                band,
             })
         }
         BandMathAssetOpenSpec::Remote {
@@ -181,7 +192,7 @@ fn validate_band_math_asset(
                     asset_key,
                     refresh_policy,
                 },
-            band_index,
+            band,
         } => {
             let net = runtime.online_net()?;
             let prefix = format!("band '{label}'");
@@ -190,7 +201,7 @@ fn validate_band_math_asset(
                     url,
                     auth_mode,
                     external_bands: external_bands.clone(),
-                    is_scl,
+                    is_scl: is_qa,
                     stac_item_href,
                     asset_key,
                     refresh_policy,
@@ -204,7 +215,21 @@ fn validate_band_math_asset(
                 meta: Box::new(meta),
                 extra_headers,
                 external_bands,
-                band_index,
+                band,
+            })
+        }
+        BandMathAssetOpenSpec::DemMosaic {
+            label,
+            preset,
+            base_url,
+        } => {
+            if is_qa {
+                return Err("DEM mosaic cannot be used as a QA mask".to_owned());
+            }
+            Ok(ValidatedBandAsset::DemMosaic {
+                label,
+                preset,
+                base_url,
             })
         }
     }
@@ -212,24 +237,24 @@ fn validate_band_math_asset(
 
 pub(super) struct ValidatedBandSet {
     pub(super) bands: Vec<ValidatedBandAsset>,
-    pub(super) scl: Option<ValidatedBandAsset>,
+    pub(super) qa: Option<ValidatedBandAsset>,
 }
 
 pub(super) fn validate_band_set_inputs(
     runtime: &OverlayRuntime,
     bands: Vec<BandMathAssetOpenSpec>,
-    scl: Option<BandMathAssetOpenSpec>,
+    qa: Option<BandMathAssetOpenSpec>,
 ) -> Result<ValidatedBandSet, String> {
     let validated_bands: Vec<ValidatedBandAsset> = bands
         .into_iter()
         .map(|spec| validate_band_math_asset(runtime, spec, false))
         .collect::<Result<_, _>>()?;
-    let validated_scl = scl
+    let validated_qa = qa
         .map(|spec| validate_band_math_asset(runtime, spec, true))
         .transpose()?;
     Ok(ValidatedBandSet {
         bands: validated_bands,
-        scl: validated_scl,
+        qa: validated_qa,
     })
 }
 
@@ -249,7 +274,7 @@ mod tests {
     use super::{BandSetCollector, BandSetOutcome, OpenSlotError};
 
     #[test]
-    fn optional_scl_busy_or_offline_cancels_band_set_and_defers_instead_of_dropping_mask() {
+    fn optional_qa_busy_or_offline_cancels_band_set_and_defers_instead_of_dropping_mask() {
         for err in [OpenSlotError::Busy, OpenSlotError::Offline] {
             let cancel = CancelToken::new();
             let result: Arc<Mutex<Option<BandSetOutcome>>> = Arc::new(Mutex::new(None));
@@ -264,9 +289,9 @@ mod tests {
                 },
             );
 
-            // Optional SCL returns Busy/Offline -> must cancel sibling required
-            // bands and emit the retryable error rather than silently stripping SCL.
-            collector.on_slot_done(None, Err(err.clone()));
+            // Optional QA returns Busy/Offline -> must cancel sibling required
+            // bands and emit the retryable error rather than silently stripping QA.
+            collector.on_qa_done(Err(err.clone()));
             assert!(cancel.is_cancelled());
             let settled = lock_unpoisoned(&result).take().expect("settled");
             assert!(matches!(settled, Err(e) if e == err));
@@ -274,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_scl_terminal_failure_does_not_cancel_required_bands() {
+    fn optional_qa_terminal_failure_does_not_cancel_required_bands() {
         for err in [
             OpenSlotError::Failed("500 upstream error".to_owned()),
             OpenSlotError::NotFound("404 missing".to_owned()),
@@ -292,7 +317,7 @@ mod tests {
                 },
             );
 
-            collector.on_slot_done(None, Err(err));
+            collector.on_qa_done(Err(err));
             assert!(!cancel.is_cancelled());
             assert!(lock_unpoisoned(&result).is_none());
         }

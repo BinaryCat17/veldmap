@@ -138,7 +138,7 @@ fn paint_axes_and_grid(
     }
 
     // Place unit label in the top header band above `plot_rect` so it never
-    // overlaps plotted points or top-edge `SclMasked` markers.
+    // overlaps plotted points or top-edge `QaMasked` markers.
     if let Some(unit) = y_unit {
         painter.text(
             egui::pos2(plot_rect.left(), outer.top() + 1.0),
@@ -256,7 +256,7 @@ pub(super) fn paint_pixel_time_series_chart(
                 painter.circle_filled(pos, 3.5, line_color);
                 prev_pos = Some(pos);
             }
-            (EpochRowStatus::SclMasked, _) => {
+            (EpochRowStatus::QaMasked, _) => {
                 prev_pos = None;
                 let y = plot_rect.top() + 8.0;
                 painter.circle_stroke(
@@ -312,8 +312,8 @@ pub(super) fn paint_pixel_time_series_chart(
                 tip.push_str(&format!("\n{}: {v:.4} {unit}", res.formula_or_band));
             }
         }
-        if let Some(scl_lbl) = &pt.scl_label {
-            tip.push_str(&format!("\nSCL: {scl_lbl}"));
+        if let Some(qa_lbl) = &pt.qa_label {
+            tip.push_str(&format!("\nQA: {qa_lbl}"));
         }
         if let Some(err) = &pt.error {
             tip.push_str(&format!("\nError: {err}"));
@@ -484,7 +484,7 @@ fn paint_zonal_time_series_chart(
             fmt_opt_4(row.stats.mean),
             fmt_opt_4(row.stats.median),
             row.stats.valid_px,
-            row.stats.scl_masked_px,
+            row.stats.qa_masked_px,
         ));
     }
 
@@ -645,7 +645,7 @@ fn paint_zonal_box_chart(
                 fmt_opt_4(row.stats.min),
                 fmt_opt_4(row.stats.max),
                 row.stats.valid_px,
-                row.stats.scl_masked_px,
+                row.stats.qa_masked_px,
             );
             if let Some(err) = &row.error {
                 tip.push_str(&format!("\nError: {err}"));
@@ -732,7 +732,7 @@ fn paint_zonal_box_chart(
             }
         } else {
             let cue_col = match row.status {
-                EpochRowStatus::SclMasked => WARN_TEXT_COLOR,
+                EpochRowStatus::QaMasked => WARN_TEXT_COLOR,
                 EpochRowStatus::Failed => ERROR_TEXT_COLOR,
                 _ => CHART_AXIS_TEXT,
             };

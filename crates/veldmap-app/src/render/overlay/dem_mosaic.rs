@@ -17,14 +17,14 @@ use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::super::palette_cache::PaletteCache;
 use super::super::snapshot::{DrawDemMosaicLayer, DrawDisplayEpoch, DrawDisplayMosaicLayer};
-use super::super::uniforms::{CompositeShaderMode, DynamicUniformArena, UniformSlot};
-use super::band_math::{CompositeUniformSpec, push_composite_uniform};
+use super::super::uniforms::{DynamicUniformArena, ScratchPresentMode, UniformSlot};
+use super::band_math::push_present_uniform;
 use super::direct::{
     PreparedReliefParams, push_display_patch_uniforms, push_relief_patch_uniforms,
 };
 use super::mesh::OverlayMeshPool;
 use super::scratch_epoch::{
-    BandMathPassCtx, BandMathUniformCtx, begin_color_only_pass, color_clear_attachment,
+    BandMathUniformCtx, ScratchPassCtx, begin_color_only_pass, color_clear_attachment,
     record_scratch_single_patches,
 };
 
@@ -69,10 +69,8 @@ pub(super) fn push_display_mosaic_uniforms(
             1.0,
         ));
     }
-    let composite_offset = push_composite_uniform(
-        arena,
-        CompositeUniformSpec::new(CompositeShaderMode::Rgba0Passthrough, opacity),
-    );
+    let composite_offset =
+        push_present_uniform(arena, ScratchPresentMode::Rgba0Passthrough, opacity, 0.0);
     PreparedDisplayMosaic {
         scissor: Some(scissor),
         scene_offsets,
@@ -100,7 +98,7 @@ pub(super) fn record_display_scratch_slot<'a>(
     scenes: &'a [DrawDisplayEpoch],
     scene_offsets: &[Vec<Option<u32>>],
     pass_label: &'static str,
-    ctx: &BandMathPassCtx<'a>,
+    ctx: &ScratchPassCtx<'a>,
 ) -> bool {
     let Some(target_view) = ctx.scratch.rgba_views().get(slot_idx) else {
         return false;
@@ -140,7 +138,7 @@ pub(super) fn record_display_mosaic_scratch_passes<'a>(
     encoder: &mut wgpu::CommandEncoder,
     prepared: &PreparedDisplayMosaic,
     dm: &'a DrawDisplayMosaicLayer,
-    ctx: &BandMathPassCtx<'a>,
+    ctx: &ScratchPassCtx<'a>,
 ) -> bool {
     let Some(scissor) = prepared.scissor else {
         return false;
@@ -209,13 +207,12 @@ pub(super) fn push_dem_mosaic_uniforms(
         ));
     }
 
-    let comp_mode = if multiply_blend {
-        CompositeShaderMode::Rgba0Multiply
+    let present_mode = if multiply_blend {
+        ScratchPresentMode::Rgba0Multiply
     } else {
-        CompositeShaderMode::Rgba0Passthrough
+        ScratchPresentMode::Rgba0Passthrough
     };
-    let composite_offset =
-        push_composite_uniform(arena, CompositeUniformSpec::new(comp_mode, opacity));
+    let composite_offset = push_present_uniform(arena, present_mode, opacity, 0.0);
 
     PreparedDemMosaic {
         scissor: Some(scissor),
@@ -233,7 +230,7 @@ pub(super) fn record_dem_mosaic_scratch_passes<'a>(
     encoder: &mut wgpu::CommandEncoder,
     prepared: &PreparedDemMosaic,
     dm: &'a DrawDemMosaicLayer,
-    ctx: &BandMathPassCtx<'a>,
+    ctx: &ScratchPassCtx<'a>,
 ) -> bool {
     let Some([sx, sy, sw, sh]) = prepared.scissor else {
         return false;

@@ -21,7 +21,10 @@ use super::super::remote_opener::{
 use super::super::runtime::OverlayRuntime;
 use super::super::timeline::TimelineEpochSourceSpec;
 use super::super::{BandMathAssetOpenSpec, RemoteCogSourceSpec};
-use super::{AnalyticsEpochPlan, BandInputSpec, EvalRuntimeCtx, ScalarEvalSpec, SclMaskConfig};
+use super::{
+    AnalyticsEpochPlan, BandInputSpec, EvalBandInput, EvalRuntimeCtx, QaMaskConfig, ScalarEvalSpec,
+    finest_gsd_eval_band_index,
+};
 
 /// Synchronously open a remote COG off the Tokio runtime (reusing the shared
 /// `StacItemFlightCache` with the workspace `scope_epoch` for 1-retry `401`/`403`
@@ -144,8 +147,8 @@ pub(crate) fn refresh_and_reopen_remote_band_ctx(
 /// owned [`ScalarEvalSpec`] without mutating `LayerStack` or touching the
 /// interactive 6-epoch GPU LRU.
 ///
-/// When `open_optional_scl` is `false` and `SCL` cloud masking is disabled,
-/// remote/local `SCL` assets are skipped to avoid unnecessary HTTP Range opens
+/// When `open_optional_qa` is `false` and `QA` cloud masking is disabled,
+/// remote/local `QA` assets are skipped to avoid unnecessary HTTP Range opens
 /// during zonal statistics scans.
 ///
 /// Callers should drop the returned [`ScalarEvalSpec`] immediately after
@@ -162,7 +165,7 @@ pub(crate) fn open_timeline_epoch_for_eval(
     band_math_formula_label: Option<&str>,
     preferred_band: Option<BandKey>,
     single_nodata_override: NodataOverride,
-    open_optional_scl: bool,
+    open_optional_qa: bool,
     cancel: &CancelToken,
 ) -> Result<ScalarEvalSpec, String> {
     if let Some(ready) = &epoch.ready {
@@ -212,51 +215,59 @@ pub(crate) fn open_timeline_epoch_for_eval(
                 single_nodata_override,
             )
         }
-        TimelineEpochSourceSpec::BandMath { bands, scl } => {
+        TimelineEpochSourceSpec::BandMath { bands, qa } => {
             let style = band_math_style.ok_or_else(|| {
                 "Timeline Band Math epoch is missing BandMathStyleSpec".to_owned()
             })?;
-            if !style.formula.is_scalar() {
+            let Some(compiled_expr) = style.mode.compile_scalar() else {
                 return Err("RGB composite timeline does not produce scalar values".to_owned());
-            }
+            };
             let mut opened_bands = Vec::with_capacity(bands.len());
             for spec in bands {
-                opened_bands.push(open_band_asset_for_eval(
+                opened_bands.push(EvalBandInput::Single(Box::new(open_band_asset_for_eval(
                     rt,
                     eval_ctx.workspace_epoch,
                     &eval_ctx.flight_cache,
                     spec,
-                    false,
+                    None,
                     cancel,
-                )?);
+                )?)));
             }
-            if opened_bands.len() < 2 {
-                return Err("Band Math epoch requires at least 2 bands".to_owned());
+            if opened_bands.len() < compiled_expr.required_bands() {
+                return Err(format!(
+                    "Band Math epoch requires at least {} bands",
+                    compiled_expr.required_bands()
+                ));
             }
-            let opened_scl = match scl {
-                Some(spec) if style.scl_mask_enabled => Some(
+            let qa_mask = QaMaskConfig {
+                schema: style.qa_schema.clone(),
+                enabled: style.qa_mask_enabled,
+                mask_bits: style.qa_mask_bits,
+            };
+            let opened_qa = match qa {
+                Some(spec) if style.qa_mask_enabled => Some(
                     open_band_asset_for_eval(
                         rt,
                         eval_ctx.workspace_epoch,
                         &eval_ctx.flight_cache,
                         spec,
-                        true,
+                        Some((&qa_mask.schema, qa_mask.mask_bits)),
                         cancel,
                     )
                     .map_err(|err| {
                         if cancel.is_cancelled() {
                             "cancelled".to_owned()
                         } else {
-                            format!("SCL cloud mask failed to open: {err}")
+                            format!("QA cloud mask failed to open: {err}")
                         }
                     })?,
                 ),
-                Some(spec) if open_optional_scl => match open_band_asset_for_eval(
+                Some(spec) if open_optional_qa => match open_band_asset_for_eval(
                     rt,
                     eval_ctx.workspace_epoch,
                     &eval_ctx.flight_cache,
                     spec,
-                    true,
+                    Some((&qa_mask.schema, qa_mask.mask_bits)),
                     cancel,
                 ) {
                     Ok(input) => Some(input),
@@ -267,25 +278,40 @@ pub(crate) fn open_timeline_epoch_for_eval(
                         tracing::warn!(
                             epoch = %epoch.date_label,
                             error = %err,
-                            "Analytics continuing without disabled optional SCL asset for epoch"
+                            "Analytics continuing without disabled optional QA asset for epoch"
                         );
                         None
                     }
                 },
                 Some(_) | None => None,
             };
+            let canonical_band_idx = finest_gsd_eval_band_index(&opened_bands);
             let formula_label = band_math_formula_label
                 .map(str::to_owned)
-                .unwrap_or_else(|| style.formula.short_label().to_owned());
+                .unwrap_or_else(|| style.recipe_label.clone());
+            let ref_units = opened_bands
+                .get(canonical_band_idx)
+                .and_then(EvalBandInput::as_single)
+                .and_then(|b| b.units.as_deref());
+            let output_unit = style.resolve_output_units_str(ref_units);
+            let canonical_ref = opened_bands
+                .get(canonical_band_idx)
+                .and_then(EvalBandInput::as_single)
+                .or_else(|| opened_bands.iter().find_map(EvalBandInput::as_single))
+                .cloned()
+                .ok_or_else(|| {
+                    "Band Math layer must include at least one concrete raster band".to_owned()
+                })?;
             Ok(ScalarEvalSpec::BandMath {
-                formula: style.formula,
+                expr: Box::new(compiled_expr),
+                diff_sign: style.mode.diff_sign(),
                 formula_label,
+                output_unit,
                 bands: opened_bands,
-                scl: opened_scl,
-                scl_mask: SclMaskConfig {
-                    enabled: style.scl_mask_enabled,
-                    mask_bits: style.scl_mask_bits,
-                },
+                canonical_band_idx,
+                canonical_ref: Box::new(canonical_ref),
+                qa: opened_qa.map(Box::new),
+                qa_mask,
             })
         }
     }
@@ -303,11 +329,7 @@ fn build_single_epoch_eval_spec(
     let desc = source.description();
     let target_band = preferred_band
         .filter(|&k| desc.band_info(k).is_some())
-        .or_else(|| {
-            desc.bands.iter().find_map(|b| {
-                matches!(b.band_key, BandKey::Index(_) | BandKey::Named(_)).then_some(b.band_key)
-            })
-        })
+        .or_else(|| desc.data_bands().next().map(|b| b.band_key))
         .ok_or_else(|| {
             format!("'{label}' has no quantitative GeoTIFF/COG bands for analytical evaluation")
         })?;
@@ -320,7 +342,7 @@ fn build_single_epoch_eval_spec(
         Arc::new(frame),
         target_band,
         PixelFormat::R32Float,
-        false,
+        None,
         nodata_override,
         prefetcher,
         refresh_remote,
@@ -333,15 +355,16 @@ fn open_band_asset_for_eval(
     workspace_epoch: u64,
     flight_cache: &StacItemFlightCache,
     spec: &BandMathAssetOpenSpec,
-    is_scl: bool,
+    qa_mask: Option<(&veldmap_core::domain::QaMaskSchema, u32)>,
     cancel: &CancelToken,
 ) -> Result<BandInputSpec, String> {
-    let (source, frame, prefetcher, band_index, refresh_remote) = match spec {
+    let is_qa = qa_mask.is_some();
+    let (source, frame, prefetcher, band, refresh_remote) = match spec {
         BandMathAssetOpenSpec::Local {
             label,
             path,
             crs_override,
-            band_index,
+            band,
         } => {
             let (source, frame) = open_local_raster(
                 path,
@@ -352,28 +375,26 @@ fn open_band_asset_for_eval(
                 cancel,
             )
             .map_err(|e| format!("{label}: {}", e.message))?;
-            (source, frame, None, *band_index, None)
+            (source, frame, None, *band, None)
         }
         BandMathAssetOpenSpec::Remote {
             label,
             remote,
-            band_index,
+            band,
         } => {
             let (prefetcher, source, frame) =
-                open_remote_cog_blocking(rt, workspace_epoch, flight_cache, remote, is_scl, cancel)
+                open_remote_cog_blocking(rt, workspace_epoch, flight_cache, remote, is_qa, cancel)
                     .map_err(|e| format!("{label}: {e}"))?;
-            (
-                source,
-                frame,
-                Some(prefetcher),
-                *band_index,
-                Some(remote.clone()),
-            )
+            (source, frame, Some(prefetcher), *band, Some(remote.clone()))
+        }
+        BandMathAssetOpenSpec::DemMosaic { label, .. } => {
+            return Err(format!(
+                "{label}: DEM mosaic operands are not supported in timeline epoch eval"
+            ));
         }
     };
 
-    let band = BandKey::Index(band_index);
-    let format = if is_scl {
+    let format = if is_qa {
         source
             .description()
             .band_info(band)
@@ -387,7 +408,7 @@ fn open_band_asset_for_eval(
         Arc::new(frame),
         band,
         format,
-        is_scl,
+        qa_mask,
         NodataOverride::Source,
         prefetcher,
         refresh_remote,
@@ -439,7 +460,7 @@ pub(in crate::layers) fn open_dem_mosaic_geocell_url(
         Arc::new(frame),
         BandKey::Index(0),
         PixelFormat::R32Float,
-        false,
+        None,
         NodataOverride::Source,
         Some(prefetcher),
         None,

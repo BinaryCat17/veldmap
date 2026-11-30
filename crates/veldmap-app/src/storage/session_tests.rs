@@ -126,14 +126,15 @@ fn session_custom_tm_omitted_datum_defaults_to_wgs84() {
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 1,
+          "version": 3,
           "open_layers": [{
-            "path": "/tmp/legacy.tif",
+            "kind": "local_raster",
+            "path": "/tmp/custom_tm.tif",
             "visible": true,
             "opacity": 1.0,
             "crs_override": {
               "kind": "custom_tm",
-              "name": "Legacy TM",
+              "name": "Custom TM",
               "central_meridian_deg": 39.0,
               "origin_lat_deg": 0.0,
               "scale": 1.0,
@@ -253,8 +254,9 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 1,
+          "version": 3,
           "open_layers": [{
+            "kind": "local_raster",
             "path": "/tmp/future.tif",
             "visible": true,
             "opacity": 0.9,
@@ -348,7 +350,7 @@ fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
                     },
                 },
             ],
-            recipe_preset: None,
+            recipe_id: None,
             band_math_style: None,
             single_style: None,
             active_idx: 1,
@@ -365,7 +367,10 @@ fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
     )));
 
     let project = ProjectFile {
-        open_layers: vec![entry],
+        workspace: WorkspaceSnapshot {
+            open_layers: vec![entry],
+            ..WorkspaceSnapshot::default()
+        },
         ..ProjectFile::default()
     };
     project.save_to(&proj_path).expect("save project");
@@ -411,7 +416,7 @@ fn flattened_remote_asset_serde_tolerates_omitted_fields_and_unknown_auth_mode()
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 2,
+          "version": 3,
           "open_layers": [
             {
               "kind": "remote_cog",
@@ -436,8 +441,8 @@ fn flattened_remote_asset_serde_tolerates_omitted_fields_and_unknown_auth_mode()
                 }
               ],
               "style": {
-                "preset": "ndvi",
-                "formula": "normalized_diff"
+                "recipe_id": "ndvi",
+                "mode": { "kind": "scalar", "expr": "(b0 - b1) / (b0 + b1)" }
               }
             },
             {
@@ -503,12 +508,13 @@ fn flattened_remote_asset_serde_tolerates_omitted_fields_and_unknown_auth_mode()
 
 #[test]
 fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
-    use veldmap_core::tile::NodataOverride;
+    use veldmap_core::domain::QaMaskSchema;
+    use veldmap_core::tile::{BandKey, NodataOverride};
 
+    use crate::band_math::BandMathMode;
     use crate::colormap::ColormapId;
     use crate::layers::{
-        BandAssetPersistEntry, BandMathPreset, BandMathStyleSpec, LayerStyleSpec,
-        OverlayPersistEntry,
+        BandAssetPersistEntry, BandMathStyleSpec, LayerStyleSpec, OverlayPersistEntry,
     };
     use crate::storage::project::ProjectFile;
 
@@ -517,71 +523,81 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
     let src_tif = tmp.path().join("scene.tif");
 
     let bm_spec = BandMathStyleSpec {
-        preset: BandMathPreset::TrueColor,
-        formula: crate::band_math::BandMathFormula::RgbComposite,
+        recipe_id: Some("true_color".to_owned()),
+        mode: BandMathMode::Rgb,
         recipe_label: "True Color".to_owned(),
+        output_unit: None,
+        requires_vertical_metres: false,
         colormap: ColormapId::Viridis,
         invert_colormap: false,
         stretch_min: 0.0,
         stretch_max: 1.0,
+        default_scalar_range: (0.0, 1.0),
         rgb_min: [0.02, 0.05, 0.08],
         rgb_max: [0.35, 0.42, 0.50],
         default_rgb_range: ([0.0; 3], [0.35; 3]),
         rgb_gamma: 1.0,
-        scl_mask_enabled: false,
-        scl_mask_bits: 0,
+        qa_schema: QaMaskSchema::sentinel2_scl(),
+        qa_mask_enabled: false,
+        qa_mask_bits: 0,
     };
 
     let project = ProjectFile {
-        open_layers: vec![
-            SavedLayerEntry::with_style(
-                src_tif.clone(),
-                true,
-                1.0,
-                None,
-                Some(&LayerStyleSpec {
-                    nodata_override: NodataOverride::Value(-9999.0),
-                    ..LayerStyleSpec::default()
+        workspace: WorkspaceSnapshot {
+            open_layers: vec![
+                SavedLayerEntry::with_style(
+                    src_tif.clone(),
+                    true,
+                    1.0,
+                    None,
+                    Some(&LayerStyleSpec {
+                        nodata_override: NodataOverride::Value(-9999.0),
+                        ..LayerStyleSpec::default()
+                    }),
+                ),
+                SavedLayerEntry::with_style(
+                    src_tif.clone(),
+                    true,
+                    1.0,
+                    None,
+                    Some(&LayerStyleSpec {
+                        nodata_override: NodataOverride::Disabled,
+                        ..LayerStyleSpec::default()
+                    }),
+                ),
+                SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
+                    title: "Per-channel RGB".to_owned(),
+                    visible: true,
+                    opacity: 1.0,
+                    bands: vec![
+                        BandAssetPersistEntry::Local {
+                            label: "R".to_owned(),
+                            path: src_tif.clone(),
+                            band: BandKey::Index(0),
+                            band_name: None,
+                            crs_override: None,
+                        },
+                        BandAssetPersistEntry::Local {
+                            label: "G".to_owned(),
+                            path: src_tif.clone(),
+                            band: BandKey::Index(1),
+                            band_name: None,
+                            crs_override: None,
+                        },
+                        BandAssetPersistEntry::Local {
+                            label: "B".to_owned(),
+                            path: src_tif,
+                            band: BandKey::Index(2),
+                            band_name: None,
+                            crs_override: None,
+                        },
+                    ],
+                    qa: None,
+                    style: Box::new(bm_spec),
                 }),
-            ),
-            SavedLayerEntry::with_style(
-                src_tif.clone(),
-                true,
-                1.0,
-                None,
-                Some(&LayerStyleSpec {
-                    nodata_override: NodataOverride::Disabled,
-                    ..LayerStyleSpec::default()
-                }),
-            ),
-            SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
-                title: "Per-channel RGB".to_owned(),
-                visible: true,
-                opacity: 1.0,
-                bands: vec![
-                    BandAssetPersistEntry::Local {
-                        label: "R".to_owned(),
-                        path: src_tif.clone(),
-                        band_index: 0,
-                        crs_override: None,
-                    },
-                    BandAssetPersistEntry::Local {
-                        label: "G".to_owned(),
-                        path: src_tif.clone(),
-                        band_index: 1,
-                        crs_override: None,
-                    },
-                    BandAssetPersistEntry::Local {
-                        label: "B".to_owned(),
-                        path: src_tif,
-                        band_index: 2,
-                        crs_override: None,
-                    },
-                ],
-                scl: None,
-                style: bm_spec,
-            }),
-        ],
+            ],
+            ..WorkspaceSnapshot::default()
+        },
         ..ProjectFile::default()
     };
 
@@ -616,7 +632,7 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
     // session/project JSON degrades cleanly to `NodataOverride::Source` rather
     // than failing deserialization or backing up the file as `.corrupt`.
     let future_json = r#"{
-        "schema_version": 2,
+        "version": 3,
         "open_layers": [
             {
                 "kind": "local_raster",
@@ -700,7 +716,7 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
     std::fs::write(
         &proj_path,
         r#"{
-            "schema_version": 2,
+            "version": 3,
             "open_layers": [{
                 "kind": "dem_mosaic",
                 "preset": "future_fabdem_10m",
@@ -805,4 +821,205 @@ fn named_band_style_persists_raw_variable_name_in_json_and_resolves_stream_spec(
             PixelFormat::R32Float
         )
     );
+}
+
+#[test]
+fn v3_workspace_round_trip_and_strict_version_rejection() {
+    use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
+    use veldmap_core::domain::QaMaskSchema;
+    use veldmap_core::expr::{BandExpr, DiffSign};
+    use veldmap_core::tile::BandKey;
+    use veldmap_storage::wire::SceneClockWire;
+
+    use crate::band_math::BandMathMode;
+    use crate::colormap::ColormapId;
+    use crate::layers::{
+        BandAssetPersistEntry, BandMathStyleSpec, CatalogMosaicCompareMode, CatalogMosaicLens,
+        CatalogMosaicPersistEntry, DemMosaicPreset, OverlayPersistEntry,
+    };
+    use crate::storage::project::ProjectFile;
+
+    let tmp = TestTempDir::new("veldmap-v3-workspace");
+    let paths = StoragePaths::with_root(tmp.path());
+    let session_path = paths.session_path();
+    std::fs::create_dir_all(session_path.parent().expect("parent")).expect("mkdir");
+
+    // 1. Pre-v3 payloads (omitted version, v1, v2) and corrupt v3 payloads must
+    //    all trigger `.corrupt` backup on `AppSession::load_or_default` and return
+    //    a crisp error on `ProjectFile::load_from` (no untagged legacy fallthrough).
+    let backup = session_path.with_extension("json.corrupt");
+    for (case, bad_json) in [
+        (
+            "v1_untagged",
+            r#"{ "open_layers": [{ "path": "/data/dem.tif", "visible": true }] }"#,
+        ),
+        ("v2_old_version", r#"{ "version": 2, "open_layers": [] }"#),
+        (
+            "bad_open_layers",
+            r#"{ "version": 3, "open_layers": "not-an-array" }"#,
+        ),
+        (
+            "bad_v3_style_mode",
+            r#"{ "version": 3, "open_layers": [{ "kind": "band_math", "title": "Bad", "bands": [], "style": { "mode": "bad" } }] }"#,
+        ),
+        (
+            "bad_v3_catalog_mosaic",
+            r#"{ "version": 3, "open_layers": [{ "kind": "catalog_mosaic", "title": 123 }] }"#,
+        ),
+        (
+            "bad_v3_clock_mode_type",
+            r#"{ "version": 3, "open_layers": [], "scene_clock": { "mode": 123 } }"#,
+        ),
+    ] {
+        let _ = std::fs::remove_file(&backup);
+        std::fs::write(&session_path, bad_json).expect("write bad session");
+        let recovered = AppSession::load_or_default(&paths);
+        assert_eq!(recovered.open_layers.len(), 0, "session case {case}");
+        assert!(
+            backup.exists(),
+            "rejected session.json ({case}) must trigger .corrupt backup"
+        );
+
+        let bad_proj_path = tmp.path().join(format!("bad_{case}.veldmap.json"));
+        std::fs::write(&bad_proj_path, bad_json).expect("write bad project");
+        assert!(
+            ProjectFile::load_from(&bad_proj_path).is_err(),
+            "rejected project ({case}) must return Err"
+        );
+    }
+
+    // 2. Unified v3 WorkspaceSnapshot round-trip: SceneClock + CatalogMosaic + CHM (Local DSM + DemMosaic)
+    //    + Landsat QA_PIXEL + BandKey::Named string persistence (never numeric FNV-1a hash in JSON).
+    let mut clock = SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date"));
+    clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+    clock.pin_comparison(SceneEpochComparison::from_dates(
+        UtcDate::new(2024, 7, 15).expect("date a"),
+        UtcDate::new(2025, 7, 15).expect("date b"),
+    ));
+
+    let chm_entry = SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
+        title: "Canopy Height".to_owned(),
+        visible: true,
+        opacity: 0.9,
+        bands: vec![
+            BandAssetPersistEntry::Local {
+                label: "DSM".to_owned(),
+                path: tmp.path().join("dsm.tif"),
+                crs_override: None,
+                band: BandKey::named("dsm_height"),
+                band_name: Some("dsm_height".to_owned()),
+            },
+            BandAssetPersistEntry::DemMosaic {
+                label: "COP-DEM GLO-30".to_owned(),
+                preset: DemMosaicPreset::CopDemGlo30,
+            },
+        ],
+        qa: None,
+        style: Box::new(BandMathStyleSpec {
+            recipe_id: Some("chm".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::difference(0, 1), DiffSign::PostMinusPre),
+            recipe_label: "CHM".to_owned(),
+            output_unit: Some("m".to_owned()),
+            requires_vertical_metres: true,
+            colormap: ColormapId::Viridis,
+            invert_colormap: false,
+            stretch_min: 0.0,
+            stretch_max: 45.0,
+            default_scalar_range: (0.0, 45.0),
+            rgb_min: [0.0; 3],
+            rgb_max: [1.0; 3],
+            default_rgb_range: ([0.0; 3], [1.0; 3]),
+            rgb_gamma: 1.0,
+            qa_schema: QaMaskSchema::landsat_qa_pixel(),
+            qa_mask_enabled: false,
+            qa_mask_bits: 0,
+        }),
+    });
+    let mosaic_entry = SavedLayerEntry::from_persist(OverlayPersistEntry::CatalogMosaic(Box::new(
+        CatalogMosaicPersistEntry {
+            title: "Live S2 EVI".to_owned(),
+            lens: CatalogMosaicLens::analytical("evi"),
+            visible: true,
+            opacity: 0.85,
+            max_cloud_cover: 30.0,
+            compare: CatalogMosaicCompareMode::ScalarDiff,
+            style: BandMathStyleSpec {
+                recipe_id: Some("evi".to_owned()),
+                mode: BandMathMode::scalar(
+                    BandExpr::parse("2.5 * (b0 - b1) / (b0 + 6.0 * b1 - 7.5 * b2 + 1.0)")
+                        .expect("evi"),
+                    DiffSign::PostMinusPre,
+                ),
+                recipe_label: "EVI".to_owned(),
+                output_unit: None,
+                requires_vertical_metres: false,
+                colormap: ColormapId::RdYlGn,
+                invert_colormap: false,
+                stretch_min: -0.2,
+                stretch_max: 0.9,
+                default_scalar_range: (-0.2, 0.9),
+                rgb_min: [0.0; 3],
+                rgb_max: [0.35; 3],
+                default_rgb_range: ([0.0; 3], [0.35; 3]),
+                rgb_gamma: 1.0,
+                qa_schema: QaMaskSchema::sentinel2_scl(),
+                qa_mask_enabled: true,
+                qa_mask_bits: QaMaskSchema::sentinel2_scl().default_masked_bits(),
+            },
+            diff_colormap: ColormapId::RdBu,
+            diff_invert_colormap: false,
+            diff_stretch_min: -0.5,
+            diff_stretch_max: 0.5,
+        },
+    )));
+
+    let proj_path = tmp.path().join("v3_workspace.veldmap.json");
+    let proj = ProjectFile {
+        workspace: WorkspaceSnapshot {
+            open_layers: vec![chm_entry, mosaic_entry],
+            scene_clock: Some(SceneClockWire::from(&clock)),
+            ..WorkspaceSnapshot::default()
+        },
+        ..ProjectFile::default()
+    };
+    proj.save_to(&proj_path).expect("save v3 project");
+    let raw_v3_json = std::fs::read_to_string(&proj_path).expect("read v3 json");
+    assert!(
+        raw_v3_json.contains("\"band_name\": \"dsm_height\""),
+        "BandKey::Named must persist raw variable string in JSON: {raw_v3_json}"
+    );
+    assert!(
+        !raw_v3_json.contains("band_named_hash"),
+        "BandKey::Named must never persist FNV-1a numeric hash in JSON"
+    );
+
+    let loaded_proj = ProjectFile::load_from(&proj_path).expect("load v3 project");
+    assert_eq!(loaded_proj.open_layers.len(), 2);
+    let restored_clock = SceneClock::from(loaded_proj.scene_clock.as_ref().expect("scene_clock"));
+    assert_eq!(restored_clock.active_date(), clock.active_date());
+    assert_eq!(restored_clock.mode(), clock.mode());
+    assert_eq!(restored_clock.comparison(), clock.comparison());
+
+    let SavedLayerEntry::BandMath(loaded_chm) = &loaded_proj.open_layers[0] else {
+        panic!("expected BandMath CHM");
+    };
+    assert_eq!(loaded_chm.bands[0].band_key(), BandKey::named("dsm_height"));
+    assert!(matches!(
+        &loaded_chm.bands[1],
+        SavedBandAssetSource::DemMosaic {
+            preset: Some(DemMosaicPreset::CopDemGlo30),
+            ..
+        }
+    ));
+    let chm_spec = loaded_chm.style();
+    assert!(chm_spec.requires_vertical_metres);
+    assert_eq!(chm_spec.output_unit.as_deref(), Some("m"));
+    assert_eq!(chm_spec.qa_schema.id(), "landsat_qa_pixel");
+
+    let SavedLayerEntry::CatalogMosaic(loaded_cm) = &loaded_proj.open_layers[1] else {
+        panic!("expected CatalogMosaic");
+    };
+    assert_eq!(loaded_cm.lens(), CatalogMosaicLens::analytical("evi"));
+    assert_eq!(loaded_cm.compare(), CatalogMosaicCompareMode::ScalarDiff);
+    assert_eq!(loaded_cm.max_cloud_cover, 30.0);
 }

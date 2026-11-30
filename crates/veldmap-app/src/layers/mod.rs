@@ -32,14 +32,16 @@ mod timeline;
 
 use std::path::{Path, PathBuf};
 
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
+use veldmap_core::tile::BandKey;
 use veldmap_net::StacAuth;
 use veldmap_raster::ExternalBandMeta;
 
-pub(crate) use crate::band_math::BandMathFormula;
+pub(crate) use crate::band_math::BandMathMode;
 pub(crate) use asset::StacCogAuthMode;
 pub(crate) use band_math::{
-    BandChannelSample, BandMathPreset, BandMathReadout, BandMathStyleSpec, BandMathSummary,
+    BandChannelSample, BandMathReadout, BandMathStyleSpec, BandMathSummary,
 };
 pub(crate) use crs_override::CrsOverride;
 pub(crate) use cursor::{
@@ -58,10 +60,12 @@ pub(crate) use manager::{
 pub(crate) use mosaic::SceneProvenance;
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogStreamKind, external_bands_from_stac_asset,
+    CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER, external_bands_from_stac_asset,
+    resolve_stac_item_recipe_assets,
 };
 pub(crate) use persist::{
-    BandAssetPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo, TimelinePersistEntry,
+    BandAssetPersistEntry, CatalogMosaicPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo,
+    TimelinePersistEntry,
 };
 pub(crate) use style::{
     LayerBandOption, LayerStyleSpec, ReliefStyleSpec, StretchPreset, TrackKind,
@@ -72,9 +76,9 @@ pub(crate) use summary::{
 #[cfg(test)]
 pub(crate) use timeline::TimelineEpochPersistEntry;
 pub(crate) use timeline::{
-    ScannedTimelineFile, TimelineCompareMode, TimelineEpochLoadState, TimelineEpochPersistSource,
-    TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest, TimelineSummary,
-    scan_dated_raster_folder,
+    ScannedTimelineFile, TimelineCompareMode, TimelineDiffStyle, TimelineEpochLoadState,
+    TimelineEpochPersistSource, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+    TimelineSummary, scan_dated_raster_folder,
 };
 
 /// Lightweight raster-layer identity and visibility entry used by split-screen
@@ -186,27 +190,32 @@ pub(crate) struct RemoteCogRequest {
     pub(crate) restore_id: Option<u64>,
 }
 
-/// One constituent local or remote asset inside a [`RemoteBandMathRequest`],
-/// supporting both live STAC recipe opens and heterogeneous local/remote
-/// workspace restoration.
+/// One constituent local, remote, or virtual `DemMosaic` operand inside a
+/// [`RemoteBandMathRequest`], supporting live STAC recipes, heterogeneous
+/// restored workspaces, and Forestry `CHM = Local DSM - Global COP-DEM`.
 #[derive(Clone, Debug)]
 pub(crate) enum BandMathAssetOpenSpec {
     Local {
         label: String,
         path: PathBuf,
         crs_override: Option<CrsOverride>,
-        band_index: u16,
+        band: BandKey,
     },
     Remote {
         label: String,
         remote: RemoteCogSourceSpec,
-        band_index: u16,
+        band: BandKey,
+    },
+    DemMosaic {
+        label: String,
+        preset: DemMosaicPreset,
+        base_url: String,
     },
 }
 
 impl BandMathAssetOpenSpec {
     pub(super) fn is_remote(&self) -> bool {
-        matches!(self, Self::Remote { .. })
+        matches!(self, Self::Remote { .. } | Self::DemMosaic { .. })
     }
 }
 
@@ -216,9 +225,10 @@ impl BandMathAssetOpenSpec {
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteBandMathRequest {
     pub(crate) title: String,
-    pub(crate) preset: BandMathPreset,
+    pub(crate) recipe_id: Option<String>,
+    pub(crate) qa_schema: Option<QaMaskSchema>,
     pub(crate) bands: Vec<BandMathAssetOpenSpec>,
-    pub(crate) scl: Option<BandMathAssetOpenSpec>,
+    pub(crate) qa: Option<BandMathAssetOpenSpec>,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) style: Option<BandMathStyleSpec>,
@@ -226,24 +236,28 @@ pub(crate) struct RemoteBandMathRequest {
     pub(crate) restore_id: Option<u64>,
 }
 
-/// One constituent band reference selected from an already-loaded raster layer
-/// inside the Layers-panel Band Math / RGB Composite builder.
+/// One constituent band reference selected from an already-loaded raster or
+/// `DemMosaic` layer inside the Band Math builder.
 #[derive(Clone, Debug)]
 pub(crate) struct LocalBandMathInput {
     pub(crate) layer_id: LayerId,
-    pub(crate) band_index: u16,
+    pub(crate) band: BandKey,
     pub(crate) label: String,
 }
 
 /// Parameters for constructing a `LayerKind::BandMath` layer from already-loaded
-/// local or remote raster layers (e.g., a 4-band RGB+NIR orthophoto or distinct
-/// single-band layers).
+/// local, remote, or `DemMosaic` layers (e.g., 4-band RGB+NIR orthophotos,
+/// custom `BandExpr`, or Forestry `CHM = Local DSM - Global COP-DEM`).
 #[derive(Clone, Debug)]
 pub(crate) struct LocalBandMathSpec {
     pub(crate) title: String,
-    pub(crate) formula: BandMathFormula,
+    pub(crate) recipe_id: Option<String>,
+    pub(crate) mode: BandMathMode,
+    pub(crate) requires_vertical_metres: bool,
+    pub(crate) output_unit: Option<String>,
     pub(crate) inputs: Vec<LocalBandMathInput>,
-    pub(crate) scl: Option<LocalBandMathInput>,
+    pub(crate) qa: Option<LocalBandMathInput>,
+    pub(crate) qa_schema: Option<QaMaskSchema>,
 }
 
 /// Tagged kind of a remote overlay layer reported by [`OverlayIoEvent`].

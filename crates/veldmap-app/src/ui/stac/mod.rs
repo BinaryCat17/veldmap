@@ -11,9 +11,9 @@ mod item_card;
 mod search_form;
 
 use eframe::egui;
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
 
-use crate::layers::BandMathPreset;
 use crate::stac::{
     RedactedUrl, SampleRecipeView, SampleSceneView, StacCatalogPreset, StacCogAuthMode,
     StacCogStreamSpec, StacRecipeAssetView, StacSearchRequest, StacSortOption,
@@ -48,10 +48,11 @@ pub(crate) enum StacUiAction {
     StreamCog(StacCogStreamSpec),
     OpenRecipe {
         title: String,
-        preset: BandMathPreset,
+        recipe_id: String,
+        qa_schema: Option<QaMaskSchema>,
         auth_mode: StacCogAuthMode,
         bands: Vec<StacRecipeAssetView>,
-        scl: Option<StacRecipeAssetView>,
+        qa: Option<StacRecipeAssetView>,
     },
     CreateTimeline {
         group_key: String,
@@ -181,10 +182,11 @@ fn show_sample_scenes_section(
                 ) {
                     actions.push(StacUiAction::OpenRecipe {
                         title: recipe.title.to_owned(),
-                        preset: recipe.preset,
+                        recipe_id: recipe.recipe_id.to_owned(),
+                        qa_schema: recipe.qa_schema.clone(),
                         auth_mode: StacCogAuthMode::None,
                         bands: recipe.bands.clone(),
-                        scl: recipe.scl.clone(),
+                        qa: recipe.qa.clone(),
                     });
                 }
             }
@@ -296,12 +298,12 @@ fn show_timeline_builder_bar(
                     });
             }
             let group = &groups[state.timeline_group_idx];
-            let selected_mode = group.available_modes[state.timeline_mode_idx];
+            let selected_mode = &group.available_modes[state.timeline_mode_idx];
             egui::ComboBox::from_id_salt("stac_tl_mode")
                 .selected_text(egui::RichText::new(selected_mode.label()).small())
                 .width(126.0)
                 .show_ui(ui, |ui| {
-                    for (idx, &mode) in group.available_modes.iter().enumerate() {
+                    for (idx, mode) in group.available_modes.iter().enumerate() {
                         if ui
                             .selectable_label(state.timeline_mode_idx == idx, mode.label())
                             .clicked()
@@ -316,7 +318,8 @@ fn show_timeline_builder_bar(
                 .clicked()
             {
                 let g = &groups[state.timeline_group_idx];
-                let m = g.available_modes[state.timeline_mode_idx.min(g.available_modes.len() - 1)];
+                let m = g.available_modes[state.timeline_mode_idx.min(g.available_modes.len() - 1)]
+                    .clone();
                 actions.push(StacUiAction::CreateTimeline {
                     group_key: g.group_key.clone(),
                     mode: m,

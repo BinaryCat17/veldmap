@@ -62,8 +62,8 @@ pub(crate) enum BandMathEdit {
         gamma: f32,
     },
     ResetStretch,
-    SetSclEnabled(bool),
-    SetSclMaskBits(u32),
+    SetQaMaskEnabled(bool),
+    SetQaMaskBits(u32),
 }
 
 /// Kind-specific infallible edits for `Timeline` overlay layers.
@@ -90,7 +90,7 @@ pub(crate) enum DemMosaicEdit {
 
 /// Typed infallible edit operation applied to an overlay layer via
 /// [`OverlayManager::edit_layer`] / `SceneState::edit_overlay`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum OverlayEdit {
     SetVisible(bool),
     SetOpacity(f32),
@@ -278,36 +278,36 @@ impl OverlayManager {
     }
 
     fn edit_band_math_layer(&mut self, id: LayerId, bm_edit: BandMathEdit) -> OverlayMutation {
-        let (changed, disabled_scl_streams) =
+        let (changed, disabled_qa_streams) =
             self.stack.get_mut(id).map_or((false, Vec::new()), |layer| {
                 layer.apply_band_math_edit(bm_edit)
             });
-        self.finish_band_math_edit(changed, disabled_scl_streams, bm_edit)
+        self.finish_band_math_edit(changed, disabled_qa_streams, bm_edit)
     }
 
     pub(super) fn finish_band_math_edit(
         &mut self,
         changed: bool,
-        disabled_scl_streams: Vec<veldmap_core::tile::StreamKey>,
+        disabled_qa_streams: Vec<veldmap_core::tile::StreamKey>,
         bm_edit: BandMathEdit,
     ) -> OverlayMutation {
         if changed {
             self.bump_overlay_rev();
         }
-        for sk in disabled_scl_streams {
+        for sk in disabled_qa_streams {
             self.cancel_stream_if_unused(sk);
         }
         if changed
             && matches!(
                 bm_edit,
-                BandMathEdit::SetSclEnabled(_) | BandMathEdit::SetSclMaskBits(_)
+                BandMathEdit::SetQaMaskEnabled(_) | BandMathEdit::SetQaMaskBits(_)
             )
         {
             self.click_inspect.clear();
         }
         OverlayMutation {
             changed,
-            topology_changed: changed && matches!(bm_edit, BandMathEdit::SetSclEnabled(_)),
+            topology_changed: changed && matches!(bm_edit, BandMathEdit::SetQaMaskEnabled(_)),
             ..OverlayMutation::default()
         }
     }

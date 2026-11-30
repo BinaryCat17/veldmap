@@ -1,10 +1,12 @@
 //! Durable workstation session, recent-files, camera bookmarks, swipe layout,
-//! and sanitized local/cloud/`BandMath`/`Timeline` workspace persistence
+//! [`veldmap_core::clock::SceneClock`] state, and sanitized local/cloud/`BandMath`/`Timeline`/
+//! `DemMosaic`/`CatalogMosaic` workspace persistence
 //! (`config_dir/session.json` via `write_json_durable_private()`).
 
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use veldmap_core::geo::Camera;
 use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
@@ -12,17 +14,19 @@ use veldmap_storage::{
 
 use crate::{clamp_opacity, clamp_unit_ratio};
 
+#[cfg(test)]
+pub(crate) use super::layers::SavedLocalRasterEntry;
 pub(crate) use super::layers::{
-    SavedBandAssetSource, SavedBandMathEntry, SavedDemMosaicEntry, SavedLayerEntry,
-    SavedLocalRasterEntry, SavedRemoteAssetRef, SavedRemoteCogEntry, SavedTimelineEntry,
-    SavedTimelineEpochSource,
+    SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
 };
 use super::layers::{default_one_f32, default_true};
+use super::wire::SceneClockWire;
 
-/// Current on-disk schema version for `session.json` (tagged `open_layers`
-/// covering local rasters, sanitized remote COGs, `BandMath`, and `Timeline`,
-/// plus vector `outline_only` and `swipe`).
-pub(super) const SESSION_SCHEMA_VERSION: u32 = 2;
+/// Current on-disk schema version for both `session.json` and portable
+/// `.veldmap.json` project files (`v3`: unified [`WorkspaceSnapshot`] with
+/// `BandExpr`, `DiffSign`, `QaMaskSchema`, `DemMosaic` operands,
+/// `CatalogMosaic`, and `SceneClock`).
+pub(super) const WORKSPACE_SCHEMA_VERSION: u32 = 3;
 
 /// Maximum number of recent files kept in `session.json`.
 const MAX_RECENT_FILES: usize = 16;
@@ -32,6 +36,22 @@ pub(crate) const MAX_BOOKMARKS: usize = 64;
 
 fn default_half_f32() -> f32 {
     0.5
+}
+
+/// Strictly require `version >= WORKSPACE_SCHEMA_VERSION` so older pre-1.0
+/// session/project files fail cleanly instead of being silently misinterpreted.
+pub(super) fn deserialize_v3_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = u32::deserialize(deserializer)?;
+    if v >= WORKSPACE_SCHEMA_VERSION {
+        Ok(v)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "unsupported workspace schema version {v} (requires v{WORKSPACE_SCHEMA_VERSION})"
+        )))
+    }
 }
 
 /// Saved read-only GeoJSON vector layer entry.
@@ -144,72 +164,80 @@ pub(crate) struct CameraBookmark {
     pub(crate) pose: SavedCameraPose,
 }
 
-/// Durable workstation session persisted in `session.json`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Unified workspace state shared identically by [`AppSession`] and portable
+/// [`super::project::ProjectFile`] (`#[serde(flatten)]`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct AppSession {
-    pub(super) version: u32,
+pub(crate) struct WorkspaceSnapshot {
     pub(crate) open_layers: Vec<SavedLayerEntry>,
     pub(crate) open_vectors: Vec<SavedVectorEntry>,
-    pub(crate) recent_files: Vec<PathBuf>,
     pub(crate) bookmarks: Vec<CameraBookmark>,
     pub(crate) last_camera: Option<SavedCameraPose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) swipe: Option<SavedSwipeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scene_clock: Option<SceneClockWire>,
+}
+
+impl WorkspaceSnapshot {
+    /// Normalize bounds, sanitize all remote URLs, and drop invalid entries.
+    pub(crate) fn normalize(&mut self) {
+        self.open_layers.retain_mut(SavedLayerEntry::sanitize);
+        self.open_vectors.retain(|v| !v.path.as_os_str().is_empty());
+        for vec_layer in &mut self.open_vectors {
+            vec_layer.opacity = clamp_opacity(vec_layer.opacity);
+        }
+        self.bookmarks
+            .retain(|b| !b.name.trim().is_empty() && b.pose.is_valid());
+        self.bookmarks.truncate(MAX_BOOKMARKS);
+        if let Some(cam) = self.last_camera
+            && !cam.is_valid()
+        {
+            self.last_camera = None;
+        }
+        let layer_count = self.open_layers.len();
+        if let Some(mut sw) = self.swipe {
+            if sw.normalize(layer_count) {
+                self.swipe = Some(sw);
+            } else {
+                self.swipe = None;
+            }
+        }
+    }
+}
+
+/// Durable workstation session persisted in `session.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AppSession {
+    #[serde(deserialize_with = "deserialize_v3_version")]
+    pub(super) version: u32,
+    #[serde(flatten)]
+    pub(crate) workspace: WorkspaceSnapshot,
+    #[serde(default)]
+    pub(crate) recent_files: Vec<PathBuf>,
 }
 
 impl Default for AppSession {
     fn default() -> Self {
         Self {
-            version: SESSION_SCHEMA_VERSION,
-            open_layers: Vec::new(),
-            open_vectors: Vec::new(),
+            version: WORKSPACE_SCHEMA_VERSION,
+            workspace: WorkspaceSnapshot::default(),
             recent_files: Vec::new(),
-            bookmarks: Vec::new(),
-            last_camera: None,
-            swipe: None,
         }
     }
 }
 
-/// Mutable borrow bundle of workspace fields shared between [`AppSession`] and
-/// portable [`super::project::ProjectFile`] normalization.
-pub(super) struct WorkspaceFieldsMut<'a> {
-    pub(super) version: &'a mut u32,
-    pub(super) open_layers: &'a mut Vec<SavedLayerEntry>,
-    pub(super) open_vectors: &'a mut Vec<SavedVectorEntry>,
-    pub(super) bookmarks: &'a mut Vec<CameraBookmark>,
-    pub(super) last_camera: &'a mut Option<SavedCameraPose>,
-    pub(super) swipe: &'a mut Option<SavedSwipeState>,
+impl Deref for AppSession {
+    type Target = WorkspaceSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.workspace
+    }
 }
 
-/// Shared workspace normalization applied identically to both [`AppSession`]
-/// and portable [`super::project::ProjectFile`] instances.
-pub(super) fn normalize_workspace_fields(fields: WorkspaceFieldsMut<'_>) {
-    *fields.version = SESSION_SCHEMA_VERSION;
-    fields.open_layers.retain_mut(SavedLayerEntry::sanitize);
-    fields
-        .open_vectors
-        .retain(|v| !v.path.as_os_str().is_empty());
-    for vec_layer in fields.open_vectors.iter_mut() {
-        vec_layer.opacity = clamp_opacity(vec_layer.opacity);
-    }
-    fields
-        .bookmarks
-        .retain(|b| !b.name.trim().is_empty() && b.pose.is_valid());
-    fields.bookmarks.truncate(MAX_BOOKMARKS);
-    if let Some(cam) = *fields.last_camera
-        && !cam.is_valid()
-    {
-        *fields.last_camera = None;
-    }
-    let layer_count = fields.open_layers.len();
-    if let Some(mut sw) = *fields.swipe {
-        if sw.normalize(layer_count) {
-            *fields.swipe = Some(sw);
-        } else {
-            *fields.swipe = None;
-        }
+impl DerefMut for AppSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.workspace
     }
 }
 
@@ -217,14 +245,8 @@ impl AppSession {
     /// Normalize bounds, sanitize all remote URLs, deduplicate recent files,
     /// and drop invalid entries.
     pub(super) fn normalize(&mut self) {
-        normalize_workspace_fields(WorkspaceFieldsMut {
-            version: &mut self.version,
-            open_layers: &mut self.open_layers,
-            open_vectors: &mut self.open_vectors,
-            bookmarks: &mut self.bookmarks,
-            last_camera: &mut self.last_camera,
-            swipe: &mut self.swipe,
-        });
+        self.version = WORKSPACE_SCHEMA_VERSION;
+        self.workspace.normalize();
         let mut deduped = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
         for p in self.recent_files.drain(..) {
             if !p.as_os_str().is_empty() && !deduped.contains(&p) {
@@ -249,13 +271,13 @@ impl AppSession {
 
     /// Append a camera bookmark (bounded to `MAX_BOOKMARKS` during normalize).
     pub(crate) fn add_bookmark(&mut self, name: String, pose: SavedCameraPose) {
-        self.bookmarks.push(CameraBookmark { name, pose });
+        self.workspace.bookmarks.push(CameraBookmark { name, pose });
     }
 
     /// Remove the bookmark at `index`, if in bounds.
     pub(crate) fn remove_bookmark(&mut self, index: usize) {
-        if index < self.bookmarks.len() {
-            self.bookmarks.remove(index);
+        if index < self.workspace.bookmarks.len() {
+            self.workspace.bookmarks.remove(index);
         }
     }
 

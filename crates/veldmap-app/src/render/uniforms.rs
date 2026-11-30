@@ -3,8 +3,8 @@
 //! [`super::vector`], and [`super::globe`].
 
 use bytemuck::{Pod, Zeroable};
+use veldmap_core::expr::{VM_CONST_VEC4_COUNT, VM_OP_VEC4_COUNT};
 
-use crate::band_math::BandMathFormula;
 use crate::colormap::PALETTE_LUT_LEN;
 use crate::terrain::{ReliefBlendMode, ReliefMode};
 
@@ -74,44 +74,35 @@ impl ReliefBlendShaderMode {
     }
 }
 
-/// Typed numeric shader mode ID shared across [`BandMathReduceUniform`],
-/// [`BandMathCompositeUniform`], `band_math_reduce.wgsl`, and
-/// `band_math_composite.wgsl`.
+/// Typed numeric shader mode ID shared with `band_math_composite.wgsl`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CompositeShaderMode {
-    /// Normalized difference `(A - B) / (A + B)`.
-    NormalizedDiff = 0,
-    /// Physical difference `A - B`.
-    Difference = 1,
-    /// Physical ratio `A / B`.
-    Ratio = 2,
-    /// 3-band physical RGB composite (also used with `blend: None` to bake Epoch A).
-    RgbComposite = 3,
-    /// Single-band scientific/SAR passthrough (`A`).
-    SingleBandPassthrough = 4,
-    /// Dual-epoch Band Math RGB cross-fade (`rgba0` vs live Epoch B `band0..2 + mask`).
-    BandMathRgbCrossFade = 5,
-    /// Dual-epoch Direct Display RGB cross-fade (`rgba0` vs `rgba1`).
-    DirectDisplayCrossFade = 6,
-    /// Single-slot `rgba0` scratch passthrough (alpha blend; used by `DemMosaic`
-    /// Hillshade Normal, Slope, and Aspect).
-    Rgba0Passthrough = 7,
-    /// Single-slot `rgba0` shadow-calibrated linear-light Multiply drape (used
-    /// by `DemMosaic` Hillshade Multiply with `composite_multiply`).
-    Rgba0Multiply = 8,
+pub(super) enum BandMathCompositeMode {
+    /// Bounded stack-machine scalar [`veldmap_core::expr::BandExpr`].
+    ScalarExpr = 0,
+    /// 3-band physical RGB composite.
+    RgbComposite = 1,
 }
 
-impl CompositeShaderMode {
-    pub(super) const fn from_formula(formula: BandMathFormula) -> Self {
-        match formula {
-            BandMathFormula::NormalizedDiff => Self::NormalizedDiff,
-            BandMathFormula::Difference => Self::Difference,
-            BandMathFormula::Ratio => Self::Ratio,
-            BandMathFormula::RgbComposite => Self::RgbComposite,
-        }
+impl BandMathCompositeMode {
+    pub(super) const fn as_u32(self) -> u32 {
+        self as u32
     }
+}
 
+/// Typed numeric shader mode ID shared with `scratch_present.wgsl`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScratchPresentMode {
+    /// Alpha-blend `rgba0_tex` with layer opacity.
+    Rgba0Passthrough = 0,
+    /// Shadow-calibrated linear-light Multiply drape from `rgba0_tex`.
+    Rgba0Multiply = 1,
+    /// 0%-bleed-through cross-fade between `rgba0_tex` and `rgba1_tex`.
+    RgbaCrossFade = 2,
+}
+
+impl ScratchPresentMode {
     pub(super) const fn as_u32(self) -> u32 {
         self as u32
     }
@@ -220,14 +211,26 @@ pub(super) struct ScratchClearUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ScratchSinglePatchUniform {
+pub(super) struct ScratchBandPatchUniform {
     pub(super) offset_eye: [f32; 3],
     pub(super) scale: f32,
     pub(super) uv_rect: [f32; 4],
     pub(super) offset: f32,
     pub(super) mip_count: u32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct ScratchMaskPatchUniform {
+    pub(super) offset_eye: [f32; 3],
+    pub(super) qa_mode: u32,
+    pub(super) uv_rect: [f32; 4],
+    pub(super) qa_mask_bits: u32,
     pub(super) has_nodata: u32,
     pub(super) nodata_value: u32,
+    pub(super) _pad0: u32,
 }
 
 #[repr(C)]
@@ -243,25 +246,38 @@ pub(super) struct ScratchMrtPatchUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct BandMathReduceUniform {
-    pub(super) mode: u32,
-    pub(super) scl_mask_enabled: u32,
-    pub(super) scl_mask_bits: u32,
+    pub(super) ops: [[u32; 4]; VM_OP_VEC4_COUNT],
+    pub(super) consts: [[f32; 4]; VM_CONST_VEC4_COUNT],
+    pub(super) op_len: u32,
+    pub(super) mask_enabled: u32,
     pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct BandMathCompositeUniform {
-    pub(super) opacity: f32,
-    pub(super) mode: u32,
-    pub(super) stretch_min: f32,
-    pub(super) stretch_inv_range: f32,
+    pub(super) ops: [[u32; 4]; VM_OP_VEC4_COUNT],
+    pub(super) consts: [[f32; 4]; VM_CONST_VEC4_COUNT],
     pub(super) rgb_min: [f32; 4],
     pub(super) rgb_inv_range: [f32; 4],
+    pub(super) stretch_min: f32,
+    pub(super) stretch_inv_range: f32,
+    pub(super) mode: u32,
+    pub(super) op_len: u32,
     pub(super) invert_colormap: u32,
-    pub(super) scl_mask_enabled: u32,
-    pub(super) scl_mask_bits: u32,
+    pub(super) mask_enabled: u32,
     pub(super) diff_slot: u32,
+    pub(super) diff_sign: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct ScratchPresentUniform {
+    pub(super) mode: u32,
+    pub(super) opacity: f32,
+    pub(super) blend_t: f32,
+    pub(super) _pad0: u32,
 }
 
 /// Rust-side WGSL uniform struct layout descriptor computed directly from
@@ -278,21 +294,46 @@ pub struct UniformLayoutSpec {
     pub fields: &'static [(&'static str, usize)],
 }
 
-/// Emit both compile-time `size_of` / `offset_of!` assertions and the
-/// test-only [`UNIFORM_LAYOUT_SPECS`] table from a single canonical definition.
-macro_rules! define_uniform_layouts {
+struct UniformSlotSpec {
+    layout_label: &'static str,
+    bind_group_label: &'static str,
+    binding_size: usize,
+}
+
+/// Single-source uniform registration macro generating:
+/// - compile-time `size_of` and `offset_of!` layout assertions for all static
+///   and dynamic uniforms,
+/// - test-only [`UNIFORM_LAYOUT_SPECS`] for `naga` auto-discovery parity checks,
+/// - [`UniformSlot`], [`UNIFORM_SLOT_COUNT`], `UniformSlot::ALL`, and
+///   `UniformSlot::spec()`.
+macro_rules! define_uniforms {
     (
-        $(
-            $ty:ident ($size:expr) {
-                $( $field:ident => $offset:expr ),* $(,)?
-            }
-        ),* $(,)?
+        static {
+            $(
+                $s_ty:ident ($s_size:expr) {
+                    $( $s_field:ident => $s_offset:expr ),* $(,)?
+                }
+            ),* $(,)?
+        }
+        dynamic {
+            $(
+                $slot:ident => $d_ty:ident ($d_size:expr, $layout_lbl:expr, $bg_lbl:expr) {
+                    $( $d_field:ident => $d_offset:expr ),* $(,)?
+                }
+            ),* $(,)?
+        }
     ) => {
         const _: () = {
             $(
-                assert!(std::mem::size_of::<$ty>() == $size);
+                assert!(std::mem::size_of::<$s_ty>() == $s_size);
                 $(
-                    assert!(std::mem::offset_of!($ty, $field) == $offset);
+                    assert!(std::mem::offset_of!($s_ty, $s_field) == $s_offset);
+                )*
+            )*
+            $(
+                assert!(std::mem::size_of::<$d_ty>() == $d_size);
+                $(
+                    assert!(std::mem::offset_of!($d_ty, $d_field) == $d_offset);
                 )*
             )*
         };
@@ -303,228 +344,237 @@ macro_rules! define_uniform_layouts {
         pub const UNIFORM_LAYOUT_SPECS: &[UniformLayoutSpec] = &[
             $(
                 UniformLayoutSpec {
-                    wgsl_name: stringify!($ty),
-                    size: std::mem::size_of::<$ty>(),
+                    wgsl_name: stringify!($s_ty),
+                    size: std::mem::size_of::<$s_ty>(),
                     fields: &[
-                        $( (stringify!($field), std::mem::offset_of!($ty, $field)) ),*
+                        $( (stringify!($s_field), std::mem::offset_of!($s_ty, $s_field)) ),*
+                    ],
+                },
+            )*
+            $(
+                UniformLayoutSpec {
+                    wgsl_name: stringify!($d_ty),
+                    size: std::mem::size_of::<$d_ty>(),
+                    fields: &[
+                        $( (stringify!($d_field), std::mem::offset_of!($d_ty, $d_field)) ),*
                     ],
                 },
             )*
         ];
+
+        /// Typed index into the frame-wide [`DynamicUniformArena`] bind-group
+        /// slots and [`super::pipelines::SharedLayouts`] dynamic-uniform layouts.
+        #[repr(usize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum UniformSlot {
+            $( $slot, )*
+        }
+
+        /// Number of typed dynamic-uniform bind-group slots backed by
+        /// [`DynamicUniformArena`].
+        pub(super) const UNIFORM_SLOT_COUNT: usize =
+            [$( UniformSlot::$slot, )*].len();
+
+        impl UniformSlot {
+            pub(super) const ALL: [Self; UNIFORM_SLOT_COUNT] = [
+                $( Self::$slot, )*
+            ];
+
+            pub(super) const fn index(self) -> usize {
+                self as usize
+            }
+
+            const fn spec(self) -> UniformSlotSpec {
+                match self {
+                    $(
+                        Self::$slot => UniformSlotSpec {
+                            layout_label: $layout_lbl,
+                            bind_group_label: $bg_lbl,
+                            binding_size: std::mem::size_of::<$d_ty>(),
+                        },
+                    )*
+                }
+            }
+
+            pub(super) const fn layout_label(self) -> &'static str {
+                self.spec().layout_label
+            }
+
+            const fn bind_group_label(self) -> &'static str {
+                self.spec().bind_group_label
+            }
+
+            pub(super) const fn binding_size(self) -> usize {
+                self.spec().binding_size
+            }
+        }
     };
 }
 
-define_uniform_layouts! {
-    CameraUniform (80) {
-        view_proj => 0,
-        grid_step_deg => 64,
-        grid_width_px => 68,
-        polar_r_cap => 72,
-    },
-    TileUniform (48) {
-        offset_eye => 0,
-        tile_kind => 12,
-        uv_rect => 16,
-        grid_anchor => 32,
-    },
-    OverlayPatchUniform (32) {
-        offset_eye => 0,
-        opacity => 12,
-        uv_rect => 16,
-    },
-    ScientificPatchUniform (64) {
-        offset_eye => 0,
-        opacity => 12,
-        uv_rect => 16,
-        scale => 32,
-        offset => 36,
-        stretch_min => 40,
-        stretch_inv_range => 44,
-        stretch_mode => 48,
-        invert_colormap => 52,
-        mip_count => 56,
-    },
-    CategoricalPatchUniform (48) {
-        offset_eye => 0,
-        opacity => 12,
-        uv_rect => 16,
-        has_nodata => 32,
-        nodata_value => 36,
-    },
-    ReliefPatchUniform (80) {
-        offset_eye => 0,
-        opacity => 12,
-        uv_rect => 16,
-        scale => 32,
-        offset => 36,
-        sun_azimuth_rad => 40,
-        sun_altitude_rad => 44,
-        z_factor => 48,
-        slope_inv_max_deg => 52,
-        relief_mode => 56,
-        blend_mode => 60,
-        carrier_level => 64,
-        invert_colormap => 68,
-    },
-    PaletteUniform (4096) {
-        entries => 0,
-    },
-    VectorUniform (48) {
-        offset_eye => 0,
-        point_radius_m => 12,
-        color => 16,
-        viewport_inv_size => 32,
-        stroke_half_width_px => 40,
-        hatch_spacing_px => 44,
-    },
-    ScratchClearUniform (16) {
-        nan_bits => 0,
-    },
-    ScratchSinglePatchUniform (48) {
-        offset_eye => 0,
-        scale => 12,
-        uv_rect => 16,
-        offset => 32,
-        mip_count => 36,
-        has_nodata => 40,
-        nodata_value => 44,
-    },
-    ScratchMrtPatchUniform (160) {
-        offset_eye => 0,
-        nan_bits => 12,
-        uv_rects => 16,
-        scale_offsets => 80,
-        mip_counts => 144,
-    },
-    BandMathReduceUniform (16) {
-        mode => 0,
-        scl_mask_enabled => 4,
-        scl_mask_bits => 8,
-    },
-    BandMathCompositeUniform (64) {
-        opacity => 0,
-        mode => 4,
-        stretch_min => 8,
-        stretch_inv_range => 12,
-        rgb_min => 16,
-        rgb_inv_range => 32,
-        invert_colormap => 48,
-        scl_mask_enabled => 52,
-        scl_mask_bits => 56,
-        diff_slot => 60,
-    },
-}
-
-/// Number of typed dynamic-uniform bind-group slots backed by
-/// [`DynamicUniformArena`].
-pub(super) const UNIFORM_SLOT_COUNT: usize = 10;
-
-/// Typed index into the frame-wide [`DynamicUniformArena`] bind-group slots and
-/// [`super::pipelines::SharedLayouts`] dynamic-uniform layouts.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum UniformSlot {
-    Tile = 0,
-    Overlay = 1,
-    Scientific = 2,
-    Categorical = 3,
-    Relief = 4,
-    Vector = 5,
-    ScratchSingle = 6,
-    ScratchMrt = 7,
-    BandMathComposite = 8,
-    BandMathReduce = 9,
-}
-
-struct UniformSlotSpec {
-    layout_label: &'static str,
-    bind_group_label: &'static str,
-    binding_size: usize,
-}
-
-impl UniformSlot {
-    pub(super) const ALL: [Self; UNIFORM_SLOT_COUNT] = [
-        Self::Tile,
-        Self::Overlay,
-        Self::Scientific,
-        Self::Categorical,
-        Self::Relief,
-        Self::Vector,
-        Self::ScratchSingle,
-        Self::ScratchMrt,
-        Self::BandMathComposite,
-        Self::BandMathReduce,
-    ];
-
-    pub(super) const fn index(self) -> usize {
-        self as usize
+define_uniforms! {
+    static {
+        CameraUniform (80) {
+            view_proj => 0,
+            grid_step_deg => 64,
+            grid_width_px => 68,
+            polar_r_cap => 72,
+        },
+        PaletteUniform (4096) {
+            entries => 0,
+        },
+        ScratchClearUniform (16) {
+            nan_bits => 0,
+        },
     }
-
-    const fn spec(self) -> UniformSlotSpec {
-        match self {
-            Self::Tile => UniformSlotSpec {
-                layout_label: "globe per-tile dynamic uniform layout",
-                bind_group_label: "arena tile dynamic uniform bind group",
-                binding_size: std::mem::size_of::<TileUniform>(),
-            },
-            Self::Overlay => UniformSlotSpec {
-                layout_label: "overlay patch dynamic uniform layout",
-                bind_group_label: "arena overlay dynamic uniform bind group",
-                binding_size: std::mem::size_of::<OverlayPatchUniform>(),
-            },
-            Self::Scientific => UniformSlotSpec {
-                layout_label: "scientific overlay patch dynamic uniform layout",
-                bind_group_label: "arena scientific overlay dynamic uniform bind group",
-                binding_size: std::mem::size_of::<ScientificPatchUniform>(),
-            },
-            Self::Categorical => UniformSlotSpec {
-                layout_label: "categorical overlay patch dynamic uniform layout",
-                bind_group_label: "arena categorical overlay dynamic uniform bind group",
-                binding_size: std::mem::size_of::<CategoricalPatchUniform>(),
-            },
-            Self::Relief => UniformSlotSpec {
-                layout_label: "terrain relief overlay patch dynamic uniform layout",
-                bind_group_label: "arena terrain relief overlay dynamic uniform bind group",
-                binding_size: std::mem::size_of::<ReliefPatchUniform>(),
-            },
-            Self::Vector => UniformSlotSpec {
-                layout_label: "vector dynamic uniform layout",
-                bind_group_label: "arena vector dynamic uniform bind group",
-                binding_size: std::mem::size_of::<VectorUniform>(),
-            },
-            Self::ScratchSingle => UniformSlotSpec {
-                layout_label: "scratch single-band patch dynamic uniform layout",
-                bind_group_label: "arena scratch single-band dynamic uniform bind group",
-                binding_size: std::mem::size_of::<ScratchSinglePatchUniform>(),
-            },
-            Self::ScratchMrt => UniformSlotSpec {
-                layout_label: "scratch MRT patch dynamic uniform layout",
-                bind_group_label: "arena scratch MRT dynamic uniform bind group",
-                binding_size: std::mem::size_of::<ScratchMrtPatchUniform>(),
-            },
-            Self::BandMathComposite => UniformSlotSpec {
-                layout_label: "band-math composite dynamic uniform layout",
-                bind_group_label: "arena band-math composite dynamic uniform bind group",
-                binding_size: std::mem::size_of::<BandMathCompositeUniform>(),
-            },
-            Self::BandMathReduce => UniformSlotSpec {
-                layout_label: "band-math reduce dynamic uniform layout",
-                bind_group_label: "arena band-math reduce dynamic uniform bind group",
-                binding_size: std::mem::size_of::<BandMathReduceUniform>(),
-            },
-        }
-    }
-
-    pub(super) const fn layout_label(self) -> &'static str {
-        self.spec().layout_label
-    }
-
-    const fn bind_group_label(self) -> &'static str {
-        self.spec().bind_group_label
-    }
-
-    pub(super) const fn binding_size(self) -> usize {
-        self.spec().binding_size
+    dynamic {
+        Tile => TileUniform (
+            48,
+            "globe per-tile dynamic uniform layout",
+            "arena tile dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            tile_kind => 12,
+            uv_rect => 16,
+            grid_anchor => 32,
+        },
+        Overlay => OverlayPatchUniform (
+            32,
+            "overlay patch dynamic uniform layout",
+            "arena overlay dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            opacity => 12,
+            uv_rect => 16,
+        },
+        Scientific => ScientificPatchUniform (
+            64,
+            "scientific overlay patch dynamic uniform layout",
+            "arena scientific overlay dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            opacity => 12,
+            uv_rect => 16,
+            scale => 32,
+            offset => 36,
+            stretch_min => 40,
+            stretch_inv_range => 44,
+            stretch_mode => 48,
+            invert_colormap => 52,
+            mip_count => 56,
+        },
+        Categorical => CategoricalPatchUniform (
+            48,
+            "categorical overlay patch dynamic uniform layout",
+            "arena categorical overlay dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            opacity => 12,
+            uv_rect => 16,
+            has_nodata => 32,
+            nodata_value => 36,
+        },
+        Relief => ReliefPatchUniform (
+            80,
+            "terrain relief overlay patch dynamic uniform layout",
+            "arena terrain relief overlay dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            opacity => 12,
+            uv_rect => 16,
+            scale => 32,
+            offset => 36,
+            sun_azimuth_rad => 40,
+            sun_altitude_rad => 44,
+            z_factor => 48,
+            slope_inv_max_deg => 52,
+            relief_mode => 56,
+            blend_mode => 60,
+            carrier_level => 64,
+            invert_colormap => 68,
+        },
+        Vector => VectorUniform (
+            48,
+            "vector dynamic uniform layout",
+            "arena vector dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            point_radius_m => 12,
+            color => 16,
+            viewport_inv_size => 32,
+            stroke_half_width_px => 40,
+            hatch_spacing_px => 44,
+        },
+        ScratchBand => ScratchBandPatchUniform (
+            48,
+            "scratch single-band patch dynamic uniform layout",
+            "arena scratch single-band dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            scale => 12,
+            uv_rect => 16,
+            offset => 32,
+            mip_count => 36,
+        },
+        ScratchMask => ScratchMaskPatchUniform (
+            48,
+            "scratch QA mask patch dynamic uniform layout",
+            "arena scratch QA mask dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            qa_mode => 12,
+            uv_rect => 16,
+            qa_mask_bits => 32,
+            has_nodata => 36,
+            nodata_value => 40,
+        },
+        ScratchMrt => ScratchMrtPatchUniform (
+            160,
+            "scratch MRT patch dynamic uniform layout",
+            "arena scratch MRT dynamic uniform bind group"
+        ) {
+            offset_eye => 0,
+            nan_bits => 12,
+            uv_rects => 16,
+            scale_offsets => 80,
+            mip_counts => 144,
+        },
+        BandMathComposite => BandMathCompositeUniform (
+            256,
+            "band-math composite dynamic uniform layout",
+            "arena band-math composite dynamic uniform bind group"
+        ) {
+            ops => 0,
+            consts => 128,
+            rgb_min => 192,
+            rgb_inv_range => 208,
+            stretch_min => 224,
+            stretch_inv_range => 228,
+            mode => 232,
+            op_len => 236,
+            invert_colormap => 240,
+            mask_enabled => 244,
+            diff_slot => 248,
+            diff_sign => 252,
+        },
+        BandMathReduce => BandMathReduceUniform (
+            208,
+            "band-math reduce dynamic uniform layout",
+            "arena band-math reduce dynamic uniform bind group"
+        ) {
+            ops => 0,
+            consts => 128,
+            op_len => 192,
+            mask_enabled => 196,
+        },
+        ScratchPresent => ScratchPresentUniform (
+            16,
+            "scratch present dynamic uniform layout",
+            "arena scratch present dynamic uniform bind group"
+        ) {
+            mode => 0,
+            opacity => 4,
+            blend_t => 8,
+        },
     }
 }
 
@@ -565,9 +615,9 @@ fn dynamic_uniform_bind_group(
 }
 
 /// Frame-wide dynamic uniform arena shared across globe body, post-body
-/// display/scientific/categorical raster overlays, Band Math scratch
-/// (`ScratchSingle`, `ScratchMrt`) and composite passes, vector overlays, and
-/// graticule passes.
+/// display/scientific/categorical raster overlays, Band Math / QA scratch
+/// (`ScratchBand`, `ScratchMask`, `ScratchMrt`), composite/reduce/present
+/// passes, vector overlays, and graticule passes.
 pub(super) struct DynamicUniformArena {
     alignment: u32,
     staging: Vec<u8>,

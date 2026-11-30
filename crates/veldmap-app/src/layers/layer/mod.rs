@@ -18,7 +18,7 @@ use crate::render::ScratchDemand;
 use crate::{clamp_opacity, display_name_from_path};
 
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
-use super::band_math::{BandMathLayerData, BandMathStyle};
+use super::band_math::{BandMathBand, BandMathLayerData, BandMathOperand, BandMathStyle};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_LOAD_MPP};
 use super::mosaic::{
     CatalogMosaicOpenRequest, CatalogTemporalMosaic, DynamicSceneMosaic, VISUAL_MAX_MPP,
@@ -33,14 +33,10 @@ use super::{CrsOverride, LayerId, LayerInitOptions};
 use self::reload::ReloadState;
 
 /// Iterator over every actively rendered or prefetched [`LayerStream`] owned
-/// by an [`OverlayLayer`] (omitting a `BandMath` layer's `SCL` stream while its
-/// cloud mask is toggled off).
+/// by an [`OverlayLayer`] (omitting a `BandMath` layer's QA mask stream while
+/// masking is toggled off).
 pub(super) enum ActiveStreams<'a> {
     Single(Option<&'a LayerStream>),
-    BandMath {
-        bands: std::slice::Iter<'a, RasterAsset>,
-        scl: Option<&'a LayerStream>,
-    },
     Many(std::vec::IntoIter<&'a LayerStream>),
 }
 
@@ -50,9 +46,6 @@ impl<'a> Iterator for ActiveStreams<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Single(slot) => slot.take(),
-            Self::BandMath { bands, scl } => {
-                bands.next().map(RasterAsset::stream).or_else(|| scl.take())
-            }
             Self::Many(iter) => iter.next(),
         }
     }
@@ -161,7 +154,11 @@ pub(super) fn build_single_raster_parts(
         .and_then(|s| s.resolve_stream_spec(desc))
         .unwrap_or_else(|| {
             if is_scl {
-                stream_spec_for_band(BandKey::Index(0), PixelFormat::R8Uint)
+                let fmt = desc
+                    .band_info(BandKey::Index(0))
+                    .and_then(|b| b.sample_type.categorical_pixel_format())
+                    .unwrap_or(PixelFormat::R8Uint);
+                stream_spec_for_band(BandKey::Index(0), fmt)
             } else {
                 source.default_stream_spec()
             }
@@ -275,26 +272,53 @@ impl OverlayLayer {
         })
     }
 
-    /// Construct a multi-asset GPU Band Math / RGB Composite overlay layer.
-    ///
-    /// Precondition: `bands` is non-empty (`2` for scalar formulas, `3` for
-    /// RGB composites).
+    /// Construct a multi-asset GPU Band Math / RGB Composite overlay layer
+    /// from concrete [`RasterAsset`] bands.
+    #[cfg(test)]
     pub(super) fn from_band_math(
         id: LayerId,
         name: String,
         bands: Vec<RasterAsset>,
-        scl: Option<RasterAsset>,
+        qa: Option<RasterAsset>,
         style: BandMathStyle,
         visible: bool,
         opacity: f32,
     ) -> Self {
         debug_assert!(!bands.is_empty());
-        let any_remote = bands.iter().any(RasterAsset::is_remote)
-            || scl.as_ref().is_some_and(RasterAsset::is_remote);
+        let data = BandMathLayerData::from_assets(bands, qa, style);
+        Self::from_band_math_data(id, name, data, visible, opacity)
+    }
+
+    /// Construct a multi-asset GPU Band Math overlay layer from generalized
+    /// [`BandMathBand`] operands (including virtual `DemMosaic` operands for
+    /// Forestry `CHM = Local DSM - Global COP-DEM`).
+    pub(super) fn from_band_math_operands(
+        id: LayerId,
+        name: String,
+        bands: Vec<BandMathBand>,
+        qa: Option<RasterAsset>,
+        style: BandMathStyle,
+        visible: bool,
+        opacity: f32,
+    ) -> Self {
+        debug_assert!(!bands.is_empty());
+        let data = BandMathLayerData::new(bands, qa, style);
+        Self::from_band_math_data(id, name, data, visible, opacity)
+    }
+
+    fn from_band_math_data(
+        id: LayerId,
+        name: String,
+        data: BandMathLayerData,
+        visible: bool,
+        opacity: f32,
+    ) -> Self {
+        let any_remote =
+            data.has_dem_mosaic_operand() || data.assets().into_iter().any(RasterAsset::is_remote);
         Self {
             id,
             name,
-            kind: LayerKind::BandMath(Box::new(BandMathLayerData { bands, scl, style })),
+            kind: LayerKind::BandMath(Box::new(data)),
             pin_root: !any_remote,
             last_error: None,
             visible,
@@ -392,12 +416,9 @@ impl OverlayLayer {
     pub(in crate::layers) fn supports_slope_metric(&self) -> bool {
         match &self.kind {
             LayerKind::DynamicMosaic(m) => m.as_static_grid().is_some(),
-            LayerKind::SingleRaster { asset, .. } => asset
-                .source()
-                .description()
-                .indexed_bands()
-                .next()
-                .is_some(),
+            LayerKind::SingleRaster { asset, .. } => {
+                asset.source().description().data_bands().next().is_some()
+            }
             LayerKind::BandMath(_) => false,
             LayerKind::Timeline(tl) => tl.band_math_style().is_none(),
         }
@@ -429,7 +450,9 @@ impl OverlayLayer {
     pub(super) fn is_remote(&self) -> bool {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => asset.is_remote(),
-            LayerKind::BandMath(bm) => bm.assets().any(RasterAsset::is_remote),
+            LayerKind::BandMath(bm) => {
+                bm.has_dem_mosaic_operand() || bm.assets().into_iter().any(RasterAsset::is_remote)
+            }
             LayerKind::Timeline(tl) => tl.is_remote(),
             LayerKind::DynamicMosaic(_) => true,
         }
@@ -438,7 +461,7 @@ impl OverlayLayer {
     pub(super) fn remote_url(&self) -> Option<&str> {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => asset.remote_url(),
-            LayerKind::BandMath(bm) => bm.assets().find_map(RasterAsset::remote_url),
+            LayerKind::BandMath(bm) => bm.assets().into_iter().find_map(RasterAsset::remote_url),
             LayerKind::Timeline(tl) => tl.remote_url(),
             LayerKind::DynamicMosaic(m) => m.as_static_grid().map(DemMosaicLayerData::base_url),
         }
@@ -450,8 +473,25 @@ impl OverlayLayer {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => out.push(asset.source_id()),
             LayerKind::BandMath(bm) => {
-                for a in bm.assets() {
-                    let src = a.source_id();
+                for b in &bm.bands {
+                    match &b.operand {
+                        BandMathOperand::Asset(a) => {
+                            let src = a.source_id();
+                            if !out.contains(&src) {
+                                out.push(src);
+                            }
+                        }
+                        BandMathOperand::DemMosaic(d) => {
+                            for src in d.all_source_ids() {
+                                if !out.contains(&src) {
+                                    out.push(src);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(qa) = &bm.qa {
+                    let src = qa.source_id();
                     if !out.contains(&src) {
                         out.push(src);
                     }
@@ -466,7 +506,12 @@ impl OverlayLayer {
     pub(super) fn has_source(&self, source_id: SourceId) -> bool {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => asset.source_id() == source_id,
-            LayerKind::BandMath(bm) => bm.assets().any(|a| a.source_id() == source_id),
+            LayerKind::BandMath(bm) => {
+                bm.bands.iter().any(|b| match &b.operand {
+                    BandMathOperand::Asset(a) => a.source_id() == source_id,
+                    BandMathOperand::DemMosaic(d) => d.has_source(source_id),
+                }) || bm.qa.as_ref().is_some_and(|q| q.source_id() == source_id)
+            }
             LayerKind::Timeline(tl) => tl.has_source(source_id),
             LayerKind::DynamicMosaic(m) => m.has_source(source_id),
         }
@@ -477,28 +522,43 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, .. } => {
                 asset.source_id() == source_id && asset.source().is_remote()
             }
-            LayerKind::BandMath(bm) => bm
-                .assets()
-                .any(|a| a.source_id() == source_id && a.source().is_remote()),
+            LayerKind::BandMath(bm) => {
+                bm.bands.iter().any(|b| match &b.operand {
+                    BandMathOperand::Asset(a) => {
+                        a.source_id() == source_id && a.source().is_remote()
+                    }
+                    BandMathOperand::DemMosaic(d) => d.has_source(source_id),
+                }) || bm
+                    .qa
+                    .as_ref()
+                    .is_some_and(|q| q.source_id() == source_id && q.source().is_remote())
+            }
             LayerKind::Timeline(tl) => tl.has_remote_source(source_id),
             LayerKind::DynamicMosaic(m) => m.has_source(source_id),
         }
     }
 
     /// Iterate over every actively rendered or prefetched [`LayerStream`] owned
-    /// by this layer (omitting a `BandMath` layer's `SCL` stream while its
-    /// cloud mask is toggled off).
+    /// by this layer (omitting a `BandMath` layer's QA stream while masking is
+    /// toggled off).
     pub(super) fn streams(&self) -> ActiveStreams<'_> {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => ActiveStreams::Single(Some(asset.stream())),
-            LayerKind::BandMath(bm) => ActiveStreams::BandMath {
-                bands: bm.bands.iter(),
-                scl: bm
-                    .style
-                    .scl_mask_enabled()
-                    .then(|| bm.scl.as_ref().map(RasterAsset::stream))
-                    .flatten(),
-            },
+            LayerKind::BandMath(bm) => {
+                let mut out = Vec::with_capacity(bm.bands.len() + 1);
+                for b in &bm.bands {
+                    match &b.operand {
+                        BandMathOperand::Asset(a) => out.push(a.stream()),
+                        BandMathOperand::DemMosaic(d) => out.extend(d.active_streams()),
+                    }
+                }
+                if bm.style.qa_mask_enabled()
+                    && let Some(qa) = &bm.qa
+                {
+                    out.push(qa.stream());
+                }
+                ActiveStreams::Many(out.into_iter())
+            }
             LayerKind::Timeline(tl) => ActiveStreams::Many(tl.active_streams().into_iter()),
             LayerKind::DynamicMosaic(m) => ActiveStreams::Many(m.active_streams().into_iter()),
         }
@@ -514,16 +574,33 @@ impl OverlayLayer {
         }
     }
 
-    /// Collect every [`StreamKey`] owned by this layer (including disabled
-    /// `SCL`, inactive open timeline epochs, and historically opened mosaic
-    /// scenes), used for cancelling orphaned jobs when hiding or removing.
+    /// Collect every [`StreamKey`] owned by this layer (including disabled QA,
+    /// inactive open timeline epochs, and historically opened mosaic scenes),
+    /// used for cancelling orphaned jobs when hiding or removing.
     pub(super) fn all_stream_keys(&self) -> Vec<StreamKey> {
         match &self.kind {
             LayerKind::SingleRaster { asset, .. } => vec![asset.meta().stream_key()],
             LayerKind::BandMath(bm) => {
-                let mut keys = Vec::with_capacity(bm.bands.len() + usize::from(bm.scl.is_some()));
-                for a in bm.assets() {
-                    let key = a.meta().stream_key();
+                let mut keys = Vec::with_capacity(bm.bands.len() + usize::from(bm.qa.is_some()));
+                for b in &bm.bands {
+                    match &b.operand {
+                        BandMathOperand::Asset(a) => {
+                            let key = a.meta().stream_key();
+                            if !keys.contains(&key) {
+                                keys.push(key);
+                            }
+                        }
+                        BandMathOperand::DemMosaic(d) => {
+                            for key in d.all_stream_keys() {
+                                if !keys.contains(&key) {
+                                    keys.push(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(qa) = &bm.qa {
+                    let key = qa.meta().stream_key();
                     if !keys.contains(&key) {
                         keys.push(key);
                     }
@@ -585,7 +662,7 @@ impl OverlayLayer {
                 let _ = asset.observe_stream_tile_bytes(stream, bytes);
             }
             LayerKind::BandMath(bm) => {
-                for a in bm.assets_mut() {
+                for a in bm.all_assets_mut() {
                     let _ = a.observe_stream_tile_bytes(stream, bytes);
                 }
             }
@@ -695,7 +772,14 @@ impl OverlayLayer {
         match &mut self.kind {
             LayerKind::Timeline(tl) => tl.cancel_all_loading(),
             LayerKind::DynamicMosaic(m) => m.cancel_all_loading(),
-            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) => {}
+            LayerKind::BandMath(bm) => {
+                for b in &mut bm.bands {
+                    if let BandMathOperand::DemMosaic(d) = &mut b.operand {
+                        d.cancel_all_loading();
+                    }
+                }
+            }
+            LayerKind::SingleRaster { .. } => {}
         }
     }
 }
@@ -779,7 +863,11 @@ impl OverlayLayer {
     ) {
         match &mut self.kind {
             LayerKind::SingleRaster { asset, .. } => asset.stream_mut().replace_wanted(tiles),
-            LayerKind::BandMath(bm) => bm.bands[0].stream_mut().replace_wanted(tiles),
+            LayerKind::BandMath(bm) => {
+                if let Some(a) = bm.bands[0].as_asset_mut() {
+                    a.stream_mut().replace_wanted(tiles);
+                }
+            }
             LayerKind::Timeline(tl) => {
                 let active_idx = tl.active_idx();
                 if let Some(content) = tl.epoch_content_mut(active_idx) {

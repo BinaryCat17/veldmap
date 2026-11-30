@@ -26,14 +26,14 @@ use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::sample_terrain_from_3x3;
 use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RegionChunkPlan};
 
-use crate::colormap::sentinel2_scl_class_name;
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
     AnalyticsTargetKind, BandInputSpec, BandWindowReader, CatalogMosaicEvalScene, DemMosaicTarget,
-    EvalLayerTarget, EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES, PreparedScalarEvaluator,
-    ProjectedPolygonMask, ScalarEvalSpec, SclMaskConfig, collection_geocells,
-    eval_scalar_from_samples, gather_3x3_window, open_dem_mosaic_geocell_for_eval,
-    open_timeline_epoch_for_eval, partition_ref_batches, safe_remote_batch_cap_bytes,
+    EvalBandInput, EvalLayerTarget, EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES,
+    PreparedScalarEvaluator, ProjectedPolygonMask, QaMaskConfig, ScalarEvalSpec,
+    collection_geocells, eval_scalar_from_samples, gather_3x3_window,
+    open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval, partition_ref_batches,
+    safe_remote_batch_cap_bytes,
 };
 
 use super::csv::normalize_iso8601_utc;
@@ -157,16 +157,16 @@ fn eval_pixel_on_spec(
     lon_deg: f64,
     metric: AnalyticsMetric,
     ctx: &DecodeContext<'_>,
-) -> Result<(EvalPixelOutcome, Option<u16>), String> {
+) -> Result<(EvalPixelOutcome, Option<u32>, Option<String>), String> {
     match spec {
         ScalarEvalSpec::Single { input, .. } => {
             if metric == AnalyticsMetric::SlopeDeg {
                 let outcome = eval_pixel_slope_on_band(target, input, lat_deg, lon_deg, ctx)?;
-                return Ok((outcome, None));
+                return Ok((outcome, None, None));
             }
             let mut refreshed_once = false;
             let Some((px, py)) = input.pixel_at(lat_deg, lon_deg) else {
-                return Ok((EvalPixelOutcome::Nodata, None));
+                return Ok((EvalPixelOutcome::Nodata, None, None));
             };
             let mut win = BandWindowReader::decode_rect(
                 &target.ctx,
@@ -177,56 +177,112 @@ fn eval_pixel_on_spec(
                 ctx,
             )?;
             let val = win.sample_f64(px, py);
-            let outcome =
-                eval_scalar_from_samples(None, &[val], false, None, false, SclMaskConfig::DISABLED);
-            Ok((outcome, None))
+            let outcome = eval_scalar_from_samples(
+                None,
+                &[val],
+                false,
+                None,
+                false,
+                &QaMaskConfig::disabled(),
+            );
+            Ok((outcome, None, None))
         }
         ScalarEvalSpec::BandMath {
-            formula,
+            expr,
             bands,
-            scl,
-            scl_mask,
+            qa,
+            qa_mask,
             ..
         } => {
             reject_slope_metric(metric)?;
             let mut vals = Vec::with_capacity(bands.len());
-            for band in bands.iter_mut() {
-                let mut band_refreshed = false;
-                if let Some((px, py)) = band.pixel_at(lat_deg, lon_deg) {
-                    let mut win = BandWindowReader::decode_rect(
-                        &target.ctx,
-                        band,
-                        PixelRect::new(px, py, 1, 1),
-                        ChunkCachePolicy::ReadWrite,
-                        &mut band_refreshed,
-                        ctx,
-                    )?;
-                    vals.push(win.sample_f64(px, py));
-                } else {
-                    vals.push(None);
+            for band_input in bands.iter_mut() {
+                match band_input {
+                    EvalBandInput::Single(band) => {
+                        let mut band_refreshed = false;
+                        if let Some((px, py)) = band.pixel_at(lat_deg, lon_deg) {
+                            let mut win = BandWindowReader::decode_rect(
+                                &target.ctx,
+                                band,
+                                PixelRect::new(px, py, 1, 1),
+                                ChunkCachePolicy::ReadWrite,
+                                &mut band_refreshed,
+                                ctx,
+                            )?;
+                            vals.push(win.sample_f64(px, py).map(|v| v * band.value_scale));
+                        } else {
+                            vals.push(None);
+                        }
+                    }
+                    EvalBandInput::DemMosaic {
+                        target: dm_target,
+                        value_scale,
+                    } => {
+                        let val = if let Some(coord) = GeocellCoord::from_lat_lon(lat_deg, lon_deg)
+                            && !dm_target.negative_ocean.contains(&coord)
+                        {
+                            let mut geocell_opt = dm_target.open_geocells.get(&coord).cloned();
+                            if geocell_opt.is_none() {
+                                geocell_opt = open_dem_mosaic_geocell_for_eval(
+                                    &target.ctx,
+                                    dm_target.preset,
+                                    &dm_target.base_url,
+                                    coord,
+                                    ctx.cancel,
+                                )?;
+                            }
+                            if let Some(mut geocell) = geocell_opt
+                                && let Some((px, py)) = geocell.pixel_at(lat_deg, lon_deg)
+                            {
+                                let mut refreshed = false;
+                                let mut win = BandWindowReader::decode_rect(
+                                    &target.ctx,
+                                    &mut geocell,
+                                    PixelRect::new(px, py, 1, 1),
+                                    ChunkCachePolicy::ReadWrite,
+                                    &mut refreshed,
+                                    ctx,
+                                )?;
+                                win.sample_f64(px, py)
+                                    .map(|v| v * geocell.vertical_to_metres * *value_scale)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        vals.push(val);
+                    }
                 }
             }
-            let scl_class = if let Some(scl_band) = scl.as_mut() {
-                let mut scl_refreshed = false;
-                if let Some((px, py)) = scl_band.pixel_at(lat_deg, lon_deg) {
+            let qa_value = if let Some(qa_band) = qa.as_deref_mut() {
+                let mut qa_refreshed = false;
+                if let Some((px, py)) = qa_band.pixel_at(lat_deg, lon_deg) {
                     let mut win = BandWindowReader::decode_rect(
                         &target.ctx,
-                        scl_band,
+                        qa_band,
                         PixelRect::new(px, py, 1, 1),
                         ChunkCachePolicy::ReadWrite,
-                        &mut scl_refreshed,
+                        &mut qa_refreshed,
                         ctx,
                     )?;
-                    win.sample_scl_class(px, py, scl_band.nodata_class_lt_32)
+                    win.sample_qa_value(px, py, qa_band.qa_maskable_nodata)
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let outcome =
-                eval_scalar_from_samples(Some(*formula), &vals, false, scl_class, false, *scl_mask);
-            Ok((outcome, scl_class))
+            let qa_label = qa_value.and_then(|v| qa_mask.schema.describe_value(v));
+            let outcome = eval_scalar_from_samples(
+                Some(expr.as_ref()),
+                &vals,
+                false,
+                qa_value,
+                false,
+                qa_mask,
+            );
+            Ok((outcome, qa_value, qa_label))
         }
     }
 }
@@ -252,7 +308,7 @@ pub(crate) fn run_pixel_series_job(
                 total_chunks: 1,
                 current_label: target.layer_name.clone(),
             });
-            let (outcome, scl_class) =
+            let (outcome, qa_value, qa_label) =
                 eval_pixel_on_spec(target, &mut spec, point.lat, point.lon, metric, &ctx)?;
             let (status, value) = outcome_to_pixel_status(outcome);
             let pt = PixelEpochPoint {
@@ -262,10 +318,8 @@ pub(crate) fn run_pixel_series_job(
                 scene_id: None,
                 status,
                 value,
-                scl_class,
-                scl_label: scl_class
-                    .and_then(sentinel2_scl_class_name)
-                    .map(str::to_owned),
+                qa_value,
+                qa_label,
                 cloud_cover: None,
                 error: None,
             };
@@ -279,7 +333,7 @@ pub(crate) fn run_pixel_series_job(
                 formula_or_band,
                 unit,
                 crs: spec.crs_label(),
-                scl_mask_bits: spec.scl_mask_bits_if_enabled(),
+                qa_mask_bits: spec.qa_mask_bits_if_enabled(),
                 lat_deg: point.lat,
                 lon_deg: point.lon,
                 points: vec![pt],
@@ -317,7 +371,7 @@ pub(crate) fn run_pixel_series_job(
                     input: band,
                     band_label: coord.short_label(),
                 };
-                let (o, _) =
+                let (o, _, _) =
                     eval_pixel_on_spec(target, &mut spec, point.lat, point.lon, metric, &ctx)?;
                 o
             } else {
@@ -330,7 +384,7 @@ pub(crate) fn run_pixel_series_job(
                 formula_or_band,
                 unit,
                 crs: "EPSG:4326".to_owned(),
-                scl_mask_bits: None,
+                qa_mask_bits: None,
                 lat_deg: point.lat,
                 lon_deg: point.lon,
                 points: vec![PixelEpochPoint {
@@ -340,8 +394,8 @@ pub(crate) fn run_pixel_series_job(
                     scene_id: None,
                     status,
                     value,
-                    scl_class: None,
-                    scl_label: None,
+                    qa_value: None,
+                    qa_label: None,
                     cloud_cover: None,
                     error: None,
                 }],
@@ -369,9 +423,9 @@ pub(crate) fn run_pixel_series_job(
             let mut unit: Option<String> =
                 (metric == AnalyticsMetric::SlopeDeg).then(|| "°".to_owned());
             let mut crs = String::new();
-            let mut scl_mask_bits = band_math_style
+            let mut qa_mask_bits = band_math_style
                 .as_ref()
-                .and_then(|s| s.scl_mask_enabled.then_some(s.scl_mask_bits));
+                .and_then(|s| s.qa_mask_enabled.then_some(s.qa_mask_bits));
 
             for (done_idx, ep) in epochs.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -410,8 +464,8 @@ pub(crate) fn run_pixel_series_job(
                             scene_id: Some(ep.label.clone()),
                             status: EpochRowStatus::Failed,
                             value: None,
-                            scl_class: None,
-                            scl_label: None,
+                            qa_value: None,
+                            qa_label: None,
                             cloud_cover: ep.cloud_cover,
                             error: Some(err),
                         });
@@ -428,8 +482,8 @@ pub(crate) fn run_pixel_series_job(
                 if unit.is_none() {
                     unit = spec.output_units();
                 }
-                if let Some(bits) = spec.scl_mask_bits_if_enabled() {
-                    scl_mask_bits = Some(bits);
+                if let Some(bits) = spec.qa_mask_bits_if_enabled() {
+                    qa_mask_bits = Some(bits);
                 }
 
                 let eval_res =
@@ -438,7 +492,7 @@ pub(crate) fn run_pixel_series_job(
                 drop(spec);
 
                 match eval_res {
-                    Ok((outcome, scl_class)) => {
+                    Ok((outcome, qa_value, qa_label)) => {
                         let (status, value) = outcome_to_pixel_status(outcome);
                         points.push(PixelEpochPoint {
                             epoch_index: ep.epoch_idx,
@@ -447,10 +501,8 @@ pub(crate) fn run_pixel_series_job(
                             scene_id: Some(ep.label.clone()),
                             status,
                             value,
-                            scl_class,
-                            scl_label: scl_class
-                                .and_then(sentinel2_scl_class_name)
-                                .map(str::to_owned),
+                            qa_value,
+                            qa_label,
                             cloud_cover: ep.cloud_cover,
                             error: None,
                         });
@@ -466,8 +518,8 @@ pub(crate) fn run_pixel_series_job(
                             scene_id: Some(ep.label.clone()),
                             status: EpochRowStatus::Failed,
                             value: None,
-                            scl_class: None,
-                            scl_label: None,
+                            qa_value: None,
+                            qa_label: None,
                             cloud_cover: ep.cloud_cover,
                             error: Some(err),
                         });
@@ -481,7 +533,7 @@ pub(crate) fn run_pixel_series_job(
                 formula_or_band,
                 unit,
                 crs,
-                scl_mask_bits,
+                qa_mask_bits,
                 lat_deg: point.lat,
                 lon_deg: point.lon,
                 points,
@@ -535,7 +587,7 @@ pub(crate) fn run_pixel_series_job(
                 formula_or_band: mosaic.formula_label.clone(),
                 unit: first_spec.output_units(),
                 crs: first_spec.crs_label(),
-                scl_mask_bits: first_spec.scl_mask_bits_if_enabled(),
+                qa_mask_bits: first_spec.qa_mask_bits_if_enabled(),
                 lat_deg: point.lat,
                 lon_deg: point.lon,
                 points,
@@ -545,7 +597,7 @@ pub(crate) fn run_pixel_series_job(
 }
 
 /// Evaluate a topmost-first stack of [`CatalogMosaicEvalScene`]s at `point`,
-/// falling through `SCL`-masked / nodata pixels just like GPU fragment
+/// falling through QA-masked / nodata pixels just like GPU fragment
 /// `discard;` and returning the exact winning `scene_id` and UTC acquisition
 /// timestamp.
 fn eval_catalog_mosaic_pixel_stack(
@@ -573,7 +625,7 @@ fn eval_catalog_mosaic_pixel_stack(
             continue;
         }
         let mut spec = scene.spec.clone();
-        let (outcome, scl_class) =
+        let (outcome, qa_value, qa_label) =
             eval_pixel_on_spec(target, &mut spec, point.lat, point.lon, metric, ctx)?;
         let acq = scene
             .provenance
@@ -589,16 +641,14 @@ fn eval_catalog_mosaic_pixel_stack(
             scene_id: Some(scene.provenance.scene_id.clone()),
             status,
             value,
-            scl_class,
-            scl_label: scl_class
-                .and_then(sentinel2_scl_class_name)
-                .map(str::to_owned),
+            qa_value,
+            qa_label,
             cloud_cover: scene.provenance.cloud_cover,
             error: None,
         };
         match outcome {
             EvalPixelOutcome::Value(_) => return Ok(pt),
-            EvalPixelOutcome::SclMasked(_) => {
+            EvalPixelOutcome::QaMasked(_) => {
                 if masked_fallback.is_none() {
                     masked_fallback = Some(pt);
                 }
@@ -621,8 +671,8 @@ fn eval_catalog_mosaic_pixel_stack(
         scene_id: None,
         status: EpochRowStatus::Nodata,
         value: None,
-        scl_class: None,
-        scl_label: None,
+        qa_value: None,
+        qa_label: None,
         cloud_cover: None,
         error: None,
     })
@@ -631,7 +681,7 @@ fn eval_catalog_mosaic_pixel_stack(
 fn outcome_to_pixel_status(outcome: EvalPixelOutcome) -> (EpochRowStatus, Option<f64>) {
     match outcome {
         EvalPixelOutcome::Value(v) => (EpochRowStatus::Ok, Some(v)),
-        EvalPixelOutcome::SclMasked(_) => (EpochRowStatus::SclMasked, None),
+        EvalPixelOutcome::QaMasked(_) => (EpochRowStatus::QaMasked, None),
         EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => (EpochRowStatus::Nodata, None),
     }
 }
@@ -1010,14 +1060,14 @@ fn scan_zonal_scene_stack(
                                 on_valid_scene(poly_idx, scene_idx);
                                 return;
                             }
-                            EvalPixelOutcome::SclMasked(_) => {
+                            EvalPixelOutcome::QaMasked(_) => {
                                 any_masked = true;
                             }
                             EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => {}
                         }
                     }
                     if any_masked {
-                        acc.push_scl_masked();
+                        acc.push_qa_masked();
                     } else {
                         acc.push_nodata();
                     }
@@ -1173,8 +1223,8 @@ fn finalize_zonal_rows(
             let stats = acc.finish();
             let status = if stats.valid_px > 0 {
                 EpochRowStatus::Ok
-            } else if stats.scl_masked_px > 0 {
-                EpochRowStatus::SclMasked
+            } else if stats.qa_masked_px > 0 {
+                EpochRowStatus::QaMasked
             } else {
                 EpochRowStatus::Nodata
             };
@@ -1271,7 +1321,7 @@ pub(crate) fn run_zonal_series_job(
                 formula_or_band,
                 unit,
                 crs: spec.crs_label(),
-                scl_mask_bits: spec.scl_mask_bits_if_enabled(),
+                qa_mask_bits: spec.qa_mask_bits_if_enabled(),
                 weighting,
                 polygons,
                 epochs: vec![ZonalEpochInfo {
@@ -1391,7 +1441,7 @@ pub(crate) fn run_zonal_series_job(
                 formula_or_band,
                 unit,
                 crs: "EPSG:4326".to_owned(),
-                scl_mask_bits: None,
+                qa_mask_bits: None,
                 weighting,
                 polygons,
                 epochs: vec![ZonalEpochInfo {
@@ -1425,9 +1475,9 @@ pub(crate) fn run_zonal_series_job(
             let mut unit: Option<String> =
                 (metric == AnalyticsMetric::SlopeDeg).then(|| "°".to_owned());
             let mut crs = String::new();
-            let mut scl_mask_bits = band_math_style
+            let mut qa_mask_bits = band_math_style
                 .as_ref()
-                .and_then(|s| s.scl_mask_enabled.then_some(s.scl_mask_bits));
+                .and_then(|s| s.qa_mask_enabled.then_some(s.qa_mask_bits));
 
             for (done_idx, ep) in epochs.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -1483,8 +1533,8 @@ pub(crate) fn run_zonal_series_job(
                 if unit.is_none() {
                     unit = spec.output_units();
                 }
-                if let Some(bits) = spec.scl_mask_bits_if_enabled() {
-                    scl_mask_bits = Some(bits);
+                if let Some(bits) = spec.qa_mask_bits_if_enabled() {
+                    qa_mask_bits = Some(bits);
                 }
 
                 let scan_res = scan_zonal_epoch(
@@ -1529,7 +1579,7 @@ pub(crate) fn run_zonal_series_job(
                 formula_or_band,
                 unit,
                 crs,
-                scl_mask_bits,
+                qa_mask_bits,
                 weighting,
                 polygons,
                 epochs: epoch_infos,
@@ -1584,7 +1634,7 @@ pub(crate) fn run_zonal_series_job(
                 formula_or_band: mosaic.formula_label.clone(),
                 unit: first_spec.output_units(),
                 crs: first_spec.crs_label(),
-                scl_mask_bits: first_spec.scl_mask_bits_if_enabled(),
+                qa_mask_bits: first_spec.qa_mask_bits_if_enabled(),
                 weighting,
                 polygons,
                 epochs: epoch_infos,

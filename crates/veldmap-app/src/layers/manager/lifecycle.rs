@@ -2,6 +2,7 @@
 //! open, local Band Math builder construction, cache-bypassing reload, and
 //! background completion reconciliation for [`OverlayManager`].
 
+use veldmap_core::domain::find_product_recipe;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_core::tile::{BandKey, PixelFormat};
 use veldmap_raster::{SampleType, stream_spec_for_band};
@@ -9,15 +10,16 @@ use veldmap_raster::{SampleType, stream_spec_for_band};
 use crate::clamp_opacity;
 
 use super::super::asset::{GeoBinding, LayerOrigin, RasterAsset, has_affine_scaling};
-use super::super::band_math::BandMathStyle;
+use super::super::band_math::{BandMathBand, BandMathStyle};
+use super::super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest};
 use super::super::io_worker::{
     OpenedPayload, OverlayIoCmd, OverlayIoResult, ReloadRequest, ReloadedPayload,
 };
-use super::super::layer::RemoteLayerSpec;
+use super::super::layer::{LayerKind, RemoteLayerSpec};
 use super::super::opener::bind_frame_with_override;
 use super::super::remote_opener::{
-    OpenedBandAsset, OpenedBandAssetOrigin, RemoteBandMathOpenPayload, RemoteOpenResult,
-    RemoteSingleOpenPayload,
+    OpenedBandAsset, OpenedBandAssetOrigin, OpenedBandOperand, RemoteBandMathOpenPayload,
+    RemoteOpenResult, RemoteSingleOpenPayload,
 };
 use super::super::stack::{LayerStack, OverlayLayer};
 use super::super::{
@@ -26,18 +28,65 @@ use super::super::{
 };
 use super::{OverlayManager, OverlayMutation, alloc_seq};
 
-fn clone_loaded_input_asset(
+fn qa_pixel_format_for_source(
+    source: &dyn veldmap_raster::RasterSource,
+    band: BandKey,
+) -> PixelFormat {
+    source
+        .description()
+        .band_info(band)
+        .and_then(|b| b.sample_type.categorical_pixel_format())
+        .unwrap_or(PixelFormat::R8Uint)
+}
+
+fn clone_loaded_input_band(
     stack: &LayerStack,
     input: &LocalBandMathInput,
-    format: PixelFormat,
-    missing_err: &str,
-    kind_err: &str,
+    normalize_vertical_metres: bool,
+) -> Result<BandMathBand, String> {
+    let layer = stack
+        .get(input.layer_id)
+        .ok_or_else(|| "selected source layer no longer exists".to_owned())?;
+    match layer.kind() {
+        LayerKind::SingleRaster { asset, .. } => {
+            let stream_spec = stream_spec_for_band(input.band, PixelFormat::R32Float);
+            let cloned = asset.clone_for_stream(input.label.clone(), stream_spec)?;
+            Ok(BandMathBand::from_asset(cloned, normalize_vertical_metres))
+        }
+        LayerKind::DynamicMosaic(mosaic) => {
+            let dm = mosaic.as_static_grid().ok_or_else(|| {
+                "band-math inputs must be single-raster or DEM mosaic layers".to_owned()
+            })?;
+            let custom_base_url =
+                (dm.base_url() != dm.preset().default_base_url()).then(|| dm.base_url().to_owned());
+            let req = DemMosaicOpenRequest {
+                title: None,
+                preset: dm.preset(),
+                custom_base_url,
+                visible: true,
+                opacity: 1.0,
+                relief: None,
+            };
+            Ok(BandMathBand::from_dem_mosaic(
+                DemMosaicLayerData::from_request(req),
+            ))
+        }
+        _ => Err("band-math inputs must be single-raster or DEM mosaic layers".to_owned()),
+    }
+}
+
+fn clone_loaded_qa_asset(
+    stack: &LayerStack,
+    input: &LocalBandMathInput,
 ) -> Result<RasterAsset, String> {
     let layer = stack
         .get(input.layer_id)
-        .ok_or_else(|| missing_err.to_owned())?;
-    let src_asset = layer.single_asset().ok_or_else(|| kind_err.to_owned())?;
-    let stream_spec = stream_spec_for_band(BandKey::Index(input.band_index), format);
+        .ok_or_else(|| "selected QA mask layer no longer exists".to_owned())?;
+    let src_asset = layer
+        .single_asset()
+        .ok_or_else(|| "QA mask input must be a single-raster layer".to_owned())?;
+    let format = qa_pixel_format_for_source(src_asset.source().as_ref(), input.band);
+    let stream_spec = stream_spec_for_band(input.band, format);
     src_asset.clone_for_stream(input.label.clone(), stream_spec)
 }
 
@@ -46,7 +95,7 @@ fn build_band_asset(
     format: PixelFormat,
     relaid: u64,
 ) -> Result<RasterAsset, String> {
-    let spec = stream_spec_for_band(BandKey::Index(opened.band_index), format);
+    let spec = stream_spec_for_band(opened.band, format);
     let meta = opened
         .source
         .pyramid_meta(spec)
@@ -123,54 +172,90 @@ impl OverlayManager {
     }
 
     /// Build and insert a `LayerKind::BandMath` layer from already-loaded local
-    /// or remote `SingleRaster` layers (supporting both bands from a single
-    /// multi-band GeoTIFF such as RGB+NIR and bands across distinct loaded
-    /// rasters, plus an optional `R8Uint` SCL/QA mask layer).
+    /// or remote `SingleRaster` / `DemMosaic` layers (supporting bands from a
+    /// single multi-band GeoTIFF, across distinct rasters, or a `DemMosaic`
+    /// elevation operand such as `CHM = Local DSM - Global COP-DEM`, plus an
+    /// optional `R8Uint`/`R16Uint` QA mask layer).
     pub(crate) fn create_band_math_from_loaded(
         &mut self,
         spec: LocalBandMathSpec,
     ) -> Result<(LayerId, Option<FootprintBounds>, OverlayMutation), String> {
-        let required = spec.formula.required_bands();
+        let required = spec.mode.required_bands();
         if spec.inputs.len() != required {
             return Err(format!(
-                "{} requires {required} input bands, got {}",
-                spec.formula.label(),
+                "band math requires {required} input bands, got {}",
                 spec.inputs.len()
             ));
         }
 
-        let mut band_assets = Vec::with_capacity(spec.inputs.len());
-        for input in &spec.inputs {
-            band_assets.push(clone_loaded_input_asset(
-                &self.stack,
-                input,
-                PixelFormat::R32Float,
-                "selected source layer no longer exists",
-                "band-math inputs must be single-raster layers",
-            )?);
-        }
-
-        let scl_asset = match &spec.scl {
-            Some(scl_in) => Some(clone_loaded_input_asset(
-                &self.stack,
-                scl_in,
-                PixelFormat::R8Uint,
-                "selected SCL mask layer no longer exists",
-                "SCL mask input must be a single-raster layer",
-            )?),
+        let qa_asset = match &spec.qa {
+            Some(qa_in) => Some(clone_loaded_qa_asset(&self.stack, qa_in)?),
             None => None,
         };
 
-        let rgb_max_hint = band_assets.first().and_then(suggest_rgb_max_hint);
-        let style = BandMathStyle::for_custom(spec.formula, scl_asset.is_some(), rgb_max_hint);
+        let mut style = if let Some(rid) = spec.recipe_id.as_deref()
+            && let Some(recipe) = find_product_recipe(rid)
+        {
+            BandMathStyle::from_recipe(&recipe, spec.qa_schema.clone(), qa_asset.is_some())
+        } else {
+            let label = if spec.title.trim().is_empty() {
+                spec.mode.formula_display()
+            } else {
+                spec.title.trim().to_owned()
+            };
+            BandMathStyle::for_custom(
+                spec.mode.clone(),
+                label,
+                spec.qa_schema.clone(),
+                qa_asset.is_some(),
+                None,
+            )
+        };
+
+        style.set_unit_overrides(spec.requires_vertical_metres, spec.output_unit);
+
+        let normalize_vertical = style.requires_vertical_metres();
+        let mut band_operands = Vec::with_capacity(spec.inputs.len());
+        for input in &spec.inputs {
+            band_operands.push(clone_loaded_input_band(
+                &self.stack,
+                input,
+                normalize_vertical,
+            )?);
+        }
+
+        // Apply U8/U16 RGB default range hint for custom RGB composites.
+        if spec.recipe_id.is_none()
+            && !style.is_scalar()
+            && let Some(hint) = band_operands
+                .first()
+                .and_then(|b| b.as_asset())
+                .and_then(suggest_rgb_max_hint)
+        {
+            style = BandMathStyle::for_custom(
+                spec.mode.clone(),
+                style.recipe_label().to_owned(),
+                spec.qa_schema.clone(),
+                qa_asset.is_some(),
+                Some(hint),
+            );
+        }
+
         let id = LayerId(alloc_seq(&mut self.next_layer_id));
         let title = if spec.title.trim().is_empty() {
-            format!("{} Composite", spec.formula.short_label())
+            format!("{} Composite", style.recipe_label())
         } else {
             spec.title.trim().to_owned()
         };
-        let layer =
-            OverlayLayer::from_band_math(id, title, band_assets, scl_asset, style, true, 1.0);
+        let layer = OverlayLayer::from_band_math_operands(
+            id,
+            title,
+            band_operands,
+            qa_asset,
+            style,
+            true,
+            1.0,
+        );
         let mut mutation = OverlayMutation::default();
         let bounds = self.insert_opened_layer(layer, &mut mutation);
         Ok((id, bounds, mutation))
@@ -308,7 +393,7 @@ impl OverlayManager {
                     if payload.epoch != self.workspace_epoch {
                         continue;
                     }
-                    self.handle_remote_band_math_result(payload, &mut events, &mut mutation);
+                    self.handle_remote_band_math_result(*payload, &mut events, &mut mutation);
                 }
                 RemoteOpenResult::TimelineEpoch(payload) => {
                     if payload.epoch != self.workspace_epoch {
@@ -452,7 +537,7 @@ impl OverlayManager {
     pub(super) fn build_band_math_assets(
         &mut self,
         opened_bands: Vec<OpenedBandAsset>,
-        opened_scl: Option<OpenedBandAsset>,
+        opened_qa: Option<OpenedBandAsset>,
         context_label: &str,
     ) -> Result<(Vec<RasterAsset>, Option<RasterAsset>), String> {
         let band_assets: Vec<RasterAsset> = opened_bands
@@ -462,21 +547,74 @@ impl OverlayManager {
                 build_band_asset(b, PixelFormat::R32Float, relaid)
             })
             .collect::<Result<_, _>>()?;
-        let scl_asset = opened_scl.and_then(|s| {
+        let qa_asset = opened_qa.and_then(|s| {
             let relaid = alloc_seq(&mut self.next_relaid);
-            match build_band_asset(s, PixelFormat::R8Uint, relaid) {
+            let format = qa_pixel_format_for_source(s.source.as_ref(), s.band);
+            match build_band_asset(s, format, relaid) {
                 Ok(asset) => Some(asset),
                 Err(err) => {
                     tracing::warn!(
                         context = %context_label,
                         error = %err,
-                        "Optional SCL asset stream incompatible; continuing without cloud mask"
+                        "Optional QA asset stream incompatible; continuing without cloud mask"
                     );
                     None
                 }
             }
         });
-        Ok((band_assets, scl_asset))
+        Ok((band_assets, qa_asset))
+    }
+
+    fn build_band_math_operands(
+        &mut self,
+        opened_operands: Vec<OpenedBandOperand>,
+        opened_qa: Option<OpenedBandAsset>,
+        normalize_vertical_metres: bool,
+        context_label: &str,
+    ) -> Result<(Vec<BandMathBand>, Option<RasterAsset>), String> {
+        let mut bands = Vec::with_capacity(opened_operands.len());
+        for op in opened_operands {
+            match op {
+                OpenedBandOperand::Asset(asset) => {
+                    let relaid = alloc_seq(&mut self.next_relaid);
+                    let built = build_band_asset(*asset, PixelFormat::R32Float, relaid)?;
+                    bands.push(BandMathBand::from_asset(built, normalize_vertical_metres));
+                }
+                OpenedBandOperand::DemMosaic { preset, base_url } => {
+                    let custom_base_url = super::super::dem_mosaic::sanitize_dem_mosaic_base_url(
+                        Some(&base_url),
+                        preset,
+                    );
+                    let req = DemMosaicOpenRequest {
+                        title: None,
+                        preset,
+                        custom_base_url,
+                        visible: true,
+                        opacity: 1.0,
+                        relief: None,
+                    };
+                    bands.push(BandMathBand::from_dem_mosaic(
+                        DemMosaicLayerData::from_request(req),
+                    ));
+                }
+            }
+        }
+        let qa_asset = opened_qa.and_then(|s| {
+            let relaid = alloc_seq(&mut self.next_relaid);
+            let format = qa_pixel_format_for_source(s.source.as_ref(), s.band);
+            match build_band_asset(s, format, relaid) {
+                Ok(asset) => Some(asset),
+                Err(err) => {
+                    tracing::warn!(
+                        context = %context_label,
+                        error = %err,
+                        "Optional QA asset stream incompatible; continuing without cloud mask"
+                    );
+                    None
+                }
+            }
+        });
+        Ok((bands, qa_asset))
     }
 
     fn handle_remote_band_math_result(
@@ -488,7 +626,8 @@ impl OverlayManager {
         let RemoteBandMathOpenPayload {
             title,
             display_url,
-            preset,
+            recipe_id,
+            qa_schema,
             visible,
             opacity,
             style: saved_style,
@@ -497,24 +636,38 @@ impl OverlayManager {
             outcome,
             ..
         } = payload;
+        let requires_vertical = saved_style
+            .as_ref()
+            .map(|s| s.requires_vertical_metres)
+            .or_else(|| {
+                recipe_id
+                    .as_deref()
+                    .and_then(find_product_recipe)
+                    .map(|r| r.requires_vertical_metres())
+            })
+            .unwrap_or(false);
         let built = outcome
             .map_err(super::super::remote_opener::OpenSlotError::into_message)
-            .and_then(|(opened_bands, opened_scl)| {
-                self.build_band_math_assets(opened_bands, opened_scl, &title)
+            .and_then(|(opened_bands, opened_qa)| {
+                self.build_band_math_operands(opened_bands, opened_qa, requires_vertical, &title)
             });
 
         match built {
-            Ok((band_assets, scl_asset)) => {
+            Ok((band_operands, qa_asset)) => {
                 let id = LayerId(alloc_seq(&mut self.next_layer_id));
                 let style = match saved_style {
-                    Some(spec) => BandMathStyle::from_spec(&spec, scl_asset.is_some()),
-                    None => BandMathStyle::from_preset(preset, scl_asset.is_some()),
+                    Some(spec) => BandMathStyle::from_spec(&spec, qa_asset.is_some()),
+                    None => BandMathStyle::from_recipe_id(
+                        recipe_id.as_deref().unwrap_or("ndvi"),
+                        qa_schema,
+                        qa_asset.is_some(),
+                    ),
                 };
-                let layer = OverlayLayer::from_band_math(
+                let layer = OverlayLayer::from_band_math_operands(
                     id,
                     title.clone(),
-                    band_assets,
-                    scl_asset,
+                    band_operands,
+                    qa_asset,
                     style,
                     visible,
                     opacity,

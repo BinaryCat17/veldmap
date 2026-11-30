@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::DrawSnapshot;
-use super::pipelines::{BandMathPipelines, GlobePipelines};
+use super::pipelines::{GlobePipelines, ScratchPipelines};
 use super::scratch::{ScratchDemand, ScratchTargetPool};
 use super::swipe::{ResolvedSwipe, SwipeRenderState};
 use super::uniforms::{CameraUniform, DynamicUniformArena};
@@ -127,7 +127,7 @@ impl ViewportState {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        pipelines: &BandMathPipelines,
+        pipelines: &ScratchPipelines,
         width: u32,
         height: u32,
         demand: ScratchDemand,

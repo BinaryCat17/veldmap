@@ -1,6 +1,7 @@
 //! Public/internal presets, open/persistence DTOs, UI summary projections, and
 //! geocell load outcomes for [`super::DemMosaicLayerData`].
 
+use serde::{Deserialize, Serialize};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::StreamKey;
 use veldmap_net::sanitize_url_for_persistence;
@@ -18,7 +19,8 @@ pub(crate) const DEFAULT_COP_DEM_GLO30_BASE_URL: &str =
     "https://copernicus-dem-30m.s3.amazonaws.com";
 
 /// Supported global virtual DEM mosaic presets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum DemMosaicPreset {
     #[default]
     CopDemGlo30,

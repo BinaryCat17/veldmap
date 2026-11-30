@@ -1,29 +1,32 @@
-//! Canonical shared CPU raster, Band Math, `SCL` cloud-masking, batched
-//! chunk-window reading, polygon-mask rasterization, and multi-temporal
-//! evaluation seam (`veldmap-app::layers::eval`).
+//! Canonical shared CPU raster, Band Math (`BandExpr`), data-driven
+//! `QaMaskSchema` masking, batched chunk-window reading, polygon-mask
+//! rasterization, and multi-temporal evaluation seam (`veldmap-app::layers::eval`).
 //!
 //! Shared across [`super::cursor::CursorProber`], `crate::analytics` (Slice
 //! 5B-2b multi-polygon AOI zonal statistics & 1D time-series), Click-to-Inspect,
-//! and Float32 GeoTIFF export (Slice 5B-2c) so formula math, `SCL` `< 32` class
-//! masking, canonical `bands[0]` / Epoch B reference grids, batched prefetch
-//! safety, polygon masks, and off-UI-thread `Timeline` epoch streaming never
-//! diverge or couple `export` to `analytics`.
+//! and Float32 GeoTIFF export (Slice 5B-2c) so `BandExpr` math, `DiffSign`,
+//! `QaMaskSchema` masking, finest-GSD canonical reference grids, `DemMosaic`
+//! operands (e.g. `CHM = DSM - COP-DEM`), batched prefetch safety, polygon
+//! masks, and off-UI-thread `Timeline` epoch streaming never diverge or couple
+//! `export` to `analytics`.
 
 mod batch;
 mod open;
 mod polygon_mask;
 mod snapshot;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use veldmap_core::domain::QaMaskSchema;
+use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::Frame;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RasterSource};
 
-use crate::band_math::BandMathFormula;
-
 use super::asset::RasterAsset;
-use super::band_math::{BandMathLayerData, BandMathStyle, is_scl_class_masked};
+use super::band_math::{BandMathLayerData, BandMathOperand, BandMathStyle};
+use super::dem_mosaic::GeocellCoord;
 use super::prefetch::RemotePrefetcher;
 use super::scene_content::SceneContent;
 use super::timeline::TimelineEpochSourceSpec;
@@ -45,7 +48,7 @@ pub(crate) use snapshot::{
     DemMosaicTarget, EvalLayerTarget, EvalRuntimeCtx, GeoTiffExportKind,
 };
 pub(in crate::layers) use snapshot::{
-    snapshot_layer_for_analytics, snapshot_layer_for_geotiff_export,
+    snapshot_dem_mosaic_target, snapshot_layer_for_analytics, snapshot_layer_for_geotiff_export,
 };
 
 /// Gather a 3×3 spatial neighborhood centered at `(px, py)` with bounds checks.
@@ -109,37 +112,52 @@ pub(super) fn asset_pixel_at(
     )
 }
 
-/// Extract a maskable `< 32` `SCL` nodata class ID directly from an opened
-/// `RasterSource` + `BandKey` (matching [`super::band_math::scl_cpu_maskable_nodata_class`]).
-pub(crate) fn scl_maskable_nodata_class_for_source(
+/// Extract a maskable QA nodata value directly from an opened `RasterSource` +
+/// `BandKey` when the schema+mask covers that nodata code (e.g. Sentinel-2
+/// `SCL` `GDAL_NODATA = 0` or Landsat C2 `QA_PIXEL` Fill `GDAL_NODATA = 1`).
+pub(crate) fn qa_maskable_nodata_for_source(
     source: &dyn RasterSource,
     band: BandKey,
-) -> Option<u16> {
+    schema: &QaMaskSchema,
+    mask_bits: u32,
+) -> Option<u32> {
     let nd = super::asset::categorical_nodata_for_source(source, band)?;
-    (nd < 32).then_some(nd as u16)
+    schema.covers_nodata(nd, mask_bits).then_some(nd)
 }
 
-/// Snapshot of `BandMath` `SCL` cloud-mask settings shared across CPU cursor
-/// probing and off-UI-thread analytics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SclMaskConfig {
+/// Snapshot of `BandMath` data-driven QA cloud/fill mask settings shared across
+/// CPU cursor probing, off-UI-thread analytics, and Float32 GeoTIFF export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QaMaskConfig {
+    pub(crate) schema: QaMaskSchema,
     pub(crate) enabled: bool,
     pub(crate) mask_bits: u32,
 }
 
-impl SclMaskConfig {
-    pub(crate) const DISABLED: Self = Self {
-        enabled: false,
-        mask_bits: 0,
-    };
+impl QaMaskConfig {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            schema: QaMaskSchema::sentinel2_scl(),
+            enabled: false,
+            mask_bits: 0,
+        }
+    }
+
+    pub(super) fn from_style(style: &BandMathStyle) -> Self {
+        Self {
+            schema: style.qa_schema().clone(),
+            enabled: style.qa_mask_enabled(),
+            mask_bits: style.qa_mask_bits(),
+        }
+    }
 
     #[inline]
-    pub(crate) const fn is_masked(self, scl_class: u16) -> bool {
-        is_scl_class_masked(self.enabled, self.mask_bits, scl_class)
+    pub(crate) fn is_masked(&self, qa_value: u32) -> bool {
+        self.enabled && self.schema.is_value_masked(qa_value, self.mask_bits)
     }
 
     /// Return `Some(mask_bits)` when masking is active, or `None` when disabled.
-    pub(crate) const fn active_bits(self) -> Option<u32> {
+    pub(crate) const fn active_bits(&self) -> Option<u32> {
         if self.enabled {
             Some(self.mask_bits)
         } else {
@@ -153,51 +171,64 @@ impl SclMaskConfig {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum EvalPixelOutcome {
     Value(f64),
-    SclMasked(Option<u16>),
+    QaMasked(Option<u32>),
     Nodata,
     Unavailable,
 }
 
-/// Canonical formula + `SCL` evaluation over per-band physical samples.
+/// Canonical `CompiledBandExpr` + `QaMaskSchema` evaluation over per-band
+/// physical samples.
 ///
 /// Precedence matches GPU shaders and `CursorProber`:
-/// 1. `SCL` cloud mask (`scl_mask.is_masked(class)`) → [`EvalPixelOutcome::SclMasked`];
-/// 2. Any unavailable input band or unavailable active `SCL` → [`EvalPixelOutcome::Unavailable`];
-/// 3. Formula evaluation (`None` = single-band passthrough; `Some(formula)` =
-///    `BandMathFormula::evaluate_scalar`) → [`EvalPixelOutcome::Value`] or [`EvalPixelOutcome::Nodata`].
+/// 1. QA mask (`qa_mask.is_masked(val)`) → [`EvalPixelOutcome::QaMasked`];
+/// 2. Any unavailable input band or unavailable active QA → [`EvalPixelOutcome::Unavailable`];
+/// 3. Expression evaluation (`None` = single-band passthrough; `Some(compiled)` =
+///    `CompiledBandExpr::eval_f64`) → [`EvalPixelOutcome::Value`] or [`EvalPixelOutcome::Nodata`].
 #[inline]
 pub(crate) fn eval_scalar_from_samples(
-    formula: Option<BandMathFormula>,
+    expr: Option<&CompiledBandExpr>,
     band_values: &[Option<f64>],
     has_unavailable_band: bool,
-    scl_class: Option<u16>,
-    scl_unavailable: bool,
-    scl_mask: SclMaskConfig,
+    qa_value: Option<u32>,
+    qa_unavailable: bool,
+    qa_mask: &QaMaskConfig,
 ) -> EvalPixelOutcome {
-    if scl_mask.enabled {
-        if let Some(c) = scl_class
-            && scl_mask.is_masked(c)
+    if qa_mask.enabled {
+        if let Some(v) = qa_value
+            && qa_mask.is_masked(v)
         {
-            return EvalPixelOutcome::SclMasked(Some(c));
+            return EvalPixelOutcome::QaMasked(Some(v));
         }
-        if scl_unavailable {
+        if qa_unavailable {
             return EvalPixelOutcome::Unavailable;
         }
     }
     if has_unavailable_band {
         return EvalPixelOutcome::Unavailable;
     }
-    let computed = match formula {
+    let computed = match expr {
         None => band_values
             .first()
             .copied()
             .flatten()
             .filter(|v| v.is_finite()),
-        Some(f) if band_values.len() >= 2 => match (band_values[0], band_values[1]) {
-            (Some(a), Some(b)) => f.evaluate_scalar(a, b),
-            _ => None,
-        },
-        Some(_) => None,
+        Some(compiled) => {
+            let n = compiled.required_bands();
+            if band_values.len() < n {
+                None
+            } else {
+                let mut vals = [f64::NAN; 4];
+                for (i, slot) in vals.iter_mut().enumerate().take(n) {
+                    if let Some(v) = band_values[i]
+                        && v.is_finite()
+                    {
+                        *slot = v;
+                    }
+                }
+                let v = compiled.eval_f64(&vals);
+                v.is_finite().then_some(v)
+            }
+        }
     };
     match computed {
         Some(v) => EvalPixelOutcome::Value(v),
@@ -205,22 +236,24 @@ pub(crate) fn eval_scalar_from_samples(
     }
 }
 
-/// Canonical dual-epoch scalar delta `Δ = B − A` evaluation preserving
-/// independent `SCL` masking and `0.0` deltas.
+/// Canonical dual-epoch scalar delta evaluation honoring [`DiffSign`]
+/// (`PostMinusPre`: `B - A`, `PreMinusPost`: `A - B` e.g. `dNBR`), preserving
+/// independent QA masking and `0.0` deltas.
 #[inline]
 pub(crate) fn eval_temporal_delta(
     sample_a: EvalPixelOutcome,
     sample_b: EvalPixelOutcome,
+    diff_sign: DiffSign,
 ) -> EvalPixelOutcome {
     match (sample_a, sample_b) {
-        (EvalPixelOutcome::SclMasked(c), _) | (_, EvalPixelOutcome::SclMasked(c)) => {
-            EvalPixelOutcome::SclMasked(c)
+        (EvalPixelOutcome::QaMasked(c), _) | (_, EvalPixelOutcome::QaMasked(c)) => {
+            EvalPixelOutcome::QaMasked(c)
         }
         (EvalPixelOutcome::Unavailable, _) | (_, EvalPixelOutcome::Unavailable) => {
             EvalPixelOutcome::Unavailable
         }
         (EvalPixelOutcome::Value(a), EvalPixelOutcome::Value(b)) => {
-            let d = b - a;
+            let d = diff_sign.apply(a, b);
             if d.is_finite() {
                 EvalPixelOutcome::Value(d)
             } else {
@@ -231,6 +264,82 @@ pub(crate) fn eval_temporal_delta(
     }
 }
 
+/// One prepared band evaluator slot inside [`PreparedScalarEvaluator`]: either
+/// a single raster band or a live virtual `DemMosaic` operand (e.g. `COP-DEM
+/// GLO-30` in `CHM = Local DSM - COP-DEM`).
+enum PreparedBandSlot {
+    Single {
+        band: Box<BandInputSpec>,
+        affine: Option<[f64; 6]>,
+        is_identity: bool,
+        refreshed: bool,
+        reader: BandWindowReader,
+    },
+    DemMosaic {
+        target: DemMosaicTarget,
+        value_scale: f64,
+        /// Per-geocell `(BandInputSpec, BandWindowReader, refreshed)` cache
+        /// opened lazily for the current batch's covering geocells.
+        geocell_readers: HashMap<GeocellCoord, (BandInputSpec, BandWindowReader, bool)>,
+        absent_geocells: HashSet<GeocellCoord>,
+    },
+}
+
+fn geocells_covering_rects(
+    out_frame: &Frame,
+    out_w: u32,
+    out_h: u32,
+    rects: &[PixelRect],
+) -> Vec<GeocellCoord> {
+    if out_w == 0 || out_h == 0 || rects.is_empty() {
+        return Vec::new();
+    }
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    for r in rects {
+        if r.is_empty() {
+            continue;
+        }
+        let xs = [
+            f64::from(r.x0),
+            0.5 * (f64::from(r.x0) + f64::from(r.x1())),
+            f64::from(r.x1()),
+        ];
+        let ys = [
+            f64::from(r.y0),
+            0.5 * (f64::from(r.y0) + f64::from(r.y1())),
+            f64::from(r.y1()),
+        ];
+        for &y in &ys {
+            for &x in &xs {
+                let (lat, lon) = out_frame.geodetic(x / f64::from(out_w), y / f64::from(out_h));
+                if lat.is_finite() && lon.is_finite() {
+                    min_lat = min_lat.min(lat);
+                    max_lat = max_lat.max(lat);
+                    min_lon = min_lon.min(lon);
+                    max_lon = max_lon.max(lon);
+                }
+            }
+        }
+    }
+    if !min_lat.is_finite() {
+        return Vec::new();
+    }
+    let lat0 = (min_lat.floor() as i16).clamp(-90, 89);
+    let lat1 = (max_lat.floor() as i16).clamp(-90, 89);
+    let lon0 = (min_lon.floor() as i16).clamp(-180, 179);
+    let lon1 = (max_lon.floor() as i16).clamp(-180, 179);
+    let mut out = Vec::new();
+    for lat_deg in lat0..=lat1 {
+        for lon_deg in lon0..=lon1 {
+            out.push(GeocellCoord { lat_deg, lon_deg });
+        }
+    }
+    out
+}
+
 /// Prepared evaluation state for one [`ScalarEvalSpec`] relative to a
 /// canonical output grid `(out_frame, out_w, out_h)`, backed by per-band
 /// [`BandWindowReader`]s so sequential strip exports and zonal scans reuse
@@ -239,17 +348,13 @@ pub(crate) struct PreparedScalarEvaluator {
     out_frame: Arc<Frame>,
     out_w: u32,
     out_h: u32,
-    formula: Option<BandMathFormula>,
-    bands: Vec<BandInputSpec>,
-    band_affines: Vec<Option<[f64; 6]>>,
-    band_is_identity: Vec<bool>,
-    band_refreshed: Vec<bool>,
-    band_readers: Vec<BandWindowReader>,
-    scl: Option<BandInputSpec>,
-    scl_affine: Option<[f64; 6]>,
-    scl_mask: SclMaskConfig,
-    scl_refreshed: bool,
-    scl_reader: BandWindowReader,
+    expr: Option<CompiledBandExpr>,
+    slots: Vec<PreparedBandSlot>,
+    qa: Option<BandInputSpec>,
+    qa_affine: Option<[f64; 6]>,
+    qa_mask: QaMaskConfig,
+    qa_refreshed: bool,
+    qa_reader: BandWindowReader,
 }
 
 impl PreparedScalarEvaluator {
@@ -258,84 +363,111 @@ impl PreparedScalarEvaluator {
         out_frame: Arc<Frame>,
         out_w: u32,
         out_h: u32,
-        band0_is_canonical: bool,
+        use_spec_canonical_grid: bool,
     ) -> Self {
-        let (formula, bands, scl, scl_mask) = match spec {
-            ScalarEvalSpec::Single { input, .. } => {
-                (None, vec![input], None, SclMaskConfig::DISABLED)
-            }
-            ScalarEvalSpec::BandMath {
-                formula,
-                bands,
-                scl,
-                scl_mask,
-                ..
-            } => (Some(formula), bands, scl, scl_mask),
+        let canonical_idx = if use_spec_canonical_grid {
+            spec.canonical_band_idx()
+        } else {
+            usize::MAX
         };
-        let band_is_identity: Vec<bool> = bands
-            .iter()
+        let (expr, inputs, qa, qa_mask) = match spec {
+            ScalarEvalSpec::Single { input, .. } => (
+                None,
+                vec![EvalBandInput::Single(Box::new(input))],
+                None,
+                QaMaskConfig::disabled(),
+            ),
+            ScalarEvalSpec::BandMath {
+                expr,
+                bands,
+                qa,
+                qa_mask,
+                ..
+            } => (Some(*expr), bands, qa.map(|b| *b), qa_mask),
+        };
+        let slots: Vec<PreparedBandSlot> = inputs
+            .into_iter()
             .enumerate()
-            .map(|(i, b)| {
-                (band0_is_canonical && i == 0)
-                    || (b.width() == out_w
-                        && b.height() == out_h
-                        && b.frame.as_ref() == out_frame.as_ref())
-            })
-            .collect();
-        let band_affines: Vec<Option<[f64; 6]>> = bands
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                if band_is_identity[i] {
-                    None
-                } else {
-                    out_frame.pixel_affine_to(out_w, out_h, &b.frame, b.width(), b.height())
+            .map(|(i, input)| match input {
+                EvalBandInput::Single(b) => {
+                    let is_identity = (i == canonical_idx)
+                        || (b.width() == out_w
+                            && b.height() == out_h
+                            && b.frame.as_ref() == out_frame.as_ref());
+                    let affine = if is_identity {
+                        None
+                    } else {
+                        out_frame.pixel_affine_to(out_w, out_h, &b.frame, b.width(), b.height())
+                    };
+                    PreparedBandSlot::Single {
+                        band: b,
+                        affine,
+                        is_identity,
+                        refreshed: false,
+                        reader: BandWindowReader::new(),
+                    }
+                }
+                EvalBandInput::DemMosaic {
+                    target,
+                    value_scale,
+                } => {
+                    let absent_geocells = target.negative_ocean.clone();
+                    PreparedBandSlot::DemMosaic {
+                        target,
+                        value_scale,
+                        geocell_readers: HashMap::new(),
+                        absent_geocells,
+                    }
                 }
             })
             .collect();
-        let scl_affine = scl
+        let qa_affine = qa
             .as_ref()
-            .filter(|_| scl_mask.enabled)
+            .filter(|_| qa_mask.enabled)
             .and_then(|s| out_frame.pixel_affine_to(out_w, out_h, &s.frame, s.width(), s.height()));
-        let n = bands.len();
-        let band_readers = (0..n).map(|_| BandWindowReader::new()).collect();
         Self {
             out_frame,
             out_w,
             out_h,
-            formula,
-            bands,
-            band_affines,
-            band_is_identity,
-            band_refreshed: vec![false; n],
-            band_readers,
-            scl,
-            scl_affine,
-            scl_mask,
-            scl_refreshed: false,
-            scl_reader: BandWindowReader::new(),
+            expr,
+            slots,
+            qa,
+            qa_affine,
+            qa_mask,
+            qa_refreshed: false,
+            qa_reader: BandWindowReader::new(),
         }
     }
 
-    /// Maximum pixel-area density ratio of any secondary band (`1..`) relative to
-    /// the canonical reference grid (`>= 1.0`).
+    /// Maximum pixel-area density ratio of any non-identity secondary band
+    /// relative to the canonical reference grid (`>= 1.0`).
     pub(crate) fn max_secondary_area_ratio(&self) -> f64 {
         let mut max_ratio = 1.0_f64;
-        for (i, band) in self.bands.iter().enumerate().skip(1) {
-            let ratio = self.band_affines[i]
-                .map(|m| (m[0] * m[4] - m[1] * m[3]).abs())
-                .filter(|r| r.is_finite() && *r > 0.0)
-                .unwrap_or_else(|| {
-                    let ref_px = f64::from(self.out_w.max(1)) * f64::from(self.out_h.max(1));
-                    let dst_px = f64::from(band.width().max(1)) * f64::from(band.height().max(1));
-                    dst_px / ref_px
-                });
-            max_ratio = max_ratio.max(ratio);
+        for slot in &self.slots {
+            if let PreparedBandSlot::Single {
+                band,
+                affine,
+                is_identity,
+                ..
+            } = slot
+                && !*is_identity
+            {
+                let ratio = affine
+                    .map(|m| (m[0] * m[4] - m[1] * m[3]).abs())
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .unwrap_or_else(|| {
+                        let ref_px = f64::from(self.out_w.max(1)) * f64::from(self.out_h.max(1));
+                        let dst_px =
+                            f64::from(band.width().max(1)) * f64::from(band.height().max(1));
+                        dst_px / ref_px
+                    });
+                max_ratio = max_ratio.max(ratio);
+            }
         }
         max_ratio
     }
 
-    /// Update all bands (`0..`) and active `SCL` readers for `ref_rects`.
+    /// Update all bands (`0..`) and active QA mask readers for `ref_rects`.
     pub(crate) fn update_for_rects(
         &mut self,
         eval_ctx: &EvalRuntimeCtx,
@@ -343,44 +475,114 @@ impl PreparedScalarEvaluator {
         cache_policy: ChunkCachePolicy,
         ctx: &DecodeContext<'_>,
     ) -> Result<(), String> {
-        for i in 0..self.bands.len() {
-            let band = &mut self.bands[i];
-            if self.band_is_identity[i] {
-                self.band_readers[i].update_for_rects(
-                    eval_ctx,
+        for slot in &mut self.slots {
+            match slot {
+                PreparedBandSlot::Single {
                     band,
-                    ref_rects,
-                    cache_policy,
-                    &mut self.band_refreshed[i],
-                    ctx,
-                )?;
-            } else {
-                let mapped: Vec<PixelRect> = ref_rects
-                    .iter()
-                    .filter_map(|&r| {
-                        map_ref_rect_to_band_rect(
-                            r,
-                            &self.out_frame,
-                            self.out_w,
-                            self.out_h,
+                    affine,
+                    is_identity,
+                    refreshed,
+                    reader,
+                } => {
+                    if *is_identity {
+                        reader.update_for_rects(
+                            eval_ctx,
                             band,
-                            self.band_affines[i],
-                        )
-                    })
-                    .collect();
-                self.band_readers[i].update_for_rects(
-                    eval_ctx,
-                    band,
-                    &mapped,
-                    cache_policy,
-                    &mut self.band_refreshed[i],
-                    ctx,
-                )?;
+                            ref_rects,
+                            cache_policy,
+                            refreshed,
+                            ctx,
+                        )?;
+                    } else {
+                        let mapped: Vec<PixelRect> = ref_rects
+                            .iter()
+                            .filter_map(|&r| {
+                                map_ref_rect_to_band_rect(
+                                    r,
+                                    &self.out_frame,
+                                    self.out_w,
+                                    self.out_h,
+                                    band,
+                                    *affine,
+                                )
+                            })
+                            .collect();
+                        reader.update_for_rects(
+                            eval_ctx,
+                            band,
+                            &mapped,
+                            cache_policy,
+                            refreshed,
+                            ctx,
+                        )?;
+                    }
+                }
+                PreparedBandSlot::DemMosaic {
+                    target,
+                    geocell_readers,
+                    absent_geocells,
+                    ..
+                } => {
+                    let needed_coords =
+                        geocells_covering_rects(&self.out_frame, self.out_w, self.out_h, ref_rects);
+                    for coord in needed_coords {
+                        if absent_geocells.contains(&coord) {
+                            continue;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            geocell_readers.entry(coord)
+                        {
+                            let opened = if let Some(existing) = target.open_geocells.get(&coord) {
+                                Some(existing.clone())
+                            } else {
+                                open_dem_mosaic_geocell_for_eval(
+                                    eval_ctx,
+                                    target.preset,
+                                    &target.base_url,
+                                    coord,
+                                    ctx.cancel,
+                                )?
+                            };
+                            match opened {
+                                Some(spec) => {
+                                    e.insert((spec, BandWindowReader::new(), false));
+                                }
+                                None => {
+                                    absent_geocells.insert(coord);
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some((spec, reader, refreshed)) = geocell_readers.get_mut(&coord) {
+                            let mapped: Vec<PixelRect> = ref_rects
+                                .iter()
+                                .filter_map(|&r| {
+                                    map_ref_rect_to_band_rect(
+                                        r,
+                                        &self.out_frame,
+                                        self.out_w,
+                                        self.out_h,
+                                        spec,
+                                        None,
+                                    )
+                                })
+                                .collect();
+                            reader.update_for_rects(
+                                eval_ctx,
+                                spec,
+                                &mapped,
+                                cache_policy,
+                                refreshed,
+                                ctx,
+                            )?;
+                        }
+                    }
+                }
             }
         }
 
-        if self.scl_mask.enabled
-            && let Some(scl_band) = self.scl.as_mut()
+        if self.qa_mask.enabled
+            && let Some(qa_band) = self.qa.as_mut()
         {
             let mapped: Vec<PixelRect> = ref_rects
                 .iter()
@@ -390,21 +592,21 @@ impl PreparedScalarEvaluator {
                         &self.out_frame,
                         self.out_w,
                         self.out_h,
-                        scl_band,
-                        self.scl_affine,
+                        qa_band,
+                        self.qa_affine,
                     )
                 })
                 .collect();
-            self.scl_reader.update_for_rects(
+            self.qa_reader.update_for_rects(
                 eval_ctx,
-                scl_band,
+                qa_band,
                 &mapped,
                 cache_policy,
-                &mut self.scl_refreshed,
+                &mut self.qa_refreshed,
                 ctx,
             )?;
         } else {
-            self.scl_reader.clear();
+            self.qa_reader.clear();
         }
         Ok(())
     }
@@ -416,8 +618,8 @@ impl PreparedScalarEvaluator {
         scratch: &mut Vec<Option<f64>>,
     ) -> EvalPixelOutcome {
         let (px, py) = pixel;
-        let scl_class = if self.scl_mask.enabled
-            && let Some(scl_band) = self.scl.as_ref()
+        let qa_value = if self.qa_mask.enabled
+            && let Some(qa_band) = self.qa.as_ref()
         {
             map_ref_pixel_to_band(
                 px,
@@ -425,47 +627,74 @@ impl PreparedScalarEvaluator {
                 &self.out_frame,
                 self.out_w,
                 self.out_h,
-                scl_band,
-                self.scl_affine,
+                qa_band,
+                self.qa_affine,
             )
             .and_then(|(sx, sy)| {
-                self.scl_reader
-                    .sample_scl_class(sx, sy, scl_band.nodata_class_lt_32)
+                self.qa_reader
+                    .sample_qa_value(sx, sy, qa_band.qa_maskable_nodata)
             })
         } else {
             None
         };
         scratch.clear();
-        for (i, band) in self.bands.iter().enumerate() {
-            let val = if self.band_is_identity[i] {
-                self.band_readers[i].sample_f64(px, py)
-            } else {
-                map_ref_pixel_to_band(
-                    px,
-                    py,
-                    &self.out_frame,
-                    self.out_w,
-                    self.out_h,
+        for slot in &mut self.slots {
+            let val = match slot {
+                PreparedBandSlot::Single {
                     band,
-                    self.band_affines[i],
-                )
-                .and_then(|(bx, by)| self.band_readers[i].sample_f64(bx, by))
+                    affine,
+                    is_identity,
+                    reader,
+                    ..
+                } => {
+                    let raw = if *is_identity {
+                        reader.sample_f64(px, py)
+                    } else {
+                        map_ref_pixel_to_band(
+                            px,
+                            py,
+                            &self.out_frame,
+                            self.out_w,
+                            self.out_h,
+                            band,
+                            *affine,
+                        )
+                        .and_then(|(bx, by)| reader.sample_f64(bx, by))
+                    };
+                    raw.map(|v| v * band.value_scale)
+                }
+                PreparedBandSlot::DemMosaic {
+                    value_scale,
+                    geocell_readers,
+                    ..
+                } => {
+                    let fx = (f64::from(px) + 0.5) / f64::from(self.out_w.max(1));
+                    let fy = (f64::from(py) + 0.5) / f64::from(self.out_h.max(1));
+                    let (lat, lon) = self.out_frame.geodetic(fx, fy);
+                    GeocellCoord::from_lat_lon(lat, lon).and_then(|coord| {
+                        let (spec, reader, _) = geocell_readers.get_mut(&coord)?;
+                        let (gx, gy) = spec.pixel_at(lat, lon)?;
+                        reader
+                            .sample_f64(gx, gy)
+                            .map(|v| v * spec.vertical_to_metres * *value_scale)
+                    })
+                }
             };
             scratch.push(val);
         }
         eval_scalar_from_samples(
-            self.formula,
+            self.expr.as_ref(),
             scratch,
             false,
-            scl_class,
+            qa_value,
             false,
-            self.scl_mask,
+            &self.qa_mask,
         )
     }
 }
 
 /// Owned, `Send + Sync + 'static` descriptor for one analytical raster band
-/// (or `SCL` mask) usable off the UI thread without holding `&LayerStack`.
+/// (or QA mask) usable off the UI thread without holding `&LayerStack`.
 #[derive(Clone)]
 pub(crate) struct BandInputSpec {
     pub(crate) source: Arc<dyn RasterSource>,
@@ -476,12 +705,17 @@ pub(crate) struct BandInputSpec {
     /// Decode-time user NoData override applied when reading this band.
     pub(crate) nodata_override: NodataOverride,
     pub(crate) prefetcher: Option<RemotePrefetcher>,
-    pub(crate) nodata_class_lt_32: Option<u16>,
+    /// Maskable QA nodata code when this band is a QA mask and its declared
+    /// `GDAL_NODATA` is covered by the active [`QaMaskSchema`] + `mask_bits`.
+    pub(crate) qa_maskable_nodata: Option<u32>,
     pub(crate) units: Option<String>,
     /// Metres-per-vertical-unit scale factor for quantitative slope gradients
     /// (resolved from GeoTIFF `4099`/`4096`, `GDAL_METADATA UNITTYPE`, or STAC
     /// `raster:bands[].unit`, defaulting to `1.0`).
     pub(crate) vertical_to_metres: f64,
+    /// Optional multiplier applied during `BandMath` evaluation (e.g. feet→m
+    /// normalization for `CHM = DSM - DEM`; `1.0` otherwise).
+    pub(crate) value_scale: f64,
     /// Optional remote reopen/refresh descriptor so mid-scan `401`/`403` errors
     /// on already-open remote assets can perform a 1-retry STAC URL refresh.
     pub(crate) refresh_remote: Option<RemoteCogSourceSpec>,
@@ -489,14 +723,14 @@ pub(crate) struct BandInputSpec {
 
 /// Resolve physical units for `band` on `desc`, applying canonical vertical
 /// unit precedence (explicit `4099` > `band.units` > inferred `4096`) strictly
-/// for single-band non-SCL rasters so multi-band orthophotos in compound CRSs
+/// for single-band non-QA rasters so multi-band orthophotos in compound CRSs
 /// never tag reflectance as metres.
 fn resolve_eval_band_units(
     desc: &veldmap_raster::RasterDescription,
     band: BandKey,
-    is_scl: bool,
+    is_qa: bool,
 ) -> Option<String> {
-    if !is_scl && desc.indexed_bands().count() == 1 {
+    if !is_qa && desc.data_bands().count() == 1 {
         desc.vertical_unit_for_band(band).map(str::to_owned)
     } else {
         desc.band_info(band).and_then(|b| b.units.clone())
@@ -520,8 +754,20 @@ impl BandInputSpec {
         frame_pixel_at(&self.frame, self.width(), self.height(), lat_deg, lon_deg)
     }
 
+    pub(crate) fn pixel_area_m2(&self) -> f64 {
+        let Some((dx, dy)) = self.frame.pixel_size_m(self.width(), self.height()) else {
+            return f64::INFINITY;
+        };
+        let area = dx * dy;
+        if area.is_finite() && area > 0.0 {
+            area
+        } else {
+            f64::INFINITY
+        }
+    }
+
     /// Construct a [`BandInputSpec`] directly from an opened [`RasterSource`]
-    /// and [`Frame`], resolving stream spec, `SCL` `< 32` nodata class, units,
+    /// and [`Frame`], resolving stream spec, maskable QA nodata value, units,
     /// and vertical metre scaling uniformly across asset snapshots and
     /// off-UI-thread openers.
     #[expect(
@@ -533,12 +779,13 @@ impl BandInputSpec {
         frame: Arc<Frame>,
         band: BandKey,
         format: PixelFormat,
-        is_scl: bool,
+        qa_mask: Option<(&QaMaskSchema, u32)>,
         nodata_override: NodataOverride,
         prefetcher: Option<RemotePrefetcher>,
         refresh_remote: Option<RemoteCogSourceSpec>,
     ) -> Self {
-        let nodata_override = if is_scl {
+        let is_qa = qa_mask.is_some();
+        let nodata_override = if is_qa {
             NodataOverride::Source
         } else {
             nodata_override.sanitized()
@@ -546,10 +793,9 @@ impl BandInputSpec {
         let spec = veldmap_raster::stream_spec_for_band(band, format)
             .with_nodata_override(nodata_override);
         let desc = source.description();
-        let nodata_class_lt_32 = is_scl
-            .then(|| scl_maskable_nodata_class_for_source(&*source, band))
-            .flatten();
-        let units = resolve_eval_band_units(desc, band, is_scl);
+        let qa_maskable_nodata = qa_mask
+            .and_then(|(schema, bits)| qa_maskable_nodata_for_source(&*source, band, schema, bits));
+        let units = resolve_eval_band_units(desc, band, is_qa);
         let vertical_to_metres = super::asset::resolve_vertical_to_metres(desc, band);
         Self {
             source,
@@ -557,9 +803,10 @@ impl BandInputSpec {
             spec,
             nodata_override,
             prefetcher,
-            nodata_class_lt_32,
+            qa_maskable_nodata,
             units,
             vertical_to_metres,
+            value_scale: 1.0,
             refresh_remote,
         }
     }
@@ -568,7 +815,7 @@ impl BandInputSpec {
         asset: &RasterAsset,
         band: BandKey,
         format: PixelFormat,
-        is_scl: bool,
+        qa_mask: Option<(&QaMaskSchema, u32)>,
         refresh_remote: Option<RemoteCogSourceSpec>,
     ) -> Self {
         let refresh_remote =
@@ -578,12 +825,57 @@ impl BandInputSpec {
             Arc::clone(asset.geo().frame()),
             band,
             format,
-            is_scl,
+            qa_mask,
             asset.nodata_override(),
             asset.remote_prefetcher().cloned(),
             refresh_remote,
         )
     }
+}
+
+/// One input band inside [`ScalarEvalSpec::BandMath`]: either a concrete raster
+/// band or a virtual `DemMosaic` elevation operand.
+#[derive(Clone)]
+pub(crate) enum EvalBandInput {
+    Single(Box<BandInputSpec>),
+    DemMosaic {
+        target: DemMosaicTarget,
+        value_scale: f64,
+    },
+}
+
+impl EvalBandInput {
+    pub(crate) fn as_single(&self) -> Option<&BandInputSpec> {
+        match self {
+            Self::Single(b) => Some(b),
+            Self::DemMosaic { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Self::Single(b) => b.is_remote(),
+            Self::DemMosaic { .. } => true,
+        }
+    }
+}
+
+/// Choose the finest-GSD concrete [`EvalBandInput::Single`] index (falling back
+/// to `0` if none have finite pixel area).
+pub(super) fn finest_gsd_eval_band_index(bands: &[EvalBandInput]) -> usize {
+    let mut best_idx = None;
+    let mut best_area = f64::INFINITY;
+    for (idx, band) in bands.iter().enumerate() {
+        let Some(single) = band.as_single() else {
+            continue;
+        };
+        let area = single.pixel_area_m2();
+        if best_idx.is_none() || area < best_area {
+            best_idx = Some(idx);
+            best_area = area;
+        }
+    }
+    best_idx.unwrap_or(0)
 }
 
 /// Owned, `Send + Sync + 'static` scalar evaluation target for one epoch or
@@ -595,29 +887,48 @@ pub(crate) enum ScalarEvalSpec {
         band_label: String,
     },
     BandMath {
-        formula: BandMathFormula,
+        expr: Box<CompiledBandExpr>,
+        diff_sign: DiffSign,
         formula_label: String,
-        bands: Vec<BandInputSpec>,
-        scl: Option<BandInputSpec>,
-        scl_mask: SclMaskConfig,
+        output_unit: Option<String>,
+        bands: Vec<EvalBandInput>,
+        canonical_band_idx: usize,
+        canonical_ref: Box<BandInputSpec>,
+        qa: Option<Box<BandInputSpec>>,
+        qa_mask: QaMaskConfig,
     },
 }
 
 impl ScalarEvalSpec {
-    /// Canonical reference band (`bands[0]` for `BandMath`, `input` for `Single`).
+    /// Canonical finest-GSD reference band (`bands[canonical_band_idx]` for
+    /// `BandMath`, `input` for `Single`).
     pub(crate) fn reference_input(&self) -> &BandInputSpec {
         match self {
             Self::Single { input, .. } => input,
-            Self::BandMath { bands, .. } => &bands[0],
+            Self::BandMath { canonical_ref, .. } => canonical_ref,
+        }
+    }
+
+    pub(crate) fn canonical_band_idx(&self) -> usize {
+        match self {
+            Self::Single { .. } => 0,
+            Self::BandMath {
+                canonical_band_idx, ..
+            } => *canonical_band_idx,
+        }
+    }
+
+    pub(crate) fn diff_sign(&self) -> DiffSign {
+        match self {
+            Self::Single { .. } => DiffSign::PostMinusPre,
+            Self::BandMath { diff_sign, .. } => *diff_sign,
         }
     }
 
     pub(crate) fn output_units(&self) -> Option<String> {
         match self {
             Self::Single { input, .. } => input.units.clone(),
-            Self::BandMath { formula, bands, .. } => (*formula == BandMathFormula::Difference)
-                .then(|| bands.first().and_then(|b| b.units.clone()))
-                .flatten(),
+            Self::BandMath { output_unit, .. } => output_unit.clone(),
         }
     }
 
@@ -632,28 +943,23 @@ impl ScalarEvalSpec {
         self.reference_input().frame.crs_label()
     }
 
-    pub(crate) fn scl_mask_bits_if_enabled(&self) -> Option<u32> {
+    pub(crate) fn qa_mask_bits_if_enabled(&self) -> Option<u32> {
         match self {
             Self::Single { .. } => None,
-            Self::BandMath { scl, scl_mask, .. } => {
-                scl.as_ref().and_then(|_| scl_mask.active_bits())
-            }
+            Self::BandMath { qa, qa_mask, .. } => qa.as_ref().and_then(|_| qa_mask.active_bits()),
         }
     }
 
-    /// Return whether any input band (or active `SCL` band) is backed by a
-    /// remote HTTP Range COG.
+    /// Return whether any input band (or active QA band) is backed by a remote
+    /// HTTP Range COG or DEM mosaic.
     pub(crate) fn is_remote(&self) -> bool {
         match self {
             Self::Single { input, .. } => input.is_remote(),
             Self::BandMath {
-                bands,
-                scl,
-                scl_mask,
-                ..
+                bands, qa, qa_mask, ..
             } => {
-                bands.iter().any(BandInputSpec::is_remote)
-                    || (scl_mask.enabled && scl.as_ref().is_some_and(BandInputSpec::is_remote))
+                bands.iter().any(EvalBandInput::is_remote)
+                    || (qa_mask.enabled && qa.as_deref().is_some_and(BandInputSpec::is_remote))
             }
         }
     }
@@ -674,12 +980,9 @@ impl ScalarEvalSpec {
             BandKey::Index(idx) => BandKey::Index(idx),
             BandKey::Named(hash) => BandKey::Named(hash),
             BandKey::Display => desc
-                .bands
-                .iter()
-                .find_map(|b| {
-                    matches!(b.band_key, BandKey::Index(_) | BandKey::Named(_))
-                        .then_some(b.band_key)
-                })
+                .data_bands()
+                .next()
+                .map(|b| b.band_key)
                 .ok_or_else(|| {
                     format!(
                         "'{}' is a display-only image (PNG/JPEG); analytical statistics require a GeoTIFF/COG band or Band Math layer",
@@ -695,67 +998,128 @@ impl ScalarEvalSpec {
             asset,
             target_band,
             PixelFormat::R32Float,
-            false,
+            None,
             refresh_remote,
         );
         Ok(Self::Single { input, band_label })
     }
 
-    fn from_band_set(
-        bands: &[RasterAsset],
-        scl: Option<&RasterAsset>,
+    fn build_band_math_eval_spec(
+        eval_bands: Vec<EvalBandInput>,
+        qa: Option<&RasterAsset>,
         style: &BandMathStyle,
-        band_remotes: &[Option<RemoteCogSourceSpec>],
-        scl_remote: Option<RemoteCogSourceSpec>,
+        qa_remote: Option<RemoteCogSourceSpec>,
+        output_unit_override: Option<Option<String>>,
     ) -> Result<Self, String> {
-        let formula = style.formula();
-        if !formula.is_scalar() {
+        let Some(expr) = style.compiled_expr() else {
             return Err(format!(
-                "'{}' is an RGB composite; switch to a scalar formula (NDVI, NDWI, NBR, NDSI, Difference, or Ratio) for quantitative statistics",
+                "'{}' is an RGB composite; switch to a scalar formula or recipe for quantitative statistics",
+                style.recipe_label()
+            ));
+        };
+        let required = expr.required_bands();
+        if eval_bands.len() < required {
+            return Err(format!(
+                "Band Math layer '{}' requires at least {required} bands for scalar evaluation",
                 style.recipe_label()
             ));
         }
-        if bands.len() < 2 {
-            return Err(
-                "Band Math layer requires at least 2 bands for scalar evaluation".to_owned(),
-            );
-        }
-        let band_inputs = bands
+        let canonical_band_idx = finest_gsd_eval_band_index(&eval_bands);
+        let canonical_ref = eval_bands
+            .get(canonical_band_idx)
+            .and_then(EvalBandInput::as_single)
+            .or_else(|| eval_bands.iter().find_map(EvalBandInput::as_single))
+            .cloned()
+            .ok_or_else(|| {
+                "Band Math layer must include at least one concrete raster band for canonical grid export/analytics"
+                    .to_owned()
+            })?;
+        let qa_mask = QaMaskConfig::from_style(style);
+        let qa_input = qa.map(|a| {
+            let s = a.meta().spec;
+            BandInputSpec::from_asset(
+                a,
+                s.band,
+                s.format,
+                Some((&qa_mask.schema, qa_mask.mask_bits)),
+                qa_remote,
+            )
+        });
+        let output_unit = output_unit_override
+            .unwrap_or_else(|| style.resolve_output_units_str(canonical_ref.units.as_deref()));
+        Ok(Self::BandMath {
+            expr: Box::new(expr),
+            diff_sign: style.diff_sign(),
+            formula_label: style.recipe_label().to_owned(),
+            output_unit,
+            bands: eval_bands,
+            canonical_band_idx,
+            canonical_ref: Box::new(canonical_ref),
+            qa: qa_input.map(Box::new),
+            qa_mask,
+        })
+    }
+
+    fn from_band_set(
+        bands: &[RasterAsset],
+        qa: Option<&RasterAsset>,
+        style: &BandMathStyle,
+        band_remotes: &[Option<RemoteCogSourceSpec>],
+        qa_remote: Option<RemoteCogSourceSpec>,
+    ) -> Result<Self, String> {
+        let eval_bands: Vec<EvalBandInput> = bands
             .iter()
             .enumerate()
             .map(|(i, a)| {
                 let s = a.meta().spec;
                 let remote = band_remotes.get(i).and_then(Clone::clone);
-                BandInputSpec::from_asset(a, s.band, PixelFormat::R32Float, false, remote)
+                EvalBandInput::Single(Box::new(BandInputSpec::from_asset(
+                    a,
+                    s.band,
+                    PixelFormat::R32Float,
+                    None,
+                    remote,
+                )))
             })
             .collect();
-        let scl_input = scl.map(|a| {
-            let s = a.meta().spec;
-            BandInputSpec::from_asset(a, s.band, s.format, true, scl_remote)
-        });
-        Ok(Self::BandMath {
-            formula,
-            formula_label: style.recipe_label().to_owned(),
-            bands: band_inputs,
-            scl: scl_input,
-            scl_mask: SclMaskConfig {
-                enabled: style.scl_mask_enabled(),
-                mask_bits: style.scl_mask_bits(),
-            },
-        })
+        Self::build_band_math_eval_spec(eval_bands, qa, style, qa_remote, None)
     }
 
     fn from_band_math(
         bm: &BandMathLayerData,
         band_remotes: &[Option<RemoteCogSourceSpec>],
-        scl_remote: Option<RemoteCogSourceSpec>,
+        qa_remote: Option<RemoteCogSourceSpec>,
     ) -> Result<Self, String> {
-        Self::from_band_set(
-            &bm.bands,
-            bm.scl.as_ref(),
+        let mut eval_bands = Vec::with_capacity(bm.bands.len());
+        for (i, b) in bm.bands.iter().enumerate() {
+            match &b.operand {
+                BandMathOperand::Asset(asset) => {
+                    let s = asset.meta().spec;
+                    let remote = band_remotes.get(i).and_then(Clone::clone);
+                    let mut spec = BandInputSpec::from_asset(
+                        asset,
+                        s.band,
+                        PixelFormat::R32Float,
+                        None,
+                        remote,
+                    );
+                    spec.value_scale = b.value_scale;
+                    eval_bands.push(EvalBandInput::Single(Box::new(spec)));
+                }
+                BandMathOperand::DemMosaic(dm) => {
+                    eval_bands.push(EvalBandInput::DemMosaic {
+                        target: snapshot_dem_mosaic_target(dm),
+                        value_scale: b.value_scale,
+                    });
+                }
+            }
+        }
+        Self::build_band_math_eval_spec(
+            eval_bands,
+            bm.qa.as_ref(),
             &bm.style,
-            band_remotes,
-            scl_remote,
+            qa_remote,
+            Some(bm.output_units()),
         )
     }
 
@@ -772,29 +1136,31 @@ impl ScalarEvalSpec {
                 };
                 Self::from_single_asset(asset, remote)
             }
-            SceneContent::BandSet { bands, scl } => {
+            SceneContent::BandSet { bands, qa } => {
                 let style = band_math_style
                     .ok_or_else(|| "Timeline Band Math layer is missing its style".to_owned())?;
-                let (band_remotes, scl_remote) = match source {
-                    TimelineEpochSourceSpec::BandMath { bands, scl } => {
+                let (band_remotes, qa_remote) = match source {
+                    TimelineEpochSourceSpec::BandMath { bands, qa } => {
                         let br = bands
                             .iter()
                             .map(|spec| match spec {
                                 BandMathAssetOpenSpec::Remote { remote, .. } => {
                                     Some(remote.clone())
                                 }
-                                BandMathAssetOpenSpec::Local { .. } => None,
+                                BandMathAssetOpenSpec::Local { .. }
+                                | BandMathAssetOpenSpec::DemMosaic { .. } => None,
                             })
                             .collect::<Vec<_>>();
-                        let sr = scl.as_ref().and_then(|spec| match spec {
+                        let sr = qa.as_ref().and_then(|spec| match spec {
                             BandMathAssetOpenSpec::Remote { remote, .. } => Some(remote.clone()),
-                            BandMathAssetOpenSpec::Local { .. } => None,
+                            BandMathAssetOpenSpec::Local { .. }
+                            | BandMathAssetOpenSpec::DemMosaic { .. } => None,
                         });
                         (br, sr)
                     }
                     _ => (Vec::new(), None),
                 };
-                Self::from_band_set(bands, scl.as_deref(), style, &band_remotes, scl_remote)
+                Self::from_band_set(bands, qa.as_deref(), style, &band_remotes, qa_remote)
             }
         }
     }

@@ -1,15 +1,16 @@
 //! Explicit user-saved `.veldmap.json` project files with sanitized remote
-//! COG / `BandMath` / `Timeline` URLs (zero credentials/presigned query tokens)
-//! and same-root relative local path serialization with absolute fallback.
+//! COG / `BandMath` / `Timeline` / `DemMosaic` / `CatalogMosaic` URLs (zero
+//! credentials/presigned query tokens) and same-root relative local path
+//! serialization with absolute fallback.
 
+use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use veldmap_storage::{StorageError, read_json_limited, write_json_durable};
 
 use super::session::{
-    CameraBookmark, SESSION_SCHEMA_VERSION, SavedCameraPose, SavedLayerEntry, SavedSwipeState,
-    SavedVectorEntry, WorkspaceFieldsMut, normalize_workspace_fields,
+    SavedLayerEntry, WORKSPACE_SCHEMA_VERSION, WorkspaceSnapshot, deserialize_v3_version,
 };
 
 /// File suffix identifying portable VeldMap project files.
@@ -163,27 +164,33 @@ fn map_layer_paths(layers: &mut [SavedLayerEntry], mut f: impl FnMut(&Path) -> P
 /// Portable `.veldmap.json` workspace project file (sanitized URLs, relative
 /// local paths on the same drive/root, zero credentials or recent-file history).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub(crate) struct ProjectFile {
+    #[serde(deserialize_with = "deserialize_v3_version")]
     pub(super) version: u32,
-    pub(crate) open_layers: Vec<SavedLayerEntry>,
-    pub(crate) open_vectors: Vec<SavedVectorEntry>,
-    pub(crate) bookmarks: Vec<CameraBookmark>,
-    pub(crate) last_camera: Option<SavedCameraPose>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) swipe: Option<SavedSwipeState>,
+    #[serde(flatten)]
+    pub(crate) workspace: WorkspaceSnapshot,
 }
 
 impl Default for ProjectFile {
     fn default() -> Self {
         Self {
-            version: SESSION_SCHEMA_VERSION,
-            open_layers: Vec::new(),
-            open_vectors: Vec::new(),
-            bookmarks: Vec::new(),
-            last_camera: None,
-            swipe: None,
+            version: WORKSPACE_SCHEMA_VERSION,
+            workspace: WorkspaceSnapshot::default(),
         }
+    }
+}
+
+impl Deref for ProjectFile {
+    type Target = WorkspaceSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.workspace
+    }
+}
+
+impl DerefMut for ProjectFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.workspace
     }
 }
 
@@ -200,14 +207,8 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
 impl ProjectFile {
     /// Normalize bounds, sanitize all remote URLs, and drop invalid entries.
     pub(crate) fn normalize(&mut self) {
-        normalize_workspace_fields(WorkspaceFieldsMut {
-            version: &mut self.version,
-            open_layers: &mut self.open_layers,
-            open_vectors: &mut self.open_vectors,
-            bookmarks: &mut self.bookmarks,
-            last_camera: &mut self.last_camera,
-            swipe: &mut self.swipe,
-        });
+        self.version = WORKSPACE_SCHEMA_VERSION;
+        self.workspace.normalize();
     }
 
     /// Save a normalized, sanitized copy to `project_path`, relativizing local

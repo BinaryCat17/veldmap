@@ -116,15 +116,15 @@ mod tests {
         };
         let vram_4k = estimate_viewport_target_vram_bytes(3840, 2160, full_demand);
         assert_eq!(vram_4k, 3840 * 2160 * 25);
-        // BandMath RGB cross-fade: offscreen (8 B/px) + 3x R32Float (12) + 1x R8Uint (1) + 1x Rgba8 (4) = 25 B/px.
+        // BandMath RGB cross-fade: offscreen (8 B/px) + 3x R32Float (12) + 1x R8Uint (1) + 2x Rgba8 (8) = 29 B/px.
         let rgb_cf_demand = ScratchDemand {
             float_bands: 3,
             needs_u8_mask: true,
-            rgba_targets: 1,
+            rgba_targets: 2,
         };
         assert_eq!(
             estimate_viewport_target_vram_bytes(3840, 2160, rgb_cf_demand),
-            3840 * 2160 * 25
+            3840 * 2160 * 29
         );
         // DirectDisplay cross-fade: offscreen (8 B/px) + 2x Rgba8 (8 B/px) = 16 B/px.
         let disp_cf_demand = ScratchDemand {

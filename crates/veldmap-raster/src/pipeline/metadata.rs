@@ -53,7 +53,7 @@ pub enum BandSample {
     /// Scientific scalar pixel with raw source value and physical `raw * scale + offset`.
     Scalar { raw: f64, physical: f64 },
     /// Categorical discrete class or QA bitmask value.
-    Categorical(u16),
+    Categorical(u32),
     /// Pixel lies inside raster bounds but carries declared nodata / NaN / alpha = 0.
     Nodata,
     /// Pixel lies outside raster bounds or source cannot sample pointwise.
@@ -309,6 +309,15 @@ impl RasterDescription {
         self.bands
             .iter()
             .filter(|b| matches!(b.band_key, BandKey::Index(_)))
+    }
+
+    /// Iterate over all individual scientific/categorical data bands
+    /// (`BandKey::Index(_)` and `BandKey::Named(_)`), excluding display
+    /// composites (`BandKey::Display`).
+    pub fn data_bands(&self) -> impl Iterator<Item = &BandInfo> {
+        self.bands
+            .iter()
+            .filter(|b| matches!(b.band_key, BandKey::Index(_) | BandKey::Named(_)))
     }
 }
 

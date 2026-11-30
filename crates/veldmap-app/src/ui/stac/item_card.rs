@@ -82,11 +82,12 @@ pub(super) fn show_item_card(
                             .clicked()
                         {
                             actions.push(StacUiAction::OpenRecipe {
-                                title: format!("{} · {}", item.id, recipe.preset.short_label()),
-                                preset: recipe.preset,
+                                title: format!("{} · {}", item.id, recipe.short_label),
+                                recipe_id: recipe.recipe_id.clone(),
+                                qa_schema: recipe.qa_schema.clone(),
                                 auth_mode: StacCogAuthMode::FromSearchResult,
                                 bands: recipe.bands.clone(),
-                                scl: recipe.scl.clone(),
+                                qa: recipe.qa.clone(),
                             });
                         }
                     }

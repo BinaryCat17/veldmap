@@ -3,9 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use veldmap_core::domain::QaMaskSchema;
+
 use crate::colormap::ColormapId;
 
-use super::super::band_math::{BandMathPreset, BandMathStyleSpec, BandMathSummary};
+use super::super::band_math::{BandMathStyleSpec, BandMathSummary};
 use super::super::crs_override::CrsOverride;
 use super::super::style::LayerStyleSpec;
 use super::super::{
@@ -15,7 +18,8 @@ use super::super::{
 use super::scan::ScannedTimelineFile;
 
 /// Comparison rendering mode for a multi-temporal `Timeline` layer.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub(crate) enum TimelineCompareMode {
     /// Render only `active_idx`.
     #[default]
@@ -64,7 +68,7 @@ pub(crate) enum TimelineEpochSourceSpec {
     },
     BandMath {
         bands: Vec<BandMathAssetOpenSpec>,
-        scl: Option<BandMathAssetOpenSpec>,
+        qa: Option<BandMathAssetOpenSpec>,
     },
 }
 
@@ -73,9 +77,9 @@ impl TimelineEpochSourceSpec {
         match self {
             Self::LocalSingle { .. } => false,
             Self::RemoteSingle { .. } => true,
-            Self::BandMath { bands, scl } => {
+            Self::BandMath { bands, qa } => {
                 bands.iter().any(BandMathAssetOpenSpec::is_remote)
-                    || scl.as_ref().is_some_and(BandMathAssetOpenSpec::is_remote)
+                    || qa.as_ref().is_some_and(BandMathAssetOpenSpec::is_remote)
             }
         }
     }
@@ -90,9 +94,9 @@ impl TimelineEpochSourceSpec {
                 remote: remote.to_persist(),
                 is_scl: *is_scl,
             },
-            Self::BandMath { bands, scl } => TimelineEpochPersistSource::BandMath {
+            Self::BandMath { bands, qa } => TimelineEpochPersistSource::BandMath {
                 bands: bands.iter().map(persist_from_band_open_spec).collect(),
-                scl: scl.as_ref().map(persist_from_band_open_spec),
+                qa: qa.as_ref().map(persist_from_band_open_spec),
             },
         }
     }
@@ -104,22 +108,30 @@ fn persist_from_band_open_spec(spec: &BandMathAssetOpenSpec) -> BandAssetPersist
             label,
             path,
             crs_override,
-            band_index,
+            band,
         } => BandAssetPersistEntry::Local {
             label: label.clone(),
             path: path.clone(),
             crs_override: crs_override.clone(),
-            band_index: *band_index,
+            band: *band,
+            band_name: None,
         },
         BandMathAssetOpenSpec::Remote {
             label,
             remote,
-            band_index,
+            band,
         } => BandAssetPersistEntry::Remote {
             label: label.clone(),
             remote: remote.to_persist(),
-            band_index: *band_index,
+            band: *band,
+            band_name: None,
         },
+        BandMathAssetOpenSpec::DemMosaic { label, preset, .. } => {
+            BandAssetPersistEntry::DemMosaic {
+                label: label.clone(),
+                preset: *preset,
+            }
+        }
     }
 }
 
@@ -139,7 +151,8 @@ pub(crate) struct TimelineEpochSpec {
 pub(crate) struct TimelineOpenRequest {
     pub(crate) title: String,
     pub(crate) epochs: Vec<TimelineEpochSpec>,
-    pub(crate) recipe_preset: Option<BandMathPreset>,
+    pub(crate) recipe_id: Option<String>,
+    pub(crate) qa_schema: Option<QaMaskSchema>,
     pub(crate) band_math_style: Option<BandMathStyleSpec>,
     pub(crate) single_style: Option<LayerStyleSpec>,
     pub(crate) visible: bool,
@@ -159,7 +172,8 @@ impl TimelineOpenRequest {
         Self {
             title,
             epochs,
-            recipe_preset: None,
+            recipe_id: None,
+            qa_schema: None,
             band_math_style: None,
             single_style: None,
             visible: true,
@@ -208,7 +222,7 @@ pub(crate) enum TimelineEpochPersistSource {
     },
     BandMath {
         bands: Vec<BandAssetPersistEntry>,
-        scl: Option<BandAssetPersistEntry>,
+        qa: Option<BandAssetPersistEntry>,
     },
 }
 

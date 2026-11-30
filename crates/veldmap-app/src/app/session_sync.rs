@@ -3,8 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use veldmap_core::clock::SceneClock;
+use veldmap_storage::wire::SceneClockWire;
+
 use crate::display_name_from_path;
 use crate::layers::LayerId;
+use crate::scene::OpenLayerOutcome;
 use crate::stac::{AuthTrust, sanitize_imported_auth_mode};
 use crate::storage::project::ProjectFile;
 use crate::storage::session::{
@@ -12,22 +16,27 @@ use crate::storage::session::{
 };
 
 use super::VeldmapApp;
-use super::restore_requests::{
-    build_dem_mosaic_open_request, build_local_open_request, build_remote_band_math_request,
-    build_remote_cog_request, build_timeline_open_request,
-};
+use super::restore_requests::build_layer_open_spec;
 
 impl VeldmapApp {
-    /// Queue persisted open layers (local rasters, sanitized remote COGs, and
-    /// heterogeneous `BandMath` / `Timeline` recipes) and vectors strictly off
-    /// the UI thread.
+    /// Queue persisted open layers (local rasters, sanitized remote COGs,
+    /// `BandMath`, `Timeline`, `DemMosaic`, and `CatalogMosaic`) and vectors
+    /// strictly off the UI thread, restoring any persisted [`SceneClock`]
+    /// before opening layers so live mosaics and timelines bind to the saved
+    /// date and comparison immediately.
     pub(super) fn queue_restored_session(
         &mut self,
         open_layers: Vec<SavedLayerEntry>,
         open_vectors: Vec<SavedVectorEntry>,
         swipe: Option<SavedSwipeState>,
+        scene_clock: Option<SceneClockWire>,
         trust: AuthTrust,
     ) {
+        if let Some(clock_wire) = scene_clock {
+            self.scene
+                .restore_scene_clock(SceneClock::from(&clock_wire));
+            self.clock_anchor_date = self.scene.scene_clock().active_date();
+        }
         self.restore_tracker.begin_session_restore(swipe, trust);
         let indexed_layers: Vec<(Option<usize>, SavedLayerEntry)> = open_layers
             .into_iter()
@@ -46,74 +55,21 @@ impl VeldmapApp {
         let stac_settings = self.storage.settings().stac.clone();
 
         for (layer_idx, saved) in open_layers {
-            let (restore_id, res) = match &saved {
-                SavedLayerEntry::LocalRaster(entry) => {
-                    let restore_id = self.restore_tracker.alloc_restore_id();
-                    let res = self
-                        .scene
-                        .begin_open_overlay(build_local_open_request(entry, restore_id));
-                    (restore_id, res)
+            let restore_id = self.restore_tracker.alloc_restore_id();
+            let spec = build_layer_open_spec(&saved, restore_id, trust, &stac_settings);
+            match self.scene.open_layer(spec) {
+                Ok(OpenLayerOutcome::Queued) => {
+                    self.restore_tracker
+                        .push_layer(restore_id, layer_idx, saved);
                 }
-                SavedLayerEntry::RemoteCog(entry) => {
-                    let restore_id = self.restore_tracker.alloc_restore_id();
-                    let res = self.scene.begin_open_remote_cog(build_remote_cog_request(
-                        entry,
-                        restore_id,
-                        trust,
-                        &stac_settings,
-                    ));
-                    (restore_id, res)
+                Ok(OpenLayerOutcome::Opened(id)) => {
+                    let saved_slot = self.restore_tracker.record_opened_layer(layer_idx, id);
+                    self.place_restored_layer_in_order(id, saved_slot);
                 }
-                SavedLayerEntry::BandMath(entry) => {
-                    let restore_id = self.restore_tracker.alloc_restore_id();
-                    let res =
-                        self.scene
-                            .begin_open_remote_band_math(build_remote_band_math_request(
-                                entry,
-                                restore_id,
-                                trust,
-                                &stac_settings,
-                            ));
-                    (restore_id, res)
+                Err(err) => {
+                    self.restore_tracker
+                        .record_unavailable_layer(layer_idx, saved, err);
                 }
-                SavedLayerEntry::Timeline(entry) => {
-                    let req = build_timeline_open_request(entry, trust, &stac_settings);
-                    match self.scene.open_timeline(req) {
-                        Ok(id) => {
-                            let saved_slot =
-                                self.restore_tracker.record_opened_layer(layer_idx, id);
-                            self.place_restored_layer_in_order(id, saved_slot);
-                        }
-                        Err(err) => {
-                            self.restore_tracker
-                                .record_unavailable_layer(layer_idx, saved, err);
-                        }
-                    }
-                    continue;
-                }
-                SavedLayerEntry::DemMosaic(entry) => {
-                    let req = build_dem_mosaic_open_request(entry);
-                    match self.scene.open_dem_mosaic(req) {
-                        Ok(id) => {
-                            let saved_slot =
-                                self.restore_tracker.record_opened_layer(layer_idx, id);
-                            self.place_restored_layer_in_order(id, saved_slot);
-                        }
-                        Err(err) => {
-                            self.restore_tracker
-                                .record_unavailable_layer(layer_idx, saved, err);
-                        }
-                    }
-                    continue;
-                }
-            };
-            match res {
-                Ok(()) => self
-                    .restore_tracker
-                    .push_layer(restore_id, layer_idx, saved),
-                Err(err) => self
-                    .restore_tracker
-                    .record_unavailable_layer(layer_idx, saved, err),
             }
         }
 
@@ -133,9 +89,9 @@ impl VeldmapApp {
                     .record_unavailable_vector(saved_vec, err),
             }
         }
-        // Synchronously restored `Timeline` and `DemMosaic` layers may
-        // immediately satisfy a restored split-screen swipe layout without
-        // emitting a deferred event.
+        // Synchronously restored `Timeline`, `DemMosaic`, and `CatalogMosaic`
+        // layers may immediately satisfy a restored split-screen swipe layout
+        // without emitting a deferred event.
         self.resolve_pending_swipe_if_ready();
     }
 
@@ -157,9 +113,9 @@ impl VeldmapApp {
         self.queue_restored_entries(layers, vectors, trust);
     }
 
-    /// Snapshot live + preserved layers, vectors, bookmarks, camera pose, and
-    /// swipe layout into a portable [`ProjectFile`] (ready for `.veldmap.json`
-    /// export).
+    /// Snapshot live + preserved layers, vectors, bookmarks, camera pose,
+    /// swipe layout, and [`SceneClock`] into a portable [`ProjectFile`] (ready
+    /// for `.veldmap.json` export).
     pub(super) fn build_project_file(&self) -> ProjectFile {
         let (open_layers, open_vectors, swipe) = self.collect_workspace_state();
         let mut project = ProjectFile::default();
@@ -168,6 +124,7 @@ impl VeldmapApp {
         project.bookmarks = self.storage.session().bookmarks.clone();
         project.last_camera = Some(SavedCameraPose::from_camera(&self.camera));
         project.swipe = swipe;
+        project.scene_clock = Some(SceneClockWire::from(&self.scene.scene_clock()));
         project
     }
 
@@ -189,12 +146,17 @@ impl VeldmapApp {
         self.reset_transient_tools();
 
         let _ = self.scene.clear_workspace_layers();
+        if let Some(clock_wire) = &project.scene_clock {
+            self.scene.restore_scene_clock(SceneClock::from(clock_wire));
+            self.clock_anchor_date = self.scene.scene_clock().active_date();
+        }
         self.restore_tracker
             .reset_for_project(project.swipe, AuthTrust::ImportedProject);
         if let Some(pose) = project.last_camera {
             self.camera = pose.to_camera();
         }
         let indexed_layers: Vec<(Option<usize>, SavedLayerEntry)> = project
+            .workspace
             .open_layers
             .into_iter()
             .enumerate()
@@ -202,13 +164,13 @@ impl VeldmapApp {
             .collect();
         self.queue_restored_entries(
             indexed_layers,
-            project.open_vectors,
+            project.workspace.open_vectors,
             AuthTrust::ImportedProject,
         );
 
         self.commit_workspace_to_session(
             true,
-            Some(project.bookmarks),
+            Some(project.workspace.bookmarks),
             std::slice::from_ref(&source_path.to_path_buf()),
         );
         self.set_status_notice(format!(
@@ -269,6 +231,7 @@ impl VeldmapApp {
         } else {
             self.storage.session().last_camera
         };
+        let scene_clock = Some(SceneClockWire::from(&self.scene.scene_clock()));
         let _ = self.storage.mutate_session(|s| {
             s.open_layers = open_layers;
             s.open_vectors = open_vectors;
@@ -277,6 +240,7 @@ impl VeldmapApp {
             }
             s.last_camera = cam_pose;
             s.swipe = swipe;
+            s.scene_clock = scene_clock;
             for path in recent_paths {
                 s.record_recent_file(path);
             }

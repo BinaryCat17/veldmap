@@ -119,7 +119,7 @@ jobs:
           }
           core_forbidden = {
               "tokio", "reqwest", "rusqlite", "image", "tiff",
-              "egui", "eframe", "wgpu", "rfd", "directories", "zstd",
+              "egui", "eframe", "wgpu", "rfd", "directories", "zstd", "serde",
           }
           app_forbidden_direct = {"serde_json", "reqwest", "tokio", "rusqlite", "tiff"}
           middle_crates = {"veldmap-raster", "veldmap-storage", "veldmap-net"}

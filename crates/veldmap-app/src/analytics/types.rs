@@ -68,15 +68,15 @@ impl WeightMode {
     }
 }
 
-/// Explicit row status distinguishing valid analytical values from `SCL` cloud
+/// Explicit row status distinguishing valid analytical values from `QA`
 /// masking, nodata/uncovered pixels, and partial remote fetch failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EpochRowStatus {
     /// At least one valid unmasked sample contributed to the row.
     Ok,
-    /// Pixel or entire polygon was excluded by the active `SCL` cloud mask
-    /// (`valid_px == 0 && scl_masked_px > 0`).
-    SclMasked,
+    /// Pixel or entire polygon was excluded by the active `QA` mask
+    /// (`valid_px == 0 && qa_masked_px > 0`).
+    QaMasked,
     /// Pixel or polygon had no valid data (nodata or outside raster footprint).
     Nodata,
     /// Remote epoch failed to open or fetch after retry (partial-failure row).
@@ -87,7 +87,7 @@ impl EpochRowStatus {
     pub(crate) const fn csv_code(self) -> &'static str {
         match self {
             Self::Ok => "ok",
-            Self::SclMasked => "scl_masked",
+            Self::QaMasked => "qa_masked",
             Self::Nodata => "nodata",
             Self::Failed => "failed",
         }
@@ -96,7 +96,7 @@ impl EpochRowStatus {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Ok => "OK",
-            Self::SclMasked => "SCL masked",
+            Self::QaMasked => "QA masked",
             Self::Nodata => "NoData",
             Self::Failed => "Failed",
         }
@@ -138,8 +138,8 @@ pub(crate) struct PixelEpochPoint {
     pub(crate) scene_id: Option<String>,
     pub(crate) status: EpochRowStatus,
     pub(crate) value: Option<f64>,
-    pub(crate) scl_class: Option<u16>,
-    pub(crate) scl_label: Option<String>,
+    pub(crate) qa_value: Option<u32>,
+    pub(crate) qa_label: Option<String>,
     pub(crate) cloud_cover: Option<f32>,
     pub(crate) error: Option<String>,
 }
@@ -152,7 +152,7 @@ pub(crate) struct PixelSeriesResult {
     pub(crate) formula_or_band: String,
     pub(crate) unit: Option<String>,
     pub(crate) crs: String,
-    pub(crate) scl_mask_bits: Option<u32>,
+    pub(crate) qa_mask_bits: Option<u32>,
     pub(crate) lat_deg: f64,
     pub(crate) lon_deg: f64,
     pub(crate) points: Vec<PixelEpochPoint>,
@@ -162,7 +162,7 @@ pub(crate) struct PixelSeriesResult {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PolygonZonalStats {
     pub(crate) valid_px: u64,
-    pub(crate) scl_masked_px: u64,
+    pub(crate) qa_masked_px: u64,
     pub(crate) nodata_px: u64,
     pub(crate) area_m2: f64,
     pub(crate) quantiles_approx: bool,
@@ -220,7 +220,7 @@ pub(crate) struct ZonalSeriesResult {
     pub(crate) formula_or_band: String,
     pub(crate) unit: Option<String>,
     pub(crate) crs: String,
-    pub(crate) scl_mask_bits: Option<u32>,
+    pub(crate) qa_mask_bits: Option<u32>,
     pub(crate) weighting: WeightMode,
     pub(crate) polygons: Vec<AoiPolygonInfo>,
     pub(crate) epochs: Vec<ZonalEpochInfo>,

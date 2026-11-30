@@ -18,7 +18,7 @@ use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
-use super::wire::deserialize_lossy_default;
+use super::wire::deserialize_lossy_str_default;
 
 use basemap::DEFAULT_GIBS_DATE;
 pub(crate) use basemap::{
@@ -121,7 +121,7 @@ impl AppSettingsDraft {
 #[serde(default)]
 pub(crate) struct AppSettings {
     pub(super) version: u32,
-    #[serde(deserialize_with = "deserialize_lossy_default")]
+    #[serde(deserialize_with = "deserialize_lossy_str_default")]
     pub(crate) active_basemap: BasemapSelection,
     pub(crate) gibs_date: String,
     pub(crate) custom_xyz: CustomXyzSettings,

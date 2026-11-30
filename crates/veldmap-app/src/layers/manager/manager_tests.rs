@@ -450,14 +450,15 @@ fn tile_write_worker_honors_source_purge_and_backoff_wakes_idle_ui() {
 
 #[test]
 fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readout() {
+    use veldmap_core::expr::{BandExpr, DiffSign};
     use veldmap_core::tile::{BandKey, PixelFormat};
     use veldmap_raster::test_support::{write_rgbnir_u16_geotiff, write_scl_u8_geotiff};
 
+    use crate::band_math::BandMathMode;
     use crate::colormap::CategoricalPaletteId;
     use crate::layers::layer::OverlayLayer;
     use crate::layers::{
-        BandMathEdit, BandMathFormula, LayerId, LocalBandMathInput, LocalBandMathSpec, OverlayEdit,
-        SingleRasterEdit,
+        BandMathEdit, LayerId, LocalBandMathInput, LocalBandMathSpec, OverlayEdit, SingleRasterEdit,
     };
 
     let dir = TestTempDir::new("band-math-cursor-refcount");
@@ -530,31 +531,40 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
     let (bm_id, _, _) = mgr
         .create_band_math_from_loaded(LocalBandMathSpec {
             title: "Local NDVI + SCL".to_owned(),
-            formula: BandMathFormula::NormalizedDiff,
+            recipe_id: Some("ndvi".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
+            requires_vertical_metres: false,
+            output_unit: None,
             inputs: vec![
                 LocalBandMathInput {
                     layer_id: rgbnir_id,
-                    band_index: 3, // NIR = 0.5
+                    band: BandKey::Index(3), // NIR = 0.5
                     label: "NIR".to_owned(),
                 },
                 LocalBandMathInput {
                     layer_id: rgbnir_id,
-                    band_index: 0, // Red = 0.0 (valid zero!)
+                    band: BandKey::Index(0), // Red = 0.0 (valid zero!)
                     label: "Red".to_owned(),
                 },
             ],
-            scl: Some(LocalBandMathInput {
+            qa: Some(LocalBandMathInput {
                 layer_id: scl_id,
-                band_index: 0,
+                band: BandKey::Index(0),
                 label: "SCL".to_owned(),
             }),
+            qa_schema: None,
         })
         .expect("create local band math");
 
     // Verify zoom-invariant CPU BandMath cursor readout on both cloud-masked (left)
     // and clear vegetation (right) halves.
     let frame = match mgr.stack.get(bm_id).expect("bm layer").kind() {
-        crate::layers::layer::LayerKind::BandMath(bm) => bm.reference_asset().geo().frame().clone(),
+        crate::layers::layer::LayerKind::BandMath(bm) => bm
+            .reference_asset()
+            .expect("BandMath reference asset")
+            .geo()
+            .frame()
+            .clone(),
         _ => panic!("expected BandMath layer"),
     };
     let (lat_left, lon_left) = frame.geodetic(0.25, 0.5);
@@ -567,9 +577,9 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
             assert!((bm.channels[0].1.value().expect("NIR") - 0.5).abs() < 1e-9);
             assert!(bm.channels[1].1.value().expect("Red").abs() < 1e-9);
             assert!(!bm.has_unavailable);
-            assert_eq!(bm.scl_class, Some(9));
-            assert_eq!(bm.scl_class_name, Some("Cloud High Prob."));
-            assert!(bm.scl_masked, "SCL class 9 must be masked by default");
+            assert_eq!(bm.qa_value, Some(9));
+            assert_eq!(bm.qa_label.as_deref(), Some("Cloud High Prob."));
+            assert!(bm.qa_masked, "SCL class 9 must be masked by default");
         }
         other => panic!("expected BandMath readout on left, got {other:?}"),
     }
@@ -579,9 +589,9 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
     match readout_right.value {
         CursorReadoutValue::BandMath(ref bm) => {
             assert!((bm.computed.expect("NDVI") - 1.0).abs() < 1e-9);
-            assert_eq!(bm.scl_class, Some(4));
-            assert_eq!(bm.scl_class_name, Some("Vegetation"));
-            assert!(!bm.scl_masked, "SCL class 4 must not be masked");
+            assert_eq!(bm.qa_value, Some(4));
+            assert_eq!(bm.qa_label.as_deref(), Some("Vegetation"));
+            assert!(!bm.qa_masked, "SCL class 4 must not be masked");
         }
         other => panic!("expected BandMath readout on right, got {other:?}"),
     }
@@ -590,11 +600,11 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
     // source layer carries one.
     assert!(mgr.layer_crs_override(bm_id).is_none());
 
-    // Disabling SCL mask triggers a topology change so VRAM reservation,
-    // pinned root streams, and orphaned SCL jobs stay synchronized.
+    // Disabling QA mask triggers a topology change so VRAM reservation,
+    // pinned root streams, and orphaned QA jobs stay synchronized.
     let mut_scl_off = mgr.edit_layer(
         bm_id,
-        OverlayEdit::BandMath(BandMathEdit::SetSclEnabled(false)),
+        OverlayEdit::BandMath(BandMathEdit::SetQaMaskEnabled(false)),
     );
     assert!(mut_scl_off.changed && mut_scl_off.topology_changed);
 
@@ -708,11 +718,12 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
 
 #[test]
 fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
+    use veldmap_core::tile::BandKey;
     use veldmap_net::{NetConfig, NetContext, StacAuth};
 
     use crate::layers::{
-        BandMathAssetOpenSpec, BandMathPreset, RemoteBandMathRequest, RemoteLayerKind,
-        StacCogAuthMode, StacItemRefreshPolicy,
+        BandMathAssetOpenSpec, RemoteBandMathRequest, RemoteLayerKind, StacCogAuthMode,
+        StacItemRefreshPolicy,
     };
 
     let dir = TestTempDir::new("stac-403-refresh");
@@ -785,7 +796,8 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
     };
     mgr.begin_open_remote_band_math(RemoteBandMathRequest {
         title: "Restored NDVI".to_owned(),
-        preset: BandMathPreset::Ndvi,
+        recipe_id: Some("ndvi".to_owned()),
+        qa_schema: None,
         bands: vec![
             BandMathAssetOpenSpec::Remote {
                 label: "NIR".to_owned(),
@@ -798,7 +810,7 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
                     asset_key: Some("nir".to_owned()),
                     refresh_policy: Some(policy.clone()),
                 },
-                band_index: 1,
+                band: BandKey::Index(1),
             },
             BandMathAssetOpenSpec::Remote {
                 label: "Red".to_owned(),
@@ -811,10 +823,10 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
                     asset_key: Some("red".to_owned()),
                     refresh_policy: Some(policy),
                 },
-                band_index: 0,
+                band: BandKey::Index(0),
             },
         ],
-        scl: None,
+        qa: None,
         visible: true,
         opacity: 1.0,
         style: None,
@@ -903,7 +915,8 @@ fn timeline_opens_active_and_adjacent_prefetch_protects_wanted_and_switches_to_d
                 mk_ep("2024-06-01", tif_b),
                 mk_ep("2024-07-01", tif_c),
             ],
-            recipe_preset: None,
+            recipe_id: None,
+            qa_schema: None,
             band_math_style: None,
             single_style: None,
             visible: true,
@@ -2051,8 +2064,8 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
 fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenance_and_intra_layer_swipe()
  {
     use crate::layers::{
-        BandMathPreset, CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
-        CatalogMosaicOpenRequest, CursorEpochSide, CursorSwipeFilter, OverlayEdit, SceneProvenance,
+        CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
+        CursorEpochSide, CursorSwipeFilter, OverlayEdit, SceneProvenance,
     };
     use veldmap_core::clock::{SceneClock, SceneEpochComparison, UtcDate};
     use veldmap_core::geo::{Frame, GeoPoint, Projection};
@@ -2111,8 +2124,8 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
         .open_catalog_mosaic(
             CatalogMosaicOpenRequest {
                 title: "S2 Live NDVI".to_owned(),
-                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
-                scl_mask_enabled: true,
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: true,
                 ..CatalogMosaicOpenRequest::default()
             },
             clock,
@@ -2198,7 +2211,7 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
     let r_right = poll_cursor(&mgr, right_lat, right_lon, None);
     match &r_right.value {
         CursorReadoutValue::BandMath(bm) => {
-            assert!(!bm.scl_masked);
+            assert!(!bm.qa_masked);
             assert!((bm.computed.expect("ndvi") - (-0.5)).abs() < 1e-4);
         }
         other => panic!("expected BandMath readout on right half, got {other:?}"),
@@ -2214,7 +2227,7 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
     let r_left = poll_cursor(&mgr, left_lat, left_lon, None);
     match &r_left.value {
         CursorReadoutValue::BandMath(bm) => {
-            assert!(!bm.scl_masked);
+            assert!(!bm.qa_masked);
             assert!((bm.computed.expect("ndvi") - 0.5).abs() < 1e-4);
         }
         other => panic!("expected BandMath fallback readout on left half, got {other:?}"),
@@ -2285,9 +2298,9 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
     use veldmap_raster::test_support::write_tiled_f32_geotiff;
 
     use crate::layers::{
-        BandMathPreset, CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
-        CatalogMosaicOpenRequest, LayerSummaryKind, OverlayEdit, TimelineCompareMode, TimelineEdit,
-        TimelineEpochLoadState, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
+        CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
+        LayerSummaryKind, OverlayEdit, TimelineCompareMode, TimelineEdit, TimelineEpochLoadState,
+        TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
     };
 
     let dir = TestTempDir::new("exit-epoch-swipe-guard");
@@ -2336,7 +2349,8 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
             .open_timeline(TimelineOpenRequest {
                 title: title.to_owned(),
                 epochs: vec![mk_ep("2025-06-01", a), mk_ep("2025-07-01", b)],
-                recipe_preset: None,
+                recipe_id: None,
+                qa_schema: None,
                 band_math_style: None,
                 single_style: None,
                 visible: true,
@@ -2436,7 +2450,7 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
         .open_catalog_mosaic(
             CatalogMosaicOpenRequest {
                 title: "S2 NDVI".to_owned(),
-                lens: CatalogMosaicLens::Analytical(BandMathPreset::Ndvi),
+                lens: CatalogMosaicLens::analytical("ndvi"),
                 ..CatalogMosaicOpenRequest::default()
             },
             clock,

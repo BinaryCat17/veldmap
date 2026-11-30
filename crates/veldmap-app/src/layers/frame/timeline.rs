@@ -1,8 +1,10 @@
 //! Per-frame `Timeline` epoch preparation, adjacent-epoch prefetch enqueueing,
 //! and dual-epoch scalar diff / 0%-bleed-through RGB cross-fade draw assembly.
 
+use veldmap_core::expr::{CompiledBandExpr, DiffSign};
+
 use crate::render::{
-    DrawBandEpoch, DrawOverlayContent, DrawOverlayLayer, DrawScratchBand,
+    DrawBandEpoch, DrawOverlayContent, DrawOverlayLayer, DrawQaMaskConfig, DrawScratchBand,
     DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer,
     DrawTemporalEpochSwipeLayer,
 };
@@ -28,25 +30,25 @@ pub(super) fn prepare_timeline_layer(
     let [active_idx, ref_idx] = tl.render_epoch_indices();
     let prefetch_indices = tl.adjacent_prefetch_indices();
     let needed = tl.needed_epoch_indices();
-    let scl_enabled = tl.scl_mask_enabled();
+    let qa_enabled = tl.qa_mask_enabled();
 
     // Clear `wanted` on all open epochs outside {active, ref, prev, next}.
     tl.clear_unneeded_wanted(&needed);
 
     let active = active_idx.and_then(|idx| {
         let content = tl.epoch_content_mut(idx)?;
-        Some((idx, prepare_scene_content(content, scl_enabled, ctx, None)))
+        Some((idx, prepare_scene_content(content, qa_enabled, ctx, None)))
     });
     let ref_epoch = ref_idx.and_then(|idx| {
         let content = tl.epoch_content_mut(idx)?;
-        Some((idx, prepare_scene_content(content, scl_enabled, ctx, None)))
+        Some((idx, prepare_scene_content(content, qa_enabled, ctx, None)))
     });
     let mut prefetch = Vec::with_capacity(2);
     for idx in prefetch_indices.into_iter().flatten() {
         if let Some(content) = tl.epoch_content_mut(idx) {
             prefetch.push((
                 idx,
-                prepare_scene_content(content, scl_enabled, ctx, Some(TIMELINE_PREFETCH_CAP_TILES)),
+                prepare_scene_content(content, qa_enabled, ctx, Some(TIMELINE_PREFETCH_CAP_TILES)),
             ));
         }
     }
@@ -73,8 +75,8 @@ fn enqueue_prefetch_epoch<'layers>(
             });
         }
         (
-            SceneContent::BandSet { bands, scl },
-            PreparedEpochPlan::BandMath { bands: bp, scl: sp },
+            SceneContent::BandSet { bands, qa },
+            PreparedEpochPlan::BandMath { bands: bp, qa: qp },
         ) => {
             for (asset, band_plan) in bands.iter().zip(bp) {
                 if !band_plan.target_cells.is_empty() {
@@ -85,12 +87,12 @@ fn enqueue_prefetch_epoch<'layers>(
                     });
                 }
             }
-            if let (Some(scl_asset), Some(scl_plan)) = (scl.as_deref(), sp)
-                && !scl_plan.target_cells.is_empty()
+            if let (Some(qa_asset), Some(qa_plan)) = (qa.as_deref(), qp)
+                && !qa_plan.target_cells.is_empty()
             {
                 ctx.scheduled_work.push(ScheduledAssetWork {
-                    asset: scl_asset,
-                    ladder_cells: scl_plan.ladder_cells,
+                    asset: qa_asset,
+                    ladder_cells: qa_plan.ladder_cells,
                     is_prefetch: true,
                 });
             }
@@ -115,11 +117,12 @@ fn finish_single_epoch_draw<'layers>(
             build_direct_draw_layer(layer_id, opacity, asset, style, warp)
         }
         (
-            SceneContent::BandSet { bands, scl },
-            PreparedEpochPlan::BandMath { bands: bp, scl: sp },
+            SceneContent::BandSet { bands, qa },
+            PreparedEpochPlan::BandMath { bands: bp, qa: qp },
         ) => {
-            let (epoch, all_ready) = finish_band_set_epoch(bands, scl.as_deref(), bp, sp, ctx);
             let style = bm_style?;
+            let (epoch, all_ready) =
+                finish_band_set_epoch(bands, qa.as_deref(), style, bp, qp, ctx);
             all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, style, epoch))
         }
         _ => None,
@@ -158,26 +161,39 @@ fn finish_timeline_scalar_diff<'layers>(
         (
             SceneContent::BandSet {
                 bands: bands_a_assets,
-                scl: scl_a_asset,
+                qa: qa_a_asset,
             },
             PreparedEpochPlan::BandMath {
                 bands: bands_a,
-                scl: scl_a,
+                qa: qa_a,
             },
             SceneContent::BandSet {
                 bands: bands_b_assets,
-                scl: scl_b_asset,
+                qa: qa_b_asset,
             },
             PreparedEpochPlan::BandMath {
                 bands: bands_b,
-                scl: scl_b,
+                qa: qa_b,
             },
         ) if can_diff => {
             let style = bm_style?;
-            let (epoch_a, ready_a) =
-                finish_band_set_epoch(bands_a_assets, scl_a_asset.as_deref(), bands_a, scl_a, ctx);
-            let (epoch_b, ready_b) =
-                finish_band_set_epoch(bands_b_assets, scl_b_asset.as_deref(), bands_b, scl_b, ctx);
+            let expr = style.compiled_expr()?;
+            let (epoch_a, ready_a) = finish_band_set_epoch(
+                bands_a_assets,
+                qa_a_asset.as_deref(),
+                style,
+                bands_a,
+                qa_a,
+                ctx,
+            );
+            let (epoch_b, ready_b) = finish_band_set_epoch(
+                bands_b_assets,
+                qa_b_asset.as_deref(),
+                style,
+                bands_b,
+                qa_b,
+                ctx,
+            );
             if !ready_b {
                 return None;
             }
@@ -190,13 +206,13 @@ fn finish_timeline_scalar_diff<'layers>(
                 layer_id,
                 opacity,
                 content: DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
-                    formula: Some(style.formula()),
+                    expr,
+                    diff_sign: style.diff_sign(),
                     colormap: diff.colormap,
                     invert_colormap: diff.invert_colormap,
                     stretch_min: diff.stretch_min as f32,
                     stretch_max: diff.stretch_max as f32,
-                    scl_mask_enabled: style.scl_mask_enabled(),
-                    scl_mask_bits: style.scl_mask_bits(),
+                    qa_mask: style.draw_qa_mask(),
                     epoch_a: vec![epoch_a],
                     epoch_b: vec![epoch_b],
                 })),
@@ -219,32 +235,33 @@ fn finish_timeline_scalar_diff<'layers>(
             }
             let (scale_a, offset_a) = asset_a.band_scale_offset();
             let (scale_b, offset_b) = asset_b.band_scale_offset();
+            let single_expr = CompiledBandExpr::single_band();
             Some(DrawOverlayLayer {
                 layer_id,
                 opacity,
                 content: DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
-                    formula: None,
+                    expr: single_expr,
+                    diff_sign: DiffSign::PostMinusPre,
                     colormap: diff.colormap,
                     invert_colormap: diff.invert_colormap,
                     stretch_min: diff.stretch_min as f32,
                     stretch_max: diff.stretch_max as f32,
-                    scl_mask_enabled: false,
-                    scl_mask_bits: 0,
+                    qa_mask: DrawQaMaskConfig::default(),
                     epoch_a: vec![DrawBandEpoch {
-                        bands: vec![DrawScratchBand {
-                            warp: warp_a,
-                            scale: scale_a as f32,
-                            offset: offset_a as f32,
-                        }],
-                        scl: None,
+                        bands: vec![DrawScratchBand::new(
+                            warp_a,
+                            scale_a as f32,
+                            offset_a as f32,
+                        )],
+                        qa: None,
                     }],
                     epoch_b: vec![DrawBandEpoch {
-                        bands: vec![DrawScratchBand {
-                            warp: warp_b,
-                            scale: scale_b as f32,
-                            offset: offset_b as f32,
-                        }],
-                        scl: None,
+                        bands: vec![DrawScratchBand::new(
+                            warp_b,
+                            scale_b as f32,
+                            offset_b as f32,
+                        )],
+                        qa: None,
                     }],
                 })),
             })
@@ -282,26 +299,38 @@ fn finish_timeline_cross_fade<'layers>(
         (
             SceneContent::BandSet {
                 bands: bands_a_assets,
-                scl: scl_a_asset,
+                qa: qa_a_asset,
             },
             PreparedEpochPlan::BandMath {
                 bands: bands_a,
-                scl: scl_a,
+                qa: qa_a,
             },
             SceneContent::BandSet {
                 bands: bands_b_assets,
-                scl: scl_b_asset,
+                qa: qa_b_asset,
             },
             PreparedEpochPlan::BandMath {
                 bands: bands_b,
-                scl: scl_b,
+                qa: qa_b,
             },
         ) if can_fade => {
             let style = bm_style?;
-            let (epoch_a, ready_a) =
-                finish_band_set_epoch(bands_a_assets, scl_a_asset.as_deref(), bands_a, scl_a, ctx);
-            let (epoch_b, ready_b) =
-                finish_band_set_epoch(bands_b_assets, scl_b_asset.as_deref(), bands_b, scl_b, ctx);
+            let (epoch_a, ready_a) = finish_band_set_epoch(
+                bands_a_assets,
+                qa_a_asset.as_deref(),
+                style,
+                bands_a,
+                qa_a,
+                ctx,
+            );
+            let (epoch_b, ready_b) = finish_band_set_epoch(
+                bands_b_assets,
+                qa_b_asset.as_deref(),
+                style,
+                bands_b,
+                qa_b,
+                ctx,
+            );
             (ready_a || ready_b).then(|| DrawOverlayLayer {
                 layer_id,
                 opacity,
@@ -312,8 +341,7 @@ fn finish_timeline_cross_fade<'layers>(
                             rgb_min: style.rgb_min().map(|v| v as f32),
                             rgb_max: style.rgb_max().map(|v| v as f32),
                             rgb_gamma: style.rgb_gamma(),
-                            scl_mask_enabled: style.scl_mask_enabled(),
-                            scl_mask_bits: style.scl_mask_bits(),
+                            qa_mask: style.draw_qa_mask(),
                             epoch_a: vec![epoch_a],
                             epoch_b: vec![epoch_b],
                         },

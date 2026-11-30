@@ -1,10 +1,15 @@
 use std::path::PathBuf;
 
+use veldmap_core::domain::QaMaskSchema;
+use veldmap_core::expr::{BandExpr, DiffSign};
+use veldmap_core::tile::BandKey;
+
 use super::*;
+use crate::band_math::BandMathMode;
 use crate::colormap::ColormapId;
 use crate::layers::{
-    BandAssetPersistEntry, BandMathFormula, BandMathPreset, BandMathStyleSpec, CrsOverride,
-    LayerStyleSpec, OverlayPersistEntry, StacCogAuthMode, StretchPreset,
+    BandAssetPersistEntry, BandMathStyleSpec, CrsOverride, LayerStyleSpec, OverlayPersistEntry,
+    StacCogAuthMode, StretchPreset,
 };
 
 #[test]
@@ -57,7 +62,8 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
                     stac_item_href: None,
                     asset_key: Some("B08".to_owned()),
                 },
-                band_index: 0,
+                band: BandKey::Index(0),
+                band_name: None,
             },
             BandAssetPersistEntry::Remote {
                 label: "Red".to_owned(),
@@ -68,25 +74,30 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
                     stac_item_href: None,
                     asset_key: Some("B04".to_owned()),
                 },
-                band_index: 0,
+                band: BandKey::Index(0),
+                band_name: None,
             },
         ],
-        scl: None,
-        style: BandMathStyleSpec {
-            preset: BandMathPreset::Ndvi,
-            formula: BandMathFormula::NormalizedDiff,
+        qa: None,
+        style: Box::new(BandMathStyleSpec {
+            recipe_id: Some("ndvi".to_owned()),
+            mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
             recipe_label: "NDVI".to_owned(),
+            output_unit: None,
+            requires_vertical_metres: false,
             colormap: ColormapId::RdYlGn,
             invert_colormap: false,
             stretch_min: -0.2,
             stretch_max: 0.85,
+            default_scalar_range: (-0.2, 0.85),
             rgb_min: [0.0; 3],
             rgb_max: [0.35; 3],
             default_rgb_range: ([0.0; 3], [0.35; 3]),
             rgb_gamma: 1.0,
-            scl_mask_enabled: false,
-            scl_mask_bits: 0,
-        },
+            qa_schema: QaMaskSchema::sentinel2_scl(),
+            qa_mask_enabled: false,
+            qa_mask_bits: 0,
+        }),
     });
 
     let id_local = tracker.alloc_restore_id();

@@ -79,7 +79,8 @@ impl TimelineLayerData {
             label: epoch.label.clone(),
             single_style: self.single_style.clone(),
             needs_band_math_style: self.band_math_style.is_none(),
-            recipe_preset: self.recipe_preset,
+            recipe_id: self.recipe_id.clone(),
+            qa_schema: self.qa_schema.clone(),
         })
     }
 

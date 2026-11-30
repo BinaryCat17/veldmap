@@ -1,14 +1,14 @@
 //! RFC 4180 CSV serialization for 1D pixel time-series and multi-polygon AOI
 //! zonal statistics / temporal series, with ISO-8601 UTC timestamps, explicit
-//! units, documented `SCL`-masked row convention, and full provenance/audit
+//! units, documented `QA`-masked row convention, and full provenance/audit
 //! columns.
 //!
-//! ## `SCL`-Masked / NoData / Failed Row Convention
-//! - Every row carries an explicit `status` column (`ok` | `scl_masked` |
+//! ## `QA`-Masked / NoData / Failed Row Convention
+//! - Every row carries an explicit `status` column (`ok` | `qa_masked` |
 //!   `nodata` | `failed`) and an `error` column (empty unless `failed`).
 //! - When `status != ok`, quantitative value/statistic columns are emitted as
-//!   empty strings (`""`)—never `0.0`—while `valid_px`, `scl_masked_px`,
-//!   `nodata_px`, and `area_m2` (plus `scl_class`/`scl_label` for 1D series)
+//!   empty strings (`""`)—never `0.0`—while `valid_px`, `qa_masked_px`,
+//!   `nodata_px`, and `area_m2` (plus `qa_value`/`qa_label` for 1D series)
 //!   record exact audit counts.
 
 use super::types::{AnalyticsResult, PixelSeriesResult, ZonalSeriesResult};
@@ -142,7 +142,7 @@ fn fmt_opt_f64(val: Option<f64>) -> String {
     }
 }
 
-fn fmt_scl_mask_bits(bits: Option<u32>) -> String {
+fn fmt_qa_mask_bits(bits: Option<u32>) -> String {
     match bits {
         Some(b) => format!("0x{b:08X}"),
         None => String::new(),
@@ -167,17 +167,17 @@ pub(crate) fn export_pixel_series_csv(res: &PixelSeriesResult) -> String {
         "timestamp_utc",
         "status",
         "value",
-        "scl_class",
-        "scl_label",
+        "qa_value",
+        "qa_label",
         "valid_px",
-        "scl_masked_px",
+        "qa_masked_px",
         "nodata_px",
         "area_m2",
         "unit",
         "layer_name",
         "formula_or_band",
         "crs",
-        "scl_mask_bits",
+        "qa_mask_bits",
         "error",
         "scene_id",
     ];
@@ -187,14 +187,14 @@ pub(crate) fn export_pixel_series_csv(res: &PixelSeriesResult) -> String {
     );
 
     let unit = res.unit.as_deref().unwrap_or("dimensionless");
-    let scl_bits = fmt_scl_mask_bits(res.scl_mask_bits);
+    let qa_bits = fmt_qa_mask_bits(res.qa_mask_bits);
     let lat_s = format!("{:.8}", res.lat_deg);
     let lon_s = format!("{:.8}", res.lon_deg);
 
     for pt in &res.points {
-        let (valid_px, scl_masked_px, nodata_px) = match pt.status {
+        let (valid_px, qa_masked_px, nodata_px) = match pt.status {
             super::types::EpochRowStatus::Ok => (1u64, 0u64, 0u64),
-            super::types::EpochRowStatus::SclMasked => (0, 1, 0),
+            super::types::EpochRowStatus::QaMasked => (0, 1, 0),
             super::types::EpochRowStatus::Nodata => (0, 0, 1),
             super::types::EpochRowStatus::Failed => (0, 0, 0),
         };
@@ -205,17 +205,17 @@ pub(crate) fn export_pixel_series_csv(res: &PixelSeriesResult) -> String {
             pt.timestamp_utc.clone(),
             pt.status.csv_code().to_owned(),
             fmt_opt_f64(pt.value),
-            pt.scl_class.map_or_else(String::new, |c| c.to_string()),
-            pt.scl_label.clone().unwrap_or_default(),
+            pt.qa_value.map_or_else(String::new, |c| c.to_string()),
+            pt.qa_label.clone().unwrap_or_default(),
             valid_px.to_string(),
-            scl_masked_px.to_string(),
+            qa_masked_px.to_string(),
             nodata_px.to_string(),
             "0".to_owned(),
             unit.to_owned(),
             res.layer_name.clone(),
             res.formula_or_band.clone(),
             res.crs.clone(),
-            scl_bits.clone(),
+            qa_bits.clone(),
             pt.error.clone().unwrap_or_default(),
             pt.scene_id.clone().unwrap_or_default(),
         ];
@@ -234,7 +234,7 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
         "timestamp_utc",
         "status",
         "valid_px",
-        "scl_masked_px",
+        "qa_masked_px",
         "nodata_px",
         "area_m2",
         "weighting",
@@ -252,7 +252,7 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
         "layer_name",
         "formula_or_band",
         "crs",
-        "scl_mask_bits",
+        "qa_mask_bits",
         "error",
         "scene_id",
     ];
@@ -262,7 +262,7 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
     );
 
     let unit = res.unit.as_deref().unwrap_or("dimensionless");
-    let scl_bits = fmt_scl_mask_bits(res.scl_mask_bits);
+    let qa_bits = fmt_qa_mask_bits(res.qa_mask_bits);
     let weighting = res.weighting.csv_code();
 
     for row in &res.rows {
@@ -274,7 +274,7 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
             row.timestamp_utc.clone(),
             row.status.csv_code().to_owned(),
             st.valid_px.to_string(),
-            st.scl_masked_px.to_string(),
+            st.qa_masked_px.to_string(),
             st.nodata_px.to_string(),
             if st.area_m2.is_finite() {
                 format!("{:.3}", st.area_m2)
@@ -296,7 +296,7 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
             res.layer_name.clone(),
             res.formula_or_band.clone(),
             res.crs.clone(),
-            scl_bits.clone(),
+            qa_bits.clone(),
             row.error.clone().unwrap_or_default(),
             row.scene_id.clone().unwrap_or_default(),
         ];
@@ -329,7 +329,7 @@ mod tests {
             formula_or_band: "NDVI".to_owned(),
             unit: None,
             crs: "EPSG:32637 (UTM 37N)".to_owned(),
-            scl_mask_bits: Some(0x0000_0709),
+            qa_mask_bits: Some(0x0000_0709),
             weighting: WeightMode::Unweighted,
             polygons: Vec::new(),
             epochs: Vec::new(),
@@ -341,10 +341,10 @@ mod tests {
                 date_label: "2025-07-14".to_owned(),
                 timestamp_utc: "2025-07-14T00:00:00Z".to_owned(),
                 scene_id: None,
-                status: EpochRowStatus::SclMasked,
+                status: EpochRowStatus::QaMasked,
                 stats: PolygonZonalStats {
                     valid_px: 0,
-                    scl_masked_px: 12,
+                    qa_masked_px: 12,
                     nodata_px: 2,
                     area_m2: 1200.5,
                     ..PolygonZonalStats::default()
@@ -357,7 +357,9 @@ mod tests {
         assert!(csv.contains("\r\n"));
         assert!(csv.contains("\"P,1\",\"Plot \"\"A\"\"\""));
         assert!(csv.contains("\"Field, \"\"North\"\" NDVI\""));
-        assert!(csv.contains("2025-07-14T00:00:00Z,scl_masked,0,12,2,1200.500,unweighted,false,,,,,,,,,,dimensionless"));
+        assert!(csv.contains(
+            "2025-07-14T00:00:00Z,qa_masked,0,12,2,1200.500,unweighted,false,,,,,,,,,,dimensionless"
+        ));
         assert!(csv.contains("0x00000709"));
     }
 

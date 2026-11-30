@@ -1,17 +1,14 @@
-//! CPU-only `naga` WGSL validation, uniform struct layout parity checks, and
-//! SPIR-V / HLSL / MSL codegen tests (pinned to `wgpu` 30's `naga` 30).
+//! CPU-only `naga` WGSL validation, auto-discovered uniform struct layout
+//! parity checks, static `downlevel_defaults()` (`group < 4`, fragment
+//! `location < 4`) assertions, and SPIR-V / HLSL / MSL codegen tests
+//! (pinned to `wgpu` 30's `naga` 30).
 
 use std::collections::HashSet;
 
 use naga::back::{hlsl, msl, spv};
 use naga::proc::Layouter;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use veldmap_app::render::{
-    BAND_MATH_COMPOSITE_WGSL, BAND_MATH_MASK_WGSL, BAND_MATH_REDUCE_WGSL,
-    BAND_MATH_SCRATCH_MRT_WGSL, BAND_MATH_SCRATCH_WGSL, COMPOSITE_WGSL, GLOBE_WGSL,
-    OVERLAY_CATEGORICAL_WGSL, OVERLAY_RELIEF_WGSL, OVERLAY_SCIENTIFIC_WGSL, OVERLAY_WGSL,
-    SCRATCH_NAN_FILL_WGSL, UNIFORM_LAYOUT_SPECS, UniformLayoutSpec, VECTOR_WGSL,
-};
+use veldmap_app::render::{ALL_SHADERS, UNIFORM_LAYOUT_SPECS, UniformLayoutSpec};
 
 fn parse_and_validate(name: &str, wgsl_source: &str) -> (naga::Module, naga::valid::ModuleInfo) {
     let module = naga::front::wgsl::parse_str(wgsl_source).unwrap_or_else(|err| {
@@ -60,6 +57,48 @@ fn assert_struct_layout(module: &naga::Module, spec: &UniformLayoutSpec) {
             member.offset as usize, expected_offset,
             "field `{struct_name}.{field}` offset mismatch"
         );
+    }
+}
+
+fn assert_downlevel_limits(name: &str, module: &naga::Module) {
+    // 1. `max_bind_groups == 4` => every `@group(g)` binding must satisfy `g < 4`.
+    for (_, global) in module.global_variables.iter() {
+        if let Some(binding) = &global.binding {
+            assert!(
+                binding.group < 4,
+                "{name}: global `{:?}` uses @group({}) >= 4 (exceeds downlevel_defaults)",
+                global.name,
+                binding.group
+            );
+        }
+    }
+
+    // 2. `max_color_attachments == 4` => every fragment output `@location(l)` must satisfy `l < 4`.
+    for ep in &module.entry_points {
+        if ep.stage != naga::ShaderStage::Fragment {
+            continue;
+        }
+        let Some(result) = &ep.function.result else {
+            continue;
+        };
+        if let Some(naga::Binding::Location { location, .. }) = result.binding {
+            assert!(
+                location < 4,
+                "{name}::{}: fragment output @location({location}) >= 4 (exceeds downlevel_defaults)",
+                ep.name
+            );
+        } else if let naga::TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
+            for member in members {
+                if let Some(naga::Binding::Location { location, .. }) = member.binding {
+                    assert!(
+                        location < 4,
+                        "{name}::{}: fragment struct member `{:?}` @location({location}) >= 4",
+                        ep.name,
+                        member.name
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -115,70 +154,33 @@ fn validate_and_compile_all_backends(name: &str, wgsl_source: &str) -> naga::Mod
 
 #[test]
 fn all_wgsl_shaders_compile_and_match_rust_uniform_layouts() {
-    let globe = validate_and_compile_all_backends("globe.wgsl", GLOBE_WGSL);
-    let overlay = validate_and_compile_all_backends("overlay.wgsl", OVERLAY_WGSL);
-    let overlay_sci =
-        validate_and_compile_all_backends("overlay_scientific.wgsl", OVERLAY_SCIENTIFIC_WGSL);
-    let overlay_cat =
-        validate_and_compile_all_backends("overlay_categorical.wgsl", OVERLAY_CATEGORICAL_WGSL);
-    let overlay_relief =
-        validate_and_compile_all_backends("overlay_relief.wgsl", OVERLAY_RELIEF_WGSL);
-    let vector = validate_and_compile_all_backends("vector.wgsl", VECTOR_WGSL);
-    let _composite = validate_and_compile_all_backends("composite.wgsl", COMPOSITE_WGSL);
-    let scratch_clear =
-        validate_and_compile_all_backends("scratch_nan_fill.wgsl", SCRATCH_NAN_FILL_WGSL);
-    let bm_scratch =
-        validate_and_compile_all_backends("band_math_scratch.wgsl", BAND_MATH_SCRATCH_WGSL);
-    let bm_scratch_mrt =
-        validate_and_compile_all_backends("band_math_scratch_mrt.wgsl", BAND_MATH_SCRATCH_MRT_WGSL);
-    let bm_mask = validate_and_compile_all_backends("band_math_mask.wgsl", BAND_MATH_MASK_WGSL);
-    let bm_reduce =
-        validate_and_compile_all_backends("band_math_reduce.wgsl", BAND_MATH_REDUCE_WGSL);
-    let bm_composite =
-        validate_and_compile_all_backends("band_math_composite.wgsl", BAND_MATH_COMPOSITE_WGSL);
-
-    let shader_uniforms: &[(&naga::Module, &[&str])] = &[
-        (&globe, &["CameraUniform", "TileUniform"]),
-        (&overlay, &["CameraUniform", "OverlayPatchUniform"]),
-        (
-            &overlay_sci,
-            &["CameraUniform", "ScientificPatchUniform", "PaletteUniform"],
-        ),
-        (
-            &overlay_cat,
-            &["CameraUniform", "CategoricalPatchUniform", "PaletteUniform"],
-        ),
-        (
-            &overlay_relief,
-            &["CameraUniform", "ReliefPatchUniform", "PaletteUniform"],
-        ),
-        (&vector, &["CameraUniform", "VectorUniform"]),
-        (&scratch_clear, &["ScratchClearUniform"]),
-        (&bm_scratch, &["CameraUniform", "ScratchSinglePatchUniform"]),
-        (
-            &bm_scratch_mrt,
-            &["CameraUniform", "ScratchMrtPatchUniform"],
-        ),
-        (&bm_mask, &["CameraUniform", "ScratchSinglePatchUniform"]),
-        (&bm_reduce, &["BandMathReduceUniform"]),
-        (
-            &bm_composite,
-            &["BandMathCompositeUniform", "PaletteUniform"],
-        ),
-    ];
-
     let mut verified = HashSet::new();
-    for &(module, struct_names) in shader_uniforms {
-        for &struct_name in struct_names {
-            assert_struct_layout(module, layout_spec(struct_name));
-            verified.insert(struct_name);
+
+    for &(name, source) in ALL_SHADERS {
+        let module = validate_and_compile_all_backends(name, source);
+        assert_downlevel_limits(name, &module);
+
+        // Auto-discover every `var<uniform>` global and verify its WGSL struct
+        // size & field offsets against Rust's single-source `define_uniforms!`.
+        for (_, global) in module.global_variables.iter() {
+            if global.space != naga::AddressSpace::Uniform {
+                continue;
+            }
+            let ty_name = module.types[global.ty].name.as_deref().unwrap_or_else(|| {
+                panic!(
+                    "{name}: anonymous uniform type on global `{:?}`",
+                    global.name
+                )
+            });
+            assert_struct_layout(&module, layout_spec(ty_name));
+            verified.insert(ty_name.to_owned());
         }
     }
 
     for spec in UNIFORM_LAYOUT_SPECS {
         assert!(
             verified.contains(spec.wgsl_name),
-            "UniformLayoutSpec `{}` was not verified against any WGSL shader",
+            "UniformLayoutSpec `{}` was not verified against any WGSL shader in ALL_SHADERS",
             spec.wgsl_name
         );
     }

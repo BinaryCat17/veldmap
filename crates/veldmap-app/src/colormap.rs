@@ -2,12 +2,15 @@
 //! IEC 61966-2-1 sRGB-to-linear transfer functions shared between GPU uniform
 //! LUTs, draped vector styling, and CPU `egui` colorbar / histogram widgets.
 
+use serde::{Deserialize, Serialize};
+
 /// Number of LUT entries in `PaletteUniform` (`256 * 16 B = 4096 B`, well
 /// within baseline WebGPU's 16 KiB uniform buffer limit).
 pub(crate) const PALETTE_LUT_LEN: usize = 256;
 
 /// Continuous scientific colormap presets for `R32Float` layers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColormapId {
     Grayscale,
     #[default]
@@ -76,7 +79,8 @@ impl ColorbarInfo {
 }
 
 /// Discrete categorical palette presets for `R8Uint` / `R16Uint` layers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CategoricalPaletteId {
     /// Embedded source palette (e.g., TIFF `ColorMap` tag 320), falling back
     /// to [`Self::DistinctClasses`] when absent.
@@ -344,11 +348,6 @@ pub(crate) const SENTINEL2_SCL_NAMES: [&str; 12] = [
     "Thin Cirrus",
     "Snow / Ice",
 ];
-
-/// Default Sentinel-2 L2A `SCL` cloud/shadow/nodata mask bitmask
-/// (classes `0, 1, 3, 8, 9, 10`).
-pub(crate) const DEFAULT_SCL_MASK_BITS: u32 =
-    (1 << 0) | (1 << 1) | (1 << 3) | (1 << 8) | (1 << 9) | (1 << 10);
 
 /// Look up the official ESA Sentinel-2 L2A `SCL` class name for `class_id`.
 pub(crate) fn sentinel2_scl_class_name(class_id: u16) -> Option<&'static str> {

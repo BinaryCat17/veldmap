@@ -442,6 +442,7 @@ fn resolve_catalog_mosaic_export_target(
         GeoTiffExportKind::TemporalDiff {
             epoch_a: Box::new(scene_a.spec.clone()),
             epoch_b: Box::new(scene_b.spec.clone()),
+            diff_sign: mosaic.diff_sign,
             label_a: format!(
                 "{} ({})",
                 scene_a.provenance.date_label, scene_a.provenance.scene_id
@@ -788,13 +789,17 @@ pub(crate) fn run_geotiff_export_job(
     let rps = spec.effective_rows_per_strip();
     let layer_name = target.layer_name.clone();
 
-    let (mut spec_primary, mut spec_epoch_a) = match target.kind.clone() {
+    let (mut spec_primary, mut spec_epoch_a, diff_sign) = match target.kind.clone() {
         GeoTiffExportKind::Single(s) => (
             PreparedScalarEvaluator::new(*s, Arc::clone(&out_frame), out_w_full, out_h_full, true),
             None,
+            veldmap_core::expr::DiffSign::PostMinusPre,
         ),
         GeoTiffExportKind::TemporalDiff {
-            epoch_a, epoch_b, ..
+            epoch_a,
+            epoch_b,
+            diff_sign,
+            ..
         } => (
             PreparedScalarEvaluator::new(
                 *epoch_b,
@@ -806,6 +811,7 @@ pub(crate) fn run_geotiff_export_job(
             Some(PreparedScalarEvaluator::new(
                 *epoch_a, out_frame, out_w_full, out_h_full, false,
             )),
+            diff_sign,
         ),
         GeoTiffExportKind::DemMosaic(_) | GeoTiffExportKind::CatalogMosaic(_) => {
             return Err("Unresolved mosaic export target.".to_owned());
@@ -951,7 +957,7 @@ pub(crate) fn run_geotiff_export_job(
                         let final_outcome = match (spec_epoch_a.as_mut(), outcome_b) {
                             (Some(epoch_a), EvalPixelOutcome::Value(_)) => {
                                 let outcome_a = epoch_a.eval_pixel((px, py), &mut scratch_a);
-                                eval_temporal_delta(outcome_a, outcome_b)
+                                eval_temporal_delta(outcome_a, outcome_b, diff_sign)
                             }
                             _ => outcome_b,
                         };

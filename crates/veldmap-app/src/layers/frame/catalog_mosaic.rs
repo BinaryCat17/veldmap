@@ -6,19 +6,18 @@
 use std::time::Instant;
 
 use crate::render::{
-    DrawBandEpoch, DrawBandMathLayer, DrawDisplayEpoch, DrawDisplayMosaicLayer, DrawOverlayContent,
-    DrawOverlayLayer, DrawOverlayTrack, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
+    DrawBandEpoch, DrawDisplayEpoch, DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
+    DrawOverlayTrack, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
     DrawTemporalDiffLayer, DrawTemporalEpochSwipeLayer,
 };
 
-use super::super::band_math::BandMathStyle;
 use super::super::mosaic::{
     CatalogMosaicCompareMode, CatalogSceneSlotKey, CatalogStreamKind, CatalogTemporalMosaic,
 };
 use super::super::scene_content::SceneContent;
 use super::{
-    LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, finish_band_set_epoch, finish_single_asset,
-    per_slot_tile_cap, prepare_scene_content,
+    LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, build_band_math_content,
+    finish_band_set_epoch, finish_single_asset, per_slot_tile_cap, prepare_scene_content,
 };
 
 /// Prepared per-frame plans for one [`CatalogTemporalMosaic`] layer.
@@ -77,13 +76,13 @@ pub(super) fn prepare_catalog_mosaic_layer(
         ready_count,
         ctx,
     );
-    let scl_enabled = cm.band_math_style().scl_mask_enabled();
+    let qa_enabled = cm.band_math_style().qa_mask_enabled();
 
     let mut plans_b = Vec::with_capacity(keys_b.len());
     for key in keys_b {
         if let Some(slot) = cm.ready_slot_mut(&key) {
             let plan =
-                prepare_scene_content(&mut slot.content, scl_enabled, ctx, Some(per_scene_cap));
+                prepare_scene_content(&mut slot.content, qa_enabled, ctx, Some(per_scene_cap));
             plans_b.push((key, plan));
         }
     }
@@ -91,7 +90,7 @@ pub(super) fn prepare_catalog_mosaic_layer(
     for key in keys_a {
         if let Some(slot) = cm.ready_slot_mut(&key) {
             let plan =
-                prepare_scene_content(&mut slot.content, scl_enabled, ctx, Some(per_scene_cap));
+                prepare_scene_content(&mut slot.content, qa_enabled, ctx, Some(per_scene_cap));
             plans_a.push((key, plan));
         }
     }
@@ -130,21 +129,22 @@ fn finish_band_math_scenes<'layers>(
     plans: Vec<(CatalogSceneSlotKey, PreparedEpochPlan)>,
     ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) -> Vec<DrawBandEpoch> {
+    let style = cm.band_math_style();
     let mut out = Vec::with_capacity(plans.len());
     for (key, plan) in plans {
         let Some(slot) = cm.ready_slot(&key) else {
             continue;
         };
         if let (
-            SceneContent::BandSet { bands, scl },
+            SceneContent::BandSet { bands, qa },
             PreparedEpochPlan::BandMath {
                 bands: band_plans,
-                scl: scl_plan,
+                qa: qa_plan,
             },
         ) = (&slot.content, plan)
         {
             let (epoch, all_ready) =
-                finish_band_set_epoch(bands, scl.as_deref(), band_plans, scl_plan, ctx);
+                finish_band_set_epoch(bands, qa.as_deref(), style, band_plans, qa_plan, ctx);
             if all_ready {
                 out.push(epoch);
             }
@@ -171,28 +171,6 @@ fn build_visual_content(
             scenes: scenes.into_iter().map(|(_, w)| w).collect(),
         },
     )))
-}
-
-fn build_band_math_content(
-    style: &BandMathStyle,
-    epochs: Vec<DrawBandEpoch>,
-) -> Option<DrawOverlayContent> {
-    if epochs.is_empty() {
-        return None;
-    }
-    Some(DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
-        formula: style.formula(),
-        colormap: style.colormap(),
-        invert_colormap: style.invert_colormap(),
-        stretch_min: style.stretch_min() as f32,
-        stretch_max: style.stretch_max() as f32,
-        rgb_min: style.rgb_min().map(|v| v as f32),
-        rgb_max: style.rgb_max().map(|v| v as f32),
-        rgb_gamma: style.rgb_gamma(),
-        scl_mask_enabled: style.scl_mask_enabled(),
-        scl_mask_bits: style.scl_mask_bits(),
-        epochs,
-    })))
 }
 
 pub(super) fn finish_catalog_mosaic_layer<'layers>(
@@ -257,20 +235,24 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
                 build_visual_content(b_scenes)?
             }
             (CatalogStreamKind::BandMath(_), CatalogMosaicCompareMode::ScalarDiff)
-                if style.formula().is_scalar() && !plan.epoch_a.is_empty() =>
+                if style.is_diffable() && !plan.epoch_a.is_empty() =>
             {
                 let epochs_a = finish_band_math_scenes(cm, plan.epoch_a, ctx);
                 let epochs_b = finish_band_math_scenes(cm, plan.epoch_b, ctx);
-                if !epochs_a.is_empty() && !epochs_b.is_empty() {
+                if let (false, false, Some(expr)) = (
+                    epochs_a.is_empty(),
+                    epochs_b.is_empty(),
+                    style.compiled_expr(),
+                ) {
                     let diff = cm.diff_style();
                     DrawOverlayContent::TemporalDiff(Box::new(DrawTemporalDiffLayer {
-                        formula: Some(style.formula()),
+                        expr,
+                        diff_sign: style.diff_sign(),
                         colormap: diff.colormap,
                         invert_colormap: diff.invert_colormap,
                         stretch_min: diff.stretch_min as f32,
                         stretch_max: diff.stretch_max as f32,
-                        scl_mask_enabled: style.scl_mask_enabled(),
-                        scl_mask_bits: style.scl_mask_bits(),
+                        qa_mask: style.draw_qa_mask(),
                         epoch_a: epochs_a,
                         epoch_b: epochs_b,
                     }))
@@ -279,7 +261,7 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
                 }
             }
             (CatalogStreamKind::BandMath(_), CatalogMosaicCompareMode::CrossFade { blend_t })
-                if !style.formula().is_scalar() && !plan.epoch_a.is_empty() =>
+                if !style.is_scalar() && !plan.epoch_a.is_empty() =>
             {
                 let epochs_a = finish_band_math_scenes(cm, plan.epoch_a, ctx);
                 let epochs_b = finish_band_math_scenes(cm, plan.epoch_b, ctx);
@@ -290,8 +272,7 @@ pub(super) fn finish_catalog_mosaic_layer<'layers>(
                             rgb_min: style.rgb_min().map(|v| v as f32),
                             rgb_max: style.rgb_max().map(|v| v as f32),
                             rgb_gamma: style.rgb_gamma(),
-                            scl_mask_enabled: style.scl_mask_enabled(),
-                            scl_mask_bits: style.scl_mask_bits(),
+                            qa_mask: style.draw_qa_mask(),
                             epoch_a: epochs_a,
                             epoch_b: epochs_b,
                         },

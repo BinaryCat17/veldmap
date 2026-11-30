@@ -1,7 +1,8 @@
 //! STAC catalog search controller (`StacSession`), canonical AOI geometry
 //! ownership, origin-aware COG auth & `401`/`403` item-refresh resolution,
 //! MGRS-tile `Timeline` grouping (`timeline.rs`), cached UI view DTOs
-//! (including 1-click STAC Scene Recipes), and redacted URL formatting.
+//! (including data-driven 1-click STAC Scene Recipes), and redacted URL
+//! formatting.
 //!
 //! Kept outside `ui/` so UI panels stay strictly presentation-only and free of
 //! direct `veldmap-net` dependencies.
@@ -19,11 +20,11 @@ mod views;
 use std::fmt;
 
 use veldmap_core::clock::{SECONDS_PER_DAY, civil_from_days};
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_net::sanitize_url_for_display;
 use veldmap_raster::ExternalBandMeta;
 
-use crate::layers::BandMathPreset;
 pub(crate) use crate::layers::StacCogAuthMode;
 
 pub(crate) use auth::{
@@ -31,6 +32,7 @@ pub(crate) use auth::{
     sanitize_imported_auth_mode,
 };
 pub(crate) use catalog_cache::SqliteCatalogCacheStore;
+pub(crate) use requests::StacRecipeStreamSpec;
 pub(crate) use session::StacSession;
 pub(crate) use timeline::{StacTimelineGroupView, StacTimelineMode};
 pub(crate) use types::{StacCatalogPreset, StacProfileView, StacSearchRequest, StacSortOption};
@@ -131,15 +133,17 @@ pub(crate) struct StacRecipeAssetView {
     pub(crate) asset_key: Option<String>,
 }
 
-/// UI-facing view of one 1-click STAC Scene Recipe (`True Color`, `NDVI + SCL`,
-/// `NDWI + SCL`, `False Color NIR`, `SWIR`).
+/// UI-facing view of one data-driven 1-click STAC Scene Recipe resolved from
+/// [`veldmap_core::domain::SensorProfile`] + [`veldmap_core::domain::ProductRecipe`].
 #[derive(Clone, Debug)]
 pub(crate) struct StacRecipeView {
-    pub(crate) preset: BandMathPreset,
+    pub(crate) recipe_id: String,
+    pub(crate) short_label: String,
     pub(crate) button_label: String,
     pub(crate) tooltip: String,
     pub(crate) bands: Vec<StacRecipeAssetView>,
-    pub(crate) scl: Option<StacRecipeAssetView>,
+    pub(crate) qa: Option<StacRecipeAssetView>,
+    pub(crate) qa_schema: Option<QaMaskSchema>,
 }
 
 /// UI-facing view of a built-in zero-auth multi-band sample scene recipe.
@@ -147,9 +151,10 @@ pub(crate) struct StacRecipeView {
 pub(crate) struct SampleRecipeView {
     pub(crate) title: &'static str,
     pub(crate) description: &'static str,
-    pub(crate) preset: BandMathPreset,
+    pub(crate) recipe_id: &'static str,
     pub(crate) bands: Vec<StacRecipeAssetView>,
-    pub(crate) scl: Option<StacRecipeAssetView>,
+    pub(crate) qa: Option<StacRecipeAssetView>,
+    pub(crate) qa_schema: Option<QaMaskSchema>,
 }
 
 /// UI-facing view of a single HTTP(S) COG asset on a STAC search result item.

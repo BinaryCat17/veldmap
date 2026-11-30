@@ -116,10 +116,25 @@ pub(super) fn show_compare_mode_controls(
                 OverlayEdit::Timeline(TimelineEdit::SetCompareMode(TimelineCompareMode::Single)),
             ));
         }
+        let (diff_label, diff_tip) = match tl
+            .band_math
+            .as_ref()
+            .map(|b| b.diff_sign)
+            .unwrap_or(veldmap_core::expr::DiffSign::PostMinusPre)
+        {
+            veldmap_core::expr::DiffSign::PostMinusPre => (
+                "Diff (B−A)",
+                "Dual-epoch GPU scalar difference (Active B minus Reference A)",
+            ),
+            veldmap_core::expr::DiffSign::PreMinusPost => (
+                "Diff (A−B)",
+                "Dual-epoch GPU scalar difference (Reference A minus Active B, e.g. dNBR)",
+            ),
+        };
         if tl.supports_scalar_diff
             && ui
-                .selectable_label(is_scalar_diff, egui::RichText::new("Diff (B−A)").small())
-                .on_hover_text("Dual-epoch GPU scalar difference (Active B minus Reference A)")
+                .selectable_label(is_scalar_diff, egui::RichText::new(diff_label).small())
+                .on_hover_text(diff_tip)
                 .clicked()
             && !is_scalar_diff
         {

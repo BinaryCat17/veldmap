@@ -7,7 +7,7 @@ use crate::layers::{
     DemMosaicPersistEntry, DemMosaicPreset, ReliefStyleSpec, sanitize_dem_mosaic_base_url,
 };
 
-use super::super::wire::{SavedReliefStyle, WireDemMosaicPreset, deserialize_lossy_opt};
+use super::super::wire::{SavedReliefStyle, deserialize_lossy_opt};
 use super::{default_one_f32, default_true};
 
 /// Persisted global virtual DEM mosaic entry (`"kind": "dem_mosaic"`) shared
@@ -16,7 +16,7 @@ use super::{default_one_f32, default_true};
 #[serde(default)]
 pub(crate) struct SavedDemMosaicEntry {
     #[serde(deserialize_with = "deserialize_lossy_opt")]
-    preset: Option<WireDemMosaicPreset>,
+    preset: Option<DemMosaicPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) custom_base_url: Option<String>,
     pub(crate) title: String,
@@ -31,7 +31,7 @@ pub(crate) struct SavedDemMosaicEntry {
 impl Default for SavedDemMosaicEntry {
     fn default() -> Self {
         Self {
-            preset: Some(WireDemMosaicPreset::CopDemGlo30),
+            preset: Some(DemMosaicPreset::CopDemGlo30),
             custom_base_url: None,
             title: DemMosaicPreset::CopDemGlo30.default_title().to_owned(),
             visible: true,
@@ -46,7 +46,7 @@ impl SavedDemMosaicEntry {
         let custom_base_url =
             sanitize_dem_mosaic_base_url(entry.custom_base_url.as_deref(), entry.preset);
         Self {
-            preset: Some(WireDemMosaicPreset::from(entry.preset)),
+            preset: Some(entry.preset),
             custom_base_url,
             title: entry.title,
             visible: entry.visible,
@@ -56,9 +56,7 @@ impl SavedDemMosaicEntry {
     }
 
     pub(crate) fn preset(&self) -> DemMosaicPreset {
-        self.preset
-            .map(DemMosaicPreset::from)
-            .unwrap_or(DemMosaicPreset::CopDemGlo30)
+        self.preset.unwrap_or(DemMosaicPreset::CopDemGlo30)
     }
 
     pub(crate) fn relief(&self) -> ReliefStyleSpec {
@@ -67,7 +65,7 @@ impl SavedDemMosaicEntry {
 
     pub(super) fn sanitize(&mut self) -> bool {
         let preset = self.preset();
-        self.preset = Some(WireDemMosaicPreset::from(preset));
+        self.preset = Some(preset);
         self.opacity = clamp_opacity(self.opacity);
         self.title = self.title.trim().to_owned();
         if self.title.is_empty() {

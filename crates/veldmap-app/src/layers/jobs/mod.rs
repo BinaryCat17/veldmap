@@ -26,7 +26,7 @@ use self::pass::{PassJobSpec, submit_pass_job};
 use self::pointwise::submit_pointwise_job;
 
 /// Deferred per-asset ladder scheduling work collected during Phase 3 patch
-/// assembly so all active scenes, bands, and `SCL` masks schedule together via
+/// assembly so all active scenes, bands, and `QA` masks schedule together via
 /// [`schedule_assets_two_sweep_round_robin`].
 pub(super) struct ScheduledAssetWork<'a> {
     pub(super) asset: &'a RasterAsset,
@@ -48,12 +48,12 @@ async fn prefetch_remote_plan(
         .await
 }
 
-/// Schedule missing tiles across all active scenes, bands, and `SCL` masks in
+/// Schedule missing tiles across all active scenes, bands, and `QA` masks in
 /// two sweeps:
 /// - **Sweep 1 (`depth = 0`)**: coarsest fitting rung round-robin across every
 ///   asset so multi-band recipes and multi-scene mosaics flip `all_ready`
 ///   immediately instead of letting one band's finer rungs starve sibling
-///   bands or `SCL`.
+///   bands or `QA`.
 /// - **Sweep 2 (`depth >= 1`)**: finer rungs round-robin across unblocked
 ///   assets whose coarser rungs are already resident in `GpuTileCache`.
 ///
@@ -240,7 +240,7 @@ fn schedule_group_two_sweep<F>(
         }
 
         // Submit pointwise tiles round-robin 1 tile per asset across scenes,
-        // bands, and SCL at this ladder depth.
+        // bands, and QA at this ladder depth.
         loop {
             let mut progressed = false;
             for (asset_idx, queue) in &mut rr_queues {

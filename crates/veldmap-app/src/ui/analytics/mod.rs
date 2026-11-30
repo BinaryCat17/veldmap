@@ -410,7 +410,7 @@ fn show_result_body(
                                 ui.strong("Date");
                                 ui.strong("Status");
                                 ui.strong("Value");
-                                ui.strong("SCL");
+                                ui.strong("QA");
                                 ui.end_row();
                                 for pt in &px.points {
                                     ui.monospace(&pt.date_label);
@@ -421,7 +421,7 @@ fn show_result_body(
                                     } else {
                                         ui.weak("—");
                                     }
-                                    if let Some(lbl) = &pt.scl_label {
+                                    if let Some(lbl) = &pt.qa_label {
                                         ui.small(lbl);
                                     } else if let Some(err) = &pt.error {
                                         ui.colored_label(ERROR_TEXT_COLOR, err);
@@ -542,7 +542,7 @@ fn show_result_body(
                                     }
                                     ui.monospace(format!(
                                         "{}/{}",
-                                        row.stats.valid_px, row.stats.scl_masked_px
+                                        row.stats.valid_px, row.stats.qa_masked_px
                                     ));
                                     ui.small(format::format_area_m2(row.stats.area_m2));
                                     ui.end_row();
@@ -561,7 +561,7 @@ fn show_result_body(
 fn status_color(status: EpochRowStatus) -> egui::Color32 {
     match status {
         EpochRowStatus::Ok => BADGE_RECIPE_COLOR,
-        EpochRowStatus::SclMasked => WARN_TEXT_COLOR,
+        EpochRowStatus::QaMasked => WARN_TEXT_COLOR,
         EpochRowStatus::Nodata => egui::Color32::from_gray(160),
         EpochRowStatus::Failed => ERROR_TEXT_COLOR,
     }

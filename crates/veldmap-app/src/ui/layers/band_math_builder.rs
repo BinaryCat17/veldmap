@@ -1,72 +1,118 @@
 //! Collapsible Layers-panel Band Math / RGB Composite builder for combining
-//! bands from local multi-band GeoTIFFs (e.g. 4-band RGB+NIR orthophotos) or
-//! distinct loaded single-raster layers.
+//! bands from local multi-band GeoTIFFs, distinct loaded single-raster layers,
+//! and global `DemMosaic` layers (e.g. `CHM = Local DSM - COP-DEM`), with
+//! built-in [`veldmap_core::domain::ProductRecipe`] templates, custom [`BandExpr`] expressions
+//! (`<= 4` inputs), and `R8Uint`/`R16Uint` [`QaMaskSchema`] selection.
 
 use eframe::egui;
+use veldmap_core::domain::{
+    QaMaskSchema, RecipeKind, builtin_product_recipes_ref, builtin_qa_schemas_ref,
+    default_ndvi_recipe, find_product_recipe,
+};
+use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::tile::{BandKey, PixelFormat};
 
+use crate::band_math::BandMathMode;
 use crate::layers::{
-    BandMathFormula, LayerId, LayerSummary, LayerSummaryKind, LocalBandMathInput, LocalBandMathSpec,
+    LayerId, LayerSummary, LayerSummaryKind, LocalBandMathInput, LocalBandMathSpec,
 };
-use crate::ui::WARN_TEXT_COLOR;
+use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use super::LayerUiAction;
 
-/// Selectable `(LayerId, band_index)` candidate collected from loaded
-/// `SingleRaster` layers for the Band Math builder.
+/// Selectable `(LayerId, BandKey)` candidate collected from loaded
+/// `SingleRaster` and `DemMosaic` layers for the Band Math builder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BandChoice {
     layer_id: LayerId,
-    band_index: u16,
+    band: BandKey,
     label: String,
     short_label: String,
-    supports_u8_mask: bool,
+    qa_format: Option<PixelFormat>,
 }
 
 impl BandChoice {
-    fn key(&self) -> (LayerId, u16) {
-        (self.layer_id, self.band_index)
+    fn key(&self) -> (LayerId, BandKey) {
+        (self.layer_id, self.band)
+    }
+
+    fn supports_qa_mask(&self) -> bool {
+        self.qa_format.is_some()
+    }
+}
+
+/// Selected template mode inside the Band Math builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BuilderTemplate {
+    Recipe(String),
+    CustomExpr,
+    CustomRgb,
+}
+
+fn qa_schema_by_id(id: &str) -> QaMaskSchema {
+    builtin_qa_schemas_ref()
+        .iter()
+        .find(|s| s.id() == id)
+        .cloned()
+        .unwrap_or_else(QaMaskSchema::sentinel2_scl)
+}
+
+fn qa_schema_combo_label(schema: &QaMaskSchema) -> String {
+    match schema {
+        QaMaskSchema::ClassIndexMask { name, .. } => format!("{name} (u8 class)"),
+        QaMaskSchema::BitfieldMask { name, .. } => format!("{name} (u16 bits)"),
     }
 }
 
 pub(super) fn has_band_math_inputs(layers: &[LayerSummary]) -> bool {
-    layers.iter().any(|layer| {
-        matches!(
-            &layer.kind,
-            LayerSummaryKind::SingleRaster(single)
-                if single
-                    .band_options
-                    .iter()
-                    .any(|opt| matches!(opt.spec.band, BandKey::Index(_)))
-        )
+    layers.iter().any(|layer| match &layer.kind {
+        LayerSummaryKind::SingleRaster(single) => !single.band_options.is_empty(),
+        LayerSummaryKind::DemMosaic(_) => true,
+        _ => false,
     })
 }
 
 fn collect_band_choices(layers: &[LayerSummary]) -> Vec<BandChoice> {
     let mut choices = Vec::new();
     for layer in layers {
-        let LayerSummaryKind::SingleRaster(single) = &layer.kind else {
-            continue;
-        };
-        let mut seen_bands = Vec::new();
-        for opt in &single.band_options {
-            let BandKey::Index(idx) = opt.spec.band else {
-                continue;
-            };
-            if seen_bands.contains(&idx) {
-                continue;
+        match &layer.kind {
+            LayerSummaryKind::SingleRaster(single) => {
+                let mut seen_bands = Vec::new();
+                for opt in &single.band_options {
+                    if seen_bands.contains(&opt.spec.band) {
+                        continue;
+                    }
+                    seen_bands.push(opt.spec.band);
+                    let qa_format = single
+                        .band_options
+                        .iter()
+                        .find(|o| {
+                            o.spec.band == opt.spec.band
+                                && matches!(
+                                    o.spec.format,
+                                    PixelFormat::R8Uint | PixelFormat::R16Uint
+                                )
+                        })
+                        .map(|o| o.spec.format);
+                    choices.push(BandChoice {
+                        layer_id: layer.id,
+                        band: opt.spec.band,
+                        label: format!("{} — {}", layer.name, opt.short_label),
+                        short_label: opt.short_label.clone(),
+                        qa_format,
+                    });
+                }
             }
-            seen_bands.push(idx);
-            let supports_u8 = single.band_options.iter().any(|o| {
-                o.spec.band == BandKey::Index(idx) && o.spec.format == PixelFormat::R8Uint
-            });
-            choices.push(BandChoice {
-                layer_id: layer.id,
-                band_index: idx,
-                label: format!("{} — {}", layer.name, opt.short_label),
-                short_label: opt.short_label.clone(),
-                supports_u8_mask: supports_u8,
-            });
+            LayerSummaryKind::DemMosaic(_) => {
+                choices.push(BandChoice {
+                    layer_id: layer.id,
+                    band: BandKey::Index(0),
+                    label: format!("{} (Global DEM)", layer.name),
+                    short_label: layer.name.clone(),
+                    qa_format: None,
+                });
+            }
+            _ => {}
         }
     }
     choices
@@ -76,24 +122,28 @@ fn collect_band_choices(layers: &[LayerSummary]) -> Vec<BandChoice> {
 #[derive(Clone, Debug)]
 pub(super) struct BandMathBuilderState {
     pub(super) open: bool,
-    formula: BandMathFormula,
+    template: BuilderTemplate,
+    custom_expr_text: String,
     title: String,
-    slot_keys: [Option<(LayerId, u16)>; 3],
-    scl_key: Option<(LayerId, u16)>,
+    slot_keys: [Option<(LayerId, BandKey)>; 4],
+    qa_key: Option<(LayerId, BandKey)>,
+    qa_schema_id: String,
     user_customized_slots: bool,
-    user_customized_scl: bool,
+    user_customized_qa: bool,
 }
 
 impl Default for BandMathBuilderState {
     fn default() -> Self {
         Self {
             open: false,
-            formula: BandMathFormula::NormalizedDiff,
+            template: BuilderTemplate::Recipe("ndvi".to_owned()),
+            custom_expr_text: "(b0 - b1) / (b0 + b1)".to_owned(),
             title: String::new(),
-            slot_keys: [None; 3],
-            scl_key: None,
+            slot_keys: [None; 4],
+            qa_key: None,
+            qa_schema_id: "sentinel2_scl".to_owned(),
             user_customized_slots: false,
-            user_customized_scl: false,
+            user_customized_qa: false,
         }
     }
 }
@@ -104,10 +154,75 @@ impl BandMathBuilderState {
         self.open = false;
     }
 
+    fn resolved_template(
+        &self,
+    ) -> (
+        Result<BandMathMode, String>,
+        Vec<String>,
+        bool,
+        Option<String>,
+    ) {
+        match &self.template {
+            BuilderTemplate::Recipe(id) => {
+                let recipe = find_product_recipe(id).unwrap_or_else(default_ndvi_recipe);
+                let slot_names: Vec<String> = recipe
+                    .required_roles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, role)| format!("b{i} ({role})"))
+                    .collect();
+                match recipe.kind {
+                    RecipeKind::Scalar {
+                        expr,
+                        diff_sign,
+                        output_unit,
+                        requires_vertical_metres,
+                        ..
+                    } => (
+                        Ok(BandMathMode::scalar(expr, diff_sign)),
+                        slot_names,
+                        requires_vertical_metres,
+                        output_unit,
+                    ),
+                    RecipeKind::Rgb { .. } => (
+                        Ok(BandMathMode::Rgb),
+                        vec!["Red".to_owned(), "Green".to_owned(), "Blue".to_owned()],
+                        false,
+                        None,
+                    ),
+                }
+            }
+            BuilderTemplate::CustomExpr => match BandExpr::parse(&self.custom_expr_text) {
+                Ok(expr) => {
+                    let req = expr.required_bands().max(1);
+                    let slots = (0..req).map(|i| format!("b{i}")).collect();
+                    (
+                        Ok(BandMathMode::scalar(expr, DiffSign::PostMinusPre)),
+                        slots,
+                        false,
+                        None,
+                    )
+                }
+                Err(err) => (
+                    Err(err.to_string()),
+                    vec!["b0".to_owned(), "b1".to_owned()],
+                    false,
+                    None,
+                ),
+            },
+            BuilderTemplate::CustomRgb => (
+                Ok(BandMathMode::Rgb),
+                vec!["Red".to_owned(), "Green".to_owned(), "Blue".to_owned()],
+                false,
+                None,
+            ),
+        }
+    }
+
     fn apply_smart_defaults(&mut self, choices: &[BandChoice]) {
         if choices.is_empty() {
-            self.slot_keys = [None; 3];
-            self.scl_key = None;
+            self.slot_keys = [None; 4];
+            self.qa_key = None;
             return;
         }
         let key_at = |idx: usize| {
@@ -116,26 +231,33 @@ impl BandMathBuilderState {
                 .or_else(|| choices.first())
                 .map(BandChoice::key)
         };
-        // Smart default: if a 4-band RGB+NIR raster is loaded (Red=0, Green=1,
-        // Blue=2, NIR=3), pre-populate scalar indices as (NIR, Red) while
-        // keeping RGB Composite ordered as (Red, Green, Blue).
+        let is_scalar = !matches!(self.template, BuilderTemplate::CustomRgb)
+            && !matches!(&self.template, BuilderTemplate::Recipe(id) if find_product_recipe(id).is_some_and(|r| !r.is_scalar()));
         let is_4band_same_layer = choices.len() >= 4
             && choices[0].layer_id == choices[3].layer_id
-            && choices[3].band_index == 3;
-        if is_4band_same_layer && self.formula.is_scalar() {
-            self.slot_keys = [key_at(3), key_at(0), key_at(1)];
-        } else if choices.len() >= 3 {
-            self.slot_keys = [key_at(0), key_at(1), key_at(2)];
-        } else if choices.len() == 2 {
-            self.slot_keys = [key_at(0), key_at(1), key_at(0)];
+            && choices[3].band == BandKey::Index(3);
+        if is_4band_same_layer && is_scalar {
+            self.slot_keys = [key_at(3), key_at(0), key_at(1), key_at(2)];
         } else {
-            self.slot_keys = [key_at(0), key_at(0), key_at(0)];
+            self.slot_keys = [key_at(0), key_at(1), key_at(2), key_at(3)];
         }
-        if !self.user_customized_scl {
-            self.scl_key = choices
-                .iter()
-                .find(|c| c.supports_u8_mask && c.label.to_ascii_lowercase().contains("scl"))
-                .map(BandChoice::key);
+        if !self.user_customized_qa {
+            if let Some(c) = choices.iter().find(|c| {
+                c.supports_qa_mask()
+                    && (c.label.to_ascii_lowercase().contains("scl")
+                        || c.label.to_ascii_lowercase().contains("qa_pixel"))
+            }) {
+                self.qa_key = Some(c.key());
+                self.qa_schema_id = if c.qa_format == Some(PixelFormat::R16Uint)
+                    || c.label.to_ascii_lowercase().contains("qa_pixel")
+                {
+                    "landsat_qa_pixel".to_owned()
+                } else {
+                    "sentinel2_scl".to_owned()
+                };
+            } else {
+                self.qa_key = None;
+            }
         }
     }
 
@@ -157,11 +279,23 @@ impl BandMathBuilderState {
                 }
             }
         }
-        if let Some(key) = self.scl_key
-            && !choices.iter().any(|c| c.key() == key && c.supports_u8_mask)
+        if let Some(key) = self.qa_key
+            && !choices
+                .iter()
+                .any(|c| c.key() == key && c.supports_qa_mask())
         {
-            self.scl_key = None;
+            self.qa_key = None;
         }
+    }
+}
+
+fn template_label(template: &BuilderTemplate) -> String {
+    match template {
+        BuilderTemplate::Recipe(id) => find_product_recipe(id)
+            .map(|r| r.label)
+            .unwrap_or_else(|| id.clone()),
+        BuilderTemplate::CustomExpr => "Custom Expression (b0..b3)".to_owned(),
+        BuilderTemplate::CustomRgb => "Custom RGB Composite".to_owned(),
     }
 }
 
@@ -169,26 +303,38 @@ fn build_local_band_math_spec(
     state: &BandMathBuilderState,
     choices: &[BandChoice],
 ) -> Option<LocalBandMathSpec> {
-    let to_input = |key: (LayerId, u16)| {
+    let (mode_res, _, requires_vertical_metres, output_unit) = state.resolved_template();
+    let mode = mode_res.ok()?;
+    let to_input = |key: (LayerId, BandKey)| {
         let c = choices.iter().find(|c| c.key() == key)?;
         Some(LocalBandMathInput {
             layer_id: c.layer_id,
-            band_index: c.band_index,
+            band: c.band,
             label: c.short_label.clone(),
         })
     };
-    let req = state.formula.required_bands();
+    let req = mode.required_bands();
     let inputs: Vec<LocalBandMathInput> = (0..req)
         .filter_map(|i| to_input(state.slot_keys[i]?))
         .collect();
     if inputs.len() != req {
         return None;
     }
-    let scl = state.scl_key.and_then(to_input);
+    let qa = state.qa_key.and_then(to_input);
+    let recipe_id = match &state.template {
+        BuilderTemplate::Recipe(id) => Some(id.clone()),
+        BuilderTemplate::CustomExpr | BuilderTemplate::CustomRgb => None,
+    };
+    let default_prefix = match &state.template {
+        BuilderTemplate::Recipe(id) => find_product_recipe(id)
+            .map(|r| r.short_label)
+            .unwrap_or_else(|| id.clone()),
+        BuilderTemplate::CustomExpr => "Expr".to_owned(),
+        BuilderTemplate::CustomRgb => "RGB".to_owned(),
+    };
     let title = if state.title.trim().is_empty() {
         format!(
-            "{} ({})",
-            state.formula.short_label(),
+            "{default_prefix} ({})",
             inputs
                 .iter()
                 .map(|b| b.label.as_str())
@@ -198,17 +344,22 @@ fn build_local_band_math_spec(
     } else {
         state.title.trim().to_owned()
     };
+    let qa_schema = qa.as_ref().map(|_| qa_schema_by_id(&state.qa_schema_id));
     Some(LocalBandMathSpec {
         title,
-        formula: state.formula,
+        recipe_id,
+        mode,
+        requires_vertical_metres,
+        output_unit,
         inputs,
-        scl,
+        qa,
+        qa_schema,
     })
 }
 
 /// Render the collapsible Band Math / RGB Composite builder inside the Layers
-/// panel so analysts can combine bands from local multi-band GeoTIFFs (e.g.
-/// 4-band RGB+NIR orthophotos) or distinct loaded raster layers.
+/// panel so analysts can combine bands from local multi-band GeoTIFFs, distinct
+/// loaded raster layers, or global `DemMosaic` layers.
 pub(super) fn show_band_math_builder(
     ui: &mut egui::Ui,
     layers: &[LayerSummary],
@@ -235,25 +386,56 @@ pub(super) fn show_band_math_builder(
         let combo_w = (ui.available_width() - 62.0).max(110.0);
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Formula").small());
-            let prev_formula = state.formula;
+            ui.label(egui::RichText::new("Recipe").small());
+            let prev_template = state.template.clone();
             egui::ComboBox::from_id_salt("bm_builder_formula")
-                .selected_text(egui::RichText::new(state.formula.label()).small())
+                .selected_text(egui::RichText::new(template_label(&state.template)).small())
                 .width(combo_w)
                 .show_ui(ui, |ui| {
-                    for opt in BandMathFormula::ALL {
-                        ui.selectable_value(&mut state.formula, opt, opt.label());
+                    for recipe in builtin_product_recipes_ref() {
+                        ui.selectable_value(
+                            &mut state.template,
+                            BuilderTemplate::Recipe(recipe.id.clone()),
+                            &recipe.label,
+                        );
                     }
+                    ui.separator();
+                    ui.selectable_value(
+                        &mut state.template,
+                        BuilderTemplate::CustomExpr,
+                        "Custom Expression (b0..b3)",
+                    );
+                    ui.selectable_value(
+                        &mut state.template,
+                        BuilderTemplate::CustomRgb,
+                        "Custom RGB Composite",
+                    );
                 });
-            if state.formula != prev_formula && !state.user_customized_slots {
+            if state.template != prev_template && !state.user_customized_slots {
                 state.apply_smart_defaults(&choices);
             }
         });
 
-        let slot_names = state.formula.slot_names();
-        for (i, slot_name) in slot_names.iter().enumerate() {
+        if matches!(state.template, BuilderTemplate::CustomExpr) {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(*slot_name).small());
+                ui.label(egui::RichText::new("Expr").small());
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.custom_expr_text)
+                        .desired_width(combo_w)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("e.g. 2.5*(b0-b1)/(b0+6*b1-7.5*b2+1)"),
+                );
+            });
+        }
+
+        let (mode_res, slot_names, _, _) = state.resolved_template();
+        if let Err(err) = &mode_res {
+            ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
+        }
+
+        for (i, slot_name) in slot_names.iter().enumerate().take(4) {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(slot_name).small());
                 let cur_label = state.slot_keys[i]
                     .and_then(|key| choices.iter().find(|c| c.key() == key))
                     .map_or("—", |c| c.label.as_str());
@@ -276,44 +458,78 @@ pub(super) fn show_band_math_builder(
             });
         }
 
-        let u8_choices: Vec<&BandChoice> = choices.iter().filter(|c| c.supports_u8_mask).collect();
-        if !u8_choices.is_empty() {
+        let qa_choices: Vec<&BandChoice> =
+            choices.iter().filter(|c| c.supports_qa_mask()).collect();
+        if !qa_choices.is_empty() {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("SCL Mask").small());
+                ui.label(egui::RichText::new("QA Mask").small());
                 let cur = state
-                    .scl_key
+                    .qa_key
                     .and_then(|key| choices.iter().find(|c| c.key() == key))
                     .map_or("None", |c| c.label.as_str());
-                let prev = state.scl_key;
-                egui::ComboBox::from_id_salt("bm_builder_scl")
+                let prev = state.qa_key;
+                egui::ComboBox::from_id_salt("bm_builder_qa")
                     .selected_text(egui::RichText::new(cur).small())
                     .width(combo_w)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut state.scl_key, None, "None");
-                        for choice in &u8_choices {
+                        ui.selectable_value(&mut state.qa_key, None, "None");
+                        for choice in &qa_choices {
                             ui.selectable_value(
-                                &mut state.scl_key,
+                                &mut state.qa_key,
                                 Some(choice.key()),
                                 &choice.label,
                             );
                         }
                     });
-                if state.scl_key != prev {
-                    state.user_customized_scl = true;
+                if state.qa_key != prev {
+                    state.user_customized_qa = true;
+                    if let Some(key) = state.qa_key
+                        && let Some(c) = choices.iter().find(|c| c.key() == key)
+                        && c.qa_format == Some(PixelFormat::R16Uint)
+                    {
+                        state.qa_schema_id = "landsat_qa_pixel".to_owned();
+                    }
                 }
             });
+            if state.qa_key.is_some() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Schema").small());
+                    let active_schema = qa_schema_by_id(&state.qa_schema_id);
+                    egui::ComboBox::from_id_salt("bm_builder_qa_schema")
+                        .selected_text(
+                            egui::RichText::new(qa_schema_combo_label(&active_schema)).small(),
+                        )
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            for schema in builtin_qa_schemas_ref() {
+                                ui.selectable_value(
+                                    &mut state.qa_schema_id,
+                                    schema.id().to_owned(),
+                                    qa_schema_combo_label(schema),
+                                );
+                            }
+                        });
+                });
+            }
         }
 
-        let duplicate_scalar = state.formula.is_scalar()
-            && state.slot_keys[0].is_some()
-            && state.slot_keys[0] == state.slot_keys[1];
-        if duplicate_scalar {
+        let duplicate_scalar_bands = mode_res.as_ref().is_ok_and(|m| {
+            let req = m.required_bands();
+            m.is_scalar()
+                && req >= 2
+                && (0..req).any(|i| {
+                    state.slot_keys[i].is_some()
+                        && ((i + 1)..req).any(|j| state.slot_keys[i] == state.slot_keys[j])
+                })
+        });
+        if duplicate_scalar_bands {
             ui.colored_label(
                 WARN_TEXT_COLOR,
-                egui::RichText::new("Select two different bands for Band A and Band B.").small(),
+                egui::RichText::new("Select distinct bands for all active scalar inputs.").small(),
             );
         }
 
+        let can_create = mode_res.is_ok() && !duplicate_scalar_bands;
         ui.horizontal(|ui| {
             let title_w = (ui.available_width() - 92.0).max(96.0);
             ui.add(
@@ -322,7 +538,7 @@ pub(super) fn show_band_math_builder(
                     .hint_text("Layer title (optional)"),
             );
             if ui
-                .add_enabled(!duplicate_scalar, egui::Button::new("Create Layer").small())
+                .add_enabled(can_create, egui::Button::new("Create Layer").small())
                 .clicked()
                 && let Some(spec) = build_local_band_math_spec(state, &choices)
             {

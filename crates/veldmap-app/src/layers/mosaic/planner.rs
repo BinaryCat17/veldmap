@@ -6,7 +6,11 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use veldmap_core::clock::{SceneTemporalMode, UtcDate};
+use veldmap_core::domain::{
+    ProductRecipe, SensorProfile, find_product_recipe, find_sensor_profile,
+};
 use veldmap_core::geo::{
     Ball, Camera, CullFrustum, WGS84, mgrs_tile_geo_bounds, wgs84_to_mgrs_tile,
 };
@@ -15,8 +19,7 @@ use veldmap_net::{CatalogTickItem, StacAsset, StacItem, YearMonth};
 use veldmap_raster::ExternalBandMeta;
 
 use super::super::asset::StacCogAuthMode;
-use super::super::band_math::BandMathPreset;
-use super::super::{BandMathAssetOpenSpec, RemoteCogSourceSpec};
+use super::super::{BandKey, BandMathAssetOpenSpec, RemoteCogSourceSpec};
 
 /// Maximum viewport ground resolution (`m/px`) for streaming 1-COG Sentinel-2
 /// L2A `visual` (`TCI.tif`) scenes before deferring to the planetary basemap.
@@ -91,65 +94,75 @@ impl SceneProvenance {
     }
 }
 
-/// Active rendering lens on a catalog-backed Sentinel-2 L2A mosaic.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// Active rendering lens on a catalog-backed live mosaic.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "recipe_id", rename_all = "snake_case")]
 pub(crate) enum CatalogMosaicLens {
     /// Commercial-safe true-color view: streams fast 1-COG `visual` (`TCI.tif`)
     /// at `<= 200 m/px` & `<= 9` MGRS tiles (or physical 3-band B04/B03/B02 +
-    /// `SCL` when cloud masking is enabled and zoomed to `<= 150 m/px` & `<= 6`
-    /// tiles).
+    /// QA mask when cloud masking is enabled and zoomed to `<= 150 m/px` &
+    /// `<= 6` tiles).
     #[default]
     TrueColor,
-    /// Analytical physical-reflectance lens (NDVI, NDWI, NBR, NDSI, False Color
-    /// NIR, or explicit Physical True Color). Skips `visual` (`TCI.tif`)
-    /// completely to avoid double downloads and activates strictly at
-    /// `<= 150 m/px` & `<= 6` MGRS tiles.
-    Analytical(BandMathPreset),
+    /// Analytical physical-reflectance lens referencing a [`ProductRecipe`] ID
+    /// (e.g. `"ndvi"`, `"ndre"`, `"ndmi"`, `"evi"`, `"savi"`, `"nbr"`, `"ndsi"`,
+    /// `"false_color_nir"`, `"swir"`, `"true_color"`). Skips `visual` completely
+    /// to avoid double downloads and activates strictly at `<= 150 m/px` & `<= 6`
+    /// MGRS tiles.
+    Analytical(String),
 }
 
 impl CatalogMosaicLens {
-    pub(crate) const fn label(self) -> &'static str {
+    pub(crate) fn analytical(recipe_id: impl Into<String>) -> Self {
+        Self::Analytical(recipe_id.into())
+    }
+
+    pub(crate) fn label(&self) -> String {
         match self {
-            Self::TrueColor => "True Color",
-            Self::Analytical(preset) => preset.short_label(),
+            Self::TrueColor => "True Color".to_owned(),
+            Self::Analytical(id) => find_product_recipe(id)
+                .map(|r| r.short_label)
+                .unwrap_or_else(|| id.clone()),
         }
     }
 
-    pub(crate) const fn is_analytical(self) -> bool {
+    pub(crate) const fn is_analytical(&self) -> bool {
         matches!(self, Self::Analytical(_))
     }
 
-    /// Return the underlying [`BandMathPreset`] when streaming physical bands.
-    pub(crate) const fn physical_preset(self) -> BandMathPreset {
+    /// Return the underlying [`ProductRecipe`] ID when streaming physical bands.
+    pub(crate) fn physical_recipe_id(&self) -> &str {
         match self {
-            Self::TrueColor => BandMathPreset::TrueColor,
-            Self::Analytical(preset) => preset,
+            Self::TrueColor => "true_color",
+            Self::Analytical(id) => id.as_str(),
         }
     }
 }
 
 /// Concrete asset-stream kind opened for one catalog scene slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum CatalogStreamKind {
     /// Fast 1-COG 8-bit `visual` (`TCI.tif`).
     Visual,
-    /// Physical multi-band Sentinel-2 L2A `BandSet` + optional `SCL`.
-    BandMath(BandMathPreset),
+    /// Physical multi-band `BandSet` + optional QA mask for a [`ProductRecipe`] ID.
+    BandMath(String),
 }
 
 impl CatalogStreamKind {
-    pub(crate) const fn max_concurrent_opens(self) -> usize {
+    pub(crate) const fn max_concurrent_opens(&self) -> usize {
         match self {
             Self::Visual => MAX_CONCURRENT_VISUAL_OPENS,
             Self::BandMath(_) => MAX_CONCURRENT_BANDSET_OPENS,
         }
     }
 
-    pub(crate) const fn logical_band_weight(self, scl_enabled: bool) -> usize {
+    pub(crate) fn logical_band_weight(&self, qa_enabled: bool) -> usize {
         match self {
             Self::Visual => 1,
-            Self::BandMath(preset) => {
-                preset.formula().required_bands() + if scl_enabled { 1 } else { 0 }
+            Self::BandMath(recipe_id) => {
+                let n = find_product_recipe(recipe_id)
+                    .map_or(2, |r| r.required_roles.len().clamp(1, 4));
+                n + usize::from(qa_enabled)
             }
         }
     }
@@ -181,17 +194,17 @@ pub(crate) enum CatalogCascadeDecision {
 ///   explicit physical `TrueColor`) **skip** `visual` (`TCI.tif`) completely
 ///   and activate only at `<= 150 m/px` & `<= 6` MGRS tiles.
 /// - `TrueColor` lens streams 1-COG `visual` (`TCI.tif`) at `<= 200 m/px` &
-///   `<= 9` MGRS tiles (or upgrades to physical `B04/B03/B02 + SCL` at
-///   `<= 150 m/px` & `<= 6` MGRS tiles when `scl_mask_enabled` is `true`).
+///   `<= 9` MGRS tiles (or upgrades to physical `B04/B03/B02 + QA` at
+///   `<= 150 m/px` & `<= 6` MGRS tiles when `qa_mask_enabled` is `true`).
 pub(crate) fn plan_catalog_cascade(
-    lens: CatalogMosaicLens,
-    scl_mask_enabled: bool,
+    lens: &CatalogMosaicLens,
+    qa_mask_enabled: bool,
     viewport_mpp: f64,
     visible_mgrs: Vec<String>,
 ) -> CatalogCascadeDecision {
     if !viewport_mpp.is_finite() || viewport_mpp <= 0.0 || visible_mgrs.is_empty() {
         let (required_mpp, max_tiles) = match lens {
-            CatalogMosaicLens::TrueColor if !scl_mask_enabled => {
+            CatalogMosaicLens::TrueColor if !qa_mask_enabled => {
                 (VISUAL_MAX_MPP, VISUAL_MAX_MGRS_TILES)
             }
             _ => (ANALYTICAL_MAX_MPP, ANALYTICAL_MAX_MGRS_TILES),
@@ -206,10 +219,10 @@ pub(crate) fn plan_catalog_cascade(
 
     let count = visible_mgrs.len();
     match lens {
-        CatalogMosaicLens::Analytical(preset) => {
+        CatalogMosaicLens::Analytical(recipe_id) => {
             if viewport_mpp <= ANALYTICAL_MAX_MPP && count <= ANALYTICAL_MAX_MGRS_TILES {
                 CatalogCascadeDecision::Stream {
-                    kind: CatalogStreamKind::BandMath(preset),
+                    kind: CatalogStreamKind::BandMath(recipe_id.clone()),
                     visible_mgrs,
                 }
             } else {
@@ -222,15 +235,15 @@ pub(crate) fn plan_catalog_cascade(
             }
         }
         CatalogMosaicLens::TrueColor => {
-            if scl_mask_enabled
+            if qa_mask_enabled
                 && viewport_mpp <= ANALYTICAL_MAX_MPP
                 && count <= ANALYTICAL_MAX_MGRS_TILES
             {
                 CatalogCascadeDecision::Stream {
-                    kind: CatalogStreamKind::BandMath(BandMathPreset::TrueColor),
+                    kind: CatalogStreamKind::BandMath("true_color".to_owned()),
                     visible_mgrs,
                 }
-            } else if !scl_mask_enabled
+            } else if !qa_mask_enabled
                 && viewport_mpp <= VISUAL_MAX_MPP
                 && count <= VISUAL_MAX_MGRS_TILES
             {
@@ -238,10 +251,7 @@ pub(crate) fn plan_catalog_cascade(
                     kind: CatalogStreamKind::Visual,
                     visible_mgrs,
                 }
-            } else if scl_mask_enabled {
-                // When cloud masking is explicitly enabled on True Color,
-                // wait for the analytical physical-band + SCL cutoff rather
-                // than downloading unmasked `TCI.tif` first.
+            } else if qa_mask_enabled {
                 CatalogCascadeDecision::TooCoarse {
                     viewport_mpp,
                     visible_mgrs_count: count,
@@ -502,7 +512,7 @@ pub(crate) enum CatalogSceneOpenSpec {
     Visual(RemoteCogSourceSpec),
     BandMath {
         bands: Vec<BandMathAssetOpenSpec>,
-        scl: Option<BandMathAssetOpenSpec>,
+        qa: Option<BandMathAssetOpenSpec>,
     },
 }
 
@@ -537,21 +547,66 @@ fn remote_band_open_spec(
             asset_key: Some(asset.key.clone()),
             refresh_policy: None,
         },
-        band_index: 0,
+        band: BandKey::Index(0),
     }
 }
 
+/// Ordered `(role, asset)` pairs plus an optional QA mask asset resolved from a
+/// STAC item against a [`SensorProfile`] and [`ProductRecipe`].
+pub(crate) type ResolvedStacRecipeAssets<'a> =
+    (Vec<(String, &'a StacAsset)>, Option<&'a StacAsset>);
+
+/// Canonical profile-driven STAC item resolver shared by both
+/// `DynamicSceneMosaic` and `stac/views.rs` (eliminating band-alias & recipe
+/// drift while keeping `layers/` free of `crate::stac`).
+///
+/// Returns `(ordered_role_assets, optional_qa_asset)` when every role required
+/// by `recipe` is present on `item`.
+pub(crate) fn resolve_stac_item_recipe_assets<'a>(
+    profile: &SensorProfile,
+    item: &'a StacItem,
+    recipe: &ProductRecipe,
+) -> Option<ResolvedStacRecipeAssets<'a>> {
+    let mut resolved = Vec::with_capacity(recipe.required_roles.len());
+    for role in &recipe.required_roles {
+        let aliases = profile.aliases_for_role(role)?;
+        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+        let asset = item.find_band_asset(&alias_refs)?;
+        resolved.push((role.clone(), asset));
+    }
+    let qa = if recipe.use_qa_mask && !profile.qa_asset_aliases.is_empty() {
+        let qa_refs: Vec<&str> = profile
+            .qa_asset_aliases
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let is_s2_scl = profile
+            .qa_schema
+            .as_ref()
+            .is_some_and(|s| s.id() == "sentinel2_scl");
+        item.find_band_asset(&qa_refs)
+            .or_else(|| is_s2_scl.then(|| item.scl_asset()).flatten())
+    } else {
+        None
+    };
+    Some((resolved, qa))
+}
+
 /// Resolve a hydrated [`StacItem`] into concrete COG open spec(s) for
-/// `stream_kind`.
+/// `stream_kind` using the canonical [`SensorProfile`] + [`ProductRecipe`].
 pub(crate) fn resolve_stac_item_open_plan(
     item: &StacItem,
-    stream_kind: CatalogStreamKind,
+    stream_kind: &CatalogStreamKind,
 ) -> Option<CatalogSceneOpenSpec> {
+    let profile = find_sensor_profile("sentinel-2-l2a")?;
     let item_href = item.self_href.as_deref();
     match stream_kind {
         CatalogStreamKind::Visual => {
             let vis = item.assets.iter().find(|a| {
-                a.key.eq_ignore_ascii_case("visual") || a.key.eq_ignore_ascii_case("tci")
+                profile
+                    .visual_asset_aliases
+                    .iter()
+                    .any(|alias| a.key.eq_ignore_ascii_case(alias))
             })?;
             Some(CatalogSceneOpenSpec::Visual(RemoteCogSourceSpec {
                 url: vis.href.clone(),
@@ -563,77 +618,20 @@ pub(crate) fn resolve_stac_item_open_plan(
                 refresh_policy: None,
             }))
         }
-        CatalogStreamKind::BandMath(preset) => {
-            let red = item.find_band_asset(&["red", "B04", "b04"]);
-            let green = item.find_band_asset(&["green", "B03", "b03"]);
-            let blue = item.find_band_asset(&["blue", "B02", "b02"]);
-            let nir = item.find_band_asset(&["nir", "B08", "b08", "nir08", "B8A", "b8a"]);
-            let swir16 = item.find_band_asset(&["swir16", "B11", "b11"]);
-            let swir22 = item.find_band_asset(&["swir22", "B12", "b12"]);
-            let swir = swir22.or(swir16);
-            let scl = item
-                .scl_asset()
-                .map(|a| remote_band_open_spec("SCL", a, item_href));
-
-            let bands = match preset {
-                BandMathPreset::TrueColor => {
-                    let (r, g, b) = (red?, green?, blue?);
-                    vec![
-                        remote_band_open_spec("Red", r, item_href),
-                        remote_band_open_spec("Green", g, item_href),
-                        remote_band_open_spec("Blue", b, item_href),
-                    ]
-                }
-                BandMathPreset::Ndvi => {
-                    let (n, r) = (nir?, red?);
-                    vec![
-                        remote_band_open_spec("NIR", n, item_href),
-                        remote_band_open_spec("Red", r, item_href),
-                    ]
-                }
-                BandMathPreset::Ndwi => {
-                    let (g, n) = (green?, nir?);
-                    vec![
-                        remote_band_open_spec("Green", g, item_href),
-                        remote_band_open_spec("NIR", n, item_href),
-                    ]
-                }
-                BandMathPreset::Nbr => {
-                    let (n, s) = (nir?, swir?);
-                    vec![
-                        remote_band_open_spec("NIR", n, item_href),
-                        remote_band_open_spec("SWIR", s, item_href),
-                    ]
-                }
-                BandMathPreset::Ndsi => {
-                    let (g, s) = (green?, swir16.or(swir22)?);
-                    vec![
-                        remote_band_open_spec("Green", g, item_href),
-                        remote_band_open_spec("SWIR16", s, item_href),
-                    ]
-                }
-                BandMathPreset::FalseColorNir => {
-                    let (n, r, g) = (nir?, red?, green?);
-                    vec![
-                        remote_band_open_spec("NIR", n, item_href),
-                        remote_band_open_spec("Red", r, item_href),
-                        remote_band_open_spec("Green", g, item_href),
-                    ]
-                }
-                BandMathPreset::Swir => {
-                    let (s22, s16, r) = (swir22.or(swir16)?, swir16.or(swir22)?, red?);
-                    vec![
-                        remote_band_open_spec("SWIR22", s22, item_href),
-                        remote_band_open_spec("SWIR16", s16, item_href),
-                        remote_band_open_spec("Red", r, item_href),
-                    ]
-                }
-                BandMathPreset::CustomNormalizedDiff
-                | BandMathPreset::CustomDifference
-                | BandMathPreset::CustomRatio
-                | BandMathPreset::CustomRgb => return None,
-            };
-            Some(CatalogSceneOpenSpec::BandMath { bands, scl })
+        CatalogStreamKind::BandMath(recipe_id) => {
+            let recipe = find_product_recipe(recipe_id)?;
+            let (role_assets, qa_asset) = resolve_stac_item_recipe_assets(&profile, item, &recipe)?;
+            let bands = role_assets
+                .into_iter()
+                .map(|(role, asset)| {
+                    remote_band_open_spec(&role.to_ascii_uppercase(), asset, item_href)
+                })
+                .collect();
+            let qa = qa_asset.map(|a| {
+                let qa_label = profile.qa_schema.as_ref().map_or("QA", |s| s.name());
+                remote_band_open_spec(qa_label, a, item_href)
+            });
+            Some(CatalogSceneOpenSpec::BandMath { bands, qa })
         }
     }
 }

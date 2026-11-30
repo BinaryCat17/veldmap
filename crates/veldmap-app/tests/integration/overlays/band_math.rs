@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::GpuTileCache;
 use veldmap_app::render::{
-    BandMathFormula, ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent,
-    DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawScratchMask, OverlayMeshKey,
-    WarpPatchSet, compute_band_math_scissor_rect,
+    ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawOverlayContent,
+    DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScratchMask,
+    OverlayMeshKey, WarpPatchSet, compute_band_math_scissor_rect,
 };
+use veldmap_core::expr::BandExpr;
 use veldmap_core::geo::{Camera, Frame, Projection};
 use veldmap_core::tile::{BandKey, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId};
 
@@ -18,8 +19,8 @@ use crate::common::{
 };
 
 use super::{
-    scratch_band, single_patch_layer, upload_overlay_tile, upload_r8u_tile, upload_r32f_tile,
-    utm37_test_frame,
+    scratch_band, single_patch_layer, upload_overlay_tile, upload_r8u_tile, upload_r16u_tile,
+    upload_r32f_tile, utm37_test_frame,
 };
 
 #[test]
@@ -87,8 +88,9 @@ fn band_math_nan_fill_preserves_zero_reflectance_and_scl_masking() {
     });
 
     let scl_mask_bits = (1u32 << 0) | (1u32 << 9); // mask NoData(0) and Cloud High(9)
-    let make_bm = |scl_enabled: bool| DrawBandMathLayer {
-        formula: BandMathFormula::NormalizedDiff,
+    let ndvi_expr = BandExpr::normalized_diff(0, 1).compile().expect("ndvi");
+    let make_bm = |qa_enabled: bool| DrawBandMathLayer {
+        mode: DrawBandMathMode::scalar(ndvi_expr),
         colormap: ColormapId::RdYlGn,
         invert_colormap: false,
         stretch_min: -1.0,
@@ -96,14 +98,17 @@ fn band_math_nan_fill_preserves_zero_reflectance_and_scl_masking() {
         rgb_min: [0.0; 3],
         rgb_max: [1.0; 3],
         rgb_gamma: 1.0,
-        scl_mask_enabled: scl_enabled,
-        scl_mask_bits,
+        qa_mask: DrawQaMaskConfig {
+            enabled: qa_enabled,
+            gpu_mode: 0,
+            mask_bits: scl_mask_bits,
+        },
         epochs: vec![DrawBandEpoch {
             bands: vec![
                 scratch_band(&frame, src_nir, 1, 512, 512, 1.0, 0.0, Arc::clone(&tex_nir)),
                 scratch_band(&frame, src_red, 2, 512, 512, 1.0, 0.0, Arc::clone(&tex_red)),
             ],
-            scl: Some(DrawScratchMask {
+            qa: Some(DrawScratchMask {
                 warp: WarpPatchSet {
                     frame: Arc::clone(&frame),
                     image_width: 512,
@@ -267,7 +272,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
 
     // 1. MRT path (all 3 bands share 512x512 frame_10m).
     let bm_mrt = DrawBandMathLayer {
-        formula: BandMathFormula::RgbComposite,
+        mode: DrawBandMathMode::Rgb,
         colormap: ColormapId::Grayscale,
         invert_colormap: false,
         stretch_min: 0.0,
@@ -275,8 +280,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
         rgb_min: [0.0, 0.0, 0.0],
         rgb_max: [1.0, 1.0, 1.0],
         rgb_gamma: 1.0,
-        scl_mask_enabled: false,
-        scl_mask_bits: 0,
+        qa_mask: DrawQaMaskConfig::default(),
         epochs: vec![DrawBandEpoch {
             bands: vec![
                 scratch_band(
@@ -310,7 +314,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
                     Arc::clone(&tex_b),
                 ),
             ],
-            scl: None,
+            qa: None,
         }],
     };
     assert!(
@@ -376,7 +380,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
                     Arc::clone(&tex_b),
                 ),
             ],
-            scl: None,
+            qa: None,
         }],
         ..bm_mrt.clone()
     };
@@ -508,7 +512,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
         .expect("quad frame with identical 4 corners"),
     );
     let bm_diff_proj = DrawBandMathLayer {
-        formula: BandMathFormula::Difference,
+        mode: DrawBandMathMode::scalar(BandExpr::difference(0, 1).compile().expect("diff")),
         colormap: ColormapId::RdBu,
         invert_colormap: false,
         stretch_min: -1.0,
@@ -516,8 +520,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
         rgb_min: [0.0; 3],
         rgb_max: [1.0; 3],
         rgb_gamma: 1.0,
-        scl_mask_enabled: false,
-        scl_mask_bits: 0,
+        qa_mask: DrawQaMaskConfig::default(),
         epochs: vec![DrawBandEpoch {
             bands: vec![
                 scratch_band(
@@ -541,7 +544,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
                     Arc::clone(&tex_g),
                 ),
             ],
-            scl: None,
+            qa: None,
         }],
     };
     assert!(
@@ -569,7 +572,7 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
         content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
             epochs: vec![DrawBandEpoch {
                 bands: Vec::new(),
-                scl: None,
+                qa: None,
             }],
             ..bm_diff_proj
         })),
@@ -585,5 +588,174 @@ fn band_math_mrt_vs_non_mrt_parity_scissor_painter_order_and_lazy_scratch_releas
     assert_eq!(
         pixels_grat_ref, pixels_trailing_empty,
         "trailing empty BandMath layer must preserve post-overlay graticule rendering"
+    );
+}
+
+#[test]
+fn band_expr_3band_evi_and_landsat_u16_qa_pixel_bitfield_masking() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+
+    let (width, height) = (128u32, 128u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(16 * 1024 * 1024);
+
+    let frame = utm37_test_frame();
+    let (clat, clon) = frame.geodetic(0.5, 0.5);
+    let cam = Camera::at(clat, clon, 25_000.0);
+    let config = QuadtreeConfig::default();
+
+    // Solid blue base so masked pixels are unmistakably blue.
+    let src_base = SourceId::new(1980);
+    let (_, tex_base) =
+        upload_overlay_tile(device, queue, &mut gpu_cache, src_base, 16, 16, |_, _| {
+            [0, 0, 255, 255]
+        });
+
+    // 3-band EVI = 2.5 * (b0 - b1) / (b0 + 6.0 * b1 - 7.5 * b2 + 1.0):
+    //   Left half  (x < 16): NIR=0.05, Red=0.25, Blue=0.05 -> EVI = -0.5 / 2.175 = -0.230 (RdYlGn red)
+    //   Right half (x >= 16): NIR=0.60, Red=0.05, Blue=0.02 -> EVI = 1.375 / 1.75 = +0.786 (RdYlGn green)
+    let (src_nir, src_red, src_blue, src_qa) = (
+        SourceId::new(1981),
+        SourceId::new(1982),
+        SourceId::new(1983),
+        SourceId::new(1984),
+    );
+    let (_, tex_nir) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_nir,
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { 0.05 } else { 0.60 },
+    );
+    let (_, tex_red) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_red,
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { 0.25 } else { 0.05 },
+    );
+    let (_, tex_blue) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_blue,
+        BandKey::Index(0),
+        32,
+        32,
+        |x, _| if x < 16 { 0.05 } else { 0.02 },
+    );
+    // 16-bit Landsat QA_PIXEL:
+    //   Top half (y < 16): Clear land = 21824 (0x5540, bit 6 Clear set, no cloud/fill bits)
+    //   Bottom-left  (x < 16, y >= 16): Fill bit = 1 (0x0001, also Landsat GDAL_NODATA = 1!)
+    //   Bottom-right (x >= 16, y >= 16): Cloud + Shadow = 22280 (bit 3 Cloud set!)
+    let (_, tex_qa) = upload_r16u_tile(device, queue, &mut gpu_cache, src_qa, 32, 32, |x, y| {
+        if y < 16 {
+            21824u16
+        } else if x < 16 {
+            1u16
+        } else {
+            22280u16
+        }
+    });
+
+    let evi_expr = BandExpr::parse("2.5 * (b0 - b1) / (b0 + 6.0 * b1 - 7.5 * b2 + 1.0)")
+        .expect("evi parse")
+        .compile()
+        .expect("evi compile");
+    let qa_bits = (1u32 << 0) | (1u32 << 3) | (1u32 << 4); // Fill | Cloud | Cloud Shadow
+
+    let mut snap = build_empty_snapshot(cam, width, height, &config);
+    snap.overlays.push(single_patch_layer(
+        &frame,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base,
+    ));
+    snap.overlays.push(DrawOverlayLayer {
+        layer_id: 9890,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(DrawBandMathLayer {
+            mode: DrawBandMathMode::scalar(evi_expr),
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            stretch_min: -0.5,
+            stretch_max: 1.0,
+            rgb_min: [0.0; 3],
+            rgb_max: [1.0; 3],
+            rgb_gamma: 1.0,
+            qa_mask: DrawQaMaskConfig {
+                enabled: true,
+                gpu_mode: 1, // BitfieldMask
+                mask_bits: qa_bits,
+            },
+            epochs: vec![DrawBandEpoch {
+                bands: vec![
+                    scratch_band(&frame, src_nir, 10, 512, 512, 1.0, 0.0, tex_nir),
+                    scratch_band(&frame, src_red, 11, 512, 512, 1.0, 0.0, tex_red),
+                    scratch_band(&frame, src_blue, 12, 512, 512, 1.0, 0.0, tex_blue),
+                ],
+                qa: Some(DrawScratchMask {
+                    warp: WarpPatchSet {
+                        frame: Arc::clone(&frame),
+                        image_width: 512,
+                        image_height: 512,
+                        segments: MIN_WARP_SEGMENTS,
+                        patches: vec![DrawOverlayPatch {
+                            mesh_key: OverlayMeshKey {
+                                source: src_qa,
+                                relaid: 13,
+                                level: 0,
+                                x: 0,
+                                y: 0,
+                                layout: veldmap_app::render::OverlayVertexLayout::Standard,
+                            },
+                            cell_rect: [0.0, 0.0, 512.0, 512.0],
+                            uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            carrier_level: 0,
+                            texture: tex_qa,
+                        }],
+                    },
+                    // Fill bit `1` is actively masked by `qa_bits`, so `nodata_value` is `None`.
+                    nodata_value: None,
+                }),
+            }],
+        })),
+    });
+
+    let pixels = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap));
+    let tl = pixel_at(&pixels, width, width / 2 - 20, height / 2 - 20);
+    let tr = pixel_at(&pixels, width, width / 2 + 20, height / 2 - 20);
+    let bl = pixel_at(&pixels, width, width / 2 - 20, height / 2 + 20);
+    let br = pixel_at(&pixels, width, width / 2 + 20, height / 2 + 20);
+
+    // Top-left: clear land, negative EVI -> RdYlGn red/orange (R > G, not blue base).
+    assert!(
+        tl[0] > 180 && tl[2] < 120,
+        "expected negative EVI red at TL, got {tl:?}"
+    );
+    // Top-right: clear land, high positive EVI -> RdYlGn green (G > R, not blue base).
+    assert!(
+        tr[1] > 100 && tr[1] > tr[0] && tr[2] < 100,
+        "expected positive EVI green at TR, got {tr:?}"
+    );
+    // Bottom-left: Landsat QA_PIXEL Fill bit (raw == 1) -> masked to blue base!
+    assert!(
+        bl[2] > 230 && bl[0] < 20 && bl[1] < 20,
+        "expected Fill bit masked to blue at BL, got {bl:?}"
+    );
+    // Bottom-right: Landsat QA_PIXEL Cloud bit (raw == 22280) -> masked to blue base!
+    assert!(
+        br[2] > 230 && br[0] < 20 && br[1] < 20,
+        "expected Cloud bit masked to blue at BR, got {br:?}"
     );
 }

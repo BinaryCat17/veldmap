@@ -166,11 +166,11 @@ impl RemoteOpenTracker {
                 )?;
                 Ok(())
             }
-            CatalogSceneOpenSpec::BandMath { bands, scl } => {
+            CatalogSceneOpenSpec::BandMath { bands, qa } => {
                 if bands.is_empty() {
                     return Err("catalog mosaic BandMath scene has no bands".to_owned());
                 }
-                let validated = validate_band_set_inputs(runtime, bands, scl)?;
+                let validated = validate_band_set_inputs(runtime, bands, qa)?;
                 self.spawn_band_set_open(
                     runtime,
                     BandSetOpenSpec {
@@ -180,9 +180,10 @@ impl RemoteOpenTracker {
                         cancel,
                     },
                     move |res| {
-                        send_scene(
-                            res.map(|(bands, scl)| OpenedSceneData::BandMath { bands, scl }),
-                        );
+                        send_scene(super::unpack_band_set_scene_data(
+                            res,
+                            "catalog mosaic scenes",
+                        ));
                     },
                 );
                 Ok(())

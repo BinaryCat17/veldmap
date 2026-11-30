@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate};
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::{Camera, CullFrustum};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{SourceId, StreamKey};
@@ -66,7 +68,8 @@ pub(crate) struct CatalogSceneSlot {
 
 /// Comparison mode on a [`CatalogTemporalMosaic`] driven by
 /// [`SceneClock::comparison`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub(crate) enum CatalogMosaicCompareMode {
     #[default]
     Single,
@@ -85,7 +88,10 @@ pub(crate) struct CatalogMosaicOpenRequest {
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) max_cloud_cover: f32,
-    pub(crate) scl_mask_enabled: bool,
+    pub(crate) qa_mask_enabled: bool,
+    pub(crate) compare: CatalogMosaicCompareMode,
+    pub(crate) style: Option<super::super::band_math::BandMathStyleSpec>,
+    pub(crate) diff_style: Option<TimelineDiffStyle>,
 }
 
 impl Default for CatalogMosaicOpenRequest {
@@ -96,13 +102,16 @@ impl Default for CatalogMosaicOpenRequest {
             visible: true,
             opacity: 1.0,
             max_cloud_cover: DEFAULT_MOSAIC_MAX_CLOUD_COVER,
-            scl_mask_enabled: true,
+            qa_mask_enabled: true,
+            compare: CatalogMosaicCompareMode::Single,
+            style: None,
+            diff_style: None,
         }
     }
 }
 
 /// Mutation commands targeting a [`CatalogTemporalMosaic`] layer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum CatalogMosaicEdit {
     SetLens(CatalogMosaicLens),
     SetMaxCloudCover(f32),
@@ -114,10 +123,10 @@ pub(crate) enum CatalogMosaicEdit {
     RetryFailed,
 }
 
-/// Allocation-free per-frame/per-sync state snapshot for detecting
+/// Lightweight per-frame/per-sync state snapshot for detecting
 /// [`CatalogTemporalMosaic`] summary or active-stream changes without
 /// allocating full [`CatalogMosaicSummary`] DTOs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
     pub(in crate::layers) too_coarse: bool,
     pub(in crate::layers) active_stream_kind: Option<CatalogStreamKind>,
@@ -128,7 +137,7 @@ pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
     pub(in crate::layers) hydrating_items: usize,
     pub(in crate::layers) failed_scenes: usize,
     pub(in crate::layers) active_stream_count: usize,
-    pub(in crate::layers) has_scl: bool,
+    pub(in crate::layers) has_qa: bool,
     pub(in crate::layers) source_pixel_size_m_bits: Option<(u64, u64)>,
     pub(in crate::layers) has_last_error: bool,
 }
@@ -250,10 +259,17 @@ impl CatalogTemporalMosaic {
         req: CatalogMosaicOpenRequest,
         clock: SceneClock,
     ) -> Self {
-        let band_math_style =
-            BandMathStyle::from_preset(req.lens.physical_preset(), req.scl_mask_enabled);
-        let diff_style = default_diff_style();
-        Self {
+        let band_math_style = if let Some(spec) = req.style.as_ref() {
+            BandMathStyle::from_spec(spec, true)
+        } else {
+            BandMathStyle::from_recipe_id(
+                req.lens.physical_recipe_id(),
+                Some(QaMaskSchema::sentinel2_scl()),
+                req.qa_mask_enabled,
+            )
+        };
+        let diff_style = req.diff_style.unwrap_or_else(default_diff_style);
+        let mut mosaic = Self {
             lens: req.lens,
             band_math_style,
             diff_style,
@@ -286,15 +302,23 @@ impl CatalogTemporalMosaic {
             failed_hydrate_ids: HashSet::new(),
             last_error: None,
             observed_tile_bytes: DEFAULT_CATALOG_MOSAIC_TILE_BYTES,
+        };
+        if req.compare != CatalogMosaicCompareMode::Single {
+            let _ = mosaic.apply_edit(CatalogMosaicEdit::SetCompareMode(req.compare));
         }
+        mosaic
     }
 
-    pub(in crate::layers) const fn lens(&self) -> CatalogMosaicLens {
-        self.lens
+    pub(in crate::layers) fn lens(&self) -> &CatalogMosaicLens {
+        &self.lens
     }
 
-    pub(in crate::layers) const fn active_stream_kind(&self) -> Option<CatalogStreamKind> {
-        self.active_stream_kind
+    pub(in crate::layers) fn active_stream_kind(&self) -> Option<&CatalogStreamKind> {
+        self.active_stream_kind.as_ref()
+    }
+
+    pub(in crate::layers) const fn max_cloud_cover(&self) -> f32 {
+        self.max_cloud_cover
     }
 
     pub(in crate::layers) const fn band_math_style(&self) -> &BandMathStyle {
@@ -337,8 +361,8 @@ impl CatalogTemporalMosaic {
 
     fn refresh_cascade_for_last_viewport(&mut self) {
         let decision = plan_catalog_cascade(
-            self.lens,
-            self.band_math_style.scl_mask_enabled(),
+            &self.lens,
+            self.band_math_style.qa_mask_enabled(),
             self.last_viewport_mpp,
             self.visible_mgrs.clone(),
         );
@@ -377,7 +401,7 @@ impl CatalogTemporalMosaic {
     }
 
     /// Apply a user edit to this live catalog mosaic. Returns `(changed,
-    /// disabled_scl_streams)`.
+    /// disabled_qa_streams)`.
     pub(in crate::layers) fn apply_edit(
         &mut self,
         edit: CatalogMosaicEdit,
@@ -387,10 +411,13 @@ impl CatalogTemporalMosaic {
                 if self.lens == lens {
                     return (false, Vec::new());
                 }
+                let qa_enabled = self.band_math_style.qa_mask_enabled();
+                self.band_math_style = BandMathStyle::from_recipe_id(
+                    lens.physical_recipe_id(),
+                    Some(QaMaskSchema::sentinel2_scl()),
+                    qa_enabled,
+                );
                 self.lens = lens;
-                let scl_enabled = self.band_math_style.scl_mask_enabled();
-                self.band_math_style =
-                    BandMathStyle::from_preset(lens.physical_preset(), scl_enabled);
                 self.diff_style = default_diff_style();
                 // Reset incompatible compare modes back to Single so app-level
                 // `SwipeState` never desyncs with the layer's active compare mode.
@@ -468,17 +495,17 @@ impl CatalogTemporalMosaic {
                 (true, Vec::new())
             }
             CatalogMosaicEdit::BandMath(bm_edit) => {
-                let was_scl = self.band_math_style.scl_mask_enabled();
+                let was_qa = self.band_math_style.qa_mask_enabled();
                 let changed = self.band_math_style.apply_edit(bm_edit);
                 let mut disabled = Vec::new();
-                if was_scl && !self.band_math_style.scl_mask_enabled() {
+                if was_qa && !self.band_math_style.qa_mask_enabled() {
                     for (_, slot) in self.slots.ready_iter_mut() {
-                        if let Some(sk) = slot.content.disable_scl_wanted() {
+                        if let Some(sk) = slot.content.disable_qa_wanted() {
                             disabled.push(sk);
                         }
                     }
                 }
-                if was_scl != self.band_math_style.scl_mask_enabled() {
+                if was_qa != self.band_math_style.qa_mask_enabled() {
                     self.debouncer.bypass_debounce();
                     self.refresh_cascade_for_last_viewport();
                 }
@@ -523,16 +550,16 @@ impl CatalogTemporalMosaic {
     }
 
     pub(in crate::layers) fn supports_scalar_diff(&self) -> bool {
-        match self.lens {
+        match &self.lens {
             CatalogMosaicLens::TrueColor => false,
-            CatalogMosaicLens::Analytical(preset) => preset.formula().is_scalar(),
+            CatalogMosaicLens::Analytical(_) => self.band_math_style.is_diffable(),
         }
     }
 
     pub(in crate::layers) fn supports_cross_fade(&self) -> bool {
-        match self.lens {
+        match &self.lens {
             CatalogMosaicLens::TrueColor => true,
-            CatalogMosaicLens::Analytical(preset) => !preset.formula().is_scalar(),
+            CatalogMosaicLens::Analytical(_) => !self.band_math_style.is_scalar(),
         }
     }
 
@@ -551,8 +578,8 @@ impl CatalogTemporalMosaic {
         let visible_mgrs =
             visible_mgrs_tiles_for_camera(camera, frustum, viewport_mpp, width_px, height_px);
         let decision = plan_catalog_cascade(
-            self.lens,
-            self.band_math_style.scl_mask_enabled(),
+            &self.lens,
+            self.band_math_style.qa_mask_enabled(),
             viewport_mpp,
             visible_mgrs,
         );
@@ -571,7 +598,7 @@ impl CatalogTemporalMosaic {
             }
             CatalogCascadeDecision::Stream { kind, visible_mgrs } => {
                 self.visible_mgrs = visible_mgrs.clone();
-                self.active_stream_kind = Some(*kind);
+                self.active_stream_kind = Some(kind.clone());
                 self.recompute_planned_scenes();
                 self.debouncer.observe_and_check_settled(
                     clat,
@@ -591,7 +618,7 @@ impl CatalogTemporalMosaic {
             self.slots.touch(&p.key);
         }
 
-        let scl_enabled = self.band_math_style.scl_mask_enabled();
+        let qa_enabled = self.band_math_style.qa_mask_enabled();
         let planned_b = &self.planned_epoch_b;
         let planned_a = &self.planned_epoch_a;
         let is_planned = |key: &CatalogSceneSlotKey| {
@@ -603,7 +630,7 @@ impl CatalogTemporalMosaic {
             } else {
                 if self.was_visible.remove(key) {
                     slot.content
-                        .push_active_stream_keys(scl_enabled, &mut self.deactivated_streams);
+                        .push_active_stream_keys(qa_enabled, &mut self.deactivated_streams);
                 }
                 slot.content.clear_wanted();
             }
@@ -689,7 +716,7 @@ impl CatalogTemporalMosaic {
     fn recompute_planned_scenes(&mut self) {
         self.planned_epoch_a.clear();
         self.planned_epoch_b.clear();
-        let Some(stream_kind) = self.active_stream_kind else {
+        let Some(stream_kind) = self.active_stream_kind.clone() else {
             return;
         };
         if self.visible_mgrs.is_empty() {
@@ -723,7 +750,7 @@ impl CatalogTemporalMosaic {
                     planned.push(PlannedCatalogScene {
                         key: CatalogSceneSlotKey {
                             item_id: tick.id,
-                            stream_kind,
+                            stream_kind: stream_kind.clone(),
                         },
                         provenance,
                     });
@@ -790,7 +817,7 @@ impl CatalogTemporalMosaic {
         self.slots.cancel_loading_except(&active_keys);
         self.slots.clear_failed_except(&active_keys);
 
-        let Some(stream_kind) = self.active_stream_kind else {
+        let Some(stream_kind) = self.active_stream_kind.clone() else {
             self.cancel_all_hydrates();
             return work;
         };
@@ -877,7 +904,7 @@ impl CatalogTemporalMosaic {
             let Some(item) = self.hydrated_cache.get(&planned.key.item_id) else {
                 continue;
             };
-            let Some(spec) = resolve_stac_item_open_plan(item, planned.key.stream_kind) else {
+            let Some(spec) = resolve_stac_item_open_plan(item, &planned.key.stream_kind) else {
                 // Item lacks required bands for this lens — mark failed so we
                 // don't spin re-checking it every frame.
                 let open_seq = alloc_seq();
@@ -1115,12 +1142,12 @@ impl CatalogTemporalMosaic {
         visible_mgrs: Vec<String>,
         stream_kind: CatalogStreamKind,
     ) {
-        self.last_viewport_mpp = match stream_kind {
+        self.last_viewport_mpp = match &stream_kind {
             CatalogStreamKind::Visual => super::planner::VISUAL_MAX_MPP - 10.0,
             CatalogStreamKind::BandMath(_) => super::planner::ANALYTICAL_MAX_MPP - 10.0,
         };
         self.visible_mgrs = visible_mgrs.clone();
-        self.active_stream_kind = Some(stream_kind);
+        self.active_stream_kind = Some(stream_kind.clone());
         self.last_decision = CatalogCascadeDecision::Stream {
             kind: stream_kind,
             visible_mgrs,
@@ -1136,14 +1163,14 @@ impl CatalogTemporalMosaic {
         content: SceneContent,
         provenance: SceneProvenance,
     ) {
-        self.active_stream_kind = Some(key.stream_kind);
+        self.active_stream_kind = Some(key.stream_kind.clone());
         if let Some(mgrs) = provenance.mgrs_tile.as_deref()
             && !self.visible_mgrs.iter().any(|t| t == mgrs)
         {
             self.visible_mgrs.push(mgrs.to_owned());
         }
         self.last_decision = CatalogCascadeDecision::Stream {
-            kind: key.stream_kind,
+            kind: key.stream_kind.clone(),
             visible_mgrs: self.visible_mgrs.clone(),
         };
         let planned = PlannedCatalogScene {
@@ -1170,21 +1197,21 @@ impl CatalogTemporalMosaic {
     }
 
     pub(in crate::layers) fn active_streams(&self) -> Vec<&LayerStream> {
-        let scl_enabled = self.band_math_style.scl_mask_enabled();
+        let qa_enabled = self.band_math_style.qa_mask_enabled();
         let mut out = Vec::new();
         for key in self.unique_planned_keys() {
             if let Some(slot) = self.slots.get_ready(key) {
-                slot.content.push_active_streams(scl_enabled, &mut out);
+                slot.content.push_active_streams(qa_enabled, &mut out);
             }
         }
         out
     }
 
     pub(in crate::layers) fn active_stream_count(&self) -> usize {
-        let scl_enabled = self.band_math_style.scl_mask_enabled();
+        let qa_enabled = self.band_math_style.qa_mask_enabled();
         self.unique_planned_keys()
             .filter_map(|key| self.slots.get_ready(key))
-            .map(|slot| slot.content.active_stream_count(scl_enabled))
+            .map(|slot| slot.content.active_stream_count(qa_enabled))
             .sum()
     }
 
@@ -1221,8 +1248,8 @@ impl CatalogTemporalMosaic {
         if self.is_too_coarse() {
             return 0;
         }
-        let bands = self.active_stream_kind.map_or(1, |k| {
-            k.logical_band_weight(self.band_math_style.scl_mask_enabled())
+        let bands = self.active_stream_kind.as_ref().map_or(1, |k| {
+            k.logical_band_weight(self.band_math_style.qa_mask_enabled())
         });
         ((self.observed_tile_bytes as u64).saturating_mul(bands.max(1) as u64)).max(1024)
     }
@@ -1254,7 +1281,7 @@ impl CatalogTemporalMosaic {
     }
 
     pub(in crate::layers) fn scratch_requirements(&self) -> ScratchDemand {
-        let Some(kind) = self.active_stream_kind else {
+        let Some(kind) = self.active_stream_kind.as_ref() else {
             return ScratchDemand::NONE;
         };
         let ready_b: Vec<&CatalogSceneSlot> = self.ready_epoch_b_iter().map(|(_, s)| s).collect();
@@ -1262,12 +1289,12 @@ impl CatalogTemporalMosaic {
         if ready_b.is_empty() && ready_a.is_empty() {
             return ScratchDemand::NONE;
         }
-        let scl_enabled = self.band_math_style.scl_mask_enabled();
-        let any_scl = |slots: &[&CatalogSceneSlot]| -> bool {
-            scl_enabled
+        let qa_enabled = self.band_math_style.qa_mask_enabled();
+        let any_qa = |slots: &[&CatalogSceneSlot]| -> bool {
+            qa_enabled
                 && slots
                     .iter()
-                    .any(|s| matches!(&s.content, SceneContent::BandSet { scl: Some(_), .. }))
+                    .any(|s| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }))
         };
 
         let single_demand = |slots: &[&CatalogSceneSlot]| -> ScratchDemand {
@@ -1275,16 +1302,18 @@ impl CatalogTemporalMosaic {
                 return ScratchDemand::NONE;
             }
             match kind {
-                CatalogStreamKind::Visual => ScratchDemand {
-                    float_bands: 0,
-                    needs_u8_mask: false,
-                    rgba_targets: usize::from(slots.len() > 1),
-                },
-                CatalogStreamKind::BandMath(preset) => ScratchDemand {
-                    float_bands: preset.formula().required_bands().min(4),
-                    needs_u8_mask: any_scl(slots),
-                    rgba_targets: usize::from(slots.len() > 1),
-                },
+                CatalogStreamKind::Visual => {
+                    if slots.len() > 1 {
+                        ScratchDemand::SINGLE_RGBA
+                    } else {
+                        ScratchDemand::NONE
+                    }
+                }
+                CatalogStreamKind::BandMath(_) => ScratchDemand::band_math(
+                    self.band_math_style.required_bands(),
+                    any_qa(slots),
+                    slots.len() > 1,
+                ),
             }
         };
 
@@ -1298,28 +1327,19 @@ impl CatalogTemporalMosaic {
                 single_demand(&ready_a).merge(single_demand(&ready_b))
             }
             CatalogMosaicCompareMode::ScalarDiff => match kind {
-                CatalogStreamKind::BandMath(preset) if preset.formula().is_scalar() => {
-                    let n = preset.formula().required_bands().clamp(1, 2);
-                    ScratchDemand {
-                        float_bands: (n + 1).min(4),
-                        needs_u8_mask: any_scl(&ready_a) || any_scl(&ready_b),
-                        rgba_targets: usize::from(ready_b.len() > 1),
-                    }
+                CatalogStreamKind::BandMath(_) if self.band_math_style.is_diffable() => {
+                    ScratchDemand::temporal_diff(
+                        self.band_math_style.required_bands(),
+                        any_qa(&ready_a) || any_qa(&ready_b),
+                        ready_b.len() > 1,
+                    )
                 }
                 _ => single_demand(&ready_b),
             },
             CatalogMosaicCompareMode::CrossFade { .. } => match kind {
-                CatalogStreamKind::Visual => ScratchDemand {
-                    float_bands: 0,
-                    needs_u8_mask: false,
-                    rgba_targets: 2,
-                },
-                CatalogStreamKind::BandMath(preset) if !preset.formula().is_scalar() => {
-                    ScratchDemand {
-                        float_bands: 3,
-                        needs_u8_mask: any_scl(&ready_a) || any_scl(&ready_b),
-                        rgba_targets: if ready_b.len() > 1 { 2 } else { 1 },
-                    }
+                CatalogStreamKind::Visual => ScratchDemand::DUAL_RGBA,
+                CatalogStreamKind::BandMath(_) if !self.band_math_style.is_scalar() => {
+                    ScratchDemand::band_math_rgb_cross_fade(any_qa(&ready_a) || any_qa(&ready_b))
                 }
                 _ => single_demand(&ready_b),
             },
@@ -1340,12 +1360,12 @@ impl CatalogTemporalMosaic {
             } => (true, *visible_mgrs_count),
             CatalogCascadeDecision::Stream { visible_mgrs, .. } => (false, visible_mgrs.len()),
         };
-        let has_scl = self
+        let has_qa = self
             .ready_epoch_b_iter()
-            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { scl: Some(_), .. }));
+            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
         CatalogMosaicFrameSnapshot {
             too_coarse,
-            active_stream_kind: self.active_stream_kind,
+            active_stream_kind: self.active_stream_kind.clone(),
             visible_mgrs_count,
             visible_open_scenes: self.visible_open_scenes(),
             loading_scenes: self.slots.in_flight_count(),
@@ -1353,7 +1373,7 @@ impl CatalogTemporalMosaic {
             hydrating_items: self.in_flight_hydrate_ids.len(),
             failed_scenes: self.slots.failed_count(),
             active_stream_count: self.active_stream_count(),
-            has_scl,
+            has_qa,
             source_pixel_size_m_bits: self
                 .source_pixel_size_m()
                 .map(|(x, y)| (x.to_bits(), y.to_bits())),
@@ -1387,13 +1407,13 @@ impl CatalogTemporalMosaic {
         let loading_scenes = self.slots.in_flight_count();
         let failed_scenes = self.slots.failed_count();
         let (date_a, date_b) = self.target_dates();
-        let has_scl = self
+        let has_qa = self
             .ready_epoch_b_iter()
-            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { scl: Some(_), .. }));
-        let band_math = build_band_math_summary(&self.band_math_style, 0, 0, None, has_scl);
+            .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
+        let band_math = build_band_math_summary(&self.band_math_style, 0, 0, None, has_qa, None);
         CatalogMosaicSummary {
-            lens: self.lens,
-            active_stream_kind: self.active_stream_kind,
+            lens: self.lens.clone(),
+            active_stream_kind: self.active_stream_kind.clone(),
             too_coarse,
             required_mpp,
             visible_mgrs_count,
