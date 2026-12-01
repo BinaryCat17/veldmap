@@ -15,6 +15,7 @@ use super::band_math::{BandMathOperand, BandMathStyleSpec};
 use super::crs_override::CrsOverride;
 use super::dem_mosaic::{DemMosaicPersistEntry, DemMosaicPreset};
 use super::layer::{LayerKind, OverlayLayer};
+use super::local_lens::LocalLensSpec;
 use super::mosaic::{CatalogMosaicCompareMode, CatalogMosaicLens, DynamicSceneMosaic};
 use super::style::LayerStyleSpec;
 use super::timeline::{TimelineCompareMode, TimelineEpochPersistEntry};
@@ -103,6 +104,7 @@ pub(crate) enum OverlayPersistEntry {
         opacity: f32,
         crs_override: Option<CrsOverride>,
         style: Option<LayerStyleSpec>,
+        local_lens: Option<Box<LocalLensSpec>>,
     },
     RemoteCog {
         remote: RemoteAssetPersistInfo,
@@ -144,6 +146,7 @@ impl OverlayLayer {
                     opacity: self.opacity(),
                     crs_override: asset.geo().crs_override().cloned(),
                     style: self.saved_style(),
+                    local_lens: self.saved_local_lens().map(Box::new),
                 },
                 LayerOrigin::Remote { meta, .. } => OverlayPersistEntry::RemoteCog {
                     remote: meta.to_persist_info(),

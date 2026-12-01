@@ -58,7 +58,7 @@ pub(super) enum FileDialogEvent {
     ProjectLoaded {
         seq: u64,
         path: PathBuf,
-        result: Result<ProjectFile, String>,
+        result: Result<Box<ProjectFile>, String>,
     },
     PngExportPathPicked(PathBuf),
     GeoTiffExportPathPicked {
@@ -173,6 +173,7 @@ impl Drop for BusyResetGuard {
 
 fn load_project_event(seq: u64, path: PathBuf) -> FileDialogEvent {
     let result = ProjectFile::load_from(&path)
+        .map(Box::new)
         .map_err(|e| format!("failed to load '{}': {e}", path.display()));
     FileDialogEvent::ProjectLoaded { seq, path, result }
 }

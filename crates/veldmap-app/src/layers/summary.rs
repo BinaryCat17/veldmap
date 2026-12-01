@@ -20,6 +20,7 @@ use super::band_math::{
 };
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicSummary};
 use super::layer::{LayerKind, OverlayLayer};
+use super::local_lens::{LocalLensState, LocalLensSummary, build_local_lens_summary};
 use super::mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicSummary, CatalogTemporalMosaic, DynamicSceneMosaic,
 };
@@ -101,6 +102,13 @@ pub(crate) struct SingleRasterSummary {
     /// Embedded GeoTIFF vertical datum/unit label (populated only when
     /// vertical GeoKeys `4096`–`4099` are present on the source).
     pub(crate) vertical_geokey_label: Option<String>,
+    /// Reversible local multispectral lens summary (available recipes, resolved
+    /// band roles, and active lens state if any; surfaced in `6B-1a-2` Sidebar).
+    #[expect(
+        dead_code,
+        reason = "consumed by Slice 6B-1a-2 Lenses & Sources Sidebar"
+    )]
+    pub(crate) local_lens: Box<LocalLensSummary>,
 }
 
 /// Tagged kind-specific UI projection embedded in [`LayerSummary`].
@@ -333,6 +341,7 @@ fn single_raster_summary_fields(
     layer: &OverlayLayer,
     asset: &RasterAsset,
     style: &LayerStyle,
+    local_lens: Option<&LocalLensState>,
     desc: &RasterDescription,
 ) -> LayerKindSummaryFields {
     let geo = asset.geo();
@@ -394,6 +403,10 @@ fn single_raster_summary_fields(
             categorical,
             relief,
             vertical_geokey_label,
+            local_lens: Box::new(match local_lens {
+                Some(lens) => lens.summary(desc),
+                None => build_local_lens_summary(desc, None, &[]),
+            }),
         }),
     }
 }
@@ -559,16 +572,28 @@ fn catalog_mosaic_summary_fields(
     }
 }
 
-fn relief_slope_colorbar(title: String, relief: &ReliefStyle) -> Option<ColorbarInfo> {
-    (relief.mode() == ReliefMode::Slope).then(|| ColorbarInfo {
-        title: format!("{title} · Slope"),
-        units: Some("°".to_owned()),
-        min: 0.0,
-        max: f64::from(relief.slope_max_deg()),
-        log10_db: false,
-        colormap: relief.colormap(),
-        invert_colormap: relief.invert_colormap(),
-    })
+fn relief_colorbar(title: String, relief: &ReliefStyle) -> Option<ColorbarInfo> {
+    match relief.mode() {
+        ReliefMode::Hillshade => None,
+        ReliefMode::Slope => Some(ColorbarInfo {
+            title: format!("{title} · Slope"),
+            units: Some("°".to_owned()),
+            min: 0.0,
+            max: f64::from(relief.slope_max_deg()),
+            log10_db: false,
+            colormap: relief.colormap(),
+            invert_colormap: relief.invert_colormap(),
+        }),
+        ReliefMode::Aspect => Some(ColorbarInfo {
+            title: format!("{title} · Aspect"),
+            units: Some("°".to_owned()),
+            min: 0.0,
+            max: 360.0,
+            log10_db: false,
+            colormap: ColormapId::AspectCyclic,
+            invert_colormap: false,
+        }),
+    }
 }
 
 fn single_colorbar_info(
@@ -580,7 +605,7 @@ fn single_colorbar_info(
         return None;
     }
     if style.is_relief() {
-        return relief_slope_colorbar(title, style.relief());
+        return relief_colorbar(title, style.relief());
     }
     let sci = style.scientific();
     Some(ColorbarInfo {
@@ -619,7 +644,18 @@ impl OverlayLayer {
             return None;
         }
         match self.kind() {
-            LayerKind::SingleRaster { asset, style, .. } => {
+            LayerKind::SingleRaster {
+                asset,
+                style,
+                local_lens,
+            } => {
+                if let Some(lens) = local_lens.as_deref() {
+                    return band_math_colorbar_info(
+                        format!("{} · {}", self.name(), lens.style().recipe_label()),
+                        lens.style(),
+                        lens.style().resolve_output_units(Some(asset)),
+                    );
+                }
                 let spec = asset.meta().spec;
                 let info = asset.source().description().band_info(spec.band);
                 let title = match info.map(format_band_label) {
@@ -679,7 +715,7 @@ impl OverlayLayer {
             },
             LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
                 DynamicSceneMosaic::StaticGrid(dm) => {
-                    relief_slope_colorbar(self.name().to_owned(), dm.style())
+                    relief_colorbar(self.name().to_owned(), dm.style())
                 }
                 DynamicSceneMosaic::CatalogTemporal(cm) => {
                     if cm.is_too_coarse() {
@@ -723,9 +759,13 @@ impl OverlayLayer {
         can_move_down: bool,
     ) -> LayerSummary {
         let kind_fields = match self.kind() {
-            LayerKind::SingleRaster { asset, style } => {
+            LayerKind::SingleRaster {
+                asset,
+                style,
+                local_lens,
+            } => {
                 let desc = asset.source().description();
-                single_raster_summary_fields(self, asset, style, desc)
+                single_raster_summary_fields(self, asset, style, local_lens.as_deref(), desc)
             }
             LayerKind::BandMath(bm) => band_math_summary_fields(self, bm),
             LayerKind::Timeline(tl) => timeline_summary_fields(self, tl),

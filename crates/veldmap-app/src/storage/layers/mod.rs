@@ -89,6 +89,7 @@ impl SavedLayerEntry {
             opacity,
             crs_override: crs_override.map(SavedCrsOverride::from),
             style: style.map(SavedLayerStyle::from),
+            local_lens: None,
         })
     }
 
@@ -100,12 +101,14 @@ impl SavedLayerEntry {
                 opacity,
                 crs_override,
                 style,
+                local_lens,
             } => Self::LocalRaster(SavedLocalRasterEntry::from_persist(
                 path,
                 visible,
                 opacity,
                 crs_override,
                 style,
+                local_lens,
             )),
             OverlayPersistEntry::RemoteCog {
                 remote,
@@ -214,6 +217,16 @@ impl SavedLayerEntry {
                 e.for_each_band_asset_mut(|src| src.visit_local_path_mut(&mut f));
             }
             Self::Timeline(e) => e.visit_local_paths_mut(f),
+        }
+    }
+
+    /// Return `true` if this entry references any remote HTTP/STAC/DEM asset.
+    pub(crate) fn has_remote_source(&self) -> bool {
+        match self {
+            Self::LocalRaster(_) => false,
+            Self::RemoteCog(_) | Self::DemMosaic(_) | Self::CatalogMosaic(_) => true,
+            Self::BandMath(e) => e.has_remote_asset(),
+            Self::Timeline(e) => e.has_remote_asset(),
         }
     }
 

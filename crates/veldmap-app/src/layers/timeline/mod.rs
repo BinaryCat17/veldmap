@@ -61,12 +61,17 @@ pub(crate) struct TimelineDiffStyle {
 }
 
 fn normalize_initial_diff_range(
+    recipe_id: Option<&str>,
     band_math_style: Option<&BandMathStyle>,
     req_min: Option<f64>,
     req_max: Option<f64>,
 ) -> (f64, f64) {
     let (default_min, default_max) = match band_math_style {
-        Some(s) if s.is_scalar() => (-0.5, 0.5),
+        Some(s) if s.is_scalar() => {
+            let rid = recipe_id.or_else(|| s.recipe_id());
+            let d = super::band_math::default_diff_style_for_recipe(rid);
+            (d.stretch_min, d.stretch_max)
+        }
         _ => (-10.0, 10.0),
     };
     let raw_min = req_min.filter(|v| v.is_finite()).unwrap_or(default_min);
@@ -163,11 +168,18 @@ impl TimelineLayerData {
                     .as_deref()
                     .map(|rid| BandMathStyle::from_recipe_id(rid, req.qa_schema.clone(), has_qa))
             });
+        let resolved_recipe_id = req
+            .recipe_id
+            .as_deref()
+            .or_else(|| band_math_style.as_ref().and_then(BandMathStyle::recipe_id));
         let (diff_stretch_min, diff_stretch_max) = normalize_initial_diff_range(
+            resolved_recipe_id,
             band_math_style.as_ref(),
             req.diff_stretch_min,
             req.diff_stretch_max,
         );
+        let default_diff_colormap =
+            super::band_math::default_diff_style_for_recipe(resolved_recipe_id).colormap;
         let compare = normalize_initial_compare_mode(len, band_math_style.as_ref(), req.compare);
         let epochs = req
             .epochs
@@ -196,7 +208,7 @@ impl TimelineLayerData {
                 .max_cloud_cover
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(0.0, 100.0)),
-            diff_colormap: req.diff_colormap.unwrap_or(ColormapId::RdBu),
+            diff_colormap: req.diff_colormap.unwrap_or(default_diff_colormap),
             diff_invert_colormap: req.diff_invert_colormap,
             diff_stretch_min,
             diff_stretch_max,

@@ -141,12 +141,7 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
         outline_only: true,
         ..SavedVectorEntry::default()
     });
-    proj.swipe = Some(SavedSwipeState {
-        active: true,
-        split_t: 0.35,
-        left_layer_index: Some(0),
-        right_layer_index: Some(2),
-    });
+    proj.swipe = Some(SavedSwipeState::between_layers(0.35, Some(0), Some(2)));
 
     proj.save_to(&proj_path).expect("save project");
     let raw = std::fs::read_to_string(&proj_path).expect("read raw project");

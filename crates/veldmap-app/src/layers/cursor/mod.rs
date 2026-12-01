@@ -9,6 +9,11 @@ mod inspect;
 mod resolve;
 mod sample;
 
+#[cfg(test)]
+pub(in crate::layers) use resolve::resolve_all_layer_probes;
+#[cfg(test)]
+pub(in crate::layers) use resolve::resolve_topmost_probe as resolve_topmost_probe_for_test;
+
 use std::sync::{Arc, Mutex};
 
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};

@@ -286,6 +286,7 @@ impl RemoteOpenTracker {
             opacity: clamp_opacity(opacity),
             crs_override: None,
             style,
+            local_lens: None,
         };
         let tx = self.tx.clone();
         let wakeup = Arc::clone(&runtime.wakeup);

@@ -81,6 +81,7 @@ pub(super) fn build_layer_open_spec(
             opacity: e.opacity,
             crs_override: e.crs_override(),
             style: e.style(),
+            local_lens: e.local_lens(),
             restore_id: Some(restore_id),
         },
         SavedLayerEntry::RemoteCog(e) => LayerOpenSpec::RemoteCog(RemoteCogRequest {
@@ -183,6 +184,7 @@ pub(super) fn build_layer_open_spec(
             visible: e.visible,
             opacity: e.opacity,
             relief: Some(e.relief()),
+            terrain_drape: e.terrain_drape,
         }),
         SavedLayerEntry::CatalogMosaic(e) => {
             let style = e.style();

@@ -67,6 +67,7 @@ pub(in crate::layers) struct DemMosaicLayerData {
     base_url: String,
     custom_base_url: Option<String>,
     style: ReliefStyle,
+    terrain_drape: bool,
     slots: AsyncSlotCache<GeocellCoord, SceneContent>,
     was_visible: HashSet<GeocellCoord>,
     negative_ocean_order: VecDeque<GeocellCoord>,
@@ -97,6 +98,7 @@ impl DemMosaicLayerData {
             base_url,
             custom_base_url,
             style,
+            terrain_drape: req.terrain_drape,
             slots: AsyncSlotCache::new(MAX_OPEN_GEOCELLS, MAX_IN_FLIGHT_GEOCELL_OPENS),
             was_visible: HashSet::new(),
             negative_ocean_order: VecDeque::new(),
@@ -122,6 +124,10 @@ impl DemMosaicLayerData {
 
     pub(in crate::layers) const fn style(&self) -> &ReliefStyle {
         &self.style
+    }
+
+    pub(in crate::layers) const fn is_terrain_drape(&self) -> bool {
+        self.terrain_drape
     }
 
     pub(in crate::layers) fn apply_relief_edit(&mut self, edit: ReliefEdit) -> bool {
@@ -492,6 +498,7 @@ impl DemMosaicLayerData {
                 Some(self.preset.vertical_label().to_owned()),
                 gutter_fallback,
             ),
+            terrain_drape: self.terrain_drape,
             open_geocells: self.slots.ready_count(),
             loading_geocells: self.slots.in_flight_count(),
             ocean_geocells_cached: self.negative_ocean_set.len(),
@@ -516,6 +523,7 @@ impl DemMosaicLayerData {
             visible,
             opacity,
             relief: self.style.to_spec(),
+            terrain_drape: self.terrain_drape,
         }
     }
 }

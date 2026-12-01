@@ -128,18 +128,25 @@ impl LayerStack {
             .fold(logical_extra, |acc, (_, w)| acc.saturating_add(w))
     }
 
-    pub(super) fn topmost_visible_source_pixel_size_m(&self) -> Option<(f64, f64)> {
+    /// Iterate layers in effective visual top-to-bottom order (independent
+    /// Terrain Drape layers first, followed by optical/analytical layers in
+    /// reverse painter's order — exact inverse of `DrawSnapshot` render order).
+    pub(super) fn iter_effective_top_to_bottom(&self) -> impl Iterator<Item = &OverlayLayer> {
         self.layers
             .iter()
             .rev()
-            .find(|l| l.is_active())
+            .filter(|l| l.is_terrain_drape())
+            .chain(self.layers.iter().rev().filter(|l| !l.is_terrain_drape()))
+    }
+
+    pub(super) fn topmost_visible_source_pixel_size_m(&self) -> Option<(f64, f64)> {
+        self.iter_effective_top_to_bottom()
+            .find(|l| l.is_active() && !l.is_multiply_hillshade())
             .and_then(OverlayLayer::source_pixel_size_m)
     }
 
     pub(super) fn topmost_colorbar_info(&self) -> Option<ColorbarInfo> {
-        self.layers
-            .iter()
-            .rev()
+        self.iter_effective_top_to_bottom()
             .find_map(OverlayLayer::colorbar_info)
     }
 

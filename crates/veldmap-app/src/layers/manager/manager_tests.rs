@@ -86,6 +86,7 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
         opacity: 1.0,
         crs_override: None,
         style: None,
+        local_lens: None,
         restore_id: None,
     })
     .expect("queue open");
@@ -504,6 +505,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         opacity: 1.0,
         crs_override: None,
         style: None,
+        local_lens: None,
         restore_id: None,
     })
     .expect("open rgbnir");
@@ -519,6 +521,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         opacity: 1.0,
         crs_override: None,
         style: None,
+        local_lens: None,
         restore_id: None,
     })
     .expect("open scl");
@@ -1168,6 +1171,7 @@ fn shared_source_nodata_override_commit_hide_and_remove_prune_orphaned_revisions
             opacity: 1.0,
             crs_override: None,
             style: None,
+            local_lens: None,
             fly_to: false,
             restore_id: None,
         })
@@ -1307,6 +1311,7 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
         opacity: 1.0,
         crs_override: None,
         style: None,
+        local_lens: None,
         fly_to: false,
         restore_id: None,
     })
@@ -1679,6 +1684,7 @@ fn layer_summaries_caches_idle_frames_and_invalidates_on_overlay_and_flight_revs
         opacity: 1.0,
         crs_override: None,
         style: None,
+        local_lens: None,
         restore_id: None,
     })
     .expect("queue open");

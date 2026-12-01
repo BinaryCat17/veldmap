@@ -99,6 +99,7 @@ impl ExportHarness {
                 opacity: 1.0,
                 crs_override: None,
                 style: None,
+                local_lens: None,
                 restore_id: None,
             })
             .expect("queue local open");

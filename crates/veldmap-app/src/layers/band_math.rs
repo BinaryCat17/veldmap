@@ -105,6 +105,32 @@ impl BandMathStyleSpec {
     }
 }
 
+/// Resolve the default temporal-difference colormap and stretch range from a
+/// [`ProductRecipe`] ID (honoring `ProductRecipe::diff_range` and
+/// `ProductRecipe::diff_colormap` so e.g. `nbr` uses `(-0.5, 0.8)` and `ndre`
+/// uses `(-0.4, 0.4)` instead of a hardcoded `(-0.5, 0.5)` fallback).
+pub(in crate::layers) fn default_diff_style_for_recipe(
+    recipe_id: Option<&str>,
+) -> super::timeline::TimelineDiffStyle {
+    let recipe = recipe_id.and_then(find_product_recipe);
+    let (stretch_min, stretch_max) = recipe
+        .as_ref()
+        .and_then(ProductRecipe::diff_range)
+        .map(|(lo, hi)| (f64::from(lo), f64::from(hi)))
+        .unwrap_or((-0.5, 0.5));
+    let colormap = recipe
+        .as_ref()
+        .and_then(ProductRecipe::diff_colormap)
+        .map(colormap_id_from_name)
+        .unwrap_or(ColormapId::RdBu);
+    super::timeline::TimelineDiffStyle {
+        colormap,
+        invert_colormap: false,
+        stretch_min,
+        stretch_max,
+    }
+}
+
 /// Live GPU styling, stretch, colormap, [`veldmap_core::expr::BandExpr`], and [`QaMaskSchema`]
 /// configuration for a [`BandMathLayerData`] / `Timeline` / `CatalogTemporalMosaic`
 /// layer.

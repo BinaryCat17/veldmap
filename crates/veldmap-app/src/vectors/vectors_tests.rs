@@ -647,3 +647,59 @@ fn antimeridian_polyline_label_anchor_unwinds_longitude() {
         "antimeridian polyline midpoint must not project to prime meridian"
     );
 }
+
+#[test]
+fn unified_click_feature_ref_selection_highlight_and_builtin_aoi_persistence() {
+    use crate::storage::sites::{BUILTIN_AOI_AGRONOMY, build_builtin_aoi_table};
+
+    let shutdown = CancelToken::new();
+    let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
+    let (name, table) = build_builtin_aoi_table(BUILTIN_AOI_AGRONOMY).expect("agronomy demo AOI");
+    let (layer_id, bounds) = mgr.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: BUILTIN_AOI_AGRONOMY.to_owned(),
+        name,
+        table,
+        visible: true,
+        opacity: 0.9,
+        outline_only: true,
+        style: VectorStyle::default(),
+    });
+    assert!(bounds.is_some());
+    assert!(mgr.is_persisted(layer_id));
+
+    // Persisted entries include the builtin_aoi_id with empty path.
+    let saved: Vec<_> = mgr.saved_entries_iter().collect();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].path.as_os_str().is_empty());
+    assert_eq!(saved[0].builtin_aoi_id, Some(BUILTIN_AOI_AGRONOMY));
+
+    // Clicking inside Field F-101 (42.032..42.040, -93.635..-93.621) yields a
+    // hit carrying FeatureRef { layer_id, row_index: 0 }.
+    let hits = mgr.inspect_at(GeoPoint::new(42.036, -93.628), 50.0);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].feature_ref,
+        FeatureRef {
+            layer_id,
+            row_index: 0,
+        }
+    );
+    assert_eq!(hits[0].feature_id, "F-101");
+
+    // Selecting that FeatureRef produces a DrawVectorId::SelectedFeature highlight.
+    assert!(mgr.select_feature(Some(hits[0].feature_ref)));
+    assert_eq!(mgr.selected_feature(), Some(hits[0].feature_ref));
+    let hl = mgr
+        .selected_feature_draw_layer()
+        .expect("selected highlight draw layer");
+    assert_eq!(hl.id, DrawVectorId::SelectedFeature);
+
+    // Hiding the vector layer automatically clears selected_feature & highlight.
+    assert!(mgr.edit(layer_id, VectorEdit::SetVisible(false)));
+    assert_eq!(mgr.selected_feature(), None);
+    assert!(mgr.selected_feature_draw_layer().is_none());
+
+    shutdown.cancel();
+    mgr.begin_shutdown();
+    mgr.finish_shutdown();
+}

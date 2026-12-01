@@ -915,41 +915,30 @@ impl VeldmapApp {
                 point: clicked_pt,
                 screen_pos,
             } => {
-                if !self.panels.analytics.open {
-                    let ppp = super::clamped_ppp(ctx);
-                    let vp_h_pt = self
-                        .viewport
-                        .viewport_rect()
-                        .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
-                            f64::from(r.height())
-                        })
-                        .max(1.0);
-                    let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
-                    let swipe_filter = self.swipe_cursor_filter_at(ctx, screen_pos);
-                    self.scene
-                        .start_click_inspect(clicked_pt, tol_m, swipe_filter);
-                    return true;
-                }
-                match self.panels.analytics.mode {
-                    AnalyticsMode::PixelSeries => {
-                        let layers = self.scene.overlays().layer_list_entries();
-                        self.panels.analytics.reconcile_layers(&layers);
-                        if let Some(layer_id) = self.panels.analytics.selected_layer {
-                            let metric = self.panels.analytics.metric;
-                            if let Err(err) = self
-                                .scene
-                                .start_pixel_analytics(layer_id, clicked_pt, metric)
-                            {
-                                self.set_status_notice(err);
-                            }
-                            return true;
-                        }
-                        false
-                    }
-                    AnalyticsMode::ZonalAoi => self
+                // Unified non-hijacking click routing: always highlight any hit
+                // vector feature (`FeatureRef`) and open Click-to-Inspect with
+                // pixel + attribute + acquisition-date provenance and an
+                // explicit "Plot 1D Time-Series" button.
+                let ppp = super::clamped_ppp(ctx);
+                let vp_h_pt = self
+                    .viewport
+                    .viewport_rect()
+                    .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
+                        f64::from(r.height())
+                    })
+                    .max(1.0);
+                let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
+                let swipe_filter = self.swipe_cursor_filter_at(ctx, screen_pos);
+                self.scene
+                    .start_click_inspect(clicked_pt, tol_m, swipe_filter);
+                if self.panels.analytics.open
+                    && self.panels.analytics.mode == AnalyticsMode::ZonalAoi
+                {
+                    let _ = self
                         .scene
-                        .mutate_analytics(|a| a.try_select_zonal_polygon_at(clicked_pt)),
+                        .mutate_analytics(|a| a.try_select_zonal_polygon_at(clicked_pt));
                 }
+                true
             }
             ViewportEvent::AoiBox { bbox, finished } => {
                 if finished {

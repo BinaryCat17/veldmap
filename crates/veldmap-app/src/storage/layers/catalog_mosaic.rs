@@ -66,6 +66,40 @@ impl Default for SavedCatalogMosaicEntry {
 }
 
 impl SavedCatalogMosaicEntry {
+    /// Construct a normalized starter entry for a given [`CatalogMosaicLens`]
+    /// using the target [`ProductRecipe`](veldmap_core::domain::ProductRecipe)'s
+    /// declared temporal difference scale and colormap.
+    pub(crate) fn for_lens(
+        title: impl Into<String>,
+        lens: CatalogMosaicLens,
+        max_cloud_cover: f32,
+    ) -> Self {
+        let recipe = veldmap_core::domain::find_product_recipe(lens.physical_recipe_id());
+        let (diff_stretch_min, diff_stretch_max) = recipe
+            .as_ref()
+            .and_then(|r| r.diff_range())
+            .map(|(lo, hi)| (f64::from(lo), f64::from(hi)))
+            .unwrap_or((-0.5, 0.5));
+        let diff_colormap = recipe
+            .as_ref()
+            .and_then(|r| r.diff_colormap())
+            .map(crate::band_math::colormap_id_from_name)
+            .unwrap_or(ColormapId::RdBu);
+        Self {
+            title: title.into(),
+            lens: Some(lens),
+            visible: true,
+            opacity: 1.0,
+            max_cloud_cover: max_cloud_cover.clamp(0.0, 100.0),
+            compare: Some(CatalogMosaicCompareMode::Single),
+            style: None,
+            diff_colormap: Some(diff_colormap),
+            diff_invert_colormap: false,
+            diff_stretch_min,
+            diff_stretch_max,
+        }
+    }
+
     pub(super) fn from_persist(entry: CatalogMosaicPersistEntry) -> Self {
         Self {
             title: entry.title,

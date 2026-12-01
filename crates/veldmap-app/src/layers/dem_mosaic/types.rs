@@ -75,11 +75,15 @@ pub(crate) struct DemMosaicOpenRequest {
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) relief: Option<ReliefStyleSpec>,
+    /// When `true` (default for global COP-DEM overlays), pins this layer
+    /// strictly above optical/analytical Lenses in `DrawSnapshot` assembly and
+    /// excludes it from automatic split-screen swipe selection.
+    pub(crate) terrain_drape: bool,
 }
 
 impl DemMosaicOpenRequest {
     /// 1-click public zero-auth COP-DEM GLO-30 global mosaic request defaulting
-    /// to shadow-calibrated Hillshade Multiply drape over optical imagery.
+    /// to shadow-calibrated Hillshade Multiply Terrain Drape over optical imagery.
     pub(crate) fn cop_dem_glo30() -> Self {
         Self {
             title: None,
@@ -92,6 +96,7 @@ impl DemMosaicOpenRequest {
                 blend_mode: Some(ReliefBlendMode::Multiply),
                 ..ReliefStyleSpec::default()
             }),
+            terrain_drape: true,
         }
     }
 }
@@ -105,6 +110,7 @@ pub(crate) struct DemMosaicPersistEntry {
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) relief: ReliefStyleSpec,
+    pub(crate) terrain_drape: bool,
 }
 
 /// Read-only UI summary projected into `LayerSummaryKind::DemMosaic`.
@@ -112,6 +118,11 @@ pub(crate) struct DemMosaicPersistEntry {
 pub(crate) struct DemMosaicSummary {
     pub(crate) preset: DemMosaicPreset,
     pub(crate) relief: ReliefSummary,
+    #[expect(
+        dead_code,
+        reason = "consumed by Slice 6B-1a-2 Terrain Drape modifier UI"
+    )]
+    pub(crate) terrain_drape: bool,
     pub(crate) open_geocells: usize,
     pub(crate) loading_geocells: usize,
     pub(crate) ocean_geocells_cached: usize,

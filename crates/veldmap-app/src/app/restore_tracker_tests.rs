@@ -164,12 +164,7 @@ fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order
     let e2 = SavedLayerEntry::new(PathBuf::from("/data/l2.tif"), true, 1.0, None);
 
     tracker.begin_session_restore(
-        Some(SavedSwipeState {
-            active: true,
-            split_t: 0.4,
-            left_layer_index: Some(0),
-            right_layer_index: Some(2),
-        }),
+        Some(SavedSwipeState::between_layers(0.4, Some(0), Some(2))),
         AuthTrust::LocalSession,
     );
     let r0 = tracker.alloc_restore_id();
@@ -207,28 +202,24 @@ fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order
     assert_eq!(assembled, vec![e0.clone(), e1.clone(), e2.clone()]);
     assert_eq!(
         swipe,
-        Some(SavedSwipeState {
-            active: true,
-            split_t: 0.4,
-            left_layer_index: Some(0),
-            right_layer_index: Some(2),
-        })
+        Some(SavedSwipeState::between_layers(0.4, Some(0), Some(2)))
     );
 
     // If the user actively swipes live layers (lid1 vs lid2) while slot 0 is
     // still unavailable, assembled indices must be (1, 2) rather than (0, 1).
     let (_, live_swipe) = tracker.assemble_layers_and_swipe(
         vec![(lid1, e1.clone()), (lid2, e2.clone())],
-        Some((0.6, Some(lid1), Some(lid2))),
+        Some((
+            0.6,
+            AppSwipeTarget::BetweenLayers {
+                left_layer: Some(lid1),
+                right_layer: Some(lid2),
+            },
+        )),
     );
     assert_eq!(
         live_swipe,
-        Some(SavedSwipeState {
-            active: true,
-            split_t: 0.6,
-            left_layer_index: Some(1),
-            right_layer_index: Some(2),
-        })
+        Some(SavedSwipeState::between_layers(0.6, Some(1), Some(2)))
     );
 
     // Retrying slot 0 preserves its original slot index 0 and resolves pending_swipe.
@@ -246,6 +237,79 @@ fn session_restore_tracker_preserves_order_and_swipe_indices_across_out_of_order
     assert_eq!(slot0, Some(0));
     assert_eq!(
         tracker.try_resolve_pending_swipe(),
-        Some((0.4, Some(lid0), Some(lid2)))
+        Some((
+            0.4,
+            AppSwipeTarget::BetweenLayers {
+                left_layer: Some(lid0),
+                right_layer: Some(lid2),
+            }
+        ))
+    );
+}
+
+#[test]
+fn restore_tracker_preserves_and_resolves_intra_layer_epochs_swipe() {
+    let mut tracker = SessionRestoreTracker::default();
+    let e0 = SavedLayerEntry::new(PathBuf::from("/data/base.tif"), true, 1.0, None);
+    let e1 = SavedLayerEntry::new(PathBuf::from("/data/mosaic.tif"), true, 1.0, None);
+
+    tracker.begin_session_restore(
+        Some(SavedSwipeState::intra_layer_epochs(0.35, 1, true)),
+        AuthTrust::LocalSession,
+    );
+    let r0 = tracker.alloc_restore_id();
+    let r1 = tracker.alloc_restore_id();
+    tracker.push_layer(r0, Some(0), e0.clone());
+    tracker.push_layer(r1, Some(1), e1.clone());
+
+    // Slot 0 opens first, slot 1 fails offline -> IntraLayerEpochs swipe stays preserved!
+    let lid0 = LayerId::from_raw_for_test(10);
+    let _ = tracker.on_opened(Some(r0), Some(lid0), RestoredEntryKind::LocalRaster, None);
+    assert!(tracker.on_failed(Some(r1), "offline"));
+    assert!(tracker.try_resolve_pending_swipe().is_none());
+
+    let (assembled, swipe) = tracker.assemble_layers_and_swipe(vec![(lid0, e0.clone())], None);
+    assert_eq!(assembled.len(), 2);
+    assert_eq!(
+        swipe,
+        Some(SavedSwipeState::intra_layer_epochs(0.35, 1, true))
+    );
+
+    // Retry slot 1 -> resolves directly to AppSwipeTarget::IntraLayerEpochs!
+    let (retry_l, _) = tracker.take_unavailable_for_retry();
+    let r1_retry = tracker.alloc_restore_id();
+    tracker.push_layer(r1_retry, retry_l[0].0, retry_l[0].1.clone());
+    let lid1 = LayerId::from_raw_for_test(20);
+    let _ = tracker.on_opened(
+        Some(r1_retry),
+        Some(lid1),
+        RestoredEntryKind::LocalRaster,
+        None,
+    );
+    assert_eq!(
+        tracker.try_resolve_pending_swipe(),
+        Some((
+            0.35,
+            AppSwipeTarget::IntraLayerEpochs {
+                layer_id: lid1,
+                swapped: true,
+            }
+        ))
+    );
+
+    // Live IntraLayerEpochs swipe remaps onto the merged open_layers slot index.
+    let (_, live_remapped) = tracker.assemble_layers_and_swipe(
+        vec![(lid0, e0), (lid1, e1)],
+        Some((
+            0.7,
+            AppSwipeTarget::IntraLayerEpochs {
+                layer_id: lid1,
+                swapped: false,
+            },
+        )),
+    );
+    assert_eq!(
+        live_remapped,
+        Some(SavedSwipeState::intra_layer_epochs(0.7, 1, false))
     );
 }

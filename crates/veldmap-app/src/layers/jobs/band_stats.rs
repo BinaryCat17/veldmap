@@ -568,6 +568,7 @@ mod tests {
                 opacity: 1.0,
                 crs_override: None,
                 style: None,
+                local_lens: None,
             },
             id,
         );

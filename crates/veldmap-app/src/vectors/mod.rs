@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use veldmap_core::geo::{
     Camera, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, FeatureTableBuilder,
-    FootprintBounds, GeoJsonGeometry, PlanarPolygonMeasurement, VectorMesh, VectorMeshTruncation,
+    FootprintBounds, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
+    PlanarPolygonMeasurement, VectorMesh, VectorMeshTruncation,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 
@@ -24,10 +25,9 @@ use crate::{clamp_opacity, display_name_from_path};
 pub(crate) use labels::ProjectedVectorLabel;
 pub(crate) use loader::{VectorFormatKind, is_vector_path};
 pub(crate) use style::{
-    LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorColumnInfo, VectorFillMode, VectorStyle,
+    LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorCategoryRule, VectorColumnInfo,
+    VectorFillMode, VectorLabelStyle, VectorStyle,
 };
-#[cfg(test)]
-pub(crate) use style::{VectorCategoryRule, VectorLabelStyle};
 
 use labels::{
     FeatureLabelAnchor, LabelLayerInput, compute_table_label_anchors, project_and_decollide_labels,
@@ -89,16 +89,38 @@ pub(crate) struct VectorLayerSummary {
     pub(crate) color_rgb: [u8; 3],
 }
 
+/// Stable reference to one feature row inside a loaded vector layer (used by
+/// unified Click-to-Inspect selection and bi-directional Right Context Drawer
+/// row binding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FeatureRef {
+    pub(crate) layer_id: VectorLayerId,
+    pub(crate) row_index: usize,
+}
+
 /// Borrowed persistence view of a loaded vector overlay layer for `v3`
 /// `session.json` / `.veldmap.json` serialization without coupling `vectors`
 /// to `crate::storage::session`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VectorPersistEntry<'a> {
     pub(crate) path: &'a Path,
+    pub(crate) builtin_aoi_id: Option<&'a str>,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) outline_only: bool,
     pub(crate) style: &'a VectorStyle,
+}
+
+/// Parameters for inserting an in-repo built-in synthetic starter AOI layer via
+/// [`VectorManager::add_builtin_aoi`].
+pub(crate) struct BuiltinAoiRequest {
+    pub(crate) builtin_aoi_id: String,
+    pub(crate) name: String,
+    pub(crate) table: FeatureTable,
+    pub(crate) visible: bool,
+    pub(crate) opacity: f32,
+    pub(crate) outline_only: bool,
+    pub(crate) style: VectorStyle,
 }
 
 /// Parameters for queuing a non-blocking local vector file open via
@@ -211,6 +233,7 @@ struct VectorLayer {
     id: VectorLayerId,
     name: String,
     path: PathBuf,
+    builtin_aoi_id: Option<String>,
     format: VectorFormatKind,
     visible: bool,
     opacity: f32,
@@ -353,7 +376,7 @@ impl VectorLayerStack {
         self.layers
             .iter()
             .find(|l| l.id == id)
-            .is_some_and(|l| !l.path.as_os_str().is_empty())
+            .is_some_and(|l| !l.path.as_os_str().is_empty() || l.builtin_aoi_id.is_some())
     }
 
     fn push_loaded(
@@ -379,6 +402,7 @@ impl VectorLayerStack {
             id,
             name,
             path: data.path,
+            builtin_aoi_id: None,
             format: data.format,
             visible,
             opacity: clamp_opacity(opacity),
@@ -545,9 +569,10 @@ impl VectorLayerStack {
     fn saved_entries_iter(&self) -> impl Iterator<Item = VectorPersistEntry<'_>> {
         self.layers
             .iter()
-            .filter(|l| !l.path.as_os_str().is_empty())
+            .filter(|l| !l.path.as_os_str().is_empty() || l.builtin_aoi_id.is_some())
             .map(|l| VectorPersistEntry {
                 path: &l.path,
+                builtin_aoi_id: l.builtin_aoi_id.as_deref(),
                 visible: l.visible,
                 opacity: l.opacity,
                 outline_only: l.outline_only,
@@ -641,6 +666,7 @@ impl VectorLayerStack {
             id,
             name,
             path: PathBuf::new(),
+            builtin_aoi_id: None,
             format: VectorFormatKind::DrawnAoi,
             visible: true,
             opacity: 1.0,
@@ -653,6 +679,72 @@ impl VectorLayerStack {
             default_color_rgb,
             cached_feature_fill_colors: None,
             feature_count: 1,
+            polygon_count,
+            table,
+            label_anchors,
+            mesh,
+        });
+        (id, bounds)
+    }
+
+    /// Insert an in-repo built-in synthetic starter AOI layer backed by a
+    /// [`FeatureTable`] and persisted by its stable `builtin_aoi_id`.
+    fn push_builtin_aoi(
+        &mut self,
+        request: BuiltinAoiRequest,
+    ) -> (VectorLayerId, Option<FootprintBounds>) {
+        let BuiltinAoiRequest {
+            builtin_aoi_id,
+            name,
+            table,
+            visible,
+            opacity,
+            outline_only,
+            mut style,
+        } = request;
+        style.sanitize();
+        let id = VectorLayerId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        let palette_idx = id.0.saturating_sub(1) as usize % VECTOR_PALETTE.len();
+        let (default_fill_color, default_line_color, default_color_rgb) =
+            VECTOR_PALETTE[palette_idx];
+        let feature_count = table.len();
+        let polygon_count = table
+            .geometries()
+            .iter()
+            .flatten()
+            .filter(|g| {
+                matches!(
+                    g,
+                    GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
+                )
+            })
+            .count();
+        let table = Arc::new(table);
+        let cached_feature_fill_colors = evaluate_feature_fill_colors(&table, &style).map(Arc::new);
+        let mesh = Arc::new(VectorMesh::from_feature_table(
+            &table,
+            DEFAULT_VECTOR_MAX_CHORD_DEG,
+        ));
+        let label_anchors = compute_table_label_anchors(&table);
+        let bounds = mesh.bounds;
+        self.layers.push(VectorLayer {
+            id,
+            name,
+            path: PathBuf::new(),
+            builtin_aoi_id: Some(builtin_aoi_id),
+            format: VectorFormatKind::GeoJson,
+            visible,
+            opacity: clamp_opacity(opacity),
+            outline_only,
+            geometry_rev: 1,
+            style_rev: 1,
+            style,
+            default_fill_color,
+            default_line_color,
+            default_color_rgb,
+            cached_feature_fill_colors,
+            feature_count,
             polygon_count,
             table,
             label_anchors,
@@ -694,6 +786,10 @@ impl VectorLayerStack {
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("feature_{row}"));
                 hits.push(InspectedVectorHit {
+                    feature_ref: FeatureRef {
+                        layer_id: layer.id,
+                        row_index: row,
+                    },
                     layer_name: layer.name.clone(),
                     feature_id,
                     feature_name: layer.table.feature_name(row).map(str::to_owned),
@@ -717,6 +813,9 @@ impl VectorLayerStack {
 /// overlays and their dedicated off-UI-thread I/O worker.
 pub(crate) struct VectorManager {
     stack: VectorLayerStack,
+    selected_feature: Option<FeatureRef>,
+    selected_highlight_rev: u64,
+    selected_highlight_layer: Option<DrawVectorLayer>,
     shutdown: CancelToken,
     workspace_cancel: CancelToken,
     workspace_epoch: u64,
@@ -728,6 +827,7 @@ pub(crate) struct VectorManager {
 /// `serde_json` encapsulated inside `veldmap-core`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InspectedVectorHit {
+    pub(crate) feature_ref: FeatureRef,
     pub(crate) layer_name: String,
     pub(crate) feature_id: String,
     pub(crate) feature_name: Option<String>,
@@ -747,6 +847,9 @@ impl VectorManager {
         let workspace_cancel = shutdown.child_token();
         Self {
             stack: VectorLayerStack::default(),
+            selected_feature: None,
+            selected_highlight_rev: 0,
+            selected_highlight_layer: None,
             shutdown: shutdown.clone(),
             workspace_cancel,
             workspace_epoch: 1,
@@ -816,7 +919,8 @@ impl VectorManager {
         self.workspace_cancel.cancel();
         self.workspace_cancel = self.shutdown.child_token();
         self.workspace_epoch = self.workspace_epoch.saturating_add(1);
-        self.stack.clear()
+        let cleared_sel = self.select_feature(None);
+        self.stack.clear() || cleared_sel
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -854,7 +958,9 @@ impl VectorManager {
 
     /// Apply a [`VectorEdit`] to `id`, returning `true` if layer state changed.
     pub(crate) fn edit(&mut self, id: VectorLayerId, edit: VectorEdit) -> bool {
-        match edit {
+        let clear_selection = matches!(edit, VectorEdit::Remove | VectorEdit::SetVisible(false))
+            && self.selected_feature.is_some_and(|sel| sel.layer_id == id);
+        let changed = match edit {
             VectorEdit::SetVisible(visible) => self.stack.set_visible(id, visible),
             VectorEdit::SetOpacity(opacity) => self.stack.set_opacity(id, opacity),
             VectorEdit::SetOutlineOnly(outline_only) => {
@@ -862,7 +968,77 @@ impl VectorManager {
             }
             VectorEdit::SetStyle(style) => self.stack.set_style(id, style),
             VectorEdit::Remove => self.stack.remove(id),
+        };
+        if clear_selection {
+            let _ = self.select_feature(None);
         }
+        changed || clear_selection
+    }
+
+    /// Return the currently selected vector feature (shared between unified
+    /// Click-to-Inspect globe highlighting and Right Context Drawer selection).
+    pub(crate) const fn selected_feature(&self) -> Option<FeatureRef> {
+        self.selected_feature
+    }
+
+    /// Select or clear the highlighted vector feature on the globe, returning
+    /// `true` when selection state changed.
+    pub(crate) fn select_feature(&mut self, feature: Option<FeatureRef>) -> bool {
+        if self.selected_feature == feature {
+            return false;
+        }
+        let Some(target) = feature else {
+            self.selected_feature = None;
+            self.selected_highlight_layer = None;
+            return true;
+        };
+        let Some(table) = self.stack.table(target.layer_id) else {
+            let had = self.selected_feature.take().is_some();
+            self.selected_highlight_layer = None;
+            return had;
+        };
+        let Some(geometry) = table.geometry(target.row_index).cloned() else {
+            let had = self.selected_feature.take().is_some();
+            self.selected_highlight_layer = None;
+            return had;
+        };
+        let collection = GeoJsonFeatureCollection {
+            features: vec![GeoJsonFeature::new(None, geometry)],
+        };
+        let mesh = Arc::new(VectorMesh::from_collection(
+            &collection,
+            DEFAULT_VECTOR_MAX_CHORD_DEG,
+        ));
+        self.selected_highlight_rev = self.selected_highlight_rev.saturating_add(1);
+        self.selected_feature = Some(target);
+        self.selected_highlight_layer = Some(DrawVectorLayer {
+            id: DrawVectorId::SelectedFeature,
+            geometry_rev: self.selected_highlight_rev,
+            style_rev: self.selected_highlight_rev,
+            mesh,
+            feature_fill_colors: None,
+            fill_color: [0.15, 0.78, 0.96, 0.24],
+            line_color: [0.20, 0.88, 1.0, 0.98],
+            stroke_width_px: 3.0,
+            hatch_spacing_px: 0.0,
+            opacity: 1.0,
+        });
+        true
+    }
+
+    /// Return the transient highlight [`DrawVectorLayer`] for the currently
+    /// selected feature, if any.
+    pub(crate) fn selected_feature_draw_layer(&self) -> Option<DrawVectorLayer> {
+        self.selected_highlight_layer.clone()
+    }
+
+    /// Insert an in-repo built-in synthetic starter AOI layer backed by a
+    /// [`FeatureTable`] and persisted by its stable `builtin_aoi_id`.
+    pub(crate) fn add_builtin_aoi(
+        &mut self,
+        request: BuiltinAoiRequest,
+    ) -> (VectorLayerId, Option<FootprintBounds>) {
+        self.stack.push_builtin_aoi(request)
     }
 
     pub(crate) fn draw_layers(&self) -> Vec<DrawVectorLayer> {

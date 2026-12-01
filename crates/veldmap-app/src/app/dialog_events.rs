@@ -49,14 +49,7 @@ impl VeldmapApp {
 
     fn restore_deferred_startup_session(&mut self) {
         if let Some(deferred) = self.deferred_startup_session.take() {
-            self.queue_restored_session(
-                deferred.open_layers,
-                deferred.open_vectors,
-                deferred.xyz_overlays,
-                deferred.swipe,
-                deferred.scene_clock,
-                AuthTrust::LocalSession,
-            );
+            self.queue_restored_session(deferred, AuthTrust::LocalSession);
         }
     }
 
@@ -212,7 +205,7 @@ impl VeldmapApp {
                     match result {
                         Ok(project) => {
                             self.deferred_startup_session = None;
-                            self.apply_loaded_project(project, &path);
+                            self.apply_loaded_project(*project, &path);
                         }
                         Err(err) => {
                             self.report_layer_error(err);

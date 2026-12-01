@@ -16,6 +16,7 @@ use veldmap_raster::{
     RegionChunk, RegionChunkValues,
 };
 
+use super::super::LayerId;
 use super::super::eval::{
     EvalRemoteError, RemoteRetryFailure, frame_pixel_at, gather_3x3_window,
     open_dem_mosaic_geocell_url, refresh_remote_cog_blocking, with_remote_retry,
@@ -34,6 +35,7 @@ use super::{CursorReadout, CursorReadoutValue, CursorSwipeFilter};
 /// One raster layer row inside the Click-to-Inspect popover.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClickInspectLayerEntry {
+    pub(crate) layer_id: LayerId,
     pub(crate) readout: CursorReadout,
 }
 
@@ -598,6 +600,7 @@ impl ClickInspector {
         self.entries = probes
             .iter()
             .map(|p| ClickInspectLayerEntry {
+                layer_id: p.layer_id,
                 readout: p.build_readout(CursorReadoutValue::Pending),
             })
             .collect();

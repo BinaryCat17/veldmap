@@ -215,12 +215,14 @@ impl VeldmapApp {
             use crate::ui::inspect_popover::{
                 InspectPopoverAction, InspectPopoverView, show_inspect_popover,
             };
+            let selected_feature = self.scene.selected_feature();
             if let Some(inspect_action) = show_inspect_popover(
                 ctx,
                 InspectPopoverView {
                     point,
                     layers,
                     vectors,
+                    selected_feature,
                 },
             ) {
                 match inspect_action {
@@ -229,6 +231,19 @@ impl VeldmapApp {
                     }
                     InspectPopoverAction::CopyCoordinates { label, text } => {
                         self.copy_coord_to_clipboard(ctx, label, text);
+                    }
+                    InspectPopoverAction::PlotTimeSeries { layer_id, point } => {
+                        self.panels.analytics.open = true;
+                        self.panels.analytics.mode = crate::analytics::AnalyticsMode::PixelSeries;
+                        self.panels.analytics.selected_layer = Some(layer_id);
+                        let metric = self.panels.analytics.metric;
+                        if let Err(err) = self.scene.start_pixel_analytics(layer_id, point, metric)
+                        {
+                            self.set_status_notice(err);
+                        }
+                    }
+                    InspectPopoverAction::SelectFeature(feature_ref) => {
+                        let _ = self.scene.select_feature(Some(feature_ref));
                     }
                 }
                 needs_repaint = true;

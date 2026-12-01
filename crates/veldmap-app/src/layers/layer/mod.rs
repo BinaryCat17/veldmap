@@ -15,11 +15,13 @@ use veldmap_raster::{PyramidMeta, RasterSource, stream_spec_for_band};
 
 use crate::colormap::CategoricalPaletteId;
 use crate::render::ScratchDemand;
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 use crate::{clamp_opacity, display_name_from_path};
 
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathBand, BandMathLayerData, BandMathOperand, BandMathStyle};
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicOpenRequest, MAX_DEM_MOSAIC_LOAD_MPP};
+use super::local_lens::{LocalLensSpec, LocalLensState};
 use super::mosaic::{
     CatalogMosaicOpenRequest, CatalogTemporalMosaic, DynamicSceneMosaic, VISUAL_MAX_MPP,
 };
@@ -84,6 +86,9 @@ pub(super) enum LayerKind {
     SingleRaster {
         asset: Box<RasterAsset>,
         style: LayerStyle,
+        /// Optional reversible local multispectral lens sharing `asset`'s single
+        /// `Arc<dyn RasterSource>` / `SourceId` / `GeoBinding` / `NodataOverride`.
+        local_lens: Option<Box<LocalLensState>>,
     },
     BandMath(Box<BandMathLayerData>),
     Timeline(Box<TimelineLayerData>),
@@ -200,6 +205,7 @@ impl OverlayLayer {
             relaid,
         } = init;
         let pin_root = matches!(origin, LayerOrigin::Local { .. });
+        let local_lens_spec = options.local_lens;
         let (asset, style) = build_single_raster_parts(SingleRasterPartsInput {
             name: name.clone(),
             origin,
@@ -210,6 +216,19 @@ impl OverlayLayer {
             is_scl,
             relaid,
         });
+        let local_lens = local_lens_spec.and_then(|spec| {
+            match LocalLensState::from_asset(&asset, *spec) {
+                Ok(lens) => Some(Box::new(lens)),
+                Err(err) => {
+                    tracing::warn!(
+                        layer_id = id.0,
+                        error = %err,
+                        "Saved local lens no longer matches raster bands; falling back to raw single-raster view"
+                    );
+                    None
+                }
+            }
+        });
 
         Self {
             id,
@@ -217,6 +236,7 @@ impl OverlayLayer {
             kind: LayerKind::SingleRaster {
                 asset: Box::new(asset),
                 style,
+                local_lens,
             },
             pin_root,
             last_error: None,
@@ -439,6 +459,54 @@ impl OverlayLayer {
         }
     }
 
+    pub(super) fn saved_local_lens(&self) -> Option<LocalLensSpec> {
+        match &self.kind {
+            LayerKind::SingleRaster { local_lens, .. } => {
+                local_lens.as_deref().map(LocalLensState::to_spec)
+            }
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DynamicMosaic(_) => None,
+        }
+    }
+
+    /// Return `true` if this layer acts as an independent Terrain Drape
+    /// modifier (pinned strictly above optical/analytical Lenses in
+    /// `DrawSnapshot` assembly and excluded from auto-swipe selection).
+    pub(super) fn is_terrain_drape(&self) -> bool {
+        match &self.kind {
+            LayerKind::DynamicMosaic(m) => m
+                .as_static_grid()
+                .is_some_and(DemMosaicLayerData::is_terrain_drape),
+            LayerKind::SingleRaster { .. } | LayerKind::BandMath(_) | LayerKind::Timeline(_) => {
+                false
+            }
+        }
+    }
+
+    /// Return `true` if this active layer is currently rendering translucent
+    /// `Hillshade + Multiply` terrain relief drape (so hover probes and source
+    /// GSD fall through to the underlying optical/analytical Lens while
+    /// Click-to-Inspect reports both).
+    pub(super) fn is_multiply_hillshade(&self) -> bool {
+        match &self.kind {
+            LayerKind::DynamicMosaic(m) => m.as_static_grid().is_some_and(|dm| {
+                dm.style().mode() == ReliefMode::Hillshade
+                    && dm.style().blend_mode() == ReliefBlendMode::Multiply
+            }),
+            LayerKind::SingleRaster {
+                asset,
+                style,
+                local_lens,
+            } => {
+                local_lens.is_none()
+                    && style.is_relief()
+                    && asset.meta().spec.format == PixelFormat::R32Float
+                    && style.relief().mode() == ReliefMode::Hillshade
+                    && style.relief().blend_mode() == ReliefBlendMode::Multiply
+            }
+            LayerKind::BandMath(_) | LayerKind::Timeline(_) => false,
+        }
+    }
+
     /// Return the local disk reload target `(path, asset)` for reloadable
     /// single-raster local layers, or `None` for remote / multi-asset layers.
     pub(super) fn reload_target(&self) -> Option<(&Path, &RasterAsset)> {
@@ -543,7 +611,15 @@ impl OverlayLayer {
     /// toggled off).
     pub(super) fn streams(&self) -> ActiveStreams<'_> {
         match &self.kind {
-            LayerKind::SingleRaster { asset, .. } => ActiveStreams::Single(Some(asset.stream())),
+            LayerKind::SingleRaster {
+                asset, local_lens, ..
+            } => match local_lens.as_deref() {
+                Some(lens) => {
+                    let out: Vec<_> = lens.band_assets().iter().map(RasterAsset::stream).collect();
+                    ActiveStreams::Many(out.into_iter())
+                }
+                None => ActiveStreams::Single(Some(asset.stream())),
+            },
             LayerKind::BandMath(bm) => {
                 let mut out = Vec::with_capacity(bm.bands.len() + 1);
                 for b in &bm.bands {
@@ -567,7 +643,9 @@ impl OverlayLayer {
     /// Number of active/prefetched streams yielded by [`Self::streams`].
     pub(super) fn active_stream_count(&self) -> usize {
         match &self.kind {
-            LayerKind::SingleRaster { .. } => 1,
+            LayerKind::SingleRaster { local_lens, .. } => local_lens
+                .as_deref()
+                .map_or(1, |lens| lens.band_assets().len()),
             LayerKind::BandMath(bm) => bm.active_stream_count(),
             LayerKind::Timeline(tl) => tl.active_stream_count(),
             LayerKind::DynamicMosaic(m) => m.active_stream_count(),
@@ -579,7 +657,20 @@ impl OverlayLayer {
     /// used for cancelling orphaned jobs when hiding or removing.
     pub(super) fn all_stream_keys(&self) -> Vec<StreamKey> {
         match &self.kind {
-            LayerKind::SingleRaster { asset, .. } => vec![asset.meta().stream_key()],
+            LayerKind::SingleRaster {
+                asset, local_lens, ..
+            } => {
+                let mut keys = vec![asset.meta().stream_key()];
+                if let Some(lens) = local_lens.as_deref() {
+                    for b in lens.band_assets() {
+                        let k = b.meta().stream_key();
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
+                }
+                keys
+            }
             LayerKind::BandMath(bm) => {
                 let mut keys = Vec::with_capacity(bm.bands.len() + usize::from(bm.qa.is_some()));
                 for b in &bm.bands {
@@ -649,7 +740,10 @@ impl OverlayLayer {
             return ScratchDemand::NONE;
         }
         match &self.kind {
-            LayerKind::SingleRaster { .. } => ScratchDemand::NONE,
+            LayerKind::SingleRaster { local_lens, .. } => match local_lens.as_deref() {
+                Some(lens) => ScratchDemand::band_math(lens.band_assets().len(), false, false),
+                None => ScratchDemand::NONE,
+            },
             LayerKind::BandMath(bm) => bm.scratch_requirements(),
             LayerKind::Timeline(tl) => tl.scratch_requirements(),
             LayerKind::DynamicMosaic(m) => m.scratch_requirements(),
@@ -658,8 +752,15 @@ impl OverlayLayer {
 
     pub(super) fn observe_stream_tile_bytes(&mut self, stream: StreamKey, bytes: usize) {
         match &mut self.kind {
-            LayerKind::SingleRaster { asset, .. } => {
+            LayerKind::SingleRaster {
+                asset, local_lens, ..
+            } => {
                 let _ = asset.observe_stream_tile_bytes(stream, bytes);
+                if let Some(lens) = local_lens.as_deref_mut() {
+                    for b in lens.band_assets_mut() {
+                        let _ = b.observe_stream_tile_bytes(stream, bytes);
+                    }
+                }
             }
             LayerKind::BandMath(bm) => {
                 for a in bm.all_assets_mut() {
@@ -759,8 +860,13 @@ impl OverlayLayer {
 
     pub(super) fn clear_wanted(&mut self) {
         match &mut self.kind {
-            LayerKind::SingleRaster { asset, .. } => {
+            LayerKind::SingleRaster {
+                asset, local_lens, ..
+            } => {
                 asset.clear_wanted();
+                if let Some(lens) = local_lens.as_deref_mut() {
+                    lens.clear_wanted();
+                }
             }
             LayerKind::BandMath(bm) => bm.clear_wanted(),
             LayerKind::Timeline(tl) => tl.clear_all_wanted(),
@@ -803,6 +909,7 @@ impl OverlayLayer {
                 opacity: 1.0,
                 crs_override: None,
                 style: None,
+                local_lens: None,
             },
             is_scl: true,
             relaid: 1,

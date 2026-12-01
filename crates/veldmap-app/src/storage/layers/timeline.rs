@@ -334,9 +334,26 @@ impl SavedTimelineEntry {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0));
         sanitize_diff_stretch(&mut self.diff_stretch_min, &mut self.diff_stretch_max);
-        if self.title.trim().is_empty() {
+        self.title = self.title.trim().to_owned();
+        if self.title.is_empty() {
             self.title = "Timeline".to_owned();
         }
         true
+    }
+
+    pub(crate) fn has_remote_asset(&self) -> bool {
+        self.epochs.iter().any(|epoch| match &epoch.source {
+            SavedTimelineEpochSource::LocalSingle { .. } => false,
+            SavedTimelineEpochSource::RemoteSingle { .. } => true,
+            SavedTimelineEpochSource::BandMath { bands, qa } => {
+                bands.iter().chain(qa.iter()).any(|src| {
+                    matches!(
+                        src,
+                        SavedBandAssetSource::Remote { .. }
+                            | SavedBandAssetSource::DemMosaic { .. }
+                    )
+                })
+            }
+        })
     }
 }

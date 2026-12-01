@@ -31,6 +31,60 @@ impl OverlayManager {
         Ok((id, mutation))
     }
 
+    /// Return the active Terrain Drape modifier layer ID, if one is loaded.
+    pub(crate) fn terrain_drape_layer_id(&self) -> Option<LayerId> {
+        self.stack
+            .layers()
+            .iter()
+            .rev()
+            .find(|layer| layer.is_terrain_drape())
+            .map(OverlayLayer::id)
+    }
+
+    /// Toggle the independent Terrain Drape modifier on or off (reusing an
+    /// existing Terrain Drape `DemMosaic` layer by toggling visibility, or
+    /// lazily opening zero-auth COP-DEM GLO-30 `Hillshade Multiply` when
+    /// enabled for the first time).
+    pub(crate) fn set_terrain_drape_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> (Option<LayerId>, OverlayMutation) {
+        if let Some(id) = self.terrain_drape_layer_id() {
+            let mutation = self.set_visible(id, enabled);
+            return (Some(id), mutation);
+        }
+        if !enabled {
+            return (None, OverlayMutation::default());
+        }
+        let mut req = DemMosaicOpenRequest::cop_dem_glo30();
+        req.opacity = 0.55;
+        match self.open_dem_mosaic(req) {
+            Ok((id, mutation)) => (Some(id), mutation),
+            Err(_) => (None, OverlayMutation::default()),
+        }
+    }
+
+    /// Apply a [`super::ReliefEdit`] to the active Terrain Drape modifier layer
+    /// (creating it on demand if not yet present).
+    pub(crate) fn edit_terrain_drape(
+        &mut self,
+        edit: super::ReliefEdit,
+    ) -> (Option<LayerId>, OverlayMutation) {
+        let id = match self.terrain_drape_layer_id() {
+            Some(existing) => existing,
+            None => match self.set_terrain_drape_enabled(true) {
+                (Some(created), mut open_mut) => {
+                    let edit_mut = self.edit_dem_mosaic_layer(created, DemMosaicEdit::Relief(edit));
+                    open_mut.changed |= edit_mut.changed;
+                    return (Some(created), open_mut);
+                }
+                (None, mut_) => return (None, mut_),
+            },
+        };
+        let mutation = self.edit_dem_mosaic_layer(id, DemMosaicEdit::Relief(edit));
+        (Some(id), mutation)
+    }
+
     pub(super) fn edit_dem_mosaic_layer(
         &mut self,
         id: LayerId,

@@ -413,6 +413,10 @@ impl ReliefStyle {
         self.slope_max_deg
     }
 
+    pub(super) const fn blend_mode(&self) -> ReliefBlendMode {
+        self.blend_mode
+    }
+
     pub(super) const fn colormap(&self) -> ColormapId {
         self.colormap
     }
@@ -692,6 +696,7 @@ impl LayerStyle {
             SingleRasterEdit::CategoricalPalette(palette) => self.set_categorical_palette(palette),
             SingleRasterEdit::SetNodataOverride(nodata) => self.set_nodata_override(nodata),
             SingleRasterEdit::Relief(relief_edit) => self.relief.apply_edit(relief_edit),
+            SingleRasterEdit::LocalLensStyle(_) => false,
         }
     }
 

@@ -12,6 +12,7 @@ use crate::clamp_opacity;
 
 use super::super::CrsOverride;
 use super::super::asset::RasterAsset;
+use super::super::local_lens::{LocalLensSpec, LocalLensState};
 use super::super::manager::{BandMathEdit, DemMosaicEdit, SingleRasterEdit};
 use super::super::mosaic::{CatalogMosaicCompareMode, CatalogMosaicEdit};
 use super::super::scene_content::SceneContent;
@@ -62,7 +63,17 @@ impl OverlayLayer {
             .then_some(spec.band)
         };
         match &self.kind {
-            LayerKind::SingleRaster { asset, style, .. } => check(asset, style),
+            LayerKind::SingleRaster {
+                asset,
+                style,
+                local_lens,
+            } => {
+                if local_lens.is_some() {
+                    None
+                } else {
+                    check(asset, style)
+                }
+            }
             LayerKind::Timeline(tl) => match (tl.active_ready_content(), tl.single_layer_style()) {
                 (Some(SceneContent::Single(asset)), Some(style)) => check(asset, style),
                 _ => None,
@@ -146,20 +157,95 @@ impl OverlayLayer {
     }
 
     /// Switch a single-raster layer's active stream (`Display` / `Scientific` /
-    /// `Relief` / `Categorical` + band index). Returns `true` if the active
-    /// stream or track mode changed.
+    /// `Relief` / `Categorical` + band index), automatically reverting any
+    /// active [`LocalLensState`] back to the single-band view. Returns
+    /// `(changed, deactivated_lens_streams)`.
     pub(in crate::layers) fn set_active_stream(
         &mut self,
         spec: TileStreamSpec,
-    ) -> Result<bool, String> {
-        let LayerKind::SingleRaster { asset, style } = &mut self.kind else {
+    ) -> Result<(bool, Vec<StreamKey>), String> {
+        let LayerKind::SingleRaster {
+            asset,
+            style,
+            local_lens,
+        } = &mut self.kind
+        else {
             return Err(
                 "only single-raster layers support switching single-band streams".to_owned(),
             );
         };
+        let mut deactivated = Vec::new();
+        let lens_cleared = if let Some(mut lens) = local_lens.take() {
+            lens.clear_wanted();
+            for b in lens.band_assets() {
+                let k = b.meta().stream_key();
+                if !deactivated.contains(&k) {
+                    deactivated.push(k);
+                }
+            }
+            true
+        } else {
+            false
+        };
         let stream_changed = asset.set_active_stream(spec)?;
         let track_changed = style.on_stream_switched(spec);
-        Ok(stream_changed || track_changed)
+        Ok((lens_cleared || stream_changed || track_changed, deactivated))
+    }
+
+    /// Activate, switch, or revert (`None`) a reversible multispectral
+    /// [`LocalLensState`] inside `LayerKind::SingleRaster` while sharing the
+    /// single warm `Arc<dyn RasterSource>` / `SourceId` / `CRS Override` /
+    /// `NodataOverride`. Returns `(changed, deactivated_streams)`.
+    pub(in crate::layers) fn set_local_lens(
+        &mut self,
+        spec: Option<LocalLensSpec>,
+    ) -> Result<(bool, Vec<StreamKey>), String> {
+        let LayerKind::SingleRaster {
+            asset, local_lens, ..
+        } = &mut self.kind
+        else {
+            return Err("local multispectral lenses apply only to single-raster layers".to_owned());
+        };
+        let mut deactivated = Vec::new();
+        match spec {
+            None => {
+                let Some(mut prev) = local_lens.take() else {
+                    return Ok((false, Vec::new()));
+                };
+                prev.clear_wanted();
+                for b in prev.band_assets() {
+                    let k = b.meta().stream_key();
+                    if !deactivated.contains(&k) {
+                        deactivated.push(k);
+                    }
+                }
+                Ok((true, deactivated))
+            }
+            Some(lens_spec) => {
+                let next = LocalLensState::from_asset(asset, lens_spec)?;
+                if let Some(mut prev) = local_lens.replace(Box::new(next)) {
+                    prev.clear_wanted();
+                    for b in prev.band_assets() {
+                        let k = b.meta().stream_key();
+                        if !deactivated.contains(&k) {
+                            deactivated.push(k);
+                        }
+                    }
+                } else {
+                    asset.clear_wanted();
+                    deactivated.push(asset.meta().stream_key());
+                }
+                if let Some(active) = local_lens.as_deref() {
+                    let active_keys: Vec<StreamKey> = active
+                        .band_assets()
+                        .iter()
+                        .map(|b| b.meta().stream_key())
+                        .collect();
+                    deactivated.retain(|k| !active_keys.contains(k));
+                }
+                Ok((true, deactivated))
+            }
+        }
     }
 
     pub(in crate::layers) fn set_visible(&mut self, visible: bool) -> bool {
@@ -191,7 +277,11 @@ impl OverlayLayer {
         edit: SingleRasterEdit,
     ) -> (bool, Vec<(SourceId, TileStreamSpec)>) {
         match &mut self.kind {
-            LayerKind::SingleRaster { asset, style } => {
+            LayerKind::SingleRaster {
+                asset,
+                style,
+                local_lens,
+            } => {
                 if let SingleRasterEdit::SetNodataOverride(nodata) = edit {
                     let sanitized = nodata.sanitized();
                     let mut superseded = Vec::new();
@@ -213,10 +303,32 @@ impl OverlayLayer {
                             );
                         }
                     }
+                    if let Some(lens) = local_lens.as_deref_mut() {
+                        match lens.set_nodata_override(sanitized) {
+                            Ok(lens_superseded) => {
+                                if !lens_superseded.is_empty() {
+                                    changed = true;
+                                    superseded.extend(lens_superseded);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    layer_id = self.id.0,
+                                    error = %err,
+                                    "Failed to apply NoData override to local lens bands"
+                                );
+                            }
+                        }
+                    }
                     if changed {
                         style.scientific_mut().reset_stats();
                     }
                     (changed, superseded)
+                } else if let SingleRasterEdit::LocalLensStyle(bm_edit) = edit {
+                    let changed = local_lens
+                        .as_deref_mut()
+                        .is_some_and(|lens| lens.apply_band_math_edit(bm_edit));
+                    (changed, Vec::new())
                 } else {
                     (style.apply_edit(edit), Vec::new())
                 }
@@ -336,8 +448,15 @@ impl OverlayLayer {
         crs_override: Option<CrsOverride>,
         relaid: u64,
     ) {
-        if let LayerKind::SingleRaster { asset, .. } = &mut self.kind {
-            asset.apply_rebound_frame(frame, crs_override, relaid);
+        if let LayerKind::SingleRaster {
+            asset, local_lens, ..
+        } = &mut self.kind
+        {
+            let frame_arc = Arc::new(frame);
+            asset.apply_rebound_frame_arc(Arc::clone(&frame_arc), crs_override.clone(), relaid);
+            if let Some(lens) = local_lens.as_deref_mut() {
+                lens.apply_rebound_frame(&frame_arc, relaid, crs_override);
+            }
             self.last_error = None;
         }
     }

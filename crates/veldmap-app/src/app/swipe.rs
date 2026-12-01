@@ -63,6 +63,7 @@ impl SwipeState {
         self.target
     }
 
+    #[cfg(test)]
     pub(super) const fn left_layer(&self) -> Option<LayerId> {
         match self.target {
             AppSwipeTarget::BetweenLayers { left_layer, .. } => left_layer,
@@ -70,6 +71,7 @@ impl SwipeState {
         }
     }
 
+    #[cfg(test)]
     pub(super) const fn right_layer(&self) -> Option<LayerId> {
         match self.target {
             AppSwipeTarget::BetweenLayers { right_layer, .. } => right_layer,
@@ -156,14 +158,22 @@ impl SwipeState {
             && left_layer.is_none()
             && right_layer.is_none()
         {
-            // Auto-select top two visible layers (or top two layers, or top
-            // layer vs basemap when only one raster is loaded).
+            // Auto-select top two visible non-Terrain-Drape layers (falling back
+            // to non-drape layers, then any layer only if none else exist).
             let mut visible_top: Vec<LayerId> = layers
                 .iter()
                 .rev()
-                .filter(|l| l.visible)
+                .filter(|l| l.visible && !l.is_terrain_drape)
                 .map(|l| l.id)
                 .collect();
+            if visible_top.is_empty() {
+                visible_top = layers
+                    .iter()
+                    .rev()
+                    .filter(|l| !l.is_terrain_drape)
+                    .map(|l| l.id)
+                    .collect();
+            }
             if visible_top.is_empty() {
                 visible_top = layers.iter().rev().map(|l| l.id).collect();
             }
@@ -194,18 +204,29 @@ impl SwipeState {
         self.active = false;
     }
 
+    #[cfg(test)]
     pub(super) fn restore(
         &mut self,
         split_t: f32,
         left_layer: Option<LayerId>,
         right_layer: Option<LayerId>,
     ) {
+        self.restore_target(
+            split_t,
+            AppSwipeTarget::BetweenLayers {
+                left_layer,
+                right_layer,
+            },
+        );
+    }
+
+    /// Restore an active swipe curtain for either [`AppSwipeTarget::BetweenLayers`]
+    /// or [`AppSwipeTarget::IntraLayerEpochs`] (e.g., from `session.json`,
+    /// `.veldmap.json`, or a saved Site).
+    pub(super) fn restore_target(&mut self, split_t: f32, target: AppSwipeTarget) {
         self.active = true;
         self.split_t = clamp_unit_ratio(split_t);
-        self.target = AppSwipeTarget::BetweenLayers {
-            left_layer,
-            right_layer,
-        };
+        self.target = target;
     }
 
     pub(super) fn reset(&mut self) {

@@ -43,6 +43,10 @@ pub(crate) enum SingleRasterEdit {
     /// Decode-time user NoData / black-collar override (commit-only, never
     /// per-frame drag).
     SetNodataOverride(veldmap_core::tile::NodataOverride),
+    /// Stretch/colormap/gamma edit forwarded to an active reversible local
+    /// multispectral lens on this `SingleRaster` layer (wired to UI in `6B-1a-2`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired to UI in Slice 6B-1a-2"))]
+    LocalLensStyle(BandMathEdit),
 }
 
 /// Kind-specific infallible edits for `BandMath` overlay layers.
@@ -376,7 +380,7 @@ impl OverlayManager {
         mutation
     }
 
-    fn set_visible(&mut self, id: LayerId, visible: bool) -> OverlayMutation {
+    pub(super) fn set_visible(&mut self, id: LayerId, visible: bool) -> OverlayMutation {
         let (sources, stream_keys, stream_specs) = {
             let Some(layer) = self.stack.get_mut(id) else {
                 return OverlayMutation::default();
@@ -432,7 +436,7 @@ impl OverlayManager {
         id: LayerId,
         spec: TileStreamSpec,
     ) -> Result<OverlayMutation, String> {
-        let (changed, old_stream, old_spec, source_id) = {
+        let (changed, old_stream, old_spec, source_id, deactivated_lens) = {
             let Some(layer) = self.stack.get_mut(id) else {
                 return Err("layer no longer exists".to_owned());
             };
@@ -444,14 +448,17 @@ impl OverlayManager {
             let prev_stream = asset.meta().stream_key();
             let prev_spec = asset.meta().spec;
             let source_id = asset.source_id();
-            let changed = layer.set_active_stream(spec)?;
-            (changed, prev_stream, prev_spec, source_id)
+            let (changed, deactivated_lens) = layer.set_active_stream(spec)?;
+            (changed, prev_stream, prev_spec, source_id, deactivated_lens)
         };
         if !changed {
             return Ok(OverlayMutation::default());
         }
         self.bump_overlay_rev();
         self.cancel_stream_if_unused(old_stream);
+        for sk in deactivated_lens {
+            self.cancel_stream_if_unused(sk);
+        }
         let mut prune_streams = Vec::new();
         self.prune_unused_stream_spec(source_id, old_spec, &mut prune_streams);
         self.cursor.invalidate_source(source_id);
@@ -463,6 +470,46 @@ impl OverlayManager {
             topology_changed: true,
             purge_sources: Vec::new(),
             prune_streams,
+        })
+    }
+
+    /// Activate, switch, or revert (`None`) a reversible local multispectral
+    /// Lens inside a `SingleRaster` layer without duplicating `Arc<dyn RasterSource>`
+    /// or losing `CRS Override` / `NodataOverride` / Disk Reload support.
+    pub(crate) fn set_local_lens(
+        &mut self,
+        id: LayerId,
+        spec: Option<super::super::LocalLensSpec>,
+    ) -> Result<OverlayMutation, String> {
+        let (changed, deactivated, source_id) = {
+            let Some(layer) = self.stack.get_mut(id) else {
+                return Err("layer no longer exists".to_owned());
+            };
+            let Some(asset) = layer.single_asset() else {
+                return Err(
+                    "local multispectral lenses apply only to single-raster layers".to_owned(),
+                );
+            };
+            let source_id = asset.source_id();
+            let (changed, deactivated) = layer.set_local_lens(spec)?;
+            (changed, deactivated, source_id)
+        };
+        if !changed {
+            return Ok(OverlayMutation::default());
+        }
+        self.bump_overlay_rev();
+        for sk in deactivated {
+            self.cancel_stream_if_unused(sk);
+        }
+        self.cursor.invalidate_source(source_id);
+        self.click_inspect.clear();
+        self.request_band_stats_if_needed(id);
+        self.runtime.request_reschedule();
+        Ok(OverlayMutation {
+            changed: true,
+            topology_changed: true,
+            purge_sources: Vec::new(),
+            prune_streams: Vec::new(),
         })
     }
 }

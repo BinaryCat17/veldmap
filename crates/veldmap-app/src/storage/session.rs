@@ -21,8 +21,9 @@ pub(crate) use super::layers::{
     SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
 };
 use super::layers::{default_one_f32, default_true};
-use super::settings::CUSTOM_MAX_LEVEL_RANGE;
-use super::wire::SceneClockWire;
+use super::settings::{BasemapSelection, CUSTOM_MAX_LEVEL_RANGE};
+use super::sites::{MAX_SAVED_SITES, SavedSite, is_known_builtin_aoi};
+use super::wire::{SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default};
 
 /// Current on-disk schema version for both `session.json` and portable
 /// `.veldmap.json` project files (`v3`: unified [`WorkspaceSnapshot`] with
@@ -129,12 +130,15 @@ impl SavedXyzOverlayEntry {
     }
 }
 
-/// Saved read-only vector layer entry (GeoJSON, GeoPackage, or Shapefile) with
-/// additive `v3` per-feature styling and label configuration.
+/// Saved read-only vector layer entry (GeoJSON, GeoPackage, or Shapefile, or
+/// built-in synthetic starter AOI) with additive `v3` per-feature styling and
+/// label configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedVectorEntry {
     pub(crate) path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) builtin_aoi_id: Option<String>,
     #[serde(default = "default_true")]
     pub(crate) visible: bool,
     #[serde(default = "default_one_f32")]
@@ -149,6 +153,7 @@ impl Default for SavedVectorEntry {
     fn default() -> Self {
         Self {
             path: PathBuf::new(),
+            builtin_aoi_id: None,
             visible: true,
             opacity: 1.0,
             outline_only: false,
@@ -157,18 +162,48 @@ impl Default for SavedVectorEntry {
     }
 }
 
+/// Persisted swipe target mode on [`SavedSwipeState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SavedSwipeMode {
+    #[default]
+    BetweenLayers,
+    IntraLayerEpochs,
+}
+
+impl SavedSwipeMode {
+    const fn is_between_layers(&self) -> bool {
+        matches!(self, Self::BetweenLayers)
+    }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Persisted split-screen swipe curtain configuration referencing raster layers
-/// by index inside `open_layers`.
+/// by index inside `open_layers` (supporting both two-layer comparison and
+/// zero-extra-VRAM intra-layer `Epoch A <-> B` swipe).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedSwipeState {
     pub(crate) active: bool,
     #[serde(default = "default_half_f32")]
     pub(crate) split_t: f32,
+    #[serde(
+        default,
+        skip_serializing_if = "SavedSwipeMode::is_between_layers",
+        deserialize_with = "deserialize_lossy_str_default"
+    )]
+    pub(crate) mode: SavedSwipeMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) left_layer_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) right_layer_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_layer_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) swapped: bool,
 }
 
 impl Default for SavedSwipeState {
@@ -176,22 +211,71 @@ impl Default for SavedSwipeState {
         Self {
             active: false,
             split_t: 0.5,
+            mode: SavedSwipeMode::BetweenLayers,
             left_layer_index: None,
             right_layer_index: None,
+            target_layer_index: None,
+            swapped: false,
         }
     }
 }
 
 impl SavedSwipeState {
+    pub(crate) fn between_layers(
+        split_t: f32,
+        left_layer_index: Option<usize>,
+        right_layer_index: Option<usize>,
+    ) -> Self {
+        Self {
+            active: true,
+            split_t: clamp_unit_ratio(split_t),
+            mode: SavedSwipeMode::BetweenLayers,
+            left_layer_index,
+            right_layer_index,
+            target_layer_index: None,
+            swapped: false,
+        }
+    }
+
+    pub(crate) fn intra_layer_epochs(
+        split_t: f32,
+        target_layer_index: usize,
+        swapped: bool,
+    ) -> Self {
+        Self {
+            active: true,
+            split_t: clamp_unit_ratio(split_t),
+            mode: SavedSwipeMode::IntraLayerEpochs,
+            left_layer_index: None,
+            right_layer_index: None,
+            target_layer_index: Some(target_layer_index),
+            swapped,
+        }
+    }
+
     pub(super) fn normalize(&mut self, layer_count: usize) -> bool {
         self.split_t = clamp_unit_ratio(self.split_t);
-        if self.left_layer_index.is_some_and(|i| i >= layer_count) {
-            self.left_layer_index = None;
+        match self.mode {
+            SavedSwipeMode::BetweenLayers => {
+                self.target_layer_index = None;
+                self.swapped = false;
+                if self.left_layer_index.is_some_and(|i| i >= layer_count) {
+                    self.left_layer_index = None;
+                }
+                if self.right_layer_index.is_some_and(|i| i >= layer_count) {
+                    self.right_layer_index = None;
+                }
+                self.active && layer_count > 0
+            }
+            SavedSwipeMode::IntraLayerEpochs => {
+                self.left_layer_index = None;
+                self.right_layer_index = None;
+                if self.target_layer_index.is_some_and(|i| i >= layer_count) {
+                    self.target_layer_index = None;
+                }
+                self.active && self.target_layer_index.is_some()
+            }
         }
-        if self.right_layer_index.is_some_and(|i| i >= layer_count) {
-            self.right_layer_index = None;
-        }
-        self.active && layer_count > 0
     }
 }
 
@@ -243,11 +327,19 @@ pub(crate) struct CameraBookmark {
     pub(crate) pose: SavedCameraPose,
 }
 
-/// Unified workspace state shared identically by [`AppSession`] and portable
-/// [`super::project::ProjectFile`] (`#[serde(flatten)]`).
+/// Unified workspace state shared identically by [`AppSession`], portable
+/// [`super::project::ProjectFile`] (`#[serde(flatten)]`), and [`SavedSite`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WorkspaceSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) domain_pack_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    pub(crate) basemap: Option<BasemapSelection>,
     pub(crate) open_layers: Vec<SavedLayerEntry>,
     pub(crate) open_vectors: Vec<SavedVectorEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -263,12 +355,27 @@ pub(crate) struct WorkspaceSnapshot {
 impl WorkspaceSnapshot {
     /// Normalize bounds, sanitize all remote URLs, and drop invalid entries.
     pub(crate) fn normalize(&mut self) {
+        self.domain_pack_id = self
+            .domain_pack_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         self.open_layers.retain_mut(SavedLayerEntry::sanitize);
-        self.open_vectors.retain(|v| !v.path.as_os_str().is_empty());
-        for vec_layer in &mut self.open_vectors {
-            vec_layer.opacity = clamp_opacity(vec_layer.opacity);
-            vec_layer.style.sanitize();
-        }
+        self.open_vectors.retain_mut(|v| {
+            v.builtin_aoi_id = v
+                .builtin_aoi_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| is_known_builtin_aoi(id))
+                .map(str::to_owned);
+            let keep = !v.path.as_os_str().is_empty() || v.builtin_aoi_id.is_some();
+            if keep {
+                v.opacity = clamp_opacity(v.opacity);
+                v.style.sanitize();
+            }
+            keep
+        });
         self.xyz_overlays.retain_mut(SavedXyzOverlayEntry::sanitize);
         self.bookmarks
             .retain(|b| !b.name.trim().is_empty() && b.pose.is_valid());
@@ -298,6 +405,10 @@ pub(crate) struct AppSession {
     pub(crate) workspace: WorkspaceSnapshot,
     #[serde(default)]
     pub(crate) recent_files: Vec<PathBuf>,
+    /// User-pinned Sites kept strictly outside [`WorkspaceSnapshot`] so
+    /// exported `.veldmap.json` files never recursively nest Sites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) saved_sites: Vec<SavedSite>,
 }
 
 impl Default for AppSession {
@@ -306,6 +417,7 @@ impl Default for AppSession {
             version: WORKSPACE_SCHEMA_VERSION,
             workspace: WorkspaceSnapshot::default(),
             recent_files: Vec::new(),
+            saved_sites: Vec::new(),
         }
     }
 }
@@ -340,6 +452,44 @@ impl AppSession {
             }
         }
         self.recent_files = deduped;
+
+        let mut sites = Vec::with_capacity(self.saved_sites.len().min(MAX_SAVED_SITES));
+        for mut site in self.saved_sites.drain(..) {
+            if site.normalize()
+                && !sites
+                    .iter()
+                    .any(|existing: &SavedSite| existing.id == site.id)
+            {
+                sites.push(site);
+                if sites.len() >= MAX_SAVED_SITES {
+                    break;
+                }
+            }
+        }
+        self.saved_sites = sites;
+    }
+
+    /// Insert or update a saved Site by ID (moving it to the front, bounded to
+    /// [`MAX_SAVED_SITES`]).
+    pub(crate) fn upsert_site(&mut self, mut site: SavedSite) -> bool {
+        if !site.normalize() {
+            return false;
+        }
+        self.saved_sites.retain(|existing| existing.id != site.id);
+        self.saved_sites.insert(0, site);
+        self.saved_sites.truncate(MAX_SAVED_SITES);
+        true
+    }
+
+    /// Remove a saved Site by ID. Returns `true` if a Site was removed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired to Slice 6B-1a-2 Site switcher UI")
+    )]
+    pub(crate) fn remove_site(&mut self, id: &str) -> bool {
+        let before = self.saved_sites.len();
+        self.saved_sites.retain(|site| site.id != id);
+        self.saved_sites.len() != before
     }
 
     /// Push `path` to the front of `recent_files` (deduplicated, capped).

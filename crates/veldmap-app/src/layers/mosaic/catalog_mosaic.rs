@@ -20,7 +20,7 @@ use crate::colormap::ColormapId;
 use crate::render::ScratchDemand;
 
 use super::super::asset::LayerStream;
-use super::super::band_math::{BandMathStyle, BandMathSummary};
+use super::super::band_math::{BandMathStyle, BandMathSummary, default_diff_style_for_recipe};
 use super::super::manager::BandMathEdit;
 use super::super::remote_opener::OpenSlotError;
 use super::super::scene_content::SceneContent;
@@ -210,13 +210,8 @@ pub(in crate::layers) struct PlannedCatalogScene {
     pub(in crate::layers) provenance: SceneProvenance,
 }
 
-fn default_diff_style() -> TimelineDiffStyle {
-    TimelineDiffStyle {
-        colormap: ColormapId::RdBu,
-        invert_colormap: false,
-        stretch_min: -0.5,
-        stretch_max: 0.5,
-    }
+fn default_diff_style_for_lens(lens: &CatalogMosaicLens) -> TimelineDiffStyle {
+    default_diff_style_for_recipe(Some(lens.physical_recipe_id()))
 }
 
 /// Live multi-MGRS Sentinel-2 L2A mosaic backed by `CatalogProvider` +
@@ -268,7 +263,9 @@ impl CatalogTemporalMosaic {
                 req.qa_mask_enabled,
             )
         };
-        let diff_style = req.diff_style.unwrap_or_else(default_diff_style);
+        let diff_style = req
+            .diff_style
+            .unwrap_or_else(|| default_diff_style_for_lens(&req.lens));
         let mut mosaic = Self {
             lens: req.lens,
             band_math_style,
@@ -418,7 +415,7 @@ impl CatalogTemporalMosaic {
                     qa_enabled,
                 );
                 self.lens = lens;
-                self.diff_style = default_diff_style();
+                self.diff_style = default_diff_style_for_lens(&self.lens);
                 // Reset incompatible compare modes back to Single so app-level
                 // `SwipeState` never desyncs with the layer's active compare mode.
                 let invalid_scalar_diff =

@@ -102,6 +102,7 @@ impl OverlayLayer {
         let old_override = asset.geo().crs_override().cloned();
         let old_epoch = asset.geo().crs_override_epoch();
         let saved_style = self.saved_style();
+        let saved_local_lens = self.saved_local_lens();
         let mut replacement = Self::from_source(
             self.id,
             path,
@@ -112,6 +113,7 @@ impl OverlayLayer {
                 visible: self.visible,
                 opacity: self.opacity,
                 style: saved_style,
+                local_lens: saved_local_lens.map(Box::new),
             },
             relaid,
         );

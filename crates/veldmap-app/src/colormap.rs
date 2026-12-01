@@ -22,6 +22,8 @@ pub enum ColormapId {
     RdYlGn,
     BrBG,
     Terrain,
+    /// Cyclic 0°–360° compass HSV palette matching `overlay_relief.wgsl` Aspect.
+    AspectCyclic,
 }
 
 impl ColormapId {
@@ -48,6 +50,7 @@ impl ColormapId {
             Self::RdYlGn => "RdYlGn (NDVI)",
             Self::BrBG => "BrBG (NDWI)",
             Self::Terrain => "Terrain",
+            Self::AspectCyclic => "Aspect (0°–360°)",
         }
     }
 }
@@ -280,8 +283,39 @@ pub(crate) fn sample_colormap_srgb(colormap: ColormapId, t: f32, invert: bool) -
         ColormapId::RdYlGn => RDYLGN_STOPS,
         ColormapId::BrBG => BRBG_STOPS,
         ColormapId::Terrain => TERRAIN_STOPS,
+        ColormapId::AspectCyclic => return hsv_aspect_srgb(u * 360.0),
     };
     sample_stops_srgb(stops, u)
+}
+
+/// Exact sRGB HSV helper matching `hsv_srgb_to_linear_rgb(aspect_deg, 0.72, 0.88)`
+/// in `overlay_relief.wgsl` for WYSIWYG Aspect colorbars.
+fn hsv_aspect_srgb(h_deg: f32) -> [u8; 4] {
+    let h = h_deg.rem_euclid(360.0);
+    let s = 0.72_f32;
+    let v = 0.88_f32;
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        ((r + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        255,
+    ]
 }
 
 /// Build a 256-entry linear-light RGBA LUT for a scientific [`ColormapId`].

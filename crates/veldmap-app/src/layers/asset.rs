@@ -126,9 +126,9 @@ impl GeoBinding {
         self.cull = OverlayCullTree::new(width, height, max_level);
     }
 
-    pub(super) fn apply_rebound(
+    pub(super) fn apply_rebound_arc(
         &mut self,
-        frame: Frame,
+        frame: Arc<Frame>,
         width: u32,
         height: u32,
         max_level: u8,
@@ -137,7 +137,7 @@ impl GeoBinding {
     ) {
         self.source_pixel_size_m = frame.pixel_size_m(width, height);
         self.footprint = frame.footprint_bounds();
-        self.frame = Arc::new(frame);
+        self.frame = frame;
         self.crs_override = crs_override;
         self.crs_override_epoch = self.crs_override_epoch.saturating_add(1);
         self.relaid = relaid;
@@ -523,15 +523,15 @@ impl RasterAsset {
         Ok(Some((self.source_id(), old_spec)))
     }
 
-    pub(super) fn apply_rebound_frame(
+    pub(super) fn apply_rebound_frame_arc(
         &mut self,
-        frame: Frame,
+        frame: Arc<Frame>,
         crs_override: Option<CrsOverride>,
         relaid: u64,
     ) {
         let desc = self.source.description();
         let max_level = self.meta().max_level();
-        self.geo.apply_rebound(
+        self.geo.apply_rebound_arc(
             frame,
             desc.width,
             desc.height,

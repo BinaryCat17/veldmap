@@ -6,6 +6,7 @@ fn test_layer(raw_id: u64, visible: bool) -> LayerListEntry {
         name: format!("Layer {raw_id}"),
         visible,
         supports_slope_metric: false,
+        is_terrain_drape: false,
     }
 }
 
@@ -186,5 +187,36 @@ fn cursor_filter_selects_intra_layer_epoch_a_and_b_sides_including_swap_and_edge
             layer_id: tl_id,
             side: CursorEpochSide::EpochA,
         })
+    );
+}
+
+#[test]
+fn activate_excludes_terrain_drape_and_restore_target_supports_intra_layer_epochs() {
+    let mut drape = test_layer(99, true);
+    drape.is_terrain_drape = true;
+    let layers = vec![test_layer(1, true), test_layer(2, true), drape];
+
+    let mut swipe = SwipeState::default();
+    swipe.activate(&layers);
+    assert!(swipe.is_active());
+    assert_eq!(swipe.left_layer(), Some(LayerId::from_raw_for_test(2)));
+    assert_eq!(swipe.right_layer(), Some(LayerId::from_raw_for_test(1)));
+
+    let target_id = LayerId::from_raw_for_test(2);
+    swipe.restore_target(
+        0.35,
+        AppSwipeTarget::IntraLayerEpochs {
+            layer_id: target_id,
+            swapped: true,
+        },
+    );
+    assert!(swipe.is_active());
+    assert!((swipe.split_t() - 0.35).abs() < 1e-6);
+    assert_eq!(
+        swipe.target(),
+        AppSwipeTarget::IntraLayerEpochs {
+            layer_id: target_id,
+            swapped: true,
+        }
     );
 }

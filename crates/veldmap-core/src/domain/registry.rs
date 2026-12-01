@@ -99,6 +99,26 @@ impl ProductRecipe {
         }
     }
 
+    /// Return the default scalar temporal difference range `(min, max)` if this
+    /// is a scalar recipe.
+    #[must_use]
+    pub const fn diff_range(&self) -> Option<(f32, f32)> {
+        match &self.kind {
+            RecipeKind::Scalar { diff_range, .. } => Some(*diff_range),
+            RecipeKind::Rgb { .. } => None,
+        }
+    }
+
+    /// Return the default scalar temporal difference colormap name if this is a
+    /// scalar recipe.
+    #[must_use]
+    pub fn diff_colormap(&self) -> Option<&str> {
+        match &self.kind {
+            RecipeKind::Scalar { diff_colormap, .. } => Some(diff_colormap.as_str()),
+            RecipeKind::Rgb { .. } => None,
+        }
+    }
+
     /// Return whether this recipe requires vertical-unit normalization to metres.
     #[must_use]
     pub const fn requires_vertical_metres(&self) -> bool {

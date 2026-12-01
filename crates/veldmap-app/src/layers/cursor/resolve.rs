@@ -188,8 +188,8 @@ pub(super) enum ResolvedProbeTarget<'a> {
     },
 }
 
-pub(super) struct ResolvedProbe<'a> {
-    pub(super) layer_id: LayerId,
+pub(in crate::layers) struct ResolvedProbe<'a> {
+    pub(in crate::layers) layer_id: LayerId,
     pub(super) display_name: String,
     pub(super) is_remote: bool,
     pub(super) target: ProbeTarget,
@@ -305,7 +305,42 @@ fn resolve_layer_probe(
 ) -> Option<ResolvedProbe<'_>> {
     let layer_id = layer.id();
     match layer.kind() {
-        LayerKind::SingleRaster { asset, style } => {
+        LayerKind::SingleRaster {
+            asset,
+            style,
+            local_lens,
+        } => {
+            if let Some(lens) = local_lens.as_deref() {
+                let ref_asset = lens.band_assets().first().unwrap_or(asset);
+                let pixel = asset_pixel_at(ref_asset, lat_deg, lon_deg)?;
+                return Some(ResolvedProbe {
+                    layer_id,
+                    display_name: layer.name().to_owned(),
+                    is_remote: layer.is_remote(),
+                    target: ProbeTarget {
+                        pixel,
+                        lat_deg,
+                        lon_deg,
+                    },
+                    provenance: None,
+                    kind: ResolvedProbeTarget::SceneStack {
+                        scenes: vec![ResolvedScene {
+                            content: ResolvedSceneContent::BandSet {
+                                bands: lens.band_assets(),
+                                qa: None,
+                            },
+                            pixel: Some(pixel),
+                            provenance: None,
+                        }],
+                        band_math_style: Some(lens.style()),
+                        style_rev: lens.style().style_rev(),
+                        is_scl_palette: false,
+                        has_affine_scaling: false,
+                        log10_db: false,
+                        source_pixel_size_m: ref_asset.geo().source_pixel_size_m(),
+                    },
+                });
+            }
             let pixel = asset_pixel_at(asset, lat_deg, lon_deg)?;
             Some(ResolvedProbe {
                 layer_id,
@@ -623,31 +658,48 @@ fn filter_for_layer(
     }
 }
 
-pub(super) fn resolve_topmost_probe(
+pub(in crate::layers) fn resolve_topmost_probe(
     stack: &LayerStack,
     lat_deg: f64,
     lon_deg: f64,
     swipe_filter: Option<CursorSwipeFilter>,
 ) -> Option<ResolvedProbe<'_>> {
-    stack.layers().iter().rev().find_map(|layer| {
-        let forced_side = filter_for_layer(layer, swipe_filter)?;
-        resolve_layer_probe(layer, lat_deg, lon_deg, false, forced_side)
-    })
+    // Primary hover pass lets translucent `Hillshade + Multiply` terrain drape
+    // fall through to the underlying optical/analytical Lens so hovering shows
+    // NDVI/reflectance rather than getting hijacked by the shading modifier.
+    let primary = stack
+        .iter_effective_top_to_bottom()
+        .filter(|layer| !layer.is_multiply_hillshade())
+        .find_map(|layer| {
+            let forced_side = filter_for_layer(layer, swipe_filter)?;
+            resolve_layer_probe(layer, lat_deg, lon_deg, false, forced_side)
+        });
+    if primary.is_some() {
+        return primary;
+    }
+    // Fallback: if no optical/analytical layer covers the cursor, report the
+    // bare `Hillshade + Multiply` terrain readout.
+    stack
+        .iter_effective_top_to_bottom()
+        .filter(|layer| layer.is_multiply_hillshade())
+        .find_map(|layer| {
+            let forced_side = filter_for_layer(layer, swipe_filter)?;
+            resolve_layer_probe(layer, lat_deg, lon_deg, false, forced_side)
+        })
 }
 
 /// Resolve every active raster layer covering `(lat_deg, lon_deg)` in
-/// top-to-bottom painter's order (honoring `swipe_filter` for both
-/// between-layer and intra-layer `Epoch A <-> B` swipe curtains).
-pub(super) fn resolve_all_layer_probes(
+/// effective visual top-to-bottom order (honoring `swipe_filter` for both
+/// between-layer and intra-layer `Epoch A <-> B` swipe curtains, and reporting
+/// both Terrain Drape and underlying optical/analytical Lenses).
+pub(in crate::layers) fn resolve_all_layer_probes(
     stack: &LayerStack,
     lat_deg: f64,
     lon_deg: f64,
     swipe_filter: Option<CursorSwipeFilter>,
 ) -> Vec<ResolvedProbe<'_>> {
     stack
-        .layers()
-        .iter()
-        .rev()
+        .iter_effective_top_to_bottom()
         .filter_map(|layer| {
             let forced_side = filter_for_layer(layer, swipe_filter)?;
             resolve_layer_probe(layer, lat_deg, lon_deg, true, forced_side)

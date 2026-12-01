@@ -377,9 +377,18 @@ fn snapshot_layer_target<K>(
     mappers: LayerTargetMappers<K>,
 ) -> Result<EvalLayerTarget<K>, String> {
     let kind = match layer.kind() {
-        LayerKind::SingleRaster { asset, .. } => {
-            (mappers.single)(ScalarEvalSpec::from_single_asset(asset, None)?)
-        }
+        LayerKind::SingleRaster {
+            asset, local_lens, ..
+        } => match local_lens.as_deref() {
+            Some(lens) => (mappers.single)(ScalarEvalSpec::from_band_set(
+                lens.band_assets(),
+                None,
+                lens.style(),
+                &[],
+                None,
+            )?),
+            None => (mappers.single)(ScalarEvalSpec::from_single_asset(asset, None)?),
+        },
         LayerKind::BandMath(bm) => (mappers.single)(ScalarEvalSpec::from_band_math(bm, &[], None)?),
         LayerKind::Timeline(tl) => (mappers.timeline)(tl)?,
         LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {

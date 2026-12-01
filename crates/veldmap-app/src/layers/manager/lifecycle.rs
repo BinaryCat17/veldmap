@@ -66,6 +66,7 @@ fn clone_loaded_input_band(
                 visible: true,
                 opacity: 1.0,
                 relief: None,
+                terrain_drape: false,
             };
             Ok(BandMathBand::from_dem_mosaic(
                 DemMosaicLayerData::from_request(req),
@@ -274,6 +275,7 @@ impl OverlayManager {
                 opacity: clamp_opacity(request.opacity),
                 crs_override: request.crs_override,
                 style: request.style,
+                local_lens: request.local_lens.map(Box::new),
             },
             restore_id: request.restore_id,
         }) {
@@ -592,6 +594,7 @@ impl OverlayManager {
                         visible: true,
                         opacity: 1.0,
                         relief: None,
+                        terrain_drape: false,
                     };
                     bands.push(BandMathBand::from_dem_mosaic(
                         DemMosaicLayerData::from_request(req),

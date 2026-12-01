@@ -38,9 +38,7 @@ use crate::scene::{OfflinePolicy, SceneRepaintHint, SceneState};
 use crate::stac::AuthTrust;
 use crate::storage::AppStorage;
 use crate::storage::project::is_project_path;
-use crate::storage::session::{
-    SavedCameraPose, SavedLayerEntry, SavedSwipeState, SavedVectorEntry,
-};
+use crate::storage::session::{SavedCameraPose, WorkspaceSnapshot};
 use crate::storage::settings::AppSettings;
 use crate::ui::analytics::AnalyticsPanelState;
 use crate::ui::clock_bar::{self, ClockBarInputs};
@@ -66,15 +64,15 @@ use viewport_input::ViewportInteraction;
 const STATUS_NOTICE_DURATION: Duration = Duration::from_secs(4);
 const PNG_GPU_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
-/// Saved workspace snapshot deferred while a startup CLI `.veldmap.json`
-/// project load is in flight, restored automatically if that project fails to
-/// load.
-struct DeferredStartupSession {
-    open_layers: Vec<SavedLayerEntry>,
-    open_vectors: Vec<SavedVectorEntry>,
-    xyz_overlays: Vec<crate::storage::session::SavedXyzOverlayEntry>,
-    swipe: Option<SavedSwipeState>,
-    scene_clock: Option<veldmap_storage::wire::SceneClockWire>,
+/// Default domain pack ID when none is persisted (`"explore"`).
+const DEFAULT_DOMAIN_PACK_ID: &str = "explore";
+
+/// Resolve a persisted or requested `domain_pack_id` against the built-in
+/// [`veldmap_core::domain::DomainPack`] registry, falling back to `"explore"`.
+pub(super) fn resolve_domain_pack_id(requested: Option<&str>) -> String {
+    requested
+        .and_then(veldmap_core::domain::find_domain_pack)
+        .map_or_else(|| DEFAULT_DOMAIN_PACK_ID.to_owned(), |pack| pack.id)
 }
 
 /// Auto-expiring status-bar toast notification.
@@ -173,7 +171,8 @@ pub struct VeldmapApp {
     panels: UiPanels,
     viewport: ViewportInteraction,
     restore_tracker: SessionRestoreTracker,
-    deferred_startup_session: Option<DeferredStartupSession>,
+    deferred_startup_session: Option<WorkspaceSnapshot>,
+    active_domain_pack_id: String,
     swipe: SwipeState,
     png_export: PngExportController,
     geotiff_preview_cache: Option<(GeoTiffPreviewKey, Result<GeoTiffExportPreview, String>)>,
@@ -383,6 +382,8 @@ impl VeldmapApp {
             .map_or_else(Camera::default, SavedCameraPose::to_camera);
 
         let clock_anchor_date = scene.scene_clock().active_date();
+        let active_domain_pack_id =
+            resolve_domain_pack_id(restored_session.workspace.domain_pack_id.as_deref());
         let mut app = Self {
             adapter_label,
             device,
@@ -396,6 +397,7 @@ impl VeldmapApp {
             viewport: ViewportInteraction::default(),
             restore_tracker: SessionRestoreTracker::default(),
             deferred_startup_session: None,
+            active_domain_pack_id,
             swipe: SwipeState::default(),
             png_export,
             geotiff_preview_cache: None,
@@ -405,22 +407,9 @@ impl VeldmapApp {
         };
 
         if startup_files.iter().any(|p| is_project_path(p)) {
-            app.deferred_startup_session = Some(DeferredStartupSession {
-                open_layers: restored_session.workspace.open_layers,
-                open_vectors: restored_session.workspace.open_vectors,
-                xyz_overlays: restored_session.workspace.xyz_overlays,
-                swipe: restored_session.workspace.swipe,
-                scene_clock: restored_session.workspace.scene_clock,
-            });
+            app.deferred_startup_session = Some(restored_session.workspace);
         } else {
-            app.queue_restored_session(
-                restored_session.workspace.open_layers,
-                restored_session.workspace.open_vectors,
-                restored_session.workspace.xyz_overlays,
-                restored_session.workspace.swipe,
-                restored_session.workspace.scene_clock,
-                AuthTrust::LocalSession,
-            );
+            app.queue_restored_session(restored_session.workspace, AuthTrust::LocalSession);
         }
         app.open_user_paths(startup_files, None);
 

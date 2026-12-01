@@ -205,6 +205,17 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
 }
 
 impl ProjectFile {
+    /// Wrap a [`WorkspaceSnapshot`] into a normalized `v3` portable
+    /// `.veldmap.json` [`ProjectFile`] (never including `AppSession::saved_sites`
+    /// or `recent_files`).
+    pub(crate) fn from_workspace(mut workspace: WorkspaceSnapshot) -> Self {
+        workspace.normalize();
+        Self {
+            version: WORKSPACE_SCHEMA_VERSION,
+            workspace,
+        }
+    }
+
     /// Normalize bounds, sanitize all remote URLs, and drop invalid entries.
     pub(crate) fn normalize(&mut self) {
         self.version = WORKSPACE_SCHEMA_VERSION;
@@ -226,8 +237,10 @@ impl ProjectFile {
                 make_path_relative_if_same_root(base_dir, &abs)
             });
             for v in &mut copy.open_vectors {
-                let abs = anchor_to_cwd(&v.path, cwd.as_deref());
-                v.path = make_path_relative_if_same_root(base_dir, &abs);
+                if !v.path.as_os_str().is_empty() {
+                    let abs = anchor_to_cwd(&v.path, cwd.as_deref());
+                    v.path = make_path_relative_if_same_root(base_dir, &abs);
+                }
             }
         }
         write_json_durable(project_path, &copy)

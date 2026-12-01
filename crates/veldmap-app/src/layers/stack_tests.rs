@@ -119,6 +119,7 @@ fn make_layer(id: u64, tag: u8, pixel_size_m: f64) -> OverlayLayer {
             opacity: 1.0,
             crs_override: None,
             style: None,
+            local_lens: None,
         },
         id,
     )
@@ -407,6 +408,7 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
                 categorical_palette: Some(CategoricalPaletteId::SourceColorMap),
                 ..LayerStyleSpec::default()
             }),
+            local_lens: None,
         },
         1,
     );
@@ -422,7 +424,7 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
     // Switch to Band 0 Scientific, load stats, apply custom range.
     let b0_spec = stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
     let b1_spec = stream_spec_for_band(BandKey::Index(1), PixelFormat::R32Float);
-    assert!(layer.set_active_stream(b0_spec).expect("switch b0"));
+    assert!(layer.set_active_stream(b0_spec).expect("switch b0").0);
     assert_eq!(layer.needs_band_stats(), Some(BandKey::Index(0)));
 
     let source_id = layer.single_asset().expect("single asset").source_id();
@@ -458,8 +460,9 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
         layer
             .set_active_stream(DISPLAY_STREAM_SPEC)
             .expect("display")
+            .0
     );
-    assert!(layer.set_active_stream(b0_spec).expect("back to b0"));
+    assert!(layer.set_active_stream(b0_spec).expect("back to b0").0);
     assert_eq!(layer.needs_band_stats(), None);
     assert_eq!(
         (
@@ -471,7 +474,7 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
     assert_eq!(layer.style().scientific().preset(), StretchPreset::Custom);
 
     // Switching to DIFFERENT Band 1 resets Custom -> Percentile2_98 so new stats apply cleanly.
-    assert!(layer.set_active_stream(b1_spec).expect("switch b1"));
+    assert!(layer.set_active_stream(b1_spec).expect("switch b1").0);
     assert_eq!(
         layer.style().scientific().preset(),
         StretchPreset::Percentile2_98
@@ -489,4 +492,135 @@ fn scientific_band_switch_stats_generation_and_saved_style_transitions() {
         ),
         (501.0, 999.0)
     );
+}
+
+#[test]
+fn terrain_drape_z_order_and_four_consumer_semantics() {
+    use veldmap_core::tile::{BandKey, PixelFormat};
+    use veldmap_raster::stream_spec_for_band;
+
+    use crate::colormap::ColormapId;
+    use crate::layers::cursor::{
+        resolve_all_layer_probes, resolve_topmost_probe_for_test as resolve_topmost_probe,
+    };
+    use crate::layers::dem_mosaic::DemMosaicOpenRequest;
+    use crate::layers::{DemMosaicEdit, ReliefEdit};
+    use crate::terrain::{ReliefBlendMode, ReliefMode};
+
+    // Place Terrain Drape DemMosaic at index 0 (bottom of raw LayerStack) and
+    // an optical scientific SingleRaster (10 m/px) at index 1 (top of raw stack).
+    let mut stack = LayerStack::default();
+    let drape_id = LayerId(100);
+    let optical_id = LayerId(200);
+
+    let drape_layer =
+        OverlayLayer::from_dem_mosaic(drape_id, DemMosaicOpenRequest::cop_dem_glo30());
+    assert!(drape_layer.is_terrain_drape());
+    assert!(drape_layer.is_multiply_hillshade());
+
+    let mut optical_layer = make_layer(200, 7, 10.0);
+    let b0_spec = stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float);
+    assert!(
+        optical_layer
+            .set_active_stream(b0_spec)
+            .expect("scientific")
+            .0
+    );
+    assert!(!optical_layer.is_terrain_drape());
+
+    stack.push(drape_layer);
+    stack.push(optical_layer);
+
+    // Z-order consumer: effective top-to-bottom pins Terrain Drape above optical
+    // even though Terrain Drape sits at index 0 in raw LayerStack!
+    let eff_ids: Vec<LayerId> = stack
+        .iter_effective_top_to_bottom()
+        .map(OverlayLayer::id)
+        .collect();
+    assert_eq!(eff_ids, vec![drape_id, optical_id]);
+
+    // Consumer 2: topmost_visible_source_pixel_size_m ignores Multiply drape
+    // and returns the underlying 10 m optical layer's GSD.
+    let (px_x, px_y) = stack
+        .topmost_visible_source_pixel_size_m()
+        .expect("optical GSD");
+    assert!((px_x - 10.0).abs() < 1.0 && (px_y - 10.0).abs() < 1.0);
+
+    // Consumer 3: topmost_colorbar_info falls through Hillshade Multiply to the
+    // underlying optical scientific colorbar.
+    let cb_hillshade = stack.topmost_colorbar_info().expect("optical colorbar");
+    assert!(
+        cb_hillshade.title.contains("layer_200"),
+        "Hillshade Multiply must fall through to optical colorbar, got {}",
+        cb_hillshade.title
+    );
+
+    // Consumer 4: Hover (resolve_topmost_probe) lets Hillshade Multiply fall
+    // through to the underlying optical layer, while Click-to-Inspect
+    // (resolve_all_layer_probes) reports BOTH Terrain Drape and optical!
+    let fp = stack
+        .get(optical_id)
+        .unwrap()
+        .footprint()
+        .expect("footprint");
+    let hover_probe = resolve_topmost_probe(&stack, fp.lat, fp.lon, None).expect("hover probe");
+    assert_eq!(
+        hover_probe.layer_id, optical_id,
+        "hover must fall through Hillshade Multiply drape to optical layer"
+    );
+    let all_probes = resolve_all_layer_probes(&stack, fp.lat, fp.lon, None);
+    let all_ids: Vec<LayerId> = all_probes.iter().map(|p| p.layer_id).collect();
+    assert_eq!(
+        all_ids,
+        vec![drape_id, optical_id],
+        "Click-to-Inspect must report Terrain Drape followed by underlying optical layer"
+    );
+
+    // Switch Terrain Drape to Slope -> surfaces Slope colorbar and 30 m GSD!
+    assert!(
+        stack
+            .get_mut(drape_id)
+            .unwrap()
+            .apply_dem_mosaic_edit(DemMosaicEdit::Relief(ReliefEdit::Mode(ReliefMode::Slope)))
+    );
+    assert!(!stack.get(drape_id).unwrap().is_multiply_hillshade());
+    let cb_slope = stack.topmost_colorbar_info().expect("slope colorbar");
+    assert!(cb_slope.title.contains("Slope"));
+    let (slope_px, _) = stack
+        .topmost_visible_source_pixel_size_m()
+        .expect("slope DEM GSD");
+    assert!((slope_px - 30.0).abs() < 1.0);
+
+    // Switch Terrain Drape to Aspect -> surfaces cyclic 0°–360° Aspect colorbar!
+    assert!(
+        stack
+            .get_mut(drape_id)
+            .unwrap()
+            .apply_dem_mosaic_edit(DemMosaicEdit::Relief(ReliefEdit::Mode(ReliefMode::Aspect)))
+    );
+    let cb_aspect = stack.topmost_colorbar_info().expect("aspect colorbar");
+    assert!(cb_aspect.title.contains("Aspect"));
+    assert_eq!(cb_aspect.colormap, ColormapId::AspectCyclic);
+    assert!((cb_aspect.min - 0.0).abs() < 1e-6);
+    assert!((cb_aspect.max - 360.0).abs() < 1e-6);
+
+    // Switch back to Hillshade Normal -> falls through colorbar again.
+    assert!(
+        stack
+            .get_mut(drape_id)
+            .unwrap()
+            .apply_dem_mosaic_edit(DemMosaicEdit::Relief(ReliefEdit::Mode(
+                ReliefMode::Hillshade
+            )))
+    );
+    assert!(
+        stack
+            .get_mut(drape_id)
+            .unwrap()
+            .apply_dem_mosaic_edit(DemMosaicEdit::Relief(ReliefEdit::BlendMode(
+                ReliefBlendMode::Normal
+            )))
+    );
+    let cb_back = stack.topmost_colorbar_info().expect("optical colorbar");
+    assert!(cb_back.title.contains("layer_200"));
 }

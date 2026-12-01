@@ -687,6 +687,7 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
                 colormap: Some(crate::colormap::ColormapId::Turbo),
                 invert_colormap: false,
             },
+            terrain_drape: true,
         }));
 
     let mut session = AppSession::default();
@@ -1042,6 +1043,7 @@ fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     // Categorized + labeled .gpkg vector.
     session.open_vectors.push(SavedVectorEntry {
         path: PathBuf::from("/tmp/cadastre.gpkg"),
+        builtin_aoi_id: None,
         visible: true,
         opacity: 0.85,
         outline_only: false,
@@ -1069,6 +1071,7 @@ fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     // Graduated choropleth .shp vector with swapped min/max override.
     session.open_vectors.push(SavedVectorEntry {
         path: PathBuf::from("/tmp/yield.shp"),
+        builtin_aoi_id: None,
         visible: true,
         opacity: 1.0,
         outline_only: false,

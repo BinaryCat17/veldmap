@@ -26,6 +26,11 @@ pub(crate) struct SavedDemMosaicEntry {
     pub(crate) opacity: f32,
     #[serde(default)]
     relief: SavedReliefStyle,
+    /// Whether this DEM mosaic acts as an independent Terrain Drape modifier
+    /// (pinned strictly above optical/analytical Lenses in `DrawSnapshot`
+    /// assembly). Defaults to `true` for global DEM overlays.
+    #[serde(default = "default_true")]
+    pub(crate) terrain_drape: bool,
 }
 
 impl Default for SavedDemMosaicEntry {
@@ -37,11 +42,31 @@ impl Default for SavedDemMosaicEntry {
             visible: true,
             opacity: 1.0,
             relief: SavedReliefStyle::default(),
+            terrain_drape: true,
         }
     }
 }
 
 impl SavedDemMosaicEntry {
+    /// Construct a curated starter Terrain Drape entry (`Hillshade Multiply`)
+    /// for `preset` at the given `opacity`.
+    pub(crate) fn starter_terrain_drape(preset: DemMosaicPreset, opacity: f32) -> Self {
+        let relief = ReliefStyleSpec {
+            mode: Some(crate::terrain::ReliefMode::Hillshade),
+            blend_mode: Some(crate::terrain::ReliefBlendMode::Multiply),
+            ..ReliefStyleSpec::default()
+        };
+        Self {
+            preset: Some(preset),
+            custom_base_url: None,
+            title: preset.default_title().to_owned(),
+            visible: true,
+            opacity: clamp_opacity(opacity),
+            relief: SavedReliefStyle::from(&relief),
+            terrain_drape: true,
+        }
+    }
+
     pub(crate) fn from_persist(entry: DemMosaicPersistEntry) -> Self {
         let custom_base_url =
             sanitize_dem_mosaic_base_url(entry.custom_base_url.as_deref(), entry.preset);
@@ -52,6 +77,7 @@ impl SavedDemMosaicEntry {
             visible: entry.visible,
             opacity: clamp_opacity(entry.opacity),
             relief: SavedReliefStyle::from(&entry.relief),
+            terrain_drape: entry.terrain_drape,
         }
     }
 

@@ -15,6 +15,7 @@ mod layers;
 pub(crate) mod project;
 pub(crate) mod session;
 pub(crate) mod settings;
+pub(crate) mod sites;
 mod wire;
 mod worker;
 

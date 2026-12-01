@@ -64,6 +64,7 @@ pub(crate) enum LayerOpenSpec {
         opacity: f32,
         crs_override: Option<CrsOverride>,
         style: Option<crate::layers::LayerStyleSpec>,
+        local_lens: Option<crate::layers::LocalLensSpec>,
         restore_id: Option<u64>,
     },
     RemoteCog(RemoteCogRequest),
@@ -519,6 +520,7 @@ impl SceneState {
                 opacity,
                 crs_override,
                 style,
+                local_lens,
                 restore_id,
             } => {
                 self.begin_open_overlay(OpenOverlayRequest {
@@ -528,6 +530,7 @@ impl SceneState {
                     opacity,
                     crs_override,
                     style,
+                    local_lens,
                     restore_id,
                 })?;
                 Ok(OpenLayerOutcome::Queued)
@@ -941,6 +944,7 @@ impl SceneState {
                 opacity: 1.0,
                 crs_override,
                 style: None,
+                local_lens: None,
                 restore_id: None,
             })
         }
@@ -975,6 +979,33 @@ impl SceneState {
         Ok(id)
     }
 
+    /// Return the active independent Terrain Drape modifier layer ID, if any.
+    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Terrain Drape modifier UI")]
+    pub(crate) fn terrain_drape_layer_id(&self) -> Option<LayerId> {
+        self.overlays.terrain_drape_layer_id()
+    }
+
+    /// Toggle the independent Terrain Drape modifier on or off (lazily opening
+    /// zero-auth COP-DEM GLO-30 `Hillshade Multiply` when enabled).
+    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Terrain Drape modifier UI")]
+    pub(crate) fn set_terrain_drape_enabled(&mut self, enabled: bool) -> Option<LayerId> {
+        let (id, mutation) = self.overlays.set_terrain_drape_enabled(enabled);
+        let _ = self.apply_overlay_mutation(mutation);
+        id
+    }
+
+    /// Apply a [`crate::layers::ReliefEdit`] (`Hillshade Multiply` / `Slope` /
+    /// `Aspect`) to the independent Terrain Drape modifier layer.
+    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Terrain Drape modifier UI")]
+    pub(crate) fn edit_terrain_drape(
+        &mut self,
+        edit: crate::layers::ReliefEdit,
+    ) -> Option<LayerId> {
+        let (id, mutation) = self.overlays.edit_terrain_drape(edit);
+        let _ = self.apply_overlay_mutation(mutation);
+        id
+    }
+
     /// Queue a non-blocking vector layer open with explicit initial visibility,
     /// opacity, outline-only mode, persistent style, and optional restore token.
     pub(crate) fn begin_open_vector(&self, request: OpenVectorRequest<'_>) -> Result<(), String> {
@@ -1002,9 +1033,33 @@ impl SceneState {
         changed
     }
 
+    /// Insert an in-repo built-in synthetic starter AOI layer and mark the
+    /// scene dirty.
+    pub(crate) fn add_builtin_aoi(
+        &mut self,
+        request: crate::vectors::BuiltinAoiRequest,
+    ) -> (VectorLayerId, Option<veldmap_core::geo::FootprintBounds>) {
+        let res = self.vectors.add_builtin_aoi(request);
+        self.mark_dirty();
+        res
+    }
+
+    /// Return the currently selected vector feature (shared across unified
+    /// Click-to-Inspect globe highlighting and Right Context Drawer rows).
+    pub(crate) fn selected_feature(&self) -> Option<crate::vectors::FeatureRef> {
+        self.vectors.selected_feature()
+    }
+
+    /// Select or clear the highlighted vector feature on the globe.
+    pub(crate) fn select_feature(&mut self, feature: Option<crate::vectors::FeatureRef>) -> bool {
+        let changed = self.vectors.select_feature(feature);
+        self.mark_dirty_if(changed)
+    }
+
     /// Trigger a multi-layer Click-to-Inspect session at `pt`, combining
     /// visible raster layers (with on-click remote COG single-chunk `f64`
-    /// probing on `veldmap-remote-io`) and hit-tested GeoJSON vector features.
+    /// probing on `veldmap-remote-io`) and hit-tested vector features, and
+    /// highlighting the topmost hit feature on the globe.
     pub(crate) fn start_click_inspect(
         &mut self,
         pt: veldmap_core::geo::GeoPoint,
@@ -1013,13 +1068,20 @@ impl SceneState {
     ) {
         self.overlays.start_click_inspect(pt, swipe_filter);
         self.inspect_vectors = self.vectors.inspect_at(pt, tolerance_m);
+        let top_feature = self.inspect_vectors.first().map(|h| h.feature_ref);
+        if self.vectors.select_feature(top_feature) {
+            self.mark_dirty();
+        }
     }
 
-    /// Dismiss the active Click-to-Inspect popover and cancel any pending
-    /// background remote probes.
+    /// Dismiss the active Click-to-Inspect popover, cancel any pending
+    /// background remote probes, and clear the globe feature selection highlight.
     pub(crate) fn clear_click_inspect(&mut self) {
         self.overlays.clear_click_inspect();
         self.inspect_vectors.clear();
+        if self.vectors.select_feature(None) {
+            self.mark_dirty();
+        }
     }
 
     /// Active Click-to-Inspect state for the UI popover, if open.
@@ -1036,6 +1098,18 @@ impl SceneState {
             self.overlays.click_inspect_entries(),
             &self.inspect_vectors,
         ))
+    }
+
+    /// Activate, switch, or revert (`None`) a reversible local multispectral
+    /// Lens inside a `SingleRaster` layer.
+    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Lenses & Sources Sidebar")]
+    pub(crate) fn set_local_lens(
+        &mut self,
+        id: LayerId,
+        spec: Option<crate::layers::LocalLensSpec>,
+    ) -> Result<bool, String> {
+        let mutation = self.overlays.set_local_lens(id, spec)?;
+        Ok(self.apply_overlay_mutation(mutation))
     }
 
     /// Apply an infallible [`VectorEdit`] to `id` and mark the scene dirty

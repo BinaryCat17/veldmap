@@ -16,6 +16,7 @@ mod frame;
 mod io_worker;
 mod jobs;
 mod layer;
+mod local_lens;
 mod manager;
 mod mosaic;
 mod opener;
@@ -52,6 +53,7 @@ pub(crate) use dem_mosaic::{
     DemMosaicOpenRequest, DemMosaicPersistEntry, DemMosaicPreset, GeocellCoord,
     sanitize_dem_mosaic_base_url,
 };
+pub(crate) use local_lens::{LocalBandRoleOverride, LocalLensSpec};
 pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
@@ -92,6 +94,9 @@ pub(crate) struct LayerListEntry {
     /// True when this layer supports terrain slope (°) analytics (single-band
     /// numeric rasters / DEMs and global `DemMosaic` layers).
     pub(crate) supports_slope_metric: bool,
+    /// True when this layer acts as an independent Terrain Drape modifier
+    /// (excluded from automatic split-screen swipe selection).
+    pub(crate) is_terrain_drape: bool,
 }
 
 /// Unique identifier for a loaded overlay layer in [`stack::LayerStack`].
@@ -118,6 +123,7 @@ struct LayerInitOptions {
     opacity: f32,
     crs_override: Option<CrsOverride>,
     style: Option<LayerStyleSpec>,
+    local_lens: Option<Box<LocalLensSpec>>,
 }
 
 /// Parameters for queuing a non-blocking local raster overlay open.
@@ -129,6 +135,7 @@ pub(crate) struct OpenOverlayRequest<'a> {
     pub(crate) opacity: f32,
     pub(crate) crs_override: Option<CrsOverride>,
     pub(crate) style: Option<LayerStyleSpec>,
+    pub(crate) local_lens: Option<LocalLensSpec>,
     pub(crate) restore_id: Option<u64>,
 }
 

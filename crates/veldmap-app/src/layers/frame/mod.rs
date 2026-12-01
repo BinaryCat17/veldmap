@@ -488,9 +488,25 @@ pub(super) fn prepare_layer_wanted(
     }
 
     match layer.kind_mut() {
-        LayerKind::SingleRaster { asset, .. } => Some(PreparedLayerPlan::Leaf(
-            PreparedEpochPlan::Single(prepare_single_asset_with_cap(asset, ctx, None)),
-        )),
+        LayerKind::SingleRaster {
+            asset, local_lens, ..
+        } => match local_lens.as_deref_mut() {
+            Some(lens) => {
+                asset.clear_wanted();
+                let bands = lens
+                    .band_assets_mut()
+                    .iter_mut()
+                    .map(|b| prepare_single_asset_with_cap(b, ctx, None))
+                    .collect();
+                Some(PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath {
+                    bands,
+                    qa: None,
+                }))
+            }
+            None => Some(PreparedLayerPlan::Leaf(PreparedEpochPlan::Single(
+                prepare_single_asset_with_cap(asset, ctx, None),
+            ))),
+        },
         LayerKind::BandMath(bm) => {
             let qa_enabled = bm.style.qa_mask_enabled();
             let bands = bm
@@ -541,11 +557,26 @@ pub(super) fn finish_scheduled_layer<'layers>(
     let opacity = layer.opacity();
     match (layer.kind(), plan) {
         (
-            LayerKind::SingleRaster { asset, style },
+            LayerKind::SingleRaster {
+                asset,
+                style,
+                local_lens: None,
+            },
             PreparedLayerPlan::Leaf(PreparedEpochPlan::Single(asset_plan)),
         ) => {
             let warp = finish_single_asset(asset, asset_plan, ctx);
             build_direct_draw_layer(layer_id, opacity, asset, style, warp)
+        }
+        (
+            LayerKind::SingleRaster {
+                local_lens: Some(lens),
+                ..
+            },
+            PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath { bands, qa }),
+        ) => {
+            let (epoch, all_ready) =
+                finish_band_set_epoch(lens.band_assets(), None, lens.style(), bands, qa, ctx);
+            all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, lens.style(), epoch))
         }
         (LayerKind::BandMath(bm), PreparedLayerPlan::BandMathOperands { bands, qa }) => {
             let (epoch, all_ready) =

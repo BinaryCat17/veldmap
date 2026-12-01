@@ -16,6 +16,8 @@ pub(crate) mod measure;
 pub(crate) mod settings;
 pub(crate) mod stac;
 pub(crate) mod status_bar;
+#[cfg(test)]
+pub(super) mod test_harness;
 pub(crate) mod toolbar;
 mod widgets;
 pub(crate) mod workbench;

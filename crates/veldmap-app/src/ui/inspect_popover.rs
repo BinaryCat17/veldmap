@@ -6,21 +6,25 @@ use eframe::egui;
 use veldmap_core::geo::{GeoPoint, PlanarAreaWarning};
 
 use crate::format;
-use crate::layers::{ClickInspectLayerEntry, CursorReadoutValue};
+use crate::layers::{ClickInspectLayerEntry, CursorReadoutValue, LayerId};
 use crate::ui::status_bar::{format_cursor_readout, format_diff_epoch_sample};
-use crate::vectors::InspectedVectorHit;
+use crate::vectors::{FeatureRef, InspectedVectorHit};
 
 /// Read-only view data rendered by [`show_inspect_popover`].
 pub(crate) struct InspectPopoverView<'a> {
     pub(crate) point: GeoPoint,
     pub(crate) layers: &'a [ClickInspectLayerEntry],
     pub(crate) vectors: &'a [InspectedVectorHit],
+    pub(crate) selected_feature: Option<FeatureRef>,
 }
 
 /// User actions emitted by the Click-to-Inspect popover.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum InspectPopoverAction {
     Close,
     CopyCoordinates { label: &'static str, text: String },
+    PlotTimeSeries { layer_id: LayerId, point: GeoPoint },
+    SelectFeature(FeatureRef),
 }
 
 /// Render the floating Click-to-Inspect popover when an inspection point is
@@ -156,6 +160,18 @@ pub(crate) fn show_inspect_popover(
                                     }
                                     ui.weak(egui::RichText::new(line).small().monospace());
                                 }
+                                if ui
+                                    .small_button("Plot 1D Time-Series")
+                                    .on_hover_text(
+                                        "Plot a 1D pixel time-series at this location for this layer",
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(InspectPopoverAction::PlotTimeSeries {
+                                        layer_id: entry.layer_id,
+                                        point: view.point,
+                                    });
+                                }
                             });
                         }
                     }
@@ -172,6 +188,7 @@ pub(crate) fn show_inspect_popover(
                         );
                     } else {
                         for (idx, hit) in view.vectors.iter().enumerate() {
+                            let is_selected = view.selected_feature == Some(hit.feature_ref);
                             let title = match &hit.feature_name {
                                 Some(name) if name != &hit.feature_id => {
                                     format!("{} · {} ({})", hit.layer_name, name, hit.geometry_kind)
@@ -182,7 +199,19 @@ pub(crate) fn show_inspect_popover(
                                 ),
                             };
                             ui.group(|ui| {
-                                ui.label(egui::RichText::new(title).strong().small());
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(title).strong().small());
+                                    if is_selected {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(56, 214, 245),
+                                            egui::RichText::new("Highlighted").small(),
+                                        );
+                                    } else if ui.small_button("Highlight").clicked() {
+                                        action = Some(InspectPopoverAction::SelectFeature(
+                                            hit.feature_ref,
+                                        ));
+                                    }
+                                });
                                 if let Some(geo_area) = hit.geodesic_area_m2 {
                                     let mut area_line = format!(
                                         "Geodesic: {}",
@@ -248,3 +277,7 @@ pub(crate) fn show_inspect_popover(
     }
     action
 }
+
+#[cfg(test)]
+#[path = "inspect_popover_tests.rs"]
+mod tests;

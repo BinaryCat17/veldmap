@@ -567,6 +567,7 @@ impl OverlayManager {
                 name: layer.name().to_owned(),
                 visible: layer.is_visible(),
                 supports_slope_metric: layer.supports_slope_metric(),
+                is_terrain_drape: layer.is_terrain_drape(),
             })
             .collect()
     }
@@ -760,7 +761,8 @@ impl OverlayManager {
         // tiles frame-wide via two-sweep round-robin (Sweep 1 coarse roots across
         // all active scenes/bands + QA, then Sweep 2 finer rungs).
         let mut scheduled_work: Vec<ScheduledAssetWork<'_>> = Vec::new();
-        let mut draw_layers = Vec::new();
+        let mut optical_draw_layers = Vec::new();
+        let mut terrain_drape_draw_layers = Vec::new();
         {
             let mut layer_ctx = LayerFrameCtx {
                 gpu_cache: ctx.gpu_cache,
@@ -771,10 +773,18 @@ impl OverlayManager {
                 if let Some(plan) = plan
                     && let Some(draw_layer) = finish_scheduled_layer(layer, plan, &mut layer_ctx)
                 {
-                    draw_layers.push(draw_layer);
+                    if layer.is_terrain_drape() {
+                        terrain_drape_draw_layers.push(draw_layer);
+                    } else {
+                        optical_draw_layers.push(draw_layer);
+                    }
                 }
             }
         }
+        // Pin Terrain Drape modifier layers strictly above optical/analytical
+        // Lenses (and still below Pass-2 XYZ overlays & vectors).
+        optical_draw_layers.extend(terrain_drape_draw_layers);
+        let draw_layers = optical_draw_layers;
         schedule_assets_two_sweep_round_robin(
             &scheduled_work,
             &self.runtime,
@@ -906,6 +916,11 @@ impl OverlayManager {
 
     pub(crate) fn click_inspect_entries(&self) -> &[super::ClickInspectLayerEntry] {
         self.click_inspect.entries()
+    }
+
+    #[cfg(test)]
+    pub(in crate::layers) fn stack_for_test(&self) -> &LayerStack {
+        &self.stack
     }
 
     /// Phase 1 shutdown: cancel active workspace opens, overlay passes,
