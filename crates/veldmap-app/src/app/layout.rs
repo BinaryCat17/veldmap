@@ -16,10 +16,12 @@ use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_expor
 use crate::ui::hud;
 use crate::ui::measure::show_measure_window;
 use crate::ui::settings::show_settings_window;
-use crate::ui::toolbar::{self, ToolbarInputs};
-use crate::ui::workbench::{
-    WorkbenchInputs, WorkbenchTab, WorkbenchTabInputs, show_workbench_panel,
+use crate::ui::sidebar::{SidebarInputs, SidebarView, show_sidebar_panel};
+use crate::ui::timeline_ribbon::{
+    ResolutionHudInputs, TimelineRibbonInputs, project_timeline_ribbon_context,
+    show_resolution_metered_hud, show_timeline_ribbon,
 };
+use crate::ui::toolbar::{self, ToolbarInputs};
 
 use super::VeldmapApp;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
@@ -61,17 +63,12 @@ impl VeldmapApp {
                     .active_profile()
                     .is_some_and(crate::storage::settings::XyzProfile::is_configured),
                 show_graticule: settings.show_graticule,
-                offline_mode: self.scene.is_offline(),
-                offline_locked: self.scene.is_offline_locked(),
                 basemap_status: &basemap_status,
                 adapter_label: &self.adapter_label,
                 layer_count: self.scene.total_layer_count(),
                 raster_layer_count: self.scene.overlays().layer_count(),
                 unavailable_layer_count: self.restore_tracker.unavailable_count(),
-                layers_open: self.panels.workbench_open
-                    && self.panels.workbench_tab == WorkbenchTab::Layers,
-                cloud_open: self.panels.workbench_open
-                    && self.panels.workbench_tab == WorkbenchTab::CloudStac,
+                sidebar_open: self.panels.sidebar_open,
                 measure_active: self.scene.measure().is_active(),
                 swipe_active: self.swipe.is_active(),
                 analytics_open: self.panels.analytics.open,
@@ -254,67 +251,85 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    pub(super) fn show_workbench_if_open(
+    pub(super) fn show_sidebar_if_open(
         &mut self,
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         frame: &eframe::Frame,
     ) -> bool {
-        if !self.panels.workbench_open {
+        if !self.panels.sidebar_open {
             return false;
         }
-        let total_layers = self.scene.total_layer_count();
+        let prev_view = self.panels.sidebar.view;
+        let active_domain_pack = self.active_domain_pack();
+        let saved_sites = self.storage.session().saved_sites.clone();
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
-        let wb_out = match self.panels.workbench_tab {
-            WorkbenchTab::Layers => {
-                let layer_summaries = self.scene.overlays().layer_summaries_arc();
-                let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
-                let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
-                let visible_notices = self.restore_tracker.visible_notices();
-                show_workbench_panel(
-                    ui,
-                    WorkbenchInputs {
-                        total_layers,
-                        vector_summaries: &vector_summaries,
-                        tab: WorkbenchTabInputs::Layers {
-                            layer_summaries: &layer_summaries,
-                            xyz_overlays: &xyz_overlays,
-                            xyz_profile_names: &xyz_profile_names,
-                            unavailable_notices: &visible_notices,
-                            state: &mut self.panels.layers,
-                        },
-                    },
-                )
-            }
-            WorkbenchTab::CloudStac => {
-                let stac_view = self
-                    .scene
-                    .stac()
-                    .view_snapshot(&self.storage.settings().stac);
-                show_workbench_panel(
-                    ui,
-                    WorkbenchInputs {
-                        total_layers,
-                        vector_summaries: &vector_summaries,
-                        tab: WorkbenchTabInputs::CloudStac {
-                            stac: stac_view,
-                            draw_aoi_active: self.panels.draw_aoi_active,
-                            state: &mut self.panels.stac,
-                        },
-                    },
-                )
-            }
-        };
-        let mut needs_repaint = self.apply_layer_actions(wb_out.layer_actions, frame);
-        needs_repaint |= self.apply_stac_actions(wb_out.stac_actions, ctx);
-        if wb_out.close_requested {
-            self.toggle_workbench_tab(self.panels.workbench_tab);
+        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
+        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
+        let visible_notices = self.restore_tracker.visible_notices();
+        let stac_view = (self.panels.sidebar.view == SidebarView::StacBrowser).then(|| {
+            self.scene
+                .stac()
+                .view_snapshot(&self.storage.settings().stac)
+        });
+        let (out, _panel_rect) = show_sidebar_panel(
+            ui,
+            SidebarInputs {
+                active_domain_pack: &active_domain_pack,
+                saved_sites: &saved_sites,
+                offline_mode: self.scene.is_offline(),
+                layer_summaries: &layer_summaries,
+                vector_summaries: &vector_summaries,
+                xyz_overlays: &xyz_overlays,
+                xyz_profile_names: &xyz_profile_names,
+                unavailable_notices: &visible_notices,
+                stac: stac_view,
+                draw_aoi_active: self.panels.draw_aoi_active,
+                layers_state: &mut self.panels.layers,
+                stac_state: &mut self.panels.stac,
+                state: &mut self.panels.sidebar,
+            },
+        );
+        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions);
+        needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
+        needs_repaint |= self.apply_stac_actions(out.stac_actions, ctx);
+        if prev_view == SidebarView::StacBrowser
+            && self.panels.sidebar.view != SidebarView::StacBrowser
+        {
+            self.cleanup_stac_transient_modes();
             needs_repaint = true;
-        } else if let Some(tab) = wb_out.selected_tab {
-            self.open_workbench_tab(tab);
+        }
+        if out.close_requested {
+            self.close_sidebar();
             needs_repaint = true;
         }
         needs_repaint
+    }
+
+    pub(super) fn show_timeline_ribbon(&mut self, ui: &mut egui::Ui) -> bool {
+        let clock = self.scene.scene_clock();
+        let active_date = clock.active_date();
+        let date_range = match self.scene.overlays().timeline_date_bounds() {
+            Some((lo, hi)) => (lo.min(active_date), hi.max(active_date)),
+            None => {
+                let lo = self.clock_anchor_date.add_days(-365).min(active_date);
+                let hi = self.clock_anchor_date.max(active_date);
+                (lo, hi)
+            }
+        };
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let context = project_timeline_ribbon_context(&layer_summaries);
+        let (actions, _rect) = show_timeline_ribbon(
+            ui,
+            TimelineRibbonInputs {
+                clock,
+                date_range,
+                context: &context,
+            },
+            &mut self.panels.timeline_ribbon,
+        );
+        self.apply_timeline_ribbon_actions(actions)
     }
 
     pub(super) fn show_analytics_if_open(
@@ -528,6 +543,35 @@ impl VeldmapApp {
             }
         } else {
             self.viewport.set_swipe_bar_rect(None);
+        }
+
+        // Floating viewport Resolution / Metered HUD pill in top-left corner.
+        if let Some(rect) = viewport_rect {
+            let layer_summaries = self.scene.overlays().layer_summaries_arc();
+            let viewport_mpp = self
+                .camera
+                .metres_per_pixel(self.viewport.viewport_height_px());
+            let basemap_label = self.storage.settings().active_basemap.label();
+            let (hud_action, hud_rect) = show_resolution_metered_hud(
+                ctx,
+                rect,
+                ResolutionHudInputs {
+                    viewport_mpp,
+                    layers: &layer_summaries,
+                    basemap_label,
+                    auto_stream_paused: self.scene.scene_clock().auto_stream_paused(),
+                    offline_mode: self.scene.is_offline(),
+                    offline_locked: self.scene.is_offline_locked(),
+                    received_bytes: self.scene.received_bytes(),
+                    swipe_active: self.swipe.is_active(),
+                },
+            );
+            self.viewport.set_resolution_hud_rect(Some(hud_rect));
+            if let Some(act) = hud_action {
+                viewport_needs_repaint |= self.apply_timeline_ribbon_actions(vec![act]);
+            }
+        } else {
+            self.viewport.set_resolution_hud_rect(None);
         }
 
         (viewport_rect, viewport_needs_repaint)

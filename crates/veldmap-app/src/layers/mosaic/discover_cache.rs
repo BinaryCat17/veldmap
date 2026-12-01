@@ -69,6 +69,14 @@ impl DiscoverCache {
         self.entries.get(key).map(|entry| &entry.page)
     }
 
+    /// Iterate all cached Tier-1 discovery pages (used to project acquisition
+    /// ticks and date bounds onto the global Timeline Ribbon).
+    pub(super) fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&(String, YearMonth), &Arc<CatalogTickPage>)> {
+        self.entries.iter().map(|(key, entry)| (key, &entry.page))
+    }
+
     /// Return `true` if `key` should trigger a Tier-1 discovery call at `now`.
     ///
     /// Missing entries always return `true` (so warm `catalog.sqlite3` pages

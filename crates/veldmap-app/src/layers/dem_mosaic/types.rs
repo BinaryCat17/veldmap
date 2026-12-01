@@ -118,10 +118,6 @@ pub(crate) struct DemMosaicPersistEntry {
 pub(crate) struct DemMosaicSummary {
     pub(crate) preset: DemMosaicPreset,
     pub(crate) relief: ReliefSummary,
-    #[expect(
-        dead_code,
-        reason = "consumed by Slice 6B-1a-2 Terrain Drape modifier UI"
-    )]
     pub(crate) terrain_drape: bool,
     pub(crate) open_geocells: usize,
     pub(crate) loading_geocells: usize,

@@ -2530,3 +2530,99 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
     pool.shutdown();
     mgr.finish_shutdown();
 }
+
+#[test]
+fn overlay_manager_timeline_date_bounds_includes_catalog_mosaic_discovered_ticks() {
+    use veldmap_core::clock::{SceneClock, UtcDate};
+    use veldmap_net::{CatalogTickItem, CatalogTickPage, YearMonth};
+
+    use super::super::layer::LayerKind;
+    use super::super::{CatalogMosaicLens, CatalogMosaicOpenRequest, CatalogStreamKind};
+
+    let budget = MemoryBudget::default();
+    let shutdown = CancelToken::new();
+    let pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        shutdown.clone(),
+    );
+    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let done_tx = pending.sender().expect("upload sender");
+    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
+    let mut mgr = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: None,
+        fast_pool: pool.fast_handle(),
+        bulk_pool: pool.bulk_handle(),
+        done_tx,
+        wakeup,
+        shutdown: shutdown.clone(),
+    });
+
+    assert_eq!(mgr.timeline_date_bounds(), None);
+
+    let clock = SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date"));
+    let (cm_id, _) = mgr
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open catalog mosaic");
+
+    let july = YearMonth::new(2025, 7).expect("july");
+    if let Some(layer) = mgr.stack.get_mut(cm_id)
+        && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
+        && let Some(cm) = mosaic.as_catalog_mut()
+    {
+        cm.set_test_viewport_state(
+            vec!["32TLS".to_owned()],
+            CatalogStreamKind::BandMath("ndvi".to_owned()),
+        );
+        let _ = cm.on_discover_complete(
+            "32TLS".to_owned(),
+            july,
+            Ok(Arc::new(CatalogTickPage {
+                items: vec![
+                    CatalogTickItem {
+                        id: "S2_A".to_owned(),
+                        collection: Some("sentinel-2-l2a".to_owned()),
+                        datetime: Some("2025-07-02T10:00:00Z".to_owned()),
+                        cloud_cover: Some(6.0),
+                        platform: None,
+                        mgrs_tile: Some("32TLS".to_owned()),
+                        processing_level: None,
+                        bbox: None,
+                    },
+                    CatalogTickItem {
+                        id: "S2_B".to_owned(),
+                        collection: Some("sentinel-2-l2a".to_owned()),
+                        datetime: Some("2025-07-28T10:00:00Z".to_owned()),
+                        cloud_cover: Some(12.0),
+                        platform: None,
+                        mgrs_tile: Some("32TLS".to_owned()),
+                        processing_level: None,
+                        bbox: None,
+                    },
+                ],
+                fetched_at_unix_secs: 0,
+            })),
+        );
+    }
+
+    assert_eq!(
+        mgr.timeline_date_bounds(),
+        Some((
+            UtcDate::new(2025, 7, 2).expect("lo"),
+            UtcDate::new(2025, 7, 28).expect("hi"),
+        ))
+    );
+
+    mgr.begin_shutdown();
+    shutdown.cancel();
+    pending.close();
+    pool.shutdown();
+    mgr.finish_shutdown();
+}

@@ -182,10 +182,6 @@ pub(crate) fn builtin_starter_sites() -> Vec<SavedSite> {
 }
 
 /// Look up a curated starter Site preset by stable ID.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to Slice 6B-1a-2 Site switcher UI")
-)]
 pub(crate) fn find_starter_site(id: &str) -> Option<SavedSite> {
     builtin_starter_sites()
         .into_iter()

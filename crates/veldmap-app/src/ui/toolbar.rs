@@ -1,7 +1,7 @@
-//! Top workstation toolbar (native File Open, Project save/open & Export PNG
-//! menu, Recent files, Bookmarks, `Layers` and `Cloud / STAC` workbench
-//! toggles, Geodesic Measure & Split-Screen Swipe toggles, Go-To navigation,
-//! basemap selector, graticule toggle, and GPU adapter badge).
+//! Top workstation toolbar (native File Open, Project save/open & Export
+//! menu, Recent files, Bookmarks, Lenses & Sources sidebar toggle, Geodesic
+//! Measure & Split-Screen Swipe toggles, Go-To navigation, basemap selector,
+//! graticule toggle, and GPU adapter badge).
 //!
 //! Strictly action-only: emits [`ToolbarAction`] values back to `VeldmapApp`
 //! without mutating `Camera`, storage, or scene state directly from UI layout
@@ -34,8 +34,7 @@ pub(crate) enum ToolbarAction {
     OpenProjectDialog,
     OpenExportPngModal,
     OpenExportGeoTiffModal,
-    ToggleLayersPanel,
-    ToggleCloudPanel,
+    ToggleSidebar,
     ShowUnavailableSessionLayers,
     ToggleMeasureTool,
     ToggleSwipeTool,
@@ -46,7 +45,6 @@ pub(crate) enum ToolbarAction {
     FocusLocation(ParsedLocation),
     Basemap(BasemapUiAction),
     SetGraticule(bool),
-    SetOfflineMode(bool),
 }
 
 /// Read-only inputs rendered by the top workstation toolbar.
@@ -55,15 +53,12 @@ pub(crate) struct ToolbarInputs<'a> {
     pub(crate) active_basemap: BasemapSelection,
     pub(crate) custom_xyz_configured: bool,
     pub(crate) show_graticule: bool,
-    pub(crate) offline_mode: bool,
-    pub(crate) offline_locked: bool,
     pub(crate) basemap_status: &'a BasemapStatusSnapshot,
     pub(crate) adapter_label: &'a str,
     pub(crate) layer_count: usize,
     pub(crate) raster_layer_count: usize,
     pub(crate) unavailable_layer_count: usize,
-    pub(crate) layers_open: bool,
-    pub(crate) cloud_open: bool,
+    pub(crate) sidebar_open: bool,
     pub(crate) measure_active: bool,
     pub(crate) swipe_active: bool,
     pub(crate) analytics_open: bool,
@@ -276,21 +271,17 @@ pub(crate) fn show_top_toolbar(
 
             show_recent_menu(ui, inputs.recent_files, &mut actions);
 
-            let layers_label = super::workbench::format_layers_tab_label(inputs.layer_count);
+            let sidebar_label = if inputs.layer_count > 0 {
+                format!("Lenses & Sources ({})", inputs.layer_count)
+            } else {
+                "Lenses & Sources".to_owned()
+            };
             if ui
-                .selectable_label(inputs.layers_open, layers_label)
-                .on_hover_text("Toggle Layers workbench tab")
+                .selectable_label(inputs.sidebar_open, sidebar_label)
+                .on_hover_text("Toggle Lenses & Sources sidebar (Sites, Lenses, Terrain Drape, Sources, and EO tools)")
                 .clicked()
             {
-                actions.push(ToolbarAction::ToggleLayersPanel);
-            }
-
-            if ui
-                .selectable_label(inputs.cloud_open, "Cloud / STAC")
-                .on_hover_text("Browse public STAC catalogs (Sentinel-2, COP-DEM) and stream COGs")
-                .clicked()
-            {
-                actions.push(ToolbarAction::ToggleCloudPanel);
+                actions.push(ToolbarAction::ToggleSidebar);
             }
 
             if inputs.unavailable_layer_count > 0 {
@@ -351,25 +342,6 @@ pub(crate) fn show_top_toolbar(
                 .into_iter()
                 .map(ToolbarAction::Basemap),
             );
-
-            ui.separator();
-            if inputs.offline_locked {
-                ui.add_enabled(
-                    false,
-                    egui::Button::selectable(true, "Offline (locked)"),
-                )
-                .on_disabled_hover_text(
-                    "Launched in air-gap offline mode (--offline / VELDMAP_OFFLINE=1); networking is disabled.",
-                );
-            } else if ui
-                .selectable_label(inputs.offline_mode, "Offline")
-                .on_hover_text(
-                    "Toggle Offline Mode (blocks outgoing HTTP fetches while serving warm SQLite caches)",
-                )
-                .clicked()
-            {
-                actions.push(ToolbarAction::SetOfflineMode(!inputs.offline_mode));
-            }
 
             ui.separator();
             let mut show_graticule = inputs.show_graticule;

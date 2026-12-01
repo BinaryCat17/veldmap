@@ -980,14 +980,12 @@ impl SceneState {
     }
 
     /// Return the active independent Terrain Drape modifier layer ID, if any.
-    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Terrain Drape modifier UI")]
     pub(crate) fn terrain_drape_layer_id(&self) -> Option<LayerId> {
         self.overlays.terrain_drape_layer_id()
     }
 
     /// Toggle the independent Terrain Drape modifier on or off (lazily opening
     /// zero-auth COP-DEM GLO-30 `Hillshade Multiply` when enabled).
-    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Terrain Drape modifier UI")]
     pub(crate) fn set_terrain_drape_enabled(&mut self, enabled: bool) -> Option<LayerId> {
         let (id, mutation) = self.overlays.set_terrain_drape_enabled(enabled);
         let _ = self.apply_overlay_mutation(mutation);
@@ -996,7 +994,6 @@ impl SceneState {
 
     /// Apply a [`crate::layers::ReliefEdit`] (`Hillshade Multiply` / `Slope` /
     /// `Aspect`) to the independent Terrain Drape modifier layer.
-    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Terrain Drape modifier UI")]
     pub(crate) fn edit_terrain_drape(
         &mut self,
         edit: crate::layers::ReliefEdit,
@@ -1102,7 +1099,6 @@ impl SceneState {
 
     /// Activate, switch, or revert (`None`) a reversible local multispectral
     /// Lens inside a `SingleRaster` layer.
-    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Lenses & Sources Sidebar")]
     pub(crate) fn set_local_lens(
         &mut self,
         id: LayerId,

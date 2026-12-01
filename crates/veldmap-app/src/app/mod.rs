@@ -1,6 +1,8 @@
 //! Thin `eframe::App` shell coordinating globe input, GIS HUD layout,
-//! collapsible `Layers` / `Cloud / STAC` workbench, split-screen swipe,
-//! cartographic PNG export, `session.json` & `.veldmap.json` project
+//! left Lenses & Sources sidebar (with Site switcher, Domain Packs, 1-click
+//! Lenses, Terrain Drape modifier, Sources checklist, and Advanced / EO Tools),
+//! viewport-docked Timeline Ribbon & Resolution/Metered HUD pill, split-screen
+//! swipe, cartographic PNG/GeoTIFF export, `session.json` & `.veldmap.json`
 //! persistence, native file dialogs, geodesic measurement, AOI drawing, CRS
 //! overrides, and [`SceneState`] frame updates.
 
@@ -41,17 +43,17 @@ use crate::storage::project::is_project_path;
 use crate::storage::session::{SavedCameraPose, WorkspaceSnapshot};
 use crate::storage::settings::AppSettings;
 use crate::ui::analytics::AnalyticsPanelState;
-use crate::ui::clock_bar::{self, ClockBarInputs};
 use crate::ui::crs_picker::CrsPickerState;
 use crate::ui::export_geotiff::ExportGeoTiffModalState;
 use crate::ui::hud;
 use crate::ui::layers::LayersPanelState;
 use crate::ui::measure::MeasureUiState;
 use crate::ui::settings::SettingsWindowState;
+use crate::ui::sidebar::{SidebarState, SidebarView};
 use crate::ui::stac::StacUiState;
 use crate::ui::status_bar::{self, StatusBarInputs};
+use crate::ui::timeline_ribbon::TimelineRibbonState;
 use crate::ui::toolbar::ToolbarState;
-use crate::ui::workbench::WorkbenchTab;
 
 use dialogs::DialogHost;
 use fonts::build_font_definitions;
@@ -121,8 +123,9 @@ struct UiPanels {
     settings: SettingsWindowState,
     layers: LayersPanelState,
     stac: StacUiState,
-    workbench_open: bool,
-    workbench_tab: WorkbenchTab,
+    sidebar_open: bool,
+    sidebar: SidebarState,
+    timeline_ribbon: TimelineRibbonState,
     draw_aoi_active: bool,
     crs_picker: CrsPickerState,
     measure: MeasureUiState,
@@ -137,8 +140,9 @@ impl UiPanels {
             settings: SettingsWindowState::new(settings),
             layers: LayersPanelState::default(),
             stac: StacUiState::default(),
-            workbench_open: false,
-            workbench_tab: WorkbenchTab::Layers,
+            sidebar_open: true,
+            sidebar: SidebarState::default(),
+            timeline_ribbon: TimelineRibbonState::default(),
             draw_aoi_active: false,
             crs_picker: CrsPickerState::default(),
             measure: MeasureUiState::default(),
@@ -422,7 +426,7 @@ impl VeldmapApp {
 
     pub(super) fn report_layer_error(&mut self, err: String) {
         self.panels.layers.push_error(err);
-        self.open_workbench_tab(WorkbenchTab::Layers);
+        self.open_sidebar_view(SidebarView::Main);
     }
 
     pub(super) fn sync_scene_settings(&mut self) -> bool {
@@ -565,7 +569,7 @@ impl eframe::App for VeldmapApp {
         let rect_before = self.viewport.viewport_rect();
         let status_notice = self.status_notice.active().map(str::to_owned);
 
-        status_bar::show_status_bar(
+        if let Some(status_action) = status_bar::show_status_bar(
             ui,
             StatusBarInputs {
                 cursor_geo,
@@ -574,33 +578,16 @@ impl eframe::App for VeldmapApp {
                 camera: &self.camera,
                 viewport_height_px: self.viewport.viewport_height_px(),
                 status_notice: status_notice.as_deref(),
-            },
-        );
-
-        let clock = self.scene.scene_clock();
-        let active_date = clock.active_date();
-        let date_range = match self.scene.overlays().timeline_date_bounds() {
-            Some((lo, hi)) => (lo.min(active_date), hi.max(active_date)),
-            None => {
-                let lo = self.clock_anchor_date.add_days(-365).min(active_date);
-                let hi = self.clock_anchor_date.max(active_date);
-                (lo, hi)
-            }
-        };
-        let clock_actions = clock_bar::show_clock_bar(
-            ui,
-            ClockBarInputs {
-                clock,
-                date_range,
-                received_bytes: self.scene.received_bytes(),
                 offline_mode: self.scene.is_offline(),
                 offline_locked: self.scene.is_offline_locked(),
             },
-        );
-        needs_repaint |= self.apply_clock_bar_actions(clock_actions);
+        ) {
+            needs_repaint |= self.apply_status_bar_action(status_action);
+        }
 
-        needs_repaint |= self.show_workbench_if_open(&ctx, ui, frame);
+        needs_repaint |= self.show_sidebar_if_open(&ctx, ui, frame);
         needs_repaint |= self.show_analytics_if_open(ui, frame);
+        needs_repaint |= self.show_timeline_ribbon(ui);
 
         let (viewport_rect, viewport_repaint) = self.show_globe_viewport(&ctx, ui, frame);
         needs_repaint |= viewport_repaint;

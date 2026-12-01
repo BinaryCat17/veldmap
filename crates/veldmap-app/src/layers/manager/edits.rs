@@ -15,7 +15,7 @@ use super::{OverlayManager, alloc_seq};
 
 /// Kind-specific infallible edits for analytical terrain relief styling
 /// (shared across single-file DEM/DSM layers and global `DemMosaic` layers).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ReliefEdit {
     Mode(ReliefMode),
     BlendMode(ReliefBlendMode),
@@ -44,8 +44,7 @@ pub(crate) enum SingleRasterEdit {
     /// per-frame drag).
     SetNodataOverride(veldmap_core::tile::NodataOverride),
     /// Stretch/colormap/gamma edit forwarded to an active reversible local
-    /// multispectral lens on this `SingleRaster` layer (wired to UI in `6B-1a-2`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired to UI in Slice 6B-1a-2"))]
+    /// multispectral lens on this `SingleRaster` layer.
     LocalLensStyle(BandMathEdit),
 }
 

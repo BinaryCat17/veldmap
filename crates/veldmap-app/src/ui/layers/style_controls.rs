@@ -121,7 +121,7 @@ pub(super) fn show_min_max_drag_labeled(
     event
 }
 
-pub(super) fn show_scientific_controls(
+pub(in crate::ui) fn show_scientific_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     sci: &ScientificSummary,
@@ -181,7 +181,7 @@ pub(super) fn show_scientific_controls_with(
     paint_interactive_histogram(ui, layer_id, sci, actions, wrap_edit);
 }
 
-pub(super) fn show_categorical_controls(
+pub(in crate::ui) fn show_categorical_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     cat: CategoricalSummary,
@@ -262,7 +262,7 @@ fn show_relief_slider(
 
 /// Terrain relief (`Hillshade`, `Slope`, `Aspect`) controls for single-file
 /// GeoTIFF/COG DEM/DSM layers.
-pub(super) fn show_relief_controls(
+pub(in crate::ui) fn show_relief_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     relief: &ReliefSummary,
@@ -276,7 +276,7 @@ pub(super) fn show_relief_controls(
 /// Reusable terrain relief (`Hillshade`, `Slope`, `Aspect`) controls emitting
 /// [`ReliefEdit`]s wrapped through `wrap_edit` (ready for Slice 5B-1b
 /// `DemMosaic` reuse).
-pub(super) fn show_relief_controls_with(
+pub(in crate::ui) fn show_relief_controls_with(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     relief: &ReliefSummary,
@@ -420,7 +420,7 @@ pub(super) fn show_relief_controls_with(
 /// Commit-only decode-time NoData / black-collar override control (never fires
 /// per-frame drag) shared across `SingleRaster` (Display/Scientific/Categorical)
 /// and `Timeline` (Single) cards.
-pub(super) fn show_nodata_override_controls(
+pub(in crate::ui) fn show_nodata_override_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     current: veldmap_core::tile::NodataOverride,

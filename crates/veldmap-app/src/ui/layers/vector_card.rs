@@ -29,7 +29,7 @@ fn label_column_display(col: Option<&str>) -> &str {
     }
 }
 
-fn show_style_and_label_controls(
+pub(in crate::ui) fn show_style_and_label_controls(
     ui: &mut egui::Ui,
     layer: &VectorLayerSummary,
     actions: &mut Vec<LayerUiAction>,

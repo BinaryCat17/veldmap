@@ -9,7 +9,7 @@ use crate::export::CartographicOverlaySpec;
 use crate::layers::{CrsOverride, TimelineOpenRequest};
 use crate::stac::AuthTrust;
 use crate::storage::project::is_project_path;
-use crate::ui::workbench::WorkbenchTab;
+use crate::ui::sidebar::SidebarView;
 
 use super::VeldmapApp;
 use super::dialogs::{DialogKind, DialogSpawnError, FileDialogEvent, PendingGeoTiffExport};
@@ -64,7 +64,8 @@ impl VeldmapApp {
         if let Err(DialogSpawnError::SpawnFailed) = self.dialogs.spawn_open_files(frame) {
             // Fallback to inline path prompt if spawning the dialog thread failed.
             self.panels.layers.show_open_prompt();
-            self.open_workbench_tab(WorkbenchTab::Layers);
+            self.panels.sidebar.advanced_open = true;
+            self.open_sidebar_view(SidebarView::Main);
         }
     }
 
@@ -151,7 +152,7 @@ impl VeldmapApp {
                         match self.scene.open_timeline(req) {
                             Ok(_) => {
                                 self.panels.layers.clear_error();
-                                self.open_workbench_tab(WorkbenchTab::Layers);
+                                self.open_sidebar_view(SidebarView::Main);
                                 self.persist_session_snapshot(false, &[]);
                             }
                             Err(err) => {

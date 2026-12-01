@@ -5,15 +5,15 @@
 //! controls, CRS/radiometry metadata inspection, diagnostic banners, and
 //! loading shimmer indicators.
 
-mod band_math_builder;
-mod band_math_card;
+pub(in crate::ui) mod band_math_builder;
+pub(in crate::ui) mod band_math_card;
 mod catalog_mosaic_card;
 mod histogram;
 mod raster_card;
-mod style_controls;
-mod timeline_card;
+pub(in crate::ui) mod style_controls;
+pub(in crate::ui) mod timeline_card;
 mod timeline_compare;
-mod vector_card;
+pub(in crate::ui) mod vector_card;
 
 use std::path::PathBuf;
 
@@ -93,7 +93,7 @@ pub(crate) enum LayerUiAction {
 }
 
 impl LayerUiAction {
-    fn edit_raster(id: LayerId, edit: OverlayEdit) -> Self {
+    pub(in crate::ui) fn edit_raster(id: LayerId, edit: OverlayEdit) -> Self {
         Self::EditRaster {
             id,
             edit,
@@ -101,7 +101,7 @@ impl LayerUiAction {
         }
     }
 
-    fn edit_raster_drag(id: LayerId, edit: OverlayEdit, commit: bool) -> Self {
+    pub(in crate::ui) fn edit_raster_drag(id: LayerId, edit: OverlayEdit, commit: bool) -> Self {
         Self::EditRaster {
             id,
             edit,
@@ -109,7 +109,7 @@ impl LayerUiAction {
         }
     }
 
-    fn edit_vector(id: VectorLayerId, edit: VectorEdit) -> Self {
+    pub(in crate::ui) fn edit_vector(id: VectorLayerId, edit: VectorEdit) -> Self {
         Self::EditVector {
             id,
             edit,
@@ -117,7 +117,11 @@ impl LayerUiAction {
         }
     }
 
-    fn edit_vector_drag(id: VectorLayerId, edit: VectorEdit, commit: bool) -> Self {
+    pub(in crate::ui) fn edit_vector_drag(
+        id: VectorLayerId,
+        edit: VectorEdit,
+        commit: bool,
+    ) -> Self {
         Self::EditVector {
             id,
             edit,
@@ -175,6 +179,29 @@ impl LayersPanelState {
     pub(crate) fn clear_error(&mut self) {
         self.error = None;
         self.failed_unbound_path = None;
+    }
+
+    pub(in crate::ui) fn open_prompt_visible(&self) -> bool {
+        self.open_prompt_visible
+    }
+
+    pub(in crate::ui) fn toggle_open_prompt(&mut self) {
+        self.open_prompt_visible = !self.open_prompt_visible;
+        if self.open_prompt_visible {
+            self.focus_path_input = true;
+        }
+    }
+
+    pub(in crate::ui) fn band_math_builder_mut(&mut self) -> &mut BandMathBuilderState {
+        &mut self.band_math_builder
+    }
+
+    pub(in crate::ui) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(in crate::ui) fn failed_unbound_path(&self) -> Option<&PathBuf> {
+        self.failed_unbound_path.as_ref()
     }
 }
 
@@ -235,7 +262,7 @@ fn show_panel_header(
     ui.separator();
 }
 
-fn show_open_prompt(
+pub(in crate::ui) fn show_open_prompt(
     ui: &mut egui::Ui,
     state: &mut LayersPanelState,
     actions: &mut Vec<LayerUiAction>,
@@ -270,7 +297,7 @@ fn show_open_prompt(
     ui.separator();
 }
 
-fn show_unavailable_session_banner(
+pub(in crate::ui) fn show_unavailable_session_banner(
     ui: &mut egui::Ui,
     unavailable: &[UnavailableLayerNotice],
     actions: &mut Vec<LayerUiAction>,

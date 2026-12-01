@@ -46,7 +46,7 @@ fn toggle_mask_bit(
 
 /// Render live Band Math styling, stretch, and QA mask controls inside a
 /// raster layer card.
-pub(super) fn show_band_math_controls(
+pub(in crate::ui) fn show_band_math_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     bm: &BandMathSummary,
@@ -202,7 +202,7 @@ fn show_rgb_stretch_controls(
     });
 }
 
-fn show_qa_mask_controls(
+pub(in crate::ui) fn show_qa_mask_controls(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     bm: &BandMathSummary,
@@ -306,7 +306,7 @@ fn show_qa_mask_controls(
 /// controls (`show_style_controls = false` suppresses redundant single-epoch
 /// ramps when a Timeline layer is in `ScalarDiff` mode), and data-driven QA
 /// mask toggles, wrapping every emitted [`BandMathEdit`] via `wrap_edit`.
-pub(super) fn show_band_math_controls_with_options(
+pub(in crate::ui) fn show_band_math_controls_with_options(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     bm: &BandMathSummary,

@@ -9,6 +9,12 @@ use veldmap_core::geo::Camera;
 use crate::format;
 use crate::layers::{BandChannelSample, BandMathReadout, CursorReadout, CursorReadoutValue};
 
+/// User intent emitted by the bottom GIS status bar (quiet `Offline Mode` pill).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusBarAction {
+    SetOfflineMode(bool),
+}
+
 /// Read-only inputs rendered by the bottom GIS status bar.
 #[derive(Clone, Copy)]
 pub(crate) struct StatusBarInputs<'a> {
@@ -18,6 +24,8 @@ pub(crate) struct StatusBarInputs<'a> {
     pub(crate) camera: &'a Camera,
     pub(crate) viewport_height_px: f64,
     pub(crate) status_notice: Option<&'a str>,
+    pub(crate) offline_mode: bool,
+    pub(crate) offline_locked: bool,
 }
 
 fn format_unit_suffix(units: Option<&str>) -> String {
@@ -315,8 +323,13 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
 
 /// Render the bottom GIS status bar in a strictly single-line layout (never
 /// wrapping or resizing the globe viewport), right-pinning transient notices
-/// so copy/export confirmations remain visible on standard window widths.
-pub(crate) fn show_status_bar(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
+/// and the single quiet `Offline Mode` pill so networking state stays visible
+/// without duplicating controls in the top toolbar.
+pub(crate) fn show_status_bar(
+    ui: &mut egui::Ui,
+    inputs: StatusBarInputs<'_>,
+) -> Option<StatusBarAction> {
+    let mut action = None;
     let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 2));
     egui::Panel::bottom("gis_status_bar")
         .frame(frame)
@@ -326,17 +339,68 @@ pub(crate) fn show_status_bar(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
             // or showing MGRS never wraps, resizes the globe viewport, or
             // reallocates GPU offscreen/scratch targets.
             ui.set_clip_rect(ui.max_rect());
-            if let Some(notice) = inputs.status_notice {
-                egui::Sides::new()
-                    .shrink_left()
-                    .height(ui.available_height())
-                    .show(
-                        ui,
-                        |ui| {
-                            ui.shrink_clip_rect(ui.max_rect());
-                            render_readout_strip(ui, inputs);
-                        },
-                        |ui| {
+            let (_, right_action) = egui::Sides::new()
+                .shrink_left()
+                .height(ui.available_height())
+                .show(
+                    ui,
+                    |ui| {
+                        ui.shrink_clip_rect(ui.max_rect());
+                        render_readout_strip(ui, inputs);
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut emitted = None;
+                        if inputs.offline_locked {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::selectable(
+                                    true,
+                                    egui::RichText::new("Offline (locked)")
+                                        .small()
+                                        .color(super::WARN_TEXT_COLOR),
+                                )
+                                .small(),
+                            )
+                            .on_disabled_hover_text(
+                                "Launched in air-gap offline mode (--offline / VELDMAP_OFFLINE=1); networking is disabled.",
+                            );
+                        } else if inputs.offline_mode {
+                            if ui
+                                .add(
+                                    egui::Button::selectable(
+                                        true,
+                                        egui::RichText::new("Offline")
+                                            .small()
+                                            .color(super::WARN_TEXT_COLOR),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(
+                                    "Offline Mode active (blocks outgoing HTTP fetches while serving warm SQLite caches). Click to go Online.",
+                                )
+                                .clicked()
+                            {
+                                emitted = Some(StatusBarAction::SetOfflineMode(false));
+                            }
+                        } else if ui
+                            .add(
+                                egui::Button::selectable(
+                                    false,
+                                    egui::RichText::new("Online").small().weak(),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(
+                                "Online — click to switch to Offline Mode (blocks outgoing HTTP fetches while serving warm SQLite caches)",
+                            )
+                            .clicked()
+                        {
+                            emitted = Some(StatusBarAction::SetOfflineMode(true));
+                        }
+
+                        if let Some(notice) = inputs.status_notice {
+                            ui.separator();
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(notice)
@@ -347,74 +411,15 @@ pub(crate) fn show_status_bar(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
                                 .truncate(),
                             )
                             .on_hover_text(notice);
-                            ui.separator();
-                        },
-                    );
-            } else {
-                render_readout_strip(ui, inputs);
-            }
+                        }
+                        emitted
+                    },
+                );
+            action = right_action;
         });
+    action
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remote_unavailable_cursor_readout_tooltip_explains_cache_only_zoom_behavior() {
-        let base = CursorReadout {
-            layer_name: "S2 Red".to_owned(),
-            is_remote: true,
-            pixel: Some((10, 20)),
-            source_pixel_size_m: Some((10.0, 10.0)),
-            units: None,
-            has_affine_scaling: false,
-            log10_db: false,
-            provenance: None,
-            value: CursorReadoutValue::Unavailable,
-        };
-        let (text, tip) = format_cursor_readout(&base, true);
-        assert_eq!(text, "n/a @ (10,20)");
-        assert!(tip.contains("cache-only"), "expected remote hint: {tip}");
-
-        let (_, inspect_tip) = format_cursor_readout(&base, false);
-        assert!(
-            !inspect_tip.contains("cache-only"),
-            "inspect popover must not show cache-only hover hint: {inspect_tip}"
-        );
-        assert!(
-            inspect_tip.contains("failed or timed out"),
-            "inspect popover should explain remote read failure: {inspect_tip}"
-        );
-
-        let local = CursorReadout {
-            is_remote: false,
-            ..base.clone()
-        };
-        let (_, local_tip) = format_cursor_readout(&local, true);
-        assert!(!local_tip.contains("cache-only"));
-
-        // BandMath where float bands are cached but active remote SCL mask is uncached.
-        let bm_scl_missing = CursorReadout {
-            value: CursorReadoutValue::BandMath(BandMathReadout {
-                formula_label: "NDVI".to_owned(),
-                is_scalar: true,
-                computed: Some(0.5),
-                channels: vec![
-                    ("NIR".to_owned(), BandChannelSample::Value(0.6)),
-                    ("Red".to_owned(), BandChannelSample::Value(0.2)),
-                ],
-                qa_value: None,
-                qa_label: None,
-                qa_masked: false,
-                has_unavailable: true,
-            }),
-            ..base
-        };
-        let (_, bm_tip) = format_cursor_readout(&bm_scl_missing, true);
-        assert!(
-            bm_tip.contains("cache-only"),
-            "expected remote cache-only hint when BandMath has_unavailable is true: {bm_tip}"
-        );
-    }
-}
+#[path = "status_bar_tests.rs"]
+mod tests;

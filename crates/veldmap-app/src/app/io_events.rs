@@ -7,7 +7,7 @@ use veldmap_core::geo::FootprintBounds;
 
 use crate::layers::{LayerId, OverlayIoEvent, RemoteLayerKind};
 use crate::scene::SceneIoEvent;
-use crate::ui::workbench::WorkbenchTab;
+use crate::ui::sidebar::SidebarView;
 use crate::vectors::VectorIoEvent;
 
 use super::VeldmapApp;
@@ -36,10 +36,10 @@ impl VeldmapApp {
         if is_local {
             self.panels.layers.on_layer_opened();
             if params.restore_id.is_none() {
-                self.open_workbench_tab(WorkbenchTab::Layers);
+                self.open_sidebar_view(SidebarView::Main);
             }
-        } else if params.restore_id.is_none() && !self.panels.workbench_open {
-            self.open_workbench_tab(WorkbenchTab::Layers);
+        } else if params.restore_id.is_none() && !self.panels.sidebar_open {
+            self.open_sidebar_view(SidebarView::Main);
         }
 
         let saved_slot = self.restore_tracker.on_opened(
@@ -89,7 +89,7 @@ impl VeldmapApp {
             self.panels
                 .layers
                 .note_failed_path(path, error, can_assign_crs);
-            self.open_workbench_tab(WorkbenchTab::Layers);
+            self.open_sidebar_view(SidebarView::Main);
         }
     }
 
@@ -140,7 +140,7 @@ impl VeldmapApp {
                     self.panels
                         .layers
                         .note_failed_path(path, error, can_assign_crs);
-                    self.open_workbench_tab(WorkbenchTab::Layers);
+                    self.open_sidebar_view(SidebarView::Main);
                 }
                 SceneIoEvent::Raster(OverlayIoEvent::Failed {
                     path,
@@ -207,8 +207,8 @@ impl VeldmapApp {
                             "Failed to open remote overlay layer"
                         );
                         let msg = format!("{} '{title}': {error}", kind.label());
-                        if self.panels.workbench_open
-                            && self.panels.workbench_tab == WorkbenchTab::CloudStac
+                        if self.panels.sidebar_open
+                            && self.panels.sidebar.view == SidebarView::StacBrowser
                         {
                             self.scene.mutate_stac(|s| s.set_error(msg));
                         } else {

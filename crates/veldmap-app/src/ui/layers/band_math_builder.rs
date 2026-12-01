@@ -64,7 +64,7 @@ fn qa_schema_combo_label(schema: &QaMaskSchema) -> String {
     }
 }
 
-pub(super) fn has_band_math_inputs(layers: &[LayerSummary]) -> bool {
+pub(in crate::ui) fn has_band_math_inputs(layers: &[LayerSummary]) -> bool {
     layers.iter().any(|layer| match &layer.kind {
         LayerSummaryKind::SingleRaster(single) => !single.band_options.is_empty(),
         LayerSummaryKind::DemMosaic(_) => true,
@@ -120,8 +120,8 @@ fn collect_band_choices(layers: &[LayerSummary]) -> Vec<BandChoice> {
 
 /// Transient UI state for the Layers-panel Band Math / RGB Composite builder.
 #[derive(Clone, Debug)]
-pub(super) struct BandMathBuilderState {
-    pub(super) open: bool,
+pub(in crate::ui) struct BandMathBuilderState {
+    pub(in crate::ui) open: bool,
     template: BuilderTemplate,
     custom_expr_text: String,
     title: String,
@@ -360,7 +360,7 @@ fn build_local_band_math_spec(
 /// Render the collapsible Band Math / RGB Composite builder inside the Layers
 /// panel so analysts can combine bands from local multi-band GeoTIFFs, distinct
 /// loaded raster layers, or global `DemMosaic` layers.
-pub(super) fn show_band_math_builder(
+pub(in crate::ui) fn show_band_math_builder(
     ui: &mut egui::Ui,
     layers: &[LayerSummary],
     state: &mut BandMathBuilderState,

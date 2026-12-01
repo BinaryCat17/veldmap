@@ -3,7 +3,7 @@
 //! consuming `veldmap_net::CatalogProvider` directly (zero `layers -> stac`
 //! back-edges).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -140,6 +140,9 @@ pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
     pub(in crate::layers) has_qa: bool,
     pub(in crate::layers) source_pixel_size_m_bits: Option<(u64, u64)>,
     pub(in crate::layers) has_last_error: bool,
+    pub(in crate::layers) discovered_tick_count: usize,
+    pub(in crate::layers) discovered_date_bounds: Option<(UtcDate, UtcDate)>,
+    pub(in crate::layers) winning_center_date: Option<UtcDate>,
 }
 
 /// Presentation-only summary DTO for a live [`CatalogTemporalMosaic`] layer.
@@ -162,6 +165,13 @@ pub(crate) struct CatalogMosaicSummary {
     pub(crate) epoch_a_date: Option<String>,
     pub(crate) epoch_b_date: String,
     pub(crate) temporal_mode: SceneTemporalMode,
+    /// Sorted unique acquisition dates discovered for the active MGRS viewport
+    /// paired with the clearest (minimum finite) cloud cover percentage on
+    /// each date.
+    pub(crate) discovered_ticks: Vec<(UtcDate, Option<f32>)>,
+    /// Acquisition date of the winning (clearest, highest-priority) scene in
+    /// the closest-to-center visible MGRS tile, if any.
+    pub(crate) winning_center_date: Option<UtcDate>,
     pub(crate) band_math: BandMathSummary,
     pub(crate) diff_colormap: ColormapId,
     pub(crate) diff_invert_colormap: bool,
@@ -1350,6 +1360,94 @@ impl CatalogTemporalMosaic {
         self.in_flight_hydrate_ids.clear();
     }
 
+    /// Aggregate sorted unique `(UtcDate, Option<f32> cloud_cover)` acquisition
+    /// ticks discovered for the visible MGRS tiles (falling back to all cached
+    /// discovery pages when no tiles are currently visible, and merging planned
+    /// scene dates as fallback). On dates with multiple acquisitions, retains
+    /// the clearest (minimum finite) cloud cover percentage.
+    pub(in crate::layers) fn discovered_ticks(&self) -> Vec<(UtcDate, Option<f32>)> {
+        fn record(by_date: &mut BTreeMap<UtcDate, Option<f32>>, date: UtcDate, cloud: Option<f32>) {
+            let finite_cloud = cloud.filter(|c| c.is_finite()).map(|c| c.clamp(0.0, 100.0));
+            by_date
+                .entry(date)
+                .and_modify(|existing| match (*existing, finite_cloud) {
+                    (Some(cur), Some(next)) if next < cur => *existing = Some(next),
+                    (None, Some(next)) => *existing = Some(next),
+                    _ => {}
+                })
+                .or_insert(finite_cloud);
+        }
+
+        let mut by_date: BTreeMap<UtcDate, Option<f32>> = BTreeMap::new();
+        let filter_by_visible = !self.visible_mgrs.is_empty();
+        let mut matched_visible = false;
+        for ((tile, _month), page) in self.discover_cache.iter() {
+            if filter_by_visible && !self.visible_mgrs.iter().any(|t| t == tile) {
+                continue;
+            }
+            matched_visible = true;
+            for item in &page.items {
+                if let Some(date) = item.datetime.as_deref().and_then(UtcDate::parse_iso) {
+                    record(&mut by_date, date, item.cloud_cover);
+                }
+            }
+        }
+        // If visible MGRS tiles have no cached pages yet (e.g., mid-pan),
+        // fall back to planned scene provenance so ticks stay informative.
+        if !matched_visible || by_date.is_empty() {
+            for planned in self
+                .planned_epoch_b
+                .iter()
+                .chain(self.planned_epoch_a.iter())
+            {
+                let date = planned
+                    .provenance
+                    .acquisition_utc
+                    .as_deref()
+                    .and_then(UtcDate::parse_iso)
+                    .or_else(|| UtcDate::parse_iso(&planned.provenance.date_label));
+                if let Some(d) = date {
+                    record(&mut by_date, d, planned.provenance.cloud_cover);
+                }
+            }
+        }
+        by_date.into_iter().collect()
+    }
+
+    /// Acquisition date of the winning (clearest, highest-priority) scene in
+    /// the closest-to-center visible MGRS tile (`planned_epoch_b` is stored
+    /// back-to-front painter's order, so the final element is the winning
+    /// center-tile scene).
+    pub(in crate::layers) fn winning_center_date(&self) -> Option<UtcDate> {
+        let parse_prov = |p: &PlannedCatalogScene| {
+            p.provenance
+                .acquisition_utc
+                .as_deref()
+                .and_then(UtcDate::parse_iso)
+                .or_else(|| UtcDate::parse_iso(&p.provenance.date_label))
+        };
+        if let Some(center_tile) = self.visible_mgrs.first()
+            && let Some(date) = self
+                .planned_epoch_b
+                .iter()
+                .rev()
+                .find(|p| p.provenance.mgrs_tile.as_deref() == Some(center_tile.as_str()))
+                .and_then(parse_prov)
+        {
+            return Some(date);
+        }
+        self.planned_epoch_b.iter().rev().find_map(parse_prov)
+    }
+
+    /// Combined `(min_date, max_date)` UTC span across discovered acquisition
+    /// ticks for this live mosaic, if any.
+    pub(in crate::layers) fn date_bounds(&self) -> Option<(UtcDate, UtcDate)> {
+        let ticks = self.discovered_ticks();
+        let first = ticks.first()?.0;
+        let last = ticks.last()?.0;
+        Some((first, last))
+    }
+
     pub(in crate::layers) fn frame_snapshot(&self) -> CatalogMosaicFrameSnapshot {
         let (too_coarse, visible_mgrs_count) = match &self.last_decision {
             CatalogCascadeDecision::TooCoarse {
@@ -1360,6 +1458,11 @@ impl CatalogTemporalMosaic {
         let has_qa = self
             .ready_epoch_b_iter()
             .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
+        let discovered_ticks = self.discovered_ticks();
+        let discovered_date_bounds = discovered_ticks
+            .first()
+            .zip(discovered_ticks.last())
+            .map(|(a, b)| (a.0, b.0));
         CatalogMosaicFrameSnapshot {
             too_coarse,
             active_stream_kind: self.active_stream_kind.clone(),
@@ -1375,6 +1478,9 @@ impl CatalogTemporalMosaic {
                 .source_pixel_size_m()
                 .map(|(x, y)| (x.to_bits(), y.to_bits())),
             has_last_error: self.last_error.is_some(),
+            discovered_tick_count: discovered_ticks.len(),
+            discovered_date_bounds,
+            winning_center_date: self.winning_center_date(),
         }
     }
 
@@ -1408,6 +1514,8 @@ impl CatalogTemporalMosaic {
             .ready_epoch_b_iter()
             .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
         let band_math = build_band_math_summary(&self.band_math_style, 0, 0, None, has_qa, None);
+        let discovered_ticks = self.discovered_ticks();
+        let winning_center_date = self.winning_center_date();
         CatalogMosaicSummary {
             lens: self.lens.clone(),
             active_stream_kind: self.active_stream_kind.clone(),
@@ -1426,6 +1534,8 @@ impl CatalogTemporalMosaic {
             epoch_a_date: date_a.map(UtcDate::format_iso),
             epoch_b_date: date_b.format_iso(),
             temporal_mode: self.clock_snapshot.mode(),
+            discovered_ticks,
+            winning_center_date,
             band_math,
             diff_colormap: self.diff_style.colormap,
             diff_invert_colormap: self.diff_style.invert_colormap,

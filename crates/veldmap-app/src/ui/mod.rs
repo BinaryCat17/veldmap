@@ -1,11 +1,12 @@
-//! `egui` workstation UI chrome: top toolbar, collapsible `Layers` | `Cloud /
-//! STAC` workbench, 3-tab Settings modal, Export PNG modal, CRS picker,
-//! geodesic measurement panel, status bar, and floating GIS HUD widgets
-//! (including split-screen swipe controls).
+//! `egui` workstation UI chrome: top toolbar, left Lenses & Sources sidebar
+//! (with Site switcher, Domain Packs, 1-click Lenses, Terrain Drape modifier,
+//! Sources checklist, and secondary Advanced / EO Tools), viewport-docked
+//! Timeline Ribbon & Resolution/Metered HUD pill, 3-tab Settings modal,
+//! Export PNG/GeoTIFF modals, CRS picker, geodesic measurement panel, single-
+//! line status bar with quiet Offline Mode pill, and floating GIS HUD widgets.
 
 pub(crate) mod analytics;
 pub(crate) mod basemap;
-pub(crate) mod clock_bar;
 pub(crate) mod crs_picker;
 pub(crate) mod export_geotiff;
 pub(crate) mod export_png;
@@ -14,13 +15,14 @@ pub(crate) mod inspect_popover;
 pub(crate) mod layers;
 pub(crate) mod measure;
 pub(crate) mod settings;
+pub(crate) mod sidebar;
 pub(crate) mod stac;
 pub(crate) mod status_bar;
 #[cfg(test)]
 pub(super) mod test_harness;
+pub(crate) mod timeline_ribbon;
 pub(crate) mod toolbar;
 mod widgets;
-pub(crate) mod workbench;
 
 use eframe::egui;
 

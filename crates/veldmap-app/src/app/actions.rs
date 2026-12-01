@@ -6,22 +6,28 @@ use eframe::egui;
 
 use crate::analytics::AnalyticsMode;
 use crate::format;
-use crate::layers::{DemMosaicOpenRequest, LayerId, OverlayEdit, TimelineEdit};
+use crate::layers::{
+    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicOpenRequest, DemMosaicEdit,
+    DemMosaicOpenRequest, LayerId, LayerSummaryKind, OverlayEdit, TimelineCompareMode,
+    TimelineEdit,
+};
 use crate::measure::{MeasureMode, MeasureSession};
-use crate::stac::StacSession;
+use crate::stac::{AuthTrust, StacSession};
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
+use crate::storage::sites::find_starter_site;
 use crate::ui::analytics::AnalyticsUiAction;
 use crate::ui::basemap::BasemapUiAction;
-use crate::ui::clock_bar::ClockBarAction;
 use crate::ui::crs_picker::CrsPickerAction;
 use crate::ui::hud::SwipeHudAction;
 use crate::ui::layers::{EditPersist, LayerUiAction};
 use crate::ui::measure::MeasureAction;
 use crate::ui::settings::{SettingsAction, SettingsTab};
+use crate::ui::sidebar::{SidebarAction, SidebarView};
 use crate::ui::stac::StacUiAction;
+use crate::ui::status_bar::StatusBarAction;
+use crate::ui::timeline_ribbon::{RibbonCompareChoice, TimelineRibbonAction};
 use crate::ui::toolbar::ToolbarAction;
-use crate::ui::workbench::WorkbenchTab;
 use crate::vectors::VectorLayerId;
 
 use super::VeldmapApp;
@@ -170,7 +176,7 @@ impl VeldmapApp {
                 }
                 LayerUiAction::UseVectorAsStacAoi(id) => {
                     self.use_vector_as_stac_aoi(id);
-                    self.open_workbench_tab(WorkbenchTab::CloudStac);
+                    self.open_sidebar_view(SidebarView::StacBrowser);
                     needs_repaint = true;
                 }
                 LayerUiAction::AnalyzeVectorAoi(id) => {
@@ -392,7 +398,7 @@ impl VeldmapApp {
                     {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.open_sidebar_view(SidebarView::Main);
                             self.persist_session_snapshot(false, &[]);
                         }
                         Err(err) => {
@@ -408,7 +414,7 @@ impl VeldmapApp {
                     {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.open_sidebar_view(SidebarView::Main);
                             self.persist_session_snapshot(false, &[]);
                             self.set_status_notice(
                                 "Added COP-DEM GLO-30 Global DEM. Zoom in to stream 30 m terrain tiles."
@@ -428,7 +434,7 @@ impl VeldmapApp {
                     {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_workbench_tab(WorkbenchTab::Layers);
+                            self.open_sidebar_view(SidebarView::Main);
                             self.persist_session_snapshot(false, &[]);
                             self.set_status_notice(
                                 "Added Sentinel-2 L2A Live Mosaic. Zoom in to stream 10 m scenes."
@@ -498,7 +504,7 @@ impl VeldmapApp {
                             &xyz_settings,
                         );
                         self.persist_session_snapshot(false, &[]);
-                        self.open_workbench_tab(WorkbenchTab::Layers);
+                        self.open_sidebar_view(SidebarView::Main);
                     }
                 }
                 self.panels
@@ -559,7 +565,8 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 ToolbarAction::OpenPathPrompt => {
-                    self.open_workbench_tab(WorkbenchTab::Layers);
+                    self.panels.sidebar.advanced_open = true;
+                    self.open_sidebar_view(SidebarView::Main);
                     self.panels.layers.show_open_prompt();
                     needs_repaint = true;
                 }
@@ -598,17 +605,13 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
-                ToolbarAction::ToggleLayersPanel => {
-                    self.toggle_workbench_tab(WorkbenchTab::Layers);
-                    needs_repaint = true;
-                }
-                ToolbarAction::ToggleCloudPanel => {
-                    self.toggle_workbench_tab(WorkbenchTab::CloudStac);
+                ToolbarAction::ToggleSidebar => {
+                    self.toggle_sidebar();
                     needs_repaint = true;
                 }
                 ToolbarAction::ShowUnavailableSessionLayers => {
                     self.restore_tracker.unhide_notices();
-                    self.open_workbench_tab(WorkbenchTab::Layers);
+                    self.open_sidebar_view(SidebarView::Main);
                     needs_repaint = true;
                 }
                 ToolbarAction::ToggleMeasureTool => {
@@ -665,37 +668,6 @@ impl VeldmapApp {
                         .storage
                         .mutate_settings(|s| s.show_graticule = show_graticule);
                 }
-                ToolbarAction::SetOfflineMode(offline) => {
-                    if self.scene.is_offline_locked() {
-                        self.set_status_notice(
-                            "Offline Mode is locked by --offline / VELDMAP_OFFLINE.".to_owned(),
-                        );
-                        needs_repaint = true;
-                    } else {
-                        match self.scene.set_offline_mode(offline) {
-                            Ok(changed) => {
-                                needs_repaint |=
-                                    self.storage.mutate_settings(|s| s.offline_mode = offline);
-                                self.panels
-                                    .settings
-                                    .set_draft_offline_mode(self.storage.settings().offline_mode);
-                                if changed {
-                                    self.set_status_notice(if offline {
-                                        "Switched to Offline Mode (serving warm local caches)."
-                                            .to_owned()
-                                    } else {
-                                        "Switched Online.".to_owned()
-                                    });
-                                    needs_repaint = true;
-                                }
-                            }
-                            Err(err) => {
-                                self.set_status_notice(err);
-                                needs_repaint = true;
-                            }
-                        }
-                    }
-                }
                 ToolbarAction::Basemap(basemap_action) => {
                     needs_repaint |= self.apply_basemap_action(basemap_action);
                 }
@@ -704,58 +676,344 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    pub(super) fn apply_clock_bar_actions(&mut self, actions: Vec<ClockBarAction>) -> bool {
+    pub(super) fn apply_status_bar_action(&mut self, action: StatusBarAction) -> bool {
+        match action {
+            StatusBarAction::SetOfflineMode(offline) => {
+                if self.scene.is_offline_locked() {
+                    self.set_status_notice(
+                        "Offline Mode is locked by --offline / VELDMAP_OFFLINE.".to_owned(),
+                    );
+                    return true;
+                }
+                match self.scene.set_offline_mode(offline) {
+                    Ok(changed) => {
+                        let mut repaint =
+                            self.storage.mutate_settings(|s| s.offline_mode = offline);
+                        self.panels
+                            .settings
+                            .set_draft_offline_mode(self.storage.settings().offline_mode);
+                        if changed {
+                            self.set_status_notice(if offline {
+                                "Switched to Offline Mode (serving warm local caches).".to_owned()
+                            } else {
+                                "Switched Online.".to_owned()
+                            });
+                            repaint = true;
+                        }
+                        repaint
+                    }
+                    Err(err) => {
+                        self.set_status_notice(err);
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_sidebar_actions(&mut self, actions: Vec<SidebarAction>) -> bool {
         let mut needs_repaint = false;
+        let mut session_dirty = false;
         for action in actions {
             match action {
-                ClockBarAction::SetDate(date) => {
+                SidebarAction::SelectDomainPack(pack_id) => {
+                    self.set_domain_pack(&pack_id);
+                    needs_repaint = true;
+                }
+                SidebarAction::ActivateStarterSite(site_id) => {
+                    if let Some(site) = find_starter_site(&site_id) {
+                        self.apply_site(&site, AuthTrust::LocalSession);
+                        needs_repaint = true;
+                    }
+                }
+                SidebarAction::ActivateSavedSite(site_id) => {
+                    let found = self
+                        .storage
+                        .session()
+                        .saved_sites
+                        .iter()
+                        .find(|s| s.id == site_id)
+                        .cloned();
+                    if let Some(site) = found {
+                        self.apply_site(&site, AuthTrust::LocalSession);
+                        needs_repaint = true;
+                    }
+                }
+                SidebarAction::PinCurrentAsSite(raw_name) => {
+                    let trimmed = raw_name.trim();
+                    let name = if trimmed.is_empty() {
+                        let (lat, lon) = self.camera.center();
+                        format!("Site · {}", format::format_lat_lon(lat, lon))
+                    } else {
+                        trimmed.to_owned()
+                    };
+                    let _ = self.pin_current_as_site(name);
+                    needs_repaint = true;
+                }
+                SidebarAction::DeleteSavedSite(site_id) => {
+                    let removed = self.storage.mutate_session(|s| {
+                        let _ = s.remove_site(&site_id);
+                    });
+                    if removed {
+                        self.set_status_notice("Removed pinned site.".to_owned());
+                        needs_repaint = true;
+                    }
+                }
+                SidebarAction::OpenCatalogMosaicWithLens(lens) => {
+                    let label = lens.label();
+                    let req = CatalogMosaicOpenRequest {
+                        lens,
+                        ..CatalogMosaicOpenRequest::default()
+                    };
+                    match self.scene.open_catalog_mosaic(req) {
+                        Ok(_) => {
+                            session_dirty = true;
+                            self.set_status_notice(format!(
+                                "Added Sentinel-2 L2A Live Mosaic ({label}). Zoom in to stream 10 m scenes."
+                            ));
+                        }
+                        Err(err) => {
+                            self.panels.layers.push_error(err);
+                        }
+                    }
+                    needs_repaint = true;
+                }
+                SidebarAction::SetLocalLens { id, spec } => {
+                    match self.scene.set_local_lens(id, spec.map(|b| *b)) {
+                        Ok(changed) => {
+                            needs_repaint |= changed;
+                            session_dirty |= changed;
+                        }
+                        Err(err) => {
+                            self.panels.layers.push_error(err);
+                            needs_repaint = true;
+                        }
+                    }
+                }
+                SidebarAction::SetTerrainDrapeEnabled(enabled) => {
+                    let _ = self.scene.set_terrain_drape_enabled(enabled);
+                    session_dirty = true;
+                    needs_repaint = true;
+                }
+                SidebarAction::EditTerrainDrape(edit) => {
+                    let _ = self.scene.edit_terrain_drape(edit);
+                    session_dirty = true;
+                    needs_repaint = true;
+                }
+                SidebarAction::SetTerrainDrapeOpacity { opacity, commit } => {
+                    if let Some(id) = self.scene.terrain_drape_layer_id() {
+                        let changed = self
+                            .scene
+                            .edit_overlay(id, OverlayEdit::SetOpacity(opacity));
+                        needs_repaint |= changed;
+                        if commit {
+                            session_dirty = true;
+                        }
+                    }
+                }
+                SidebarAction::RetryTerrainDrapeFailed => {
+                    if let Some(id) = self.scene.terrain_drape_layer_id() {
+                        needs_repaint |= self
+                            .scene
+                            .edit_overlay(id, OverlayEdit::DemMosaic(DemMosaicEdit::RetryFailed));
+                    }
+                }
+            }
+        }
+        if session_dirty {
+            self.persist_session_snapshot(false, &[]);
+        }
+        needs_repaint
+    }
+
+    fn apply_ribbon_compare_choice(&mut self, choice: RibbonCompareChoice) -> bool {
+        let summaries = self.scene.overlays().layer_summaries_arc();
+        let primary_catalog = summaries
+            .iter()
+            .rev()
+            .find(|l| l.visible && matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)))
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .rev()
+                    .find(|l| matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)))
+            })
+            .map(|l| l.id);
+        if let Some(id) = primary_catalog {
+            let mode = match choice {
+                RibbonCompareChoice::Off => CatalogMosaicCompareMode::Single,
+                RibbonCompareChoice::EpochSwipe => CatalogMosaicCompareMode::EpochSwipe,
+                RibbonCompareChoice::ScalarDiff => CatalogMosaicCompareMode::ScalarDiff,
+                RibbonCompareChoice::CrossFade => {
+                    CatalogMosaicCompareMode::CrossFade { blend_t: 0.5 }
+                }
+            };
+            let changed = self.scene.edit_overlay(
+                id,
+                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(mode)),
+            );
+            if matches!(choice, RibbonCompareChoice::EpochSwipe) {
+                self.activate_intra_layer_swipe(id);
+                return true;
+            } else if self.swipe.intra_layer_id() == Some(id) {
+                self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                return true;
+            }
+            return changed;
+        }
+
+        let primary_timeline = summaries
+            .iter()
+            .rev()
+            .find(|l| l.visible && matches!(l.kind, LayerSummaryKind::Timeline(_)))
+            .or_else(|| {
+                summaries
+                    .iter()
+                    .rev()
+                    .find(|l| matches!(l.kind, LayerSummaryKind::Timeline(_)))
+            })
+            .and_then(|l| match &l.kind {
+                LayerSummaryKind::Timeline(tl) => {
+                    let ref_idx = tl
+                        .compare
+                        .ref_idx()
+                        .or_else(|| tl.active_idx.checked_sub(1))
+                        .or_else(|| (tl.epochs.len() > 1).then_some(0));
+                    Some((l.id, ref_idx))
+                }
+                _ => None,
+            });
+        if let Some((id, ref_idx)) = primary_timeline {
+            let mode = match (choice, ref_idx) {
+                (RibbonCompareChoice::Off, _) | (_, None) => TimelineCompareMode::Single,
+                (RibbonCompareChoice::EpochSwipe, Some(r)) => {
+                    TimelineCompareMode::EpochSwipe { ref_idx: r }
+                }
+                (RibbonCompareChoice::ScalarDiff, Some(r)) => {
+                    TimelineCompareMode::ScalarDiff { ref_idx: r }
+                }
+                (RibbonCompareChoice::CrossFade, Some(r)) => TimelineCompareMode::CrossFade {
+                    ref_idx: r,
+                    blend_t: 0.5,
+                },
+            };
+            let changed = self.scene.edit_overlay(
+                id,
+                OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
+            );
+            if matches!(choice, RibbonCompareChoice::EpochSwipe) && ref_idx.is_some() {
+                self.activate_intra_layer_swipe(id);
+                return true;
+            } else if self.swipe.intra_layer_id() == Some(id) {
+                self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                return true;
+            }
+            return changed;
+        }
+        false
+    }
+
+    pub(super) fn apply_timeline_ribbon_actions(
+        &mut self,
+        actions: Vec<TimelineRibbonAction>,
+    ) -> bool {
+        let mut needs_repaint = false;
+        let mut session_dirty = false;
+        for action in actions {
+            match action {
+                TimelineRibbonAction::SetDate(date) => {
                     if self.scene.set_scene_clock_date(date) {
                         self.sync_gibs_date_from_clock();
                         needs_repaint = true;
                     }
                 }
-                ClockBarAction::StepDays(delta) => {
+                TimelineRibbonAction::StepDays(delta) => {
                     let next = self.scene.scene_clock().active_date().add_days(delta);
                     if self.scene.set_scene_clock_date(next) {
                         self.sync_gibs_date_from_clock();
                         needs_repaint = true;
                     }
                 }
-                ClockBarAction::SetMode(mode) => {
+                TimelineRibbonAction::SetMode(mode) => {
                     if self.scene.set_scene_clock_mode(mode) {
-                        self.persist_session_snapshot(false, &[]);
+                        session_dirty = true;
                         needs_repaint = true;
                     }
                 }
-                ClockBarAction::ToggleCompare => {
+                TimelineRibbonAction::ToggleCompare => {
                     let mut changed = false;
                     if self.scene.scene_clock().comparison().is_some() {
+                        changed |= self.apply_ribbon_compare_choice(RibbonCompareChoice::Off);
                         changed |= self.scene.clear_scene_clock_comparison();
-                        if let Some(swipe_id) = self.swipe.intra_layer_id() {
-                            let is_catalog_mosaic =
-                                self.scene.overlays().layer_summaries_arc().iter().any(|s| {
-                                    s.id == swipe_id
-                                        && matches!(
-                                            s.kind,
-                                            crate::layers::LayerSummaryKind::CatalogMosaic(_)
-                                        )
-                                });
-                            if is_catalog_mosaic {
-                                self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                                changed = true;
-                            }
-                        }
                     } else {
                         let date_b = self.scene.scene_clock().active_date();
-                        let date_a = date_b.add_days(-30);
+                        // Prefer a prior discovered acquisition at least 5 days earlier if available.
+                        let summaries = self.scene.overlays().layer_summaries_arc();
+                        let prior_tick = summaries.iter().rev().find_map(|l| match &l.kind {
+                            LayerSummaryKind::CatalogMosaic(cm) => cm
+                                .discovered_ticks
+                                .iter()
+                                .rev()
+                                .find(|(d, _)| {
+                                    let gap = date_b.days_since(*d);
+                                    (5..=120).contains(&gap)
+                                })
+                                .map(|(d, _)| *d),
+                            _ => None,
+                        });
+                        let date_a = prior_tick.unwrap_or_else(|| date_b.add_days(-30));
                         changed |= self.scene.pin_scene_clock_comparison(date_a, date_b);
+                        changed |=
+                            self.apply_ribbon_compare_choice(RibbonCompareChoice::EpochSwipe);
                     }
                     if changed {
-                        self.persist_session_snapshot(false, &[]);
+                        session_dirty = true;
                         needs_repaint = true;
                     }
                 }
-                ClockBarAction::SetAutoStreamPaused(paused) => {
+                TimelineRibbonAction::SetCompareChoice(choice) => {
+                    if matches!(choice, RibbonCompareChoice::Off) {
+                        let _ = self.apply_ribbon_compare_choice(RibbonCompareChoice::Off);
+                        let _ = self.scene.clear_scene_clock_comparison();
+                        session_dirty = true;
+                        needs_repaint = true;
+                    } else if self.apply_ribbon_compare_choice(choice) {
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
+                }
+                TimelineRibbonAction::StepEpochADays(delta) => {
+                    if let Some(cmp) = self.scene.scene_clock().comparison() {
+                        let next_a = cmp.epoch_a_date().add_days(delta);
+                        if self
+                            .scene
+                            .pin_scene_clock_comparison(next_a, cmp.epoch_b_date())
+                        {
+                            session_dirty = true;
+                            needs_repaint = true;
+                        }
+                    }
+                }
+                TimelineRibbonAction::SetMaxCloudCover {
+                    layer_id,
+                    is_catalog,
+                    max_cloud_cover,
+                    commit,
+                } => {
+                    let edit = if is_catalog {
+                        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetMaxCloudCover(
+                            max_cloud_cover,
+                        ))
+                    } else {
+                        OverlayEdit::Timeline(TimelineEdit::SetCloudFilter(Some(max_cloud_cover)))
+                    };
+                    let changed = self.scene.edit_overlay(layer_id, edit);
+                    needs_repaint |= changed;
+                    if commit {
+                        session_dirty = true;
+                    }
+                }
+                TimelineRibbonAction::SetAutoStreamPaused(paused) => {
                     match self.scene.set_scene_clock_paused(paused) {
                         Ok(changed) => {
                             if changed {
@@ -765,7 +1023,7 @@ impl VeldmapApp {
                                 } else {
                                     "Live streaming resumed.".to_owned()
                                 });
-                                self.persist_session_snapshot(false, &[]);
+                                session_dirty = true;
                                 needs_repaint = true;
                             }
                         }
@@ -776,6 +1034,9 @@ impl VeldmapApp {
                     }
                 }
             }
+        }
+        if session_dirty {
+            self.persist_session_snapshot(false, &[]);
         }
         needs_repaint
     }
@@ -816,7 +1077,7 @@ impl VeldmapApp {
                     self.panels.stac.clear_copy_notice();
                     self.scene
                         .mutate_stac(|s| s.set_aoi_geometry(poly, "Measured Area".to_owned()));
-                    self.open_workbench_tab(WorkbenchTab::CloudStac);
+                    self.open_sidebar_view(SidebarView::StacBrowser);
                     self.set_status_notice("Measured polygon set as STAC AOI.".to_owned());
                 }
                 true

@@ -482,10 +482,6 @@ impl AppSession {
     }
 
     /// Remove a saved Site by ID. Returns `true` if a Site was removed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to Slice 6B-1a-2 Site switcher UI")
-    )]
     pub(crate) fn remove_site(&mut self, id: &str) -> bool {
         let before = self.saved_sites.len();
         self.saved_sites.retain(|site| site.id != id);

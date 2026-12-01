@@ -165,7 +165,7 @@ fn show_cloud_filter_row(
     });
 }
 
-pub(super) fn show_timeline_controls(
+pub(in crate::ui) fn show_timeline_controls(
     ui: &mut egui::Ui,
     id: LayerId,
     tl: &TimelineSummary,

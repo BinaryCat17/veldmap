@@ -103,11 +103,7 @@ pub(crate) struct SingleRasterSummary {
     /// vertical GeoKeys `4096`–`4099` are present on the source).
     pub(crate) vertical_geokey_label: Option<String>,
     /// Reversible local multispectral lens summary (available recipes, resolved
-    /// band roles, and active lens state if any; surfaced in `6B-1a-2` Sidebar).
-    #[expect(
-        dead_code,
-        reason = "consumed by Slice 6B-1a-2 Lenses & Sources Sidebar"
-    )]
+    /// band roles, and active lens state if any).
     pub(crate) local_lens: Box<LocalLensSummary>,
 }
 

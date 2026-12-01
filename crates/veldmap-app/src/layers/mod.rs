@@ -49,22 +49,24 @@ pub(crate) use cursor::{
     ClickInspectLayerEntry, CursorEpochSide, CursorReadout, CursorReadoutValue, CursorSwipeFilter,
     DiffEpochSample,
 };
+#[cfg(test)]
+pub(crate) use dem_mosaic::DemMosaicSummary;
 pub(crate) use dem_mosaic::{
     DemMosaicOpenRequest, DemMosaicPersistEntry, DemMosaicPreset, GeocellCoord,
     sanitize_dem_mosaic_base_url,
 };
-pub(crate) use local_lens::{LocalBandRoleOverride, LocalLensSpec};
+pub(crate) use local_lens::{LocalBandRoleOverride, LocalLensSpec, LocalLensSummary};
 pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
-#[cfg(test)]
-pub(crate) use mosaic::SceneProvenance;
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
     CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER, external_bands_from_stac_asset,
     resolve_stac_item_recipe_assets,
 };
+#[cfg(test)]
+pub(crate) use mosaic::{CatalogMosaicSummary, SceneProvenance};
 pub(crate) use persist::{
     BandAssetPersistEntry, CatalogMosaicPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo,
     TimelinePersistEntry,
@@ -74,6 +76,7 @@ pub(crate) use style::{
 };
 pub(crate) use summary::{
     CategoricalSummary, LayerSummary, LayerSummaryKind, ReliefSummary, ScientificSummary,
+    SingleRasterSummary,
 };
 #[cfg(test)]
 pub(crate) use timeline::TimelineEpochPersistEntry;

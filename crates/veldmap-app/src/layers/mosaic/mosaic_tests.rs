@@ -673,3 +673,132 @@ fn discover_cache_revalidates_expired_active_pages_online_and_preserves_stale_pa
     assert!((summary.diff_stretch_min - (-0.123_456_789)).abs() < 1e-12);
     assert!((summary.diff_stretch_max - 0.987_654_321).abs() < 1e-12);
 }
+
+#[test]
+fn catalog_mosaic_projects_deduplicated_cloud_ticks_winning_center_date_and_date_bounds() {
+    let target = UtcDate::new(2025, 7, 16).expect("target date");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            max_cloud_cover: 60.0,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    // `32TLS` is closest-to-center; `32TLT` is an adjacent visible tile; `33UXP` is off-screen.
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned(), "32TLT".to_owned()],
+        CatalogStreamKind::BandMath("ndvi".to_owned()),
+    );
+
+    let june = YearMonth::new(2025, 6).expect("june");
+    let july = YearMonth::new(2025, 7).expect("july");
+    let t0 = Instant::now();
+
+    // Feed 32TLS June + July pages, 32TLT July page (with clearer pass on 2025-07-15),
+    // and off-screen 33UXP page (must be excluded when visible_mgrs is non-empty).
+    let _ = mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        june,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_32TLS_20250625",
+                "2025-06-25T10:20:00Z",
+                None,
+                "32TLS",
+            )],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let _ = mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![
+                make_tick(
+                    "S2_32TLS_20250715",
+                    "2025-07-15T10:20:00Z",
+                    Some(18.0),
+                    "32TLS",
+                ),
+                make_tick(
+                    "S2_32TLS_20250725",
+                    "2025-07-25T10:20:00Z",
+                    Some(42.0),
+                    "32TLS",
+                ),
+            ],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let _ = mosaic.on_discover_complete_at(
+        "32TLT".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![
+                // Same date as 32TLS 2025-07-15 but clearer (4% vs 18%) -> min cloud retained.
+                make_tick(
+                    "S2_32TLT_20250715",
+                    "2025-07-15T10:20:00Z",
+                    Some(4.0),
+                    "32TLT",
+                ),
+                // Closer to target 2025-07-16 on neighbor tile, but center tile 32TLS still wins center date!
+                make_tick(
+                    "S2_32TLT_20250716",
+                    "2025-07-16T10:20:00Z",
+                    Some(2.0),
+                    "32TLT",
+                ),
+            ],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let _ = mosaic.on_discover_complete_at(
+        "33UXP".to_owned(),
+        june,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_33UXP_20250601",
+                "2025-06-01T10:20:00Z",
+                Some(1.0),
+                "33UXP",
+            )],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+
+    let d_jun25 = UtcDate::new(2025, 6, 25).expect("jun25");
+    let d_jul15 = UtcDate::new(2025, 7, 15).expect("jul15");
+    let d_jul16 = UtcDate::new(2025, 7, 16).expect("jul16");
+    let d_jul25 = UtcDate::new(2025, 7, 25).expect("jul25");
+
+    let summary = mosaic.to_summary();
+    assert_eq!(
+        summary.discovered_ticks,
+        vec![
+            (d_jun25, None),
+            (d_jul15, Some(4.0)),
+            (d_jul16, Some(2.0)),
+            (d_jul25, Some(42.0)),
+        ],
+        "ticks must be sorted ascending, deduplicated with min finite cloud cover, and scoped to visible MGRS tiles"
+    );
+    assert_eq!(
+        summary.winning_center_date,
+        Some(d_jul15),
+        "winning center-scene date must come from closest-to-center tile 32TLS"
+    );
+    assert_eq!(mosaic.date_bounds(), Some((d_jun25, d_jul25)));
+}

@@ -90,6 +90,7 @@ struct HudBounds {
     attribution: Option<egui::Rect>,
     colorbar: Option<egui::Rect>,
     swipe_bar: Option<egui::Rect>,
+    resolution_hud: Option<egui::Rect>,
 }
 
 impl HudBounds {
@@ -104,6 +105,7 @@ impl HudBounds {
             self.attribution,
             self.colorbar,
             self.swipe_bar,
+            self.resolution_hud,
         ]
         .into_iter()
         .flatten()
@@ -170,6 +172,10 @@ impl ViewportInteraction {
 
     pub(super) fn set_swipe_bar_rect(&mut self, rect: Option<egui::Rect>) {
         self.hud_bounds.swipe_bar = rect;
+    }
+
+    pub(super) fn set_resolution_hud_rect(&mut self, rect: Option<egui::Rect>) {
+        self.hud_bounds.resolution_hud = rect;
     }
 
     pub(super) fn is_swipe_dragging(&self) -> bool {

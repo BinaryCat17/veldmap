@@ -49,13 +49,6 @@ pub(crate) struct LocalLensSpec {
 
 impl LocalLensSpec {
     /// Construct a default local lens spec for `recipe_id` with no overrides.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by Slice 6B-1a-2 Lenses & Sources Sidebar"
-        )
-    )]
     pub(crate) fn for_recipe(recipe_id: impl Into<String>) -> Self {
         Self {
             recipe_id: recipe_id.into(),
@@ -66,11 +59,7 @@ impl LocalLensSpec {
 }
 
 /// Read-only UI summary of a single-raster layer's local multispectral lens
-/// state and available recipes (consumed by `6B-1a-2`'s Lenses & Sources Sidebar).
-#[expect(
-    dead_code,
-    reason = "consumed by Slice 6B-1a-2 Lenses & Sources Sidebar"
-)]
+/// state and available recipes.
 #[derive(Clone, Debug)]
 pub(crate) struct LocalLensSummary {
     pub(crate) active_recipe_id: Option<String>,

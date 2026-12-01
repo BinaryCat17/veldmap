@@ -832,14 +832,20 @@ impl OverlayManager {
     }
 
     /// Return the combined `(min_date, max_date)` UTC date span across all
-    /// loaded ISO-dated `Timeline` layers, if any.
+    /// loaded ISO-dated `Timeline` and live `CatalogTemporalMosaic` layers, if
+    /// any.
     pub(crate) fn timeline_date_bounds(&self) -> Option<(UtcDate, UtcDate)> {
         let mut min_d: Option<UtcDate> = None;
         let mut max_d: Option<UtcDate> = None;
         for layer in self.stack.layers() {
-            if let LayerKind::Timeline(tl) = layer.kind()
-                && let Some((lo, hi)) = tl.date_bounds()
-            {
+            let bounds = match layer.kind() {
+                LayerKind::Timeline(tl) => tl.date_bounds(),
+                LayerKind::DynamicMosaic(mosaic) => mosaic
+                    .as_catalog()
+                    .and_then(super::mosaic::CatalogTemporalMosaic::date_bounds),
+                _ => None,
+            };
+            if let Some((lo, hi)) = bounds {
                 min_d = Some(min_d.map_or(lo, |cur| cur.min(lo)));
                 max_d = Some(max_d.map_or(hi, |cur| cur.max(hi)));
             }

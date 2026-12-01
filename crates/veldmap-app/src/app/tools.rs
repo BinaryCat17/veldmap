@@ -5,7 +5,7 @@
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
 use crate::ui::settings::SettingsTab;
-use crate::ui::workbench::WorkbenchTab;
+use crate::ui::sidebar::SidebarView;
 
 use super::VeldmapApp;
 use super::viewport_input::ViewportToolMode;
@@ -175,36 +175,36 @@ impl VeldmapApp {
     }
 
     /// Clear transient Cloud/STAC interaction modes (AOI drag, live drag
-    /// preview, hovered footprint highlight) whenever leaving the STAC tab or
-    /// closing the workbench so orbit navigation and highlights never stick.
-    fn cleanup_stac_transient_modes(&mut self) {
+    /// preview, hovered footprint highlight) whenever leaving the STAC browser
+    /// or closing the sidebar so orbit navigation and highlights never stick.
+    pub(super) fn cleanup_stac_transient_modes(&mut self) {
         self.deactivate_draw_aoi();
         self.scene.mutate_stac(|s| s.set_hovered(None));
     }
 
-    pub(super) fn open_workbench_tab(&mut self, tab: WorkbenchTab) {
-        let leaving_stac = self.panels.workbench_open
-            && self.panels.workbench_tab == WorkbenchTab::CloudStac
-            && tab != WorkbenchTab::CloudStac;
-        self.panels.workbench_open = true;
-        self.panels.workbench_tab = tab;
+    pub(super) fn open_sidebar_view(&mut self, view: SidebarView) {
+        let leaving_stac = self.panels.sidebar_open
+            && self.panels.sidebar.view == SidebarView::StacBrowser
+            && view != SidebarView::StacBrowser;
+        self.panels.sidebar_open = true;
+        self.panels.sidebar.view = view;
         if leaving_stac {
             self.cleanup_stac_transient_modes();
         }
     }
 
-    fn close_workbench(&mut self) {
-        if self.panels.workbench_open {
-            self.panels.workbench_open = false;
+    pub(super) fn close_sidebar(&mut self) {
+        if self.panels.sidebar_open {
+            self.panels.sidebar_open = false;
             self.cleanup_stac_transient_modes();
         }
     }
 
-    pub(super) fn toggle_workbench_tab(&mut self, tab: WorkbenchTab) {
-        if self.panels.workbench_open && self.panels.workbench_tab == tab {
-            self.close_workbench();
+    pub(super) fn toggle_sidebar(&mut self) {
+        if self.panels.sidebar_open {
+            self.close_sidebar();
         } else {
-            self.open_workbench_tab(tab);
+            self.panels.sidebar_open = true;
         }
     }
 }

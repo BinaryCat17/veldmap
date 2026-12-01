@@ -25,10 +25,6 @@ use super::{VeldmapApp, resolve_domain_pack_id};
 
 impl VeldmapApp {
     /// Return the currently active [`DomainPack`] (falling back to `"explore"`).
-    #[expect(
-        dead_code,
-        reason = "wired to Slice 6B-1a-2 Domain Pack & Lenses Sidebar"
-    )]
     pub(super) fn active_domain_pack(&self) -> DomainPack {
         find_domain_pack(&self.active_domain_pack_id)
             .or_else(|| find_domain_pack("explore"))
@@ -45,10 +41,6 @@ impl VeldmapApp {
 
     /// Switch the active [`DomainPack`] by ID (falling back to `"explore"` if
     /// unknown) and persist the workspace snapshot.
-    #[expect(
-        dead_code,
-        reason = "wired to Slice 6B-1a-2 Domain Pack & Lenses Sidebar"
-    )]
     pub(super) fn set_domain_pack(&mut self, domain_pack_id: &str) {
         let resolved = resolve_domain_pack_id(Some(domain_pack_id));
         if self.active_domain_pack_id != resolved {
@@ -225,7 +217,6 @@ impl VeldmapApp {
 
     /// Pin the active workspace as a first-class [`SavedSite`] stored in
     /// `AppSession::saved_sites`.
-    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Site switcher UI")]
     pub(super) fn pin_current_as_site(&mut self, name: impl Into<String>) -> Option<SavedSite> {
         let name = name.into();
         let id = slugify_site_id(&name);
@@ -244,7 +235,6 @@ impl VeldmapApp {
     /// Activate a saved or curated starter [`SavedSite`], replacing the live
     /// workspace while enforcing trust boundaries and surfacing an explicit
     /// notice when `Offline Mode` is active with remote sources.
-    #[expect(dead_code, reason = "wired to Slice 6B-1a-2 Site switcher UI")]
     pub(super) fn apply_site(&mut self, site: &SavedSite, trust: AuthTrust) {
         let has_remote = site.has_remote_sources();
         let mut workspace = site.workspace.clone();
