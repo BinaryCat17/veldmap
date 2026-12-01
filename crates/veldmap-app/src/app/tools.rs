@@ -4,8 +4,8 @@
 
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
+use crate::ui::eo_tools::EoToolKind;
 use crate::ui::settings::SettingsTab;
-use crate::ui::sidebar::SidebarView;
 
 use super::VeldmapApp;
 use super::viewport_input::ViewportToolMode;
@@ -182,22 +182,12 @@ impl VeldmapApp {
         self.scene.mutate_stac(|s| s.set_hovered(None));
     }
 
-    pub(super) fn open_sidebar_view(&mut self, view: SidebarView) {
-        let leaving_stac = self.panels.sidebar_open
-            && self.panels.sidebar.view == SidebarView::StacBrowser
-            && view != SidebarView::StacBrowser;
+    pub(super) fn open_sidebar(&mut self) {
         self.panels.sidebar_open = true;
-        self.panels.sidebar.view = view;
-        if leaving_stac {
-            self.cleanup_stac_transient_modes();
-        }
     }
 
     pub(super) fn close_sidebar(&mut self) {
-        if self.panels.sidebar_open {
-            self.panels.sidebar_open = false;
-            self.cleanup_stac_transient_modes();
-        }
+        self.panels.sidebar_open = false;
     }
 
     pub(super) fn toggle_sidebar(&mut self) {
@@ -206,5 +196,42 @@ impl VeldmapApp {
         } else {
             self.panels.sidebar_open = true;
         }
+    }
+
+    pub(super) fn open_eo_tool(&mut self, tool: EoToolKind) {
+        let leaving_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser)
+            && tool != EoToolKind::StacBrowser;
+        self.panels.eo_tools.open_tool(tool);
+        if leaving_stac {
+            self.cleanup_stac_transient_modes();
+        }
+    }
+
+    pub(super) fn toggle_eo_tool(&mut self, tool: EoToolKind) {
+        if self.panels.eo_tools.is_tool_open(tool) {
+            self.close_eo_tools();
+        } else {
+            self.open_eo_tool(tool);
+        }
+    }
+
+    pub(super) fn open_band_math_builder_for_recipe(&mut self, recipe_id: &str) {
+        let leaving_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser);
+        self.panels.layers.select_band_math_recipe(recipe_id);
+        if recipe_id.eq_ignore_ascii_case("chm") {
+            self.panels.eo_tools.open_chm_builder();
+        } else {
+            self.panels.eo_tools.open_tool(EoToolKind::BandMathBuilder);
+        }
+        if leaving_stac {
+            self.cleanup_stac_transient_modes();
+        }
+    }
+
+    pub(super) fn close_eo_tools(&mut self) {
+        if self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser) {
+            self.cleanup_stac_transient_modes();
+        }
+        self.panels.eo_tools.close();
     }
 }

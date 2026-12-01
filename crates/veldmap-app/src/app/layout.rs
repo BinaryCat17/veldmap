@@ -11,6 +11,10 @@ use crate::format;
 use crate::ui;
 use crate::ui::context_drawer::{ContextDrawerInputs, ContextDrawerTab, show_context_drawer};
 use crate::ui::crs_picker::show_crs_picker_window;
+use crate::ui::eo_tools::quick_help::show_quick_help_window;
+use crate::ui::eo_tools::{
+    EoToolKind, EoToolPlacement, EoToolsInputs, show_eo_tools_docked, show_eo_tools_floating,
+};
 use crate::ui::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
 use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
 use crate::ui::hud;
@@ -18,7 +22,7 @@ use crate::ui::measure::show_measure_window;
 use crate::ui::omnibar::OmnibarInputs;
 use crate::ui::resolution_hud::{ResolutionHudInputs, show_resolution_metered_hud};
 use crate::ui::settings::show_settings_window;
-use crate::ui::sidebar::{SidebarInputs, SidebarView, show_sidebar_panel};
+use crate::ui::sidebar::{SidebarInputs, show_sidebar_panel};
 use crate::ui::timeline_ribbon::{
     TimelineRibbonInputs, project_timeline_ribbon_context, show_timeline_ribbon,
 };
@@ -81,6 +85,8 @@ impl VeldmapApp {
                 raster_layer_count: self.scene.overlays().layer_count(),
                 unavailable_layer_count: self.restore_tracker.unavailable_count(),
                 sidebar_open: self.panels.sidebar_open,
+                active_eo_tool: self.panels.eo_tools.active_tool,
+                help_open: self.panels.quick_help_open,
                 measure_active: self.scene.measure().is_active(),
                 swipe_active: self.swipe.is_active(),
                 analytics_open: self.panels.context_drawer.open,
@@ -124,6 +130,15 @@ impl VeldmapApp {
         frame: &eframe::Frame,
     ) -> bool {
         let mut needs_repaint = self.show_settings_if_open(ctx);
+        if self.panels.quick_help_open {
+            let prev_open = self.panels.quick_help_open;
+            let _ =
+                show_quick_help_window(ctx, &self.adapter_label, &mut self.panels.quick_help_open);
+            if self.panels.quick_help_open != prev_open {
+                needs_repaint = true;
+            }
+        }
+        needs_repaint |= self.show_eo_tools_floating_if_open(ctx, frame);
         if let Some(crs_action) = show_crs_picker_window(ctx, &mut self.panels.crs_picker) {
             needs_repaint |= self.apply_crs_picker_action(crs_action);
         }
@@ -276,14 +291,12 @@ impl VeldmapApp {
 
     pub(super) fn show_sidebar_if_open(
         &mut self,
-        ctx: &egui::Context,
         ui: &mut egui::Ui,
         frame: &eframe::Frame,
     ) -> bool {
         if !self.panels.sidebar_open {
             return false;
         }
-        let prev_view = self.panels.sidebar.view;
         let active_domain_pack = self.active_domain_pack();
         let saved_sites = self.storage.session().saved_sites.clone();
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
@@ -291,17 +304,55 @@ impl VeldmapApp {
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
         let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
         let visible_notices = self.restore_tracker.visible_notices();
-        let stac_view = (self.panels.sidebar.view == SidebarView::StacBrowser).then(|| {
-            self.scene
-                .stac()
-                .view_snapshot(&self.storage.settings().stac)
-        });
         let (out, _panel_rect) = show_sidebar_panel(
             ui,
             SidebarInputs {
                 active_domain_pack: &active_domain_pack,
                 saved_sites: &saved_sites,
                 offline_mode: self.scene.is_offline(),
+                active_eo_tool: self.panels.eo_tools.active_tool,
+                layer_summaries: &layer_summaries,
+                vector_summaries: &vector_summaries,
+                xyz_overlays: &xyz_overlays,
+                xyz_profile_names: &xyz_profile_names,
+                unavailable_notices: &visible_notices,
+                layers_state: &mut self.panels.layers,
+                state: &mut self.panels.sidebar,
+            },
+        );
+        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions);
+        needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
+        if out.close_requested {
+            self.close_sidebar();
+            needs_repaint = true;
+        }
+        needs_repaint
+    }
+
+    fn show_eo_tools_floating_if_open(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+    ) -> bool {
+        if !self.panels.eo_tools.is_open()
+            || self.panels.eo_tools.placement != EoToolPlacement::Floating
+        {
+            return false;
+        }
+        let was_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser);
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let vector_summaries = self.scene.vectors().summaries();
+        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
+        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
+        let visible_notices = self.restore_tracker.visible_notices();
+        let stac_view = was_stac.then(|| {
+            self.scene
+                .stac()
+                .view_snapshot(&self.storage.settings().stac)
+        });
+        let Some((out, _rect)) = show_eo_tools_floating(
+            ctx,
+            EoToolsInputs {
                 layer_summaries: &layer_summaries,
                 vector_summaries: &vector_summaries,
                 xyz_overlays: &xyz_overlays,
@@ -311,20 +362,72 @@ impl VeldmapApp {
                 draw_aoi_active: self.panels.draw_aoi_active,
                 layers_state: &mut self.panels.layers,
                 stac_state: &mut self.panels.stac,
-                state: &mut self.panels.sidebar,
+                state: &mut self.panels.eo_tools,
             },
-        );
-        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions);
+        ) else {
+            return false;
+        };
+        self.finish_eo_tools_output(ctx, frame, was_stac, out)
+    }
+
+    pub(super) fn show_eo_tools_docked_if_open(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        frame: &eframe::Frame,
+    ) -> bool {
+        if !self.panels.eo_tools.is_open()
+            || self.panels.eo_tools.placement != EoToolPlacement::DockedLeft
+        {
+            return false;
+        }
+        let was_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser);
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let vector_summaries = self.scene.vectors().summaries();
+        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
+        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
+        let visible_notices = self.restore_tracker.visible_notices();
+        let stac_view = was_stac.then(|| {
+            self.scene
+                .stac()
+                .view_snapshot(&self.storage.settings().stac)
+        });
+        let Some((out, _rect)) = show_eo_tools_docked(
+            ui,
+            EoToolsInputs {
+                layer_summaries: &layer_summaries,
+                vector_summaries: &vector_summaries,
+                xyz_overlays: &xyz_overlays,
+                xyz_profile_names: &xyz_profile_names,
+                unavailable_notices: &visible_notices,
+                stac: stac_view,
+                draw_aoi_active: self.panels.draw_aoi_active,
+                layers_state: &mut self.panels.layers,
+                stac_state: &mut self.panels.stac,
+                state: &mut self.panels.eo_tools,
+            },
+        ) else {
+            return false;
+        };
+        self.finish_eo_tools_output(ctx, frame, was_stac, out)
+    }
+
+    fn finish_eo_tools_output(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        was_stac: bool,
+        out: crate::ui::eo_tools::EoToolsFrameOutput,
+    ) -> bool {
+        let mut needs_repaint = self.apply_eo_tools_actions(out.eo_actions);
         needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
         needs_repaint |= self.apply_stac_actions(out.stac_actions, ctx);
-        if prev_view == SidebarView::StacBrowser
-            && self.panels.sidebar.view != SidebarView::StacBrowser
-        {
+        if was_stac && !self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser) {
             self.cleanup_stac_transient_modes();
             needs_repaint = true;
         }
         if out.close_requested {
-            self.close_sidebar();
+            self.close_eo_tools();
             needs_repaint = true;
         }
         needs_repaint
@@ -715,8 +818,15 @@ impl VeldmapApp {
             .handle_keyboard_navigation(ctx, &mut self.camera, dt_s);
 
         if !ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+                self.panels.quick_help_open = !self.panels.quick_help_open;
+                active = true;
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.panels.toolbar.omnibar.popup_open {
+                if self.panels.quick_help_open {
+                    self.panels.quick_help_open = false;
+                    active = true;
+                } else if self.panels.toolbar.omnibar.popup_open {
                     self.panels.toolbar.omnibar.close_popup();
                     active = true;
                 } else if self.panels.draw_aoi_active

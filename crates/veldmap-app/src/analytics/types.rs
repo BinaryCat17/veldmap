@@ -220,6 +220,35 @@ pub(crate) struct ZonalEpochInfo {
     pub(crate) timestamp_utc: String,
 }
 
+/// One polygon's summary value for a secondary joined native-grid metric,
+/// keyed by original `feature_row_index` for exact alignment across multi-layer
+/// zonal passes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SecondaryMetricPolygonRow {
+    pub(crate) polygon_index: usize,
+    pub(crate) feature_row_index: usize,
+    pub(crate) status: EpochRowStatus,
+    pub(crate) stats: PolygonZonalStats,
+    pub(crate) error: Option<String>,
+}
+
+/// Independent secondary native-grid metric pass joined onto
+/// [`ZonalSeriesResult`] by `feature_row_index` (e.g. `COP-DEM GLO-30`
+/// `Slope (°)` with `WeightMode::CosLat` joined onto Forestry optical `dNBR`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SecondaryZonalMetric {
+    pub(crate) layer_id: Option<LayerId>,
+    pub(crate) layer_name: String,
+    pub(crate) metric_label: String,
+    pub(crate) unit: Option<String>,
+    pub(crate) crs: String,
+    pub(crate) weighting: WeightMode,
+    /// Non-`None` when the secondary layer was missing or failed independently
+    /// while the primary metric pass ran.
+    pub(crate) error: Option<String>,
+    pub(crate) rows: Vec<SecondaryMetricPolygonRow>,
+}
+
 /// Completed multi-polygon AOI zonal statistics / temporal series result.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ZonalSeriesResult {
@@ -234,6 +263,9 @@ pub(crate) struct ZonalSeriesResult {
     pub(crate) polygons: Vec<AoiPolygonInfo>,
     pub(crate) epochs: Vec<ZonalEpochInfo>,
     pub(crate) rows: Vec<PolygonEpochRow>,
+    /// Optional joined secondary native-grid metrics (empty for standard
+    /// single-layer zonal scans).
+    pub(crate) secondary_metrics: Vec<SecondaryZonalMetric>,
 }
 
 /// Unified analytics output payload.

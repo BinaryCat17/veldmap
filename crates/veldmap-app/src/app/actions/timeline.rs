@@ -106,6 +106,46 @@ impl VeldmapApp {
         changed
     }
 
+    fn apply_ribbon_epoch_a(&mut self, next_a: veldmap_core::clock::UtcDate) -> bool {
+        let Some(cmp) = self.scene.scene_clock().comparison() else {
+            return false;
+        };
+        if !self
+            .scene
+            .pin_scene_clock_comparison(next_a, cmp.epoch_b_date())
+        {
+            return false;
+        }
+        let summaries = self.scene.overlays().layer_summaries_arc();
+        if let Some(primary) = find_primary_temporal_layer(&summaries)
+            && let LayerSummaryKind::Timeline(tl) = &primary.kind
+            && let Some(next_ref) = Self::nearest_timeline_epoch_idx(tl, next_a)
+        {
+            let next_mode = match tl.compare {
+                TimelineCompareMode::Single => None,
+                TimelineCompareMode::EpochSwipe { .. } => {
+                    Some(TimelineCompareMode::EpochSwipe { ref_idx: next_ref })
+                }
+                TimelineCompareMode::ScalarDiff { .. } => {
+                    Some(TimelineCompareMode::ScalarDiff { ref_idx: next_ref })
+                }
+                TimelineCompareMode::CrossFade { blend_t, .. } => {
+                    Some(TimelineCompareMode::CrossFade {
+                        ref_idx: next_ref,
+                        blend_t,
+                    })
+                }
+            };
+            if let Some(mode) = next_mode {
+                let _ = self.scene.edit_overlay(
+                    primary.id,
+                    OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
+                );
+            }
+        }
+        true
+    }
+
     pub(in crate::app) fn apply_timeline_ribbon_actions(
         &mut self,
         actions: Vec<TimelineRibbonAction>,
@@ -116,6 +156,12 @@ impl VeldmapApp {
             match action {
                 TimelineRibbonAction::SetDate(date) => {
                     needs_repaint |= self.apply_ribbon_active_date(date);
+                }
+                TimelineRibbonAction::SetEpochA(date) => {
+                    if self.apply_ribbon_epoch_a(date) {
+                        session_dirty = true;
+                        needs_repaint = true;
+                    }
                 }
                 TimelineRibbonAction::StepDays(delta) => {
                     let next = self.scene.scene_clock().active_date().add_days(delta);
@@ -180,37 +226,7 @@ impl VeldmapApp {
                 TimelineRibbonAction::StepEpochADays(delta) => {
                     if let Some(cmp) = self.scene.scene_clock().comparison() {
                         let next_a = cmp.epoch_a_date().add_days(delta);
-                        if self
-                            .scene
-                            .pin_scene_clock_comparison(next_a, cmp.epoch_b_date())
-                        {
-                            let summaries = self.scene.overlays().layer_summaries_arc();
-                            if let Some(primary) = find_primary_temporal_layer(&summaries)
-                                && let LayerSummaryKind::Timeline(tl) = &primary.kind
-                                && let Some(next_ref) = Self::nearest_timeline_epoch_idx(tl, next_a)
-                            {
-                                let next_mode = match tl.compare {
-                                    TimelineCompareMode::Single => None,
-                                    TimelineCompareMode::EpochSwipe { .. } => {
-                                        Some(TimelineCompareMode::EpochSwipe { ref_idx: next_ref })
-                                    }
-                                    TimelineCompareMode::ScalarDiff { .. } => {
-                                        Some(TimelineCompareMode::ScalarDiff { ref_idx: next_ref })
-                                    }
-                                    TimelineCompareMode::CrossFade { blend_t, .. } => {
-                                        Some(TimelineCompareMode::CrossFade {
-                                            ref_idx: next_ref,
-                                            blend_t,
-                                        })
-                                    }
-                                };
-                                if let Some(mode) = next_mode {
-                                    let _ = self.scene.edit_overlay(
-                                        primary.id,
-                                        OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
-                                    );
-                                }
-                            }
+                        if self.apply_ribbon_epoch_a(next_a) {
                             session_dirty = true;
                             needs_repaint = true;
                         }

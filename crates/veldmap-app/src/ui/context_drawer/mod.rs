@@ -17,6 +17,7 @@
 
 mod agronomy;
 mod cadastral;
+mod forestry;
 
 use eframe::egui;
 use veldmap_core::clock::SceneTemporalMode;
@@ -24,7 +25,7 @@ use veldmap_core::domain::DomainPack;
 
 use crate::analytics::{
     AgronomyAlertConfig, AnalyticsMode, AnalyticsProgress, AnalyticsResult, ChoroplethMetric,
-    LeaderboardSortColumn,
+    ForestrySortColumn, LeaderboardSortColumn,
 };
 use crate::basemap::XyzOverlaySummary;
 use crate::colormap::ColormapId;
@@ -45,6 +46,7 @@ use super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
 
 use agronomy::show_agronomy_section;
 use cadastral::show_cadastral_section;
+use forestry::show_forestry_section;
 
 /// Viewport width threshold (logical points) below which opening one side
 /// panel or crossing narrow width auto-collapses the opposite side panel so
@@ -145,6 +147,9 @@ pub(crate) struct ContextDrawerState {
     pub(crate) choropleth_colormap: ColormapId,
     pub(crate) leaderboard_sort_col: LeaderboardSortColumn,
     pub(crate) leaderboard_sort_asc: bool,
+    pub(crate) forestry_sort_col: ForestrySortColumn,
+    pub(crate) forestry_sort_asc: bool,
+    pub(crate) forestry_include_dem_slope: bool,
     pub(crate) alert_config: AgronomyAlertConfig,
     pub(crate) ref_epoch_pos: Option<usize>,
     pub(crate) cadastral_vector_id: Option<VectorLayerId>,
@@ -166,6 +171,9 @@ impl Default for ContextDrawerState {
             choropleth_colormap: ColormapId::RdYlGn,
             leaderboard_sort_col: LeaderboardSortColumn::Mean,
             leaderboard_sort_asc: false,
+            forestry_sort_col: ForestrySortColumn::Primary,
+            forestry_sort_asc: false,
+            forestry_include_dem_slope: true,
             alert_config: AgronomyAlertConfig::default(),
             ref_epoch_pos: None,
             cadastral_vector_id: None,
@@ -201,6 +209,10 @@ impl ContextDrawerState {
                 self.open = true;
                 self.tab = ContextDrawerTab::Analytics;
                 self.analytics.mode = AnalyticsMode::ZonalAoi;
+                if self.choropleth_metric == ChoroplethMetric::Off {
+                    self.choropleth_metric = ChoroplethMetric::Mean;
+                    self.choropleth_colormap = ColormapId::RdBu;
+                }
             }
             _ => {
                 // Explore: non-destructive — keep open if results are visible,
@@ -269,6 +281,7 @@ pub(crate) enum ContextDrawerAction {
     AddXyzOverlayProfile(String),
     ActivateStarterSite(&'static str),
     SetSinglePassMode,
+    EnableHillshadeDrape,
 }
 
 fn show_blocked_and_status_cards(
@@ -520,6 +533,8 @@ pub(crate) fn show_context_drawer(
                 ContextDrawerTab::Analytics => {
                     if domain_id == "agronomy" {
                         show_agronomy_section(ui, &inputs, state, &mut actions);
+                    } else if domain_id == "forestry" {
+                        show_forestry_section(ui, &inputs, state, &mut actions);
                     } else {
                         show_general_analytics_section(ui, &inputs, state, &mut actions);
                     }

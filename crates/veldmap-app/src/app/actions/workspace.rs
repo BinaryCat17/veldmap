@@ -3,14 +3,15 @@
 //! Sidebar) for [`VeldmapApp`].
 
 use crate::format;
-use crate::layers::{CatalogMosaicOpenRequest, DemMosaicEdit, OverlayEdit};
+use crate::layers::{CatalogMosaicOpenRequest, DemMosaicEdit, DemMosaicOpenRequest, OverlayEdit};
 use crate::omnibar::OmnibarTarget;
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
 use crate::ui::basemap::BasemapUiAction;
+use crate::ui::eo_tools::EoToolsAction;
 use crate::ui::omnibar::OmnibarAction;
 use crate::ui::settings::{SettingsAction, SettingsTab};
-use crate::ui::sidebar::{SidebarAction, SidebarView};
+use crate::ui::sidebar::SidebarAction;
 use crate::ui::status_bar::StatusBarAction;
 use crate::ui::toolbar::ToolbarAction;
 
@@ -41,7 +42,7 @@ impl VeldmapApp {
                             &xyz_settings,
                         );
                         self.persist_session_snapshot(false, &[]);
-                        self.open_sidebar_view(SidebarView::Main);
+                        self.open_sidebar();
                     }
                 }
                 self.panels
@@ -96,7 +97,7 @@ impl VeldmapApp {
                 }
                 ToolbarAction::OpenPathPrompt => {
                     self.panels.sidebar.advanced_open = true;
-                    self.open_sidebar_view(SidebarView::Main);
+                    self.open_sidebar();
                     self.panels.layers.show_open_prompt();
                     needs_repaint = true;
                 }
@@ -139,9 +140,17 @@ impl VeldmapApp {
                     self.toggle_sidebar();
                     needs_repaint = true;
                 }
+                ToolbarAction::OpenEoTool(tool) => {
+                    self.toggle_eo_tool(tool);
+                    needs_repaint = true;
+                }
+                ToolbarAction::ToggleQuickHelp => {
+                    self.panels.quick_help_open = !self.panels.quick_help_open;
+                    needs_repaint = true;
+                }
                 ToolbarAction::ShowUnavailableSessionLayers => {
                     self.restore_tracker.unhide_notices();
-                    self.open_sidebar_view(SidebarView::Main);
+                    self.open_sidebar();
                     needs_repaint = true;
                 }
                 ToolbarAction::ToggleMeasureTool => {
@@ -370,6 +379,14 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
+                SidebarAction::OpenBandMathBuilderForRecipe(recipe_id) => {
+                    self.open_band_math_builder_for_recipe(&recipe_id);
+                    needs_repaint = true;
+                }
+                SidebarAction::OpenEoTool(tool) => {
+                    self.toggle_eo_tool(tool);
+                    needs_repaint = true;
+                }
                 SidebarAction::SetLocalLens { id, spec } => {
                     match self.scene.set_local_lens(id, spec.map(|b| *b)) {
                         Ok(changed) => {
@@ -421,6 +438,43 @@ impl VeldmapApp {
                             .scene
                             .edit_overlay(id, OverlayEdit::DemMosaic(DemMosaicEdit::RetryFailed));
                     }
+                }
+            }
+        }
+        if session_dirty {
+            self.persist_session_snapshot(false, &[]);
+        }
+        needs_repaint
+    }
+
+    pub(in crate::app) fn apply_eo_tools_actions(&mut self, actions: Vec<EoToolsAction>) -> bool {
+        let mut needs_repaint = false;
+        let mut session_dirty = false;
+        for action in actions {
+            match action {
+                EoToolsAction::AttachCopDemGlo30 => {
+                    let has_dem =
+                        self.scene.overlays().layer_summaries_arc().iter().any(|l| {
+                            matches!(l.kind, crate::layers::LayerSummaryKind::DemMosaic(_))
+                        });
+                    if !has_dem {
+                        match self
+                            .scene
+                            .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
+                        {
+                            Ok(_) => {
+                                session_dirty = true;
+                                self.set_status_notice(
+                                    "Attached COP-DEM GLO-30 as DEM operand for BandExpr / CHM Builder."
+                                        .to_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                self.panels.layers.push_error(err);
+                            }
+                        }
+                    }
+                    needs_repaint = true;
                 }
             }
         }

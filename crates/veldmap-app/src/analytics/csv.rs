@@ -227,7 +227,7 @@ pub(crate) fn export_pixel_series_csv(res: &PixelSeriesResult) -> String {
 /// Export multi-polygon AOI zonal statistics / temporal series as RFC 4180 CSV.
 pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
     let mut out = String::new();
-    let header = [
+    let mut header: Vec<String> = [
         "polygon_id",
         "polygon_name",
         "epoch_index",
@@ -255,11 +255,23 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
         "qa_mask_bits",
         "error",
         "scene_id",
-    ];
-    write_csv_row(
-        &mut out,
-        &header.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
-    );
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    for (idx, sec) in res.secondary_metrics.iter().enumerate() {
+        let prefix = if sec.metric_label.eq_ignore_ascii_case("slope") {
+            "slope_deg".to_owned()
+        } else {
+            format!("secondary_{idx}")
+        };
+        header.push(format!("{prefix}_status"));
+        header.push(format!("{prefix}_mean"));
+        header.push(format!("{prefix}_median"));
+        header.push(format!("{prefix}_weighting"));
+        header.push(format!("{prefix}_crs"));
+    }
+    write_csv_row(&mut out, &header);
 
     let unit = res.unit.as_deref().unwrap_or("dimensionless");
     let qa_bits = fmt_qa_mask_bits(res.qa_mask_bits);
@@ -267,7 +279,12 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
 
     for row in &res.rows {
         let st = &row.stats;
-        let fields = vec![
+        let feature_row_index = res
+            .polygons
+            .iter()
+            .find(|p| p.polygon_index == row.polygon_index)
+            .map(|p| p.feature_row_index);
+        let mut fields = vec![
             row.polygon_id.clone(),
             row.polygon_name.clone(),
             row.epoch_index.to_string(),
@@ -300,6 +317,31 @@ pub(crate) fn export_zonal_series_csv(res: &ZonalSeriesResult) -> String {
             row.error.clone().unwrap_or_default(),
             row.scene_id.clone().unwrap_or_default(),
         ];
+        for sec in &res.secondary_metrics {
+            let matched = feature_row_index
+                .and_then(|fri| sec.rows.iter().find(|r| r.feature_row_index == fri));
+            match matched {
+                Some(sec_row) => {
+                    fields.push(sec_row.status.csv_code().to_owned());
+                    fields.push(fmt_opt_f64(sec_row.stats.mean));
+                    fields.push(fmt_opt_f64(sec_row.stats.median));
+                }
+                None => {
+                    fields.push(
+                        if sec.error.is_some() {
+                            "failed"
+                        } else {
+                            "nodata"
+                        }
+                        .to_owned(),
+                    );
+                    fields.push(String::new());
+                    fields.push(String::new());
+                }
+            }
+            fields.push(sec.weighting.csv_code().to_owned());
+            fields.push(sec.crs.clone());
+        }
         write_csv_row(&mut out, &fields);
     }
     out
@@ -351,6 +393,7 @@ mod tests {
                 },
                 error: None,
             }],
+            secondary_metrics: Vec::new(),
         };
 
         let csv = export_zonal_series_csv(&zonal);

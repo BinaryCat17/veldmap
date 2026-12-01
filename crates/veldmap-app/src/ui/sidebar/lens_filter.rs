@@ -31,6 +31,10 @@ pub(crate) struct LensOption {
     pub(crate) description: String,
     pub(crate) active: bool,
     pub(crate) enabled: bool,
+    /// True for cross-layer recipes (e.g. `"chm"` = `DSM − DEM`) surfaced as a
+    /// direct `"… → Open Builder…"` handoff into the dockable BandExpr Builder
+    /// rather than a disabled single-source lens radio button.
+    pub(crate) builder_handoff: bool,
     pub(crate) disabled_reason: Option<String>,
     pub(crate) target: LensTarget,
 }
@@ -167,13 +171,14 @@ pub(crate) fn resolve_domain_lenses(
                 recipe_id: recipe.id,
                 label: recipe.label,
                 short_label: recipe.short_label,
-                description: recipe.description,
-                active: false,
-                enabled: false,
-                disabled_reason: Some(
-                    "Requires separate DSM + DEM elevation layers — build via Advanced / EO Tools → Band Math Builder"
-                        .to_owned(),
+                description: format!(
+                    "{} — opens the dockable BandExpr Builder pre-selected to this recipe (with 1-click COP-DEM GLO-30 attach if absent).",
+                    recipe.description
                 ),
+                active: false,
+                enabled: true,
+                builder_handoff: true,
+                disabled_reason: None,
                 target: target.clone(),
             });
             continue;
@@ -245,6 +250,7 @@ pub(crate) fn resolve_domain_lenses(
             description: recipe.description,
             active,
             enabled,
+            builder_handoff: false,
             disabled_reason,
             target: target.clone(),
         });

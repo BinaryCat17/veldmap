@@ -19,6 +19,7 @@ use crate::storage::settings::BasemapSelection;
 
 use super::WARN_TEXT_COLOR;
 use super::basemap::{BasemapUiAction, show_toolbar_controls};
+use super::eo_tools::EoToolKind;
 use super::omnibar::{OmnibarAction, OmnibarInputs, OmnibarUiState, show_omnibar};
 use super::widgets::submitted_with_enter;
 
@@ -35,6 +36,8 @@ pub(crate) enum ToolbarAction {
     OpenExportPngModal,
     OpenExportGeoTiffModal,
     ToggleSidebar,
+    OpenEoTool(EoToolKind),
+    ToggleQuickHelp,
     ShowUnavailableSessionLayers,
     ToggleMeasureTool,
     ToggleSwipeTool,
@@ -59,6 +62,8 @@ pub(crate) struct ToolbarInputs<'a> {
     pub(crate) raster_layer_count: usize,
     pub(crate) unavailable_layer_count: usize,
     pub(crate) sidebar_open: bool,
+    pub(crate) active_eo_tool: Option<EoToolKind>,
+    pub(crate) help_open: bool,
     pub(crate) measure_active: bool,
     pub(crate) swipe_active: bool,
     pub(crate) analytics_open: bool,
@@ -183,7 +188,7 @@ pub(crate) fn show_top_toolbar(
     egui::Panel::top("top_toolbar").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.strong(veldmap_core::APP_NAME).on_hover_text(format!(
-                "GPU: {}\nControls: Drag orbit · Right/Shift+drag or Q/E rotate · WASD/Arrows pan · Scroll/+/- zoom · N reset North · Right-click or Ctrl/Cmd+Shift+C copy coords · Esc exit Swipe/AOI",
+                "GPU: {}\nClick '?' or press F1 for Quick-Start & Keyboard Shortcuts",
                 inputs.adapter_label
             ));
             ui.separator();
@@ -300,6 +305,36 @@ pub(crate) fn show_top_toolbar(
                 actions.push(ToolbarAction::ToggleAnalyticsPanel);
             }
 
+            let eo_btn_label = match inputs.active_eo_tool {
+                Some(_) => "EO Tools ●",
+                None => "EO Tools",
+            };
+            ui.menu_button(eo_btn_label, |ui| {
+                for (tool, label, tip) in [
+                    (
+                        EoToolKind::StacBrowser,
+                        "STAC Catalog Browser",
+                        "Search Earth Search & Custom STAC catalogs and stream COGs or recipes",
+                    ),
+                    (
+                        EoToolKind::BandMathBuilder,
+                        "BandExpr / CHM Builder",
+                        "Build custom BandExpr formulas, CHM (DSM − DEM), or RGB composites",
+                    ),
+                    (
+                        EoToolKind::RawLayerStack,
+                        "Raw Layer Stack & Overrides",
+                        "Full z-order layer cards, NodataOverride, and CRS Override controls",
+                    ),
+                ] {
+                    let active = inputs.active_eo_tool == Some(tool);
+                    if ui.selectable_label(active, label).on_hover_text(tip).clicked() {
+                        actions.push(ToolbarAction::OpenEoTool(tool));
+                        ui.close();
+                    }
+                }
+            });
+
             show_bookmarks_menu(ui, inputs.bookmarks, state, &mut actions);
 
             ui.separator();
@@ -321,6 +356,14 @@ pub(crate) fn show_top_toolbar(
             let mut show_graticule = inputs.show_graticule;
             if ui.checkbox(&mut show_graticule, "Graticule").changed() {
                 actions.push(ToolbarAction::SetGraticule(show_graticule));
+            }
+
+            if ui
+                .selectable_label(inputs.help_open, "?")
+                .on_hover_text("Quick-Start & Keyboard Shortcuts (F1)")
+                .clicked()
+            {
+                actions.push(ToolbarAction::ToggleQuickHelp);
             }
         });
     });

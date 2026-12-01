@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use veldmap_core::expr::DiffSign;
 use veldmap_core::geo::{Frame, FrameExportGeoref, wgs84_to_mgrs_tile};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::sample_terrain_from_3x3;
@@ -13,7 +14,8 @@ use crate::layers::GeocellCoord;
 use crate::layers::eval::{
     AnalyticsTargetKind, BandInputSpec, BandWindowReader, CatalogMosaicEvalScene, EvalLayerTarget,
     EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES, PreparedScalarEvaluator, ProjectedPolygonMask,
-    ScalarEvalSpec, gather_3x3_window, partition_ref_batches, safe_remote_batch_cap_bytes,
+    ScalarEvalSpec, eval_temporal_delta, gather_3x3_window, map_ref_rect_to_band_rect,
+    partition_ref_batches, safe_remote_batch_cap_bytes,
 };
 
 use super::super::csv::normalize_iso8601_utc;
@@ -618,26 +620,10 @@ struct CatalogGridGroup<'a> {
     scenes: Vec<&'a CatalogMosaicEvalScene>,
 }
 
-/// Evaluate one topmost-first catalog mosaic scene stack across `polygons` with
-/// exact cloud-hole fallback (`CloudFreeComposite`) and zero double-counting
-/// across overlapping MGRS tile seams.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "catalog mosaic zonal scanner bundles target, scene stack, polygons, weighting, epoch indices, and progress callback"
-)]
-pub(super) fn scan_zonal_catalog_mosaic_stack(
-    target: &EvalLayerTarget<AnalyticsTargetKind>,
-    scenes: &[CatalogMosaicEvalScene],
-    polygons: &[AoiPolygonInfo],
-    weighting: WeightMode,
-    epoch_index: usize,
-    fallback_date_label: &str,
-    completed_epochs: usize,
-    total_epochs: usize,
-    ctx: &DecodeContext<'_>,
-    on_progress: &mut impl FnMut(AnalyticsProgress),
-) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), String> {
-    let mut groups: Vec<CatalogGridGroup<'_>> = Vec::new();
+fn build_catalog_grid_groups<'a>(
+    scenes: &'a [CatalogMosaicEvalScene],
+) -> Vec<CatalogGridGroup<'a>> {
+    let mut groups: Vec<CatalogGridGroup<'a>> = Vec::new();
     for scene in scenes {
         let r = scene.spec.reference_input();
         let mgrs = scene.provenance.mgrs_tile.as_deref();
@@ -658,9 +644,60 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
             });
         }
     }
+    groups
+}
 
+#[inline]
+fn pixel_owned_by_catalog_group(
+    groups: &[CatalogGridGroup<'_>],
+    group_idx: usize,
+    present_mgrs: &HashSet<&str>,
+    pixel: (u32, u32),
+) -> bool {
+    if groups.len() <= 1 {
+        return true;
+    }
+    let group = &groups[group_idx];
+    let fx = (f64::from(pixel.0) + 0.5) / f64::from(group.ref_w.max(1));
+    let fy = (f64::from(pixel.1) + 0.5) / f64::from(group.ref_h.max(1));
+    let (lat, lon) = group.ref_frame.geodetic(fx, fy);
+    if let Some(my_mgrs) = group.mgrs_tile
+        && let Some(pt_mgrs) = wgs84_to_mgrs_tile(lat, lon)
+        && present_mgrs.contains(pt_mgrs.as_str())
+    {
+        pt_mgrs == my_mgrs
+            && !groups[..group_idx].iter().any(|earlier| {
+                earlier.mgrs_tile == group.mgrs_tile
+                    && earlier.ref_frame.fraction_at(lat, lon).is_some()
+            })
+    } else {
+        !groups[..group_idx]
+            .iter()
+            .any(|earlier| earlier.ref_frame.fraction_at(lat, lon).is_some())
+    }
+}
+
+/// Evaluate one topmost-first catalog mosaic scene stack across `polygons` with
+/// exact cloud-hole fallback (`CloudFreeComposite`) and zero double-counting
+/// across overlapping MGRS tile seams.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "catalog mosaic zonal scanner bundles target, scene stack, polygons, weighting, epoch indices, and progress callback"
+)]
+pub(super) fn scan_zonal_catalog_mosaic_stack(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    scenes: &[CatalogMosaicEvalScene],
+    polygons: &[AoiPolygonInfo],
+    weighting: WeightMode,
+    epoch_index: usize,
+    fallback_date_label: &str,
+    completed_epochs: usize,
+    total_epochs: usize,
+    ctx: &DecodeContext<'_>,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), String> {
+    let groups = build_catalog_grid_groups(scenes);
     let present_mgrs: HashSet<&str> = groups.iter().filter_map(|g| g.mgrs_tile).collect();
-    let multi_group = groups.len() > 1;
 
     let mut accumulators: Vec<ZonalAccumulator> = polygons
         .iter()
@@ -695,27 +732,8 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
             &mut cumulative_bbox_px,
             &group_meta,
             ctx,
-            |frame, w, h, px, py| {
-                if !multi_group {
-                    return true;
-                }
-                let fx = (f64::from(px) + 0.5) / f64::from(w.max(1));
-                let fy = (f64::from(py) + 0.5) / f64::from(h.max(1));
-                let (lat, lon) = frame.geodetic(fx, fy);
-                if let Some(my_mgrs) = group.mgrs_tile
-                    && let Some(pt_mgrs) = wgs84_to_mgrs_tile(lat, lon)
-                    && present_mgrs.contains(pt_mgrs.as_str())
-                {
-                    pt_mgrs == my_mgrs
-                        && !groups[..group_idx].iter().any(|earlier| {
-                            earlier.mgrs_tile == group.mgrs_tile
-                                && earlier.ref_frame.fraction_at(lat, lon).is_some()
-                        })
-                } else {
-                    !groups[..group_idx]
-                        .iter()
-                        .any(|earlier| earlier.ref_frame.fraction_at(lat, lon).is_some())
-                }
+            |_frame, _w, _h, px, py| {
+                pixel_owned_by_catalog_group(&groups, group_idx, &present_mgrs, (px, py))
             },
             |poly_idx, scene_idx| {
                 let prov = &group.scenes[scene_idx].provenance;
@@ -760,6 +778,320 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
     Ok((
         ZonalEpochInfo {
             epoch_index,
+            date_label,
+            timestamp_utc,
+        },
+        rows,
+    ))
+}
+
+/// Evaluate a topmost-first stack of [`PreparedScalarEvaluator`]s at canonical
+/// pixel `(px, py)`, returning `(outcome, winning_scene_index)`.
+#[inline]
+fn eval_stack_at_pixel(
+    evaluators: &mut [PreparedScalarEvaluator],
+    pixel: (u32, u32),
+    scratch: &mut Vec<Option<f64>>,
+) -> (EvalPixelOutcome, Option<usize>) {
+    let mut masked_code: Option<Option<u32>> = None;
+    for (idx, eval) in evaluators.iter_mut().enumerate() {
+        match eval.eval_pixel(pixel, scratch) {
+            EvalPixelOutcome::Value(v) => return (EvalPixelOutcome::Value(v), Some(idx)),
+            EvalPixelOutcome::QaMasked(c) => {
+                if masked_code.is_none() {
+                    masked_code = Some(c);
+                }
+            }
+            EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => {}
+        }
+    }
+    if let Some(code) = masked_code {
+        (EvalPixelOutcome::QaMasked(code), None)
+    } else {
+        (EvalPixelOutcome::Nodata, None)
+    }
+}
+
+/// Evaluate a multi-MGRS / stacked-scene **pixelwise co-valid** dual-epoch
+/// zonal difference (`valid(A) ∩ valid(B)`) honoring [`DiffSign`] (e.g.
+/// `dNBR = Pre A − Post B` matching GPU and Float32 GeoTIFF diff semantics).
+///
+/// Iterates Epoch B's [`CatalogGridGroup`]s with exact MGRS seam ownership,
+/// resamples covering `scenes_a` onto each group's canonical grid, and combines
+/// every pixel via [`eval_temporal_delta`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "co-valid catalog mosaic diff scanner bundles target, Epoch A/B stacks, diff sign, polygons, weighting, labels, and progress callback"
+)]
+pub(super) fn scan_zonal_catalog_mosaic_diff(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    scenes_a: &[CatalogMosaicEvalScene],
+    scenes_b: &[CatalogMosaicEvalScene],
+    diff_sign: DiffSign,
+    polygons: &[AoiPolygonInfo],
+    weighting: WeightMode,
+    epoch_a_label: &str,
+    epoch_b_label: &str,
+    ctx: &DecodeContext<'_>,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), String> {
+    let groups_b = build_catalog_grid_groups(scenes_b);
+    let present_mgrs_b: HashSet<&str> = groups_b.iter().filter_map(|g| g.mgrs_tile).collect();
+
+    let mut accumulators: Vec<ZonalAccumulator> = polygons
+        .iter()
+        .map(|p| {
+            let seed = (1u64 << 32) ^ (p.polygon_index as u64 + 1);
+            ZonalAccumulator::new(p.area_m2, seed)
+        })
+        .collect();
+    let mut poly_scenes_a: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
+    let mut poly_scenes_b: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
+    let mut contributing_dates_a: Vec<(String, String)> = Vec::new();
+    let mut contributing_dates_b: Vec<(String, String)> = Vec::new();
+    let mut cumulative_bbox_px = 0u64;
+    let total_groups = groups_b.len().max(1);
+    let progress_label = format!("{epoch_a_label} → {epoch_b_label}");
+
+    for (group_idx, group_b) in groups_b.iter().enumerate() {
+        if ctx.cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let Some(&first_scene_b) = group_b.scenes.first() else {
+            continue;
+        };
+        let first_ref_b = first_scene_b.spec.reference_input();
+        let ref_frame = Arc::clone(&first_ref_b.frame);
+        let ref_w = first_ref_b.width();
+        let ref_h = first_ref_b.height();
+
+        let Some(PreparedZonalGrid { projected, plans }) = prepare_projected_zonal_grid(
+            first_ref_b,
+            polygons,
+            &mut cumulative_bbox_px,
+            ctx.cancel,
+        )
+        .map_err(EpochScanError::into_string)?
+        else {
+            continue;
+        };
+
+        // Compute the union pixel rectangle of AOI polygons on Epoch B's grid
+        // so only covering Epoch A scenes are prepared and fetched.
+        let mut union_x0 = u32::MAX;
+        let mut union_y0 = u32::MAX;
+        let mut union_x1 = 0u32;
+        let mut union_y1 = 0u32;
+        for proj in &projected {
+            union_x0 = union_x0.min(proj.bounds.x0);
+            union_y0 = union_y0.min(proj.bounds.y0);
+            union_x1 = union_x1.max(proj.bounds.x1());
+            union_y1 = union_y1.max(proj.bounds.y1());
+        }
+        let union_rect = PixelRect::from_bounds(union_x0, union_y0, union_x1, union_y1);
+
+        let mut evaluators_b: Vec<PreparedScalarEvaluator> = group_b
+            .scenes
+            .iter()
+            .map(|s| {
+                PreparedScalarEvaluator::new(
+                    s.spec.clone(),
+                    Arc::clone(&ref_frame),
+                    ref_w,
+                    ref_h,
+                    true,
+                )
+            })
+            .collect();
+
+        // Preserve Epoch A's topmost-first ordering while filtering to scenes
+        // whose footprint overlaps Epoch B's AOI union rectangle.
+        let mut covering_a: Vec<&CatalogMosaicEvalScene> = Vec::new();
+        let mut evaluators_a: Vec<PreparedScalarEvaluator> = Vec::new();
+        for scene_a in scenes_a {
+            let ref_a = scene_a.spec.reference_input();
+            let affine = ref_frame.pixel_affine_to(
+                ref_w,
+                ref_h,
+                &ref_a.frame,
+                ref_a.width(),
+                ref_a.height(),
+            );
+            if map_ref_rect_to_band_rect(union_rect, &ref_frame, ref_w, ref_h, ref_a, affine)
+                .is_some()
+            {
+                covering_a.push(scene_a);
+                evaluators_a.push(PreparedScalarEvaluator::new(
+                    scene_a.spec.clone(),
+                    Arc::clone(&ref_frame),
+                    ref_w,
+                    ref_h,
+                    false,
+                ));
+            }
+        }
+
+        let batch_cap = safe_remote_batch_cap_bytes(first_ref_b, target.net().as_ref());
+        let max_sec_ratio = evaluators_b
+            .iter()
+            .chain(evaluators_a.iter())
+            .map(PreparedScalarEvaluator::max_secondary_area_ratio)
+            .fold(1.0_f64, f64::max);
+        let total_evals = (evaluators_b.len() + evaluators_a.len()).max(1);
+        let effective_cap = ((MAX_REF_BATCH_DECODED_BYTES as f64)
+            / (max_sec_ratio * (total_evals as f64)))
+            .max(65_536.0) as usize;
+        let batches = partition_ref_batches(&plans, batch_cap, effective_cap);
+        let total_chunks = plans.len().max(1);
+        let mut done_chunks = 0usize;
+        let mut scratch_b: Vec<Option<f64>> = Vec::with_capacity(4);
+        let mut scratch_a: Vec<Option<f64>> = Vec::with_capacity(4);
+
+        for range in batches {
+            if ctx.cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            on_progress(AnalyticsProgress {
+                completed_epochs: group_idx,
+                total_epochs: total_groups,
+                completed_chunks: done_chunks,
+                total_chunks,
+                current_label: progress_label.clone(),
+            });
+
+            let mut active_rects = Vec::new();
+            for plan in &plans[range.clone()] {
+                for proj in &projected {
+                    if let Some(inter) = intersect_rects(plan.rect, proj.bounds) {
+                        active_rects.push(inter);
+                    }
+                }
+            }
+            if active_rects.is_empty() {
+                done_chunks += range.len();
+                continue;
+            }
+
+            for eval in &mut evaluators_b {
+                eval.update_for_rects(&target.ctx, &active_rects, ChunkCachePolicy::ReadOnly, ctx)
+                    .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel).into_string())?;
+            }
+            for eval in &mut evaluators_a {
+                eval.update_for_rects(&target.ctx, &active_rects, ChunkCachePolicy::ReadOnly, ctx)
+                    .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel).into_string())?;
+            }
+
+            for plan in &plans[range] {
+                if ctx.cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                for proj in &projected {
+                    if !rects_intersect(proj.bounds, plan.rect) {
+                        continue;
+                    }
+                    let poly_idx = proj.polygon_index;
+                    let acc = &mut accumulators[poly_idx];
+                    proj.for_each_covered_pixel(plan.rect, |px, py| {
+                        if !pixel_owned_by_catalog_group(
+                            &groups_b,
+                            group_idx,
+                            &present_mgrs_b,
+                            (px, py),
+                        ) {
+                            return;
+                        }
+                        let (sample_b, win_b) =
+                            eval_stack_at_pixel(&mut evaluators_b, (px, py), &mut scratch_b);
+                        let (sample_a, win_a) =
+                            eval_stack_at_pixel(&mut evaluators_a, (px, py), &mut scratch_a);
+                        match eval_temporal_delta(sample_a, sample_b, diff_sign) {
+                            EvalPixelOutcome::Value(d) => {
+                                let w =
+                                    pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py, 1.0);
+                                acc.push_valid(d, w);
+                                if let Some(idx_a) = win_a {
+                                    let prov = &covering_a[idx_a].provenance;
+                                    let ids = &mut poly_scenes_a[poly_idx];
+                                    if !ids.contains(&prov.scene_id) {
+                                        ids.push(prov.scene_id.clone());
+                                    }
+                                    let acq =
+                                        prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
+                                    let pair = (
+                                        prov.date_label.clone(),
+                                        normalize_iso8601_utc(acq, &prov.date_label),
+                                    );
+                                    if !contributing_dates_a.contains(&pair) {
+                                        contributing_dates_a.push(pair);
+                                    }
+                                }
+                                if let Some(idx_b) = win_b {
+                                    let prov = &group_b.scenes[idx_b].provenance;
+                                    let ids = &mut poly_scenes_b[poly_idx];
+                                    if !ids.contains(&prov.scene_id) {
+                                        ids.push(prov.scene_id.clone());
+                                    }
+                                    let acq =
+                                        prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
+                                    let pair = (
+                                        prov.date_label.clone(),
+                                        normalize_iso8601_utc(acq, &prov.date_label),
+                                    );
+                                    if !contributing_dates_b.contains(&pair) {
+                                        contributing_dates_b.push(pair);
+                                    }
+                                }
+                            }
+                            EvalPixelOutcome::QaMasked(_) => {
+                                acc.push_qa_masked();
+                            }
+                            EvalPixelOutcome::Nodata | EvalPixelOutcome::Unavailable => {
+                                acc.push_nodata();
+                            }
+                        }
+                    });
+                }
+                done_chunks += 1;
+            }
+        }
+    }
+
+    let resolved_a = if contributing_dates_a.len() == 1 {
+        contributing_dates_a[0].0.clone()
+    } else {
+        epoch_a_label.to_owned()
+    };
+    let (resolved_b, timestamp_utc) = if contributing_dates_b.len() == 1 {
+        contributing_dates_b.remove(0)
+    } else {
+        (
+            epoch_b_label.to_owned(),
+            normalize_iso8601_utc(epoch_b_label, epoch_b_label),
+        )
+    };
+    let date_label = format!("{resolved_a} → {resolved_b}");
+    let joined_scene_ids: Vec<Option<String>> = poly_scenes_a
+        .into_iter()
+        .zip(poly_scenes_b)
+        .map(|(ids_a, ids_b)| {
+            if ids_a.is_empty() && ids_b.is_empty() {
+                None
+            } else {
+                Some(format!("A: {} | B: {}", ids_a.join("; "), ids_b.join("; ")))
+            }
+        })
+        .collect();
+    let rows = finalize_zonal_rows(
+        polygons,
+        accumulators,
+        0,
+        &date_label,
+        &timestamp_utc,
+        Some(&joined_scene_ids),
+    );
+    Ok((
+        ZonalEpochInfo {
+            epoch_index: 0,
             date_label,
             timestamp_utc,
         },

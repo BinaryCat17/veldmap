@@ -192,8 +192,16 @@ impl LayersPanelState {
         }
     }
 
+    pub(in crate::ui) fn band_math_builder(&self) -> &BandMathBuilderState {
+        &self.band_math_builder
+    }
+
     pub(in crate::ui) fn band_math_builder_mut(&mut self) -> &mut BandMathBuilderState {
         &mut self.band_math_builder
+    }
+
+    pub(crate) fn select_band_math_recipe(&mut self, recipe_id: &str) {
+        self.band_math_builder.select_recipe(recipe_id);
     }
 
     pub(in crate::ui) fn error(&self) -> Option<&str> {

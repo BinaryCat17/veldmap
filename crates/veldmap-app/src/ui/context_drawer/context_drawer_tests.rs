@@ -5,9 +5,13 @@ use veldmap_core::geo::{GeoJsonGeometry, GeoPoint, PlanarAreaWarning, Polygon, R
 use super::*;
 use crate::analytics::{
     AnalyticsMetric, AnalyticsResult, EpochRowStatus, PolygonEpochRow, PolygonZonalStats,
-    WeightMode, ZonalEpochInfo, ZonalSeriesResult,
+    SecondaryMetricPolygonRow, SecondaryZonalMetric, WeightMode, ZonalEpochInfo, ZonalSeriesResult,
 };
-use crate::layers::{LayerId, LayerListEntry};
+use crate::layers::{
+    DemMosaicPreset, DemMosaicSummary, LayerId, LayerListEntry, LayerSummary, LayerSummaryKind,
+    ReliefSummary,
+};
+use crate::terrain::{ReliefBlendMode, ReliefMode};
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
     output_contains_text,
@@ -134,6 +138,7 @@ fn sample_zonal_result(layer_id: LayerId) -> AnalyticsResult {
                 error: None,
             },
         ],
+        secondary_metrics: Vec::new(),
     })
 }
 
@@ -584,5 +589,360 @@ fn explore_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
     assert!(output_contains_text(
         &settled.output.shapes,
         "Plot 1D Time-Series"
+    ));
+}
+
+#[test]
+fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
+    let pack = find_domain_pack("forestry").expect("forestry pack");
+    let opt_id = LayerId::from_raw_for_test(21);
+    let dem_id = LayerId::from_raw_for_test(22);
+    let vid = VectorLayerId::from_raw_for_test(4);
+
+    let dem_summary = LayerSummary {
+        id: dem_id,
+        name: "COP-DEM GLO-30".to_owned(),
+        is_remote: true,
+        remote_url: None,
+        visible: true,
+        opacity: 0.45,
+        source_pixel_size_m: Some((30.0, 30.0)),
+        footprint: None,
+        in_flight: 0,
+        pass_active: false,
+        crs_label: "EPSG:4326".to_owned(),
+        datum_warning: None,
+        sample_info: "COP-DEM 30 m".to_owned(),
+        detail_limit_level: 0,
+        last_error: None,
+        can_move_up: false,
+        can_move_down: false,
+        kind: LayerSummaryKind::DemMosaic(Box::new(DemMosaicSummary {
+            preset: DemMosaicPreset::CopDemGlo30,
+            terrain_drape: true,
+            open_geocells: 1,
+            max_open_geocells: 16,
+            visible_geocells: 1,
+            loading_geocells: 0,
+            ocean_geocells_cached: 0,
+            failed_geocells: 0,
+            last_error: None,
+            too_coarse: false,
+            relief: ReliefSummary {
+                mode: ReliefMode::Hillshade,
+                blend_mode: ReliefBlendMode::Multiply,
+                sun_azimuth_deg: 315.0,
+                sun_altitude_deg: 45.0,
+                z_factor: 1.0,
+                slope_max_deg: 45.0,
+                colormap: ColormapId::Inferno,
+                invert_colormap: false,
+                scale: 1.0,
+                offset: 0.0,
+                vertical_label: Some("m".to_owned()),
+                gutter_fallback: false,
+            },
+        })),
+    };
+    let layers = vec![
+        LayerListEntry {
+            id: opt_id,
+            name: "Sentinel-2 L2A · Burn & Canopy (NBR)".to_owned(),
+            visible: true,
+            supports_slope_metric: false,
+            is_terrain_drape: false,
+        },
+        LayerListEntry {
+            id: dem_id,
+            name: "COP-DEM GLO-30".to_owned(),
+            visible: true,
+            supports_slope_metric: true,
+            is_terrain_drape: true,
+        },
+    ];
+    let aois = vec![PolygonAoiOption {
+        id: vid,
+        name: "Demo Forest Stands".to_owned(),
+        polygon_count: 2,
+    }];
+
+    let mut stand0 = crate::analytics::types_for_test::make_aoi_poly(0, 1, "S-01", 180_000.0);
+    stand0.name = "S-01 Pine".to_owned();
+    let mut stand1 = crate::analytics::types_for_test::make_aoi_poly(1, 3, "S-02", 95_000.0);
+    stand1.name = "S-02 Fir".to_owned();
+
+    let joined_result = AnalyticsResult::Zonal(ZonalSeriesResult {
+        layer_id: opt_id,
+        layer_name: "Sentinel-2 L2A · Burn & Canopy (NBR)".to_owned(),
+        aoi_name: "Demo Forest Stands".to_owned(),
+        formula_or_band: "dNBR".to_owned(),
+        unit: None,
+        crs: "EPSG:32611".to_owned(),
+        qa_mask_bits: Some(0b1110),
+        weighting: WeightMode::Unweighted,
+        polygons: vec![stand0.clone(), stand1.clone()],
+        epochs: vec![ZonalEpochInfo {
+            epoch_index: 0,
+            date_label: "2024-07-05 → 2024-08-20".to_owned(),
+            timestamp_utc: "2024-08-20T10:25:00Z".to_owned(),
+        }],
+        rows: vec![
+            PolygonEpochRow {
+                polygon_index: 0,
+                polygon_id: "S-01".to_owned(),
+                polygon_name: "S-01 Pine".to_owned(),
+                epoch_index: 0,
+                date_label: "2024-07-05 → 2024-08-20".to_owned(),
+                timestamp_utc: "2024-08-20T10:25:00Z".to_owned(),
+                scene_id: Some("A: S2_PRE | B: S2_POST".to_owned()),
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 100,
+                    qa_masked_px: 5,
+                    area_m2: 180_000.0,
+                    mean: Some(0.72),
+                    median: Some(0.74),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+            PolygonEpochRow {
+                polygon_index: 1,
+                polygon_id: "S-02".to_owned(),
+                polygon_name: "S-02 Fir".to_owned(),
+                epoch_index: 0,
+                date_label: "2024-07-05 → 2024-08-20".to_owned(),
+                timestamp_utc: "2024-08-20T10:25:00Z".to_owned(),
+                scene_id: Some("A: S2_PRE | B: S2_POST".to_owned()),
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 100,
+                    qa_masked_px: 0,
+                    area_m2: 95_000.0,
+                    mean: Some(0.05),
+                    median: Some(0.04),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+        ],
+        secondary_metrics: vec![SecondaryZonalMetric {
+            layer_id: Some(dem_id),
+            layer_name: "COP-DEM GLO-30".to_owned(),
+            metric_label: "Slope".to_owned(),
+            unit: Some("°".to_owned()),
+            crs: "EPSG:4326".to_owned(),
+            weighting: WeightMode::CosLat,
+            error: None,
+            rows: vec![
+                SecondaryMetricPolygonRow {
+                    polygon_index: 0,
+                    feature_row_index: 1,
+                    status: EpochRowStatus::Ok,
+                    stats: PolygonZonalStats {
+                        valid_px: 64,
+                        area_m2: 180_000.0,
+                        mean: Some(24.5),
+                        ..PolygonZonalStats::default()
+                    },
+                    error: None,
+                },
+                SecondaryMetricPolygonRow {
+                    polygon_index: 1,
+                    feature_row_index: 3,
+                    status: EpochRowStatus::Ok,
+                    stats: PolygonZonalStats {
+                        valid_px: 64,
+                        area_m2: 95_000.0,
+                        mean: Some(8.2),
+                        ..PolygonZonalStats::default()
+                    },
+                    error: None,
+                },
+            ],
+        }],
+    });
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut state = ContextDrawerState::default();
+        state.apply_domain_pack_defaults("forestry", true);
+        let summaries = vec![dem_summary.clone()];
+
+        let settled = harness.run_two_frames(|ui| {
+            show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &summaries,
+                    layers: &layers,
+                    aois: &aois,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: None,
+                    running: false,
+                    progress: None,
+                    result: Some(&joined_result),
+                    result_vector_id: Some(vid),
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            )
+            .1
+        });
+        let rect = settled.value.expect("Forestry drawer rect");
+        assert_finite_panel_rect(rect, viewport);
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Forestry Context"
+        ));
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "2024-07-05 → 2024-08-20"
+        ));
+        assert!(output_contains_text(&settled.output.shapes, "24.5°"));
+        assert!(output_contains_text(&settled.output.shapes, "High"));
+        assert!(output_contains_text(&settled.output.shapes, "Unburned"));
+
+        // Clicking "Run Stand Join" emits RunForestryJoin pairing optical + DEM layer IDs.
+        let run_act = harness.click_text("Run Stand Join", |ui| {
+            let (actions, _) = show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &summaries,
+                    layers: &layers,
+                    aois: &aois,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: None,
+                    running: false,
+                    progress: None,
+                    result: Some(&joined_result),
+                    result_vector_id: Some(vid),
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            );
+            actions.into_iter().find_map(|a| match a {
+                ContextDrawerAction::Analytics(act) => Some(act),
+                _ => None,
+            })
+        });
+        assert_eq!(
+            run_act,
+            Some(AnalyticsUiAction::RunForestryJoin {
+                optical_layer_id: opt_id,
+                dem_layer_id: Some(dem_id),
+                include_dem_slope: true,
+                vector_layer_id: vid,
+                optical_weighting: WeightMode::Unweighted,
+            })
+        );
+
+        // Clicking "Slope (°)" in Globe Fill switches choropleth metric & emits ChoroplethChanged.
+        let choro_act = harness.click_text("Slope (°)", |ui| {
+            let (actions, _) = show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &summaries,
+                    layers: &layers,
+                    aois: &aois,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: None,
+                    running: false,
+                    progress: None,
+                    result: Some(&joined_result),
+                    result_vector_id: Some(vid),
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            );
+            actions
+                .into_iter()
+                .find(|a| matches!(a, ContextDrawerAction::ChoroplethChanged))
+        });
+        assert!(matches!(
+            choro_act,
+            Some(ContextDrawerAction::ChoroplethChanged)
+        ));
+        assert_eq!(state.choropleth_metric, ChoroplethMetric::SlopeDeg);
+    }
+
+    // Missing-DEM degradation renders actionable "Enable COP-DEM 30 m" CTA alongside optical dNBR.
+    let mut missing_dem_res = match joined_result {
+        AnalyticsResult::Zonal(z) => z,
+        AnalyticsResult::Pixel(_) => unreachable!(),
+    };
+    missing_dem_res.secondary_metrics = vec![SecondaryZonalMetric {
+        layer_id: None,
+        layer_name: "COP-DEM GLO-30".to_owned(),
+        metric_label: "Slope".to_owned(),
+        unit: Some("°".to_owned()),
+        crs: String::new(),
+        weighting: WeightMode::CosLat,
+        error: Some("No DEM layer loaded".to_owned()),
+        rows: Vec::new(),
+    }];
+    let degraded = AnalyticsResult::Zonal(missing_dem_res);
+    let mut h_deg = HeadlessUiHarness::desktop();
+    let mut s_deg = ContextDrawerState::default();
+    s_deg.apply_domain_pack_defaults("forestry", true);
+    let enable_act = h_deg.click_text("Enable COP-DEM 30 m", |ui| {
+        let (actions, _) = show_context_drawer(
+            ui,
+            ContextDrawerInputs {
+                active_domain_pack: &pack,
+                temporal_mode: SceneTemporalMode::SinglePass,
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &layers[..1],
+                aois: &aois,
+                vector_summaries: &[],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: Some(&degraded),
+                result_vector_id: Some(vid),
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut s_deg,
+        );
+        actions
+            .into_iter()
+            .find(|a| matches!(a, ContextDrawerAction::EnableHillshadeDrape))
+    });
+    assert!(matches!(
+        enable_act,
+        Some(ContextDrawerAction::EnableHillshadeDrape)
     ));
 }

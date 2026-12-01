@@ -31,17 +31,21 @@ pub(crate) use csv::export_analytics_csv;
 pub(crate) use csv::{export_pixel_series_csv, export_zonal_series_csv};
 #[cfg(test)]
 pub(crate) use engine::catalog_series_test_helpers;
+pub(crate) use engine::{MissingSecondaryMetric, ZonalPassSpec};
 #[cfg(test)]
-pub(crate) use engine::{run_pixel_series_job, run_zonal_series_job};
+pub(crate) use engine::{run_pixel_series_job, run_zonal_join_job, run_zonal_series_job};
 pub(crate) use kpi::{
-    AgronomyAlertConfig, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA, FieldAlertStatus,
-    LeaderboardSortColumn, build_analytics_choropleth_colors, build_field_leaderboard,
-    sort_field_leaderboard,
+    AgronomyAlertConfig, BurnSeverityClass, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
+    FieldAlertStatus, ForestrySortColumn, LeaderboardSortColumn, build_analytics_choropleth_colors,
+    build_field_leaderboard, build_forestry_choropleth_colors, build_forestry_stand_table,
+    find_slope_secondary_metric, sort_field_leaderboard, sort_forestry_stand_table,
 };
 #[cfg(test)]
 pub(crate) use kpi::{DEFAULT_AGRONOMY_ALERT_DELTA, QaMaskPercent};
 #[cfg(test)]
-pub(crate) use types::{PolygonZonalStats, ZonalEpochInfo};
+pub(crate) use types::{
+    PolygonZonalStats, SecondaryMetricPolygonRow, SecondaryZonalMetric, ZonalEpochInfo,
+};
 #[cfg(test)]
 pub(crate) mod types_for_test {
     use veldmap_core::geo::{GeoJsonGeometry, GeoPoint, Polygon, Ring};
@@ -97,11 +101,11 @@ enum AnalyticsCmd {
         metric: AnalyticsMetric,
     },
     ZonalSeries {
-        target: Box<EvalLayerTarget<AnalyticsTargetKind>>,
+        primary: Box<ZonalPassSpec>,
+        secondary_passes: Vec<ZonalPassSpec>,
+        missing_secondary: Vec<MissingSecondaryMetric>,
         aoi_name: String,
         table: Arc<FeatureTable>,
-        weighting: WeightMode,
-        metric: AnalyticsMetric,
     },
 }
 
@@ -109,11 +113,11 @@ enum AnalyticsCmd {
 /// live progress, cached results, and linked chart↔globe highlight geometry.
 pub(crate) struct AnalyticsController {
     jobs: JobController<AnalyticsCmd, AnalyticsProgress, AnalyticsResult>,
-    active_layer_id: Option<LayerId>,
+    active_layer_ids: Vec<LayerId>,
     active_vector_id: Option<VectorLayerId>,
     result: Option<AnalyticsResult>,
     result_gen: u64,
-    result_layer_id: Option<LayerId>,
+    result_layer_ids: Vec<LayerId>,
     result_vector_id: Option<VectorLayerId>,
     last_error: Option<String>,
     hovered_polygon_idx: Option<usize>,
@@ -137,17 +141,17 @@ impl AnalyticsController {
                 } => engine::run_pixel_series_job(&target, point, metric, cancel, on_progress)
                     .map(AnalyticsResult::Pixel),
                 AnalyticsCmd::ZonalSeries {
-                    target,
+                    primary,
+                    secondary_passes,
+                    missing_secondary,
                     aoi_name,
                     table,
-                    weighting,
-                    metric,
-                } => engine::run_zonal_series_job(
-                    &target,
+                } => engine::run_zonal_join_job(
+                    &primary,
+                    &secondary_passes,
+                    &missing_secondary,
                     &aoi_name,
                     &table,
-                    weighting,
-                    metric,
                     cancel,
                     on_progress,
                 )
@@ -156,11 +160,11 @@ impl AnalyticsController {
         );
         Self {
             jobs,
-            active_layer_id: None,
+            active_layer_ids: Vec::new(),
             active_vector_id: None,
             result: None,
             result_gen: 0,
-            result_layer_id: None,
+            result_layer_ids: Vec::new(),
             result_vector_id: None,
             last_error: None,
             hovered_polygon_idx: None,
@@ -244,7 +248,7 @@ impl AnalyticsController {
     /// Cancel any in-flight analytics scan immediately.
     pub(crate) fn cancel_active(&mut self) {
         self.jobs.cancel();
-        self.active_layer_id = None;
+        self.active_layer_ids.clear();
         self.active_vector_id = None;
     }
 
@@ -265,7 +269,7 @@ impl AnalyticsController {
         let had_result = self.result.is_some();
         let had_highlight = self.highlight_draw.is_some();
         self.result = None;
-        self.result_layer_id = None;
+        self.result_layer_ids.clear();
         self.result_vector_id = None;
         self.last_error = None;
         self.hovered_polygon_idx = None;
@@ -279,14 +283,15 @@ impl AnalyticsController {
     }
 
     /// Cancel any active scan and clear cached results/highlights referencing
-    /// a removed raster overlay `id`.
+    /// a removed raster overlay `id` (covering both primary and secondary
+    /// joined layers).
     pub(crate) fn invalidate_raster_layer(&mut self, id: LayerId) -> bool {
         let mut changed = false;
-        if self.active_layer_id == Some(id) {
+        if self.active_layer_ids.contains(&id) {
             self.cancel_active();
             changed = true;
         }
-        if self.result_layer_id == Some(id) {
+        if self.result_layer_ids.contains(&id) {
             changed |= self.clear_result_only();
         }
         changed
@@ -310,7 +315,7 @@ impl AnalyticsController {
         let had_result = self.result.is_some();
         let had = had_result || self.highlight_draw.is_some();
         self.result = None;
-        self.result_layer_id = None;
+        self.result_layer_ids.clear();
         self.result_vector_id = None;
         self.last_error = None;
         self.hovered_polygon_idx = None;
@@ -324,14 +329,20 @@ impl AnalyticsController {
 
     fn start_job(
         &mut self,
-        layer_id: LayerId,
+        layer_ids: Vec<LayerId>,
         vector_layer_id: Option<VectorLayerId>,
         layer_name: &str,
         picked_point: Option<GeoPoint>,
         cmd: AnalyticsCmd,
     ) {
         self.cancel_active();
-        self.active_layer_id = Some(layer_id);
+        let mut unique_ids = Vec::with_capacity(layer_ids.len());
+        for id in layer_ids {
+            if !unique_ids.contains(&id) {
+                unique_ids.push(id);
+            }
+        }
+        self.active_layer_ids = unique_ids;
         self.active_vector_id = vector_layer_id;
         self.last_error = None;
         self.picked_point = picked_point;
@@ -345,7 +356,7 @@ impl AnalyticsController {
             current_label: layer_name.to_owned(),
         };
         if self.jobs.start(cmd, initial_progress).is_err() {
-            self.active_layer_id = None;
+            self.active_layer_ids.clear();
             self.active_vector_id = None;
             self.last_error = Some("Analytics worker is unavailable".to_owned());
         }
@@ -361,7 +372,7 @@ impl AnalyticsController {
         let layer_id = target.layer_id;
         let layer_name = target.layer_name.clone();
         self.start_job(
-            layer_id,
+            vec![layer_id],
             None,
             &layer_name,
             Some(point),
@@ -373,7 +384,7 @@ impl AnalyticsController {
         );
     }
 
-    /// Queue a multi-polygon AOI zonal statistics / temporal series scan.
+    /// Queue a single-layer multi-polygon AOI zonal statistics / temporal series scan.
     pub(crate) fn start_zonal_series(
         &mut self,
         target: EvalLayerTarget<AnalyticsTargetKind>,
@@ -383,19 +394,47 @@ impl AnalyticsController {
         weighting: WeightMode,
         metric: AnalyticsMetric,
     ) {
-        let layer_id = target.layer_id;
-        let layer_name = target.layer_name.clone();
+        self.start_zonal_join(
+            ZonalPassSpec {
+                target,
+                metric,
+                weighting,
+            },
+            Vec::new(),
+            Vec::new(),
+            vector_layer_id,
+            aoi_name,
+            table,
+        );
+    }
+
+    /// Queue a multi-layer native-grid AOI zonal join (e.g., Forestry
+    /// `DemMosaic` `CosLat` `SlopeDeg` + optical `Unweighted` `dNBR`), tracking
+    /// all participating `LayerId`s for cancellation and removal invalidation.
+    pub(crate) fn start_zonal_join(
+        &mut self,
+        primary: ZonalPassSpec,
+        secondary_passes: Vec<ZonalPassSpec>,
+        missing_secondary: Vec<MissingSecondaryMetric>,
+        vector_layer_id: VectorLayerId,
+        aoi_name: String,
+        table: Arc<FeatureTable>,
+    ) {
+        let mut layer_ids: Vec<LayerId> =
+            secondary_passes.iter().map(|p| p.target.layer_id).collect();
+        layer_ids.push(primary.target.layer_id);
+        let layer_name = primary.target.layer_name.clone();
         self.start_job(
-            layer_id,
+            layer_ids,
             Some(vector_layer_id),
             &layer_name,
             None,
             AnalyticsCmd::ZonalSeries {
-                target: Box::new(target),
+                primary: Box::new(primary),
+                secondary_passes,
+                missing_secondary,
                 aoi_name,
                 table,
-                weighting,
-                metric,
             },
         );
     }
@@ -405,12 +444,12 @@ impl AnalyticsController {
     pub(crate) fn poll(&mut self) -> bool {
         let poll = self.jobs.poll();
         if let Some((_job_id, outcome)) = poll.finished {
-            let fin_layer = self.active_layer_id.take();
+            let fin_layers = std::mem::take(&mut self.active_layer_ids);
             let fin_vector = self.active_vector_id.take();
             match outcome {
                 Ok(res) => {
                     self.result_gen = self.result_gen.saturating_add(1);
-                    self.result_layer_id = fin_layer;
+                    self.result_layer_ids = fin_layers;
                     self.result_vector_id = fin_vector;
                     self.result = Some(res);
                     self.last_error = None;
@@ -515,7 +554,7 @@ impl AnalyticsController {
     /// Phase 1 shutdown: cancel any active scan and close the command channel.
     pub(crate) fn begin_shutdown(&mut self) {
         self.jobs.begin_shutdown();
-        self.active_layer_id = None;
+        self.active_layer_ids.clear();
         self.active_vector_id = None;
     }
 

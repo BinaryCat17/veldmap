@@ -9,7 +9,8 @@ use veldmap_storage::wire::SceneClockWire;
 
 use crate::analytics::{
     AnalyticsResult, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
-    build_analytics_choropleth_colors, build_field_leaderboard,
+    build_analytics_choropleth_colors, build_field_leaderboard, build_forestry_choropleth_colors,
+    build_forestry_stand_table,
 };
 use crate::basemap::XyzOverlayOpenSpec;
 use crate::display_name_from_path;
@@ -160,19 +161,31 @@ impl VeldmapApp {
         let Some(table) = self.scene.vectors().table(vec_id) else {
             return self.scene.clear_vector_analytics_color_overrides();
         };
-        let rows = build_field_leaderboard(
-            zonal,
-            self.panels.context_drawer.ref_epoch_pos,
-            self.panels.context_drawer.alert_config,
-        );
-        let colors = build_analytics_choropleth_colors(
-            &rows,
-            table.len(),
-            metric,
-            self.panels.context_drawer.choropleth_colormap,
-            DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
-        )
-        .map(std::sync::Arc::new);
+        let colors =
+            if self.active_domain_pack_id == "forestry" || metric == ChoroplethMetric::SlopeDeg {
+                let rows = build_forestry_stand_table(zonal);
+                build_forestry_choropleth_colors(
+                    &rows,
+                    table.len(),
+                    metric,
+                    self.panels.context_drawer.choropleth_colormap,
+                    DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
+                )
+            } else {
+                let rows = build_field_leaderboard(
+                    zonal,
+                    self.panels.context_drawer.ref_epoch_pos,
+                    self.panels.context_drawer.alert_config,
+                );
+                build_analytics_choropleth_colors(
+                    &rows,
+                    table.len(),
+                    metric,
+                    self.panels.context_drawer.choropleth_colormap,
+                    DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
+                )
+            }
+            .map(std::sync::Arc::new);
         self.scene
             .set_vector_analytics_color_override(vec_id, colors)
     }

@@ -4,11 +4,12 @@
 //! Surfaces:
 //! - Curated starter Sites + user-pinned Sites switcher & *Pin as Site*
 //! - Active [`DomainPack`] workspace selector (`Explore` / `Agronomy` / `Forestry` / `Cadastral`)
-//! - Domain-localized 1-click Lens radio list (with cross-layer `"chm"` & sensor role filtering)
+//! - Domain-localized 1-click Lens radio list (with direct `"CHM (DSM − DEM) → Open Builder…"`
+//!   handoff into dockable EO Tools and sensor role filtering)
 //! - Independent toggleable Terrain Drape modifier (`Hillshade` / `Slope` / `Aspect`)
 //! - Source & Overlay checkboxes with inline `▸ Contrast & Scale` & `▸ Raw Bands / QA / CRS`
-//! - Secondary `"Advanced / EO Tools"` expander keeping `ui/stac/*`, `BandMathBuilder`,
-//!   and the raw layer stack accessible with zero power-workflow regression.
+//! - Quick launchers for optional dockable EO Tools (`STAC Catalog Browser`,
+//!   `Custom BandExpr / CHM Builder`, `Raw Layer Stack`).
 //!
 //! Strictly presentation-only (`ui_forbidden`-compliant).
 
@@ -23,45 +24,31 @@ use crate::layers::{
     CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerSummary, LayerSummaryKind,
     LocalBandRoleOverride, LocalLensSpec, OverlayEdit, ReliefEdit,
 };
-use crate::stac::StacViewSnapshot;
 use crate::storage::sites::{SavedSite, builtin_starter_sites};
 use crate::terrain::ReliefMode;
 use crate::vectors::VectorLayerSummary;
 
-use super::layers::band_math_builder::{has_band_math_inputs, show_band_math_builder};
+use super::eo_tools::EoToolKind;
 use super::layers::style_controls::show_relief_controls_with;
 use super::layers::{
-    LayerUiAction, LayersPanelState, UnavailableLayerNotice, show_layers_tab_contents,
-    show_open_prompt, show_unavailable_session_banner,
+    LayerUiAction, LayersPanelState, UnavailableLayerNotice, show_open_prompt,
+    show_unavailable_session_banner,
 };
-use super::stac::{StacUiAction, StacUiState, show_stac_tab_contents};
 use super::widgets::{show_opacity_slider, submitted_with_enter};
 use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use lens_filter::{LensTarget, catalog_lens_for_recipe_id, resolve_domain_lenses};
 
-/// Active sub-view hosted inside the left Lenses & Sources sidebar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SidebarView {
-    /// Primary domain-localized Lenses & Sources workspace view.
-    #[default]
-    Main,
-    /// Secondary EO tool view hosting the full STAC Catalog Browser (`ui/stac/*`).
-    StacBrowser,
-    /// Secondary EO tool view hosting the full legacy Raw Layer Stack cards.
-    RawLayerStack,
-}
-
 /// Transient UI state for the left Lenses & Sources sidebar.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SidebarState {
-    pub(crate) view: SidebarView,
     pub(crate) pin_site_open: bool,
     pub(crate) pin_site_name: String,
     pub(crate) advanced_open: bool,
 }
 
-/// Domain/Site/Lens/Terrain-Drape user intents emitted by [`show_sidebar_panel`].
+/// Domain/Site/Lens/Terrain-Drape/EO-Tool user intents emitted by
+/// [`show_sidebar_panel`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SidebarAction {
     SelectDomainPack(String),
@@ -70,6 +57,8 @@ pub(crate) enum SidebarAction {
     PinCurrentAsSite(String),
     DeleteSavedSite(String),
     OpenCatalogMosaicWithLens(CatalogMosaicLens),
+    OpenBandMathBuilderForRecipe(String),
+    OpenEoTool(EoToolKind),
     SetLocalLens {
         id: LayerId,
         spec: Option<Box<LocalLensSpec>>,
@@ -92,7 +81,6 @@ pub(crate) struct SidebarFrameOutput {
     pub(crate) close_requested: bool,
     pub(crate) sidebar_actions: Vec<SidebarAction>,
     pub(crate) layer_actions: Vec<LayerUiAction>,
-    pub(crate) stac_actions: Vec<StacUiAction>,
 }
 
 /// Borrowed inputs for rendering [`show_sidebar_panel`].
@@ -100,15 +88,13 @@ pub(crate) struct SidebarInputs<'a> {
     pub(crate) active_domain_pack: &'a DomainPack,
     pub(crate) saved_sites: &'a [SavedSite],
     pub(crate) offline_mode: bool,
+    pub(crate) active_eo_tool: Option<EoToolKind>,
     pub(crate) layer_summaries: &'a [LayerSummary],
     pub(crate) vector_summaries: &'a [VectorLayerSummary],
     pub(crate) xyz_overlays: &'a [XyzOverlaySummary],
     pub(crate) xyz_profile_names: &'a [String],
     pub(crate) unavailable_notices: &'a [UnavailableLayerNotice],
-    pub(crate) stac: Option<StacViewSnapshot<'a>>,
-    pub(crate) draw_aoi_active: bool,
     pub(crate) layers_state: &'a mut LayersPanelState,
-    pub(crate) stac_state: &'a mut StacUiState,
     pub(crate) state: &'a mut SidebarState,
 }
 
@@ -262,6 +248,23 @@ fn show_lenses_section(
     };
 
     for opt in &group.options {
+        if opt.builder_handoff {
+            let btn_label = if opt.recipe_id.eq_ignore_ascii_case("chm") {
+                "CHM (DSM − DEM) → Open Builder…".to_owned()
+            } else {
+                format!("{} → Open Builder…", opt.short_label)
+            };
+            if ui
+                .add(egui::Button::new(egui::RichText::new(btn_label).small()))
+                .on_hover_text(&opt.description)
+                .clicked()
+            {
+                sidebar_actions.push(SidebarAction::OpenBandMathBuilderForRecipe(
+                    opt.recipe_id.clone(),
+                ));
+            }
+            continue;
+        }
         let mut resp = ui.add_enabled(opt.enabled, egui::RadioButton::new(opt.active, &opt.label));
         if let Some(reason) = opt.disabled_reason.as_deref() {
             resp = resp.on_disabled_hover_text(reason);
@@ -389,20 +392,16 @@ fn show_terrain_drape_section(
 
 fn show_advanced_eo_tools_section(
     ui: &mut egui::Ui,
-    layers: &[LayerSummary],
+    active_eo_tool: Option<EoToolKind>,
     layers_state: &mut LayersPanelState,
     state: &mut SidebarState,
+    sidebar_actions: &mut Vec<SidebarAction>,
     layer_actions: &mut Vec<LayerUiAction>,
 ) {
-    let can_build_band_math = has_band_math_inputs(layers);
-    if !can_build_band_math {
-        layers_state.band_math_builder_mut().open = false;
-    }
-
     let header_label = if state.advanced_open {
-        "▾ Advanced / EO Tools"
+        "▾ EO Tools & Power Actions"
     } else {
-        "▸ Advanced / EO Tools"
+        "▸ EO Tools & Power Actions"
     };
     if ui
         .selectable_label(
@@ -410,7 +409,7 @@ fn show_advanced_eo_tools_section(
             egui::RichText::new(header_label).strong(),
         )
         .on_hover_text(
-            "STAC Catalog Browser, Custom Band Math Builder, Folder Timeline, and Raw Layer Stack",
+            "Open optional dockable EO Tools (STAC Catalog Browser, Custom BandExpr / CHM Builder, Raw Layer Stack) without switching modes",
         )
         .clicked()
     {
@@ -424,29 +423,40 @@ fn show_advanced_eo_tools_section(
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         if ui
-            .small_button("STAC Catalog Browser…")
+            .selectable_label(
+                active_eo_tool == Some(EoToolKind::StacBrowser),
+                egui::RichText::new("STAC Catalog Browser…").small(),
+            )
             .on_hover_text(
-                "Search Earth Search / Custom STAC catalogs and stream individual COGs or recipes",
+                "Open dockable STAC Catalog Browser (Earth Search / Custom STAC COG streaming)",
             )
             .clicked()
         {
-            state.view = SidebarView::StacBrowser;
+            sidebar_actions.push(SidebarAction::OpenEoTool(EoToolKind::StacBrowser));
         }
-        let bm_open = layers_state.band_math_builder_mut().open;
         if ui
-            .add_enabled(
-                can_build_band_math,
-                egui::Button::selectable(bm_open, egui::RichText::new("Band Math Builder").small()),
+            .selectable_label(
+                active_eo_tool == Some(EoToolKind::BandMathBuilder),
+                egui::RichText::new("BandExpr Builder…").small(),
             )
             .on_hover_text(
-                "Build custom BandExpr / CHM (DSM − DEM) / RGB composites from loaded rasters",
-            )
-            .on_disabled_hover_text(
-                "Load at least one raster or DEM layer to build custom Band Math",
+                "Open dockable Custom BandExpr / CHM (DSM − DEM) / RGB Composite Builder",
             )
             .clicked()
         {
-            layers_state.band_math_builder_mut().open = !bm_open;
+            sidebar_actions.push(SidebarAction::OpenEoTool(EoToolKind::BandMathBuilder));
+        }
+        if ui
+            .selectable_label(
+                active_eo_tool == Some(EoToolKind::RawLayerStack),
+                egui::RichText::new("Raw Layer Stack…").small(),
+            )
+            .on_hover_text(
+                "Open dockable Raw Layer Stack with z-order arrows, NodataOverride, and CRS Override",
+            )
+            .clicked()
+        {
+            sidebar_actions.push(SidebarAction::OpenEoTool(EoToolKind::RawLayerStack));
         }
         if ui
             .small_button("Folder Timeline…")
@@ -462,30 +472,11 @@ fn show_advanced_eo_tools_section(
         {
             layers_state.toggle_open_prompt();
         }
-        if ui
-            .small_button("Raw Layer Stack…")
-            .on_hover_text(
-                "Open the full low-level layer stack with z-order arrows and legacy cards",
-            )
-            .clicked()
-        {
-            state.view = SidebarView::RawLayerStack;
-        }
     });
 
     if layers_state.open_prompt_visible() {
         ui.add_space(4.0);
         show_open_prompt(ui, layers_state, layer_actions);
-    }
-
-    if layers_state.band_math_builder_mut().open {
-        ui.add_space(4.0);
-        show_band_math_builder(
-            ui,
-            layers,
-            layers_state.band_math_builder_mut(),
-            layer_actions,
-        );
     }
 }
 
@@ -498,7 +489,6 @@ pub(crate) fn show_sidebar_panel(
     let mut close_requested = false;
     let mut sidebar_actions = Vec::new();
     let mut layer_actions = Vec::new();
-    let mut stac_actions = Vec::new();
 
     let panel_resp = egui::Panel::left("lenses_sources_sidebar")
         .resizable(true)
@@ -506,33 +496,8 @@ pub(crate) fn show_sidebar_panel(
         .min_size(240.0)
         .max_size(480.0)
         .show(ui, |ui| {
-            // Top bar: title (or Back button when viewing an Advanced EO tool) + close.
             ui.horizontal(|ui| {
-                match inputs.state.view {
-                    SidebarView::Main => {
-                        ui.strong("Lenses & Sources");
-                    }
-                    SidebarView::StacBrowser => {
-                        if ui
-                            .small_button("← Back")
-                            .on_hover_text("Return to Lenses & Sources")
-                            .clicked()
-                        {
-                            inputs.state.view = SidebarView::Main;
-                        }
-                        ui.strong("STAC Catalog Browser");
-                    }
-                    SidebarView::RawLayerStack => {
-                        if ui
-                            .small_button("← Back")
-                            .on_hover_text("Return to Lenses & Sources")
-                            .clicked()
-                        {
-                            inputs.state.view = SidebarView::Main;
-                        }
-                        ui.strong("Raw Layer Stack");
-                    }
-                }
+                ui.strong("Lenses & Sources");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("×")
@@ -545,106 +510,80 @@ pub(crate) fn show_sidebar_panel(
             });
             ui.separator();
 
-            match inputs.state.view {
-                SidebarView::Main => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("lenses_sources_sidebar_scroll")
-                        .show(ui, |ui| {
-                            show_site_and_domain_section(
-                                ui,
-                                inputs.active_domain_pack,
-                                inputs.saved_sites,
-                                inputs.offline_mode,
-                                inputs.state,
-                                &mut sidebar_actions,
-                            );
-                            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("lenses_sources_sidebar_scroll")
+                .show(ui, |ui| {
+                    show_site_and_domain_section(
+                        ui,
+                        inputs.active_domain_pack,
+                        inputs.saved_sites,
+                        inputs.offline_mode,
+                        inputs.state,
+                        &mut sidebar_actions,
+                    );
+                    ui.separator();
 
-                            show_lenses_section(
-                                ui,
-                                inputs.active_domain_pack,
-                                inputs.layer_summaries,
-                                &mut layer_actions,
-                                &mut sidebar_actions,
-                            );
-                            ui.separator();
+                    show_lenses_section(
+                        ui,
+                        inputs.active_domain_pack,
+                        inputs.layer_summaries,
+                        &mut layer_actions,
+                        &mut sidebar_actions,
+                    );
+                    ui.separator();
 
-                            show_terrain_drape_section(
-                                ui,
-                                inputs.layer_summaries,
-                                &mut layer_actions,
-                                &mut sidebar_actions,
-                            );
-                            ui.separator();
+                    show_terrain_drape_section(
+                        ui,
+                        inputs.layer_summaries,
+                        &mut layer_actions,
+                        &mut sidebar_actions,
+                    );
+                    ui.separator();
 
-                            if let Some(err) = inputs.layers_state.error().map(str::to_owned) {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(ERROR_TEXT_COLOR, &err);
-                                });
-                                ui.horizontal(|ui| {
-                                    if let Some(path) =
-                                        inputs.layers_state.failed_unbound_path().cloned()
-                                        && ui.small_button("Assign CRS…").clicked()
-                                    {
-                                        layer_actions
-                                            .push(LayerUiAction::OpenCrsPickerForPendingPath(path));
-                                    }
-                                    if ui.small_button("Dismiss").clicked() {
-                                        inputs.layers_state.clear_error();
-                                    }
-                                });
-                                ui.separator();
-                            }
-
-                            show_unavailable_session_banner(
-                                ui,
-                                inputs.unavailable_notices,
-                                &mut layer_actions,
-                            );
-
-                            sources::show_sources_section(
-                                ui,
-                                inputs.layer_summaries,
-                                inputs.vector_summaries,
-                                inputs.xyz_overlays,
-                                inputs.xyz_profile_names,
-                                &mut layer_actions,
-                                &mut sidebar_actions,
-                            );
-
-                            ui.separator();
-                            show_advanced_eo_tools_section(
-                                ui,
-                                inputs.layer_summaries,
-                                inputs.layers_state,
-                                inputs.state,
-                                &mut layer_actions,
-                            );
+                    if let Some(err) = inputs.layers_state.error().map(str::to_owned) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(ERROR_TEXT_COLOR, &err);
                         });
-                }
-                SidebarView::StacBrowser => {
-                    if let Some(stac) = inputs.stac {
-                        stac_actions = show_stac_tab_contents(
-                            ui,
-                            &stac,
-                            inputs.vector_summaries,
-                            inputs.draw_aoi_active,
-                            inputs.stac_state,
-                        );
+                        ui.horizontal(|ui| {
+                            if let Some(path) = inputs.layers_state.failed_unbound_path().cloned()
+                                && ui.small_button("Assign CRS…").clicked()
+                            {
+                                layer_actions
+                                    .push(LayerUiAction::OpenCrsPickerForPendingPath(path));
+                            }
+                            if ui.small_button("Dismiss").clicked() {
+                                inputs.layers_state.clear_error();
+                            }
+                        });
+                        ui.separator();
                     }
-                }
-                SidebarView::RawLayerStack => {
-                    layer_actions = show_layers_tab_contents(
+
+                    show_unavailable_session_banner(
+                        ui,
+                        inputs.unavailable_notices,
+                        &mut layer_actions,
+                    );
+
+                    sources::show_sources_section(
                         ui,
                         inputs.layer_summaries,
                         inputs.vector_summaries,
                         inputs.xyz_overlays,
                         inputs.xyz_profile_names,
-                        inputs.unavailable_notices,
-                        inputs.layers_state,
+                        &mut layer_actions,
+                        &mut sidebar_actions,
                     );
-                }
-            }
+
+                    ui.separator();
+                    show_advanced_eo_tools_section(
+                        ui,
+                        inputs.active_eo_tool,
+                        inputs.layers_state,
+                        inputs.state,
+                        &mut sidebar_actions,
+                        &mut layer_actions,
+                    );
+                });
         });
 
     (
@@ -652,7 +591,6 @@ pub(crate) fn show_sidebar_panel(
             close_requested,
             sidebar_actions,
             layer_actions,
-            stac_actions,
         },
         panel_resp.response.rect,
     )

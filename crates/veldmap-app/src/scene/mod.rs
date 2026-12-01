@@ -814,6 +814,81 @@ impl SceneState {
         Ok(())
     }
 
+    /// Start a sequential 2-layer native-grid Forestry zonal join:
+    /// Pass 1 `DemMosaic` `SlopeDeg` (`EPSG:4326`, `WeightMode::CosLat`)
+    /// followed by Pass 2 optical `dNBR` / index (`optical_weighting`), joined
+    /// strictly by `feature_row_index` with independent missing-DEM degradation.
+    pub(crate) fn start_forestry_zonal_join(
+        &mut self,
+        optical_layer_id: LayerId,
+        dem_layer_id: Option<LayerId>,
+        include_dem_slope: bool,
+        vector_id: VectorLayerId,
+        optical_weighting: WeightMode,
+    ) -> Result<(), String> {
+        let optical_target = self.overlays.snapshot_analytics_target(optical_layer_id)?;
+        let aoi_name = self
+            .vectors
+            .layer_name(vector_id)
+            .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?
+            .to_owned();
+        let table = self
+            .vectors
+            .table(vector_id)
+            .ok_or_else(|| "Selected AOI vector layer is no longer loaded".to_owned())?;
+
+        let mut secondary_passes = Vec::new();
+        let mut missing_secondary = Vec::new();
+        if include_dem_slope {
+            match dem_layer_id.filter(|&id| id != optical_layer_id) {
+                Some(dem_id) => match self.overlays.snapshot_analytics_target(dem_id) {
+                    Ok(dem_target) => {
+                        secondary_passes.push(crate::analytics::ZonalPassSpec {
+                            target: dem_target,
+                            metric: crate::analytics::AnalyticsMetric::SlopeDeg,
+                            weighting: WeightMode::CosLat,
+                        });
+                    }
+                    Err(err) => {
+                        missing_secondary.push(crate::analytics::MissingSecondaryMetric {
+                            layer_name: "COP-DEM GLO-30".to_owned(),
+                            metric_label: "Slope".to_owned(),
+                            unit: Some("°".to_owned()),
+                            weighting: WeightMode::CosLat,
+                            reason: err,
+                        });
+                    }
+                },
+                None => {
+                    missing_secondary.push(crate::analytics::MissingSecondaryMetric {
+                        layer_name: "COP-DEM GLO-30".to_owned(),
+                        metric_label: "Slope".to_owned(),
+                        unit: Some("°".to_owned()),
+                        weighting: WeightMode::CosLat,
+                        reason: "No DEM layer loaded — enable COP-DEM 30 m or open a local DEM to include stand slope.".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let primary = crate::analytics::ZonalPassSpec {
+            target: optical_target,
+            metric: crate::analytics::AnalyticsMetric::Default,
+            weighting: optical_weighting,
+        };
+        self.mutate_analytics(|a| {
+            a.start_zonal_join(
+                primary,
+                secondary_passes,
+                missing_secondary,
+                vector_id,
+                aoi_name,
+                table,
+            )
+        });
+        Ok(())
+    }
+
     /// Promote a drawn polygon geometry into a retained in-memory vector AOI
     /// layer with a monotonic display name and mark the scene dirty.
     pub(crate) fn add_drawn_polygon_aoi(

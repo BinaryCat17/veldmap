@@ -7,7 +7,7 @@ use veldmap_core::geo::FootprintBounds;
 
 use crate::layers::{LayerId, OverlayIoEvent, RemoteLayerKind};
 use crate::scene::SceneIoEvent;
-use crate::ui::sidebar::SidebarView;
+use crate::ui::eo_tools::EoToolKind;
 use crate::vectors::VectorIoEvent;
 
 use super::VeldmapApp;
@@ -36,10 +36,10 @@ impl VeldmapApp {
         if is_local {
             self.panels.layers.on_layer_opened();
             if params.restore_id.is_none() {
-                self.open_sidebar_view(SidebarView::Main);
+                self.open_sidebar();
             }
         } else if params.restore_id.is_none() && !self.panels.sidebar_open {
-            self.open_sidebar_view(SidebarView::Main);
+            self.open_sidebar();
         }
 
         let saved_slot = self.restore_tracker.on_opened(
@@ -89,7 +89,7 @@ impl VeldmapApp {
             self.panels
                 .layers
                 .note_failed_path(path, error, can_assign_crs);
-            self.open_sidebar_view(SidebarView::Main);
+            self.open_sidebar();
         }
     }
 
@@ -140,7 +140,7 @@ impl VeldmapApp {
                     self.panels
                         .layers
                         .note_failed_path(path, error, can_assign_crs);
-                    self.open_sidebar_view(SidebarView::Main);
+                    self.open_sidebar();
                 }
                 SceneIoEvent::Raster(OverlayIoEvent::Failed {
                     path,
@@ -207,9 +207,7 @@ impl VeldmapApp {
                             "Failed to open remote overlay layer"
                         );
                         let msg = format!("{} '{title}': {error}", kind.label());
-                        if self.panels.sidebar_open
-                            && self.panels.sidebar.view == SidebarView::StacBrowser
-                        {
+                        if self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser) {
                             self.scene.mutate_stac(|s| s.set_error(msg));
                         } else {
                             self.report_layer_error(msg);

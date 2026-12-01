@@ -546,3 +546,137 @@ fn timeline_ribbon_compact_mode_renders_smaller_and_finite_at_both_viewports() {
         );
     }
 }
+
+#[test]
+fn timeline_ribbon_pre_post_focus_toggle_assigns_epoch_a_directly_at_both_viewports() {
+    let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+    let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+    let lid = LayerId::from_raw_for_test(14);
+    let mut clock = SceneClock::from_utc_date(d3);
+    clock.pin_comparison(SceneEpochComparison::from_dates(d1, d3));
+    let summaries = vec![sample_catalog_layer(
+        lid,
+        CatalogMosaicLens::analytical("nbr"),
+        false,
+        DiffSign::PreMinusPost,
+        true,
+        CatalogMosaicCompareMode::ScalarDiff,
+    )];
+    let ctx_proj = project_timeline_ribbon_context(&summaries);
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut state = TimelineRibbonState::default();
+        assert_eq!(state.compare_focus, CompareDateFocus::PostB);
+
+        // 1. Settle and verify Pre (A) and Post (B) focus toggles render.
+        let settled = harness.run_two_frames(|ui| {
+            show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            )
+            .1
+        });
+        assert_finite_panel_rect(settled.value, viewport);
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Pre (A) 2024-07-05"
+        ));
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Post (B) 2024-07-25"
+        ));
+
+        // 2. Click "Pre (A) 2024-07-05" to focus Epoch A.
+        let _ = harness.click_text("Pre (A) 2024-07-05", |ui| {
+            let _ = show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            );
+            Some(())
+        });
+        assert_eq!(state.compare_focus, CompareDateFocus::PreA);
+
+        // 3. Clicking the middle of the tick track (d2 = 2024-07-15) emits SetEpochA(d2)!
+        let panel_rect = settled.value;
+        let track_click_pos = egui::pos2(panel_rect.center().x, panel_rect.bottom() - 12.0);
+        let (press, release) = harness.click_at(track_click_pos, |ui| {
+            show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            )
+            .0
+        });
+        let emitted: Vec<TimelineRibbonAction> =
+            press.value.into_iter().chain(release.value).collect();
+        assert!(
+            emitted.contains(&TimelineRibbonAction::SetEpochA(d2)),
+            "clicking middle tick in Pre (A) focus must emit SetEpochA(2024-07-15), got {emitted:?}"
+        );
+
+        // 4. Clicking "▶" in Pre (A) focus steps Epoch A (+1 day) rather than Post B.
+        let step_act = harness.click_text("▶", |ui| {
+            show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            )
+            .0
+            .into_iter()
+            .next()
+        });
+        assert_eq!(step_act, Some(TimelineRibbonAction::StepEpochADays(1)));
+
+        // 5. Switch back to Post (B) and click middle tick -> emits SetDate(d2).
+        let _ = harness.click_text("Post (B) 2024-07-25", |ui| {
+            let _ = show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            );
+            Some(())
+        });
+        assert_eq!(state.compare_focus, CompareDateFocus::PostB);
+        let (p2, r2) = harness.click_at(track_click_pos, |ui| {
+            show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            )
+            .0
+        });
+        let emitted2: Vec<TimelineRibbonAction> = p2.value.into_iter().chain(r2.value).collect();
+        assert!(
+            emitted2.contains(&TimelineRibbonAction::SetDate(d2)),
+            "clicking middle tick in Post (B) focus must emit SetDate(2024-07-15), got {emitted2:?}"
+        );
+    }
+}

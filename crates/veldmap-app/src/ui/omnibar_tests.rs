@@ -76,6 +76,8 @@ fn render_toolbar_with_omnibar(
             raster_layer_count: 1,
             unavailable_layer_count: 0,
             sidebar_open: true,
+            active_eo_tool: None,
+            help_open: false,
             measure_active: false,
             swipe_active: false,
             analytics_open: false,

@@ -16,6 +16,7 @@ use crate::band_math::BandMathMode;
 use crate::layers::{
     LayerId, LayerSummary, LayerSummaryKind, LocalBandMathInput, LocalBandMathSpec,
 };
+use crate::ui::eo_tools::EoToolsAction;
 use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use super::LayerUiAction;
@@ -29,6 +30,7 @@ struct BandChoice {
     label: String,
     short_label: String,
     qa_format: Option<PixelFormat>,
+    is_dem_mosaic: bool,
 }
 
 impl BandChoice {
@@ -100,6 +102,7 @@ fn collect_band_choices(layers: &[LayerSummary]) -> Vec<BandChoice> {
                         label: format!("{} — {}", layer.name, opt.short_label),
                         short_label: opt.short_label.clone(),
                         qa_format,
+                        is_dem_mosaic: false,
                     });
                 }
             }
@@ -110,6 +113,7 @@ fn collect_band_choices(layers: &[LayerSummary]) -> Vec<BandChoice> {
                     label: format!("{} (Global DEM)", layer.name),
                     short_label: layer.name.clone(),
                     qa_format: None,
+                    is_dem_mosaic: true,
                 });
             }
             _ => {}
@@ -152,6 +156,19 @@ impl BandMathBuilderState {
     pub(super) fn on_created(&mut self) {
         self.title.clear();
         self.open = false;
+    }
+
+    /// Pre-select a built-in recipe (e.g. `"chm"` from the sidebar CHM handoff)
+    /// and reset slot overrides so smart defaults bind `(local DSM, COP-DEM)`.
+    pub(in crate::ui) fn select_recipe(&mut self, recipe_id: &str) {
+        self.template = BuilderTemplate::Recipe(recipe_id.to_owned());
+        self.user_customized_slots = false;
+        self.open = true;
+    }
+
+    /// Return `true` when the active builder template matches `recipe_id`.
+    pub(in crate::ui) fn is_recipe(&self, recipe_id: &str) -> bool {
+        matches!(&self.template, BuilderTemplate::Recipe(id) if id.eq_ignore_ascii_case(recipe_id))
     }
 
     fn resolved_template(
@@ -231,12 +248,28 @@ impl BandMathBuilderState {
                 .or_else(|| choices.first())
                 .map(BandChoice::key)
         };
+        let is_chm = self.is_recipe("chm");
         let is_scalar = !matches!(self.template, BuilderTemplate::CustomRgb)
             && !matches!(&self.template, BuilderTemplate::Recipe(id) if find_product_recipe(id).is_some_and(|r| !r.is_scalar()));
         let is_4band_same_layer = choices.len() >= 4
             && choices[0].layer_id == choices[3].layer_id
             && choices[3].band == BandKey::Index(3);
-        if is_4band_same_layer && is_scalar {
+        if is_chm {
+            let local_dsm = choices
+                .iter()
+                .find(|c| !c.is_dem_mosaic)
+                .map(BandChoice::key);
+            let global_dem = choices
+                .iter()
+                .find(|c| c.is_dem_mosaic)
+                .map(BandChoice::key);
+            self.slot_keys = [
+                local_dsm.or_else(|| key_at(0)),
+                global_dem.or_else(|| key_at(1)),
+                key_at(2),
+                key_at(3),
+            ];
+        } else if is_4band_same_layer && is_scalar {
             self.slot_keys = [key_at(3), key_at(0), key_at(1), key_at(2)];
         } else {
             self.slot_keys = [key_at(0), key_at(1), key_at(2), key_at(3)];
@@ -266,7 +299,13 @@ impl BandMathBuilderState {
             .slot_keys
             .iter()
             .any(|k| k.is_none_or(|key| !choices.iter().any(|c| c.key() == key)));
-        if missing_slot && !self.user_customized_slots {
+        // Re-apply smart defaults when new layers arrive (e.g. after clicking
+        // "Attach COP-DEM GLO-30" in the CHM handoff) and the first two slots
+        // had collapsed onto the same single raster band.
+        let collapsed_duplicate_pair = choices.len() >= 2
+            && self.slot_keys[0].is_some()
+            && self.slot_keys[0] == self.slot_keys[1];
+        if (missing_slot || collapsed_duplicate_pair) && !self.user_customized_slots {
             self.apply_smart_defaults(choices);
         } else {
             for (i, slot) in self.slot_keys.iter_mut().enumerate() {
@@ -357,6 +396,38 @@ fn build_local_band_math_spec(
     })
 }
 
+/// Render the Band Math / Custom `BandExpr` / `CHM (DSM − DEM)` builder
+/// embedded inside the optional dockable EO Tools window/panel (staying open
+/// with actionable CTAs even before any local rasters or DEMs are loaded).
+pub(in crate::ui) fn show_band_math_builder_embedded(
+    ui: &mut egui::Ui,
+    layers: &[LayerSummary],
+    state: &mut BandMathBuilderState,
+    actions: &mut Vec<LayerUiAction>,
+    eo_actions: &mut Vec<EoToolsAction>,
+) {
+    let choices = collect_band_choices(layers);
+    if choices.is_empty() {
+        ui.weak(
+            egui::RichText::new(
+                "Load at least one local raster / DSM or attach COP-DEM GLO-30 to assign BandExpr inputs.",
+            )
+            .small(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Open Local File…").clicked() {
+                actions.push(LayerUiAction::OpenFileDialog);
+            }
+            if ui.small_button("Attach COP-DEM GLO-30").clicked() {
+                eo_actions.push(EoToolsAction::AttachCopDemGlo30);
+            }
+        });
+        return;
+    }
+    show_band_math_builder_inner(ui, &choices, state, actions, false);
+}
+
 /// Render the collapsible Band Math / RGB Composite builder inside the Layers
 /// panel so analysts can combine bands from local multi-band GeoTIFFs, distinct
 /// loaded raster layers, or global `DemMosaic` layers.
@@ -371,17 +442,30 @@ pub(in crate::ui) fn show_band_math_builder(
         state.open = false;
         return;
     }
-    state.reconcile_choices(&choices);
+    show_band_math_builder_inner(ui, &choices, state, actions, true);
+    ui.separator();
+}
+
+fn show_band_math_builder_inner(
+    ui: &mut egui::Ui,
+    choices: &[BandChoice],
+    state: &mut BandMathBuilderState,
+    actions: &mut Vec<LayerUiAction>,
+    show_close_header: bool,
+) {
+    state.reconcile_choices(choices);
 
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.strong(egui::RichText::new("Band Math / RGB Builder").small());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("×").clicked() {
-                    state.open = false;
-                }
+        if show_close_header {
+            ui.horizontal(|ui| {
+                ui.strong(egui::RichText::new("Band Math / RGB Builder").small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").clicked() {
+                        state.open = false;
+                    }
+                });
             });
-        });
+        }
 
         let combo_w = (ui.available_width() - 62.0).max(110.0);
 
@@ -412,7 +496,7 @@ pub(in crate::ui) fn show_band_math_builder(
                     );
                 });
             if state.template != prev_template && !state.user_customized_slots {
-                state.apply_smart_defaults(&choices);
+                state.apply_smart_defaults(choices);
             }
         });
 
@@ -444,7 +528,7 @@ pub(in crate::ui) fn show_band_math_builder(
                     .selected_text(egui::RichText::new(cur_label).small())
                     .width(combo_w)
                     .show_ui(ui, |ui| {
-                        for choice in &choices {
+                        for choice in choices {
                             ui.selectable_value(
                                 &mut state.slot_keys[i],
                                 Some(choice.key()),
@@ -540,11 +624,10 @@ pub(in crate::ui) fn show_band_math_builder(
             if ui
                 .add_enabled(can_create, egui::Button::new("Create Layer").small())
                 .clicked()
-                && let Some(spec) = build_local_band_math_spec(state, &choices)
+                && let Some(spec) = build_local_band_math_spec(state, choices)
             {
                 actions.push(LayerUiAction::CreateBandMath(spec));
             }
         });
     });
-    ui.separator();
 }

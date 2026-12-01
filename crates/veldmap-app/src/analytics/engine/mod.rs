@@ -38,7 +38,8 @@ use super::csv::normalize_iso8601_utc;
 use super::stats::ZonalAccumulator;
 use super::types::{
     AnalyticsMetric, AnalyticsProgress, AoiPolygonInfo, EpochRowStatus, PixelEpochPoint,
-    PixelSeriesResult, WeightMode, ZonalEpochInfo, ZonalSeriesResult,
+    PixelSeriesResult, SecondaryMetricPolygonRow, SecondaryZonalMetric, WeightMode, ZonalEpochInfo,
+    ZonalSeriesResult,
 };
 
 use catalog_series::{run_catalog_mosaic_pixel_series, run_catalog_mosaic_zonal_series};
@@ -609,6 +610,7 @@ pub(crate) fn run_zonal_series_job(
                     timestamp_utc: String::new(),
                 }],
                 rows,
+                secondary_metrics: Vec::new(),
             })
         }
         AnalyticsTargetKind::DemMosaic(DemMosaicTarget {
@@ -728,6 +730,7 @@ pub(crate) fn run_zonal_series_job(
                     timestamp_utc: String::new(),
                 }],
                 rows,
+                secondary_metrics: Vec::new(),
             })
         }
         AnalyticsTargetKind::Timeline {
@@ -861,6 +864,7 @@ pub(crate) fn run_zonal_series_job(
                 polygons,
                 epochs: epoch_infos,
                 rows: all_rows,
+                secondary_metrics: Vec::new(),
             })
         }
         AnalyticsTargetKind::CatalogMosaic { eval, series } => run_catalog_mosaic_zonal_series(
@@ -874,6 +878,251 @@ pub(crate) fn run_zonal_series_job(
             &ctx,
             &mut on_progress,
         ),
+    }
+}
+
+/// One native-grid raster pass specification for single- or multi-layer AOI
+/// zonal analytics (`AnalyticsCmd::ZonalSeries`).
+pub(crate) struct ZonalPassSpec {
+    pub(crate) target: EvalLayerTarget<AnalyticsTargetKind>,
+    pub(crate) metric: AnalyticsMetric,
+    pub(crate) weighting: WeightMode,
+}
+
+/// Placeholder for an expected secondary metric whose backing layer is absent
+/// (e.g. Forestry stand analytics when no `DemMosaic` / DEM layer is loaded).
+#[derive(Clone, Debug)]
+pub(crate) struct MissingSecondaryMetric {
+    pub(crate) layer_name: String,
+    pub(crate) metric_label: String,
+    pub(crate) unit: Option<String>,
+    pub(crate) weighting: WeightMode,
+    pub(crate) reason: String,
+}
+
+fn remap_pass_progress(
+    pass_idx: usize,
+    total_passes: usize,
+    pass_title: &str,
+    inner: AnalyticsProgress,
+) -> AnalyticsProgress {
+    let frac = inner.fraction();
+    let scaled = (frac * 1000.0).round().clamp(0.0, 1000.0) as usize;
+    AnalyticsProgress {
+        completed_epochs: pass_idx,
+        total_epochs: total_passes.max(1),
+        completed_chunks: scaled,
+        total_chunks: 1000,
+        current_label: format!(
+            "Pass {}/{} ({pass_title}) · {}",
+            pass_idx + 1,
+            total_passes.max(1),
+            inner.current_label
+        ),
+    }
+}
+
+fn secondary_metric_from_zonal_result(
+    pass: &ZonalPassSpec,
+    res: ZonalSeriesResult,
+) -> SecondaryZonalMetric {
+    let latest_epoch_id = res.epochs.last().map(|e| e.epoch_index);
+    let mut rows = Vec::with_capacity(res.polygons.len());
+    for poly in &res.polygons {
+        let matched = latest_epoch_id.and_then(|eid| {
+            res.rows
+                .iter()
+                .find(|r| r.polygon_index == poly.polygon_index && r.epoch_index == eid)
+        });
+        let (status, stats, error) = match matched {
+            Some(r) => (r.status, r.stats.clone(), r.error.clone()),
+            None => (
+                EpochRowStatus::Nodata,
+                super::types::PolygonZonalStats {
+                    area_m2: poly.area_m2,
+                    ..super::types::PolygonZonalStats::default()
+                },
+                None,
+            ),
+        };
+        rows.push(SecondaryMetricPolygonRow {
+            polygon_index: poly.polygon_index,
+            feature_row_index: poly.feature_row_index,
+            status,
+            stats,
+            error,
+        });
+    }
+    SecondaryZonalMetric {
+        layer_id: Some(pass.target.layer_id),
+        layer_name: res.layer_name,
+        metric_label: res.formula_or_band,
+        unit: res.unit,
+        crs: res.crs,
+        weighting: res.weighting,
+        error: None,
+        rows,
+    }
+}
+
+/// Run a sequential multi-layer native-grid AOI zonal join (e.g., Forestry
+/// Pass 1 `DemMosaic` `CosLat` `SlopeDeg` — dropping its `32 MiB` halo cache
+/// completely before Pass 2 optical `dNBR` `Unweighted` runs) joined by
+/// `feature_row_index`, with normalized multi-pass progress, immediate
+/// `Cancelled` propagation, and independent per-metric partial-failure /
+/// missing-layer degradation.
+pub(crate) fn run_zonal_join_job(
+    primary: &ZonalPassSpec,
+    secondary_passes: &[ZonalPassSpec],
+    missing_secondary: &[MissingSecondaryMetric],
+    aoi_name: &str,
+    table: &FeatureTable,
+    cancel: &CancelToken,
+    mut on_progress: impl FnMut(AnalyticsProgress),
+) -> Result<ZonalSeriesResult, String> {
+    if secondary_passes.is_empty() && missing_secondary.is_empty() {
+        return run_zonal_series_job(
+            &primary.target,
+            aoi_name,
+            table,
+            primary.weighting,
+            primary.metric,
+            cancel,
+            on_progress,
+        );
+    }
+
+    let total_passes = secondary_passes.len() + 1;
+    let mut secondary_metrics: Vec<SecondaryZonalMetric> =
+        Vec::with_capacity(secondary_passes.len() + missing_secondary.len());
+    let mut any_secondary_ok = false;
+
+    // Run secondary passes FIRST (e.g., Pass 1 `DemMosaic` `SlopeDeg` with
+    // `WeightMode::CosLat`) so any `32 MiB` slope halo cache is dropped before
+    // the primary optical pass allocates its buffers.
+    for (pass_idx, sec) in secondary_passes.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let pass_title = if sec.metric == AnalyticsMetric::SlopeDeg {
+            "Slope (°)"
+        } else {
+            sec.target.layer_name.as_str()
+        };
+        let sec_res = run_zonal_series_job(
+            &sec.target,
+            aoi_name,
+            table,
+            sec.weighting,
+            sec.metric,
+            cancel,
+            |inner| {
+                on_progress(remap_pass_progress(
+                    pass_idx,
+                    total_passes,
+                    pass_title,
+                    inner,
+                ));
+            },
+        );
+        match sec_res {
+            Ok(zonal_sec) => {
+                any_secondary_ok = true;
+                secondary_metrics.push(secondary_metric_from_zonal_result(sec, zonal_sec));
+            }
+            Err(err) if cancel.is_cancelled() || err == "cancelled" => {
+                return Err("cancelled".to_owned());
+            }
+            Err(err) => {
+                let (metric_label, unit) = match sec.metric {
+                    AnalyticsMetric::SlopeDeg => ("Slope".to_owned(), Some("°".to_owned())),
+                    AnalyticsMetric::Default => (sec.target.layer_name.clone(), None),
+                };
+                secondary_metrics.push(SecondaryZonalMetric {
+                    layer_id: Some(sec.target.layer_id),
+                    layer_name: sec.target.layer_name.clone(),
+                    metric_label,
+                    unit,
+                    crs: String::new(),
+                    weighting: sec.weighting,
+                    error: Some(err),
+                    rows: Vec::new(),
+                });
+            }
+        }
+    }
+
+    for missing in missing_secondary {
+        secondary_metrics.push(SecondaryZonalMetric {
+            layer_id: None,
+            layer_name: missing.layer_name.clone(),
+            metric_label: missing.metric_label.clone(),
+            unit: missing.unit.clone(),
+            crs: String::new(),
+            weighting: missing.weighting,
+            error: Some(missing.reason.clone()),
+            rows: Vec::new(),
+        });
+    }
+
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+
+    let primary_pass_idx = secondary_passes.len();
+    let primary_title = primary.target.layer_name.as_str();
+    let primary_res = run_zonal_series_job(
+        &primary.target,
+        aoi_name,
+        table,
+        primary.weighting,
+        primary.metric,
+        cancel,
+        |inner| {
+            if total_passes > 1 {
+                on_progress(remap_pass_progress(
+                    primary_pass_idx,
+                    total_passes,
+                    primary_title,
+                    inner,
+                ));
+            } else {
+                on_progress(inner);
+            }
+        },
+    );
+
+    match primary_res {
+        Ok(mut zonal) => {
+            zonal.secondary_metrics = secondary_metrics;
+            Ok(zonal)
+        }
+        Err(err) if cancel.is_cancelled() || err == "cancelled" => Err("cancelled".to_owned()),
+        Err(err) if any_secondary_ok => {
+            // Preserve independent completed secondary metrics (e.g., DEM Slope)
+            // when the primary optical pass fails independently.
+            let polygons = extract_aoi_polygons(table);
+            let rows = failed_zonal_rows(&polygons, 0, "Failed", "", &err);
+            Ok(ZonalSeriesResult {
+                layer_id: primary.target.layer_id,
+                layer_name: primary.target.layer_name.clone(),
+                aoi_name: aoi_name.to_owned(),
+                formula_or_band: primary.target.layer_name.clone(),
+                unit: None,
+                crs: String::new(),
+                qa_mask_bits: None,
+                weighting: primary.weighting,
+                polygons,
+                epochs: vec![ZonalEpochInfo {
+                    epoch_index: 0,
+                    date_label: "Failed".to_owned(),
+                    timestamp_utc: String::new(),
+                }],
+                rows,
+                secondary_metrics,
+            })
+        }
+        Err(err) => Err(err),
     }
 }
 

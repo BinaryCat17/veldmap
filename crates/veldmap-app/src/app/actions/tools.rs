@@ -6,15 +6,16 @@ use eframe::egui;
 use veldmap_core::clock::SceneTemporalMode;
 
 use crate::analytics::AnalyticsMode;
-use crate::layers::{LayerId, OverlayEdit};
+use crate::layers::{LayerId, OverlayEdit, ReliefEdit};
 use crate::measure::{MeasureMode, MeasureSession};
+use crate::terrain::ReliefMode;
 use crate::ui::analytics::AnalyticsUiAction;
 use crate::ui::context_drawer::{ContextDrawerAction, ContextDrawerTab};
+use crate::ui::eo_tools::EoToolKind;
 use crate::ui::hud::SwipeHudAction;
 use crate::ui::layers::LayerUiAction;
 use crate::ui::measure::MeasureAction;
 use crate::ui::settings::SettingsTab;
-use crate::ui::sidebar::SidebarView;
 
 use super::super::VeldmapApp;
 use super::super::viewport_input::{ViewportEvent, ViewportToolMode};
@@ -56,7 +57,7 @@ impl VeldmapApp {
                     self.panels.stac.clear_copy_notice();
                     self.scene
                         .mutate_stac(|s| s.set_aoi_geometry(poly, "Measured Area".to_owned()));
-                    self.open_sidebar_view(SidebarView::StacBrowser);
+                    self.open_eo_tool(EoToolKind::StacBrowser);
                     self.set_status_notice("Measured polygon set as STAC AOI.".to_owned());
                 }
                 true
@@ -131,6 +132,14 @@ impl VeldmapApp {
                         needs_repaint = true;
                     }
                 }
+                ContextDrawerAction::EnableHillshadeDrape => {
+                    let _ = self.scene.set_terrain_drape_enabled(true);
+                    let _ = self
+                        .scene
+                        .edit_terrain_drape(ReliefEdit::Mode(ReliefMode::Hillshade));
+                    self.persist_session_snapshot(false, &[]);
+                    needs_repaint = true;
+                }
             }
         }
 
@@ -165,6 +174,24 @@ impl VeldmapApp {
                         vector_layer_id,
                         weighting,
                         metric,
+                    ) {
+                        self.set_status_notice(err);
+                    }
+                    needs_repaint = true;
+                }
+                AnalyticsUiAction::RunForestryJoin {
+                    optical_layer_id,
+                    dem_layer_id,
+                    include_dem_slope,
+                    vector_layer_id,
+                    optical_weighting,
+                } => {
+                    if let Err(err) = self.scene.start_forestry_zonal_join(
+                        optical_layer_id,
+                        dem_layer_id,
+                        include_dem_slope,
+                        vector_layer_id,
+                        optical_weighting,
                     ) {
                         self.set_status_notice(err);
                     }

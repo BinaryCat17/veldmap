@@ -28,13 +28,25 @@ const TICK_CLOUDY_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 110, 100);
 /// Color for acquisition ticks with unknown cloud metadata (e.g. local dated folders).
 const TICK_UNKNOWN_CLOUD_COLOR: egui::Color32 = egui::Color32::from_rgb(115, 185, 240);
 
+/// Which epoch handle receives direct acquisition-tick clicks / scrubbing while
+/// `Compare A <-> B` mode is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompareDateFocus {
+    /// Assign clicked/scrubbed ticks directly to pre-event reference `Epoch A`.
+    PreA,
+    /// Assign clicked/scrubbed ticks directly to post-event active `Epoch B`.
+    #[default]
+    PostB,
+}
+
 /// Transient UI state for the bottom Timeline Ribbon (`▸ Clouds & Scenes`
-/// expander and automatic compact layout when the Right Context Drawer shows
-/// expanded charts).
+/// expander, automatic compact layout when the Right Context Drawer shows
+/// expanded charts, and active `Pre (A) | Post (B)` compare focus).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimelineRibbonState {
     pub(crate) clouds_and_scenes_open: bool,
     pub(crate) compact: bool,
+    pub(crate) compare_focus: CompareDateFocus,
 }
 
 /// Active temporal comparison mode surfaced on the Timeline Ribbon.
@@ -206,6 +218,7 @@ pub(crate) struct TimelineRibbonInputs<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TimelineRibbonAction {
     SetDate(UtcDate),
+    SetEpochA(UtcDate),
     StepDays(i64),
     SetMode(SceneTemporalMode),
     ToggleCompare,
@@ -253,10 +266,12 @@ fn track_x_to_date(x: f32, range_min: UtcDate, span_days: i64, rect: egui::Rect)
 }
 
 /// Paint the interactive cloud-coded acquisition tick track and emit
-/// [`TimelineRibbonAction::SetDate`] on click or scrub.
+/// [`TimelineRibbonAction::SetDate`] (or [`TimelineRibbonAction::SetEpochA`]
+/// when Compare mode is active with `Pre (A)` focus) on click or scrub.
 fn show_tick_track(
     ui: &mut egui::Ui,
     clock: SceneClock,
+    compare_focus: CompareDateFocus,
     range_min: UtcDate,
     range_max: UtcDate,
     ticks: &[(UtcDate, Option<f32>)],
@@ -264,6 +279,8 @@ fn show_tick_track(
 ) {
     let span_days = range_max.days_since(range_min).max(0);
     let active_date = clock.active_date();
+    let cmp_opt = clock.comparison();
+    let editing_pre_a = cmp_opt.is_some() && compare_focus == CompareDateFocus::PreA;
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -290,7 +307,7 @@ fn show_tick_track(
         );
 
         // Pinned Epoch A <-> B comparison span & Epoch A marker.
-        if let Some(cmp) = clock.comparison() {
+        if let Some(cmp) = cmp_opt {
             let xa = date_to_track_x(cmp.epoch_a_date(), range_min, span_days, track_rect);
             let xb = date_to_track_x(cmp.epoch_b_date(), range_min, span_days, track_rect);
             let lo_x = xa.min(xb);
@@ -303,10 +320,19 @@ fn show_tick_track(
                 2.0,
                 egui::Color32::from_rgba_unmultiplied(100, 195, 255, 70),
             );
+            let a_size = if editing_pre_a {
+                egui::vec2(5.0, 16.0)
+            } else {
+                egui::vec2(4.0, 14.0)
+            };
             painter.rect_filled(
-                egui::Rect::from_center_size(egui::pos2(xa, rail_y), egui::vec2(4.0, 14.0)),
+                egui::Rect::from_center_size(egui::pos2(xa, rail_y), a_size),
                 1.5,
-                BADGE_CLOUD_COLOR,
+                if editing_pre_a {
+                    SELECTION_ACCENT_COLOR
+                } else {
+                    BADGE_CLOUD_COLOR
+                },
             );
         }
 
@@ -332,23 +358,46 @@ fn show_tick_track(
             }
         }
 
-        // Active playhead marker.
+        // Active (Post B) playhead marker.
         let playhead_x = date_to_track_x(active_date, range_min, span_days, track_rect);
+        let b_size = if editing_pre_a {
+            egui::vec2(4.0, 14.0)
+        } else {
+            egui::vec2(5.0, 16.0)
+        };
         painter.rect_filled(
-            egui::Rect::from_center_size(egui::pos2(playhead_x, rail_y), egui::vec2(4.0, 16.0)),
+            egui::Rect::from_center_size(egui::pos2(playhead_x, rail_y), b_size),
             1.5,
-            SELECTION_ACCENT_COLOR,
+            if editing_pre_a {
+                BADGE_CLOUD_COLOR
+            } else {
+                SELECTION_ACCENT_COLOR
+            },
         );
 
         // Hover tooltip.
+        let click_hint = if editing_pre_a {
+            "click to set Pre (A)"
+        } else if cmp_opt.is_some() {
+            "click to set Post (B)"
+        } else {
+            "click to jump"
+        };
         let tip = if let Some((d, cc)) = hovered_tick {
             match cc {
-                Some(pct) => format!("{} · {pct:.0}% cloud (click to jump)", d.format_iso()),
-                None => format!("{} (click to jump)", d.format_iso()),
+                Some(pct) => format!("{} · {pct:.0}% cloud ({click_hint})", d.format_iso()),
+                None => format!("{} ({click_hint})", d.format_iso()),
             }
         } else {
             format!(
-                "Scrub UTC date ({} .. {})",
+                "Scrub {} UTC date ({} .. {})",
+                if editing_pre_a {
+                    "Pre (A)"
+                } else if cmp_opt.is_some() {
+                    "Post (B)"
+                } else {
+                    "active"
+                },
                 range_min.format_iso(),
                 range_max.format_iso()
             )
@@ -356,6 +405,17 @@ fn show_tick_track(
         let resp = resp.on_hover_text(tip);
 
         // Click (snap to nearby tick) or drag (continuous scrub).
+        let emit_target = |target: UtcDate, actions: &mut Vec<TimelineRibbonAction>| {
+            if let Some(cmp) = cmp_opt
+                && compare_focus == CompareDateFocus::PreA
+            {
+                if target != cmp.epoch_a_date() {
+                    actions.push(TimelineRibbonAction::SetEpochA(target));
+                }
+            } else if target != active_date {
+                actions.push(TimelineRibbonAction::SetDate(target));
+            }
+        };
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
@@ -373,16 +433,12 @@ fn show_tick_track(
                 .map(|(d, _)| d);
             let target =
                 snapped.unwrap_or_else(|| track_x_to_date(pos.x, range_min, span_days, track_rect));
-            if target != active_date {
-                actions.push(TimelineRibbonAction::SetDate(target));
-            }
+            emit_target(target, actions);
         } else if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let target = track_x_to_date(pos.x, range_min, span_days, track_rect);
-            if target != active_date {
-                actions.push(TimelineRibbonAction::SetDate(target));
-            }
+            emit_target(target, actions);
         }
 
         ui.label(
@@ -416,6 +472,10 @@ pub(crate) fn show_timeline_ribbon(
         .unwrap_or(active_date)
         .format_iso();
 
+    if inputs.clock.comparison().is_none() {
+        state.compare_focus = CompareDateFocus::PostB;
+    }
+
     let margin_y = if state.compact { 2 } else { 4 };
     let frame =
         egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, margin_y));
@@ -425,14 +485,24 @@ pub(crate) fn show_timeline_ribbon(
         .show(ui, |ui| {
             // Row 1: Step buttons, Single Pass / Cloud-Free · 14d provenance pill,
             // `▸ Clouds & Scenes` chevron, and 1-click `Compare A <-> B` controls.
+            let editing_pre_a = inputs.clock.comparison().is_some()
+                && state.compare_focus == CompareDateFocus::PreA;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = if state.compact { 4.0 } else { 5.0 };
                 if ui
                     .small_button("◀")
-                    .on_hover_text("Previous day (-1 day)")
+                    .on_hover_text(if editing_pre_a {
+                        "Previous Pre (A) day (-1 day)"
+                    } else {
+                        "Previous day (-1 day)"
+                    })
                     .clicked()
                 {
-                    actions.push(TimelineRibbonAction::StepDays(-1));
+                    if editing_pre_a {
+                        actions.push(TimelineRibbonAction::StepEpochADays(-1));
+                    } else {
+                        actions.push(TimelineRibbonAction::StepDays(-1));
+                    }
                 }
 
                 let (mode_pill_label, next_mode, mode_tip) = match inputs.clock.mode() {
@@ -472,10 +542,18 @@ pub(crate) fn show_timeline_ribbon(
 
                 if ui
                     .small_button("▶")
-                    .on_hover_text("Next day (+1 day)")
+                    .on_hover_text(if editing_pre_a {
+                        "Next Pre (A) day (+1 day)"
+                    } else {
+                        "Next day (+1 day)"
+                    })
                     .clicked()
                 {
-                    actions.push(TimelineRibbonAction::StepDays(1));
+                    if editing_pre_a {
+                        actions.push(TimelineRibbonAction::StepEpochADays(1));
+                    } else {
+                        actions.push(TimelineRibbonAction::StepDays(1));
+                    }
                 }
 
                 ui.separator();
@@ -515,16 +593,40 @@ pub(crate) fn show_timeline_ribbon(
                 }
 
                 if let Some(cmp) = inputs.clock.comparison() {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} ↔ {}",
-                            cmp.epoch_a_date().format_iso(),
-                            cmp.epoch_b_date().format_iso()
-                        ))
-                        .small()
-                        .monospace()
-                        .weak(),
-                    );
+                    let pre_active = state.compare_focus == CompareDateFocus::PreA;
+                    let post_active = state.compare_focus == CompareDateFocus::PostB;
+                    if ui
+                        .selectable_label(
+                            pre_active,
+                            egui::RichText::new(format!("Pre (A) {}", cmp.epoch_a_date().format_iso()))
+                                .small()
+                                .monospace(),
+                        )
+                        .on_hover_text(
+                            "Focus Pre (A): click any acquisition tick below to assign pre-event Epoch A directly",
+                        )
+                        .clicked()
+                    {
+                        state.compare_focus = CompareDateFocus::PreA;
+                    }
+                    ui.weak(egui::RichText::new("↔").small());
+                    if ui
+                        .selectable_label(
+                            post_active,
+                            egui::RichText::new(format!(
+                                "Post (B) {}",
+                                cmp.epoch_b_date().format_iso()
+                            ))
+                            .small()
+                            .monospace(),
+                        )
+                        .on_hover_text(
+                            "Focus Post (B): click any acquisition tick below to assign post-event Epoch B directly",
+                        )
+                        .clicked()
+                    {
+                        state.compare_focus = CompareDateFocus::PostB;
+                    }
                     let swipe_sel = inputs.context.compare_choice == RibbonCompareChoice::EpochSwipe;
                     if ui
                         .selectable_label(swipe_sel, egui::RichText::new("Swipe").small())
@@ -584,6 +686,7 @@ pub(crate) fn show_timeline_ribbon(
                 show_tick_track(
                     ui,
                     inputs.clock,
+                    state.compare_focus,
                     range_min,
                     range_max,
                     &inputs.context.ticks,

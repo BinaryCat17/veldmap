@@ -8,9 +8,9 @@ use crate::layers::{DemMosaicOpenRequest, OverlayEdit, TimelineEdit};
 use crate::measure::MeasureMode;
 use crate::stac::StacSession;
 use crate::ui::crs_picker::CrsPickerAction;
+use crate::ui::eo_tools::EoToolKind;
 use crate::ui::layers::{EditPersist, LayerUiAction};
 use crate::ui::settings::SettingsTab;
-use crate::ui::sidebar::SidebarView;
 use crate::ui::stac::StacUiAction;
 use crate::vectors::VectorLayerId;
 
@@ -154,7 +154,7 @@ impl VeldmapApp {
                 }
                 LayerUiAction::UseVectorAsStacAoi(id) => {
                     self.use_vector_as_stac_aoi(id);
-                    self.open_sidebar_view(SidebarView::StacBrowser);
+                    self.open_eo_tool(EoToolKind::StacBrowser);
                     needs_repaint = true;
                 }
                 LayerUiAction::AnalyzeVectorAoi(id) => {
@@ -378,7 +378,7 @@ impl VeldmapApp {
                     {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_sidebar_view(SidebarView::Main);
+                            self.open_sidebar();
                             self.persist_session_snapshot(false, &[]);
                         }
                         Err(err) => {
@@ -394,7 +394,7 @@ impl VeldmapApp {
                     {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_sidebar_view(SidebarView::Main);
+                            self.open_sidebar();
                             self.persist_session_snapshot(false, &[]);
                             self.set_status_notice(
                                 "Added COP-DEM GLO-30 Global DEM. Zoom in to stream 30 m terrain tiles."
@@ -414,7 +414,7 @@ impl VeldmapApp {
                     {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_sidebar_view(SidebarView::Main);
+                            self.open_sidebar();
                             self.persist_session_snapshot(false, &[]);
                             self.set_status_notice(
                                 "Added Sentinel-2 L2A Live Mosaic. Zoom in to stream 10 m scenes."

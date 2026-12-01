@@ -9,6 +9,7 @@ pub(crate) mod analytics;
 pub(crate) mod basemap;
 pub(crate) mod context_drawer;
 pub(crate) mod crs_picker;
+pub(crate) mod eo_tools;
 pub(crate) mod export_geotiff;
 pub(crate) mod export_png;
 pub(crate) mod hud;

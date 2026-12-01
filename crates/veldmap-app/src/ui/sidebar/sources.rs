@@ -454,6 +454,16 @@ fn show_satellite_or_composite_source(
                                 );
                             }
                         }
+                        LayerSummaryKind::Timeline(tl) => {
+                            if let Some(ref bm) = tl.band_math
+                                && bm.has_qa
+                            {
+                                let mut wrap = |e| {
+                                    OverlayEdit::Timeline(crate::layers::TimelineEdit::BandMath(e))
+                                };
+                                show_qa_mask_controls(ui, id, bm, layer_actions, &mut wrap);
+                            }
+                        }
                         _ => {}
                     }
                     if ui.small_button("Export Float32 GeoTIFF…").clicked() {

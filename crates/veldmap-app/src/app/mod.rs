@@ -45,12 +45,13 @@ use crate::storage::session::{SavedCameraPose, WorkspaceSnapshot};
 use crate::storage::settings::AppSettings;
 use crate::ui::context_drawer::{ContextDrawerState, ContextDrawerTab, PanelAutoCollapseState};
 use crate::ui::crs_picker::CrsPickerState;
+use crate::ui::eo_tools::EoToolsState;
 use crate::ui::export_geotiff::ExportGeoTiffModalState;
 use crate::ui::hud;
 use crate::ui::layers::LayersPanelState;
 use crate::ui::measure::MeasureUiState;
 use crate::ui::settings::SettingsWindowState;
-use crate::ui::sidebar::{SidebarState, SidebarView};
+use crate::ui::sidebar::SidebarState;
 use crate::ui::stac::StacUiState;
 use crate::ui::status_bar::{self, StatusBarInputs};
 use crate::ui::timeline_ribbon::TimelineRibbonState;
@@ -126,6 +127,8 @@ struct UiPanels {
     stac: StacUiState,
     sidebar_open: bool,
     sidebar: SidebarState,
+    eo_tools: EoToolsState,
+    quick_help_open: bool,
     context_drawer: ContextDrawerState,
     panel_collapse: PanelAutoCollapseState,
     timeline_ribbon: TimelineRibbonState,
@@ -144,6 +147,8 @@ impl UiPanels {
             stac: StacUiState::default(),
             sidebar_open: true,
             sidebar: SidebarState::default(),
+            eo_tools: EoToolsState::default(),
+            quick_help_open: false,
             context_drawer: ContextDrawerState::default(),
             panel_collapse: PanelAutoCollapseState::default(),
             timeline_ribbon: TimelineRibbonState::default(),
@@ -439,7 +444,7 @@ impl VeldmapApp {
 
     pub(super) fn report_layer_error(&mut self, err: String) {
         self.panels.layers.push_error(err);
-        self.open_sidebar_view(SidebarView::Main);
+        self.open_sidebar();
     }
 
     pub(super) fn sync_scene_settings(&mut self) -> bool {
@@ -618,7 +623,8 @@ impl eframe::App for VeldmapApp {
             needs_repaint = true;
         }
 
-        needs_repaint |= self.show_sidebar_if_open(&ctx, ui, frame);
+        needs_repaint |= self.show_sidebar_if_open(ui, frame);
+        needs_repaint |= self.show_eo_tools_docked_if_open(&ctx, ui, frame);
         needs_repaint |= self.show_context_drawer_if_open(ui, frame);
         let analytics_gen = self.scene.analytics().result_gen();
         if analytics_gen != self.last_synced_analytics_gen {

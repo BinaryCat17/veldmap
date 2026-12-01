@@ -73,6 +73,16 @@ pub(crate) enum AnalyticsUiAction {
         weighting: WeightMode,
         metric: AnalyticsMetric,
     },
+    /// 2-layer native-grid Forestry stand zonal join (Pass 1 `DemMosaic`
+    /// `EPSG:4326` `CosLat` `SlopeDeg` + Pass 2 optical `dNBR` / index
+    /// `Unweighted`).
+    RunForestryJoin {
+        optical_layer_id: LayerId,
+        dem_layer_id: Option<LayerId>,
+        include_dem_slope: bool,
+        vector_layer_id: VectorLayerId,
+        optical_weighting: WeightMode,
+    },
     RunPixel {
         layer_id: LayerId,
         metric: AnalyticsMetric,

@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use veldmap_core::clock::UtcDate;
+use veldmap_core::expr::DiffSign;
 use veldmap_core::geo::{GeoJsonGeometry, GeoPoint, wgs84_to_mgrs_tile};
 use veldmap_core::sync::CancelToken;
 use veldmap_net::{CatalogCell, CatalogTickItem, StacItem, YearMonth};
@@ -27,7 +28,9 @@ use super::super::types::{
     AnalyticsMetric, AnalyticsProgress, AoiPolygonInfo, EpochRowStatus, PixelEpochPoint,
     PixelSeriesResult, WeightMode, ZonalEpochInfo, ZonalSeriesResult,
 };
-use super::zonal::{failed_zonal_rows, scan_zonal_catalog_mosaic_stack};
+use super::zonal::{
+    failed_zonal_rows, scan_zonal_catalog_mosaic_diff, scan_zonal_catalog_mosaic_stack,
+};
 use super::{eval_pixel_on_spec, outcome_to_pixel_status, reject_slope_metric};
 
 /// Maximum item IDs requested per batched `CatalogProvider::hydrate_items` call.
@@ -667,9 +670,213 @@ pub(super) fn run_catalog_mosaic_pixel_series(
     })
 }
 
+fn diff_formula_label(formula_label: &str, diff_sign: DiffSign) -> String {
+    if formula_label.eq_ignore_ascii_case("NBR") && diff_sign == DiffSign::PreMinusPost {
+        "dNBR".to_owned()
+    } else {
+        format!("Δ{formula_label}")
+    }
+}
+
+/// Open single-pass catalog scenes for one target date from hydrated STAC items
+/// (reusing already-open `eval` scenes whenever present).
+fn open_diff_epoch_scenes(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    eval: &CatalogMosaicEvalTarget,
+    series: &CatalogMosaicSeriesPlan,
+    ticks: &[CatalogTickItem],
+    hydrated: &HashMap<String, StacItem>,
+    cancel: &CancelToken,
+) -> Result<Vec<CatalogMosaicEvalScene>, String> {
+    let mut scenes = Vec::with_capacity(ticks.len());
+    for tick in ticks {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        if let Some(open) = find_already_open_scene(eval, &tick.id) {
+            scenes.push(open);
+            continue;
+        }
+        let Some(item) = hydrated.get(&tick.id) else {
+            continue;
+        };
+        match open_catalog_item_for_eval(
+            &target.ctx,
+            item,
+            &series.recipe_id,
+            &series.band_math_style,
+            &series.formula_label,
+            false,
+            cancel,
+        ) {
+            Ok(spec) => {
+                scenes.push(CatalogMosaicEvalScene {
+                    provenance: SceneProvenance::from_tick(tick),
+                    spec,
+                });
+            }
+            Err(err) if cancel.is_cancelled() || err == "cancelled" => {
+                return Err("cancelled".to_owned());
+            }
+            Err(err) => {
+                tracing::debug!(scene_id = %tick.id, error = %err, "Failed to open catalog diff scene");
+            }
+        }
+    }
+    Ok(scenes)
+}
+
+/// Select the closest single-pass acquisition on or before `target_date` (or
+/// nearest available within the discovered epochs) for pixelwise diff fallback
+/// when zoomed out.
+fn pick_nearest_epoch_for_date(
+    epochs: &[PlannedSeriesEpoch],
+    target_date: UtcDate,
+) -> Option<&PlannedSeriesEpoch> {
+    epochs.iter().min_by_key(|ep| {
+        let d = UtcDate::parse_iso(&ep.date_label).unwrap_or(target_date);
+        let diff = target_date.days_since(d);
+        // Prefer dates on or before `target_date` before future dates.
+        (usize::from(diff < 0), diff.unsigned_abs())
+    })
+}
+
+/// Run a multi-MGRS pixelwise co-valid dual-epoch zonal diff (`valid(A) ∩
+/// valid(B)`) when `eval.is_scalar_diff` is active, matching GPU and Float32
+/// GeoTIFF diff semantics.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "catalog mosaic diff job bundles target, eval, series plan, AOI, polygons, weighting, decode context, and progress callback"
+)]
+fn run_catalog_mosaic_zonal_diff(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    eval: &CatalogMosaicEvalTarget,
+    series: &CatalogMosaicSeriesPlan,
+    aoi_name: &str,
+    polygons: Vec<AoiPolygonInfo>,
+    weighting: WeightMode,
+    qa_mask_bits: Option<u32>,
+    ctx: &DecodeContext<'_>,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<ZonalSeriesResult, String> {
+    let can_discover = can_discover_live_series(target);
+    let mut owned_a: Vec<CatalogMosaicEvalScene> = Vec::new();
+    let mut owned_b: Vec<CatalogMosaicEvalScene> = Vec::new();
+    let mut label_a = eval
+        .epoch_a_label
+        .clone()
+        .or_else(|| series.reference_date.map(UtcDate::format_iso))
+        .unwrap_or_else(|| "Epoch A".to_owned());
+    let mut label_b = eval.epoch_b_label.clone();
+
+    if (eval.scenes_a.is_empty() || eval.scenes_b.is_empty())
+        && can_discover
+        && let Some(ref_date) = series.reference_date
+    {
+        let mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
+        if let Some((epochs, hydrated)) =
+            discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel)?
+        {
+            if eval.scenes_a.is_empty()
+                && let Some(ep_a) = pick_nearest_epoch_for_date(&epochs, ref_date)
+            {
+                label_a = ep_a.date_label.clone();
+                owned_a = open_diff_epoch_scenes(
+                    target,
+                    eval,
+                    series,
+                    &ep_a.items,
+                    &hydrated,
+                    ctx.cancel,
+                )?;
+            }
+            if eval.scenes_b.is_empty()
+                && let Some(ep_b) = pick_nearest_epoch_for_date(&epochs, series.anchor_date)
+            {
+                label_b = ep_b.date_label.clone();
+                owned_b = open_diff_epoch_scenes(
+                    target,
+                    eval,
+                    series,
+                    &ep_b.items,
+                    &hydrated,
+                    ctx.cancel,
+                )?;
+            }
+        }
+    }
+
+    let scenes_a: &[CatalogMosaicEvalScene] = if !eval.scenes_a.is_empty() {
+        &eval.scenes_a
+    } else {
+        &owned_a
+    };
+    let scenes_b: &[CatalogMosaicEvalScene] = if !eval.scenes_b.is_empty() {
+        &eval.scenes_b
+    } else {
+        &owned_b
+    };
+
+    if scenes_a.is_empty() || scenes_b.is_empty() {
+        let missing = match (scenes_a.is_empty(), scenes_b.is_empty()) {
+            (true, true) => "both Pre (A) and Post (B) epochs",
+            (true, false) => "Pre (A) epoch",
+            (false, true) => "Post (B) epoch",
+            (false, false) => unreachable!(),
+        };
+        return Err(if can_discover {
+            format!(
+                "Pixelwise {} diff requires open scenes for {missing}; adjust Pre (A) / Post (B) dates or zoom in to <= 150 m/px.",
+                diff_formula_label(&eval.formula_label, eval.diff_sign)
+            )
+        } else {
+            format!(
+                "Pixelwise {} diff requires cached scenes for {missing} while offline; go online or zoom in over cached scenes.",
+                diff_formula_label(&eval.formula_label, eval.diff_sign)
+            )
+        });
+    }
+
+    let (epoch_info, rows) = scan_zonal_catalog_mosaic_diff(
+        target,
+        scenes_a,
+        scenes_b,
+        eval.diff_sign,
+        &polygons,
+        weighting,
+        &label_a,
+        &label_b,
+        ctx,
+        on_progress,
+    )?;
+
+    let first_spec = scenes_b.first().map(|s| &s.spec);
+    let unit = first_spec.and_then(|s| s.output_units());
+    let crs = first_spec.map_or_else(String::new, |s| s.crs_label());
+    drop(owned_a);
+    drop(owned_b);
+
+    Ok(ZonalSeriesResult {
+        layer_id: target.layer_id,
+        layer_name: target.layer_name.clone(),
+        aoi_name: aoi_name.to_owned(),
+        formula_or_band: diff_formula_label(&eval.formula_label, eval.diff_sign),
+        unit,
+        crs,
+        qa_mask_bits,
+        weighting,
+        polygons,
+        epochs: vec![epoch_info],
+        rows,
+        secondary_metrics: Vec::new(),
+    })
+}
+
 /// Run a bounded seasonal multi-polygon AOI zonal series on a live
 /// `CatalogTemporalMosaic`, falling back gracefully to already-open scenes when
-/// offline or without a Tokio `NetContext`.
+/// offline or without a Tokio `NetContext`. When `eval.is_scalar_diff` is
+/// active, evaluates pixelwise co-valid dual-epoch differences (`valid(A) ∩
+/// valid(B)`) honoring `eval.diff_sign` (e.g. `dNBR = Pre − Post`).
 #[expect(
     clippy::too_many_arguments,
     reason = "catalog mosaic zonal series bundles target, eval fallback, series plan, AOI metadata, weighting, metric, decode context, and progress callback"
@@ -687,6 +894,20 @@ pub(super) fn run_catalog_mosaic_zonal_series(
 ) -> Result<ZonalSeriesResult, String> {
     reject_slope_metric(metric)?;
     let qa_mask_bits = explicit_qa_mask_bits(series);
+
+    if eval.is_scalar_diff {
+        return run_catalog_mosaic_zonal_diff(
+            target,
+            eval,
+            series,
+            aoi_name,
+            polygons,
+            weighting,
+            qa_mask_bits,
+            ctx,
+            on_progress,
+        );
+    }
 
     let can_discover = can_discover_live_series(target);
     let discovered = if can_discover {
@@ -830,6 +1051,7 @@ pub(super) fn run_catalog_mosaic_zonal_series(
             polygons,
             epochs: epoch_infos,
             rows: all_rows,
+            secondary_metrics: Vec::new(),
         });
     }
 
@@ -896,5 +1118,6 @@ pub(super) fn run_catalog_mosaic_zonal_series(
         polygons,
         epochs: epoch_infos,
         rows: all_rows,
+        secondary_metrics: Vec::new(),
     })
 }

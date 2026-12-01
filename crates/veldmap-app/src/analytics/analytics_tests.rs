@@ -2021,3 +2021,580 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
     off_pool.shutdown();
     off_overlays.finish_shutdown();
 }
+
+#[test]
+fn catalog_mosaic_pixelwise_covalid_dnbr_zonal_diff_honors_valid_intersection_and_provenance() {
+    use crate::layers::{
+        CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
+        OverlayEdit, SceneProvenance,
+    };
+    use veldmap_core::clock::{SceneClock, SceneEpochComparison, UtcDate};
+
+    let mut h = TestHarness::new("catalog_covalid_dnbr", 2 * 1024 * 1024);
+
+    // Pre-fire Epoch A (2024-07-01):
+    //   x in 0..4:   SCL=9 (cloud in Pre)
+    //   x in 4..12:  NIR=0.80, SWIR=0.20 => NBR_pre = +0.60, clear (SCL=4)
+    //   x in 12..16: NaN nodata in Pre
+    let pre_nir = h.tmp_dir.join("dnbr_pre_nir.tif");
+    let pre_swir = h.tmp_dir.join("dnbr_pre_swir.tif");
+    let pre_scl = h.tmp_dir.join("dnbr_pre_scl.tif");
+    write_tiled_f32_geotiff(&pre_nir, 16, 16, 16, 10.0, None, None, |x, _| {
+        if x >= 12 { f32::NAN } else { 0.80 }
+    })
+    .expect("pre_nir");
+    write_tiled_f32_geotiff(&pre_swir, 16, 16, 16, 10.0, None, None, |x, _| {
+        if x >= 12 { f32::NAN } else { 0.20 }
+    })
+    .expect("pre_swir");
+    write_tiled_scl_u8_geotiff(&pre_scl, 16, 16, 16, 10.0, |x, _| if x < 4 { 9 } else { 4 })
+        .expect("pre_scl");
+
+    // Post-fire Epoch B (2024-08-20):
+    //   x in 0..8:   NIR=0.40, SWIR=0.60 => NBR_post = -0.20, clear (SCL=4)
+    //   x in 8..12:  SCL=9 (cloud in Post)
+    //   x in 12..16: NIR=0.40, SWIR=0.60 => NBR_post = -0.20, clear (SCL=4)
+    // Co-valid valid(A) ∩ valid(B) is strictly x in 4..8 where dNBR = Pre - Post = 0.60 - (-0.20) = +0.80!
+    let post_nir = h.tmp_dir.join("dnbr_post_nir.tif");
+    let post_swir = h.tmp_dir.join("dnbr_post_swir.tif");
+    let post_scl = h.tmp_dir.join("dnbr_post_scl.tif");
+    write_tiled_f32_geotiff(&post_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.40)
+        .expect("post_nir");
+    write_tiled_f32_geotiff(&post_swir, 16, 16, 16, 10.0, None, None, |_, _| 0.60)
+        .expect("post_swir");
+    write_tiled_scl_u8_geotiff(&post_scl, 16, 16, 16, 10.0, |x, _| {
+        if (8..12).contains(&x) { 9 } else { 4 }
+    })
+    .expect("post_scl");
+
+    let date_a = UtcDate::new(2024, 7, 1).expect("date_a");
+    let date_b = UtcDate::new(2024, 8, 20).expect("date_b");
+    let mut clock = SceneClock::from_utc_date(date_b);
+    clock.pin_comparison(SceneEpochComparison::from_dates(date_a, date_b));
+
+    let (cm_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 Burn Severity (NBR)".to_owned(),
+                lens: CatalogMosaicLens::analytical("nbr"),
+                qa_mask_enabled: true,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open NBR mosaic");
+    let _ = h.overlays.edit_layer(
+        cm_id,
+        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+            CatalogMosaicCompareMode::ScalarDiff,
+        )),
+    );
+
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        cm_id,
+        true,
+        SceneProvenance {
+            scene_id: "S2A_PRE_20240701".to_owned(),
+            acquisition_utc: Some("2024-07-01T10:10:00Z".to_owned()),
+            date_label: "2024-07-01".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(25.0),
+        },
+        &[("NIR", &pre_nir), ("SWIR2", &pre_swir)],
+        Some(&pre_scl),
+    );
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        cm_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2B_POST_20240820".to_owned(),
+            acquisition_utc: Some("2024-08-20T10:25:00Z".to_owned()),
+            date_label: "2024-08-20".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(25.0),
+        },
+        &[("NIR", &post_nir), ("SWIR2", &post_swir)],
+        Some(&post_scl),
+    );
+
+    let target = h
+        .overlays
+        .snapshot_analytics_target(cm_id)
+        .expect("snapshot NBR diff target");
+    let frame = utm37_frame(16, 16, 10.0);
+    let col = aoi_table(vec![GeoJsonFeature::new(
+        Some("Burn Stand".into()),
+        GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 16, 16, 0.0, 4.0, 16.0, 8.0),
+            holes: Vec::new(),
+        }),
+    )]);
+    let cancel = CancelToken::new();
+    let res = run_zonal_series_job(
+        &target,
+        "burn_aoi",
+        &col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("pixelwise co-valid dNBR diff");
+
+    assert_eq!(res.formula_or_band, "dNBR");
+    assert_eq!(res.epochs.len(), 1);
+    assert_eq!(res.epochs[0].date_label, "2024-07-01 → 2024-08-20");
+    assert_eq!(res.epochs[0].timestamp_utc, "2024-08-20T10:25:00Z");
+    assert_eq!(res.rows.len(), 1);
+    let row = &res.rows[0];
+    assert_eq!(row.status, EpochRowStatus::Ok);
+    assert_eq!(
+        row.stats.valid_px, 16,
+        "only co-valid pixels in valid(A) ∩ valid(B) (x in 4..8, y in 4..8) may contribute"
+    );
+    assert_eq!(
+        row.stats.qa_masked_px, 32,
+        "pixels QA-masked in Pre (0..4) or Post (8..12) must both count as qa_masked_px"
+    );
+    assert_eq!(
+        row.stats.nodata_px, 16,
+        "pixels with NaN in Pre (12..16) must count as nodata_px"
+    );
+    let mean = row.stats.mean.expect("mean dNBR");
+    assert!(
+        (mean - 0.80).abs() < 1e-4,
+        "expected dNBR = Pre (+0.60) - Post (-0.20) = +0.80, got {mean}"
+    );
+    let sid = row.scene_id.as_deref().expect("provenance scene_id");
+    assert!(
+        sid.contains("S2A_PRE_20240701") && sid.contains("S2B_POST_20240820"),
+        "expected both Pre and Post scene IDs in provenance, got {sid}"
+    );
+
+    // Part B: Multi-MGRS overlapping seam dedup in pixelwise co-valid diff.
+    // Seed a second Epoch B scene with a distinct MGRS tile code (`37TDN`)
+    // covering the same grid (simulating an overlapping MGRS tile boundary):
+    // `groups_b.len() == 2` must still count each owned pixel strictly once
+    // (16 valid_px, NOT 32 double-counted!).
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        cm_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2B_POST_OVERLAP_37TDN".to_owned(),
+            acquisition_utc: Some("2024-08-20T10:25:00Z".to_owned()),
+            date_label: "2024-08-20".to_owned(),
+            mgrs_tile: Some("37TDN".to_owned()),
+            cloud_cover: Some(25.0),
+        },
+        &[("NIR", &post_nir), ("SWIR2", &post_swir)],
+        Some(&post_scl),
+    );
+    let target_multi = h
+        .overlays
+        .snapshot_analytics_target(cm_id)
+        .expect("snapshot multi-MGRS diff target");
+    let res_multi = run_zonal_series_job(
+        &target_multi,
+        "burn_aoi_seam",
+        &col,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("multi-MGRS pixelwise co-valid dNBR diff");
+    assert_eq!(
+        res_multi.rows[0].stats.valid_px, 16,
+        "overlapping MGRS grid groups must never double-count co-valid diff pixels"
+    );
+    assert!((res_multi.rows[0].stats.mean.expect("mean") - 0.80).abs() < 1e-4);
+}
+
+#[test]
+fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_layer_invalidation() {
+    use std::time::{Duration, Instant};
+
+    use veldmap_core::clock::{SceneClock, SceneEpochComparison, UtcDate};
+    use veldmap_core::geo::{CrsSpec, FeatureTableBuilder};
+
+    use crate::layers::{
+        CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
+        OverlayEdit, SceneProvenance,
+    };
+
+    use super::{
+        AnalyticsController, BurnSeverityClass, ChoroplethMetric, ForestrySortColumn,
+        MissingSecondaryMetric, ZonalPassSpec, build_forestry_choropleth_colors,
+        build_forestry_stand_table, run_zonal_join_job, sort_forestry_stand_table,
+    };
+
+    let mut h = TestHarness::new("forestry_2layer_join", 2 * 1024 * 1024);
+    // Use 2000 m/px UTM 37N optical rasters (32 km × 32 km) so both stands span
+    // multiple pixel centers of the 17×17 (~6.9 km) synthetic EPSG:4326 DEM geocell.
+    let pixel_m = 2_000.0;
+    let frame = utm37_frame(16, 16, pixel_m);
+    let (center_lat, center_lon) = frame.geodetic(0.5, 0.5);
+    let dem_coord = GeocellCoord::from_lat_lon(center_lat, center_lon).expect("geocell");
+
+    // 1. Build mixed-geometry / null-row FeatureTable:
+    //    row 0 = Null, row 1 = Stand S-01 (x in 1..7, burned), row 2 = Point, row 3 = Stand S-02 (x in 9..15, unburned).
+    let mut b = FeatureTableBuilder::new(CrsSpec::wgs84(), Vec::new()).expect("builder");
+    b.push_row(Some("null_row".into()), None, None, Vec::new())
+        .expect("row 0");
+    b.push_row(
+        Some("S-01".into()),
+        Some("S-01 Pine".into()),
+        Some(GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 16, 16, 1.0, 2.0, 7.0, 14.0),
+            holes: Vec::new(),
+        })),
+        Vec::new(),
+    )
+    .expect("row 1");
+    b.push_row(
+        Some("pt_row".into()),
+        None,
+        Some(GeoJsonGeometry::Point(GeoPoint::new(
+            center_lat, center_lon,
+        ))),
+        Vec::new(),
+    )
+    .expect("row 2");
+    b.push_row(
+        Some("S-02".into()),
+        Some("S-02 Fir".into()),
+        Some(GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 16, 16, 9.0, 2.0, 15.0, 14.0),
+            holes: Vec::new(),
+        })),
+        Vec::new(),
+    )
+    .expect("row 3");
+    let table = Arc::new(b.finish());
+
+    // 2. Optical CatalogTemporalMosaic dNBR (UTM 37N, Unweighted):
+    //    Left half (S-01): Pre NBR=+0.60, Post NBR=-0.20 => dNBR=+0.80 (High severity).
+    //    Right half (S-02): Pre NBR=+0.50, Post NBR=+0.48 => dNBR=+0.02 (Unburned).
+    let pre_nir = h.tmp_dir.join("for_pre_nir.tif");
+    let pre_swir = h.tmp_dir.join("for_pre_swir.tif");
+    let post_nir = h.tmp_dir.join("for_post_nir.tif");
+    let post_swir = h.tmp_dir.join("for_post_swir.tif");
+    write_tiled_f32_geotiff(&pre_nir, 16, 16, 16, pixel_m, None, None, |x, _| {
+        if x < 8 { 0.80 } else { 0.75 }
+    })
+    .expect("pre_nir");
+    write_tiled_f32_geotiff(&pre_swir, 16, 16, 16, pixel_m, None, None, |x, _| {
+        if x < 8 { 0.20 } else { 0.25 }
+    })
+    .expect("pre_swir");
+    write_tiled_f32_geotiff(&post_nir, 16, 16, 16, pixel_m, None, None, |x, _| {
+        if x < 8 { 0.40 } else { 0.74 }
+    })
+    .expect("post_nir");
+    write_tiled_f32_geotiff(&post_swir, 16, 16, 16, pixel_m, None, None, |x, _| {
+        if x < 8 { 0.60 } else { 0.26 }
+    })
+    .expect("post_swir");
+
+    let date_a = UtcDate::new(2024, 7, 5).expect("date_a");
+    let date_b = UtcDate::new(2024, 8, 20).expect("date_b");
+    let mut clock = SceneClock::from_utc_date(date_b);
+    clock.pin_comparison(SceneEpochComparison::from_dates(date_a, date_b));
+    let (opt_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 Forestry NBR".to_owned(),
+                lens: CatalogMosaicLens::analytical("nbr"),
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open optical mosaic");
+    let _ = h.overlays.edit_layer(
+        opt_id,
+        OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+            CatalogMosaicCompareMode::ScalarDiff,
+        )),
+    );
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        opt_id,
+        true,
+        SceneProvenance {
+            scene_id: "S2_FOR_PRE".to_owned(),
+            acquisition_utc: Some("2024-07-05T10:00:00Z".to_owned()),
+            date_label: "2024-07-05".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(4.0),
+        },
+        &[("NIR", &pre_nir), ("SWIR2", &pre_swir)],
+        None,
+    );
+    h.overlays.seed_test_catalog_mosaic_bandset_scene(
+        opt_id,
+        false,
+        SceneProvenance {
+            scene_id: "S2_FOR_POST".to_owned(),
+            acquisition_utc: Some("2024-08-20T10:00:00Z".to_owned()),
+            date_label: "2024-08-20".to_owned(),
+            mgrs_tile: Some("37TCN".to_owned()),
+            cloud_cover: Some(3.0),
+        },
+        &[("NIR", &post_nir), ("SWIR2", &post_swir)],
+        None,
+    );
+
+    // 3. Mock COP-DEM GLO-30 DemMosaic (EPSG:4326, CosLat) with eastward slope ramp.
+    let dem_path = DemMosaicPreset::CopDemGlo30
+        .geocell_url("", dem_coord)
+        .to_owned();
+    let dem_bytes = build_cop_dem_geocell_tiff_bytes(dem_coord, |_lat, lon| {
+        (500.0 + (lon - f64::from(dem_coord.lon_deg)) * 20_000.0) as f32
+    });
+    let dem_srv = spawn_mock_cop_dem_server(vec![(dem_path, dem_bytes)]);
+    let mut dem_req = DemMosaicOpenRequest::cop_dem_glo30();
+    dem_req.custom_base_url = Some(dem_srv.base_url());
+    let (dem_id, _) = h.overlays.open_dem_mosaic(dem_req).expect("open dem");
+
+    let opt_target = h
+        .overlays
+        .snapshot_analytics_target(opt_id)
+        .expect("snapshot optical");
+    let dem_target = h
+        .overlays
+        .snapshot_analytics_target(dem_id)
+        .expect("snapshot dem");
+
+    // 4. Run 2-layer native-grid join: Pass 1 DemMosaic CosLat SlopeDeg + Pass 2 Optical dNBR.
+    let cancel = CancelToken::new();
+    let mut progress_log = Vec::new();
+    let joined = run_zonal_join_job(
+        &ZonalPassSpec {
+            target: opt_target.clone(),
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        &[ZonalPassSpec {
+            target: dem_target.clone(),
+            metric: AnalyticsMetric::SlopeDeg,
+            weighting: WeightMode::CosLat,
+        }],
+        &[],
+        "stands.gpkg",
+        &table,
+        &cancel,
+        |p| progress_log.push(p),
+    )
+    .expect("2-layer forestry join");
+
+    assert!(
+        progress_log
+            .iter()
+            .any(|p| p.current_label.starts_with("Pass 1/2")),
+        "expected Pass 1/2 progress update, got {progress_log:?}"
+    );
+    assert!(
+        progress_log
+            .iter()
+            .any(|p| p.current_label.starts_with("Pass 2/2")),
+        "expected Pass 2/2 progress update, got {progress_log:?}"
+    );
+    assert_eq!(joined.formula_or_band, "dNBR");
+    assert_eq!(joined.weighting, WeightMode::Unweighted);
+    assert_eq!(joined.secondary_metrics.len(), 1);
+    let slope_sec = &joined.secondary_metrics[0];
+    assert_eq!(slope_sec.layer_id, Some(dem_id));
+    assert_eq!(slope_sec.weighting, WeightMode::CosLat);
+    assert_eq!(slope_sec.unit.as_deref(), Some("°"));
+    assert!(slope_sec.error.is_none());
+    assert_eq!(slope_sec.rows.len(), 2);
+    assert_eq!(slope_sec.rows[0].feature_row_index, 1);
+    assert_eq!(slope_sec.rows[1].feature_row_index, 3);
+
+    // Verify Forestry stand table join by feature_row_index + USGS severity + choropleth alignment.
+    let mut stands = build_forestry_stand_table(&joined);
+    assert_eq!(stands.len(), 2);
+    assert_eq!(stands[0].feature_row_index, 1);
+    assert!((stands[0].primary_mean.expect("S-01 dNBR") - 0.80).abs() < 1e-3);
+    assert_eq!(stands[0].severity, Some(BurnSeverityClass::High));
+    assert!(stands[0].slope_mean_deg.is_some_and(|s| s > 5.0));
+
+    assert_eq!(stands[1].feature_row_index, 3);
+    assert!((stands[1].primary_mean.expect("S-02 dNBR") - 0.02).abs() < 1e-3);
+    assert_eq!(stands[1].severity, Some(BurnSeverityClass::Unburned));
+    assert!(stands[1].slope_mean_deg.is_some_and(|s| s > 5.0));
+
+    sort_forestry_stand_table(&mut stands, ForestrySortColumn::Primary, false);
+    assert_eq!(stands[0].feature_row_index, 1);
+
+    let dnbr_colors = build_forestry_choropleth_colors(
+        &stands,
+        table.len(),
+        ChoroplethMetric::Mean,
+        crate::colormap::ColormapId::RdBu,
+        0.55,
+    )
+    .expect("dNBR choropleth");
+    assert_eq!(dnbr_colors[0], [0, 0, 0, 0]);
+    assert_eq!(dnbr_colors[2], [0, 0, 0, 0]);
+    assert!(dnbr_colors[1][3] > 0 && dnbr_colors[3][3] > 0);
+
+    let slope_colors = build_forestry_choropleth_colors(
+        &stands,
+        table.len(),
+        ChoroplethMetric::SlopeDeg,
+        crate::colormap::ColormapId::Inferno,
+        0.55,
+    )
+    .expect("Slope choropleth");
+    assert_eq!(slope_colors[0], [0, 0, 0, 0]);
+    assert_eq!(slope_colors[2], [0, 0, 0, 0]);
+    assert!(slope_colors[1][3] > 0 && slope_colors[3][3] > 0);
+
+    let csv = export_zonal_series_csv(&joined);
+    assert!(
+        csv.contains("slope_deg_mean") && csv.contains("cos_lat") && csv.contains("S2_FOR_PRE"),
+        "CSV must export joined slope columns and provenance: {csv}"
+    );
+
+    // 5. Missing-DEM degradation: optical dNBR succeeds with explicit missing notice.
+    let no_dem = run_zonal_join_job(
+        &ZonalPassSpec {
+            target: opt_target.clone(),
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        &[],
+        &[MissingSecondaryMetric {
+            layer_name: "COP-DEM GLO-30".to_owned(),
+            metric_label: "Slope".to_owned(),
+            unit: Some("°".to_owned()),
+            weighting: WeightMode::CosLat,
+            reason: "No DEM layer loaded".to_owned(),
+        }],
+        "stands.gpkg",
+        &table,
+        &cancel,
+        |_| {},
+    )
+    .expect("missing DEM must degrade cleanly");
+    assert_eq!(no_dem.rows[0].status, EpochRowStatus::Ok);
+    assert_eq!(no_dem.secondary_metrics.len(), 1);
+    assert_eq!(no_dem.secondary_metrics[0].layer_id, None);
+    assert!(no_dem.secondary_metrics[0].error.is_some());
+
+    // 6. Independent partial failure: Pass 1 fails (SlopeDeg rejected on multi-band optical)
+    //    while Pass 2 optical dNBR succeeds cleanly.
+    let partial_dem_fail = run_zonal_join_job(
+        &ZonalPassSpec {
+            target: opt_target.clone(),
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        &[ZonalPassSpec {
+            target: opt_target.clone(),
+            metric: AnalyticsMetric::SlopeDeg,
+            weighting: WeightMode::CosLat,
+        }],
+        &[],
+        "stands.gpkg",
+        &table,
+        &cancel,
+        |_| {},
+    )
+    .expect("failing secondary pass must not block primary optical pass");
+    assert_eq!(partial_dem_fail.rows[0].status, EpochRowStatus::Ok);
+    assert!(partial_dem_fail.secondary_metrics[0].error.is_some());
+
+    // 7. Immediate Cancelled propagation: pre-cancelled token aborts before Pass 1 & Pass 2.
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let cancel_err = run_zonal_join_job(
+        &ZonalPassSpec {
+            target: opt_target.clone(),
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        &[ZonalPassSpec {
+            target: dem_target.clone(),
+            metric: AnalyticsMetric::SlopeDeg,
+            weighting: WeightMode::CosLat,
+        }],
+        &[],
+        "stands.gpkg",
+        &table,
+        &cancelled,
+        |_| {},
+    )
+    .expect_err("cancelled token must abort join immediately");
+    assert_eq!(cancel_err, "cancelled");
+
+    // 8. Dual-LayerId invalidation on AnalyticsController: removing EITHER dem_id
+    //    OR opt_id invalidates the cached joined result.
+    let ctrl_shutdown = CancelToken::new();
+    let mut ctrl = AnalyticsController::new(Arc::new(|| {}), ctrl_shutdown.clone());
+    let vec_id = crate::vectors::VectorLayerId::from_raw_for_test(7);
+    ctrl.start_zonal_join(
+        ZonalPassSpec {
+            target: opt_target.clone(),
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        vec![ZonalPassSpec {
+            target: dem_target.clone(),
+            metric: AnalyticsMetric::SlopeDeg,
+            weighting: WeightMode::CosLat,
+        }],
+        Vec::new(),
+        vec_id,
+        "stands.gpkg".to_owned(),
+        Arc::clone(&table),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ctrl.is_running() && Instant::now() < deadline {
+        let _ = ctrl.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = ctrl.poll();
+    assert!(ctrl.result().is_some(), "expected completed join result");
+    assert!(
+        ctrl.invalidate_raster_layer(dem_id),
+        "removing secondary DEM layer must invalidate joined result"
+    );
+    assert!(ctrl.result().is_none());
+
+    ctrl.start_zonal_join(
+        ZonalPassSpec {
+            target: opt_target,
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        vec![ZonalPassSpec {
+            target: dem_target,
+            metric: AnalyticsMetric::SlopeDeg,
+            weighting: WeightMode::CosLat,
+        }],
+        Vec::new(),
+        vec_id,
+        "stands.gpkg".to_owned(),
+        table,
+    );
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    while ctrl.is_running() && Instant::now() < deadline2 {
+        let _ = ctrl.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = ctrl.poll();
+    assert!(ctrl.result().is_some());
+    assert!(
+        ctrl.invalidate_raster_layer(opt_id),
+        "removing primary optical layer must invalidate joined result"
+    );
+    assert!(ctrl.result().is_none());
+
+    ctrl.begin_shutdown();
+    ctrl_shutdown.cancel();
+    ctrl.join();
+}
