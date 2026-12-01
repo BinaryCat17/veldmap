@@ -849,13 +849,29 @@ fn attach_net_while_streaming_paused_propagates_pause_and_reports_paused_status(
     let snap = manager.status_snapshot();
     assert!(!snap.offline_mode);
     assert!(snap.streaming_paused);
+    assert!(
+        manager
+            .live_pipeline
+            .as_ref()
+            .expect("live pipeline attached")
+            .is_streaming_paused(),
+        "attach_net must propagate streaming_paused to LiveTilePipeline"
+    );
     let ovs = manager.xyz_overlay_summaries();
     assert_eq!(ovs.len(), 1);
     assert!(!ovs[0].offline_mode);
     assert!(ovs[0].streaming_paused);
 
-    // Unpausing immediately clears `streaming_paused` on basemap and overlays.
+    // Unpausing immediately clears `streaming_paused` on pipeline, basemap, and overlays.
     manager.set_streaming_paused(false);
+    assert!(
+        !manager
+            .live_pipeline
+            .as_ref()
+            .expect("live pipeline attached")
+            .is_streaming_paused(),
+        "unpausing must clear streaming_paused on LiveTilePipeline"
+    );
     assert!(!manager.status_snapshot().streaming_paused);
     assert!(!manager.xyz_overlay_summaries()[0].streaming_paused);
 

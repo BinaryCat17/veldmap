@@ -224,6 +224,12 @@ impl LiveTilePipeline {
         self.shared.notify.notify_one();
     }
 
+    /// Return `true` while outgoing background HTTP tile fetches are paused
+    /// (`Pause / Metered` mode).
+    pub fn is_streaming_paused(&self) -> bool {
+        self.shared.http_pause.is_paused()
+    }
+
     /// Pause or resume outgoing background HTTP tile fetches without flipping
     /// [`NetContext::set_offline`] (`Pause / Metered` mode).
     ///

@@ -392,5 +392,58 @@ mod tests {
             ),
             "clicking 'Use Custom XYZ' must emit ApplyDraft with apply_basemap_selection=true"
         );
+
+        // Normal Apply & Save preserves active_basemap/workspace override unless staged.
+        let normal_apply = harness.click_text("Apply & Save", |ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+                .into_iter()
+                .find(|a| matches!(a, SettingsAction::ApplyDraft { .. }))
+        });
+        assert!(
+            matches!(
+                normal_apply,
+                Some(SettingsAction::ApplyDraft {
+                    apply_basemap_selection: false,
+                    ..
+                })
+            ),
+            "normal Apply & Save must emit apply_basemap_selection=false"
+        );
+
+        // Staging an explicit basemap choice (e.g. Configure Custom XYZ...) sets the flag,
+        // while mirroring an already-applied basemap clears it again.
+        state.stage_basemap_selection(BasemapSelection::CustomXyz);
+        let staged_apply = harness.click_text("Apply & Save", |ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+                .into_iter()
+                .find(|a| matches!(a, SettingsAction::ApplyDraft { .. }))
+        });
+        assert!(
+            matches!(
+                staged_apply,
+                Some(SettingsAction::ApplyDraft {
+                    draft,
+                    apply_basemap_selection: true,
+                }) if draft.active_basemap == BasemapSelection::CustomXyz
+            ),
+            "staged Apply & Save must emit apply_basemap_selection=true"
+        );
+
+        state.set_draft_active_basemap(BasemapSelection::CustomXyz);
+        let mirrored_apply = harness.click_text("Apply & Save", |ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+                .into_iter()
+                .find(|a| matches!(a, SettingsAction::ApplyDraft { .. }))
+        });
+        assert!(
+            matches!(
+                mirrored_apply,
+                Some(SettingsAction::ApplyDraft {
+                    apply_basemap_selection: false,
+                    ..
+                })
+            ),
+            "set_draft_active_basemap must clear basemap_selected"
+        );
     }
 }
