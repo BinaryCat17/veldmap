@@ -36,6 +36,7 @@ use super::{CursorReadout, CursorReadoutValue, CursorSwipeFilter};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClickInspectLayerEntry {
     pub(crate) layer_id: LayerId,
+    pub(crate) supports_scalar_time_series: bool,
     pub(crate) readout: CursorReadout,
 }
 
@@ -601,6 +602,7 @@ impl ClickInspector {
             .iter()
             .map(|p| ClickInspectLayerEntry {
                 layer_id: p.layer_id,
+                supports_scalar_time_series: p.supports_scalar_time_series,
                 readout: p.build_readout(CursorReadoutValue::Pending),
             })
             .collect();

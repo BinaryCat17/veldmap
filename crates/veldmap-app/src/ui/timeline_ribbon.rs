@@ -29,10 +29,12 @@ const TICK_CLOUDY_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 110, 100);
 const TICK_UNKNOWN_CLOUD_COLOR: egui::Color32 = egui::Color32::from_rgb(115, 185, 240);
 
 /// Transient UI state for the bottom Timeline Ribbon (`▸ Clouds & Scenes`
-/// expander).
+/// expander and automatic compact layout when the Right Context Drawer shows
+/// expanded charts).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimelineRibbonState {
     pub(crate) clouds_and_scenes_open: bool,
+    pub(crate) compact: bool,
 }
 
 /// Active temporal comparison mode surfaced on the Timeline Ribbon.
@@ -414,7 +416,9 @@ pub(crate) fn show_timeline_ribbon(
         .unwrap_or(active_date)
         .format_iso();
 
-    let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 4));
+    let margin_y = if state.compact { 2 } else { 4 };
+    let frame =
+        egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, margin_y));
     let panel_resp = egui::Panel::bottom("viewport_timeline_ribbon")
         .frame(frame)
         .resizable(false)
@@ -422,7 +426,7 @@ pub(crate) fn show_timeline_ribbon(
             // Row 1: Step buttons, Single Pass / Cloud-Free · 14d provenance pill,
             // `▸ Clouds & Scenes` chevron, and 1-click `Compare A <-> B` controls.
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = if state.compact { 4.0 } else { 5.0 };
                 if ui
                     .small_button("◀")
                     .on_hover_text("Previous day (-1 day)")
@@ -573,15 +577,19 @@ pub(crate) fn show_timeline_ribbon(
                 }
             });
 
-            // Row 2: Interactive cloud-coded acquisition tick track.
-            show_tick_track(
-                ui,
-                inputs.clock,
-                range_min,
-                range_max,
-                &inputs.context.ticks,
-                &mut actions,
-            );
+            // Row 2: Interactive cloud-coded acquisition tick track (omitted in
+            // compact mode unless the user expands `▸ Clouds & Scenes` so the
+            // globe retains maximum vertical space alongside active charts).
+            if !state.compact || state.clouds_and_scenes_open {
+                show_tick_track(
+                    ui,
+                    inputs.clock,
+                    range_min,
+                    range_max,
+                    &inputs.context.ticks,
+                    &mut actions,
+                );
+            }
 
             // Optional Row 3: `▸ Clouds & Scenes` progressive-disclosure shelf.
             if state.clouds_and_scenes_open {

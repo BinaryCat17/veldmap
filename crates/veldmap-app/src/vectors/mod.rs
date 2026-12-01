@@ -7,6 +7,7 @@
 mod labels;
 mod loader;
 mod style;
+mod table_view;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,12 +29,16 @@ pub(crate) use style::{
     LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorCategoryRule, VectorColumnInfo,
     VectorFillMode, VectorLabelStyle, VectorStyle,
 };
+#[cfg(test)]
+pub(crate) use table_view::ParcelTableRow;
+pub(crate) use table_view::ParcelTableSnapshot;
 
 use labels::{
     FeatureLabelAnchor, LabelLayerInput, compute_table_label_anchors, project_and_decollide_labels,
 };
 use loader::{LoadedVectorData, load_vector_file};
 use style::evaluate_feature_fill_colors;
+use table_view::build_parcel_table_snapshot;
 
 /// Lightweight presentation-only option for a selectable polygon AOI vector layer
 /// (shared by Analytics zonal statistics and Float32 GeoTIFF export).
@@ -74,6 +79,8 @@ pub(crate) struct VectorLayerSummary {
     pub(crate) path: PathBuf,
     pub(crate) format: VectorFormatKind,
     pub(crate) source_crs_label: Option<String>,
+    pub(crate) datum_warning: Option<String>,
+    pub(crate) is_web_mercator: bool,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) outline_only: bool,
@@ -245,8 +252,14 @@ struct VectorLayer {
     default_line_color: [f32; 4],
     default_color_rgb: [u8; 3],
     /// Evaluated per-feature fill RGBA colors for styled fill modes (`Categorized`
-    /// / `Graduated`) or external analytics overrides (`None` for uniform mode).
+    /// / `Graduated`, `None` for uniform mode).
     cached_feature_fill_colors: Option<Arc<Vec<[u8; 4]>>>,
+    /// Ephemeral analytics choropleth color override (`< 1 ms` slot-1
+    /// `queue.write_buffer` update), kept strictly separate from persisted
+    /// [`Self::style`] and [`Self::cached_feature_fill_colors`] and honored
+    /// even when `outline_only == true` so starter-site choropleths render
+    /// cleanly and restore `outline_only` when cleared.
+    analytics_color_override: Option<Arc<Vec<[u8; 4]>>>,
     feature_count: usize,
     polygon_count: usize,
     table: Arc<FeatureTable>,
@@ -261,7 +274,26 @@ impl VectorLayer {
         self.style_rev = self.style_rev.saturating_add(1);
     }
 
+    fn set_analytics_color_override(&mut self, colors: Option<Arc<Vec<[u8; 4]>>>) -> bool {
+        let same = match (&self.analytics_color_override, &colors) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_slice() == b.as_slice(),
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        self.analytics_color_override = colors;
+        self.style_rev = self.style_rev.saturating_add(1);
+        true
+    }
+
     fn effective_fill_color(&self) -> [f32; 4] {
+        if self.analytics_color_override.is_some() {
+            // Active analytics choropleth overrides `outline_only` temporarily
+            // via the slot-1 Unorm8x4 color buffer without mutating persisted style.
+            return [1.0, 1.0, 1.0, 1.0];
+        }
         if self.outline_only {
             return [1.0, 1.0, 1.0, 0.0];
         }
@@ -416,6 +448,7 @@ impl VectorLayerStack {
             default_line_color,
             default_color_rgb,
             cached_feature_fill_colors,
+            analytics_color_override: None,
             feature_count: data.feature_count,
             polygon_count: data.polygon_count,
             table: data.table,
@@ -513,6 +546,12 @@ impl VectorLayerStack {
                 path: l.path.clone(),
                 format: l.format,
                 source_crs_label: format_non_wgs84_crs_label(l.table.source_crs()),
+                datum_warning: l
+                    .table
+                    .source_crs()
+                    .datum_warning()
+                    .map(veldmap_core::geo::DatumWarning::message),
+                is_web_mercator: l.table.source_crs().is_web_mercator(),
                 visible: l.visible,
                 opacity: l.opacity,
                 outline_only: l.outline_only,
@@ -540,7 +579,10 @@ impl VectorLayerStack {
                 style_rev: l.style_rev,
                 opacity: l.opacity,
                 fill_color: l.effective_fill_color(),
-                feature_fill_colors: l.cached_feature_fill_colors.clone(),
+                feature_fill_colors: l
+                    .analytics_color_override
+                    .clone()
+                    .or_else(|| l.cached_feature_fill_colors.clone()),
                 line_color: l.effective_line_color(),
                 stroke_width_px: l.style.stroke_width_px,
                 hatch_spacing_px: 0.0,
@@ -685,6 +727,7 @@ impl VectorLayerStack {
             default_line_color,
             default_color_rgb,
             cached_feature_fill_colors: None,
+            analytics_color_override: None,
             feature_count: 1,
             polygon_count,
             table,
@@ -752,6 +795,7 @@ impl VectorLayerStack {
             default_line_color,
             default_color_rgb,
             cached_feature_fill_colors,
+            analytics_color_override: None,
             feature_count,
             polygon_count,
             table,
@@ -1116,6 +1160,48 @@ impl VectorManager {
     /// selected feature, if any.
     pub(crate) fn selected_feature_draw_layer(&self) -> Option<DrawVectorLayer> {
         self.selected_highlight_layer.clone()
+    }
+
+    /// Return the geographic bounding box of `feature`, if loaded and finite.
+    pub(crate) fn feature_bounds(&self, feature: FeatureRef) -> Option<FootprintBounds> {
+        let table = self.stack.table(feature.layer_id)?;
+        table.geometry(feature.row_index)?.bounds()
+    }
+
+    /// Project a read-only Cadastral [`ParcelTableSnapshot`] for `id` (keeping
+    /// `VectorManager` and `FeatureTable` outside `crate::ui`).
+    pub(crate) fn parcel_table_snapshot(&self, id: VectorLayerId) -> Option<ParcelTableSnapshot> {
+        let layer = self.stack.layers.iter().find(|l| l.id == id)?;
+        Some(build_parcel_table_snapshot(
+            layer.id,
+            &layer.name,
+            &layer.table,
+        ))
+    }
+
+    /// Apply or clear an ephemeral per-feature analytics choropleth RGBA table
+    /// on `id` (`< 1 ms` slot-1 `queue.write_buffer` update via `style_rev`),
+    /// honoring the override even when `outline_only == true` and never
+    /// mutating persisted [`VectorStyle`].
+    pub(crate) fn set_analytics_color_override(
+        &mut self,
+        id: VectorLayerId,
+        colors: Option<Arc<Vec<[u8; 4]>>>,
+    ) -> bool {
+        let Some(layer) = self.stack.layers.iter_mut().find(|l| l.id == id) else {
+            return false;
+        };
+        layer.set_analytics_color_override(colors)
+    }
+
+    /// Clear ephemeral analytics choropleth color overrides across all loaded
+    /// vector layers (restoring persisted `VectorStyle` / `outline_only`).
+    pub(crate) fn clear_all_analytics_color_overrides(&mut self) -> bool {
+        let mut changed = false;
+        for layer in &mut self.stack.layers {
+            changed |= layer.set_analytics_color_override(None);
+        }
+        changed
     }
 
     /// Insert an in-repo built-in synthetic starter AOI layer backed by a

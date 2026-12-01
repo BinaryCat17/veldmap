@@ -60,11 +60,9 @@ pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
-#[cfg(test)]
-pub(crate) use mosaic::SceneProvenance;
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogMosaicSummary, CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER,
+    CatalogMosaicSummary, CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER, SceneProvenance,
     external_bands_from_stac_asset, resolve_stac_item_recipe_assets,
 };
 pub(crate) use persist::{

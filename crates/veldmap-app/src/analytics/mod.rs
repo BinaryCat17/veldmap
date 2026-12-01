@@ -8,6 +8,7 @@
 
 mod csv;
 mod engine;
+mod kpi;
 mod stats;
 mod types;
 
@@ -22,14 +23,56 @@ use veldmap_core::sync::{CancelToken, Wakeup};
 use crate::layers::LayerId;
 use crate::layers::eval::{AnalyticsTargetKind, EvalLayerTarget};
 use crate::render::{DrawVectorId, DrawVectorLayer};
-use crate::vectors::VectorLayerId;
+use crate::vectors::{FeatureRef, VectorLayerId};
 use crate::worker::JobController;
 
 pub(crate) use csv::export_analytics_csv;
 #[cfg(test)]
 pub(crate) use csv::{export_pixel_series_csv, export_zonal_series_csv};
 #[cfg(test)]
+pub(crate) use engine::catalog_series_test_helpers;
+#[cfg(test)]
 pub(crate) use engine::{run_pixel_series_job, run_zonal_series_job};
+pub(crate) use kpi::{
+    AgronomyAlertConfig, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA, FieldAlertStatus,
+    LeaderboardSortColumn, build_analytics_choropleth_colors, build_field_leaderboard,
+    sort_field_leaderboard,
+};
+#[cfg(test)]
+pub(crate) use kpi::{DEFAULT_AGRONOMY_ALERT_DELTA, QaMaskPercent};
+#[cfg(test)]
+pub(crate) use types::{PolygonZonalStats, ZonalEpochInfo};
+#[cfg(test)]
+pub(crate) mod types_for_test {
+    use veldmap_core::geo::{GeoJsonGeometry, GeoPoint, Polygon, Ring};
+
+    use super::types::AoiPolygonInfo;
+
+    pub(crate) fn make_aoi_poly(
+        polygon_index: usize,
+        feature_row_index: usize,
+        id: &str,
+        area_m2: f64,
+    ) -> AoiPolygonInfo {
+        AoiPolygonInfo {
+            polygon_index,
+            feature_row_index,
+            id: id.to_owned(),
+            name: id.to_owned(),
+            area_m2,
+            planar_area_m2: Some(area_m2),
+            geometry: GeoJsonGeometry::Polygon(Polygon::new(Ring {
+                points: vec![
+                    GeoPoint::new(42.03, -93.63),
+                    GeoPoint::new(42.03, -93.62),
+                    GeoPoint::new(42.04, -93.62),
+                    GeoPoint::new(42.04, -93.63),
+                    GeoPoint::new(42.03, -93.63),
+                ],
+            })),
+        }
+    }
+}
 pub(crate) use types::{
     AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
     PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
@@ -73,7 +116,6 @@ pub(crate) struct AnalyticsController {
     result_layer_id: Option<LayerId>,
     result_vector_id: Option<VectorLayerId>,
     last_error: Option<String>,
-    selected_polygon_idx: Option<usize>,
     hovered_polygon_idx: Option<usize>,
     picked_point: Option<GeoPoint>,
     rendered_highlight: Option<RenderedHighlight>,
@@ -121,7 +163,6 @@ impl AnalyticsController {
             result_layer_id: None,
             result_vector_id: None,
             last_error: None,
-            selected_polygon_idx: None,
             hovered_polygon_idx: None,
             picked_point: None,
             rendered_highlight: None,
@@ -142,16 +183,50 @@ impl AnalyticsController {
         self.result.as_ref()
     }
 
+    pub(crate) const fn result_gen(&self) -> u64 {
+        self.result_gen
+    }
+
+    pub(crate) const fn result_vector_id(&self) -> Option<VectorLayerId> {
+        self.result_vector_id
+    }
+
     pub(crate) fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
 
-    pub(crate) fn selected_polygon_idx(&self) -> Option<usize> {
-        self.selected_polygon_idx
-    }
-
     pub(crate) fn hovered_polygon_idx(&self) -> Option<usize> {
         self.hovered_polygon_idx
+    }
+
+    /// Resolve the unified [`FeatureRef`] for `polygon_index` inside the
+    /// active zonal result (mapping through original `feature_row_index`).
+    pub(crate) fn feature_for_polygon(&self, polygon_index: usize) -> Option<FeatureRef> {
+        let layer_id = self.result_vector_id?;
+        let Some(AnalyticsResult::Zonal(zonal)) = &self.result else {
+            return None;
+        };
+        let poly = zonal.polygons.get(polygon_index)?;
+        Some(FeatureRef {
+            layer_id,
+            row_index: poly.feature_row_index,
+        })
+    }
+
+    /// Resolve the dense `polygon_index` inside the active zonal result
+    /// corresponding to unified [`FeatureRef`] `feature`.
+    pub(crate) fn polygon_for_feature(&self, feature: FeatureRef) -> Option<usize> {
+        if self.result_vector_id != Some(feature.layer_id) {
+            return None;
+        }
+        let Some(AnalyticsResult::Zonal(zonal)) = &self.result else {
+            return None;
+        };
+        zonal
+            .polygons
+            .iter()
+            .find(|p| p.feature_row_index == feature.row_index)
+            .map(|p| p.polygon_index)
     }
 
     pub(crate) fn picked_point(&self) -> Option<GeoPoint> {
@@ -173,19 +248,18 @@ impl AnalyticsController {
         self.active_vector_id = None;
     }
 
-    /// Clear transient globe highlight and hover/selection state (e.g. when
-    /// closing the Analytics drawer or switching modes) while preserving cached
-    /// results and `picked_point` for reopening.
+    /// Clear transient hover globe highlight (e.g. when closing the Right
+    /// Context Drawer or switching modes) while preserving cached results and
+    /// `picked_point` for reopening.
     pub(crate) fn clear_highlight(&mut self) -> bool {
         let had = self.highlight_draw.is_some();
-        self.selected_polygon_idx = None;
         self.hovered_polygon_idx = None;
         self.rendered_highlight = None;
         self.highlight_draw = None;
         had
     }
 
-    /// Clear results, selection, and globe highlight (e.g. on workspace reset).
+    /// Clear results, hover state, and globe highlight (e.g. on workspace reset).
     pub(crate) fn clear(&mut self) -> bool {
         self.cancel_active();
         let had_highlight = self.highlight_draw.is_some();
@@ -193,7 +267,6 @@ impl AnalyticsController {
         self.result_layer_id = None;
         self.result_vector_id = None;
         self.last_error = None;
-        self.selected_polygon_idx = None;
         self.hovered_polygon_idx = None;
         self.picked_point = None;
         self.rendered_highlight = None;
@@ -235,7 +308,6 @@ impl AnalyticsController {
         self.result_layer_id = None;
         self.result_vector_id = None;
         self.last_error = None;
-        self.selected_polygon_idx = None;
         self.hovered_polygon_idx = None;
         self.rendered_highlight = None;
         self.highlight_draw = None;
@@ -255,7 +327,6 @@ impl AnalyticsController {
         self.active_vector_id = vector_layer_id;
         self.last_error = None;
         self.picked_point = picked_point;
-        self.selected_polygon_idx = None;
         self.hovered_polygon_idx = None;
         self.rebuild_highlight_geometry();
         let initial_progress = AnalyticsProgress {
@@ -346,45 +417,14 @@ impl AnalyticsController {
         poll.changed
     }
 
-    /// Update hovered polygon highlight from the Analytics chart/table. Returns
-    /// `true` if globe vector highlight changed.
+    /// Update transient hovered polygon highlight from the Right Context
+    /// Drawer chart/table. Returns `true` if globe vector highlight changed.
     pub(crate) fn set_hovered_polygon(&mut self, idx: Option<usize>) -> bool {
         if self.hovered_polygon_idx == idx {
             return false;
         }
         self.hovered_polygon_idx = idx;
         self.rebuild_highlight_geometry()
-    }
-
-    /// Update selected polygon highlight from the Analytics chart/table or a
-    /// globe click. Returns `true` if globe vector highlight changed.
-    pub(crate) fn set_selected_polygon(&mut self, idx: Option<usize>) -> bool {
-        if self.selected_polygon_idx == idx {
-            return false;
-        }
-        self.selected_polygon_idx = idx;
-        self.rebuild_highlight_geometry()
-    }
-
-    /// Hit-test the currently loaded zonal result's polygons at `pt`, selecting
-    /// the matching parcel for linked globe↔chart highlighting (or clearing
-    /// selection when clicking outside all polygons).
-    pub(crate) fn try_select_zonal_polygon_at(&mut self, pt: GeoPoint) -> bool {
-        let matched = match &self.result {
-            Some(AnalyticsResult::Zonal(zonal)) => zonal
-                .polygons
-                .iter()
-                .find(|p| p.geometry.contains_point(pt))
-                .map(|p| p.polygon_index),
-            _ => return false,
-        };
-        if let Some(idx) = matched {
-            self.set_selected_polygon(Some(idx))
-        } else if self.selected_polygon_idx.is_some() {
-            self.set_selected_polygon(None)
-        } else {
-            false
-        }
     }
 
     /// Serialize the current result to RFC 4180 CSV (`None` if no result).
@@ -405,23 +445,24 @@ impl AnalyticsController {
     }
 
     fn rebuild_highlight_geometry(&mut self) -> bool {
-        // Prioritize `picked_point` when present (set on PixelSeries clicks and
-        // cleared by `start_zonal_series`) so clicking a pixel immediately shows
-        // the point marker even while a previous Zonal result is still cached.
+        // Keep `DrawVectorId::AnalyticsHighlight` strictly for transient
+        // picked-point and hovered-polygon markers; selected-polygon
+        // highlighting lives exclusively on `VectorManager::selected_feature`.
         let desired: Option<(RenderedHighlight, GeoJsonGeometry)> =
             if let Some(pt) = self.picked_point {
                 Some((RenderedHighlight::Point(pt), GeoJsonGeometry::Point(pt)))
             } else if let Some(AnalyticsResult::Zonal(zonal)) = &self.result {
-                let target_idx = self.hovered_polygon_idx.or(self.selected_polygon_idx);
-                target_idx.and_then(|i| zonal.polygons.get(i)).map(|p| {
-                    (
-                        RenderedHighlight::Polygon {
-                            result_gen: self.result_gen,
-                            polygon_index: p.polygon_index,
-                        },
-                        p.geometry.clone(),
-                    )
-                })
+                self.hovered_polygon_idx
+                    .and_then(|i| zonal.polygons.get(i))
+                    .map(|p| {
+                        (
+                            RenderedHighlight::Polygon {
+                                result_gen: self.result_gen,
+                                polygon_index: p.polygon_index,
+                            },
+                            p.geometry.clone(),
+                        )
+                    })
             } else {
                 None
             };

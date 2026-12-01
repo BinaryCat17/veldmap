@@ -38,14 +38,14 @@ pub(crate) use batch::{
 };
 pub(in crate::layers) use batch::{EvalRemoteError, RemoteRetryFailure, with_remote_retry};
 pub(crate) use open::{
-    open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval,
+    open_catalog_item_for_eval, open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval,
     refresh_and_reopen_remote_band_ctx,
 };
 pub(in crate::layers) use open::{open_dem_mosaic_geocell_url, refresh_remote_cog_blocking};
 pub(crate) use polygon_mask::{ProjectedPolygonMask, table_geocells};
 pub(crate) use snapshot::{
     AnalyticsEpochPlan, AnalyticsTargetKind, CatalogMosaicEvalScene, CatalogMosaicEvalTarget,
-    DemMosaicTarget, EvalLayerTarget, EvalRuntimeCtx, GeoTiffExportKind,
+    CatalogMosaicSeriesPlan, DemMosaicTarget, EvalLayerTarget, EvalRuntimeCtx, GeoTiffExportKind,
 };
 pub(in crate::layers) use snapshot::{
     snapshot_dem_mosaic_target, snapshot_layer_for_analytics, snapshot_layer_for_geotiff_export,

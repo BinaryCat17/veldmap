@@ -151,12 +151,13 @@ pub(crate) fn show_inspect_popover(
                                     }
                                     ui.weak(egui::RichText::new(line).small().monospace());
                                 }
-                                if ui
-                                    .small_button("Plot 1D Time-Series")
-                                    .on_hover_text(
-                                        "Plot a 1D pixel time-series at this location for this layer",
-                                    )
-                                    .clicked()
+                                if entry.supports_scalar_time_series
+                                    && ui
+                                        .small_button("Plot 1D Time-Series")
+                                        .on_hover_text(
+                                            "Plot a 1D pixel time-series at this location for this layer",
+                                        )
+                                        .clicked()
                                 {
                                     action = Some(InspectPopoverAction::PlotTimeSeries {
                                         layer_id: entry.layer_id,

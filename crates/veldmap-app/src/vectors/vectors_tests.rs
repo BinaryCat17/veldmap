@@ -703,3 +703,157 @@ fn unified_click_feature_ref_selection_highlight_and_builtin_aoi_persistence() {
     mgr.begin_shutdown();
     mgr.finish_shutdown();
 }
+
+#[test]
+fn analytics_color_override_honors_outline_only_and_restores_persisted_style() {
+    use crate::storage::sites::{BUILTIN_AOI_AGRONOMY, build_builtin_aoi_table};
+
+    let shutdown = CancelToken::new();
+    let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
+    let (name, table) = build_builtin_aoi_table(BUILTIN_AOI_AGRONOMY).expect("agronomy demo AOI");
+    let row_count = table.len();
+    let (layer_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: BUILTIN_AOI_AGRONOMY.to_owned(),
+        name,
+        table,
+        visible: true,
+        opacity: 0.9,
+        outline_only: true,
+        style: VectorStyle::default(),
+    });
+
+    // Baseline: outline_only == true suppresses polygon fill (alpha == 0.0).
+    let draw0 = mgr.draw_layers();
+    assert_eq!(draw0[0].geometry_rev, 1);
+    assert_eq!(draw0[0].style_rev, 1);
+    assert_eq!(draw0[0].fill_color[3], 0.0);
+    assert!(draw0[0].feature_fill_colors.is_none());
+
+    // Applying an ephemeral analytics choropleth override renders fills even
+    // when outline_only == true, bumping style_rev only (geometry_rev stays 1)
+    // and leaving persisted VectorStyle untouched.
+    let override_colors = Arc::new(vec![[40, 200, 90, 140]; row_count]);
+    assert!(mgr.set_analytics_color_override(layer_id, Some(Arc::clone(&override_colors))));
+    let draw1 = mgr.draw_layers();
+    assert_eq!(draw1[0].geometry_rev, 1);
+    assert_eq!(draw1[0].style_rev, 2);
+    assert_eq!(draw1[0].fill_color, [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(
+        draw1[0].feature_fill_colors.as_deref().map(Vec::as_slice),
+        Some(override_colors.as_slice())
+    );
+    let saved_after: Vec<_> = mgr.saved_entries_iter().collect();
+    assert!(saved_after[0].outline_only);
+    assert!(saved_after[0].style.is_default());
+
+    // Clearing the override restores outline_only == true cleanly.
+    assert!(mgr.clear_all_analytics_color_overrides());
+    let draw2 = mgr.draw_layers();
+    assert_eq!(draw2[0].geometry_rev, 1);
+    assert_eq!(draw2[0].style_rev, 3);
+    assert_eq!(draw2[0].fill_color[3], 0.0);
+    assert!(draw2[0].feature_fill_colors.is_none());
+
+    shutdown.cancel();
+    mgr.begin_shutdown();
+    mgr.finish_shutdown();
+}
+
+#[test]
+fn vector_layer_summary_projects_datum_warning_web_mercator_and_parcel_table() {
+    use crate::storage::sites::{BUILTIN_AOI_CADASTRAL, build_builtin_aoi_table};
+
+    let shutdown = CancelToken::new();
+    let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
+
+    // 1. Cadastral starter site (EPSG:32632): planar & geodesic side-by-side.
+    let (cad_name, cad_table) =
+        build_builtin_aoi_table(BUILTIN_AOI_CADASTRAL).expect("cadastral table");
+    let (cad_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: BUILTIN_AOI_CADASTRAL.to_owned(),
+        name: cad_name,
+        table: cad_table,
+        visible: true,
+        opacity: 0.85,
+        outline_only: false,
+        style: VectorStyle::default(),
+    });
+    let snap = mgr
+        .parcel_table_snapshot(cad_id)
+        .expect("parcel table snapshot");
+    assert_eq!(snap.source_crs_label.as_deref(), Some("EPSG:32632"));
+    assert!(!snap.is_web_mercator);
+    assert!(snap.datum_warning.is_none());
+    assert_eq!(snap.rows.len(), 5);
+    assert!(snap.rows.iter().all(|r| r.geodesic_area_m2.is_some()));
+    assert!(snap.rows.iter().all(|r| r.planar_area_m2.is_some()));
+    assert!(snap.rows[0].matches_filter("residential", Some("zoning")));
+    assert!(!snap.rows[0].matches_filter("alpine", Some("zoning")));
+
+    // 2. EPSG:3857 Web Mercator & NAD83 EPSG:4269 datum warning summaries.
+    let mut merc_b =
+        FeatureTableBuilder::new(CrsSpec::from_epsg(3857).expect("epsg 3857"), Vec::new())
+            .expect("merc builder");
+    merc_b
+        .push_row(
+            Some("M-1".into()),
+            None,
+            Some(GeoJsonGeometry::Polygon(make_rect_poly(
+                46.0, 9.0, 0.01, 0.01,
+            ))),
+            Vec::new(),
+        )
+        .expect("push merc");
+    let (merc_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: "test_merc".to_owned(),
+        name: "Mercator".to_owned(),
+        table: merc_b.finish(),
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle::default(),
+    });
+
+    let mut nad_b =
+        FeatureTableBuilder::new(CrsSpec::from_epsg(4269).expect("epsg 4269"), Vec::new())
+            .expect("nad83 builder");
+    nad_b
+        .push_row(
+            Some("N-1".into()),
+            None,
+            Some(GeoJsonGeometry::Polygon(make_rect_poly(
+                42.0, -93.0, 0.01, 0.01,
+            ))),
+            Vec::new(),
+        )
+        .expect("push nad83");
+    let (nad_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: "test_nad83".to_owned(),
+        name: "NAD83".to_owned(),
+        table: nad_b.finish(),
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle::default(),
+    });
+
+    let sums = mgr.summaries();
+    let merc_sum = sums.iter().find(|s| s.id == merc_id).expect("merc summary");
+    assert!(merc_sum.is_web_mercator);
+    assert_eq!(merc_sum.source_crs_label.as_deref(), Some("EPSG:3857"));
+
+    let nad_sum = sums.iter().find(|s| s.id == nad_id).expect("nad summary");
+    assert!(!nad_sum.is_web_mercator);
+    assert!(
+        nad_sum
+            .datum_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("NAD83")),
+        "expected NAD83 datum warning, got {:?}",
+        nad_sum.datum_warning
+    );
+
+    shutdown.cancel();
+    mgr.begin_shutdown();
+    mgr.finish_shutdown();
+}

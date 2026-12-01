@@ -70,6 +70,30 @@ fn starter_sites_are_valid_normalized_zero_auth_and_preserve_bundled_default_bas
     };
     assert!((cm.diff_stretch_min - (-0.5)).abs() < 1e-6);
     assert!((cm.diff_stretch_max - 0.8).abs() < 1e-6);
+
+    // Cadastral starter AOI uses projected EPSG:32632 (UTM 32N) so Planar vs.
+    // Geodesic area comparison works out of the box.
+    let (_, cad_table) =
+        build_builtin_aoi_table(BUILTIN_AOI_CADASTRAL).expect("cadastral starter AOI");
+    assert_eq!(cad_table.source_crs().standard_epsg(), Some(32632));
+    assert!(!cad_table.source_crs().is_web_mercator());
+    for row in 0..cad_table.len() {
+        let geo = cad_table
+            .feature_geodesic_area_m2(row)
+            .expect("geodesic area");
+        let planar = cad_table
+            .feature_planar_area_m2(row)
+            .expect("projected EPSG:32632 planar area");
+        assert!(geo > 0.0 && planar.area_m2 > 0.0);
+        assert!(planar.warning.is_none());
+        let rel_diff = ((planar.area_m2 - geo) / geo).abs();
+        assert!(
+            rel_diff < 0.01,
+            "UTM 32N planar and WGS84 geodesic area should agree within 1%: planar={}, geo={}",
+            planar.area_m2,
+            geo
+        );
+    }
 }
 
 #[test]

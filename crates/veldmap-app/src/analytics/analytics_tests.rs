@@ -507,8 +507,15 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(ctrl.result(), Some(AnalyticsResult::Zonal(_))));
-    assert!(ctrl.try_select_zonal_polygon_at(pt));
+    let expected_ref = crate::vectors::FeatureRef {
+        layer_id: crate::vectors::VectorLayerId::from_raw_for_test(1),
+        row_index: 0,
+    };
+    assert_eq!(ctrl.feature_for_polygon(0), Some(expected_ref));
+    assert_eq!(ctrl.polygon_for_feature(expected_ref), Some(0));
+    assert!(ctrl.set_hovered_polygon(Some(0)));
     assert!(ctrl.draw_highlight_layer().is_some());
+    let _ = pt;
     ctrl.begin_shutdown();
     ctrl.join();
 }
@@ -724,9 +731,9 @@ fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
     }
     assert!(matches!(ctrl.result(), Some(AnalyticsResult::Zonal(_))));
 
-    // Selecting polygon highlights it; hovering the same polygon is a no-op;
+    // Hovering polygon highlights it; hovering the same polygon again is a no-op;
     // `clear_highlight` clears globe highlight while preserving cached result.
-    assert!(ctrl.set_selected_polygon(Some(0)));
+    assert!(ctrl.set_hovered_polygon(Some(0)));
     assert!(ctrl.draw_highlight_layer().is_some());
     let rev_before = ctrl.highlight_rev();
     assert!(!ctrl.set_hovered_polygon(Some(0)));
@@ -1355,4 +1362,563 @@ fn finest_gsd_canonical_grid_and_chm_vertical_unit_normalization_in_eval_and_zon
         (mean - 10.48).abs() < 1e-4,
         "expected CHM = 100 ft (30.48 m) - 20.0 m = 10.48 m, got {mean}"
     );
+}
+
+#[test]
+fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_choropleth() {
+    use veldmap_core::geo::{CrsSpec, FeatureTableBuilder};
+
+    use super::{
+        AgronomyAlertConfig, ChoroplethMetric, DEFAULT_AGRONOMY_ALERT_DELTA, FieldAlertStatus,
+        LeaderboardSortColumn, QaMaskPercent, build_analytics_choropleth_colors,
+        build_field_leaderboard, sort_field_leaderboard,
+    };
+
+    // 1. QaMaskPercent edge cases: disabled (None or Some(0)), enabled 0/0, enabled valid ratio.
+    assert_eq!(
+        QaMaskPercent::compute(false, 100, 50),
+        QaMaskPercent::Disabled
+    );
+    assert_eq!(QaMaskPercent::Disabled.format_cell(), "n/a");
+    assert_eq!(QaMaskPercent::compute(true, 0, 0), QaMaskPercent::NoPixels);
+    assert_eq!(QaMaskPercent::NoPixels.format_cell(), "—");
+    let pct = QaMaskPercent::compute(true, 75, 25);
+    assert_eq!(pct.format_cell(), "25%");
+
+    // 2. Mixed-geometry + null-row FeatureTable preserves original feature_row_index!
+    // Row 0 = Null, Row 1 = Point, Row 2 = Polygon A, Row 3 = LineString, Row 4 = Polygon B.
+    let frame = utm37_frame(16, 16, 10.0);
+    let mut b = FeatureTableBuilder::new(CrsSpec::wgs84(), Vec::new()).expect("builder");
+    b.push_row(Some("null_row".into()), None, None, Vec::new())
+        .expect("row 0");
+    let (lat_c, lon_c) = frame.geodetic(0.5, 0.5);
+    b.push_row(
+        Some("pt_row".into()),
+        None,
+        Some(GeoJsonGeometry::Point(GeoPoint::new(lat_c, lon_c))),
+        Vec::new(),
+    )
+    .expect("row 1");
+    b.push_row(
+        Some("field_a".into()),
+        Some("Field A".into()),
+        Some(GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 16, 16, 0.0, 0.0, 6.0, 6.0),
+            holes: Vec::new(),
+        })),
+        Vec::new(),
+    )
+    .expect("row 2");
+    b.push_row(
+        Some("line_row".into()),
+        None,
+        Some(GeoJsonGeometry::LineString(vec![
+            GeoPoint::new(lat_c, lon_c),
+            GeoPoint::new(lat_c + 0.001, lon_c),
+        ])),
+        Vec::new(),
+    )
+    .expect("row 3");
+    b.push_row(
+        Some("field_b".into()),
+        Some("Field B".into()),
+        Some(GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 16, 16, 8.0, 0.0, 14.0, 6.0),
+            holes: Vec::new(),
+        })),
+        Vec::new(),
+    )
+    .expect("row 4");
+    let table = b.finish();
+    assert_eq!(table.len(), 5);
+
+    let mut h = TestHarness::new("agronomy_mixed_rows", 1024 * 1024);
+    let tif = h.tmp_dir.join("ndvi_single.tif");
+    write_tiled_f32_geotiff(&tif, 16, 16, 16, 10.0, None, None, |x, _| {
+        if x < 8 { 0.20 } else { 0.85 }
+    })
+    .expect("write ndvi single");
+    let lid = h.open_local_sync(&tif);
+    let target = h
+        .overlays
+        .snapshot_analytics_target(lid)
+        .expect("snapshot target");
+    let cancel = CancelToken::new();
+    let mut zonal = run_zonal_series_job(
+        &target,
+        "mixed.gpkg",
+        &table,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("zonal on mixed table");
+
+    assert_eq!(zonal.polygons.len(), 2);
+    assert_eq!(zonal.polygons[0].polygon_index, 0);
+    assert_eq!(zonal.polygons[0].feature_row_index, 2);
+    assert_eq!(zonal.polygons[1].polygon_index, 1);
+    assert_eq!(zonal.polygons[1].feature_row_index, 4);
+
+    // QA masking disabled (`qa_mask_bits == None` or `Some(0)`) -> QaMaskPercent::Disabled ("n/a").
+    assert!(zonal.qa_mask_bits.is_none());
+    let rows_disabled = build_field_leaderboard(&zonal, None, AgronomyAlertConfig::default());
+    assert_eq!(rows_disabled[0].qa_masked, QaMaskPercent::Disabled);
+    zonal.qa_mask_bits = Some(0);
+    let rows_zero_bits = build_field_leaderboard(&zonal, None, AgronomyAlertConfig::default());
+    assert_eq!(rows_zero_bits[0].qa_masked, QaMaskPercent::Disabled);
+
+    // Add a second epoch where Field A drops -0.15 (alert!) and Field B improves +0.05 (OK),
+    // with QA enabled (non-zero bitmask) and Field B having 0/0 pixels in an edge test.
+    zonal.qa_mask_bits = Some(0b1110);
+    zonal.epochs.push(super::ZonalEpochInfo {
+        epoch_index: 1,
+        date_label: "2024-07-15".to_owned(),
+        timestamp_utc: "2024-07-15T00:00:00Z".to_owned(),
+    });
+    zonal.rows.push(super::PolygonEpochRow {
+        polygon_index: 0,
+        polygon_id: "field_a".to_owned(),
+        polygon_name: "Field A".to_owned(),
+        epoch_index: 1,
+        date_label: "2024-07-15".to_owned(),
+        timestamp_utc: "2024-07-15T00:00:00Z".to_owned(),
+        scene_id: None,
+        status: EpochRowStatus::Ok,
+        stats: super::PolygonZonalStats {
+            valid_px: 80,
+            qa_masked_px: 20,
+            area_m2: zonal.polygons[0].area_m2,
+            mean: Some(0.05),
+            ..super::PolygonZonalStats::default()
+        },
+        error: None,
+    });
+    zonal.rows.push(super::PolygonEpochRow {
+        polygon_index: 1,
+        polygon_id: "field_b".to_owned(),
+        polygon_name: "Field B".to_owned(),
+        epoch_index: 1,
+        date_label: "2024-07-15".to_owned(),
+        timestamp_utc: "2024-07-15T00:00:00Z".to_owned(),
+        scene_id: None,
+        status: EpochRowStatus::Nodata,
+        stats: super::PolygonZonalStats {
+            valid_px: 0,
+            qa_masked_px: 0,
+            area_m2: zonal.polygons[1].area_m2,
+            mean: None,
+            ..super::PolygonZonalStats::default()
+        },
+        error: None,
+    });
+
+    let mut lb = build_field_leaderboard(
+        &zonal,
+        Some(0),
+        AgronomyAlertConfig {
+            delta_threshold: DEFAULT_AGRONOMY_ALERT_DELTA,
+            min_mean: None,
+        },
+    );
+    assert_eq!(lb[0].qa_masked.format_cell(), "20%");
+    assert!(matches!(lb[0].alert, FieldAlertStatus::Alert(_)));
+    assert_eq!(lb[1].qa_masked, QaMaskPercent::NoPixels);
+    assert_eq!(lb[1].alert, FieldAlertStatus::Normal);
+
+    sort_field_leaderboard(&mut lb, LeaderboardSortColumn::Alert, false);
+    assert_eq!(lb[0].feature_row_index, 2);
+
+    // Choropleth table must align strictly to original feature_row_index (2 and 4),
+    // leaving non-polygon / null rows (0, 1, 3) transparent [0,0,0,0].
+    let colors = build_analytics_choropleth_colors(
+        &lb,
+        table.len(),
+        ChoroplethMetric::Mean,
+        crate::colormap::ColormapId::RdYlGn,
+        0.6,
+    )
+    .expect("choropleth colors");
+    assert_eq!(colors.len(), 5);
+    assert_eq!(colors[0], [0, 0, 0, 0]);
+    assert_eq!(colors[1], [0, 0, 0, 0]);
+    assert_eq!(colors[3], [0, 0, 0, 0]);
+    assert!(colors[2][3] > 0, "row 2 polygon must receive fill color");
+    assert!(
+        colors[4][3] > 0,
+        "row 4 nodata polygon must receive nodata fill"
+    );
+}
+
+#[test]
+fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
+    use veldmap_core::clock::{SceneClock, UtcDate};
+    use veldmap_net::{
+        CatalogBoxFuture, CatalogCell, CatalogProvider, CatalogTickItem, CatalogTickPage,
+        StacAsset, StacError, StacItem, YearMonth,
+    };
+
+    use super::catalog_series_test_helpers::{
+        collect_aoi_mgrs_tiles, select_seasonal_single_pass_epochs,
+    };
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest};
+
+    // 1. Pure planner tests: SinglePass per-(tile, date) selection + cloud filter + epoch cap.
+    let tile = "37TEN".to_owned();
+    let ticks = vec![
+        CatalogTickItem {
+            id: "s2_may_cloudy".into(),
+            collection: Some("sentinel-2-l2a".into()),
+            datetime: Some("2024-05-10T10:00:00Z".into()),
+            cloud_cover: Some(45.0),
+            platform: None,
+            mgrs_tile: Some(tile.clone()),
+            processing_level: None,
+            bbox: None,
+        },
+        CatalogTickItem {
+            id: "s2_may_clear".into(),
+            collection: Some("sentinel-2-l2a".into()),
+            datetime: Some("2024-05-10T10:05:00Z".into()),
+            cloud_cover: Some(8.0),
+            platform: None,
+            mgrs_tile: Some(tile.clone()),
+            processing_level: None,
+            bbox: None,
+        },
+        CatalogTickItem {
+            id: "s2_jun_too_cloudy".into(),
+            collection: Some("sentinel-2-l2a".into()),
+            datetime: Some("2024-06-15T10:00:00Z".into()),
+            cloud_cover: Some(92.0),
+            platform: None,
+            mgrs_tile: Some(tile.clone()),
+            processing_level: None,
+            bbox: None,
+        },
+        CatalogTickItem {
+            id: "s2_jun_clear".into(),
+            collection: Some("sentinel-2-l2a".into()),
+            datetime: Some("2024-06-20T10:00:00Z".into()),
+            cloud_cover: Some(5.0),
+            platform: None,
+            mgrs_tile: Some(tile.clone()),
+            processing_level: None,
+            bbox: None,
+        },
+        CatalogTickItem {
+            id: "s2_jul_clear".into(),
+            collection: Some("sentinel-2-l2a".into()),
+            datetime: Some("2024-07-15T10:00:00Z".into()),
+            cloud_cover: Some(2.0),
+            platform: None,
+            mgrs_tile: Some(tile.clone()),
+            processing_level: None,
+            bbox: None,
+        },
+    ];
+    let planned = select_seasonal_single_pass_epochs(
+        &[(tile.clone(), ticks)],
+        UtcDate::new(2024, 5, 1).expect("start"),
+        UtcDate::new(2024, 7, 31).expect("end"),
+        Some(UtcDate::new(2024, 6, 20).expect("ref")),
+        50.0,
+        2,
+    );
+    assert_eq!(planned.len(), 2, "must cap epochs to max_epochs = 2");
+    assert_eq!(planned[0].date_label, "2024-05-10");
+    assert_eq!(planned[0].items.len(), 1);
+    assert_eq!(planned[0].items[0].id, "s2_may_clear");
+    assert_eq!(planned[1].date_label, "2024-07-15");
+
+    // 2. End-to-end live mock CatalogProvider + MockHttpServer with 3 seasonal dates
+    //    even when interactive `scenes_b` is initially empty!
+    let mut h = TestHarness::new("catalog_series_live", 2 * 1024 * 1024);
+    let frame = utm37_frame(128, 128, 10.0);
+    let (lat_c, lon_c) = frame.geodetic(0.5, 0.5);
+    let expected_mgrs = veldmap_core::geo::wgs84_to_mgrs_tile(lat_c, lon_c).expect("mgrs tile");
+
+    let mk_tif_bytes = |name: &str, val: f32| -> Vec<u8> {
+        let p = h.tmp_dir.join(name);
+        write_tiled_f32_geotiff(&p, 128, 128, 128, 10.0, None, None, |_, _| val)
+            .expect("write mock tif");
+        std::fs::read(&p).expect("read tif")
+    };
+    // 3 epochs with increasing NDVI:
+    // e1: NIR=0.4, RED=0.2 -> NDVI = 0.3333
+    // e2: NIR=0.6, RED=0.2 -> NDVI = 0.5000
+    // e3: NIR=0.8, RED=0.2 -> NDVI = 0.6000
+    let red_bytes = Arc::new(mk_tif_bytes("red.tif", 0.2));
+    let nir1_bytes = Arc::new(mk_tif_bytes("nir1.tif", 0.4));
+    let nir2_bytes = Arc::new(mk_tif_bytes("nir2.tif", 0.6));
+    let nir3_bytes = Arc::new(mk_tif_bytes("nir3.tif", 0.8));
+
+    let r_srv = Arc::clone(&red_bytes);
+    let n1_srv = Arc::clone(&nir1_bytes);
+    let n2_srv = Arc::clone(&nir2_bytes);
+    let n3_srv = Arc::clone(&nir3_bytes);
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        let bytes = match req.path() {
+            "/red.tif" => &r_srv,
+            "/nir1.tif" => &n1_srv,
+            "/nir2.tif" => &n2_srv,
+            "/nir3.tif" => &n3_srv,
+            _ => return Some(MockHttpResponse::not_found()),
+        };
+        Some(serve_byte_range(
+            bytes,
+            req.header("range"),
+            Some("\"mock-s2\""),
+        ))
+    });
+    let base_url = server.base_url().to_owned();
+
+    struct MockSeriesCatalog {
+        mgrs: String,
+        base_url: String,
+    }
+
+    impl CatalogProvider for MockSeriesCatalog {
+        fn provider_id(&self) -> &str {
+            "mock-series"
+        }
+        fn collection(&self) -> &str {
+            "sentinel-2-l2a"
+        }
+        fn discover_month_ticks<'a>(
+            &'a self,
+            cell: CatalogCell,
+            month: YearMonth,
+            _cancel: &'a CancelToken,
+        ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>> {
+            let mgrs = self.mgrs.clone();
+            Box::pin(async move {
+                let mut items = Vec::new();
+                if cell == CatalogCell::MgrsTile(mgrs.clone()) {
+                    match (month.year(), month.month()) {
+                        (2024, 5) => items.push(CatalogTickItem {
+                            id: "s2_e1".into(),
+                            collection: Some("sentinel-2-l2a".into()),
+                            datetime: Some("2024-05-15T10:00:00Z".into()),
+                            cloud_cover: Some(4.0),
+                            platform: Some("sentinel-2a".into()),
+                            mgrs_tile: Some(mgrs),
+                            processing_level: None,
+                            bbox: None,
+                        }),
+                        (2024, 6) => items.push(CatalogTickItem {
+                            id: "s2_e2".into(),
+                            collection: Some("sentinel-2-l2a".into()),
+                            datetime: Some("2024-06-15T10:00:00Z".into()),
+                            cloud_cover: Some(6.0),
+                            platform: Some("sentinel-2a".into()),
+                            mgrs_tile: Some(mgrs),
+                            processing_level: None,
+                            bbox: None,
+                        }),
+                        (2024, 7) => items.push(CatalogTickItem {
+                            id: "s2_e3".into(),
+                            collection: Some("sentinel-2-l2a".into()),
+                            datetime: Some("2024-07-15T10:00:00Z".into()),
+                            cloud_cover: Some(2.0),
+                            platform: Some("sentinel-2a".into()),
+                            mgrs_tile: Some(mgrs),
+                            processing_level: None,
+                            bbox: None,
+                        }),
+                        _ => {}
+                    }
+                }
+                Ok(Arc::new(CatalogTickPage {
+                    items,
+                    fetched_at_unix_secs: 0,
+                }))
+            })
+        }
+        fn hydrate_items<'a>(
+            &'a self,
+            item_ids: &'a [String],
+            _cancel: &'a CancelToken,
+        ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>> {
+            let ids = item_ids.to_vec();
+            let base = self.base_url.clone();
+            let mgrs = self.mgrs.clone();
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for id in ids {
+                    let (dt, nir_path) = match id.as_str() {
+                        "s2_e1" => ("2024-05-15T10:00:00Z", "/nir1.tif"),
+                        "s2_e2" => ("2024-06-15T10:00:00Z", "/nir2.tif"),
+                        "s2_e3" => ("2024-07-15T10:00:00Z", "/nir3.tif"),
+                        _ => continue,
+                    };
+                    out.push(StacItem {
+                        id,
+                        collection: Some("sentinel-2-l2a".into()),
+                        self_href: None,
+                        datetime: Some(dt.into()),
+                        cloud_cover: Some(4.0),
+                        platform: Some("sentinel-2a".into()),
+                        mgrs_tile: Some(mgrs.clone()),
+                        processing_level: None,
+                        bbox: None,
+                        geometry: None,
+                        assets: vec![
+                            StacAsset {
+                                key: "nir".into(),
+                                href: format!("{base}{nir_path}"),
+                                title: None,
+                                media_type: Some("image/tiff".into()),
+                                roles: vec!["data".into()],
+                                gsd: Some(10.0),
+                                eo_bands: Vec::new(),
+                                raster_bands: Vec::new(),
+                            },
+                            StacAsset {
+                                key: "red".into(),
+                                href: format!("{base}/red.tif"),
+                                title: None,
+                                media_type: Some("image/tiff".into()),
+                                roles: vec!["data".into()],
+                                gsd: Some(10.0),
+                                eo_bands: Vec::new(),
+                                raster_bands: Vec::new(),
+                            },
+                        ],
+                    });
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    h.overlays
+        .attach_catalog_provider(Arc::new(MockSeriesCatalog {
+            mgrs: expected_mgrs.clone(),
+            base_url,
+        }));
+    let clock = SceneClock::from_utc_date(UtcDate::new(2024, 7, 20).expect("anchor"));
+    let (cm_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 NDVI Live".into(),
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open catalog mosaic");
+
+    // Note: scenes_b is completely empty (never zoomed/streamed interactively)!
+    let target = h
+        .overlays
+        .snapshot_analytics_target(cm_id)
+        .expect("snapshot analytics catalog target succeeds with empty scenes_b");
+
+    let cancel = CancelToken::new();
+    let px_res = run_pixel_series_job(
+        &target,
+        GeoPoint::new(lat_c, lon_c),
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("live seasonal pixel series");
+    assert_eq!(px_res.points.len(), 3, "must plot > 2 seasonal dates");
+    assert!(px_res.qa_mask_bits.is_none());
+    let expected_ndvis = [1.0 / 3.0, 0.5, 0.6];
+    for (pt, exp) in px_res.points.iter().zip(expected_ndvis) {
+        assert_eq!(
+            pt.status,
+            EpochRowStatus::Ok,
+            "point {} error: {:?}",
+            pt.date_label,
+            pt.error
+        );
+        let v = pt.value.expect("finite NDVI");
+        assert!((v - exp).abs() < 1e-4, "expected {exp}, got {v}");
+    }
+
+    let poly_table = aoi_table(vec![GeoJsonFeature::new(
+        Some("F-1".into()),
+        GeoJsonGeometry::Polygon(Polygon {
+            exterior: rect_ring_on_frame(&frame, 128, 128, 16.0, 16.0, 96.0, 96.0),
+            holes: Vec::new(),
+        }),
+    )]);
+    let aoi_polys = vec![super::types_for_test::make_aoi_poly(0, 0, "F-1", 10_000.0)];
+    assert!(collect_aoi_mgrs_tiles(&aoi_polys, 4).is_ok());
+
+    let zonal_res = run_zonal_series_job(
+        &target,
+        "fields.gpkg",
+        &poly_table,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect("live seasonal zonal series");
+    assert_eq!(zonal_res.epochs.len(), 3);
+    assert_eq!(zonal_res.rows.len(), 3);
+    for (row, exp) in zonal_res.rows.iter().zip(expected_ndvis) {
+        assert_eq!(row.status, EpochRowStatus::Ok);
+        let mean = row.stats.mean.expect("zonal mean");
+        assert!((mean - exp).abs() < 1e-4, "expected {exp}, got {mean}");
+    }
+
+    // 3. Offline / no-Tokio fallback test: with net = None and empty scenes_b,
+    //    returns an actionable offline error rather than panicking.
+    let budget = MemoryBudget::default();
+    let off_shutdown = CancelToken::new();
+    let off_pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&budget),
+        off_shutdown.clone(),
+    );
+    let off_pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
+    let mut off_overlays = OverlayManager::new(OverlayManagerDeps {
+        budget,
+        disk_cache: None,
+        net: None,
+        fast_pool: off_pool.fast_handle(),
+        bulk_pool: off_pool.bulk_handle(),
+        done_tx: off_pending.sender().expect("sender"),
+        wakeup: Arc::new(|| {}),
+        shutdown: off_shutdown.clone(),
+    });
+    let (off_cm_id, _) = off_overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "Offline S2".into(),
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            clock,
+        )
+        .expect("open offline mosaic");
+    let off_target = off_overlays
+        .snapshot_analytics_target(off_cm_id)
+        .expect("offline snapshot");
+    let off_err = run_zonal_series_job(
+        &off_target,
+        "fields.gpkg",
+        &poly_table,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect_err("offline empty mosaic must return actionable error");
+    assert!(
+        off_err.contains("offline"),
+        "expected actionable offline fallback message, got: {off_err}"
+    );
+    off_shutdown.cancel();
+    off_overlays.begin_shutdown();
+    off_pool.shutdown();
+    off_overlays.finish_shutdown();
 }

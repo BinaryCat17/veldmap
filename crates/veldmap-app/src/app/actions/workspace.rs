@@ -153,8 +153,8 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 ToolbarAction::ToggleAnalyticsPanel => {
-                    self.panels.analytics.open = !self.panels.analytics.open;
-                    if !self.panels.analytics.open {
+                    self.panels.context_drawer.open = !self.panels.context_drawer.open;
+                    if !self.panels.context_drawer.open {
                         self.scene.mutate_analytics(|a| a.clear_highlight());
                     }
                     needs_repaint = true;
@@ -243,6 +243,7 @@ impl VeldmapApp {
                         bounds,
                     } => {
                         let _ = self.scene.select_feature(Some(feature_ref));
+                        self.panels.context_drawer.cadastral_vector_id = Some(feature_ref.layer_id);
                         if let Some(b) = bounds {
                             self.focus_footprint(b);
                         }

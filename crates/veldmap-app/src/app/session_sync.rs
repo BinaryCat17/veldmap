@@ -7,9 +7,13 @@ use veldmap_core::clock::SceneClock;
 use veldmap_core::domain::{DomainPack, find_domain_pack};
 use veldmap_storage::wire::SceneClockWire;
 
+use crate::analytics::{
+    AnalyticsResult, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
+    build_analytics_choropleth_colors, build_field_leaderboard,
+};
 use crate::basemap::XyzOverlayOpenSpec;
 use crate::display_name_from_path;
-use crate::layers::LayerId;
+use crate::layers::{CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerSummaryKind, OverlayEdit};
 use crate::scene::OpenLayerOutcome;
 use crate::stac::{AuthTrust, sanitize_imported_auth_mode};
 use crate::storage::project::ProjectFile;
@@ -21,6 +25,7 @@ use crate::storage::settings::{BasemapSelection, sanitize_imported_xyz_overlay_p
 use crate::storage::sites::{
     SavedSite, build_builtin_aoi_table, find_starter_site, slugify_site_id,
 };
+use crate::ui::context_drawer::ContextDrawerTab;
 
 use super::restore_requests::build_layer_open_spec;
 use super::{VeldmapApp, resolve_domain_pack_id};
@@ -86,13 +91,96 @@ impl VeldmapApp {
     }
 
     /// Switch the active [`DomainPack`] by ID (falling back to `"explore"` if
-    /// unknown) and persist the workspace snapshot.
+    /// unknown) non-destructively: preserves all loaded user layers/vectors,
+    /// tailors Right Context Drawer visibility/mode, gently aligns any
+    /// already-loaded live mosaic lens or terrain drape visibility, refreshes
+    /// vector choropleths, and persists the workspace snapshot.
     pub(super) fn set_domain_pack(&mut self, domain_pack_id: &str) {
         let resolved = resolve_domain_pack_id(Some(domain_pack_id));
-        if self.active_domain_pack_id != resolved {
-            self.active_domain_pack_id = resolved;
-            self.persist_session_snapshot(false, &[]);
+        if self.active_domain_pack_id == resolved {
+            return;
         }
+        self.active_domain_pack_id = resolved.clone();
+        let pack = self.active_domain_pack();
+
+        let has_result = self.scene.analytics().result().is_some();
+        self.panels
+            .context_drawer
+            .apply_domain_pack_defaults(&resolved, has_result);
+
+        // Non-destructively align already-loaded live catalog mosaic lenses and
+        // already-loaded terrain drape visibility without spawning or removing
+        // user layers.
+        let default_lens = if pack.default_recipe_id.eq_ignore_ascii_case("true_color") {
+            CatalogMosaicLens::TrueColor
+        } else {
+            CatalogMosaicLens::analytical(&pack.default_recipe_id)
+        };
+        let catalog_ids: Vec<LayerId> = self
+            .scene
+            .overlays()
+            .layer_summaries_arc()
+            .iter()
+            .filter(|l| matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)))
+            .map(|l| l.id)
+            .collect();
+        for id in catalog_ids {
+            let _ = self.scene.edit_overlay(
+                id,
+                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(default_lens.clone())),
+            );
+        }
+        if let Some(drape_id) = self.scene.terrain_drape_layer_id() {
+            let _ = self
+                .scene
+                .edit_overlay(drape_id, OverlayEdit::SetVisible(pack.enable_terrain_drape));
+        }
+
+        let _ = self.sync_analytics_choropleth();
+        self.persist_session_snapshot(false, &[]);
+    }
+
+    /// Synchronize ephemeral `< 1 ms` vector choropleth colors on the active
+    /// zonal result's vector layer (honoring `outline_only: true` starter AOIs
+    /// without mutating persisted `VectorStyle`).
+    pub(super) fn sync_analytics_choropleth(&mut self) -> bool {
+        let metric = self.panels.context_drawer.choropleth_metric;
+        let show_choropleth = self.panels.context_drawer.tab == ContextDrawerTab::Analytics
+            && self.active_domain_pack_id != "cadastral"
+            && metric != ChoroplethMetric::Off;
+
+        if !show_choropleth {
+            return self.scene.clear_vector_analytics_color_overrides();
+        }
+        let Some(vec_id) = self.scene.analytics().result_vector_id() else {
+            return self.scene.clear_vector_analytics_color_overrides();
+        };
+        let Some(AnalyticsResult::Zonal(zonal)) = self.scene.analytics().result() else {
+            return self.scene.clear_vector_analytics_color_overrides();
+        };
+        let Some(table) = self.scene.vectors().table(vec_id) else {
+            return self.scene.clear_vector_analytics_color_overrides();
+        };
+        let rows = build_field_leaderboard(
+            zonal,
+            self.panels.context_drawer.ref_epoch_pos,
+            self.panels.context_drawer.alert_config,
+        );
+        let colors = build_analytics_choropleth_colors(
+            &rows,
+            table.len(),
+            metric,
+            self.panels.context_drawer.choropleth_colormap,
+            DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
+        )
+        .map(std::sync::Arc::new);
+        let mut changed = self.scene.clear_vector_analytics_color_overrides();
+        if colors.is_some() {
+            changed |= self
+                .scene
+                .set_vector_analytics_color_override(vec_id, colors);
+        }
+        changed
     }
 
     /// Queue a persisted [`WorkspaceSnapshot`] (domain pack, optional basemap,
@@ -317,6 +405,10 @@ impl VeldmapApp {
         let mut workspace = site.workspace.clone();
         workspace.normalize();
         self.apply_workspace_snapshot(workspace, trust, &[]);
+        self.panels
+            .context_drawer
+            .apply_domain_pack_defaults(&self.active_domain_pack_id, false);
+        let _ = self.scene.clear_vector_analytics_color_overrides();
         if self.scene.is_offline() && has_remote {
             self.set_status_notice(format!(
                 "Loaded site \"{}\" (Offline Mode: remote imagery/DEM require cached tiles or going online)",

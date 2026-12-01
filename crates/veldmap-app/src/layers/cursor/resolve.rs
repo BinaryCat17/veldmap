@@ -190,11 +190,38 @@ pub(super) enum ResolvedProbeTarget<'a> {
 
 pub(in crate::layers) struct ResolvedProbe<'a> {
     pub(in crate::layers) layer_id: LayerId,
+    pub(in crate::layers) supports_scalar_time_series: bool,
     pub(super) display_name: String,
     pub(super) is_remote: bool,
     pub(super) target: ProbeTarget,
     pub(super) provenance: Option<SceneProvenance>,
     pub(super) kind: ResolvedProbeTarget<'a>,
+}
+
+fn layer_supports_scalar_time_series(layer: &OverlayLayer) -> bool {
+    match layer.kind() {
+        LayerKind::SingleRaster {
+            asset, local_lens, ..
+        } => match local_lens.as_deref() {
+            Some(lens) => lens.style().is_scalar(),
+            None => match asset.meta().spec.band {
+                veldmap_core::tile::BandKey::Index(_) | veldmap_core::tile::BandKey::Named(_) => {
+                    true
+                }
+                veldmap_core::tile::BandKey::Display => {
+                    asset.source().description().data_bands().next().is_some()
+                }
+            },
+        },
+        LayerKind::BandMath(bm) => bm.style.is_scalar(),
+        LayerKind::Timeline(tl) => tl.band_math_style().is_none_or(|s| s.is_scalar()),
+        LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
+            DynamicSceneMosaic::StaticGrid(_) => true,
+            DynamicSceneMosaic::CatalogTemporal(cm) => {
+                cm.lens().is_analytical() && cm.band_math_style().is_scalar()
+            }
+        },
+    }
 }
 
 fn content_is_remote(content: &SceneContent) -> bool {
@@ -304,6 +331,7 @@ fn resolve_layer_probe(
     forced_epoch_side: Option<CursorEpochSide>,
 ) -> Option<ResolvedProbe<'_>> {
     let layer_id = layer.id();
+    let supports_scalar_time_series = layer_supports_scalar_time_series(layer);
     match layer.kind() {
         LayerKind::SingleRaster {
             asset,
@@ -316,6 +344,7 @@ fn resolve_layer_probe(
                 let pixel = asset_pixel_at(ref_asset, lat_deg, lon_deg)?;
                 return Some(ResolvedProbe {
                     layer_id,
+                    supports_scalar_time_series,
                     display_name: layer.name().to_owned(),
                     is_remote: layer.is_remote(),
                     target: ProbeTarget {
@@ -345,6 +374,7 @@ fn resolve_layer_probe(
             let pixel = asset_pixel_at(asset, lat_deg, lon_deg)?;
             Some(ResolvedProbe {
                 layer_id,
+                supports_scalar_time_series,
                 display_name: layer.name().to_owned(),
                 is_remote: layer.is_remote(),
                 target: ProbeTarget {
@@ -361,6 +391,7 @@ fn resolve_layer_probe(
             let pixel = asset_pixel_at(ref_asset, lat_deg, lon_deg)?;
             Some(ResolvedProbe {
                 layer_id,
+                supports_scalar_time_series,
                 display_name: layer.name().to_owned(),
                 is_remote: layer.is_remote(),
                 target: ProbeTarget {
@@ -424,6 +455,7 @@ fn resolve_layer_probe(
                 let pixel_a = asset_pixel_at(content_a.reference_asset(), lat_deg, lon_deg);
                 return Some(ResolvedProbe {
                     layer_id,
+                    supports_scalar_time_series,
                     display_name,
                     is_remote,
                     target,
@@ -481,6 +513,7 @@ fn resolve_layer_probe(
             };
             Some(ResolvedProbe {
                 layer_id,
+                supports_scalar_time_series,
                 display_name,
                 is_remote,
                 target,
@@ -496,6 +529,7 @@ fn resolve_layer_probe(
                     let pixel = asset_pixel_at(asset, lat_deg, lon_deg)?;
                     return Some(ResolvedProbe {
                         layer_id,
+                        supports_scalar_time_series,
                         display_name,
                         is_remote: true,
                         target: ProbeTarget {
@@ -520,6 +554,7 @@ fn resolve_layer_probe(
                 }
                 Some(ResolvedProbe {
                     layer_id,
+                    supports_scalar_time_series,
                     display_name,
                     is_remote: true,
                     target: ProbeTarget {
@@ -573,6 +608,7 @@ fn resolve_layer_probe(
                     let display_name = format!("{} [Δ {diff_pair}]", layer.name());
                     return Some(ResolvedProbe {
                         layer_id,
+                        supports_scalar_time_series,
                         display_name,
                         is_remote,
                         target: ProbeTarget {
@@ -620,6 +656,7 @@ fn resolve_layer_probe(
                 let display_name = format!("{} [{date_tag}]", layer.name());
                 Some(ResolvedProbe {
                     layer_id,
+                    supports_scalar_time_series,
                     display_name,
                     is_remote,
                     target: ProbeTarget {

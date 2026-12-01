@@ -7,11 +7,12 @@ use std::sync::Arc;
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
-use veldmap_net::{RangeOpenError, StacItemFlightCache};
+use veldmap_net::{RangeOpenError, StacItem, StacItemFlightCache};
 use veldmap_raster::{ExternalBandMeta, RasterSource};
 
 use super::super::band_math::BandMathStyleSpec;
 use super::super::dem_mosaic::{DemMosaicPreset, GeocellCoord};
+use super::super::mosaic::{CatalogSceneOpenSpec, CatalogStreamKind, resolve_stac_item_open_plan};
 use super::super::opener::{open_local_raster, open_remote_cog_source};
 use super::super::prefetch::RemotePrefetcher;
 use super::super::remote_opener::{
@@ -219,102 +220,168 @@ pub(crate) fn open_timeline_epoch_for_eval(
             let style = band_math_style.ok_or_else(|| {
                 "Timeline Band Math epoch is missing BandMathStyleSpec".to_owned()
             })?;
-            let Some(compiled_expr) = style.mode.compile_scalar() else {
-                return Err("RGB composite timeline does not produce scalar values".to_owned());
-            };
-            let mut opened_bands = Vec::with_capacity(bands.len());
-            for spec in bands {
-                opened_bands.push(EvalBandInput::Single(Box::new(open_band_asset_for_eval(
-                    rt,
-                    eval_ctx.workspace_epoch,
-                    &eval_ctx.flight_cache,
-                    spec,
-                    None,
-                    cancel,
-                )?)));
-            }
-            if opened_bands.len() < compiled_expr.required_bands() {
-                return Err(format!(
-                    "Band Math epoch requires at least {} bands",
-                    compiled_expr.required_bands()
-                ));
-            }
-            let qa_mask = QaMaskConfig {
-                schema: style.qa_schema.clone(),
-                enabled: style.qa_mask_enabled,
-                mask_bits: style.qa_mask_bits,
-            };
-            let opened_qa = match qa {
-                Some(spec) if style.qa_mask_enabled => Some(
-                    open_band_asset_for_eval(
-                        rt,
-                        eval_ctx.workspace_epoch,
-                        &eval_ctx.flight_cache,
-                        spec,
-                        Some((&qa_mask.schema, qa_mask.mask_bits)),
-                        cancel,
-                    )
-                    .map_err(|err| {
-                        if cancel.is_cancelled() {
-                            "cancelled".to_owned()
-                        } else {
-                            format!("QA cloud mask failed to open: {err}")
-                        }
-                    })?,
-                ),
-                Some(spec) if open_optional_qa => match open_band_asset_for_eval(
-                    rt,
-                    eval_ctx.workspace_epoch,
-                    &eval_ctx.flight_cache,
-                    spec,
-                    Some((&qa_mask.schema, qa_mask.mask_bits)),
-                    cancel,
-                ) {
-                    Ok(input) => Some(input),
-                    Err(err) => {
-                        if cancel.is_cancelled() {
-                            return Err("cancelled".to_owned());
-                        }
-                        tracing::warn!(
-                            epoch = %epoch.date_label,
-                            error = %err,
-                            "Analytics continuing without disabled optional QA asset for epoch"
-                        );
-                        None
-                    }
-                },
-                Some(_) | None => None,
-            };
-            let canonical_band_idx = finest_gsd_eval_band_index(&opened_bands);
-            let formula_label = band_math_formula_label
-                .map(str::to_owned)
-                .unwrap_or_else(|| style.recipe_label.clone());
-            let ref_units = opened_bands
-                .get(canonical_band_idx)
-                .and_then(EvalBandInput::as_single)
-                .and_then(|b| b.units.as_deref());
-            let output_unit = style.resolve_output_units_str(ref_units);
-            let canonical_ref = opened_bands
-                .get(canonical_band_idx)
-                .and_then(EvalBandInput::as_single)
-                .or_else(|| opened_bands.iter().find_map(EvalBandInput::as_single))
-                .cloned()
-                .ok_or_else(|| {
-                    "Band Math layer must include at least one concrete raster band".to_owned()
-                })?;
-            Ok(ScalarEvalSpec::BandMath {
-                expr: Box::new(compiled_expr),
-                diff_sign: style.mode.diff_sign(),
-                formula_label,
-                output_unit,
-                bands: opened_bands,
-                canonical_band_idx,
-                canonical_ref: Box::new(canonical_ref),
-                qa: opened_qa.map(Box::new),
-                qa_mask,
-            })
+            open_band_math_assets_for_eval(
+                eval_ctx,
+                &epoch.date_label,
+                bands,
+                qa.as_ref(),
+                style,
+                band_math_formula_label,
+                open_optional_qa,
+                cancel,
+            )
         }
     }
+}
+
+/// Open a hydrated catalog [`StacItem`] for analytical scalar evaluation off
+/// the UI thread, sharing [`resolve_stac_item_open_plan`] and per-band COG
+/// opening with `Timeline` without mutating `LayerStack` or GPU LRU caches.
+///
+/// Callers must drop the returned [`ScalarEvalSpec`] immediately after
+/// scanning the epoch so per-epoch remote prefetcher handles are released.
+pub(crate) fn open_catalog_item_for_eval(
+    eval_ctx: &EvalRuntimeCtx,
+    item: &StacItem,
+    recipe_id: &str,
+    style: &BandMathStyleSpec,
+    formula_label: &str,
+    open_optional_qa: bool,
+    cancel: &CancelToken,
+) -> Result<ScalarEvalSpec, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let Some(CatalogSceneOpenSpec::BandMath { bands, qa }) =
+        resolve_stac_item_open_plan(item, &CatalogStreamKind::BandMath(recipe_id.to_owned()))
+    else {
+        return Err(format!(
+            "Scene '{}' is missing required bands for recipe '{recipe_id}'",
+            item.id
+        ));
+    };
+    let date_label = item.datetime.as_deref().unwrap_or(&item.id);
+    open_band_math_assets_for_eval(
+        eval_ctx,
+        date_label,
+        &bands,
+        qa.as_ref(),
+        style,
+        Some(formula_label),
+        open_optional_qa,
+        cancel,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared BandMath asset opener serves both Timeline epochs and CatalogMosaic seasonal series"
+)]
+fn open_band_math_assets_for_eval(
+    eval_ctx: &EvalRuntimeCtx,
+    date_label: &str,
+    bands: &[BandMathAssetOpenSpec],
+    qa: Option<&BandMathAssetOpenSpec>,
+    style: &BandMathStyleSpec,
+    formula_label: Option<&str>,
+    open_optional_qa: bool,
+    cancel: &CancelToken,
+) -> Result<ScalarEvalSpec, String> {
+    let rt = &eval_ctx.runtime;
+    let Some(compiled_expr) = style.mode.compile_scalar() else {
+        return Err("RGB composite does not produce scalar values".to_owned());
+    };
+    let mut opened_bands = Vec::with_capacity(bands.len());
+    for spec in bands {
+        opened_bands.push(EvalBandInput::Single(Box::new(open_band_asset_for_eval(
+            rt,
+            eval_ctx.workspace_epoch,
+            &eval_ctx.flight_cache,
+            spec,
+            None,
+            cancel,
+        )?)));
+    }
+    if opened_bands.len() < compiled_expr.required_bands() {
+        return Err(format!(
+            "Band Math epoch requires at least {} bands",
+            compiled_expr.required_bands()
+        ));
+    }
+    let qa_mask = QaMaskConfig {
+        schema: style.qa_schema.clone(),
+        enabled: style.qa_mask_enabled,
+        mask_bits: style.qa_mask_bits,
+    };
+    let opened_qa = match qa {
+        Some(spec) if style.qa_mask_enabled => Some(
+            open_band_asset_for_eval(
+                rt,
+                eval_ctx.workspace_epoch,
+                &eval_ctx.flight_cache,
+                spec,
+                Some((&qa_mask.schema, qa_mask.mask_bits)),
+                cancel,
+            )
+            .map_err(|err| {
+                if cancel.is_cancelled() {
+                    "cancelled".to_owned()
+                } else {
+                    format!("QA cloud mask failed to open: {err}")
+                }
+            })?,
+        ),
+        Some(spec) if open_optional_qa => match open_band_asset_for_eval(
+            rt,
+            eval_ctx.workspace_epoch,
+            &eval_ctx.flight_cache,
+            spec,
+            Some((&qa_mask.schema, qa_mask.mask_bits)),
+            cancel,
+        ) {
+            Ok(input) => Some(input),
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".to_owned());
+                }
+                tracing::warn!(
+                    epoch = %date_label,
+                    error = %err,
+                    "Analytics continuing without disabled optional QA asset for epoch"
+                );
+                None
+            }
+        },
+        Some(_) | None => None,
+    };
+    let canonical_band_idx = finest_gsd_eval_band_index(&opened_bands);
+    let formula_label = formula_label
+        .map(str::to_owned)
+        .unwrap_or_else(|| style.recipe_label.clone());
+    let ref_units = opened_bands
+        .get(canonical_band_idx)
+        .and_then(EvalBandInput::as_single)
+        .and_then(|b| b.units.as_deref());
+    let output_unit = style.resolve_output_units_str(ref_units);
+    let canonical_ref = opened_bands
+        .get(canonical_band_idx)
+        .and_then(EvalBandInput::as_single)
+        .or_else(|| opened_bands.iter().find_map(EvalBandInput::as_single))
+        .cloned()
+        .ok_or_else(|| {
+            "Band Math layer must include at least one concrete raster band".to_owned()
+        })?;
+    Ok(ScalarEvalSpec::BandMath {
+        expr: Box::new(compiled_expr),
+        diff_sign: style.mode.diff_sign(),
+        formula_label,
+        output_unit,
+        bands: opened_bands,
+        canonical_band_idx,
+        canonical_ref: Box::new(canonical_ref),
+        qa: opened_qa.map(Box::new),
+        qa_mask,
+    })
 }
 
 fn build_single_epoch_eval_spec(

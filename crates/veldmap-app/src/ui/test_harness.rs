@@ -56,6 +56,13 @@ impl HeadlessUiHarness {
         egui::Rect::from_min_size(egui::Pos2::ZERO, self.viewport)
     }
 
+    /// Resize the simulated logical viewport (e.g. `1440×900 → 900×700`) while
+    /// preserving `egui::Context` memory across frames to test responsive
+    /// width-crossing behavior such as opposite-sidebar auto-collapse.
+    pub(super) fn set_viewport(&mut self, viewport: egui::Vec2) {
+        self.viewport = viewport;
+    }
+
     /// Execute a single `egui::Context::run_ui` frame with explicit synthetic
     /// input `events`, asserting all tessellated shape bounds are finite.
     pub(super) fn run_frame<R>(

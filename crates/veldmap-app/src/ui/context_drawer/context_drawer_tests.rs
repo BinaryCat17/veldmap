@@ -1,0 +1,582 @@
+use veldmap_core::clock::SceneTemporalMode;
+use veldmap_core::domain::find_domain_pack;
+use veldmap_core::geo::{GeoJsonGeometry, GeoPoint, PlanarAreaWarning, Polygon, Ring};
+
+use super::*;
+use crate::analytics::{
+    AnalyticsMetric, AnalyticsResult, EpochRowStatus, PolygonEpochRow, PolygonZonalStats,
+    WeightMode, ZonalEpochInfo, ZonalSeriesResult,
+};
+use crate::layers::{LayerId, LayerListEntry};
+use crate::ui::test_harness::{
+    HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
+    output_contains_text,
+};
+use crate::vectors::{
+    FeatureRef, ParcelTableRow, ParcelTableSnapshot, PolygonAoiOption, VectorColumnInfo,
+    VectorFormatKind, VectorLayerId, VectorLayerSummary, VectorStyle,
+};
+
+fn sample_poly() -> GeoJsonGeometry {
+    GeoJsonGeometry::Polygon(Polygon::new(Ring {
+        points: vec![
+            GeoPoint::new(42.03, -93.63),
+            GeoPoint::new(42.03, -93.62),
+            GeoPoint::new(42.04, -93.62),
+            GeoPoint::new(42.04, -93.63),
+            GeoPoint::new(42.03, -93.63),
+        ],
+    }))
+}
+
+fn sample_zonal_result(layer_id: LayerId) -> AnalyticsResult {
+    let mut poly0 = crate::analytics::types_for_test::make_aoi_poly(0, 1, "F-101", 120_000.0);
+    poly0.name = "F-101 (Corn)".to_owned();
+    let mut poly1 = crate::analytics::types_for_test::make_aoi_poly(1, 3, "F-102", 85_000.0);
+    poly1.name = "F-102 (Soy)".to_owned();
+    AnalyticsResult::Zonal(ZonalSeriesResult {
+        layer_id,
+        layer_name: "Sentinel-2 L2A · Crop Vigor".to_owned(),
+        aoi_name: "Demo Agronomy Fields".to_owned(),
+        formula_or_band: "NDVI".to_owned(),
+        unit: None,
+        crs: "EPSG:32615".to_owned(),
+        qa_mask_bits: Some(0b1110),
+        weighting: WeightMode::Unweighted,
+        polygons: vec![poly0, poly1],
+        epochs: vec![
+            ZonalEpochInfo {
+                epoch_index: 0,
+                date_label: "2024-06-10".to_owned(),
+                timestamp_utc: "2024-06-10T00:00:00Z".to_owned(),
+            },
+            ZonalEpochInfo {
+                epoch_index: 1,
+                date_label: "2024-07-15".to_owned(),
+                timestamp_utc: "2024-07-15T00:00:00Z".to_owned(),
+            },
+        ],
+        rows: vec![
+            PolygonEpochRow {
+                polygon_index: 0,
+                polygon_id: "F-101".to_owned(),
+                polygon_name: "F-101 (Corn)".to_owned(),
+                epoch_index: 0,
+                date_label: "2024-06-10".to_owned(),
+                timestamp_utc: "2024-06-10T00:00:00Z".to_owned(),
+                scene_id: Some("S2_A".to_owned()),
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 100,
+                    qa_masked_px: 0,
+                    area_m2: 120_000.0,
+                    mean: Some(0.75),
+                    median: Some(0.76),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+            PolygonEpochRow {
+                polygon_index: 1,
+                polygon_id: "F-102".to_owned(),
+                polygon_name: "F-102 (Soy)".to_owned(),
+                epoch_index: 0,
+                date_label: "2024-06-10".to_owned(),
+                timestamp_utc: "2024-06-10T00:00:00Z".to_owned(),
+                scene_id: Some("S2_A".to_owned()),
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 100,
+                    qa_masked_px: 0,
+                    area_m2: 85_000.0,
+                    mean: Some(0.60),
+                    median: Some(0.61),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+            PolygonEpochRow {
+                polygon_index: 0,
+                polygon_id: "F-101".to_owned(),
+                polygon_name: "F-101 (Corn)".to_owned(),
+                epoch_index: 1,
+                date_label: "2024-07-15".to_owned(),
+                timestamp_utc: "2024-07-15T00:00:00Z".to_owned(),
+                scene_id: Some("S2_B".to_owned()),
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 90,
+                    qa_masked_px: 10,
+                    area_m2: 120_000.0,
+                    mean: Some(0.55),
+                    median: Some(0.56),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+            PolygonEpochRow {
+                polygon_index: 1,
+                polygon_id: "F-102".to_owned(),
+                polygon_name: "F-102 (Soy)".to_owned(),
+                epoch_index: 1,
+                date_label: "2024-07-15".to_owned(),
+                timestamp_utc: "2024-07-15T00:00:00Z".to_owned(),
+                scene_id: Some("S2_B".to_owned()),
+                status: EpochRowStatus::Ok,
+                stats: PolygonZonalStats {
+                    valid_px: 100,
+                    qa_masked_px: 0,
+                    area_m2: 85_000.0,
+                    mean: Some(0.68),
+                    median: Some(0.68),
+                    ..PolygonZonalStats::default()
+                },
+                error: None,
+            },
+        ],
+    })
+}
+
+fn sample_cadastral_summary(vec_id: VectorLayerId, is_merc: bool) -> VectorLayerSummary {
+    VectorLayerSummary {
+        id: vec_id,
+        name: "Demo Cadastral Parcels".to_owned(),
+        path: std::path::PathBuf::new(),
+        format: VectorFormatKind::GeoJson,
+        source_crs_label: Some(if is_merc {
+            "EPSG:3857".to_owned()
+        } else {
+            "EPSG:32632".to_owned()
+        }),
+        datum_warning: Some("Datum (NAD83) uses a grid shift that is not bundled.".to_owned()),
+        is_web_mercator: is_merc,
+        visible: true,
+        opacity: 0.85,
+        outline_only: false,
+        style: VectorStyle::default(),
+        columns: vec![
+            VectorColumnInfo {
+                name: "parcel_id".to_owned(),
+                is_numeric: false,
+            },
+            VectorColumnInfo {
+                name: "zoning".to_owned(),
+                is_numeric: false,
+            },
+        ],
+        feature_count: 2,
+        triangle_count: 4,
+        line_segment_count: 8,
+        point_count: 0,
+        truncated: veldmap_core::geo::VectorMeshTruncation::default(),
+        footprint: sample_poly().bounds(),
+        has_polygons: true,
+        color_rgb: [72, 198, 255],
+    }
+}
+
+fn sample_parcel_table(vec_id: VectorLayerId, is_merc: bool) -> ParcelTableSnapshot {
+    ParcelTableSnapshot {
+        layer_id: vec_id,
+        layer_name: "Demo Cadastral Parcels".to_owned(),
+        source_crs_label: Some(if is_merc {
+            "EPSG:3857".to_owned()
+        } else {
+            "EPSG:32632".to_owned()
+        }),
+        datum_warning: Some("Datum (NAD83) uses a grid shift that is not bundled.".to_owned()),
+        is_web_mercator: is_merc,
+        columns: vec!["parcel_id".to_owned(), "zoning".to_owned()],
+        rows: vec![
+            ParcelTableRow {
+                row_index: 0,
+                feature_id: "P-201".to_owned(),
+                feature_name: Some("P-201 (Residential)".to_owned()),
+                geometry_kind: "Polygon",
+                geodesic_area_m2: Some(34_200.0),
+                planar_area_m2: Some(34_218.0),
+                planar_warning: is_merc.then_some(PlanarAreaWarning::WebMercatorDistortion),
+                attributes: vec![
+                    ("parcel_id".to_owned(), "P-201".to_owned()),
+                    ("zoning".to_owned(), "Residential".to_owned()),
+                ],
+                bounds: sample_poly().bounds(),
+            },
+            ParcelTableRow {
+                row_index: 1,
+                feature_id: "P-202".to_owned(),
+                feature_name: Some("P-202 (Agricultural)".to_owned()),
+                geometry_kind: "Polygon",
+                geodesic_area_m2: Some(51_000.0),
+                planar_area_m2: Some(51_022.0),
+                planar_warning: is_merc.then_some(PlanarAreaWarning::WebMercatorDistortion),
+                attributes: vec![
+                    ("parcel_id".to_owned(), "P-202".to_owned()),
+                    ("zoning".to_owned(), "Agricultural".to_owned()),
+                ],
+                bounds: sample_poly().bounds(),
+            },
+        ],
+        total_feature_count: 2,
+        truncated: false,
+    }
+}
+
+#[test]
+fn panel_auto_collapse_triggers_on_width_crossing_and_open_transitions_only() {
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut collapse = PanelAutoCollapseState::default();
+    let mut left_open = true;
+    let mut right_open = true;
+
+    // At desktop 1440×900 both panels stay open cleanly.
+    let _ = harness.run_two_frames(|ui| {
+        let w = ui.ctx().content_rect().width();
+        let collapsed = collapse.reconcile(w, &mut left_open, &mut right_open);
+        assert!(!collapsed);
+        if left_open {
+            egui::Panel::left("test_left")
+                .default_size(280.0)
+                .show(ui, |ui| {
+                    ui.label("Left");
+                });
+        }
+        if right_open {
+            egui::Panel::right("test_right")
+                .default_size(340.0)
+                .show(ui, |ui| {
+                    ui.label("Right");
+                });
+        }
+    });
+    assert!(left_open && right_open);
+
+    // Resize viewport from 1440×900 -> 900×700: width crossing collapses the opposite sidebar.
+    harness.set_viewport(VIEWPORT_NARROW);
+    let _ = harness.run_frame(Vec::new(), |ui| {
+        let w = ui.ctx().content_rect().width();
+        let collapsed = collapse.reconcile(w, &mut left_open, &mut right_open);
+        assert!(
+            collapsed,
+            "crossing < 1000 pt with both open must auto-collapse"
+        );
+    });
+    assert!(
+        left_open ^ right_open,
+        "exactly one panel must remain open after narrow crossing"
+    );
+
+    // Opening the closed panel at narrow width auto-collapses the opposite one.
+    if !left_open {
+        left_open = true;
+        let _ = harness.run_frame(Vec::new(), |ui| {
+            let w = ui.ctx().content_rect().width();
+            assert!(collapse.reconcile(w, &mut left_open, &mut right_open));
+        });
+        assert!(left_open && !right_open);
+    } else {
+        right_open = true;
+        let _ = harness.run_frame(Vec::new(), |ui| {
+            let w = ui.ctx().content_rect().width();
+            assert!(collapse.reconcile(w, &mut left_open, &mut right_open));
+        });
+        assert!(!left_open && right_open);
+    }
+
+    // Subsequent steady frame does not re-trigger or fight state.
+    let _ = harness.run_frame(Vec::new(), |ui| {
+        let w = ui.ctx().content_rect().width();
+        assert!(!collapse.reconcile(w, &mut left_open, &mut right_open));
+    });
+}
+
+#[test]
+fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewports() {
+    let lid = LayerId::from_raw_for_test(1);
+    let vid = VectorLayerId::from_raw_for_test(2);
+    let pack = find_domain_pack("agronomy").expect("agronomy pack");
+    let layers = vec![LayerListEntry {
+        id: lid,
+        name: "Sentinel-2 L2A · Crop Vigor".to_owned(),
+        visible: true,
+        supports_slope_metric: false,
+        is_terrain_drape: false,
+    }];
+    let aois = vec![PolygonAoiOption {
+        id: vid,
+        name: "Demo Agronomy Fields".to_owned(),
+        polygon_count: 2,
+    }];
+    let result = sample_zonal_result(lid);
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut state = ContextDrawerState::default();
+        state.apply_domain_pack_defaults("agronomy", true);
+
+        let settled = harness.run_two_frames(|ui| {
+            let (actions, rect) = show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &[],
+                    layers: &layers,
+                    aois: &aois,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: None,
+                    running: false,
+                    progress: None,
+                    result: Some(&result),
+                    result_vector_id: Some(vid),
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            );
+            (actions, rect)
+        });
+
+        let panel_rect = settled.value.1.expect("context drawer must emit rect");
+        assert_finite_panel_rect(panel_rect, viewport);
+        assert!(panel_rect.width() >= 319.0 && panel_rect.width() <= 401.0);
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Agronomy Context"
+        ));
+        assert!(output_contains_text(&settled.output.shapes, "F-101 (Corn)"));
+        assert!(output_contains_text(&settled.output.shapes, "10%"));
+
+        // Synthetic click on "F-101 (Corn)" emits SelectPolygon(Some(0)).
+        let emitted = harness.click_text("F-101 (Corn)", |ui| {
+            let (actions, _) = show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &[],
+                    layers: &layers,
+                    aois: &aois,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: None,
+                    running: false,
+                    progress: None,
+                    result: Some(&result),
+                    result_vector_id: Some(vid),
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            );
+            actions.into_iter().find_map(|a| match a {
+                ContextDrawerAction::Analytics(AnalyticsUiAction::SelectPolygon(sel)) => Some(sel),
+                _ => None,
+            })
+        });
+        assert_eq!(emitted, Some(Some(0)));
+    }
+}
+
+#[test]
+fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
+    let vid = VectorLayerId::from_raw_for_test(5);
+    let pack = find_domain_pack("cadastral").expect("cadastral pack");
+    let summary = sample_cadastral_summary(vid, true);
+    let table = sample_parcel_table(vid, true);
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut state = ContextDrawerState::default();
+        state.apply_domain_pack_defaults("cadastral", false);
+        state.cadastral_vector_id = Some(vid);
+
+        let settled = harness.run_two_frames(|ui| {
+            show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &[],
+                    layers: &[],
+                    aois: &[],
+                    vector_summaries: std::slice::from_ref(&summary),
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: Some(&table),
+                    running: false,
+                    progress: None,
+                    result: None,
+                    result_vector_id: None,
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            )
+        });
+        let panel_rect = settled.value.1.expect("cadastral drawer rect");
+        assert_finite_panel_rect(panel_rect, viewport);
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Cadastral Context"
+        ));
+        assert!(output_contains_text(&settled.output.shapes, "EPSG:3857"));
+        assert!(output_contains_text(&settled.output.shapes, "NAD83"));
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "P-201 (Residential)"
+        ));
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "P-202 (Agricultural)"
+        ));
+
+        // Filter parcels down to Agricultural only.
+        state.parcel_search = "Agricultural".to_owned();
+        let filtered = harness.run_two_frames(|ui| {
+            show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &[],
+                    layers: &[],
+                    aois: &[],
+                    vector_summaries: std::slice::from_ref(&summary),
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: Some(&table),
+                    running: false,
+                    progress: None,
+                    result: None,
+                    result_vector_id: None,
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            )
+        });
+        assert!(!output_contains_text(
+            &filtered.output.shapes,
+            "P-201 (Residential)"
+        ));
+        assert!(output_contains_text(
+            &filtered.output.shapes,
+            "P-202 (Agricultural)"
+        ));
+
+        // Synthetic click on "P-202 (Agricultural)" emits unified FeatureRef(vid, 1).
+        let sel = harness.click_text("P-202 (Agricultural)", |ui| {
+            let (actions, _) = show_context_drawer(
+                ui,
+                ContextDrawerInputs {
+                    active_domain_pack: &pack,
+                    temporal_mode: SceneTemporalMode::SinglePass,
+                    offline_mode: false,
+                    layer_summaries: &[],
+                    layers: &[],
+                    aois: &[],
+                    vector_summaries: std::slice::from_ref(&summary),
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    parcel_table: Some(&table),
+                    running: false,
+                    progress: None,
+                    result: None,
+                    result_vector_id: None,
+                    last_error: None,
+                    picked_point: None,
+                    selected_feature: None,
+                    selected_polygon: None,
+                    hovered_polygon: None,
+                },
+                &mut state,
+            );
+            actions.into_iter().find_map(|a| match a {
+                ContextDrawerAction::SelectFeature(f) => f,
+                _ => None,
+            })
+        });
+        assert_eq!(
+            sel,
+            Some(FeatureRef {
+                layer_id: vid,
+                row_index: 1
+            })
+        );
+    }
+}
+
+#[test]
+fn explore_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
+    let pack = find_domain_pack("explore").expect("explore pack");
+    let layers = vec![LayerListEntry {
+        id: LayerId::from_raw_for_test(3),
+        name: "DEM.tif".to_owned(),
+        visible: true,
+        supports_slope_metric: true,
+        is_terrain_drape: false,
+    }];
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut state = ContextDrawerState {
+        open: true,
+        ..Default::default()
+    };
+    state.analytics.mode = AnalyticsMode::PixelSeries;
+    state.analytics.metric = AnalyticsMetric::Default;
+
+    let settled = harness.run_two_frames(|ui| {
+        show_context_drawer(
+            ui,
+            ContextDrawerInputs {
+                active_domain_pack: &pack,
+                temporal_mode: SceneTemporalMode::SinglePass,
+                offline_mode: false,
+                layer_summaries: &[],
+                layers: &layers,
+                aois: &[],
+                vector_summaries: &[],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                parcel_table: None,
+                running: false,
+                progress: None,
+                result: None,
+                result_vector_id: None,
+                last_error: None,
+                picked_point: None,
+                selected_feature: None,
+                selected_polygon: None,
+                hovered_polygon: None,
+            },
+            &mut state,
+        )
+    });
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Inspect Point"
+    ));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Plot 1D Time-Series"
+    ));
+}

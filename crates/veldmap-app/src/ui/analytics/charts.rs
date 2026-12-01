@@ -25,16 +25,16 @@ const CHART_BORDER: egui::Color32 = egui::Color32::from_gray(72);
 const CHART_AXIS_TEXT: egui::Color32 = egui::Color32::from_gray(175);
 
 #[derive(Default)]
-pub(super) struct ChartInteraction {
-    pub(super) hovered_polygon: Option<usize>,
-    pub(super) clicked_polygon: Option<usize>,
+pub(in crate::ui) struct ChartInteraction {
+    pub(in crate::ui) hovered_polygon: Option<usize>,
+    pub(in crate::ui) clicked_polygon: Option<usize>,
 }
 
-pub(super) fn series_color(idx: usize) -> egui::Color32 {
+pub(in crate::ui) fn series_color(idx: usize) -> egui::Color32 {
     SERIES_COLORS[idx % SERIES_COLORS.len()]
 }
 
-pub(super) fn fmt_opt_4(v: Option<f64>) -> String {
+pub(in crate::ui) fn fmt_opt_4(v: Option<f64>) -> String {
     v.map_or_else(|| "—".to_owned(), |x| format!("{x:.4}"))
 }
 
@@ -199,7 +199,7 @@ fn y_pos_for_value(val: f64, y_min: f64, y_max: f64, plot_rect: egui::Rect) -> f
 }
 
 /// Render a 1D pixel time-series chart with interactive crosshair tooltip.
-pub(super) fn paint_pixel_time_series_chart(
+pub(in crate::ui) fn paint_pixel_time_series_chart(
     ui: &mut egui::Ui,
     res: &PixelSeriesResult,
     width: f32,
@@ -325,7 +325,7 @@ pub(super) fn paint_pixel_time_series_chart(
 /// Render a multi-polygon temporal mean chart (when `epochs.len() > 1`) or
 /// single-epoch horizontal box-and-whisker chart (when `epochs.len() <= 1`),
 /// returning hovered/clicked polygon indices for linked chart↔globe highlight.
-pub(super) fn paint_zonal_chart(
+pub(in crate::ui) fn paint_zonal_chart(
     ui: &mut egui::Ui,
     res: &ZonalSeriesResult,
     selected_polygon: Option<usize>,

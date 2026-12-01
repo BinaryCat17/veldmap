@@ -8,11 +8,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use veldmap_core::clock::UtcDate;
 use veldmap_core::expr::DiffSign;
 use veldmap_core::geo::{Frame, FrameExportGeoref};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
-use veldmap_net::{NetContext, StacItemFlightCache};
+use veldmap_net::{CatalogProvider, NetContext, StacItemFlightCache};
 use veldmap_raster::DecodeContext;
 
 use super::super::LayerId;
@@ -78,6 +79,34 @@ pub(crate) struct CatalogMosaicEvalTarget {
     pub(crate) formula_label: String,
 }
 
+/// Maximum acquisition dates evaluated in one bounded seasonal
+/// [`CatalogMosaicSeriesPlan`] analytics scan.
+pub(crate) const MAX_CATALOG_SERIES_EPOCHS: usize = 12;
+
+/// Maximum distinct 100 km MGRS tiles discovered in one bounded
+/// [`CatalogMosaicSeriesPlan`] analytics scan.
+pub(crate) const MAX_CATALOG_SERIES_MGRS_TILES: usize = 4;
+
+/// Default trailing seasonal lookback window (days) ending at the active
+/// `SceneClock` date for live `CatalogTemporalMosaic` time-series scans.
+pub(crate) const DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS: i64 = 120;
+
+/// Analytics-only bounded seasonal series plan for live
+/// [`CatalogTemporalMosaic`] layers, keeping [`CatalogMosaicEvalTarget`] lean
+/// for single-state GPU-parity evaluation and Float32 GeoTIFF export.
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogMosaicSeriesPlan {
+    pub(crate) recipe_id: String,
+    pub(crate) formula_label: String,
+    pub(crate) band_math_style: BandMathStyleSpec,
+    pub(crate) max_cloud_cover: f32,
+    pub(crate) anchor_date: UtcDate,
+    pub(crate) reference_date: Option<UtcDate>,
+    pub(crate) lookback_days: i64,
+    pub(crate) max_epochs: usize,
+    pub(crate) max_mgrs_tiles: usize,
+}
+
 /// Target evaluation topology snapshotted from [`super::super::OverlayManager`]
 /// for analytics.
 #[derive(Clone)]
@@ -91,13 +120,16 @@ pub(crate) enum AnalyticsTargetKind {
         single_nodata_override: NodataOverride,
     },
     DemMosaic(DemMosaicTarget),
-    CatalogMosaic(CatalogMosaicEvalTarget),
+    CatalogMosaic {
+        eval: CatalogMosaicEvalTarget,
+        series: Box<CatalogMosaicSeriesPlan>,
+    },
 }
 
 /// Shared off-UI-thread runtime context handed to analytical scan and Float32
 /// GeoTIFF export workers so both share `SharedChunkCache`, `MemoryBudget`,
-/// `NetContext`, and workspace `StacItemFlightCache` without borrowing
-/// `LayerStack`.
+/// `NetContext`, `CatalogProvider`, and workspace `StacItemFlightCache` without
+/// borrowing `LayerStack`.
 #[derive(Clone)]
 pub(crate) struct EvalRuntimeCtx {
     pub(super) workspace_epoch: u64,
@@ -116,6 +148,12 @@ impl EvalRuntimeCtx {
     /// epoch streaming.
     pub(crate) fn net(&self) -> Option<Arc<NetContext>> {
         self.runtime.net()
+    }
+
+    /// Optional shared [`CatalogProvider`] for bounded seasonal multi-epoch
+    /// discovery in live `CatalogTemporalMosaic` analytics.
+    pub(crate) fn catalog_provider(&self) -> Option<Arc<dyn CatalogProvider>> {
+        self.runtime.catalog_provider()
     }
 }
 
@@ -296,6 +334,7 @@ pub(in crate::layers) fn snapshot_dem_mosaic_target(dm: &DemMosaicLayerData) -> 
 
 fn snapshot_catalog_mosaic_target(
     cm: &CatalogTemporalMosaic,
+    allow_empty_scenes: bool,
 ) -> Result<CatalogMosaicEvalTarget, String> {
     let style = cm.band_math_style();
     if !cm.lens().is_analytical() || !style.is_scalar() {
@@ -327,7 +366,7 @@ fn snapshot_catalog_mosaic_target(
     };
 
     let scenes_b = collect_scenes(Box::new(cm.ready_epoch_b_iter()))?;
-    if scenes_b.is_empty() {
+    if !allow_empty_scenes && scenes_b.is_empty() {
         return Err(
             "No open catalog mosaic scenes cover this area yet; zoom in to <= 150 m/px and wait for analytical scenes to load."
                 .to_owned(),
@@ -341,7 +380,7 @@ fn snapshot_catalog_mosaic_target(
     } else {
         Vec::new()
     };
-    if is_scalar_diff && scenes_a.is_empty() {
+    if !allow_empty_scenes && is_scalar_diff && scenes_a.is_empty() {
         return Err(
             "Reference Epoch A scenes are still loading; wait for both epochs to finish loading before exporting diff."
                 .to_owned(),
@@ -350,7 +389,7 @@ fn snapshot_catalog_mosaic_target(
 
     let (date_a_opt, date_b_utc) = cm.target_dates();
     let epoch_b_label = date_b_utc.format_iso();
-    let epoch_a_label = date_a_opt.map(veldmap_core::clock::UtcDate::format_iso);
+    let epoch_a_label = date_a_opt.map(UtcDate::format_iso);
     Ok(CatalogMosaicEvalTarget {
         scenes_b,
         scenes_a,
@@ -362,10 +401,30 @@ fn snapshot_catalog_mosaic_target(
     })
 }
 
+fn snapshot_catalog_mosaic_for_analytics(
+    cm: &CatalogTemporalMosaic,
+) -> Result<AnalyticsTargetKind, String> {
+    let eval = snapshot_catalog_mosaic_target(cm, true)?;
+    let (reference_date, anchor_date) = cm.target_dates();
+    let style = cm.band_math_style();
+    let series = Box::new(CatalogMosaicSeriesPlan {
+        recipe_id: cm.lens().physical_recipe_id().to_owned(),
+        formula_label: style.recipe_label().to_owned(),
+        band_math_style: style.to_spec(),
+        max_cloud_cover: cm.max_cloud_cover(),
+        anchor_date,
+        reference_date,
+        lookback_days: DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS,
+        max_epochs: MAX_CATALOG_SERIES_EPOCHS,
+        max_mgrs_tiles: MAX_CATALOG_SERIES_MGRS_TILES,
+    });
+    Ok(AnalyticsTargetKind::CatalogMosaic { eval, series })
+}
+
 struct LayerTargetMappers<K> {
     single: fn(ScalarEvalSpec) -> K,
     dem: fn(DemMosaicTarget) -> K,
-    catalog: fn(CatalogMosaicEvalTarget) -> K,
+    catalog: fn(&CatalogTemporalMosaic) -> Result<K, String>,
     timeline: fn(&TimelineLayerData) -> Result<K, String>,
 }
 
@@ -393,9 +452,7 @@ fn snapshot_layer_target<K>(
         LayerKind::Timeline(tl) => (mappers.timeline)(tl)?,
         LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
             DynamicSceneMosaic::StaticGrid(dm) => (mappers.dem)(snapshot_dem_mosaic_target(dm)),
-            DynamicSceneMosaic::CatalogTemporal(cm) => {
-                (mappers.catalog)(snapshot_catalog_mosaic_target(cm)?)
-            }
+            DynamicSceneMosaic::CatalogTemporal(cm) => (mappers.catalog)(cm)?,
         },
     };
     Ok(EvalLayerTarget {
@@ -426,7 +483,9 @@ pub(in crate::layers) fn snapshot_layer_for_geotiff_export(
         LayerTargetMappers {
             single: |s| GeoTiffExportKind::Single(Box::new(s)),
             dem: GeoTiffExportKind::DemMosaic,
-            catalog: GeoTiffExportKind::CatalogMosaic,
+            catalog: |cm| {
+                snapshot_catalog_mosaic_target(cm, false).map(GeoTiffExportKind::CatalogMosaic)
+            },
             timeline: snapshot_timeline_for_geotiff_export,
         },
     )
@@ -509,7 +568,7 @@ pub(in crate::layers) fn snapshot_layer_for_analytics(
         LayerTargetMappers {
             single: AnalyticsTargetKind::Static,
             dem: AnalyticsTargetKind::DemMosaic,
-            catalog: AnalyticsTargetKind::CatalogMosaic,
+            catalog: snapshot_catalog_mosaic_for_analytics,
             timeline: snapshot_timeline_for_analytics,
         },
     )

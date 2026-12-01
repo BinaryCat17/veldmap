@@ -479,3 +479,70 @@ fn visible_timeline_takes_precedence_over_hidden_catalog_mosaic_and_zero_day_tra
         d1
     );
 }
+
+#[test]
+fn timeline_ribbon_compact_mode_renders_smaller_and_finite_at_both_viewports() {
+    let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+    let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+    let lid = LayerId::from_raw_for_test(9);
+    let clock = SceneClock::from_utc_date(d2);
+    let summaries = vec![sample_catalog_layer(
+        lid,
+        CatalogMosaicLens::analytical("ndvi"),
+        false,
+        DiffSign::PostMinusPre,
+        false,
+        CatalogMosaicCompareMode::default(),
+    )];
+    let ctx_proj = project_timeline_ribbon_context(&summaries);
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let mut h_full = HeadlessUiHarness::new(viewport);
+        let mut s_full = TimelineRibbonState {
+            compact: false,
+            ..TimelineRibbonState::default()
+        };
+        let full = h_full.run_two_frames(|ui| {
+            show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut s_full,
+            )
+            .1
+        });
+
+        let mut h_compact = HeadlessUiHarness::new(viewport);
+        let mut s_compact = TimelineRibbonState {
+            compact: true,
+            ..TimelineRibbonState::default()
+        };
+        let compact = h_compact.run_two_frames(|ui| {
+            show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut s_compact,
+            )
+            .1
+        });
+
+        let r_full = full.value;
+        let r_compact = compact.value;
+        assert_finite_panel_rect(r_full, viewport);
+        assert_finite_panel_rect(r_compact, viewport);
+        assert!(
+            r_compact.height() <= r_full.height(),
+            "compact ribbon ({}) should not exceed full ribbon ({}) at {viewport:?}",
+            r_compact.height(),
+            r_full.height()
+        );
+    }
+}

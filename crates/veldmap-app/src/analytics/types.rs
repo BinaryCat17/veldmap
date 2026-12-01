@@ -181,10 +181,19 @@ pub(crate) struct PolygonZonalStats {
 /// Metadata & geometry for one resolved polygon feature inside an AOI layer.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AoiPolygonInfo {
+    /// Dense 0-based index into [`ZonalSeriesResult::polygons`].
     pub(crate) polygon_index: usize,
+    /// Original 0-based row index inside the source `FeatureTable` so
+    /// per-feature choropleth overrides and `FeatureRef` selections stay
+    /// row-aligned on mixed-geometry or null-row `.gpkg`/`.shp` layers.
+    pub(crate) feature_row_index: usize,
     pub(crate) id: String,
     pub(crate) name: String,
+    /// Exact WGS84 Karney geodesic area in square metres.
     pub(crate) area_m2: f64,
+    /// Optional source-CRS planar shoelace area in square metres (when the
+    /// vector layer has a projected CRS with linear units).
+    pub(crate) planar_area_m2: Option<f64>,
     pub(crate) geometry: GeoJsonGeometry,
 }
 

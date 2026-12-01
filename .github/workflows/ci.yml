@@ -211,7 +211,7 @@ jobs:
 
           layers_forbidden = re.compile(
               r"\b(egui|eframe|rfd)\b|"
-              r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|analytics|measure|format)\b"
+              r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|analytics|measure|format|omnibar)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/layers").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
@@ -220,7 +220,7 @@ jobs:
 
           render_forbidden = re.compile(
               r"\b(egui|eframe|rfd|veldmap_net|veldmap_raster|veldmap_storage)\b|"
-              r"\bcrate::(layers|stac|basemap|vectors|app|ui|storage|scene|worker|measure|export|analytics|format)\b"
+              r"\bcrate::(layers|stac|basemap|vectors|app|ui|storage|scene|worker|measure|export|analytics|format|omnibar)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/render").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
@@ -230,7 +230,7 @@ jobs:
           analytics_forbidden = re.compile(
               r"\b(egui|eframe|wgpu|egui_wgpu|rfd|veldmap_storage|VeldmapApp|SceneState|"
               r"GlobeRenderer|StacSession|TileStreamManager|VectorManager|AppStorage)\b|"
-              r"\bcrate::(app|ui|scene|stac|storage|basemap|export|measure)\b"
+              r"\bcrate::(app|ui|scene|stac|storage|basemap|export|measure|omnibar)\b"
           )
           analytics_prod_only_forbidden = re.compile(
               r"\b(OverlayManager|PendingUploads)\b|\bcrate::gpu_tiles\b"
@@ -238,7 +238,7 @@ jobs:
           analytics_types_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
               r"OverlayManager|VectorManager|SceneState|SingleThreadWorker|DrawVectorLayer)\b|"
-              r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|export|measure)\b|"
+              r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|export|measure|omnibar)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/analytics").rglob("*.rs")):
@@ -255,7 +255,7 @@ jobs:
           export_forbidden = re.compile(
               r"\b(egui|eframe|wgpu|egui_wgpu|rfd|VeldmapApp|SceneState|"
               r"GlobeRenderer|StacSession|TileStreamManager|VectorManager|AppStorage)\b|"
-              r"\bcrate::(app|ui|scene|stac|storage|basemap|analytics|measure)\b"
+              r"\bcrate::(app|ui|scene|stac|storage|basemap|analytics|measure|omnibar)\b"
           )
           export_prod_only_forbidden = re.compile(
               r"\b(OverlayManager|PendingUploads)\b|\bcrate::gpu_tiles\b"
@@ -263,7 +263,7 @@ jobs:
           export_types_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
               r"OverlayManager|VectorManager|SceneState|SingleThreadWorker)\b|"
-              r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|analytics|measure)\b|"
+              r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|analytics|measure|omnibar)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/export").rglob("*.rs")):

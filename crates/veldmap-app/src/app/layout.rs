@@ -9,7 +9,7 @@ use eframe::egui_wgpu;
 
 use crate::format;
 use crate::ui;
-use crate::ui::analytics::{AnalyticsPanelInputs, show_analytics_panel};
+use crate::ui::context_drawer::{ContextDrawerInputs, ContextDrawerTab, show_context_drawer};
 use crate::ui::crs_picker::show_crs_picker_window;
 use crate::ui::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
 use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
@@ -83,7 +83,7 @@ impl VeldmapApp {
                 sidebar_open: self.panels.sidebar_open,
                 measure_active: self.scene.measure().is_active(),
                 swipe_active: self.swipe.is_active(),
-                analytics_open: self.panels.analytics.open,
+                analytics_open: self.panels.context_drawer.open,
                 recent_files: &self.storage.session().recent_files,
                 bookmarks: &self.storage.session().bookmarks,
                 omnibar: OmnibarInputs {
@@ -248,12 +248,17 @@ impl VeldmapApp {
                         self.copy_coord_to_clipboard(ctx, label, text);
                     }
                     InspectPopoverAction::PlotTimeSeries { layer_id, point } => {
-                        self.panels.analytics.open = true;
-                        self.panels.analytics.mode = crate::analytics::AnalyticsMode::PixelSeries;
-                        self.panels.analytics.selected_layer = Some(layer_id);
+                        self.panels.context_drawer.open = true;
+                        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
+                        self.panels.context_drawer.analytics.mode =
+                            crate::analytics::AnalyticsMode::PixelSeries;
+                        self.panels.context_drawer.analytics.selected_layer = Some(layer_id);
                         let layers = self.scene.overlays().layer_list_entries();
-                        self.panels.analytics.reconcile_layers(&layers);
-                        let metric = self.panels.analytics.metric;
+                        self.panels
+                            .context_drawer
+                            .analytics
+                            .reconcile_layers(&layers);
+                        let metric = self.panels.context_drawer.analytics.metric;
                         if let Err(err) = self.scene.start_pixel_analytics(layer_id, point, metric)
                         {
                             self.set_status_notice(err);
@@ -350,37 +355,89 @@ impl VeldmapApp {
         self.apply_timeline_ribbon_actions(actions)
     }
 
-    pub(super) fn show_analytics_if_open(
+    pub(super) fn show_context_drawer_if_open(
         &mut self,
         ui: &mut egui::Ui,
         frame: &eframe::Frame,
     ) -> bool {
-        if !self.panels.analytics.open {
+        if !self.panels.context_drawer.open {
             return false;
         }
+        let active_domain_pack = self.active_domain_pack();
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let layers = self.scene.overlays().layer_list_entries();
         let aois = self.scene.vectors().polygon_aoi_options();
+        let vector_summaries = self.scene.vectors().summaries();
+        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
+        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
+
+        self.panels
+            .context_drawer
+            .reconcile(&layers, &aois, &vector_summaries);
+
+        let parcel_table = if self.panels.context_drawer.tab == ContextDrawerTab::ParcelTable
+            && let Some(vec_id) = self.panels.context_drawer.cadastral_vector_id
+        {
+            let content_rev = self.scene.vectors().content_rev();
+            let cached = self
+                .parcel_table_cache
+                .as_ref()
+                .filter(|(id, rev, _)| *id == vec_id && *rev == content_rev)
+                .map(|(_, _, snap)| std::sync::Arc::clone(snap));
+            if let Some(snap) = cached {
+                Some(snap)
+            } else if let Some(fresh) = self.scene.vectors().parcel_table_snapshot(vec_id) {
+                let arc = std::sync::Arc::new(fresh);
+                self.parcel_table_cache = Some((vec_id, content_rev, std::sync::Arc::clone(&arc)));
+                Some(arc)
+            } else {
+                self.parcel_table_cache = None;
+                None
+            }
+        } else {
+            None
+        };
+
         let picked_point = self
             .scene
             .analytics()
             .picked_point()
             .map(|p| (p.lat, p.lon));
-        let actions = show_analytics_panel(
+        let selected_feature = self.scene.selected_feature();
+        let selected_polygon =
+            selected_feature.and_then(|f| self.scene.analytics().polygon_for_feature(f));
+        let prev_tab = self.panels.context_drawer.tab;
+
+        let (actions, _rect) = show_context_drawer(
             ui,
-            AnalyticsPanelInputs {
+            ContextDrawerInputs {
+                active_domain_pack: &active_domain_pack,
+                temporal_mode: self.scene.scene_clock().mode(),
+                offline_mode: self.scene.is_offline(),
+                layer_summaries: &layer_summaries,
                 layers: &layers,
                 aois: &aois,
+                vector_summaries: &vector_summaries,
+                xyz_overlays: &xyz_overlays,
+                xyz_profile_names: &xyz_profile_names,
+                parcel_table: parcel_table.as_deref(),
                 running: self.scene.analytics().is_running(),
                 progress: self.scene.analytics().progress(),
                 result: self.scene.analytics().result(),
+                result_vector_id: self.scene.analytics().result_vector_id(),
                 last_error: self.scene.analytics().last_error(),
                 picked_point,
-                selected_polygon: self.scene.analytics().selected_polygon_idx(),
+                selected_feature,
+                selected_polygon,
                 hovered_polygon: self.scene.analytics().hovered_polygon_idx(),
             },
-            &mut self.panels.analytics,
+            &mut self.panels.context_drawer,
         );
-        self.apply_analytics_actions(actions, frame)
+        let mut needs_repaint = self.apply_context_drawer_actions(actions, frame);
+        if self.panels.context_drawer.tab != prev_tab {
+            needs_repaint |= self.sync_analytics_choropleth();
+        }
+        needs_repaint
     }
 
     fn handle_viewport_collapsed(&mut self, frame: &eframe::Frame) -> bool {

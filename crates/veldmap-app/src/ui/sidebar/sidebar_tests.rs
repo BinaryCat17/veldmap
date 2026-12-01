@@ -266,6 +266,8 @@ fn sample_vector_layer() -> VectorLayerSummary {
         point_count: 0,
         footprint: None,
         source_crs_label: Some("EPSG:4326".to_owned()),
+        datum_warning: None,
+        is_web_mercator: false,
         columns: Vec::new(),
         style: VectorStyle::default(),
         truncated: veldmap_core::geo::VectorMeshTruncation::default(),

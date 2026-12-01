@@ -1,11 +1,12 @@
-//! Presentation-only collapsible bottom Analytics drawer for 1D pixel
+//! Presentation-only reusable vertical-stack Analytics views (1D pixel
 //! time-series, multi-polygon AOI zonal statistics, linked chart↔globe
-//! highlighting, live progress/cancel UX, and RFC 4180 CSV export.
+//! hover/selection, live progress/cancel UX, and RFC 4180 CSV export) hosted
+//! inside the collapsible Right Context Drawer (`ui/context_drawer/`).
 //!
 //! Strictly honors the `ui/` isolation boundary (zero `veldmap-net`,
 //! `veldmap-raster`, `veldmap-storage`, `SceneState`, or worker imports).
 
-mod charts;
+pub(in crate::ui) mod charts;
 
 use eframe::egui;
 
@@ -18,10 +19,10 @@ use crate::vectors::{PolygonAoiOption, VectorLayerId};
 
 use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
-/// Transient presentation state for the bottom Analytics panel.
+/// Transient presentation state for Analytics controls inside the Right Context
+/// Drawer.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AnalyticsPanelState {
-    pub(crate) open: bool,
     pub(crate) mode: AnalyticsMode,
     pub(crate) selected_layer: Option<LayerId>,
     pub(crate) selected_vector_id: Option<VectorLayerId>,
@@ -61,23 +62,10 @@ impl AnalyticsPanelState {
     }
 }
 
-/// Read-only snapshot passed into [`show_analytics_panel`].
-pub(crate) struct AnalyticsPanelInputs<'a> {
-    pub(crate) layers: &'a [LayerListEntry],
-    pub(crate) aois: &'a [PolygonAoiOption],
-    pub(crate) running: bool,
-    pub(crate) progress: Option<&'a AnalyticsProgress>,
-    pub(crate) result: Option<&'a AnalyticsResult>,
-    pub(crate) last_error: Option<&'a str>,
-    pub(crate) picked_point: Option<(f64, f64)>,
-    pub(crate) selected_polygon: Option<usize>,
-    pub(crate) hovered_polygon: Option<usize>,
-}
-
-/// Typed user actions emitted by the Analytics panel and applied by `VeldmapApp`.
-#[derive(Clone, Debug)]
+/// Typed user actions emitted by Analytics controls inside the Right Context
+/// Drawer and applied by `VeldmapApp`.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AnalyticsUiAction {
-    Close,
     ModeChanged,
     RunZonal {
         layer_id: LayerId,
@@ -96,122 +84,92 @@ pub(crate) enum AnalyticsUiAction {
     SelectPolygon(Option<usize>),
 }
 
-/// Render the collapsible bottom Analytics drawer when `state.open == true`.
-pub(crate) fn show_analytics_panel(
+/// Compact vertical control strip for selecting layer, AOI, metric, weighting,
+/// and running/cancelling an analytical scan inside a `320–400 pt` Right
+/// Context Drawer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compact vertical control strip bundles read-only layer/AOI slices, run state, and action sink"
+)]
+pub(in crate::ui) fn show_analytics_controls(
     ui: &mut egui::Ui,
-    inputs: AnalyticsPanelInputs<'_>,
-    state: &mut AnalyticsPanelState,
-) -> Vec<AnalyticsUiAction> {
-    if !state.open {
-        return Vec::new();
-    }
-    state.reconcile(inputs.layers, inputs.aois);
-
-    let mut actions = Vec::new();
-    egui::Panel::bottom("analytics_panel")
-        .resizable(true)
-        .default_size(240.0)
-        .size_range(160.0..=440.0)
-        .show(ui, |ui| {
-            show_header_controls(ui, &inputs, state, &mut actions);
-            ui.separator();
-
-            if inputs.running {
-                if let Some(prog) = inputs.progress {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::ProgressBar::new(prog.fraction())
-                                .desired_width(180.0)
-                                .show_percentage(),
-                        );
-                        ui.small(format!(
-                            "Epoch {}/{} · {} (chunks {}/{})",
-                            (prog.completed_epochs + 1).min(prog.total_epochs.max(1)),
-                            prog.total_epochs.max(1),
-                            prog.current_label,
-                            prog.completed_chunks,
-                            prog.total_chunks
-                        ));
-                    });
-                } else {
-                    ui.weak("Running analytical scan…");
-                }
-            }
-
-            if let Some(err) = inputs.last_error {
-                ui.colored_label(ERROR_TEXT_COLOR, err);
-            }
-
-            let Some(result) = inputs.result else {
-                show_empty_hint(
-                    ui,
-                    state.mode,
-                    inputs.picked_point,
-                    !inputs.layers.is_empty(),
-                    !inputs.aois.is_empty(),
-                );
-                return;
-            };
-
-            show_result_body(
-                ui,
-                result,
-                inputs.selected_polygon,
-                inputs.hovered_polygon,
-                &mut actions,
-            );
-        });
-
-    actions
-}
-
-fn show_header_controls(
-    ui: &mut egui::Ui,
-    inputs: &AnalyticsPanelInputs<'_>,
+    layers: &[LayerListEntry],
+    aois: &[PolygonAoiOption],
+    running: bool,
+    picked_point: Option<(f64, f64)>,
+    has_result: bool,
+    show_mode_tabs: bool,
     state: &mut AnalyticsPanelState,
     actions: &mut Vec<AnalyticsUiAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("Analytics");
-        ui.separator();
+    if show_mode_tabs {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(state.mode == AnalyticsMode::ZonalAoi, "AOI Zonal")
+                .on_hover_text("Multi-polygon zonal statistics & seasonal curves")
+                .clicked()
+                && state.mode != AnalyticsMode::ZonalAoi
+            {
+                state.mode = AnalyticsMode::ZonalAoi;
+                actions.push(AnalyticsUiAction::ModeChanged);
+            }
+            if ui
+                .selectable_label(state.mode == AnalyticsMode::PixelSeries, "1D Pixel")
+                .on_hover_text(
+                    "Click the globe to open Inspect Point, then click Plot 1D Time-Series",
+                )
+                .clicked()
+                && state.mode != AnalyticsMode::PixelSeries
+            {
+                state.mode = AnalyticsMode::PixelSeries;
+                actions.push(AnalyticsUiAction::ModeChanged);
+            }
+        });
+    }
 
-        if ui
-            .selectable_label(state.mode == AnalyticsMode::PixelSeries, "1D Pixel")
-            .on_hover_text("Click on the globe to inspect a 1D pixel time-series")
-            .clicked()
-            && state.mode != AnalyticsMode::PixelSeries
-        {
-            state.mode = AnalyticsMode::PixelSeries;
-            actions.push(AnalyticsUiAction::ModeChanged);
-        }
-        if ui
-            .selectable_label(state.mode == AnalyticsMode::ZonalAoi, "AOI Zonal Stats")
-            .on_hover_text("Compute multi-polygon zonal statistics & temporal series")
-            .clicked()
-            && state.mode != AnalyticsMode::ZonalAoi
-        {
-            state.mode = AnalyticsMode::ZonalAoi;
-            actions.push(AnalyticsUiAction::ModeChanged);
-        }
+    let selected_layer_entry = state
+        .selected_layer
+        .and_then(|id| layers.iter().find(|l| l.id == id));
+    let selected_layer_name = selected_layer_entry.map_or("No raster layer", |l| l.name.as_str());
+    let supports_slope = selected_layer_entry.is_some_and(|l| l.supports_slope_metric);
 
-        ui.separator();
-        let selected_layer_entry = state
-            .selected_layer
-            .and_then(|id| inputs.layers.iter().find(|l| l.id == id));
-        let selected_layer_name =
-            selected_layer_entry.map_or("No raster layer", |l| l.name.as_str());
-        let supports_slope = selected_layer_entry.is_some_and(|l| l.supports_slope_metric);
-        egui::ComboBox::from_id_salt("analytics_layer_combo")
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Layer:").small());
+        egui::ComboBox::from_id_salt("drawer_analytics_layer_combo")
             .selected_text(selected_layer_name)
-            .width(170.0)
+            .width((ui.available_width() - 8.0).clamp(120.0, 260.0))
             .show_ui(ui, |ui| {
-                for l in inputs.layers.iter().rev() {
+                for l in layers.iter().rev() {
                     ui.selectable_value(&mut state.selected_layer, Some(l.id), &l.name);
                 }
             });
+    });
 
+    if state.mode == AnalyticsMode::ZonalAoi {
+        let selected_aoi_label = state
+            .selected_vector_id
+            .and_then(|id| aois.iter().find(|a| a.id == id))
+            .map_or_else(
+                || "No polygon AOI".to_owned(),
+                |a| format!("{} ({})", a.name, a.polygon_count),
+            );
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("AOI:").small());
+            egui::ComboBox::from_id_salt("drawer_analytics_aoi_combo")
+                .selected_text(selected_aoi_label)
+                .width((ui.available_width() - 8.0).clamp(120.0, 260.0))
+                .show_ui(ui, |ui| {
+                    for aoi in aois {
+                        let lbl = format!("{} ({} poly)", aoi.name, aoi.polygon_count);
+                        ui.selectable_value(&mut state.selected_vector_id, Some(aoi.id), lbl);
+                    }
+                });
+        });
+    }
+
+    ui.horizontal_wrapped(|ui| {
         if supports_slope {
-            egui::ComboBox::from_id_salt("analytics_metric_combo")
+            egui::ComboBox::from_id_salt("drawer_analytics_metric_combo")
                 .selected_text(state.metric.label())
                 .width(120.0)
                 .show_ui(ui, |ui| {
@@ -219,44 +177,16 @@ fn show_header_controls(
                         &mut state.metric,
                         AnalyticsMetric::Default,
                         AnalyticsMetric::Default.label(),
-                    )
-                    .on_hover_text("Native band / elevation values");
+                    );
                     ui.selectable_value(
                         &mut state.metric,
                         AnalyticsMetric::SlopeDeg,
                         AnalyticsMetric::SlopeDeg.label(),
-                    )
-                    .on_hover_text("Horn 3×3 terrain slope in degrees (normalised to metres)");
+                    );
                 });
         }
-
         if state.mode == AnalyticsMode::ZonalAoi {
-            let selected_aoi_label = state
-                .selected_vector_id
-                .and_then(|id| inputs.aois.iter().find(|a| a.id == id))
-                .map_or_else(
-                    || "No polygon AOI".to_owned(),
-                    |a| format!("{} ({})", a.name, a.polygon_count),
-                );
-            egui::ComboBox::from_id_salt("analytics_aoi_combo")
-                .selected_text(selected_aoi_label)
-                .width(160.0)
-                .show_ui(ui, |ui| {
-                    for aoi in inputs.aois {
-                        let lbl = format!("{} ({} poly)", aoi.name, aoi.polygon_count);
-                        ui.selectable_value(&mut state.selected_vector_id, Some(aoi.id), lbl);
-                    }
-                });
-
-            if ui
-                .button("Draw Polygon AOI")
-                .on_hover_text("Draw a polygon on the globe using the Measure Area tool")
-                .clicked()
-            {
-                actions.push(AnalyticsUiAction::DrawPolygonAoi);
-            }
-
-            egui::ComboBox::from_id_salt("analytics_weight_combo")
+            egui::ComboBox::from_id_salt("drawer_analytics_weight_combo")
                 .selected_text(state.weighting.label())
                 .width(96.0)
                 .show_ui(ui, |ui| {
@@ -273,9 +203,18 @@ fn show_header_controls(
                     )
                     .on_hover_text("Latitude cosine area weights (geographic EPSG:4326 rasters)");
                 });
+            if ui
+                .small_button("Draw AOI")
+                .on_hover_text("Draw a polygon on the globe using the Measure Area tool")
+                .clicked()
+            {
+                actions.push(AnalyticsUiAction::DrawPolygonAoi);
+            }
         }
+    });
 
-        if inputs.running {
+    ui.horizontal_wrapped(|ui| {
+        if running {
             if ui.button("Cancel").clicked() {
                 actions.push(AnalyticsUiAction::Cancel);
             }
@@ -299,10 +238,10 @@ fn show_header_controls(
                     }
                 }
                 AnalyticsMode::PixelSeries => {
-                    let can_rerun = state.selected_layer.is_some() && inputs.picked_point.is_some();
+                    let can_rerun = state.selected_layer.is_some() && picked_point.is_some();
                     if ui
                         .add_enabled(can_rerun, egui::Button::new("Re-run Pixel"))
-                        .on_hover_text("Click anywhere on the globe to sample a new pixel")
+                        .on_hover_text("Re-run 1D pixel time-series at the currently picked point")
                         .clicked()
                         && let Some(layer_id) = state.selected_layer
                     {
@@ -316,123 +255,175 @@ fn show_header_controls(
         }
 
         if ui
-            .add_enabled(inputs.result.is_some(), egui::Button::new("Export CSV…"))
+            .add_enabled(has_result, egui::Button::new("Export CSV…"))
             .on_hover_text("Export current time-series or zonal statistics as RFC 4180 CSV")
             .clicked()
         {
             actions.push(AnalyticsUiAction::ExportCsv);
         }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("×")
-                .on_hover_text("Close Analytics panel")
-                .clicked()
-            {
-                actions.push(AnalyticsUiAction::Close);
-            }
-        });
     });
 }
 
-fn show_empty_hint(
+/// Render live off-thread progress bar and error banner inside the Right
+/// Context Drawer.
+pub(in crate::ui) fn show_analytics_progress_and_error(
+    ui: &mut egui::Ui,
+    running: bool,
+    progress: Option<&AnalyticsProgress>,
+    last_error: Option<&str>,
+) {
+    if running {
+        if let Some(prog) = progress {
+            ui.add(
+                egui::ProgressBar::new(prog.fraction())
+                    .desired_width(ui.available_width().max(160.0))
+                    .show_percentage(),
+            );
+            ui.weak(
+                egui::RichText::new(format!(
+                    "Epoch {}/{} · {} (chunks {}/{})",
+                    (prog.completed_epochs + 1).min(prog.total_epochs.max(1)),
+                    prog.total_epochs.max(1),
+                    prog.current_label,
+                    prog.completed_chunks,
+                    prog.total_chunks
+                ))
+                .small(),
+            );
+        } else {
+            ui.weak("Running analytical scan…");
+        }
+    }
+    if let Some(err) = last_error {
+        ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
+    }
+}
+
+/// Updated empty-state hint reflecting `6B-1a-1`'s unified non-hijacking
+/// Click-to-Inspect routing (`Inspect Point` → `"Plot 1D Time-Series"`).
+pub(in crate::ui) fn show_analytics_empty_hint(
     ui: &mut egui::Ui,
     mode: AnalyticsMode,
     picked_point: Option<(f64, f64)>,
     has_layers: bool,
     has_aois: bool,
 ) {
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     if !has_layers {
-        ui.weak("Load a GeoTIFF, Band Math layer, or Timeline to run quantitative analytics.");
+        ui.weak(
+            egui::RichText::new(
+                "Load a GeoTIFF, Band Math recipe, Timeline, or Sentinel-2 Live Mosaic to run quantitative analytics.",
+            )
+            .small(),
+        );
         return;
     }
     match mode {
         AnalyticsMode::PixelSeries => {
             if let Some((lat, lon)) = picked_point {
-                ui.weak(format!(
-                    "Picked {} — click another location on the globe or press Re-run Pixel.",
-                    format::format_lat_lon(lat, lon)
-                ));
+                ui.weak(
+                    egui::RichText::new(format!(
+                        "Picked {} — click Re-run Pixel, or click the globe and choose 'Plot 1D Time-Series' in Inspect Point.",
+                        format::format_lat_lon(lat, lon)
+                    ))
+                    .small(),
+                );
             } else {
                 ui.weak(
-                    "Click anywhere on the 3D globe to extract a zoom-invariant 1D pixel time-series.",
+                    egui::RichText::new(
+                        "Click a location on the globe to open Inspect Point, then click 'Plot 1D Time-Series' on any scalar analytical layer.",
+                    )
+                    .small(),
                 );
             }
         }
         AnalyticsMode::ZonalAoi => {
             if has_aois {
                 ui.weak(
-                    "Select a raster/timeline layer and a polygon AOI layer above, then click Run Zonal Stats.",
+                    egui::RichText::new(
+                        "Select a raster/mosaic layer and a polygon AOI above, then click Run Zonal Stats.",
+                    )
+                    .small(),
                 );
             } else {
                 ui.weak(
-                    "Load a GeoJSON polygon file or click Draw Polygon AOI to run multi-polygon zonal statistics.",
+                    egui::RichText::new(
+                        "Load a .gpkg / .shp / .geojson polygon layer or click Draw AOI to run multi-polygon zonal statistics.",
+                    )
+                    .small(),
                 );
             }
         }
     }
 }
 
-fn show_result_body(
+/// Render an [`AnalyticsResult`] in a **vertical stack** (chart on top,
+/// scrollable table below) sized cleanly for a `320–400 pt` Right Context
+/// Drawer.
+pub(in crate::ui) fn show_analytics_result_vertical(
     ui: &mut egui::Ui,
     result: &AnalyticsResult,
     selected_polygon: Option<usize>,
     hovered_polygon: Option<usize>,
     actions: &mut Vec<AnalyticsUiAction>,
 ) {
-    let avail = ui.available_size();
-    let chart_h = (avail.y - 26.0).clamp(110.0, 380.0);
+    let chart_w = ui.available_width().max(200.0);
+    let chart_h = 170.0;
 
     match result {
         AnalyticsResult::Pixel(px) => {
-            ui.horizontal(|ui| {
-                ui.small(format!(
-                    "{} · {} · {} · {} epochs",
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} · {} epochs",
                     px.layer_name,
                     px.formula_or_band,
-                    format::format_lat_lon(px.lat_deg, px.lon_deg),
                     px.points.len()
-                ));
-            });
-            ui.columns(2, |cols| {
-                let cw = cols[0].available_width().max(120.0);
-                charts::paint_pixel_time_series_chart(&mut cols[0], px, cw, chart_h);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("analytics_pixel_table")
-                    .max_height(chart_h + 12.0)
-                    .show(&mut cols[1], |ui| {
-                        egui::Grid::new("pixel_table_grid")
-                            .striped(true)
-                            .spacing([10.0, 2.0])
-                            .show(ui, |ui| {
-                                ui.strong("Date");
-                                ui.strong("Status");
-                                ui.strong("Value");
-                                ui.strong("QA");
-                                ui.end_row();
-                                for pt in &px.points {
-                                    ui.monospace(&pt.date_label);
-                                    let status_col = status_color(pt.status);
-                                    ui.colored_label(status_col, pt.status.label());
-                                    if let Some(v) = pt.value {
-                                        ui.monospace(format!("{v:.4}"));
-                                    } else {
-                                        ui.weak("—");
-                                    }
-                                    if let Some(lbl) = &pt.qa_label {
-                                        ui.small(lbl);
-                                    } else if let Some(err) = &pt.error {
-                                        ui.colored_label(ERROR_TEXT_COLOR, err);
-                                    } else {
-                                        ui.weak("—");
-                                    }
-                                    ui.end_row();
+                ))
+                .small()
+                .strong(),
+            );
+            ui.weak(
+                egui::RichText::new(format::format_lat_lon(px.lat_deg, px.lon_deg))
+                    .small()
+                    .monospace(),
+            );
+            charts::paint_pixel_time_series_chart(ui, px, chart_w, chart_h);
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("drawer_pixel_table")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("drawer_pixel_table_grid")
+                        .striped(true)
+                        .spacing([8.0, 2.0])
+                        .show(ui, |ui| {
+                            ui.strong("Date");
+                            ui.strong("Status");
+                            ui.strong("Value");
+                            ui.strong("QA");
+                            ui.end_row();
+                            for pt in &px.points {
+                                ui.monospace(&pt.date_label);
+                                ui.colored_label(status_color(pt.status), pt.status.label());
+                                if let Some(v) = pt.value {
+                                    ui.monospace(format!("{v:.4}"));
+                                } else {
+                                    ui.weak("—");
                                 }
-                            });
-                    });
-            });
+                                if let Some(lbl) = &pt.qa_label {
+                                    ui.small(lbl);
+                                } else if let Some(err) = &pt.error {
+                                    ui.colored_label(
+                                        ERROR_TEXT_COLOR,
+                                        egui::RichText::new(err).small(),
+                                    );
+                                } else {
+                                    ui.weak("—");
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
         }
         AnalyticsResult::Zonal(zonal) => {
             let approx_note = if zonal.rows.iter().any(|r| r.stats.quantiles_approx) {
@@ -440,116 +431,106 @@ fn show_result_body(
             } else {
                 ""
             };
-            ui.horizontal(|ui| {
-                ui.small(format!(
-                    "{} · {} · {} ({} polygons, {} epochs, {}{})",
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} ({} poly, {} epochs{})",
                     zonal.layer_name,
                     zonal.formula_or_band,
-                    zonal.aoi_name,
                     zonal.polygons.len(),
                     zonal.epochs.len(),
-                    zonal.weighting.label(),
                     approx_note
-                ));
-            });
+                ))
+                .small()
+                .strong(),
+            );
 
             let mut next_hover: Option<usize> = None;
-            ui.columns(2, |cols| {
-                let cw = cols[0].available_width().max(120.0);
-                let interaction = charts::paint_zonal_chart(
-                    &mut cols[0],
-                    zonal,
-                    selected_polygon,
-                    hovered_polygon,
-                    cw,
-                    chart_h,
-                );
-                if interaction.hovered_polygon.is_some() {
-                    next_hover = interaction.hovered_polygon;
-                }
-                if let Some(clicked) = interaction.clicked_polygon {
-                    let toggled = if selected_polygon == Some(clicked) {
-                        None
-                    } else {
-                        Some(clicked)
-                    };
-                    actions.push(AnalyticsUiAction::SelectPolygon(toggled));
-                }
+            let interaction = charts::paint_zonal_chart(
+                ui,
+                zonal,
+                selected_polygon,
+                hovered_polygon,
+                chart_w,
+                chart_h,
+            );
+            if interaction.hovered_polygon.is_some() {
+                next_hover = interaction.hovered_polygon;
+            }
+            if let Some(clicked) = interaction.clicked_polygon {
+                let toggled = if selected_polygon == Some(clicked) {
+                    None
+                } else {
+                    Some(clicked)
+                };
+                actions.push(AnalyticsUiAction::SelectPolygon(toggled));
+            }
 
-                egui::ScrollArea::vertical()
-                    .id_salt("analytics_zonal_table")
-                    .max_height(chart_h + 12.0)
-                    .show(&mut cols[1], |ui| {
-                        egui::Grid::new("zonal_table_grid")
-                            .striped(true)
-                            .spacing([8.0, 2.0])
-                            .show(ui, |ui| {
-                                ui.strong("Polygon");
-                                if zonal.epochs.len() > 1 {
-                                    ui.strong("Date");
-                                }
-                                ui.strong("Mean");
-                                ui.strong("Med");
-                                ui.strong("Std");
-                                ui.strong("Valid/Mask");
-                                ui.strong("Area");
-                                ui.end_row();
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt("drawer_zonal_table")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("drawer_zonal_table_grid")
+                        .striped(true)
+                        .spacing([6.0, 2.0])
+                        .show(ui, |ui| {
+                            ui.strong("Polygon");
+                            if zonal.epochs.len() > 1 {
+                                ui.strong("Date");
+                            }
+                            ui.strong("Mean");
+                            ui.strong("Med");
+                            ui.strong("Area");
+                            ui.end_row();
 
-                                for row in &zonal.rows {
-                                    let is_sel = selected_polygon == Some(row.polygon_index);
-                                    let resp = ui
-                                        .horizontal(|ui| {
-                                            let (swatch_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(8.0, 8.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(
-                                                swatch_rect,
-                                                2.0,
-                                                charts::series_color(row.polygon_index),
-                                            );
-                                            ui.selectable_label(is_sel, &row.polygon_name)
-                                        })
-                                        .inner;
-                                    if resp.hovered() {
-                                        next_hover = Some(row.polygon_index);
-                                    }
-                                    if resp.clicked() {
-                                        let toggled = if is_sel {
-                                            None
-                                        } else {
-                                            Some(row.polygon_index)
-                                        };
-                                        actions.push(AnalyticsUiAction::SelectPolygon(toggled));
-                                    }
-                                    if zonal.epochs.len() > 1 {
-                                        ui.monospace(&row.date_label);
-                                    }
-                                    if row.status == EpochRowStatus::Ok {
-                                        ui.monospace(charts::fmt_opt_4(row.stats.mean));
-                                        ui.monospace(charts::fmt_opt_4(row.stats.median));
-                                        ui.monospace(charts::fmt_opt_4(row.stats.std_dev));
-                                    } else {
-                                        let lbl = ui.colored_label(
-                                            status_color(row.status),
-                                            row.status.label(),
+                            for row in &zonal.rows {
+                                let is_sel = selected_polygon == Some(row.polygon_index);
+                                let resp = ui
+                                    .horizontal(|ui| {
+                                        let (swatch_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
                                         );
-                                        if let Some(err) = &row.error {
-                                            lbl.on_hover_text(err);
-                                        }
-                                        ui.weak("—");
-                                        ui.weak("—");
-                                    }
-                                    ui.monospace(format!(
-                                        "{}/{}",
-                                        row.stats.valid_px, row.stats.qa_masked_px
-                                    ));
-                                    ui.small(format::format_area_m2(row.stats.area_m2));
-                                    ui.end_row();
+                                        ui.painter().rect_filled(
+                                            swatch_rect,
+                                            2.0,
+                                            charts::series_color(row.polygon_index),
+                                        );
+                                        ui.selectable_label(is_sel, &row.polygon_name)
+                                    })
+                                    .inner;
+                                if resp.hovered() {
+                                    next_hover = Some(row.polygon_index);
                                 }
-                            });
-                    });
-            });
+                                if resp.clicked() {
+                                    let toggled = if is_sel {
+                                        None
+                                    } else {
+                                        Some(row.polygon_index)
+                                    };
+                                    actions.push(AnalyticsUiAction::SelectPolygon(toggled));
+                                }
+                                if zonal.epochs.len() > 1 {
+                                    ui.monospace(&row.date_label);
+                                }
+                                if row.status == EpochRowStatus::Ok {
+                                    ui.monospace(charts::fmt_opt_4(row.stats.mean));
+                                    ui.monospace(charts::fmt_opt_4(row.stats.median));
+                                } else {
+                                    let lbl = ui.colored_label(
+                                        status_color(row.status),
+                                        row.status.label(),
+                                    );
+                                    if let Some(err) = &row.error {
+                                        lbl.on_hover_text(err);
+                                    }
+                                    ui.weak("—");
+                                }
+                                ui.small(format::format_area_m2(row.stats.area_m2));
+                                ui.end_row();
+                            }
+                        });
+                });
 
             if next_hover != hovered_polygon {
                 actions.push(AnalyticsUiAction::HoverPolygon(next_hover));
@@ -558,7 +539,7 @@ fn show_result_body(
     }
 }
 
-fn status_color(status: EpochRowStatus) -> egui::Color32 {
+pub(in crate::ui) fn status_color(status: EpochRowStatus) -> egui::Color32 {
     match status {
         EpochRowStatus::Ok => BADGE_RECIPE_COLOR,
         EpochRowStatus::QaMasked => WARN_TEXT_COLOR,

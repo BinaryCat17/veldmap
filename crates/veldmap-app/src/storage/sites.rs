@@ -493,8 +493,9 @@ pub(crate) fn build_builtin_aoi_table(id: &str) -> Option<(String, FeatureTable)
             Some(("Demo Forest Stands".to_owned(), builder.finish()))
         }
         BUILTIN_AOI_CADASTRAL => {
+            let crs = CrsSpec::from_epsg(32632).unwrap_or_else(|_| CrsSpec::wgs84());
             let mut builder = FeatureTableBuilder::new(
-                CrsSpec::wgs84(),
+                crs,
                 vec![
                     ColumnSchema {
                         name: "parcel_id".to_owned(),

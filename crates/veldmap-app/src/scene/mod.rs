@@ -1064,6 +1064,33 @@ impl SceneState {
         self.mark_dirty_if(changed)
     }
 
+    /// Return the geographic bounds of a loaded vector feature, if any.
+    pub(crate) fn vector_feature_bounds(
+        &self,
+        feature: crate::vectors::FeatureRef,
+    ) -> Option<veldmap_core::geo::FootprintBounds> {
+        self.vectors.feature_bounds(feature)
+    }
+
+    /// Apply or clear an ephemeral per-feature analytics choropleth RGBA table
+    /// on vector layer `id` (`< 1 ms` `style_rev` slot-1 `queue.write_buffer`,
+    /// never persisted).
+    pub(crate) fn set_vector_analytics_color_override(
+        &mut self,
+        id: VectorLayerId,
+        colors: Option<Arc<Vec<[u8; 4]>>>,
+    ) -> bool {
+        let changed = self.vectors.set_analytics_color_override(id, colors);
+        self.mark_dirty_if(changed)
+    }
+
+    /// Clear ephemeral analytics choropleth color overrides across all loaded
+    /// vector layers.
+    pub(crate) fn clear_vector_analytics_color_overrides(&mut self) -> bool {
+        let changed = self.vectors.clear_all_analytics_color_overrides();
+        self.mark_dirty_if(changed)
+    }
+
     /// Trigger a multi-layer Click-to-Inspect session at `pt`, combining
     /// visible raster layers (with on-click remote COG single-chunk `f64`
     /// probing on `veldmap-remote-io`) and hit-tested vector features, and

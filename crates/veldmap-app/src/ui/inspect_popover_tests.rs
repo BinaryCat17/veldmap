@@ -8,9 +8,13 @@ use crate::ui::test_harness::{
 };
 use crate::vectors::{FeatureRef, InspectedVectorHit, VectorLayerId};
 
-fn sample_layer_entry(layer_id: LayerId) -> ClickInspectLayerEntry {
+fn sample_layer_entry(
+    layer_id: LayerId,
+    supports_scalar_time_series: bool,
+) -> ClickInspectLayerEntry {
     ClickInspectLayerEntry {
         layer_id,
+        supports_scalar_time_series,
         readout: CursorReadout {
             layer_name: "Sentinel-2 L2A · NDVI".to_owned(),
             is_remote: true,
@@ -59,7 +63,7 @@ fn sample_vector_hit(layer_id: VectorLayerId, row_index: usize, fid: &str) -> In
 fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feature() {
     let pt = GeoPoint::new(42.036, -93.628);
     let lid = LayerId::from_raw_for_test(7);
-    let layers = vec![sample_layer_entry(lid)];
+    let layers = vec![sample_layer_entry(lid, true)];
     let vectors = vec![
         sample_vector_hit(VectorLayerId::from_raw_for_test(1), 0, "F-101"),
         sample_vector_hit(VectorLayerId::from_raw_for_test(1), 1, "F-102"),
@@ -131,4 +135,26 @@ fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feat
             Some(InspectPopoverAction::SelectFeature(vectors[1].feature_ref))
         );
     }
+}
+
+#[test]
+fn inspect_popover_gates_plot_time_series_on_supports_scalar_time_series() {
+    let pt = GeoPoint::new(42.036, -93.628);
+    let rgb_layer = sample_layer_entry(LayerId::from_raw_for_test(11), false);
+    let mut harness = HeadlessUiHarness::desktop();
+    let settled = harness.run_two_frames(|ui| {
+        show_inspect_popover(
+            ui.ctx(),
+            InspectPopoverView {
+                point: pt,
+                layers: std::slice::from_ref(&rgb_layer),
+                vectors: &[],
+                selected_feature: None,
+            },
+        )
+    });
+    assert!(
+        !output_contains_text(&settled.output.shapes, "Plot 1D Time-Series"),
+        "Plot 1D Time-Series button must be gated off when supports_scalar_time_series is false"
+    );
 }

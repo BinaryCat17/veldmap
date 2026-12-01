@@ -3,13 +3,17 @@
 //! [`VeldmapApp`].
 
 use eframe::egui;
+use veldmap_core::clock::SceneTemporalMode;
 
 use crate::analytics::AnalyticsMode;
 use crate::layers::{LayerId, OverlayEdit};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::ui::analytics::AnalyticsUiAction;
+use crate::ui::context_drawer::{ContextDrawerAction, ContextDrawerTab};
 use crate::ui::hud::SwipeHudAction;
+use crate::ui::layers::LayerUiAction;
 use crate::ui::measure::MeasureAction;
+use crate::ui::settings::SettingsTab;
 use crate::ui::sidebar::SidebarView;
 
 use super::super::VeldmapApp;
@@ -62,9 +66,10 @@ impl VeldmapApp {
                     self.scene.mutate_measure(|m| m.clear());
                     self.set_viewport_tool(ViewportToolMode::Navigate, None);
                     let (vec_id, name, _) = self.scene.add_drawn_polygon_aoi(poly);
-                    self.panels.analytics.open = true;
-                    self.panels.analytics.mode = AnalyticsMode::ZonalAoi;
-                    self.panels.analytics.selected_vector_id = Some(vec_id);
+                    self.panels.context_drawer.open = true;
+                    self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
+                    self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
+                    self.panels.context_drawer.analytics.selected_vector_id = Some(vec_id);
                     self.set_status_notice(format!("Saved '{name}' for Zonal Stats."));
                 }
                 true
@@ -72,7 +77,73 @@ impl VeldmapApp {
         }
     }
 
-    pub(in crate::app) fn apply_analytics_actions(
+    pub(in crate::app) fn apply_context_drawer_actions(
+        &mut self,
+        actions: Vec<ContextDrawerAction>,
+        frame: &eframe::Frame,
+    ) -> bool {
+        let mut needs_repaint = false;
+        let mut analytics_actions = Vec::new();
+        let mut layer_actions = Vec::new();
+
+        for action in actions {
+            match action {
+                ContextDrawerAction::Close => {
+                    self.panels.context_drawer.open = false;
+                    self.scene.mutate_analytics(|a| a.clear_highlight());
+                    needs_repaint = true;
+                }
+                ContextDrawerAction::Analytics(act) => analytics_actions.push(act),
+                ContextDrawerAction::Layer(act) => layer_actions.push(*act),
+                ContextDrawerAction::SelectFeature(fref) => {
+                    needs_repaint |= self.scene.select_feature(fref);
+                }
+                ContextDrawerAction::ZoomToFeature(fref) => {
+                    needs_repaint |= self.scene.select_feature(Some(fref));
+                    if let Some(bounds) = self.scene.vector_feature_bounds(fref) {
+                        self.focus_footprint(bounds);
+                        needs_repaint = true;
+                    }
+                }
+                ContextDrawerAction::ChoroplethChanged => {
+                    needs_repaint |= self.sync_analytics_choropleth();
+                }
+                ContextDrawerAction::OpenFileDialog => {
+                    self.trigger_native_open_dialog(frame);
+                    needs_repaint = true;
+                }
+                ContextDrawerAction::OpenXyzSettings => {
+                    self.open_settings_tab(SettingsTab::Basemap);
+                    needs_repaint = true;
+                }
+                ContextDrawerAction::AddXyzOverlayProfile(profile_name) => {
+                    layer_actions.push(LayerUiAction::AddXyzOverlayFromProfile(profile_name));
+                }
+                ContextDrawerAction::ActivateStarterSite(site_id) => {
+                    needs_repaint |= self.activate_starter_site(site_id);
+                }
+                ContextDrawerAction::SetSinglePassMode => {
+                    if self
+                        .scene
+                        .set_scene_clock_mode(SceneTemporalMode::SinglePass)
+                    {
+                        self.persist_session_snapshot(false, &[]);
+                        needs_repaint = true;
+                    }
+                }
+            }
+        }
+
+        if !analytics_actions.is_empty() {
+            needs_repaint |= self.apply_analytics_actions(analytics_actions, frame);
+        }
+        if !layer_actions.is_empty() {
+            needs_repaint |= self.apply_layer_actions(layer_actions, frame);
+        }
+        needs_repaint
+    }
+
+    fn apply_analytics_actions(
         &mut self,
         actions: Vec<AnalyticsUiAction>,
         frame: &eframe::Frame,
@@ -80,11 +151,6 @@ impl VeldmapApp {
         let mut needs_repaint = false;
         for action in actions {
             match action {
-                AnalyticsUiAction::Close => {
-                    self.panels.analytics.open = false;
-                    self.scene.mutate_analytics(|a| a.clear_highlight());
-                    needs_repaint = true;
-                }
                 AnalyticsUiAction::ModeChanged => {
                     needs_repaint |= self.scene.mutate_analytics(|a| a.clear_highlight());
                 }
@@ -133,7 +199,9 @@ impl VeldmapApp {
                     needs_repaint |= self.scene.mutate_analytics(|a| a.set_hovered_polygon(idx));
                 }
                 AnalyticsUiAction::SelectPolygon(idx) => {
-                    needs_repaint |= self.scene.mutate_analytics(|a| a.set_selected_polygon(idx));
+                    let feature_ref = idx
+                        .and_then(|poly_idx| self.scene.analytics().feature_for_polygon(poly_idx));
+                    needs_repaint |= self.scene.select_feature(feature_ref);
                 }
             }
         }
@@ -155,10 +223,11 @@ impl VeldmapApp {
                 point: clicked_pt,
                 screen_pos,
             } => {
-                // Unified non-hijacking click routing: always highlight any hit
-                // vector feature (`FeatureRef`) and open Click-to-Inspect with
-                // pixel + attribute + acquisition-date provenance and an
-                // explicit "Plot 1D Time-Series" button.
+                // Unified non-hijacking click routing: highlights any hit
+                // vector feature (`FeatureRef`) on `VectorManager` (syncing
+                // automatically with Right Context Drawer rows) and opens
+                // Click-to-Inspect with pixel + attribute + acquisition-date
+                // provenance and a gated "Plot 1D Time-Series" button.
                 let ppp = super::super::clamped_ppp(ctx);
                 let vp_h_pt = self
                     .viewport
@@ -171,12 +240,8 @@ impl VeldmapApp {
                 let swipe_filter = self.swipe_cursor_filter_at(ctx, screen_pos);
                 self.scene
                     .start_click_inspect(clicked_pt, tol_m, swipe_filter);
-                if self.panels.analytics.open
-                    && self.panels.analytics.mode == AnalyticsMode::ZonalAoi
-                {
-                    let _ = self
-                        .scene
-                        .mutate_analytics(|a| a.try_select_zonal_polygon_at(clicked_pt));
+                if let Some(sel) = self.scene.selected_feature() {
+                    self.panels.context_drawer.cadastral_vector_id = Some(sel.layer_id);
                 }
                 true
             }

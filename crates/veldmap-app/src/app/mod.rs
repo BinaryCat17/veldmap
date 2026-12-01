@@ -43,7 +43,7 @@ use crate::storage::AppStorage;
 use crate::storage::project::is_project_path;
 use crate::storage::session::{SavedCameraPose, WorkspaceSnapshot};
 use crate::storage::settings::AppSettings;
-use crate::ui::analytics::AnalyticsPanelState;
+use crate::ui::context_drawer::{ContextDrawerState, ContextDrawerTab, PanelAutoCollapseState};
 use crate::ui::crs_picker::CrsPickerState;
 use crate::ui::export_geotiff::ExportGeoTiffModalState;
 use crate::ui::hud;
@@ -126,12 +126,13 @@ struct UiPanels {
     stac: StacUiState,
     sidebar_open: bool,
     sidebar: SidebarState,
+    context_drawer: ContextDrawerState,
+    panel_collapse: PanelAutoCollapseState,
     timeline_ribbon: TimelineRibbonState,
     draw_aoi_active: bool,
     crs_picker: CrsPickerState,
     measure: MeasureUiState,
     toolbar: ToolbarState,
-    analytics: AnalyticsPanelState,
     export_geotiff: ExportGeoTiffModalState,
 }
 
@@ -143,12 +144,13 @@ impl UiPanels {
             stac: StacUiState::default(),
             sidebar_open: true,
             sidebar: SidebarState::default(),
+            context_drawer: ContextDrawerState::default(),
+            panel_collapse: PanelAutoCollapseState::default(),
             timeline_ribbon: TimelineRibbonState::default(),
             draw_aoi_active: false,
             crs_picker: CrsPickerState::default(),
             measure: MeasureUiState::default(),
             toolbar: ToolbarState::default(),
-            analytics: AnalyticsPanelState::default(),
             export_geotiff: ExportGeoTiffModalState::default(),
         }
     }
@@ -179,6 +181,12 @@ pub struct VeldmapApp {
     restore_tracker: SessionRestoreTracker,
     deferred_startup_session: Option<WorkspaceSnapshot>,
     active_domain_pack_id: String,
+    last_synced_analytics_gen: u64,
+    parcel_table_cache: Option<(
+        crate::vectors::VectorLayerId,
+        u64,
+        Arc<crate::vectors::ParcelTableSnapshot>,
+    )>,
     swipe: SwipeState,
     png_export: PngExportController,
     geotiff_preview_cache: Option<(GeoTiffPreviewKey, Result<GeoTiffExportPreview, String>)>,
@@ -405,6 +413,8 @@ impl VeldmapApp {
             restore_tracker: SessionRestoreTracker::default(),
             deferred_startup_session: None,
             active_domain_pack_id,
+            last_synced_analytics_gen: 0,
+            parcel_table_cache: None,
             swipe: SwipeState::default(),
             png_export,
             geotiff_preview_cache: None,
@@ -591,8 +601,34 @@ impl eframe::App for VeldmapApp {
             needs_repaint |= self.apply_status_bar_action(status_action);
         }
 
+        let analytics_gen = self.scene.analytics().result_gen();
+        if analytics_gen != self.last_synced_analytics_gen {
+            self.last_synced_analytics_gen = analytics_gen;
+            needs_repaint |= self.sync_analytics_choropleth();
+        }
+
+        // Pure `< 1000 pt` opposite-sidebar auto-collapse (triggers on open
+        // transitions and width crossings, never clamping statelessly).
+        let screen_width = ctx.content_rect().width();
+        if self.panels.panel_collapse.reconcile(
+            screen_width,
+            &mut self.panels.sidebar_open,
+            &mut self.panels.context_drawer.open,
+        ) {
+            if !self.panels.sidebar_open {
+                self.cleanup_stac_transient_modes();
+            }
+            if !self.panels.context_drawer.open {
+                self.scene.mutate_analytics(|a| a.clear_highlight());
+            }
+            needs_repaint = true;
+        }
+
         needs_repaint |= self.show_sidebar_if_open(&ctx, ui, frame);
-        needs_repaint |= self.show_analytics_if_open(ui, frame);
+        needs_repaint |= self.show_context_drawer_if_open(ui, frame);
+        self.panels.timeline_ribbon.compact = self.panels.context_drawer.open
+            && self.panels.context_drawer.tab == ContextDrawerTab::Analytics
+            && self.scene.analytics().result().is_some();
         needs_repaint |= self.show_timeline_ribbon(ui);
 
         let (viewport_rect, viewport_repaint) = self.show_globe_viewport(&ctx, ui, frame);

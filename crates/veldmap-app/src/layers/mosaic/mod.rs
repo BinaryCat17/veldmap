@@ -20,7 +20,9 @@ pub(crate) use planner::{
     CatalogMosaicLens, CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER, SceneProvenance,
     external_bands_from_stac_asset, resolve_stac_item_recipe_assets,
 };
-pub(in crate::layers) use planner::{CatalogSceneOpenSpec, VISUAL_MAX_MPP};
+pub(in crate::layers) use planner::{
+    CatalogSceneOpenSpec, VISUAL_MAX_MPP, resolve_stac_item_open_plan,
+};
 
 use veldmap_core::tile::{SourceId, StreamKey};
 

@@ -158,9 +158,11 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 LayerUiAction::AnalyzeVectorAoi(id) => {
-                    self.panels.analytics.open = true;
-                    self.panels.analytics.mode = AnalyticsMode::ZonalAoi;
-                    self.panels.analytics.selected_vector_id = Some(id);
+                    self.panels.context_drawer.open = true;
+                    self.panels.context_drawer.tab =
+                        crate::ui::context_drawer::ContextDrawerTab::Analytics;
+                    self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
+                    self.panels.context_drawer.analytics.selected_vector_id = Some(id);
                     needs_repaint = true;
                 }
                 LayerUiAction::DrawPolygonAoi => {
