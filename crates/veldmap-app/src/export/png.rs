@@ -1,11 +1,15 @@
 //! Pure-Rust CPU cartographic PNG compositor supporting both:
 //! - **Quick Viewport Overlay** (`ExportMapLayout::ViewportOverlay`): in-place
+//!   projected vector labels, active split-screen swipe divider/badges, and
 //!   translucent corner HUD badges (scale bar, rotated North arrow, colorbar,
 //!   and caption pill), and
 //! - **Printable Map Template** (`ExportMapLayout::PrintableTemplate`): framed
-//!   canvas compositor blitting the captured viewport 1:1 (preserving exact
-//!   `m_per_pt` scale-bar geometry) with non-overlapping title/provenance
-//!   header, optional legend (colorbar + vector swatches) & bounded KPI table
+//!   canvas compositor that composites projected vector labels and the active
+//!   split-screen swipe divider onto the exact `width × height` captured
+//!   viewport buffer before blitting 1:1 into the map frame (preserving exact
+//!   `m_per_pt` scale-bar geometry and hard-clipping map annotations to the
+//!   map region), surrounded by a non-overlapping title/provenance header,
+//!   optional legend (colorbar + vector swatches) & bounded KPI table
 //!   (`+N more` footer using `dejavu::sans_mono::regular()`), scale bar, North
 //!   arrow, and dual-CRS provenance footer, strictly enforcing
 //!   [`veldmap_raster::MAX_PNG_ENCODE_SIDE`] (`16_384`) and
@@ -15,11 +19,12 @@ use veldmap_raster::{MAX_PNG_ENCODE_BYTES, MAX_PNG_ENCODE_SIDE};
 
 use crate::colormap::{ColorbarInfo, sample_colormap_srgb};
 use crate::format::{self, compute_scale_bar};
+use crate::render::snap_split_x;
 
 use super::font::DejaVuRasterizer;
 use super::png_types::{
     CartographicOverlaySpec, ExportCrsProvenance, ExportKpiTable, ExportLegend, ExportMapLayout,
-    PixelCardRect,
+    ExportSwipeDivider, ExportVectorLabel, MAX_EXPORT_VECTOR_LABELS, PixelCardRect,
 };
 
 const BG_CARD: [u8; 4] = [11, 19, 32, 204];
@@ -546,9 +551,196 @@ fn draw_north_arrow(
     );
 }
 
-/// Composite optional cartographic overlays (metric scale bar, rotated North
-/// arrow, scientific colorbar, and acquisition date/caption pill) directly onto
-/// an sRGB RGBA8 buffer off the UI thread (quick in-place viewport mode).
+fn draw_vector_labels(
+    canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
+    labels: &[ExportVectorLabel],
+    m: &OverlayMetrics,
+) {
+    if labels.is_empty() || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let pad_x = (5.0 * m.ppp).round().max(2.0) as i32;
+    let pad_y = (2.5 * m.ppp).round().max(1.0) as i32;
+    let map_w_f = canvas.width as f32;
+    let map_h_f = canvas.height as f32;
+
+    for label in labels.iter().take(MAX_EXPORT_VECTOR_LABELS) {
+        let text = label.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let [nx, ny] = label.norm_pos;
+        if !nx.is_finite()
+            || !ny.is_finite()
+            || !(-0.5..=1.5).contains(&nx)
+            || !(-0.5..=1.5).contains(&ny)
+        {
+            continue;
+        }
+        let pt = if label.font_size_pt.is_finite() {
+            label.font_size_pt.clamp(9.0, 20.0)
+        } else {
+            11.0
+        };
+        let font_px = (pt * m.ppp).clamp(8.0, 64.0);
+        let tm = font.measure(text, font_px);
+        if tm.width_px <= 0 {
+            continue;
+        }
+        let pill_w = tm.width_px + pad_x * 2;
+        let pill_h = tm.line_height_px + pad_y * 2;
+        let cx = (nx * map_w_f).round() as i32;
+        let cy = (ny * map_h_f).round() as i32;
+        let pill_x = cx - pill_w / 2;
+        let pill_y = cy - pill_h / 2;
+        if pill_x + pill_w <= 0
+            || pill_x >= canvas.width
+            || pill_y + pill_h <= 0
+            || pill_y >= canvas.height
+        {
+            continue;
+        }
+
+        canvas.fill_rect(pill_x, pill_y, pill_w, pill_h, BG_CARD);
+        let border = [
+            label.accent_rgb[0],
+            label.accent_rgb[1],
+            label.accent_rgb[2],
+            180,
+        ];
+        canvas.stroke_rect(pill_x, pill_y, pill_w, pill_h, m.border_t, border);
+        canvas.draw_text(
+            font,
+            pill_x + pad_x,
+            pill_y + pad_y,
+            text,
+            font_px,
+            INK_PRIMARY,
+        );
+    }
+}
+
+fn draw_swipe_side_badge(
+    canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
+    text: &str,
+    split_x: i32,
+    badge_y: i32,
+    align_left_of_divider: bool,
+    m: &OverlayMetrics,
+) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let pad_x = (6.0 * m.ppp).round().max(3.0) as i32;
+    let pad_y = (3.0 * m.ppp).round().max(2.0) as i32;
+    let gap = (10.0 * m.ppp).round() as i32;
+    let edge_margin = (8.0 * m.ppp).round() as i32;
+    let font_px = (11.0 * m.ppp).clamp(8.0, 44.0);
+
+    let avail_w = if align_left_of_divider {
+        (split_x - gap - edge_margin).max(0)
+    } else {
+        (canvas.width - split_x - gap - edge_margin).max(0)
+    };
+    let max_badge_w = avail_w.min((220.0 * m.ppp).round() as i32);
+    let min_badge_w = (24.0 * m.ppp).round() as i32 + pad_x * 2;
+    if max_badge_w < min_badge_w {
+        return;
+    }
+    let clipped = font.clip_to_width(text, font_px, max_badge_w - pad_x * 2);
+    if !font.has_renderable_glyph(&clipped, font_px) {
+        return;
+    }
+    let tm = font.measure(&clipped, font_px);
+    let pill_w = (tm.width_px + pad_x * 2).min(max_badge_w);
+    let pill_h = tm.line_height_px + pad_y * 2;
+    if pill_h + edge_margin * 2 > canvas.height {
+        return;
+    }
+    let y = badge_y.clamp(edge_margin, canvas.height - edge_margin - pill_h);
+    let x = if align_left_of_divider {
+        split_x - gap - pill_w
+    } else {
+        split_x + gap
+    };
+    canvas.fill_rect(x, y, pill_w, pill_h, BG_CARD);
+    canvas.stroke_rect(x, y, pill_w, pill_h, m.border_t, BORDER_SUBTLE);
+    canvas.draw_text(font, x + pad_x, y + pad_y, &clipped, font_px, INK_PRIMARY);
+}
+
+fn draw_swipe_divider(
+    canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
+    divider: &ExportSwipeDivider,
+    spec: &CartographicOverlaySpec,
+    m: &OverlayMetrics,
+) {
+    let Ok(map_w) = u32::try_from(canvas.width) else {
+        return;
+    };
+    if map_w == 0 || canvas.height <= 0 {
+        return;
+    }
+    let split_x = snap_split_x(divider.split_t, map_w) as i32;
+
+    // Crisp vertical divider line with subtle dark outer halo (intentionally
+    // omitting the interactive circular drag handle on static exported maps).
+    let core_w = (1.5 * m.ppp).round().max(2.0) as i32;
+    let halo_pad = (1.0 * m.ppp).round().max(1.0) as i32;
+    let halo_w = core_w + halo_pad * 2;
+    let halo_x = split_x - halo_w / 2;
+    let core_x = split_x - core_w / 2;
+    canvas.fill_rect(halo_x, 0, halo_w, canvas.height, [0, 0, 0, 150]);
+    canvas.fill_rect(core_x, 0, core_w, canvas.height, INK_PRIMARY);
+
+    let has_top_hud = spec.layout == ExportMapLayout::ViewportOverlay
+        && (spec.include_north_arrow
+            || spec
+                .caption
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()));
+    let badge_y = if has_top_hud {
+        (68.0 * m.ppp).round() as i32
+    } else {
+        (14.0 * m.ppp).round() as i32
+    };
+    draw_swipe_side_badge(canvas, font, &divider.left_label, split_x, badge_y, true, m);
+    draw_swipe_side_badge(
+        canvas,
+        font,
+        &divider.right_label,
+        split_x,
+        badge_y,
+        false,
+        m,
+    );
+}
+
+/// Composite map-viewport annotations (projected vector label pills and active
+/// split-screen swipe divider/badges) strictly inside the `width × height`
+/// captured viewport buffer so `Canvas::blend_px` hard-clips every pixel to the
+/// map frame before 1:1 template blitting and underneath corner HUD badges.
+fn composite_map_viewport_annotations(
+    canvas: &mut Canvas<'_>,
+    font: &DejaVuRasterizer,
+    spec: &CartographicOverlaySpec,
+    m: &OverlayMetrics,
+) {
+    if !spec.vector_labels.is_empty() {
+        draw_vector_labels(canvas, font, &spec.vector_labels, m);
+    }
+    if let Some(ref divider) = spec.swipe_divider {
+        draw_swipe_divider(canvas, font, divider, spec, m);
+    }
+}
+
+/// Composite optional cartographic overlays (projected vector labels, active
+/// split-screen swipe divider, metric scale bar, rotated North arrow,
+/// scientific colorbar, and acquisition date/caption pill) directly onto an
+/// sRGB RGBA8 buffer off the UI thread (quick in-place viewport mode).
 pub(crate) fn composite_cartographic_overlays(
     width: u32,
     height: u32,
@@ -562,6 +754,8 @@ pub(crate) fn composite_cartographic_overlays(
         return;
     };
     let metrics = OverlayMetrics::from_canvas(width, height, spec.pixels_per_point);
+    // Composite map-space annotations beneath corner HUD badges (matching live painter's order).
+    composite_map_viewport_annotations(&mut canvas, &font, spec, &metrics);
     // Place the top-left caption first so bottom-left overlays never collide on short viewports.
     let top_left_bottom = draw_caption_badge(&mut canvas, &font, spec, &metrics);
     let scale_bar_top = draw_scale_bar(&mut canvas, &font, spec, &metrics, top_left_bottom);
@@ -1324,6 +1518,19 @@ pub(crate) fn composite_cartographic_export(
         ExportMapLayout::PrintableTemplate => {
             let plan = plan_template_layout(width, height, spec)?;
             let out_bytes = validate_png_canvas_bounds(plan.out_width, plan.out_height)?;
+            let sans = DejaVuRasterizer::new();
+
+            // Composite projected vector labels & active swipe divider onto the
+            // exact `width × height` captured viewport buffer BEFORE 1:1 blitting
+            // so `Canvas::blend_px` hard-clips every pixel to the map frame.
+            if (!spec.vector_labels.is_empty() || spec.swipe_divider.is_some())
+                && let Some(ref sans) = sans
+                && let Some(mut vp_canvas) = Canvas::new(width, height, &mut pixels)
+            {
+                let vp_metrics = OverlayMetrics::from_canvas(width, height, spec.pixels_per_point);
+                composite_map_viewport_annotations(&mut vp_canvas, sans, spec, &vp_metrics);
+            }
+
             let mut out_rgba = vec![0u8; out_bytes];
             for px in out_rgba.chunks_exact_mut(4) {
                 px.copy_from_slice(&SHEET_BG);
@@ -1350,7 +1557,7 @@ pub(crate) fn composite_cartographic_export(
                     BORDER_FRAME,
                 );
 
-                if let Some(sans) = DejaVuRasterizer::new() {
+                if let Some(sans) = sans {
                     let mono = DejaVuRasterizer::mono();
                     let mono_ref = mono.as_ref().unwrap_or(&sans);
 

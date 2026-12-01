@@ -31,6 +31,7 @@ use crate::ui::vector_editor::{show_unsaved_changes_modal, show_vector_editor_wi
 use crate::vectors::VectorEditTool;
 
 use super::VeldmapApp;
+use super::png_export;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
 use super::viewport_input::{ViewportInputCtx, ViewportToolMode};
 
@@ -725,11 +726,36 @@ impl VeldmapApp {
                         show_graticule,
                     );
                     let swipe_render = self.swipe.to_render_state();
-                    self.png_export.refresh_capture_metrics(
-                        ppp,
-                        m_per_pt,
-                        self.camera.heading_deg(),
-                    );
+
+                    // Project de-collided vector labels and resolve swipe HUD
+                    // mode once on the exact GPU-readback frame so exported
+                    // PNGs match the live viewport pixel-for-pixel.
+                    let rect_xywh = [rect.left(), rect.top(), rect.width(), rect.height()];
+                    let vector_labels =
+                        self.scene
+                            .vectors()
+                            .project_labels(&self.camera, rect_xywh, vp.aspect);
+                    swipe_hud_mode = self.swipe.is_active().then(|| self.swipe_hud_mode());
+
+                    if self.png_export.has_unsubmitted_capture() {
+                        let export_labels =
+                            png_export::build_export_vector_labels(&vector_labels, rect_xywh);
+                        let export_swipe = swipe_hud_mode.as_ref().map(|mode| {
+                            let (left_label, right_label) = mode.side_labels(&swipe_entries);
+                            png_export::build_export_swipe_divider(
+                                self.swipe.split_t(),
+                                left_label,
+                                right_label,
+                            )
+                        });
+                        self.png_export.refresh_capture_metrics(
+                            ppp,
+                            m_per_pt,
+                            self.camera.heading_deg(),
+                            export_labels,
+                            export_swipe,
+                        );
+                    }
                     let png_readback = self.png_export.take_bridge_for_callback();
 
                     // Register offscreen globe + 1:1 nearest composite paint callback.
@@ -745,24 +771,16 @@ impl VeldmapApp {
 
                     // Paint projected, bounding-box de-collided vector labels above
                     // the globe and below interactive HUD controls.
-                    let vector_labels = self.scene.vectors().project_labels(
-                        &self.camera,
-                        [rect.left(), rect.top(), rect.width(), rect.height()],
-                        vp.aspect,
-                    );
                     hud::paint_vector_labels(&painter, rect, &vector_labels);
 
                     if self.scene.vector_edit().is_active() {
-                        let fresh_handles = self.scene.project_edit_handles(
-                            &self.camera,
-                            [rect.left(), rect.top(), rect.width(), rect.height()],
-                            vp.aspect,
-                        );
+                        let fresh_handles =
+                            self.scene
+                                .project_edit_handles(&self.camera, rect_xywh, vp.aspect);
                         hud::paint_edit_handles(&painter, rect, &fresh_handles);
                     }
 
                     // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
-                    swipe_hud_mode = self.swipe.is_active().then(|| self.swipe_hud_mode());
                     if let Some(ref mode) = swipe_hud_mode {
                         let div_x = vp.swipe_divider_x(self.swipe.split_t(), ppp);
                         let hovered_or_drag = self.viewport.is_swipe_dragging()

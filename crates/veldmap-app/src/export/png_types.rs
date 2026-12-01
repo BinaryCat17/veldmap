@@ -16,6 +16,10 @@ pub(crate) const MAX_EXPORT_KPI_ROWS: usize = 16;
 /// export before collapsing remaining entries into a `"+N more"` note.
 pub(crate) const MAX_EXPORT_LEGEND_SWATCHES: usize = 8;
 
+/// Maximum projected vector labels composited onto an exported PNG map
+/// (matching `vectors::labels::MAX_VISIBLE_LABELS`).
+pub(crate) const MAX_EXPORT_VECTOR_LABELS: usize = 160;
+
 /// Export layout mode selected in the Export Cartographic PNG dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ExportMapLayout {
@@ -178,6 +182,32 @@ pub(crate) struct PendingPngExport {
     pub(crate) crs: ExportCrsProvenance,
 }
 
+/// Plain presentation DTO for one projected, de-collided vector feature label
+/// composited onto the captured map viewport off the UI thread.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExportVectorLabel {
+    pub(crate) text: String,
+    /// Normalized viewport center position `[x / width, y / height]` in
+    /// `[0.0..=1.0]`, mapped to captured physical pixels to avoid
+    /// fractional-HiDPI drift.
+    pub(crate) norm_pos: [f32; 2],
+    /// Label font size in logical points.
+    pub(crate) font_size_pt: f32,
+    /// Layer accent RGB color used for the pill border.
+    pub(crate) accent_rgb: [u8; 3],
+}
+
+/// Plain presentation DTO for an active split-screen Swipe curtain divider
+/// and Left/Right side badges composited onto the captured map viewport off
+/// the UI thread (omitting the interactive drag handle).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExportSwipeDivider {
+    /// Normalized horizontal curtain position in `[0.0, 1.0]`.
+    pub(crate) split_t: f32,
+    pub(crate) left_label: String,
+    pub(crate) right_label: String,
+}
+
 /// Immutable cartographic overlay & template specification captured at PNG
 /// export trigger time and rendered on CPU off the UI thread.
 #[derive(Clone, Debug)]
@@ -197,6 +227,8 @@ pub(crate) struct CartographicOverlaySpec {
     pub(crate) caption: Option<String>,
     pub(crate) provenance: Option<String>,
     pub(crate) crs: ExportCrsProvenance,
+    pub(crate) vector_labels: Vec<ExportVectorLabel>,
+    pub(crate) swipe_divider: Option<ExportSwipeDivider>,
 }
 
 impl CartographicOverlaySpec {
@@ -242,6 +274,8 @@ impl CartographicOverlaySpec {
             caption,
             provenance,
             crs: pending.crs.clone(),
+            vector_labels: Vec::new(),
+            swipe_divider: None,
         }
     }
 

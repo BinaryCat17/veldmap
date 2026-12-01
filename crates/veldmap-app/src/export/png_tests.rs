@@ -5,11 +5,12 @@ use crate::colormap::{ColorbarInfo, ColormapId};
 use super::super::font::DejaVuRasterizer;
 use super::super::png_types::{
     CartographicExportOptions, CartographicOverlaySpec, ExportCrsProvenance, ExportKpiColumn,
-    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, PendingPngExport,
+    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, ExportSwipeDivider,
+    ExportVectorLabel, MAX_EXPORT_VECTOR_LABELS, PendingPngExport,
 };
 use super::{
-    composite_cartographic_export, composite_cartographic_overlays, plan_template_layout,
-    validate_png_canvas_bounds,
+    INK_PRIMARY, SHEET_BG, composite_cartographic_export, composite_cartographic_overlays,
+    plan_template_layout, validate_png_canvas_bounds,
 };
 
 fn sample_colorbar() -> ColorbarInfo {
@@ -391,5 +392,307 @@ fn printable_template_gates_provenance_on_include_caption_and_keeps_tiny_viewpor
                 assert!(!rects[i].1.intersects(rects[j].1));
             }
         }
+    }
+}
+
+fn bare_options(layout: ExportMapLayout) -> CartographicExportOptions {
+    CartographicExportOptions {
+        layout,
+        include_scale_bar: false,
+        include_north_arrow: false,
+        include_colorbar: false,
+        include_kpi_table: false,
+        include_crs_badge: false,
+        include_caption: false,
+        caption_text: String::new(),
+    }
+}
+
+fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * width + x) * 4) as usize;
+    [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+}
+
+#[test]
+fn vector_labels_render_non_ascii_pills_and_clip_strictly_to_map_frame() {
+    let map_w = 360u32;
+    let map_h = 220u32;
+    let bg = [30, 50, 70, 255];
+    let labels = vec![
+        ExportVectorLabel {
+            // Cyrillic + GIS symbols via Unicode escapes (English-only source).
+            text: "\u{041F}\u{043E}\u{043B}\u{0435} #1 \u{00B7} \u{0394}NDVI".to_owned(),
+            norm_pos: [0.5, 0.5],
+            font_size_pt: 12.0,
+            accent_rgb: [220, 80, 40],
+        },
+        ExportVectorLabel {
+            text: "Left Edge Clipped Parcel Label".to_owned(),
+            norm_pos: [0.0, 0.5],
+            font_size_pt: 12.0,
+            accent_rgb: [90, 200, 120],
+        },
+        ExportVectorLabel {
+            text: "Right Edge Clipped Parcel Label".to_owned(),
+            norm_pos: [1.0, 0.5],
+            font_size_pt: 12.0,
+            accent_rgb: [80, 160, 240],
+        },
+    ];
+
+    // 1. ViewportOverlay mode renders pill + non-ASCII ink pixels and clips edges safely.
+    let mut vp_spec = CartographicOverlaySpec::from_options(
+        &bare_options(ExportMapLayout::ViewportOverlay),
+        1.0,
+        10.0,
+        0.0,
+        None,
+    );
+    vp_spec.vector_labels = labels.clone();
+    let (_, _, vp_rgba) =
+        composite_cartographic_export(map_w, map_h, solid_rgba(map_w, map_h, bg), &vp_spec)
+            .expect("viewport overlay composite");
+
+    let mut center_painted = 0usize;
+    let mut center_bright_ink = 0usize;
+    for y in (map_h / 2 - 20)..(map_h / 2 + 20) {
+        for x in (map_w / 2 - 70)..(map_w / 2 + 70) {
+            let px = pixel_at(&vp_rgba, map_w, x, y);
+            if px != bg {
+                center_painted += 1;
+            }
+            if px[0] > 180 && px[1] > 180 && px[2] > 170 {
+                center_bright_ink += 1;
+            }
+        }
+    }
+    assert!(
+        center_painted > 400,
+        "expected non-empty label pill pixels around center, got {center_painted}"
+    );
+    assert!(
+        center_bright_ink > 30,
+        "expected legible non-ASCII DejaVu ink pixels around center, got {center_bright_ink}"
+    );
+    // Edge-straddling labels paint cleanly up to x = 0 and x = map_w - 1.
+    assert_ne!(pixel_at(&vp_rgba, map_w, 0, map_h / 2), bg);
+    assert_ne!(pixel_at(&vp_rgba, map_w, map_w - 1, map_h / 2), bg);
+
+    // 2. PrintableTemplate mode clips edge-straddling labels strictly to map_rect
+    //    BEFORE blit_rgba_1to1 so zero pixels bleed into the surrounding sheet.
+    let mut tpl_spec = CartographicOverlaySpec::from_options(
+        &bare_options(ExportMapLayout::PrintableTemplate),
+        1.0,
+        10.0,
+        0.0,
+        None,
+    );
+    tpl_spec.vector_labels = labels;
+    let plan = plan_template_layout(map_w, map_h, &tpl_spec).expect("template plan");
+    let (out_w, out_h, out_rgba) =
+        composite_cartographic_export(map_w, map_h, solid_rgba(map_w, map_h, bg), &tpl_spec)
+            .expect("template composite");
+
+    let mx0 = plan.map_rect.x as u32;
+    let my0 = plan.map_rect.y as u32;
+    let mx1 = mx0 + map_w;
+    let my1 = my0 + map_h;
+
+    let mut inside_painted = 0usize;
+    for y in my0..my1 {
+        for x in mx0..mx1 {
+            if pixel_at(&out_rgba, out_w, x, y) != bg {
+                inside_painted += 1;
+            }
+        }
+    }
+    assert!(
+        inside_painted > 500,
+        "expected vector labels inside template map_rect, got {inside_painted}"
+    );
+
+    // Every pixel outside the 1 px map frame border must remain pristine SHEET_BG.
+    let border_x0 = mx0.saturating_sub(1);
+    let border_y0 = my0.saturating_sub(1);
+    let border_x1 = mx1 + 1;
+    let border_y1 = my1 + 1;
+    for y in 0..out_h {
+        for x in 0..out_w {
+            if x >= border_x0 && x < border_x1 && y >= border_y0 && y < border_y1 {
+                continue;
+            }
+            assert_eq!(
+                pixel_at(&out_rgba, out_w, x, y),
+                SHEET_BG,
+                "label pixel bled outside map frame at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn vector_labels_enforce_160_cap_during_compositing() {
+    let map_w = 400u32;
+    let map_h = 300u32;
+    let bg = [24, 42, 62, 255];
+
+    let mut labels = Vec::with_capacity(MAX_EXPORT_VECTOR_LABELS + 15);
+    for i in 0..MAX_EXPORT_VECTOR_LABELS {
+        labels.push(ExportVectorLabel {
+            text: format!("L{i}"),
+            norm_pos: [0.22, 0.22],
+            font_size_pt: 11.0,
+            accent_rgb: [120, 210, 140],
+        });
+    }
+    // Labels beyond index 159 target the isolated bottom-right quadrant and
+    // must be dropped by the `MAX_EXPORT_VECTOR_LABELS` (160) cap.
+    for i in 0..15 {
+        labels.push(ExportVectorLabel {
+            text: format!("OVERFLOW-{i}"),
+            norm_pos: [0.82, 0.82],
+            font_size_pt: 12.0,
+            accent_rgb: [240, 80, 80],
+        });
+    }
+
+    let mut spec = CartographicOverlaySpec::from_options(
+        &bare_options(ExportMapLayout::ViewportOverlay),
+        1.0,
+        10.0,
+        0.0,
+        None,
+    );
+    spec.vector_labels = labels;
+
+    let (_, _, rgba) =
+        composite_cartographic_export(map_w, map_h, solid_rgba(map_w, map_h, bg), &spec)
+            .expect("composite capped labels");
+
+    let top_left_modified = (0..140u32)
+        .flat_map(|y| (0..180u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel_at(&rgba, map_w, x, y) != bg)
+        .count();
+    assert!(
+        top_left_modified > 100,
+        "expected labels 0..160 to paint in top-left quadrant"
+    );
+
+    let bottom_right_modified = (200..map_h)
+        .flat_map(|y| (240..map_w).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel_at(&rgba, map_w, x, y) != bg)
+        .count();
+    assert_eq!(
+        bottom_right_modified, 0,
+        "labels beyond MAX_EXPORT_VECTOR_LABELS ({MAX_EXPORT_VECTOR_LABELS}) must not render"
+    );
+}
+
+#[test]
+fn swipe_divider_places_line_at_snap_split_x_with_side_badges_and_no_drag_handle() {
+    let map_w = 401u32;
+    let map_h = 240u32;
+    let bg = [20, 40, 60, 255];
+    let split_t = 0.37_f32;
+    let expected_x = crate::render::snap_split_x(split_t, map_w);
+    let divider = ExportSwipeDivider {
+        split_t,
+        left_label: "2024-06-01".to_owned(),
+        right_label: "2024-07-15".to_owned(),
+    };
+
+    // 1. ViewportOverlay mode.
+    let mut vp_spec = CartographicOverlaySpec::from_options(
+        &bare_options(ExportMapLayout::ViewportOverlay),
+        1.0,
+        10.0,
+        0.0,
+        None,
+    );
+    vp_spec.swipe_divider = Some(divider.clone());
+    let (_, _, vp_rgba) =
+        composite_cartographic_export(map_w, map_h, solid_rgba(map_w, map_h, bg), &vp_spec)
+            .expect("viewport swipe composite");
+
+    let mid_y = map_h / 2;
+    assert_eq!(
+        pixel_at(&vp_rgba, map_w, expected_x, mid_y),
+        INK_PRIMARY,
+        "swipe divider core line must align with snap_split_x({split_t}, {map_w}) = {expected_x}"
+    );
+    // Verify no circular drag handle was painted around vertical midpoint.
+    assert_eq!(
+        pixel_at(&vp_rgba, map_w, expected_x - 10, mid_y),
+        bg,
+        "left of divider midpoint must remain free of interactive drag handle"
+    );
+    assert_eq!(
+        pixel_at(&vp_rgba, map_w, expected_x + 10, mid_y),
+        bg,
+        "right of divider midpoint must remain free of interactive drag handle"
+    );
+
+    // Both Left and Right side badges must paint inside their respective halves near the top.
+    let left_badge_px = (0..60u32)
+        .flat_map(|y| (8..(expected_x - 8)).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel_at(&vp_rgba, map_w, x, y) != bg)
+        .count();
+    let right_badge_px = (0..60u32)
+        .flat_map(|y| ((expected_x + 8)..(map_w - 8)).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel_at(&vp_rgba, map_w, x, y) != bg)
+        .count();
+    assert!(
+        left_badge_px > 200,
+        "expected left swipe badge pixels, got {left_badge_px}"
+    );
+    assert!(
+        right_badge_px > 200,
+        "expected right swipe badge pixels, got {right_badge_px}"
+    );
+
+    // 2. PrintableTemplate mode aligns divider inside map_rect and clips strictly to map_rect.
+    let mut tpl_spec = CartographicOverlaySpec::from_options(
+        &bare_options(ExportMapLayout::PrintableTemplate),
+        1.0,
+        10.0,
+        0.0,
+        None,
+    );
+    tpl_spec.swipe_divider = Some(divider);
+    let plan = plan_template_layout(map_w, map_h, &tpl_spec).expect("template plan");
+    let (out_w, out_h, out_rgba) =
+        composite_cartographic_export(map_w, map_h, solid_rgba(map_w, map_h, bg), &tpl_spec)
+            .expect("template swipe composite");
+
+    let map_x = plan.map_rect.x as u32;
+    let map_y = plan.map_rect.y as u32;
+    assert_eq!(
+        pixel_at(&out_rgba, out_w, map_x + expected_x, map_y + mid_y),
+        INK_PRIMARY,
+        "template swipe divider must sit at map_rect.x + snap_split_x"
+    );
+    // Above and below map_rect (outside the 1 px border) must remain SHEET_BG.
+    assert_eq!(
+        pixel_at(&out_rgba, out_w, map_x + expected_x, 0),
+        SHEET_BG,
+        "swipe divider must not bleed above template map frame"
+    );
+    assert_eq!(
+        pixel_at(&out_rgba, out_w, map_x + expected_x, out_h - 1),
+        SHEET_BG,
+        "swipe divider must not bleed below template map frame"
+    );
+
+    // Edge/non-finite split_t values must never panic.
+    for edge_t in [0.0_f32, 1.0, f32::NAN, -2.0, 5.0] {
+        let mut edge_spec = vp_spec.clone();
+        edge_spec.swipe_divider = Some(ExportSwipeDivider {
+            split_t: edge_t,
+            left_label: "Left".to_owned(),
+            right_label: "Right".to_owned(),
+        });
+        let _ =
+            composite_cartographic_export(map_w, map_h, solid_rgba(map_w, map_h, bg), &edge_spec)
+                .expect("edge split_t composite succeeds");
     }
 }

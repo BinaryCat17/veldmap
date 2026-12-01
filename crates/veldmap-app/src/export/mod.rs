@@ -17,6 +17,7 @@ pub(crate) use geotiff_types::{
 pub(crate) use png::composite_cartographic_export;
 pub(crate) use png_types::{
     CartographicExportOptions, CartographicOverlaySpec, ExportCrsProvenance, ExportKpiColumn,
-    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, MAX_EXPORT_KPI_ROWS,
-    MAX_EXPORT_LEGEND_SWATCHES, PendingPngExport,
+    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportMapLayout, ExportSwipeDivider,
+    ExportVectorLabel, MAX_EXPORT_KPI_ROWS, MAX_EXPORT_LEGEND_SWATCHES, MAX_EXPORT_VECTOR_LABELS,
+    PendingPngExport,
 };

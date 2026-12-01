@@ -226,8 +226,21 @@ fn open_modal_refreshes_stale_auto_caption_but_preserves_user_edited_title() {
 #[test]
 fn state_transitions_handle_modal_refresh_submission_and_bridge_errors() {
     let mut ctrl = PngExportController::new(test_wakeup());
+    assert!(!ctrl.has_unsubmitted_capture());
     assert!(ctrl.begin_capture(PathBuf::from("scene.png"), test_spec()));
-    ctrl.refresh_capture_metrics(2.0, 25.0, 45.0);
+    assert!(ctrl.has_unsubmitted_capture());
+    let sample_labels = vec![ExportVectorLabel {
+        text: "Parcel A-1".to_owned(),
+        norm_pos: [0.25, 0.5],
+        font_size_pt: 11.0,
+        accent_rgb: [96, 178, 92],
+    }];
+    let sample_swipe = Some(ExportSwipeDivider {
+        split_t: 0.4,
+        left_label: "2024-06-01".to_owned(),
+        right_label: "2024-07-15".to_owned(),
+    });
+    ctrl.refresh_capture_metrics(2.0, 25.0, 45.0, sample_labels.clone(), sample_swipe.clone());
     // Duplicate begin_capture while busy returns false and is ignored.
     assert!(!ctrl.begin_capture(PathBuf::from("ignored.png"), test_spec()));
     assert_eq!(
@@ -240,18 +253,43 @@ fn state_transitions_handle_modal_refresh_submission_and_bridge_errors() {
             .map(|c| c.spec.pixels_per_point),
         Some(2.0)
     );
+    assert_eq!(
+        ctrl.active_capture
+            .as_ref()
+            .map(|c| c.spec.vector_labels.as_slice()),
+        Some(sample_labels.as_slice())
+    );
+    assert_eq!(
+        ctrl.active_capture
+            .as_ref()
+            .and_then(|c| c.spec.swipe_divider.clone()),
+        sample_swipe
+    );
 
     let bridge = ctrl
         .take_bridge_for_callback()
         .expect("bridge handed to callback");
+    assert!(!ctrl.has_unsubmitted_capture());
     assert!(ctrl.take_bridge_for_callback().is_none());
-    // Metrics are frozen after GPU submission.
-    ctrl.refresh_capture_metrics(3.0, 99.0, 180.0);
+    // Metrics, labels, and swipe divider are frozen after GPU submission.
+    ctrl.refresh_capture_metrics(3.0, 99.0, 180.0, Vec::new(), None);
     assert_eq!(
         ctrl.active_capture
             .as_ref()
             .map(|c| c.spec.pixels_per_point),
         Some(2.0)
+    );
+    assert_eq!(
+        ctrl.active_capture
+            .as_ref()
+            .map(|c| c.spec.vector_labels.len()),
+        Some(1)
+    );
+    assert!(
+        ctrl.active_capture
+            .as_ref()
+            .and_then(|c| c.spec.swipe_divider.as_ref())
+            .is_some()
     );
     assert!(ctrl.advance_capture_state().is_none());
     assert!(ctrl.is_busy());
@@ -682,4 +720,58 @@ fn pending_png_export_freezes_template_options_kpi_legend_and_crs() {
     assert_eq!(spec.provenance.as_deref(), Some("Frozen Provenance"));
     assert!(spec.kpi_table.is_some());
     assert!(spec.legend.is_some());
+}
+
+#[test]
+fn build_export_vector_labels_normalizes_viewport_coords_and_caps_at_160() {
+    let viewport = [120.0_f32, 40.0, 800.0, 400.0];
+    let mut raw = vec![
+        // Blank and non-finite entries must be skipped cleanly before counting toward cap.
+        ProjectedVectorLabel {
+            text: "   ".to_owned(),
+            screen_pos: [320.0, 140.0],
+            font_size_pt: 11.0,
+            accent_rgb: [10, 20, 30],
+        },
+        ProjectedVectorLabel {
+            text: "NaN Pos".to_owned(),
+            screen_pos: [f32::NAN, 140.0],
+            font_size_pt: 11.0,
+            accent_rgb: [10, 20, 30],
+        },
+    ];
+    for i in 0..(MAX_EXPORT_VECTOR_LABELS + 25) {
+        raw.push(ProjectedVectorLabel {
+            text: format!("Parcel-{i}"),
+            screen_pos: [120.0 + (i as f32) * 4.0, 40.0 + 100.0],
+            font_size_pt: if i == 0 { f32::NAN } else { 12.5 },
+            accent_rgb: [96, 178, 92],
+        });
+    }
+
+    let exported = build_export_vector_labels(&raw, viewport);
+    assert_eq!(exported.len(), MAX_EXPORT_VECTOR_LABELS);
+    assert_eq!(exported[0].text, "Parcel-0");
+    assert!((exported[0].norm_pos[0] - 0.0).abs() < 1e-6);
+    assert!((exported[0].norm_pos[1] - 0.25).abs() < 1e-6);
+    assert!((exported[0].font_size_pt - 11.0).abs() < 1e-6);
+    assert_eq!(exported[10].text, "Parcel-10");
+    assert!((exported[10].norm_pos[0] - (40.0 / 800.0)).abs() < 1e-6);
+    assert!((exported[10].norm_pos[1] - 0.25).abs() < 1e-6);
+
+    // Zero/invalid viewport returns empty without NaN/Inf.
+    assert!(build_export_vector_labels(&raw, [0.0, 0.0, 0.0, 400.0]).is_empty());
+
+    // Swipe divider helper clamps split_t and trims side labels.
+    let clamped = build_export_swipe_divider(
+        f32::NAN,
+        " 2024-06-01 ".to_owned(),
+        "  2024-07-15  ".to_owned(),
+    );
+    assert!((clamped.split_t - 0.5).abs() < 1e-6);
+    assert_eq!(clamped.left_label, "2024-06-01");
+    assert_eq!(clamped.right_label, "2024-07-15");
+
+    let edge = build_export_swipe_divider(1.75, "Left".to_owned(), "Right".to_owned());
+    assert!((edge.split_t - 1.0).abs() < 1e-6);
 }

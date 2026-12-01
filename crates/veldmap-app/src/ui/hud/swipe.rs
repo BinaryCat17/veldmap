@@ -30,6 +30,24 @@ pub(crate) enum SwipeHudMode {
     },
 }
 
+impl SwipeHudMode {
+    /// Resolve the `(left, right)` badge labels for the active swipe curtain
+    /// (shared by the live HUD and off-thread cartographic PNG export).
+    pub(crate) fn side_labels(&self, layers: &[LayerListEntry]) -> (String, String) {
+        match self {
+            Self::BetweenLayers { left, right } => (
+                format_swipe_side_label(*left, layers),
+                format_swipe_side_label(*right, layers),
+            ),
+            Self::IntraLayerEpochs {
+                left_label,
+                right_label,
+                ..
+            } => (left_label.clone(), right_label.clone()),
+        }
+    }
+}
+
 /// Paint the HiDPI-snapped split-screen swipe curtain divider line and
 /// draggable grip handle onto `painter`.
 pub(crate) fn paint_swipe_curtain(
@@ -102,17 +120,7 @@ pub(crate) fn paint_swipe_curtain(
             painter.galley(pill.min + pad, galley, egui::Color32::WHITE);
         }
     };
-    let (left_label, right_label) = match mode {
-        SwipeHudMode::BetweenLayers { left, right } => (
-            format_swipe_side_label(*left, layers),
-            format_swipe_side_label(*right, layers),
-        ),
-        SwipeHudMode::IntraLayerEpochs {
-            left_label,
-            right_label,
-            ..
-        } => (left_label.clone(), right_label.clone()),
-    };
+    let (left_label, right_label) = mode.side_labels(layers);
     paint_side(&left_label, x, true);
     paint_side(&right_label, x, false);
 }

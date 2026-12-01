@@ -20,18 +20,22 @@ use crate::analytics::{
     LeaderboardSortColumn, build_field_leaderboard, build_forestry_stand_table,
     sort_field_leaderboard, sort_forestry_stand_table,
 };
+use crate::clamp_unit_ratio;
 use crate::colormap::ColorbarInfo;
 use crate::export::{
     CartographicExportOptions, CartographicOverlaySpec, ExportCrsProvenance, ExportKpiColumn,
-    ExportKpiTable, ExportLegend, ExportLegendSwatch, MAX_EXPORT_KPI_ROWS,
-    MAX_EXPORT_LEGEND_SWATCHES, PendingPngExport, composite_cartographic_export,
+    ExportKpiTable, ExportLegend, ExportLegendSwatch, ExportSwipeDivider, ExportVectorLabel,
+    MAX_EXPORT_KPI_ROWS, MAX_EXPORT_LEGEND_SWATCHES, MAX_EXPORT_VECTOR_LABELS, PendingPngExport,
+    composite_cartographic_export,
 };
 use crate::format;
 use crate::layers::{
     CatalogMosaicCompareMode, LayerId, LayerSummary, LayerSummaryKind, TimelineCompareMode,
 };
 use crate::storage::settings::BasemapSelection;
-use crate::vectors::{ParcelTableSnapshot, VectorFillMode, VectorLayerSummary};
+use crate::vectors::{
+    ParcelTableSnapshot, ProjectedVectorLabel, VectorFillMode, VectorLayerSummary,
+};
 
 use super::swipe::AppSwipeTarget;
 use super::viewport_bridge::PngReadbackBridge;
@@ -160,23 +164,38 @@ impl PngExportController {
         true
     }
 
-    /// Refresh viewport-dependent cartographic metrics right before arming the
-    /// paint callback so scale bar and North arrow match the exact captured
-    /// framebuffer even if the window resized while the Save dialog was open
-    /// (while keeping frozen [`PendingPngExport`] options/KPI/legend/provenance
+    /// Return `true` while an armed capture has not yet been submitted to the
+    /// GPU paint callback, allowing `app/layout.rs` to project capture-frame
+    /// labels and swipe state without allocating on ordinary interactive frames.
+    pub(super) fn has_unsubmitted_capture(&self) -> bool {
+        self.active_capture
+            .as_ref()
+            .is_some_and(|c| !c.submitted_to_gpu)
+    }
+
+    /// Refresh viewport-dependent cartographic metrics, projected vector labels,
+    /// and active split-screen swipe divider right before arming the paint
+    /// callback so every overlay matches the exact captured framebuffer even if
+    /// the window resized or panned while the Save dialog was open (while
+    /// keeping frozen [`PendingPngExport`] options/KPI/legend/provenance
     /// untouched).
     pub(super) fn refresh_capture_metrics(
         &mut self,
         pixels_per_point: f32,
         m_per_pt: f64,
         heading_deg: f64,
+        mut vector_labels: Vec<ExportVectorLabel>,
+        swipe_divider: Option<ExportSwipeDivider>,
     ) {
         if let Some(capture) = self.active_capture.as_mut()
             && !capture.submitted_to_gpu
         {
+            vector_labels.truncate(MAX_EXPORT_VECTOR_LABELS);
             capture.spec.pixels_per_point = pixels_per_point;
             capture.spec.m_per_pt = m_per_pt;
             capture.spec.heading_deg = heading_deg;
+            capture.spec.vector_labels = vector_labels;
+            capture.spec.swipe_divider = swipe_divider;
         }
     }
 
@@ -902,6 +921,66 @@ pub(super) fn build_export_crs_provenance(
         vector_crs_label,
         datum_warning,
         is_web_mercator,
+    }
+}
+
+/// Convert screen-space [`ProjectedVectorLabel`]s into viewport-normalized
+/// [`ExportVectorLabel`] DTOs bounded to [`MAX_EXPORT_VECTOR_LABELS`].
+///
+/// `viewport_rect` is `[left, top, width, height]` in logical points matching
+/// the rectangle passed to `VectorManager::project_labels`.
+pub(super) fn build_export_vector_labels(
+    labels: &[ProjectedVectorLabel],
+    viewport_rect: [f32; 4],
+) -> Vec<ExportVectorLabel> {
+    let [rect_left, rect_top, rect_w, rect_h] = viewport_rect;
+    if labels.is_empty()
+        || !rect_w.is_finite()
+        || !rect_h.is_finite()
+        || rect_w <= 0.0
+        || rect_h <= 0.0
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(labels.len().min(MAX_EXPORT_VECTOR_LABELS));
+    for label in labels {
+        if out.len() >= MAX_EXPORT_VECTOR_LABELS {
+            break;
+        }
+        let text = label.text.trim();
+        if text.is_empty() || !label.screen_pos[0].is_finite() || !label.screen_pos[1].is_finite() {
+            continue;
+        }
+        let norm_x = (label.screen_pos[0] - rect_left) / rect_w;
+        let norm_y = (label.screen_pos[1] - rect_top) / rect_h;
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            continue;
+        }
+        out.push(ExportVectorLabel {
+            text: text.to_owned(),
+            norm_pos: [norm_x, norm_y],
+            font_size_pt: if label.font_size_pt.is_finite() {
+                label.font_size_pt.clamp(9.0, 20.0)
+            } else {
+                11.0
+            },
+            accent_rgb: label.accent_rgb,
+        });
+    }
+    out
+}
+
+/// Build an [`ExportSwipeDivider`] DTO with normalized `split_t` clamped into
+/// `[0.0, 1.0]` for off-thread cartographic compositing.
+pub(super) fn build_export_swipe_divider(
+    split_t: f32,
+    left_label: String,
+    right_label: String,
+) -> ExportSwipeDivider {
+    ExportSwipeDivider {
+        split_t: clamp_unit_ratio(split_t),
+        left_label: left_label.trim().to_owned(),
+        right_label: right_label.trim().to_owned(),
     }
 }
 
