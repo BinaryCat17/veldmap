@@ -47,13 +47,13 @@ pub(crate) use scratch::{ScratchDemand, estimate_viewport_target_vram_bytes};
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot::DrawTile;
 pub use snapshot::{
-    DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawDemMosaicGeocell, DrawDemMosaicLayer,
-    DrawDisplayEpoch, DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
-    DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScratchBand, DrawScratchBandPiece,
-    DrawScratchMask, DrawSnapshot, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
-    DrawTemporalDiffLayer, DrawTemporalEpochSwipeLayer, DrawVectorId, DrawVectorLayer,
-    DrawXyzOverlayLayer, DrawXyzOverlayTile, OverlayMeshKey, OverlayVertexLayout,
-    ReliefTrackParams, SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
+    DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawDemMosaicLayer, DrawDisplayEpoch,
+    DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
+    DrawOverlayTrack, DrawQaMaskConfig, DrawScaledPatchSet, DrawScratchBand, DrawScratchMask,
+    DrawSnapshot, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer,
+    DrawTemporalEpochSwipeLayer, DrawVectorId, DrawVectorLayer, DrawXyzOverlayLayer,
+    DrawXyzOverlayTile, OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams,
+    SnapshotBuildParams, TileCarrierPolicy, WarpPatchSet,
 };
 pub use swipe::{SwipeRenderState, snap_split_x};
 pub(crate) use swipe::{SwipeSide, swipe_excluded_side_at_divider};

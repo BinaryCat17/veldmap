@@ -25,9 +25,9 @@ use super::super::runtime::OverlayRuntime;
 use super::super::stack::LayerStack;
 use super::resolve::resolve_all_layer_probes;
 use super::sample::{
-    ProbeBandInput, ProbeSampler, ProbeStep, TerrainWindowOutcome, build_layer_probe_job,
-    eval_layer_probe_job, is_lossless_in_chunk_cache, sample_local_terrain_3x3,
-    sample_terrain_3x3_via_sample_band, terrain_readout_from_window,
+    ProbeBandInput, ProbeSampler, ProbeStep, TerrainJobSource, TerrainWindowOutcome,
+    build_layer_probe_job, eval_layer_probe_job, eval_open_terrain, is_lossless_in_chunk_cache,
+    sample_local_terrain_3x3, sample_terrain_3x3_via_sample_band,
 };
 use super::{CursorReadout, CursorReadoutValue, CursorSwipeFilter};
 
@@ -292,90 +292,87 @@ impl ProbeSampler for ClickInspectSampler<'_> {
         probe_band_on_click(self.eval_ctx, input, self.cancel)
     }
 
-    fn sample_terrain_3x3(
+    fn sample_terrain(
         &mut self,
-        input: &mut ProbeBandInput,
-        px: u32,
-        py: u32,
-        width: u32,
-        height: u32,
-    ) -> ProbeStep<TerrainWindowOutcome> {
-        if !input.managed.source.is_remote() {
-            sample_local_terrain_3x3(
-                self.eval_ctx.runtime(),
-                input,
-                px,
-                py,
-                width,
-                height,
-                self.cancel,
-            )
-        } else {
-            self.probe_remote_terrain_3x3(input, px, py, width, height)
-        }
-    }
-
-    fn probe_unopened_dem_geocell(
-        &mut self,
-        url: &str,
-        lat_deg: f64,
-        lon_deg: f64,
+        source: TerrainJobSource,
         vertical_label: Option<String>,
     ) -> ProbeStep<CursorReadoutValue> {
-        let band_spec = match open_dem_mosaic_geocell_url(self.eval_ctx.runtime(), url, self.cancel)
-        {
-            Ok(Some(spec)) => spec,
-            Ok(None) => return ProbeStep::Ok(CursorReadoutValue::Nodata),
-            Err(_) if self.cancel.is_cancelled() => return ProbeStep::Cancelled,
-            Err(_) => return ProbeStep::Ok(CursorReadoutValue::Unavailable),
-        };
-        let (width, height) = (band_spec.width(), band_spec.height());
-        let Some((px, py)) = frame_pixel_at(&band_spec.frame, width, height, lat_deg, lon_deg)
-        else {
-            return ProbeStep::Ok(CursorReadoutValue::Nodata);
-        };
-        self.resolved_pixel = Some((px, py));
-        self.resolved_pixel_size_m = band_spec.frame.pixel_size_m(width, height);
-        let desc = band_spec.managed.source.description();
-        let scale_offset = desc
-            .band_info(BandKey::Index(0))
-            .map_or((1.0, 0.0), |b| (b.scale, b.offset));
-        let resolved_vertical_label = desc
-            .vertical_label_for_band(BandKey::Index(0))
-            .or(vertical_label);
-        let mut input = ProbeBandInput {
-            label: "DEM".to_owned(),
-            managed: band_spec.managed,
-            pixel: Some((px, py)),
-            scale_offset,
-            value_scale: 1.0,
-            qa_maskable_nodata: None,
-        };
-        let (window, has_unavailable) =
-            match self.probe_remote_terrain_3x3(&mut input, px, py, width, height) {
-                ProbeStep::Cancelled => return ProbeStep::Cancelled,
-                ProbeStep::Ok(TerrainWindowOutcome::Nodata) => {
+        let (input, frame, width, height, z_to_metres, resolved_label) = match source {
+            TerrainJobSource::Open {
+                input,
+                frame,
+                width,
+                height,
+                z_to_metres,
+            } => (*input, frame, width, height, z_to_metres, vertical_label),
+            TerrainJobSource::LazyGeocellUrl {
+                url,
+                lat_deg,
+                lon_deg,
+            } => {
+                let band_spec =
+                    match open_dem_mosaic_geocell_url(self.eval_ctx.runtime(), &url, self.cancel) {
+                        Ok(Some(spec)) => spec,
+                        Ok(None) => return ProbeStep::Ok(CursorReadoutValue::Nodata),
+                        Err(_) if self.cancel.is_cancelled() => return ProbeStep::Cancelled,
+                        Err(_) => return ProbeStep::Ok(CursorReadoutValue::Unavailable),
+                    };
+                let (width, height) = (band_spec.width(), band_spec.height());
+                let Some((px, py)) =
+                    frame_pixel_at(&band_spec.frame, width, height, lat_deg, lon_deg)
+                else {
                     return ProbeStep::Ok(CursorReadoutValue::Nodata);
-                }
-                ProbeStep::Ok(TerrainWindowOutcome::Unavailable) => {
-                    return ProbeStep::Ok(CursorReadoutValue::Unavailable);
-                }
-                ProbeStep::Ok(TerrainWindowOutcome::Window {
-                    window,
-                    has_unavailable,
-                }) => (window, has_unavailable),
-            };
-        ProbeStep::Ok(terrain_readout_from_window(
-            &band_spec.frame,
+                };
+                self.resolved_pixel = Some((px, py));
+                self.resolved_pixel_size_m = band_spec.frame.pixel_size_m(width, height);
+                let desc = band_spec.managed.source.description();
+                let scale_offset = desc
+                    .band_info(BandKey::Index(0))
+                    .map_or((1.0, 0.0), |b| (b.scale, b.offset));
+                let resolved_label = desc
+                    .vertical_label_for_band(BandKey::Index(0))
+                    .or(vertical_label);
+                let input = ProbeBandInput {
+                    label: "DEM".to_owned(),
+                    managed: band_spec.managed,
+                    pixel: Some((px, py)),
+                    scale_offset,
+                    value_scale: 1.0,
+                    qa_maskable_nodata: None,
+                };
+                (
+                    input,
+                    band_spec.frame,
+                    width,
+                    height,
+                    band_spec.vertical_to_metres,
+                    resolved_label,
+                )
+            }
+        };
+        eval_open_terrain(
+            input,
+            &frame,
             width,
             height,
-            px,
-            py,
-            window,
-            band_spec.vertical_to_metres,
-            resolved_vertical_label,
-            has_unavailable,
-        ))
+            z_to_metres,
+            resolved_label,
+            |inp, px, py, w, h| {
+                if !inp.managed.source.is_remote() {
+                    sample_local_terrain_3x3(
+                        self.eval_ctx.runtime(),
+                        inp,
+                        px,
+                        py,
+                        w,
+                        h,
+                        self.cancel,
+                    )
+                } else {
+                    self.probe_remote_terrain_3x3(inp, px, py, w, h)
+                }
+            },
+        )
     }
 }
 

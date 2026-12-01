@@ -21,10 +21,8 @@ use crate::colormap::CategoricalPaletteId;
 
 use super::super::asset::RasterAsset;
 use super::super::band_math::{
-    BandChannelSample, BandMathBand, BandMathOperand, BandMathReadout, BandMathStyle,
-    qa_cpu_maskable_nodata_value,
+    BandChannelSample, BandMathReadout, BandMathStyle, qa_cpu_maskable_nodata_value,
 };
-use super::super::dem_mosaic::GeocellCoord;
 use super::super::eval::{
     EvalPixelOutcome, ManagedBandSource, QaMaskConfig, eval_scalar_from_samples,
     eval_temporal_delta, gather_3x3_window,
@@ -32,8 +30,8 @@ use super::super::eval::{
 use super::super::mosaic::SceneProvenance;
 use super::super::runtime::OverlayRuntime;
 use super::resolve::{
-    ProbeTarget, ResolvedProbe, ResolvedProbeTarget, ResolvedScene, ResolvedSceneContent,
-    asset_pixel_at,
+    ProbeTarget, ResolvedBandSlot, ResolvedProbe, ResolvedProbeTarget, ResolvedScene,
+    ResolvedSceneContent, TerrainProbeSource, asset_pixel_at,
 };
 use super::{CursorProbeGuard, CursorReadoutValue, DiffEpochSample, TemporalDiffReadout};
 
@@ -161,6 +159,23 @@ pub(super) struct DiffSceneJob {
     pub(super) spec: DiffEpochProbeSpec,
 }
 
+/// Backing source for [`LayerProbeJob::Terrain`]: either an already-open DEM
+/// asset or an unopened remote `DemMosaic` geocell URL opened lazily on click.
+pub(super) enum TerrainJobSource {
+    Open {
+        input: Box<ProbeBandInput>,
+        frame: Arc<Frame>,
+        width: u32,
+        height: u32,
+        z_to_metres: f64,
+    },
+    LazyGeocellUrl {
+        url: String,
+        lat_deg: f64,
+        lon_deg: f64,
+    },
+}
+
 pub(super) enum LayerProbeJob {
     /// 1 scene (`SingleRaster`, `BandMath`, non-diff `Timeline`) or 1..N
     /// topmost-first scenes (`CatalogMosaic`) with cloud-hole/nodata fallthrough.
@@ -176,89 +191,36 @@ pub(super) enum LayerProbeJob {
         scenes_a: Vec<DiffSceneJob>,
         scenes_b: Vec<DiffSceneJob>,
     },
-    /// Analytical `3×3` terrain relief (`Elevation`, `Slope (°)`, `Aspect`).
+    /// Analytical `3×3` terrain relief (`Elevation`, `Slope (°)`, `Aspect`),
+    /// backed by an open DEM asset or a lazy unopened `DemMosaic` geocell URL.
     Terrain {
-        input: Box<ProbeBandInput>,
-        frame: Arc<Frame>,
-        width: u32,
-        height: u32,
-        vertical_label: Option<String>,
-        z_to_metres: f64,
-    },
-    /// Unopened remote `DemMosaic` geocell (Click-to-Inspect only).
-    DemMosaicUnopened {
-        url: String,
-        lat_deg: f64,
-        lon_deg: f64,
+        source: TerrainJobSource,
         vertical_label: Option<String>,
     },
 }
 
-fn make_bm_inputs(
-    bands: &[RasterAsset],
-    qa: Option<&RasterAsset>,
-    qa_mask: &QaMaskConfig,
-    target: ProbeTarget,
-    capture_remote_refresh: bool,
-) -> (Vec<ProbeBandInput>, Option<ProbeBandInput>) {
-    let band_inputs = bands
-        .iter()
-        .map(|a| {
-            ProbeBandInput::from_asset(
-                a,
-                asset_pixel_at(a, target.lat_deg, target.lon_deg),
-                None,
-                1.0,
-                capture_remote_refresh,
-            )
-        })
-        .collect();
-    let qa_input = qa.map(|a| {
-        ProbeBandInput::from_asset(
-            a,
-            asset_pixel_at(a, target.lat_deg, target.lon_deg),
-            Some(qa_mask),
-            1.0,
-            capture_remote_refresh,
-        )
-    });
-    (band_inputs, qa_input)
-}
-
-fn make_bm_operand_slots(
-    bands: &[BandMathBand],
+fn make_bm_band_slots(
+    bands: &[ResolvedBandSlot<'_>],
     qa: Option<&RasterAsset>,
     qa_mask: &QaMaskConfig,
     target: ProbeTarget,
     capture_remote_refresh: bool,
 ) -> (Vec<ProbeBandSlot>, Option<ProbeBandInput>) {
-    let coord = GeocellCoord::from_lat_lon(target.lat_deg, target.lon_deg);
     let band_slots = bands
         .iter()
-        .map(|b| match &b.operand {
-            BandMathOperand::Asset(a) => ProbeBandSlot::Open(Box::new(ProbeBandInput::from_asset(
-                a,
-                asset_pixel_at(a, target.lat_deg, target.lon_deg),
-                None,
-                b.value_scale,
-                capture_remote_refresh,
-            ))),
-            BandMathOperand::DemMosaic(dm) => {
-                if let Some(c) = coord
-                    && let Some(a) = dm.open_asset(c)
-                {
-                    let scale = a.vertical_to_metres() * b.value_scale;
-                    ProbeBandSlot::Open(Box::new(ProbeBandInput::from_asset(
-                        a,
-                        asset_pixel_at(a, target.lat_deg, target.lon_deg),
-                        None,
-                        scale,
-                        capture_remote_refresh,
-                    )))
-                } else {
-                    ProbeBandSlot::Unavailable { label: b.label() }
-                }
+        .map(|slot| match slot {
+            ResolvedBandSlot::Open { asset, value_scale } => {
+                ProbeBandSlot::Open(Box::new(ProbeBandInput::from_asset(
+                    asset,
+                    asset_pixel_at(asset, target.lat_deg, target.lon_deg),
+                    None,
+                    *value_scale,
+                    capture_remote_refresh,
+                )))
             }
+            ResolvedBandSlot::Unavailable { label } => ProbeBandSlot::Unavailable {
+                label: label.clone(),
+            },
         })
         .collect();
     let qa_input = qa.map(|a| {
@@ -280,7 +242,7 @@ fn build_scene_probe_job(
     target: ProbeTarget,
     capture_remote_refresh: bool,
 ) -> SceneProbeJob {
-    let content = match scene.content {
+    let content = match &scene.content {
         ResolvedSceneContent::Single(asset) => SceneProbeContent::Single {
             input: Box::new(ProbeBandInput::from_asset(
                 asset,
@@ -291,25 +253,22 @@ fn build_scene_probe_job(
             )),
             categorical_palette,
         },
-        ResolvedSceneContent::BandSet { bands, qa } => {
+        ResolvedSceneContent::Bands { bands, qa, .. } => {
             if let Some(style) = band_math_style {
                 let qa_mask = QaMaskConfig::from_style(style);
-                let (band_inputs, qa_input) =
-                    make_bm_inputs(bands, qa, &qa_mask, target, capture_remote_refresh);
+                let (band_slots, qa_input) =
+                    make_bm_band_slots(bands, *qa, &qa_mask, target, capture_remote_refresh);
                 SceneProbeContent::BandMath {
                     expr: style.compiled_expr().map(Box::new),
                     formula_label: style.recipe_label().to_owned(),
                     qa_mask,
-                    bands: band_inputs
-                        .into_iter()
-                        .map(|b| ProbeBandSlot::Open(Box::new(b)))
-                        .collect(),
+                    bands: band_slots,
                     qa: qa_input.map(Box::new),
                 }
-            } else {
+            } else if let Some(first_asset) = bands.first().and_then(ResolvedBandSlot::asset) {
                 SceneProbeContent::Single {
                     input: Box::new(ProbeBandInput::from_asset(
-                        &bands[0],
+                        first_asset,
                         scene.pixel,
                         None,
                         1.0,
@@ -317,23 +276,14 @@ fn build_scene_probe_job(
                     )),
                     categorical_palette,
                 }
-            }
-        }
-        ResolvedSceneContent::BandOperands { bands, qa } => {
-            let qa_mask =
-                band_math_style.map_or_else(QaMaskConfig::disabled, QaMaskConfig::from_style);
-            let (band_slots, qa_input) =
-                make_bm_operand_slots(bands, qa, &qa_mask, target, capture_remote_refresh);
-            SceneProbeContent::BandMath {
-                expr: band_math_style
-                    .and_then(BandMathStyle::compiled_expr)
-                    .map(Box::new),
-                formula_label: band_math_style
-                    .map(|s| s.recipe_label().to_owned())
-                    .unwrap_or_default(),
-                qa_mask,
-                bands: band_slots,
-                qa: qa_input.map(Box::new),
+            } else {
+                SceneProbeContent::BandMath {
+                    expr: None,
+                    formula_label: String::new(),
+                    qa_mask: QaMaskConfig::disabled(),
+                    bands: Vec::new(),
+                    qa: None,
+                }
             }
         }
     };
@@ -350,7 +300,7 @@ fn build_diff_scene_job(
     target: ProbeTarget,
     capture_remote_refresh: bool,
 ) -> DiffSceneJob {
-    let spec = match scene.content {
+    let spec = match &scene.content {
         ResolvedSceneContent::Single(asset) => DiffEpochProbeSpec {
             expr: None,
             qa_mask: QaMaskConfig::disabled(),
@@ -365,26 +315,16 @@ fn build_diff_scene_job(
             )],
             qa: None,
         },
-        ResolvedSceneContent::BandSet { bands, qa } => {
-            let qa_mask = band_math_style
-                .map(QaMaskConfig::from_style)
-                .unwrap_or_else(QaMaskConfig::disabled);
-            let (band_inputs, qa_input) =
-                make_bm_inputs(bands, qa, &qa_mask, target, capture_remote_refresh);
-            DiffEpochProbeSpec {
-                expr: band_math_style.and_then(BandMathStyle::compiled_expr),
-                qa_mask,
-                bands: band_inputs,
-                qa: qa_input,
-            }
-        }
-        ResolvedSceneContent::BandOperands { bands, qa } => {
+        ResolvedSceneContent::Bands { bands, qa, .. } => {
             let qa_mask = band_math_style
                 .map(QaMaskConfig::from_style)
                 .unwrap_or_else(QaMaskConfig::disabled);
             let band_inputs = bands
                 .iter()
-                .filter_map(|b| b.as_asset().map(|a| (a, b.value_scale)))
+                .filter_map(|slot| match slot {
+                    ResolvedBandSlot::Open { asset, value_scale } => Some((*asset, *value_scale)),
+                    ResolvedBandSlot::Unavailable { .. } => None,
+                })
                 .map(|(a, vs)| {
                     ProbeBandInput::from_asset(
                         a,
@@ -465,16 +405,10 @@ pub(super) fn build_layer_probe_job(
                 scenes_b
                     .first()
                     .or_else(|| scenes_a.first())
-                    .map(|s| s.content),
+                    .map(|s| &s.content),
                 *band_math_style,
             ) {
-                (
-                    Some(
-                        ResolvedSceneContent::BandSet { .. }
-                        | ResolvedSceneContent::BandOperands { .. },
-                    ),
-                    Some(style),
-                ) => {
+                (Some(ResolvedSceneContent::Bands { .. }), Some(style)) => {
                     format!("Δ{}", style.recipe_label())
                 }
                 _ => "Δ".to_owned(),
@@ -514,42 +448,45 @@ pub(super) fn build_layer_probe_job(
             )
         }
         ResolvedProbeTarget::Terrain {
-            asset,
+            source,
             vertical_label,
             ..
-        } => {
-            let input = ProbeBandInput::from_asset(
-                asset,
-                Some(resolved.target.pixel),
-                None,
-                1.0,
-                capture_remote_refresh,
-            );
-            let desc = asset.description();
-            (
+        } => match source {
+            TerrainProbeSource::Open(asset) => {
+                let input = ProbeBandInput::from_asset(
+                    asset,
+                    Some(resolved.target.pixel),
+                    None,
+                    1.0,
+                    capture_remote_refresh,
+                );
+                let desc = asset.description();
+                (
+                    LayerProbeJob::Terrain {
+                        source: TerrainJobSource::Open {
+                            input: Box::new(input),
+                            frame: Arc::clone(asset.geo().frame()),
+                            width: desc.width,
+                            height: desc.height,
+                            z_to_metres: asset.vertical_to_metres(),
+                        },
+                        vertical_label: vertical_label.clone(),
+                    },
+                    resolved.is_remote,
+                )
+            }
+            TerrainProbeSource::LazyGeocellUrl(url) => (
                 LayerProbeJob::Terrain {
-                    input: Box::new(input),
-                    frame: Arc::clone(asset.geo().frame()),
-                    width: desc.width,
-                    height: desc.height,
+                    source: TerrainJobSource::LazyGeocellUrl {
+                        url: url.clone(),
+                        lat_deg: resolved.target.lat_deg,
+                        lon_deg: resolved.target.lon_deg,
+                    },
                     vertical_label: vertical_label.clone(),
-                    z_to_metres: asset.vertical_to_metres(),
                 },
-                resolved.is_remote,
-            )
-        }
-        ResolvedProbeTarget::DemMosaicUnopened {
-            url,
-            vertical_label,
-        } => (
-            LayerProbeJob::DemMosaicUnopened {
-                url: url.clone(),
-                lat_deg: resolved.target.lat_deg,
-                lon_deg: resolved.target.lon_deg,
-                vertical_label: Some((*vertical_label).to_owned()),
-            },
-            true,
-        ),
+                true,
+            ),
+        },
     }
 }
 
@@ -629,28 +566,16 @@ pub(super) enum TerrainWindowOutcome {
     Unavailable,
 }
 
-/// Strategy supplying single-pixel band samples and `3×3` elevation windows to
-/// [`eval_layer_probe_job`] (cache-only on hover vs. batched remote fetches on
-/// Click-to-Inspect).
+/// Strategy supplying single-pixel band samples and analytical `3×3` terrain
+/// readouts to [`eval_layer_probe_job`] (cache-only on hover vs. batched
+/// remote fetches + lazy geocell opens on Click-to-Inspect).
 pub(super) trait ProbeSampler {
     fn sample_band(&mut self, input: &mut ProbeBandInput) -> ProbeStep<BandSample>;
-    fn sample_terrain_3x3(
+    fn sample_terrain(
         &mut self,
-        input: &mut ProbeBandInput,
-        px: u32,
-        py: u32,
-        width: u32,
-        height: u32,
-    ) -> ProbeStep<TerrainWindowOutcome>;
-    fn probe_unopened_dem_geocell(
-        &mut self,
-        _url: &str,
-        _lat_deg: f64,
-        _lon_deg: f64,
-        _vertical_label: Option<String>,
-    ) -> ProbeStep<CursorReadoutValue> {
-        ProbeStep::Ok(CursorReadoutValue::Unavailable)
-    }
+        source: TerrainJobSource,
+        vertical_label: Option<String>,
+    ) -> ProbeStep<CursorReadoutValue>;
 }
 
 /// Return `true` when `SharedChunkCache` (`f32` scientific / `u8|u16`
@@ -816,36 +741,45 @@ pub(super) fn sample_local_terrain_3x3(
     }
 }
 
-/// Convert a sampled `3×3` elevation window into a quantitative
-/// [`CursorReadoutValue::Terrain`] (or `Nodata` if center is missing), shared
-/// across hover, open-geocell Click-to-Inspect, and unopened-geocell
-/// Click-to-Inspect.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal terrain readout conversion helper"
-)]
-pub(super) fn terrain_readout_from_window(
+/// Evaluate an already-open terrain band's `3×3` window via `sample_3x3` into
+/// a quantitative [`CursorReadoutValue::Terrain`] readout, shared across hover
+/// and Click-to-Inspect (both open and lazily-opened `DemMosaic` geocells).
+pub(super) fn eval_open_terrain(
+    mut input: ProbeBandInput,
     frame: &Frame,
     width: u32,
     height: u32,
-    px: u32,
-    py: u32,
-    window: [[Option<f64>; 3]; 3],
     z_to_metres: f64,
     vertical_label: Option<String>,
-    has_unavailable: bool,
-) -> CursorReadoutValue {
+    sample_3x3: impl FnOnce(&mut ProbeBandInput, u32, u32, u32, u32) -> ProbeStep<TerrainWindowOutcome>,
+) -> ProbeStep<CursorReadoutValue> {
+    let Some((px, py)) = input.pixel else {
+        return ProbeStep::Ok(CursorReadoutValue::Nodata);
+    };
+    let (window, has_unavailable) = match sample_3x3(&mut input, px, py, width, height) {
+        ProbeStep::Cancelled => return ProbeStep::Cancelled,
+        ProbeStep::Ok(TerrainWindowOutcome::Nodata) => {
+            return ProbeStep::Ok(CursorReadoutValue::Nodata);
+        }
+        ProbeStep::Ok(TerrainWindowOutcome::Unavailable) => {
+            return ProbeStep::Ok(CursorReadoutValue::Unavailable);
+        }
+        ProbeStep::Ok(TerrainWindowOutcome::Window {
+            window,
+            has_unavailable,
+        }) => (window, has_unavailable),
+    };
     let Some(sample) = sample_terrain_from_3x3(frame, width, height, px, py, window, z_to_metres)
     else {
-        return CursorReadoutValue::Nodata;
+        return ProbeStep::Ok(CursorReadoutValue::Nodata);
     };
-    CursorReadoutValue::Terrain {
+    ProbeStep::Ok(CursorReadoutValue::Terrain {
         elevation: sample.elevation,
         slope_deg: sample.slope_deg,
         aspect_deg: sample.aspect_deg,
         vertical_label,
         has_unavailable,
-    }
+    })
 }
 
 fn eval_band_math_inputs(
@@ -1148,48 +1082,9 @@ pub(super) fn eval_layer_probe_job(
             })
         }
         LayerProbeJob::Terrain {
-            mut input,
-            frame,
-            width,
-            height,
+            source,
             vertical_label,
-            z_to_metres,
-        } => {
-            let Some((px, py)) = input.pixel else {
-                return Some(EvaluatedProbe::value_only(CursorReadoutValue::Nodata));
-            };
-            let (window, has_unavailable) =
-                match sampler.sample_terrain_3x3(&mut input, px, py, width, height) {
-                    ProbeStep::Cancelled => return None,
-                    ProbeStep::Ok(TerrainWindowOutcome::Nodata) => {
-                        return Some(EvaluatedProbe::value_only(CursorReadoutValue::Nodata));
-                    }
-                    ProbeStep::Ok(TerrainWindowOutcome::Unavailable) => {
-                        return Some(EvaluatedProbe::value_only(CursorReadoutValue::Unavailable));
-                    }
-                    ProbeStep::Ok(TerrainWindowOutcome::Window {
-                        window,
-                        has_unavailable,
-                    }) => (window, has_unavailable),
-                };
-            Some(EvaluatedProbe::value_only(terrain_readout_from_window(
-                &frame,
-                width,
-                height,
-                px,
-                py,
-                window,
-                z_to_metres,
-                vertical_label,
-                has_unavailable,
-            )))
-        }
-        LayerProbeJob::DemMosaicUnopened {
-            url,
-            lat_deg,
-            lon_deg,
-            vertical_label,
-        } => match sampler.probe_unopened_dem_geocell(&url, lat_deg, lon_deg, vertical_label) {
+        } => match sampler.sample_terrain(source, vertical_label) {
             ProbeStep::Cancelled => None,
             ProbeStep::Ok(val) => Some(EvaluatedProbe::value_only(val)),
         },
@@ -1220,19 +1115,36 @@ impl ProbeSampler for HoverSampler<'_> {
         }
     }
 
-    fn sample_terrain_3x3(
+    fn sample_terrain(
         &mut self,
-        input: &mut ProbeBandInput,
-        px: u32,
-        py: u32,
-        width: u32,
-        height: u32,
-    ) -> ProbeStep<TerrainWindowOutcome> {
-        if !input.managed.source.is_remote() {
-            sample_local_terrain_3x3(self.rt, input, px, py, width, height, self.cancel)
-        } else {
-            sample_terrain_3x3_via_sample_band(self.rt, input, px, py, width, height, self.cancel)
-        }
+        source: TerrainJobSource,
+        vertical_label: Option<String>,
+    ) -> ProbeStep<CursorReadoutValue> {
+        let TerrainJobSource::Open {
+            input,
+            frame,
+            width,
+            height,
+            z_to_metres,
+        } = source
+        else {
+            return ProbeStep::Ok(CursorReadoutValue::Unavailable);
+        };
+        eval_open_terrain(
+            *input,
+            &frame,
+            width,
+            height,
+            z_to_metres,
+            vertical_label,
+            |inp, px, py, w, h| {
+                if !inp.managed.source.is_remote() {
+                    sample_local_terrain_3x3(self.rt, inp, px, py, w, h, self.cancel)
+                } else {
+                    sample_terrain_3x3_via_sample_band(self.rt, inp, px, py, w, h, self.cancel)
+                }
+            },
+        )
     }
 }
 
@@ -1250,8 +1162,7 @@ pub(super) fn build_probe_job(
             } else {
                 match first.content {
                     ResolvedSceneContent::Single(_) => 4096,
-                    ResolvedSceneContent::BandSet { .. }
-                    | ResolvedSceneContent::BandOperands { .. } => 8192,
+                    ResolvedSceneContent::Bands { .. } => 8192,
                 }
             };
             (first.content.reference_asset()?, bytes)
@@ -1267,8 +1178,14 @@ pub(super) fn build_probe_job(
             };
             (first.content.reference_asset()?, bytes)
         }
-        ResolvedProbeTarget::Terrain { asset, .. } => (*asset, 4096),
-        ResolvedProbeTarget::DemMosaicUnopened { .. } => return None,
+        ResolvedProbeTarget::Terrain {
+            source: TerrainProbeSource::Open(asset),
+            ..
+        } => (*asset, 4096),
+        ResolvedProbeTarget::Terrain {
+            source: TerrainProbeSource::LazyGeocellUrl(_),
+            ..
+        } => return None,
     };
     let (layer_job, is_remote) = build_layer_probe_job(resolved, false);
     let ref_spec = ref_asset.meta().spec;

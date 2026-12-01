@@ -127,17 +127,15 @@ impl OverlayManager {
                 return;
             }
             match layer.kind_mut() {
-                LayerKind::DynamicMosaic(mosaic) => {
-                    if let Some(dm) = mosaic.as_static_grid_mut() {
-                        let prev_snapshot = dm.sync_snapshot();
-                        deactivated_streams = dm.take_deactivated_streams();
-                        if !halted {
-                            to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
-                                alloc_seq(&mut self.next_async_open_seq)
-                            });
-                        }
-                        state_changed = prev_snapshot != dm.sync_snapshot();
+                LayerKind::DemMosaic(dm) => {
+                    let prev_snapshot = dm.sync_snapshot();
+                    deactivated_streams = dm.take_deactivated_streams();
+                    if !halted {
+                        to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
+                            alloc_seq(&mut self.next_async_open_seq)
+                        });
                     }
+                    state_changed = prev_snapshot != dm.sync_snapshot();
                 }
                 LayerKind::BandMath(bm) => {
                     for band in &mut bm.bands {
@@ -181,16 +179,14 @@ impl OverlayManager {
             {
                 let mut failed = false;
                 match layer.kind_mut() {
-                    LayerKind::DynamicMosaic(mosaic) => {
-                        if let Some(dm) = mosaic.as_static_grid_mut() {
-                            failed = dm
-                                .complete_geocell_open(
-                                    coord,
-                                    open_seq,
-                                    DemMosaicGeocellComplete::Failed(err),
-                                )
-                                .is_some();
-                        }
+                    LayerKind::DemMosaic(dm) => {
+                        failed = dm
+                            .complete_geocell_open(
+                                coord,
+                                open_seq,
+                                DemMosaicGeocellComplete::Failed(err),
+                            )
+                            .is_some();
                     }
                     LayerKind::BandMath(bm) => {
                         for band in &mut bm.bands {
@@ -234,9 +230,7 @@ impl OverlayManager {
             .stack
             .get(layer_id)
             .is_some_and(|layer| match layer.kind() {
-                LayerKind::DynamicMosaic(m) => m
-                    .as_static_grid()
-                    .is_some_and(|dm| dm.has_loading_seq(coord, open_seq)),
+                LayerKind::DemMosaic(dm) => dm.has_loading_seq(coord, open_seq),
                 LayerKind::BandMath(bm) => bm
                     .bands
                     .iter()
@@ -294,9 +288,7 @@ impl OverlayManager {
             .stack
             .get_mut(layer_id)
             .and_then(|layer| match layer.kind_mut() {
-                LayerKind::DynamicMosaic(mosaic) => mosaic
-                    .as_static_grid_mut()?
-                    .complete_geocell_open(coord, open_seq, complete),
+                LayerKind::DemMosaic(dm) => dm.complete_geocell_open(coord, open_seq, complete),
                 LayerKind::BandMath(bm) => {
                     let dm = bm
                         .bands

@@ -18,9 +18,9 @@ use super::super::timeline::{
     TIMELINE_PREFETCH_CAP_TILES, TimelineCompareMode, TimelineDiffStyle, TimelineLayerData,
 };
 use super::{
-    LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, PreparedLayerPlan,
-    build_band_math_draw_layer, build_direct_draw_layer, finish_band_set_epoch,
-    finish_single_asset, prepare_scene_content,
+    BandEpochSource, LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, PreparedLayerPlan,
+    build_band_math_draw_layer, build_direct_draw_layer, finish_band_epoch, finish_single_asset,
+    prepare_scene_content,
 };
 
 pub(super) fn prepare_timeline_layer(
@@ -79,12 +79,14 @@ fn enqueue_prefetch_epoch<'layers>(
             PreparedEpochPlan::BandMath { bands: bp, qa: qp },
         ) => {
             for (asset, band_plan) in bands.iter().zip(bp) {
-                if !band_plan.target_cells.is_empty() {
-                    ctx.scheduled_work.push(ScheduledAssetWork {
-                        asset,
-                        ladder_cells: band_plan.ladder_cells,
-                        is_prefetch: true,
-                    });
+                for (_, piece_plan) in band_plan.pieces {
+                    if !piece_plan.target_cells.is_empty() {
+                        ctx.scheduled_work.push(ScheduledAssetWork {
+                            asset,
+                            ladder_cells: piece_plan.ladder_cells,
+                            is_prefetch: true,
+                        });
+                    }
                 }
             }
             if let (Some(qa_asset), Some(qa_plan)) = (qa.as_deref(), qp)
@@ -121,8 +123,14 @@ fn finish_single_epoch_draw<'layers>(
             PreparedEpochPlan::BandMath { bands: bp, qa: qp },
         ) => {
             let style = bm_style?;
-            let (epoch, all_ready) =
-                finish_band_set_epoch(bands, qa.as_deref(), style, bp, qp, ctx);
+            let (epoch, all_ready) = finish_band_epoch(
+                BandEpochSource::Assets(bands),
+                qa.as_deref(),
+                style,
+                bp,
+                qp,
+                ctx,
+            );
             all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, style, epoch))
         }
         _ => None,
@@ -178,16 +186,16 @@ fn finish_timeline_scalar_diff<'layers>(
         ) if can_diff => {
             let style = bm_style?;
             let expr = style.compiled_expr()?;
-            let (epoch_a, ready_a) = finish_band_set_epoch(
-                bands_a_assets,
+            let (epoch_a, ready_a) = finish_band_epoch(
+                BandEpochSource::Assets(bands_a_assets),
                 qa_a_asset.as_deref(),
                 style,
                 bands_a,
                 qa_a,
                 ctx,
             );
-            let (epoch_b, ready_b) = finish_band_set_epoch(
-                bands_b_assets,
+            let (epoch_b, ready_b) = finish_band_epoch(
+                BandEpochSource::Assets(bands_b_assets),
                 qa_b_asset.as_deref(),
                 style,
                 bands_b,
@@ -315,16 +323,16 @@ fn finish_timeline_cross_fade<'layers>(
             },
         ) if can_fade => {
             let style = bm_style?;
-            let (epoch_a, ready_a) = finish_band_set_epoch(
-                bands_a_assets,
+            let (epoch_a, ready_a) = finish_band_epoch(
+                BandEpochSource::Assets(bands_a_assets),
                 qa_a_asset.as_deref(),
                 style,
                 bands_a,
                 qa_a,
                 ctx,
             );
-            let (epoch_b, ready_b) = finish_band_set_epoch(
-                bands_b_assets,
+            let (epoch_b, ready_b) = finish_band_epoch(
+                BandEpochSource::Assets(bands_b_assets),
                 qa_b_asset.as_deref(),
                 style,
                 bands_b,

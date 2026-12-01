@@ -15,8 +15,7 @@ use super::super::dem_mosaic::GeocellCoord;
 pub(super) use super::super::eval::asset_pixel_at;
 use super::super::layer::{LayerKind, OverlayLayer};
 use super::super::mosaic::{
-    CatalogMosaicCompareMode, CatalogSceneSlot, CatalogSceneSlotKey, DynamicSceneMosaic,
-    SceneProvenance,
+    CatalogMosaicCompareMode, CatalogSceneSlot, CatalogSceneSlotKey, SceneProvenance,
 };
 use super::super::scene_content::SceneContent;
 use super::super::stack::LayerStack;
@@ -34,81 +33,142 @@ pub(super) struct ProbeTarget {
     pub(super) lon_deg: f64,
 }
 
+/// One resolved band slot inside [`ResolvedSceneContent::Bands`]: either an
+/// open raster asset with its physical value scale (`1.0`, `value_scale`, or
+/// `vertical_to_metres * value_scale` for open `DemMosaic` geocells) or an
+/// unavailable virtual geocell placeholder.
+#[derive(Clone)]
+pub(super) enum ResolvedBandSlot<'a> {
+    Open {
+        asset: &'a RasterAsset,
+        value_scale: f64,
+    },
+    Unavailable {
+        label: String,
+    },
+}
+
+impl<'a> ResolvedBandSlot<'a> {
+    pub(super) fn asset(&self) -> Option<&'a RasterAsset> {
+        match self {
+            Self::Open { asset, .. } => Some(asset),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
 /// Borrowed raster content for one scene inside a [`ResolvedScene`].
-#[derive(Clone, Copy)]
+///
+/// Virtual `BandMathOperand::DemMosaic` bands are resolved at `(lat_deg, lon_deg)`
+/// during probe resolution so downstream key generation and sampling see one
+/// uniform [`Self::Bands`] representation.
+#[derive(Clone)]
 pub(super) enum ResolvedSceneContent<'a> {
     Single(&'a RasterAsset),
-    BandSet {
-        bands: &'a [RasterAsset],
+    Bands {
+        bands: Vec<ResolvedBandSlot<'a>>,
         qa: Option<&'a RasterAsset>,
-    },
-    BandOperands {
-        bands: &'a [BandMathBand],
-        qa: Option<&'a RasterAsset>,
+        ref_band_idx: usize,
+        is_remote: bool,
     },
 }
 
 impl<'a> ResolvedSceneContent<'a> {
+    fn from_band_assets(bands: &'a [RasterAsset], qa: Option<&'a RasterAsset>) -> Self {
+        let ref_band_idx = finest_gsd_asset_index(bands);
+        let is_remote = bands.iter().chain(qa).any(|a| a.source().is_remote());
+        Self::Bands {
+            bands: bands
+                .iter()
+                .map(|asset| ResolvedBandSlot::Open {
+                    asset,
+                    value_scale: 1.0,
+                })
+                .collect(),
+            qa,
+            ref_band_idx,
+            is_remote,
+        }
+    }
+
     fn from_scene_content(content: &'a SceneContent) -> Self {
         match content {
             SceneContent::Single(asset) => Self::Single(asset),
-            SceneContent::BandSet { bands, qa } => Self::BandSet {
-                bands: bands.as_slice(),
-                qa: qa.as_deref(),
-            },
+            SceneContent::BandSet { bands, qa } => {
+                Self::from_band_assets(bands.as_slice(), qa.as_deref())
+            }
         }
     }
 
-    pub(super) fn reference_asset(self) -> Option<&'a RasterAsset> {
+    fn from_band_operands(
+        bands: &'a [BandMathBand],
+        qa: Option<&'a RasterAsset>,
+        lat_deg: f64,
+        lon_deg: f64,
+    ) -> Self {
+        let coord = GeocellCoord::from_lat_lon(lat_deg, lon_deg);
+        let ref_band_idx = finest_gsd_band_index(bands);
+        let is_remote = bands.iter().any(|b| match &b.operand {
+            BandMathOperand::Asset(a) => a.source().is_remote(),
+            BandMathOperand::DemMosaic(_) => true,
+        }) || qa.is_some_and(|a| a.source().is_remote());
+        let resolved = bands
+            .iter()
+            .map(|b| match &b.operand {
+                BandMathOperand::Asset(asset) => ResolvedBandSlot::Open {
+                    asset,
+                    value_scale: b.value_scale,
+                },
+                BandMathOperand::DemMosaic(dm) => {
+                    if let Some(c) = coord
+                        && let Some(asset) = dm.open_asset(c)
+                    {
+                        ResolvedBandSlot::Open {
+                            asset,
+                            value_scale: asset.vertical_to_metres() * b.value_scale,
+                        }
+                    } else {
+                        ResolvedBandSlot::Unavailable { label: b.label() }
+                    }
+                }
+            })
+            .collect();
+        Self::Bands {
+            bands: resolved,
+            qa,
+            ref_band_idx,
+            is_remote,
+        }
+    }
+
+    pub(super) fn reference_asset(&self) -> Option<&'a RasterAsset> {
         match self {
             Self::Single(asset) => Some(asset),
-            Self::BandSet { bands, .. } => bands.get(finest_gsd_asset_index(bands)),
-            Self::BandOperands { bands, .. } => {
-                let idx = finest_gsd_band_index(bands);
-                bands
-                    .get(idx)
-                    .and_then(|b| b.as_asset())
-                    .or_else(|| bands.iter().find_map(|b| b.as_asset()))
-            }
+            Self::Bands {
+                bands,
+                ref_band_idx,
+                ..
+            } => bands
+                .get(*ref_band_idx)
+                .and_then(ResolvedBandSlot::asset)
+                .or_else(|| bands.iter().find_map(ResolvedBandSlot::asset)),
         }
     }
 
-    pub(super) fn is_remote(self) -> bool {
+    pub(super) fn is_remote(&self) -> bool {
         match self {
             Self::Single(asset) => asset.source().is_remote(),
-            Self::BandSet { bands, qa } => bands.iter().chain(qa).any(|a| a.source().is_remote()),
-            Self::BandOperands { bands, qa } => {
-                bands.iter().any(|b| match &b.operand {
-                    BandMathOperand::Asset(a) => a.source().is_remote(),
-                    BandMathOperand::DemMosaic(_) => true,
-                }) || qa.is_some_and(|a| a.source().is_remote())
-            }
+            Self::Bands { is_remote, .. } => *is_remote,
         }
     }
 
-    fn for_each_asset_at(self, lat_deg: f64, lon_deg: f64, mut f: impl FnMut(&'a RasterAsset)) {
+    fn for_each_open_asset(&self, mut f: impl FnMut(&'a RasterAsset)) {
         match self {
             Self::Single(asset) => f(asset),
-            Self::BandSet { bands, qa } => {
-                for a in bands {
-                    f(a);
-                }
-                if let Some(s) = qa {
-                    f(s);
-                }
-            }
-            Self::BandOperands { bands, qa } => {
-                let coord = GeocellCoord::from_lat_lon(lat_deg, lon_deg);
-                for b in bands {
-                    match &b.operand {
-                        BandMathOperand::Asset(a) => f(a),
-                        BandMathOperand::DemMosaic(dm) => {
-                            if let Some(c) = coord
-                                && let Some(a) = dm.open_asset(c)
-                            {
-                                f(a);
-                            }
-                        }
+            Self::Bands { bands, qa, .. } => {
+                for slot in bands {
+                    if let ResolvedBandSlot::Open { asset, .. } = slot {
+                        f(asset);
                     }
                 }
                 if let Some(q) = qa {
@@ -118,22 +178,28 @@ impl<'a> ResolvedSceneContent<'a> {
         }
     }
 
-    fn output_units(self, band_math_style: Option<&BandMathStyle>) -> Option<String> {
+    fn output_units(&self, band_math_style: Option<&BandMathStyle>) -> Option<String> {
         match self {
             Self::Single(asset) => asset.band_units(),
-            Self::BandSet { bands, .. } => {
+            Self::Bands {
+                bands,
+                ref_band_idx,
+                ..
+            } => {
                 let style = band_math_style?;
-                style.resolve_output_units(bands.get(finest_gsd_asset_index(bands)))
-            }
-            Self::BandOperands { bands, .. } => {
-                let style = band_math_style?;
-                let ref_asset = bands
-                    .get(finest_gsd_band_index(bands))
-                    .and_then(BandMathBand::as_asset);
+                let ref_asset = bands.get(*ref_band_idx).and_then(ResolvedBandSlot::asset);
                 style.resolve_output_units(ref_asset)
             }
         }
     }
+}
+
+/// Backing DEM raster source for an analytical `3×3` terrain probe: either an
+/// open local/remote asset or an unopened `DemMosaic` geocell URL opened lazily
+/// on Click-to-Inspect.
+pub(super) enum TerrainProbeSource<'a> {
+    Open(&'a RasterAsset),
+    LazyGeocellUrl(String),
 }
 
 /// One resolved scene in a single-epoch [`ResolvedProbeTarget::SceneStack`] or
@@ -144,9 +210,9 @@ pub(super) struct ResolvedScene<'a> {
     pub(super) provenance: Option<SceneProvenance>,
 }
 
-/// Unified 4-way probe target resolved once from `LayerStack` so cache key
+/// Unified 3-way probe target resolved once from `LayerStack` so cache key
 /// generation, readout metadata construction, and background job submission
-/// never re-dispatch across `LayerKind` / `Timeline` / `DynamicSceneMosaic`.
+/// never re-dispatch across `LayerKind` / `Timeline` / mosaic variants.
 pub(super) enum ResolvedProbeTarget<'a> {
     /// 1 scene (`SingleRaster`, `BandMath`, non-diff `Timeline`) or 1..N
     /// topmost-first scenes (`CatalogMosaic`) with cloud-hole/nodata fallthrough.
@@ -173,18 +239,14 @@ pub(super) enum ResolvedProbeTarget<'a> {
         source_pixel_size_m: Option<(f64, f64)>,
     },
     /// Analytical `3×3` terrain relief (`Elevation`, `Slope (°)`, `Aspect`):
-    /// local/remote DEM relief or open `DemMosaic` geocell.
+    /// local/remote DEM relief, open `DemMosaic` geocell, or lazy unopened
+    /// `DemMosaic` geocell URL (Click-to-Inspect only).
     Terrain {
-        asset: &'a RasterAsset,
+        source: TerrainProbeSource<'a>,
         units: Option<String>,
         has_affine_scaling: bool,
         log10_db: bool,
         vertical_label: Option<String>,
-    },
-    /// Unopened remote `DemMosaic` geocell (Click-to-Inspect only; never hovered).
-    DemMosaicUnopened {
-        url: String,
-        vertical_label: &'static str,
     },
 }
 
@@ -215,12 +277,10 @@ fn layer_supports_scalar_time_series(layer: &OverlayLayer) -> bool {
         },
         LayerKind::BandMath(bm) => bm.style.is_scalar(),
         LayerKind::Timeline(tl) => tl.band_math_style().is_none_or(|s| s.is_scalar()),
-        LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-            DynamicSceneMosaic::StaticGrid(_) => true,
-            DynamicSceneMosaic::CatalogTemporal(cm) => {
-                cm.lens().is_analytical() && cm.band_math_style().is_scalar()
-            }
-        },
+        LayerKind::DemMosaic(_) => true,
+        LayerKind::CatalogMosaic(cm) => {
+            cm.lens().is_analytical() && cm.band_math_style().is_scalar()
+        }
     }
 }
 
@@ -251,7 +311,7 @@ fn resolve_single_asset_target<'a>(
         spec.format == PixelFormat::R32Float && style.scientific().preset().is_log10_db();
     if style.is_relief() && spec.format == PixelFormat::R32Float {
         ResolvedProbeTarget::Terrain {
-            asset,
+            source: TerrainProbeSource::Open(asset),
             units: band_info.and_then(|b| b.units.clone()),
             has_affine_scaling: has_affine,
             log10_db,
@@ -355,10 +415,10 @@ fn resolve_layer_probe(
                     provenance: None,
                     kind: ResolvedProbeTarget::SceneStack {
                         scenes: vec![ResolvedScene {
-                            content: ResolvedSceneContent::BandSet {
-                                bands: lens.band_assets(),
-                                qa: None,
-                            },
+                            content: ResolvedSceneContent::from_band_assets(
+                                lens.band_assets(),
+                                None,
+                            ),
                             pixel: Some(pixel),
                             provenance: None,
                         }],
@@ -402,10 +462,12 @@ fn resolve_layer_probe(
                 provenance: None,
                 kind: ResolvedProbeTarget::SceneStack {
                     scenes: vec![ResolvedScene {
-                        content: ResolvedSceneContent::BandOperands {
-                            bands: bm.bands.as_slice(),
-                            qa: bm.qa.as_ref(),
-                        },
+                        content: ResolvedSceneContent::from_band_operands(
+                            bm.bands.as_slice(),
+                            bm.qa.as_ref(),
+                            lat_deg,
+                            lon_deg,
+                        ),
                         pixel: Some(pixel),
                         provenance: None,
                     }],
@@ -495,10 +557,10 @@ fn resolve_layer_probe(
                     let style = tl.band_math_style()?;
                     ResolvedProbeTarget::SceneStack {
                         scenes: vec![ResolvedScene {
-                            content: ResolvedSceneContent::BandSet {
-                                bands: bands.as_slice(),
-                                qa: qa.as_deref(),
-                            },
+                            content: ResolvedSceneContent::from_band_assets(
+                                bands.as_slice(),
+                                qa.as_deref(),
+                            ),
                             pixel: Some(pixel),
                             provenance: Some(prov.clone()),
                         }],
@@ -521,162 +583,161 @@ fn resolve_layer_probe(
                 kind,
             })
         }
-        LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-            DynamicSceneMosaic::StaticGrid(dm) => {
-                let coord = GeocellCoord::from_lat_lon(lat_deg, lon_deg)?;
-                let display_name = format!("{} [{}]", layer.name(), coord.short_label());
-                if let Some(asset) = dm.open_asset(coord) {
-                    let pixel = asset_pixel_at(asset, lat_deg, lon_deg)?;
-                    return Some(ResolvedProbe {
-                        layer_id,
-                        supports_scalar_time_series,
-                        display_name,
-                        is_remote: true,
-                        target: ProbeTarget {
-                            pixel,
-                            lat_deg,
-                            lon_deg,
-                        },
-                        provenance: None,
-                        kind: ResolvedProbeTarget::Terrain {
-                            asset,
-                            units: Some("m".to_owned()),
-                            has_affine_scaling: false,
-                            log10_db: false,
-                            vertical_label: asset
-                                .vertical_label()
-                                .or_else(|| Some(dm.vertical_label().to_owned())),
-                        },
-                    });
-                }
-                if !allow_unopened_mosaic || dm.is_negative_ocean(coord) {
-                    return None;
-                }
-                Some(ResolvedProbe {
+        LayerKind::DemMosaic(dm) => {
+            let coord = GeocellCoord::from_lat_lon(lat_deg, lon_deg)?;
+            let display_name = format!("{} [{}]", layer.name(), coord.short_label());
+            if let Some(asset) = dm.open_asset(coord) {
+                let pixel = asset_pixel_at(asset, lat_deg, lon_deg)?;
+                return Some(ResolvedProbe {
                     layer_id,
                     supports_scalar_time_series,
                     display_name,
                     is_remote: true,
                     target: ProbeTarget {
-                        pixel: (0, 0),
+                        pixel,
                         lat_deg,
                         lon_deg,
                     },
                     provenance: None,
-                    kind: ResolvedProbeTarget::DemMosaicUnopened {
-                        url: dm.geocell_url(coord),
-                        vertical_label: dm.vertical_label(),
+                    kind: ResolvedProbeTarget::Terrain {
+                        source: TerrainProbeSource::Open(asset),
+                        units: Some("m".to_owned()),
+                        has_affine_scaling: false,
+                        log10_db: false,
+                        vertical_label: asset
+                            .vertical_label()
+                            .or_else(|| Some(dm.vertical_label().to_owned())),
                     },
-                })
+                });
             }
-            DynamicSceneMosaic::CatalogTemporal(cm) => {
-                if cm.is_too_coarse() {
+            if !allow_unopened_mosaic || dm.is_negative_ocean(coord) {
+                return None;
+            }
+            Some(ResolvedProbe {
+                layer_id,
+                supports_scalar_time_series,
+                display_name,
+                is_remote: true,
+                target: ProbeTarget {
+                    pixel: (0, 0),
+                    lat_deg,
+                    lon_deg,
+                },
+                provenance: None,
+                kind: ResolvedProbeTarget::Terrain {
+                    source: TerrainProbeSource::LazyGeocellUrl(dm.geocell_url(coord)),
+                    units: Some("m".to_owned()),
+                    has_affine_scaling: false,
+                    log10_db: false,
+                    vertical_label: Some(dm.vertical_label().to_owned()),
+                },
+            })
+        }
+        LayerKind::CatalogMosaic(cm) => {
+            if cm.is_too_coarse() {
+                return None;
+            }
+            let style = cm.band_math_style();
+            let style_rev = style.style_rev();
+            let source_pixel_size_m = cm.source_pixel_size_m();
+            let (date_a_opt, date_b_utc) = cm.target_dates();
+            let date_b = date_b_utc.format_iso();
+            let date_a = date_a_opt.map(veldmap_core::clock::UtcDate::format_iso);
+
+            // ScalarDiff (when not overridden by an intra-layer Epoch A/B swipe).
+            if forced_epoch_side.is_none()
+                && cm.compare() == CatalogMosaicCompareMode::ScalarDiff
+                && cm.has_active_comparison()
+                && cm.supports_scalar_diff()
+            {
+                let scenes_a =
+                    collect_covering_catalog_scenes(cm.ready_epoch_a_iter(), lat_deg, lon_deg);
+                let scenes_b =
+                    collect_covering_catalog_scenes(cm.ready_epoch_b_iter(), lat_deg, lon_deg);
+                if scenes_a.is_empty() && scenes_b.is_empty() {
                     return None;
                 }
-                let style = cm.band_math_style();
-                let style_rev = style.style_rev();
-                let source_pixel_size_m = cm.source_pixel_size_m();
-                let (date_a_opt, date_b_utc) = cm.target_dates();
-                let date_b = date_b_utc.format_iso();
-                let date_a = date_a_opt.map(veldmap_core::clock::UtcDate::format_iso);
-
-                // ScalarDiff (when not overridden by an intra-layer Epoch A/B swipe).
-                if forced_epoch_side.is_none()
-                    && cm.compare() == CatalogMosaicCompareMode::ScalarDiff
-                    && cm.has_active_comparison()
-                    && cm.supports_scalar_diff()
-                {
-                    let scenes_a =
-                        collect_covering_catalog_scenes(cm.ready_epoch_a_iter(), lat_deg, lon_deg);
-                    let scenes_b =
-                        collect_covering_catalog_scenes(cm.ready_epoch_b_iter(), lat_deg, lon_deg);
-                    if scenes_a.is_empty() && scenes_b.is_empty() {
-                        return None;
-                    }
-                    let primary = scenes_b.first().or_else(|| scenes_a.first())?;
-                    let is_remote = scenes_a
-                        .iter()
-                        .chain(scenes_b.iter())
-                        .any(|s| s.content.is_remote());
-                    let label_a = date_a.unwrap_or_else(|| "A".to_owned());
-                    let label_b = date_b;
-                    let diff_sign = style.diff_sign();
-                    let diff_pair = match diff_sign {
-                        DiffSign::PostMinusPre => format!("{label_b} - {label_a}"),
-                        DiffSign::PreMinusPost => format!("{label_a} - {label_b}"),
-                    };
-                    let display_name = format!("{} [Δ {diff_pair}]", layer.name());
-                    return Some(ResolvedProbe {
-                        layer_id,
-                        supports_scalar_time_series,
-                        display_name,
-                        is_remote,
-                        target: ProbeTarget {
-                            pixel: primary.pixel?,
-                            lat_deg,
-                            lon_deg,
-                        },
-                        provenance: primary.provenance.clone(),
-                        kind: ResolvedProbeTarget::DiffStack {
-                            label_a,
-                            label_b,
-                            diff_sign,
-                            scenes_a,
-                            scenes_b,
-                            band_math_style: Some(style),
-                            style_rev,
-                            source_pixel_size_m,
-                        },
-                    });
-                }
-
-                // Single-epoch or per-side swipe stack.
-                let use_epoch_a = match forced_epoch_side {
-                    Some(CursorEpochSide::EpochA) => cm.has_active_comparison(),
-                    Some(CursorEpochSide::EpochB) => false,
-                    None => matches!(
-                        cm.compare(),
-                        CatalogMosaicCompareMode::CrossFade { blend_t }
-                            if blend_t < 0.5 && cm.has_active_comparison()
-                    ),
+                let primary = scenes_b.first().or_else(|| scenes_a.first())?;
+                let is_remote = scenes_a
+                    .iter()
+                    .chain(scenes_b.iter())
+                    .any(|s| s.content.is_remote());
+                let label_a = date_a.unwrap_or_else(|| "A".to_owned());
+                let label_b = date_b;
+                let diff_sign = style.diff_sign();
+                let diff_pair = match diff_sign {
+                    DiffSign::PostMinusPre => format!("{label_b} - {label_a}"),
+                    DiffSign::PreMinusPost => format!("{label_a} - {label_b}"),
                 };
-                let (scenes, date_tag) = if use_epoch_a {
-                    let s =
-                        collect_covering_catalog_scenes(cm.ready_epoch_a_iter(), lat_deg, lon_deg);
-                    (s, date_a.unwrap_or(date_b))
-                } else {
-                    let s =
-                        collect_covering_catalog_scenes(cm.ready_epoch_b_iter(), lat_deg, lon_deg);
-                    (s, date_b)
-                };
-                let first = scenes.first()?;
-                let first_pixel = first.pixel?;
-                let first_prov = first.provenance.clone();
-                let is_remote = scenes.iter().any(|s| s.content.is_remote());
-                let display_name = format!("{} [{date_tag}]", layer.name());
-                Some(ResolvedProbe {
+                let display_name = format!("{} [Δ {diff_pair}]", layer.name());
+                return Some(ResolvedProbe {
                     layer_id,
                     supports_scalar_time_series,
                     display_name,
                     is_remote,
                     target: ProbeTarget {
-                        pixel: first_pixel,
+                        pixel: primary.pixel?,
                         lat_deg,
                         lon_deg,
                     },
-                    provenance: first_prov,
-                    kind: ResolvedProbeTarget::SceneStack {
-                        scenes,
+                    provenance: primary.provenance.clone(),
+                    kind: ResolvedProbeTarget::DiffStack {
+                        label_a,
+                        label_b,
+                        diff_sign,
+                        scenes_a,
+                        scenes_b,
                         band_math_style: Some(style),
                         style_rev,
-                        categorical_palette: None,
-                        has_affine_scaling: false,
-                        log10_db: false,
                         source_pixel_size_m,
                     },
-                })
+                });
             }
-        },
+
+            // Single-epoch or per-side swipe stack.
+            let use_epoch_a = match forced_epoch_side {
+                Some(CursorEpochSide::EpochA) => cm.has_active_comparison(),
+                Some(CursorEpochSide::EpochB) => false,
+                None => matches!(
+                    cm.compare(),
+                    CatalogMosaicCompareMode::CrossFade { blend_t }
+                        if blend_t < 0.5 && cm.has_active_comparison()
+                ),
+            };
+            let (scenes, date_tag) = if use_epoch_a {
+                let s = collect_covering_catalog_scenes(cm.ready_epoch_a_iter(), lat_deg, lon_deg);
+                (s, date_a.unwrap_or(date_b))
+            } else {
+                let s = collect_covering_catalog_scenes(cm.ready_epoch_b_iter(), lat_deg, lon_deg);
+                (s, date_b)
+            };
+            let first = scenes.first()?;
+            let first_pixel = first.pixel?;
+            let first_prov = first.provenance.clone();
+            let is_remote = scenes.iter().any(|s| s.content.is_remote());
+            let display_name = format!("{} [{date_tag}]", layer.name());
+            Some(ResolvedProbe {
+                layer_id,
+                supports_scalar_time_series,
+                display_name,
+                is_remote,
+                target: ProbeTarget {
+                    pixel: first_pixel,
+                    lat_deg,
+                    lon_deg,
+                },
+                provenance: first_prov,
+                kind: ResolvedProbeTarget::SceneStack {
+                    scenes,
+                    band_math_style: Some(style),
+                    style_rev,
+                    categorical_palette: None,
+                    has_affine_scaling: false,
+                    log10_db: false,
+                    source_pixel_size_m,
+                },
+            })
+        }
     }
 }
 
@@ -760,17 +821,15 @@ fn band_probe_key(asset: &RasterAsset, pixel: (u32, u32)) -> BandProbeKey {
 fn scene_probe_key(scene: &ResolvedScene<'_>, target: ProbeTarget) -> SceneProbeKey {
     let mut bands = [None; 5];
     let mut idx = 0usize;
-    scene
-        .content
-        .for_each_asset_at(target.lat_deg, target.lon_deg, |asset| {
-            if idx < 5 {
-                let pixel = asset_pixel_at(asset, target.lat_deg, target.lon_deg);
-                if let Some(px) = pixel {
-                    bands[idx] = Some(band_probe_key(asset, px));
-                }
-                idx += 1;
+    scene.content.for_each_open_asset(|asset| {
+        if idx < 5 {
+            let pixel = asset_pixel_at(asset, target.lat_deg, target.lon_deg);
+            if let Some(px) = pixel {
+                bands[idx] = Some(band_probe_key(asset, px));
             }
-        });
+            idx += 1;
+        }
+    });
     SceneProbeKey { bands }
 }
 
@@ -808,10 +867,12 @@ impl ResolvedProbe<'_> {
                     .map(|s| scene_probe_key(s, self.target))
                     .collect(),
             }),
-            ResolvedProbeTarget::Terrain { asset, .. } => Some(ProbeKey::Terrain {
-                band: band_probe_key(asset, self.target.pixel),
-            }),
-            ResolvedProbeTarget::DemMosaicUnopened { .. } => None,
+            ResolvedProbeTarget::Terrain { source, .. } => match source {
+                TerrainProbeSource::Open(asset) => Some(ProbeKey::Terrain {
+                    band: band_probe_key(asset, self.target.pixel),
+                }),
+                TerrainProbeSource::LazyGeocellUrl(_) => None,
+            },
         }
     }
 
@@ -863,33 +924,30 @@ impl ResolvedProbe<'_> {
                 }
             }
             ResolvedProbeTarget::Terrain {
-                asset,
+                source,
                 units,
                 has_affine_scaling,
                 log10_db,
                 ..
-            } => CursorReadout {
-                layer_name: self.display_name.clone(),
-                is_remote: self.is_remote,
-                pixel: Some(self.target.pixel),
-                source_pixel_size_m: asset.geo().source_pixel_size_m(),
-                units: units.clone(),
-                has_affine_scaling: *has_affine_scaling,
-                log10_db: *log10_db,
-                provenance,
-                value,
-            },
-            ResolvedProbeTarget::DemMosaicUnopened { .. } => CursorReadout {
-                layer_name: self.display_name.clone(),
-                is_remote: true,
-                pixel: None,
-                source_pixel_size_m: None,
-                units: Some("m".to_owned()),
-                has_affine_scaling: false,
-                log10_db: false,
-                provenance,
-                value,
-            },
+            } => {
+                let (pixel, source_pixel_size_m) = match source {
+                    TerrainProbeSource::Open(asset) => {
+                        (Some(self.target.pixel), asset.geo().source_pixel_size_m())
+                    }
+                    TerrainProbeSource::LazyGeocellUrl(_) => (None, None),
+                };
+                CursorReadout {
+                    layer_name: self.display_name.clone(),
+                    is_remote: self.is_remote,
+                    pixel,
+                    source_pixel_size_m,
+                    units: units.clone(),
+                    has_affine_scaling: *has_affine_scaling,
+                    log10_db: *log10_db,
+                    provenance,
+                    value,
+                }
+            }
         }
     }
 }

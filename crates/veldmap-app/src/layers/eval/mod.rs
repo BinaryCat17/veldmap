@@ -39,9 +39,8 @@ pub(crate) use batch::{
     BandWindowReader, MAX_REF_BATCH_DECODED_BYTES, ManagedBandSource, map_ref_pixel_to_band,
     map_ref_rect_to_band_rect, partition_ref_batches, safe_remote_batch_cap_bytes,
 };
-pub(crate) use open::{
-    open_catalog_item_for_eval, open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval,
-};
+use open::open_dem_mosaic_geocell_for_eval;
+pub(crate) use open::{open_catalog_item_for_eval, open_timeline_epoch_for_eval};
 pub(in crate::layers) use open::{open_dem_mosaic_geocell_url, refresh_remote_cog_blocking};
 pub(crate) use polygon_mask::{ProjectedPolygonMask, table_geocells};
 pub(crate) use snapshot::{
@@ -514,18 +513,7 @@ impl PreparedScalarEvaluator {
                         if let std::collections::hash_map::Entry::Vacant(e) =
                             geocell_readers.entry(coord)
                         {
-                            let opened = if let Some(existing) = target.open_geocells.get(&coord) {
-                                Some(existing.clone())
-                            } else {
-                                open_dem_mosaic_geocell_for_eval(
-                                    eval_ctx,
-                                    target.preset,
-                                    &target.base_url,
-                                    coord,
-                                    ctx.cancel,
-                                )?
-                            };
-                            match opened {
+                            match target.resolve_geocell(eval_ctx, coord, ctx.cancel)? {
                                 Some(spec) => {
                                     e.insert((spec, BandWindowReader::new()));
                                 }

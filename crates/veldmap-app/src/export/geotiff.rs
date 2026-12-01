@@ -25,9 +25,9 @@ use veldmap_storage::{StorageError, write_atomic_durable, write_file_atomic_dura
 
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
-    CatalogMosaicEvalScene, CatalogMosaicEvalTarget, DemMosaicTarget, EvalLayerTarget,
-    EvalPixelOutcome, GeoTiffExportKind, PreparedScalarEvaluator, ProjectedPolygonMask,
-    ScalarEvalSpec, eval_temporal_delta, open_dem_mosaic_geocell_for_eval, table_geocells,
+    CatalogMosaicEvalScene, CatalogMosaicEvalTarget, EvalLayerTarget, EvalPixelOutcome,
+    GeoTiffExportKind, PreparedScalarEvaluator, ProjectedPolygonMask, ScalarEvalSpec,
+    eval_temporal_delta, table_geocells,
 };
 use crate::worker::JobController;
 
@@ -471,6 +471,107 @@ fn resolve_catalog_mosaic_export_target(
     })
 }
 
+enum ConcreteGeoTiffTarget<'a> {
+    Borrowed(&'a EvalLayerTarget<GeoTiffExportKind>),
+    Owned(Box<EvalLayerTarget<GeoTiffExportKind>>),
+    DeferredDemGeocell(GeocellCoord),
+}
+
+impl ConcreteGeoTiffTarget<'_> {
+    fn as_ready(&self) -> Option<&EvalLayerTarget<GeoTiffExportKind>> {
+        match self {
+            Self::Borrowed(t) => Some(t),
+            Self::Owned(t) => Some(t.as_ref()),
+            Self::DeferredDemGeocell(_) => None,
+        }
+    }
+}
+
+struct TargetResolveError {
+    description_override: Option<String>,
+    message: String,
+}
+
+/// Resolve virtual mosaic targets (`DemMosaic` / `CatalogMosaic`) into a
+/// concrete single-grid or temporal-diff [`EvalLayerTarget`] without recursion.
+///
+/// When `cancel` is `None` (UI-thread preview), an unopened `DemMosaic` geocell
+/// yields [`ConcreteGeoTiffTarget::DeferredDemGeocell`]; when `Some(cancel)`
+/// (off-UI-thread export job), it opens the geocell via
+/// `DemMosaicTarget::resolve_geocell`.
+fn resolve_geotiff_concrete_target<'a>(
+    target: &'a EvalLayerTarget<GeoTiffExportKind>,
+    bounds: GeoTiffExportBounds,
+    aoi_table: Option<&FeatureTable>,
+    viewport_bbox: Option<[f64; 4]>,
+    cancel: Option<&CancelToken>,
+) -> Result<ConcreteGeoTiffTarget<'a>, TargetResolveError> {
+    match &target.kind {
+        GeoTiffExportKind::Single(_) | GeoTiffExportKind::TemporalDiff { .. } => {
+            Ok(ConcreteGeoTiffTarget::Borrowed(target))
+        }
+        GeoTiffExportKind::DemMosaic(dm) => {
+            let coord = resolve_dem_mosaic_single_geocell(bounds, aoi_table, viewport_bbox)
+                .map_err(|message| TargetResolveError {
+                    description_override: None,
+                    message,
+                })?;
+            let description_with_coord =
+                format!("{} [{}]", target.kind.description(), coord.short_label());
+            let ocean_err = || TargetResolveError {
+                description_override: Some(description_with_coord.clone()),
+                message: format!(
+                    "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
+                    coord.short_label()
+                ),
+            };
+            if dm.negative_ocean.contains(&coord) {
+                return Err(ocean_err());
+            }
+            let band = if let Some(open) = dm.open_geocells.get(&coord) {
+                open.clone()
+            } else if let Some(cancel) = cancel {
+                dm.resolve_geocell(&target.ctx, coord, cancel)
+                    .map_err(|message| TargetResolveError {
+                        description_override: Some(description_with_coord.clone()),
+                        message,
+                    })?
+                    .ok_or_else(ocean_err)?
+            } else {
+                return Ok(ConcreteGeoTiffTarget::DeferredDemGeocell(coord));
+            };
+            Ok(ConcreteGeoTiffTarget::Owned(Box::new(EvalLayerTarget {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                ctx: target.ctx.clone(),
+                kind: GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::Single {
+                    input: band,
+                    band_label: description_with_coord,
+                })),
+            })))
+        }
+        GeoTiffExportKind::CatalogMosaic(mosaic) => {
+            resolve_catalog_mosaic_export_target(target, mosaic, bounds, aoi_table, viewport_bbox)
+                .map(|resolved| ConcreteGeoTiffTarget::Owned(Box::new(resolved)))
+                .map_err(|message| TargetResolveError {
+                    description_override: None,
+                    message,
+                })
+        }
+    }
+}
+
+fn unresolved_preview_crs_label(kind: &GeoTiffExportKind) -> String {
+    match kind {
+        GeoTiffExportKind::DemMosaic(_) => "EPSG:4326".to_owned(),
+        GeoTiffExportKind::CatalogMosaic(mosaic) => mosaic
+            .scenes_b
+            .first()
+            .map_or_else(|| "Unknown".to_owned(), |s| s.spec.crs_label()),
+        _ => "Unknown".to_owned(),
+    }
+}
+
 /// Build an upfront presentation preview (dimensions, estimated Float32 bytes,
 /// CRS/PRJ note, warnings, or blocking guardrail errors) before saving.
 pub(crate) fn preview_geotiff_export(
@@ -479,67 +580,13 @@ pub(crate) fn preview_geotiff_export(
     aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> GeoTiffExportPreview {
-    if let GeoTiffExportKind::DemMosaic(DemMosaicTarget {
-        open_geocells,
-        negative_ocean,
-        ..
-    }) = &target.kind
-    {
-        let description = target.kind.description();
-        return match resolve_dem_mosaic_single_geocell(bounds, aoi_table, viewport_bbox) {
-            Err(message) => GeoTiffExportPreview {
-                layer_id: target.layer_id,
-                layer_name: target.layer_name.clone(),
-                description,
-                crs_label: "EPSG:4326".to_owned(),
-                is_remote: true,
-                will_write_prj: false,
-                output_width: 0,
-                output_height: 0,
-                estimated_uncompressed_bytes: 0,
-                deferred_dimensions: false,
-                guardrail_warning: None,
-                blocking_error: Some(message),
-            },
-            Ok(coord) if negative_ocean.contains(&coord) => GeoTiffExportPreview {
-                layer_id: target.layer_id,
-                layer_name: target.layer_name.clone(),
-                description: format!("{description} [{}]", coord.short_label()),
-                crs_label: "EPSG:4326".to_owned(),
-                is_remote: true,
-                will_write_prj: false,
-                output_width: 0,
-                output_height: 0,
-                estimated_uncompressed_bytes: 0,
-                deferred_dimensions: false,
-                guardrail_warning: None,
-                blocking_error: Some(format!(
-                    "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
-                    coord.short_label()
-                )),
-            },
-            Ok(coord) => {
-                if let Some(band) = open_geocells.get(&coord) {
-                    let single_target = EvalLayerTarget {
-                        layer_id: target.layer_id,
-                        layer_name: target.layer_name.clone(),
-                        ctx: target.ctx.clone(),
-                        kind: GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::Single {
-                            input: band.clone(),
-                            band_label: format!("{description} [{}]", coord.short_label()),
-                        })),
-                    };
-                    return preview_geotiff_export(
-                        &single_target,
-                        bounds,
-                        aoi_table,
-                        viewport_bbox,
-                    );
-                }
-                GeoTiffExportPreview {
+    let concrete =
+        match resolve_geotiff_concrete_target(target, bounds, aoi_table, viewport_bbox, None) {
+            Ok(ConcreteGeoTiffTarget::DeferredDemGeocell(coord)) => {
+                return GeoTiffExportPreview {
                     layer_id: target.layer_id,
                     layer_name: target.layer_name.clone(),
-                    description: format!("{description} [{}]", coord.short_label()),
+                    description: format!("{} [{}]", target.kind.description(), coord.short_label()),
                     crs_label: "EPSG:4326".to_owned(),
                     is_remote: true,
                     will_write_prj: false,
@@ -552,41 +599,31 @@ pub(crate) fn preview_geotiff_export(
                         coord.short_label()
                     )),
                     blocking_error: None,
-                }
+                };
+            }
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return GeoTiffExportPreview {
+                    layer_id: target.layer_id,
+                    layer_name: target.layer_name.clone(),
+                    description: err
+                        .description_override
+                        .unwrap_or_else(|| target.kind.description()),
+                    crs_label: unresolved_preview_crs_label(&target.kind),
+                    is_remote: target.is_remote(),
+                    will_write_prj: false,
+                    output_width: 0,
+                    output_height: 0,
+                    estimated_uncompressed_bytes: 0,
+                    deferred_dimensions: false,
+                    guardrail_warning: None,
+                    blocking_error: Some(err.message),
+                };
             }
         };
-    }
-
-    if let GeoTiffExportKind::CatalogMosaic(mosaic) = &target.kind {
-        let description = target.kind.description();
-        let is_remote = target.is_remote();
-        return match resolve_catalog_mosaic_export_target(
-            target,
-            mosaic,
-            bounds,
-            aoi_table,
-            viewport_bbox,
-        ) {
-            Ok(resolved) => preview_geotiff_export(&resolved, bounds, aoi_table, viewport_bbox),
-            Err(message) => GeoTiffExportPreview {
-                layer_id: target.layer_id,
-                layer_name: target.layer_name.clone(),
-                description,
-                crs_label: mosaic
-                    .scenes_b
-                    .first()
-                    .map_or_else(|| "Unknown".to_owned(), |s| s.spec.crs_label()),
-                is_remote,
-                will_write_prj: false,
-                output_width: 0,
-                output_height: 0,
-                estimated_uncompressed_bytes: 0,
-                deferred_dimensions: false,
-                guardrail_warning: None,
-                blocking_error: Some(message),
-            },
-        };
-    }
+    let Some(target) = concrete.as_ready() else {
+        unreachable!("DeferredDemGeocell handled above");
+    };
 
     let is_remote = target.is_remote();
     let description = target.kind.description();
@@ -691,66 +728,12 @@ pub(crate) fn run_geotiff_export_job(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    if let GeoTiffExportKind::DemMosaic(DemMosaicTarget {
-        preset,
-        base_url,
-        open_geocells,
-        negative_ocean,
-    }) = &target.kind
-    {
-        let coord = resolve_dem_mosaic_single_geocell(bounds, aoi_table, viewport_bbox)?;
-        if negative_ocean.contains(&coord) {
-            return Err(format!(
-                "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
-                coord.short_label()
-            ));
-        }
-        let band = if let Some(open) = open_geocells.get(&coord) {
-            open.clone()
-        } else {
-            open_dem_mosaic_geocell_for_eval(&target.ctx, *preset, base_url, coord, cancel)?
-                .ok_or_else(|| {
-                    format!(
-                        "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
-                        coord.short_label()
-                    )
-                })?
-        };
-        let resolved_target = EvalLayerTarget {
-            layer_id: target.layer_id,
-            layer_name: target.layer_name.clone(),
-            ctx: target.ctx.clone(),
-            kind: GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::Single {
-                input: band,
-                band_label: format!("{} [{}]", target.kind.description(), coord.short_label()),
-            })),
-        };
-        return run_geotiff_export_job(
-            &resolved_target,
-            output_path,
-            bounds,
-            compression_choice,
-            aoi_table,
-            viewport_bbox,
-            cancel,
-            on_progress,
-        );
-    }
-
-    if let GeoTiffExportKind::CatalogMosaic(mosaic) = &target.kind {
-        let resolved_target =
-            resolve_catalog_mosaic_export_target(target, mosaic, bounds, aoi_table, viewport_bbox)?;
-        return run_geotiff_export_job(
-            &resolved_target,
-            output_path,
-            bounds,
-            compression_choice,
-            aoi_table,
-            viewport_bbox,
-            cancel,
-            on_progress,
-        );
-    }
+    let concrete =
+        resolve_geotiff_concrete_target(target, bounds, aoi_table, viewport_bbox, Some(cancel))
+            .map_err(|err| err.message)?;
+    let Some(target) = concrete.as_ready() else {
+        return Err("DEM mosaic geocell could not be resolved for export.".to_owned());
+    };
 
     let plan = resolve_export_plan(target, bounds, aoi_table, viewport_bbox)
         .map_err(ExportPlanError::into_message)?;

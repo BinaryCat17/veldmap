@@ -149,10 +149,11 @@ pub enum DrawOverlayTrack {
     Relief(ReliefTrackParams),
 }
 
-/// Additional warp-patch piece inside a [`DrawScratchBand`] (used when a
-/// band operand spans multiple geocells such as `COP-DEM GLO-30` in `CHM`).
+/// Warp-mesh geometry paired with linear physical `val * scale + offset`
+/// parameters, shared by multi-geocell [`DrawDemMosaicLayer`] and single- or
+/// multi-piece [`DrawScratchBand`] inputs.
 #[derive(Clone, Debug)]
-pub struct DrawScratchBandPiece {
+pub struct DrawScaledPatchSet {
     pub warp: WarpPatchSet,
     pub scale: f32,
     pub offset: f32,
@@ -160,32 +161,42 @@ pub struct DrawScratchBandPiece {
 
 /// Single float input band rasterized into a viewport-sized `R32Float` scratch
 /// target for [`DrawBandEpoch`] / [`DrawBandMathLayer`].
+///
+/// Single-asset bands carry 1 piece (eligible for the co-grid MRT fast path);
+/// multi-geocell operands such as `COP-DEM GLO-30` in `CHM` carry `N` pieces
+/// drawn sequentially into the band's `R32Float` scratch target (`blend: None`).
 #[derive(Clone, Debug)]
 pub struct DrawScratchBand {
-    pub warp: WarpPatchSet,
-    pub scale: f32,
-    pub offset: f32,
-    /// Optional extra pieces (e.g. additional `DemMosaic` geocells) rendered
-    /// into the same `R32Float` scratch target after `warp`.
-    pub extra_pieces: Vec<DrawScratchBandPiece>,
+    pub pieces: Vec<DrawScaledPatchSet>,
 }
 
 impl DrawScratchBand {
     pub fn new(warp: WarpPatchSet, scale: f32, offset: f32) -> Self {
         Self {
-            warp,
-            scale,
-            offset,
-            extra_pieces: Vec::new(),
+            pieces: vec![DrawScaledPatchSet {
+                warp,
+                scale,
+                offset,
+            }],
         }
     }
 
-    pub(in crate::render) fn warp_patch_set(&self) -> WarpPatchSetRef<'_> {
-        self.warp.as_ref()
+    pub fn from_pieces(pieces: Vec<DrawScaledPatchSet>) -> Self {
+        Self { pieces }
+    }
+
+    pub(in crate::render) fn single_piece(&self) -> Option<&DrawScaledPatchSet> {
+        match self.pieces.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
     }
 
     pub(in crate::render) fn warp_patch_sets(&self) -> impl Iterator<Item = WarpPatchSetRef<'_>> {
-        std::iter::once(self.warp.as_ref()).chain(self.extra_pieces.iter().map(|p| p.warp.as_ref()))
+        self.pieces
+            .iter()
+            .filter(|p| !p.warp.is_empty())
+            .map(|p| p.warp.as_ref())
     }
 }
 
@@ -243,10 +254,10 @@ fn can_bands_use_mrt(bands: &[DrawScratchBand]) -> bool {
     if bands.len() < 2 || bands.len() > 4 {
         return false;
     }
-    if bands.iter().any(|b| !b.extra_pieces.is_empty()) {
+    let Some(first_piece) = bands[0].single_piece() else {
         return false;
-    }
-    let first = &bands[0].warp;
+    };
+    let first = &first_piece.warp;
     if first.patches.is_empty()
         || !first
             .patches
@@ -256,7 +267,10 @@ fn can_bands_use_mrt(bands: &[DrawScratchBand]) -> bool {
         return false;
     }
     bands[1..].iter().all(|band| {
-        let bw = &band.warp;
+        let Some(piece) = band.single_piece() else {
+            return false;
+        };
+        let bw = &piece.warp;
         first.image_width == bw.image_width
             && first.image_height == bw.image_height
             && first.segments == bw.segments
@@ -323,10 +337,13 @@ impl DrawBandEpoch {
         visit: &mut impl FnMut(OverlayPatchSet<'a>),
     ) {
         let active = &self.bands[..band_count.min(self.bands.len())];
-        if mrt && active.len() >= 2 {
+        if mrt
+            && active.len() >= 2
+            && let Some(first_piece) = active[0].single_piece()
+        {
             visit(OverlayPatchSet::Mrt {
                 bands: active,
-                first: active[0].warp_patch_set(),
+                first: first_piece.warp.as_ref(),
             });
         } else {
             for band in active {
@@ -569,16 +586,6 @@ pub struct DrawTemporalCrossFadeLayer {
     pub source: DrawTemporalCrossFadeSource,
 }
 
-/// One visible `1°×1°` DEM geocell warp-patch set inside [`DrawDemMosaicLayer`].
-#[derive(Clone, Debug)]
-pub struct DrawDemMosaicGeocell {
-    pub warp: WarpPatchSet,
-    /// Combined physical elevation-to-metres scale (`band_scale * vertical_to_metres`).
-    pub scale: f32,
-    /// Physical elevation-to-metres offset (`band_offset * vertical_to_metres`).
-    pub offset: f32,
-}
-
 /// Multi-geocell analytical DEM mosaic draw payload rendered into `rgba_scratch[0]`
 /// (`blend: None`, `+4 B/px`) and composited in one fullscreen pass so natural
 /// `PixelIsPoint` `±0.5 px` geocell overlap stays crack-free without
@@ -586,9 +593,10 @@ pub struct DrawDemMosaicGeocell {
 #[derive(Clone, Debug)]
 pub struct DrawDemMosaicLayer {
     /// Shared relief styling across all geocells (`scale` and `offset` are
-    /// overridden per geocell via [`DrawDemMosaicGeocell`]).
+    /// overridden per geocell via [`DrawScaledPatchSet`] with combined
+    /// elevation-to-metres factors).
     pub relief: ReliefTrackParams,
-    pub geocells: Vec<DrawDemMosaicGeocell>,
+    pub geocells: Vec<DrawScaledPatchSet>,
 }
 
 impl DrawDemMosaicLayer {

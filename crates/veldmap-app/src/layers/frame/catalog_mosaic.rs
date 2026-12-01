@@ -16,8 +16,8 @@ use super::super::mosaic::{
 };
 use super::super::scene_content::SceneContent;
 use super::{
-    LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, build_band_math_content,
-    finish_band_set_epoch, finish_single_asset, per_slot_tile_cap, prepare_scene_content,
+    BandEpochSource, LayerFrameCtx, PrepareFrameCtx, PreparedEpochPlan, build_band_math_content,
+    finish_band_epoch, finish_single_asset, per_slot_tile_cap, prepare_scene_content,
 };
 
 /// Prepared per-frame plans for one [`CatalogTemporalMosaic`] layer.
@@ -143,8 +143,14 @@ fn finish_band_math_scenes<'layers>(
             },
         ) = (&slot.content, plan)
         {
-            let (epoch, all_ready) =
-                finish_band_set_epoch(bands, qa.as_deref(), style, band_plans, qa_plan, ctx);
+            let (epoch, all_ready) = finish_band_epoch(
+                BandEpochSource::Assets(bands),
+                qa.as_deref(),
+                style,
+                band_plans,
+                qa_plan,
+                ctx,
+            );
             if all_ready {
                 out.push(epoch);
             }

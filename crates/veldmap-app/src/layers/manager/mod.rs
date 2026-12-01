@@ -246,18 +246,15 @@ impl OverlayManager {
         for layer in self.stack.layers_mut() {
             let id = layer.id();
             match layer.kind_mut() {
-                LayerKind::DynamicMosaic(mosaic) => match mosaic.as_mut() {
-                    super::mosaic::DynamicSceneMosaic::StaticGrid(dm) => {
-                        any_retried |= dm.retry_failed();
-                        dem_ids.push(id);
-                    }
-                    super::mosaic::DynamicSceneMosaic::CatalogTemporal(cm) => {
-                        let (retried, _) =
-                            cm.apply_edit(super::mosaic::CatalogMosaicEdit::RetryFailed);
-                        any_retried |= retried;
-                        catalog_ids.push(id);
-                    }
-                },
+                LayerKind::DemMosaic(dm) => {
+                    any_retried |= dm.retry_failed();
+                    dem_ids.push(id);
+                }
+                LayerKind::CatalogMosaic(cm) => {
+                    let (retried, _) = cm.apply_edit(super::mosaic::CatalogMosaicEdit::RetryFailed);
+                    any_retried |= retried;
+                    catalog_ids.push(id);
+                }
                 LayerKind::BandMath(bm) if bm.has_dem_mosaic_operand() => {
                     for band in &mut bm.bands {
                         if let Some(dm) = band.as_dem_mosaic_mut() {
@@ -315,8 +312,12 @@ impl OverlayManager {
             let mut any_cancelled = false;
             for layer in self.stack.layers_mut() {
                 match layer.kind_mut() {
-                    LayerKind::DynamicMosaic(mosaic) => {
-                        mosaic.cancel_all_loading();
+                    LayerKind::DemMosaic(dm) => {
+                        dm.cancel_all_loading();
+                        any_cancelled = true;
+                    }
+                    LayerKind::CatalogMosaic(cm) => {
+                        cm.cancel_all_loading();
                         any_cancelled = true;
                     }
                     LayerKind::BandMath(bm) => {
@@ -728,33 +729,28 @@ impl OverlayManager {
                 stats_needed_ids.push(layer.id());
             }
             let prev_dem_state = match layer.kind() {
-                super::layer::LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-                    super::mosaic::DynamicSceneMosaic::StaticGrid(dm) => {
-                        if layer.is_active() {
-                            dem_mosaic_sync_ids.push(layer.id());
-                        }
-                        Some(DemMosaicFrameSnapshot::capture(dm))
+                LayerKind::DemMosaic(dm) => {
+                    if layer.is_active() {
+                        dem_mosaic_sync_ids.push(layer.id());
                     }
-                    super::mosaic::DynamicSceneMosaic::CatalogTemporal(_) => None,
-                },
-                super::layer::LayerKind::BandMath(bm) => {
+                    Some(DemMosaicFrameSnapshot::capture(dm))
+                }
+                LayerKind::BandMath(bm) => {
                     if layer.is_active() && bm.has_dem_mosaic_operand() {
                         dem_mosaic_sync_ids.push(layer.id());
                     }
                     None
                 }
-                super::layer::LayerKind::Timeline(_) => {
+                LayerKind::Timeline(_) => {
                     if layer.is_active() {
                         timeline_sync_ids.push(layer.id());
                     }
                     None
                 }
-                _ => None,
+                LayerKind::SingleRaster { .. } | LayerKind::CatalogMosaic(_) => None,
             };
             let prev_catalog_state = match layer.kind() {
-                super::layer::LayerKind::DynamicMosaic(mosaic) => mosaic
-                    .as_catalog()
-                    .map(super::mosaic::CatalogTemporalMosaic::frame_snapshot),
+                LayerKind::CatalogMosaic(cm) => Some(cm.frame_snapshot()),
                 _ => None,
             };
             let plan = prepare_layer_wanted(layer, &prep_ctx);
@@ -764,16 +760,12 @@ impl OverlayManager {
                 catalog_mosaic_sync_ids.push((layer.id(), settled));
             }
             prepared.push(plan);
-            if let (Some(prev), super::layer::LayerKind::DynamicMosaic(mosaic)) =
-                (prev_dem_state, layer.kind())
-                && let Some(dm) = mosaic.as_static_grid()
+            if let (Some(prev), LayerKind::DemMosaic(dm)) = (prev_dem_state, layer.kind())
                 && prev.differs_from(dm)
             {
                 mosaic_summary_changed = true;
             }
-            if let (Some(prev), super::layer::LayerKind::DynamicMosaic(mosaic)) =
-                (prev_catalog_state, layer.kind())
-                && let Some(cm) = mosaic.as_catalog()
+            if let (Some(prev), LayerKind::CatalogMosaic(cm)) = (prev_catalog_state, layer.kind())
                 && prev != cm.frame_snapshot()
             {
                 mosaic_summary_changed = true;
@@ -870,9 +862,7 @@ impl OverlayManager {
         for layer in self.stack.layers() {
             let bounds = match layer.kind() {
                 LayerKind::Timeline(tl) => tl.date_bounds(),
-                LayerKind::DynamicMosaic(mosaic) => mosaic
-                    .as_catalog()
-                    .and_then(super::mosaic::CatalogTemporalMosaic::date_bounds),
+                LayerKind::CatalogMosaic(cm) => cm.date_bounds(),
                 _ => None,
             };
             if let Some((lo, hi)) = bounds {

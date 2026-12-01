@@ -7,8 +7,9 @@ use std::sync::Arc;
 use veldmap_app::gpu_tiles::GpuTileCache;
 use veldmap_app::render::{
     ColormapId, DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawOverlayContent,
-    DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScratchMask,
-    OverlayMeshKey, WarpPatchSet, compute_band_math_scissor_rect,
+    DrawOverlayLayer, DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScaledPatchSet,
+    DrawScratchBand, DrawScratchMask, OverlayMeshKey, OverlayVertexLayout, WarpPatchSet,
+    compute_band_math_scissor_rect,
 };
 use veldmap_core::expr::BandExpr;
 use veldmap_core::geo::{Camera, Frame, Projection};
@@ -757,5 +758,197 @@ fn band_expr_3band_evi_and_landsat_u16_qa_pixel_bitfield_masking() {
     assert!(
         br[2] > 230 && br[0] < 20 && br[1] < 20,
         "expected Cloud bit masked to blue at BR, got {br:?}"
+    );
+}
+
+#[test]
+fn band_math_multi_piece_and_empty_band_scratch_rendering() {
+    let Some((device, queue)) = shared_headless_device() else {
+        return;
+    };
+    let (width, height) = (160u32, 160u32);
+    let mut globe = TestGlobe::new_srgb(device);
+    let mut gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+    let config = QuadtreeConfig::default();
+
+    let frame_full =
+        Arc::new(Frame::quad([(5.0, -5.0), (5.0, 5.0), (-5.0, 5.0), (-5.0, -5.0)]).expect("full"));
+    let frame_left =
+        Arc::new(Frame::quad([(5.0, -5.0), (5.0, 0.0), (-5.0, 0.0), (-5.0, -5.0)]).expect("left"));
+    let frame_right =
+        Arc::new(Frame::quad([(5.0, 0.0), (5.0, 5.0), (-5.0, 5.0), (-5.0, 0.0)]).expect("right"));
+    let cam = Camera::at(0.0, 0.0, 750_000.0);
+
+    let src_base = SourceId::new(1700);
+    let src_dsm = SourceId::new(1701);
+    let src_dem_l = SourceId::new(1702);
+    let src_dem_r = SourceId::new(1703);
+
+    let (_, tex_base) =
+        upload_overlay_tile(device, queue, &mut gpu_cache, src_base, 16, 16, |_, _| {
+            [0, 0, 255, 255]
+        });
+    // DSM = 20.0 everywhere.
+    let (_, tex_dsm) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_dsm,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 20.0,
+    );
+    // Left DEM piece = 19.0 (CHM = 1.0 -> low end of Viridis); Right DEM piece = 0.0 (CHM = 20.0 -> high end).
+    let (_, tex_dem_l) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_dem_l,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 19.0,
+    );
+    let (_, tex_dem_r) = upload_r32f_tile(
+        device,
+        queue,
+        &mut gpu_cache,
+        src_dem_r,
+        BandKey::Index(0),
+        16,
+        16,
+        |_, _| 0.0,
+    );
+
+    let make_piece =
+        |frame: &Arc<Frame>, src: SourceId, relaid: u64, tex: Arc<_>| DrawScaledPatchSet {
+            warp: WarpPatchSet {
+                frame: Arc::clone(frame),
+                image_width: 256,
+                image_height: 256,
+                segments: MIN_WARP_SEGMENTS,
+                patches: vec![DrawOverlayPatch {
+                    mesh_key: OverlayMeshKey {
+                        source: src,
+                        relaid,
+                        level: 0,
+                        x: 0,
+                        y: 0,
+                        layout: OverlayVertexLayout::Standard,
+                    },
+                    cell_rect: [0.0, 0.0, 256.0, 256.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    carrier_level: 0,
+                    texture: tex,
+                }],
+            },
+            scale: 1.0,
+            offset: 0.0,
+        };
+
+    let chm_expr = BandExpr::difference(0, 1).compile().expect("diff");
+    let multi_piece_bm = DrawBandMathLayer {
+        mode: DrawBandMathMode::scalar(chm_expr),
+        colormap: ColormapId::RdYlGn,
+        invert_colormap: false,
+        stretch_min: 0.0,
+        stretch_max: 20.0,
+        rgb_min: [0.0; 3],
+        rgb_max: [1.0; 3],
+        rgb_gamma: 1.0,
+        qa_mask: DrawQaMaskConfig::default(),
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band(&frame_full, src_dsm, 1, 256, 256, 1.0, 0.0, tex_dsm.clone()),
+                DrawScratchBand::from_pieces(vec![
+                    make_piece(&frame_left, src_dem_l, 2, tex_dem_l),
+                    make_piece(&frame_right, src_dem_r, 3, tex_dem_r),
+                ]),
+            ],
+            qa: None,
+        }],
+    };
+    assert!(
+        !multi_piece_bm.can_use_mrt(),
+        "multi-piece DrawScratchBand must disable MRT fast path"
+    );
+
+    let mut snap = build_empty_snapshot(cam, width, height, &config);
+    snap.overlays.push(single_patch_layer(
+        &frame_full,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base.clone(),
+    ));
+    snap.overlays.push(DrawOverlayLayer {
+        layer_id: 9895,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(multi_piece_bm)),
+    });
+    let pixels = render_srgb(&mut globe, device, queue, width, height, &Arc::new(snap));
+    let left_px = pixel_at(&pixels, width, width / 2 - 20, height / 2);
+    let right_px = pixel_at(&pixels, width, width / 2 + 20, height / 2);
+    // Left: CHM = 1.0 -> RdYlGn low red (R > G); Right: CHM = 20.0 -> RdYlGn high green (G > R).
+    assert!(
+        left_px[0] > 160 && left_px[0] > left_px[1] && left_px[2] < 100,
+        "left piece must evaluate b0 - left_piece to RdYlGn red, got {left_px:?}"
+    );
+    assert!(
+        right_px[1] > 100 && right_px[1] > right_px[0] && right_px[2] < 100,
+        "right piece must evaluate b0 - right_piece to RdYlGn green, got {right_px:?}"
+    );
+
+    // Empty-pieces band must disable MRT and clear cleanly to quiet-NaN (blue base shows through).
+    let empty_band_bm = DrawBandMathLayer {
+        mode: DrawBandMathMode::scalar(chm_expr),
+        colormap: ColormapId::RdYlGn,
+        invert_colormap: false,
+        stretch_min: 0.0,
+        stretch_max: 20.0,
+        rgb_min: [0.0; 3],
+        rgb_max: [1.0; 3],
+        rgb_gamma: 1.0,
+        qa_mask: DrawQaMaskConfig::default(),
+        epochs: vec![DrawBandEpoch {
+            bands: vec![
+                scratch_band(&frame_full, src_dsm, 1, 256, 256, 1.0, 0.0, tex_dsm),
+                DrawScratchBand::from_pieces(Vec::new()),
+            ],
+            qa: None,
+        }],
+    };
+    assert!(
+        !empty_band_bm.can_use_mrt(),
+        "empty-pieces DrawScratchBand must disable MRT fast path"
+    );
+    let mut snap_empty = build_empty_snapshot(cam, width, height, &config);
+    snap_empty.overlays.push(single_patch_layer(
+        &frame_full,
+        src_base,
+        1,
+        MIN_WARP_SEGMENTS,
+        DrawOverlayTrack::Display,
+        tex_base,
+    ));
+    snap_empty.overlays.push(DrawOverlayLayer {
+        layer_id: 9896,
+        opacity: 1.0,
+        content: DrawOverlayContent::BandMath(Box::new(empty_band_bm)),
+    });
+    let empty_pixels = render_srgb(
+        &mut globe,
+        device,
+        queue,
+        width,
+        height,
+        &Arc::new(snap_empty),
+    );
+    let center_px = pixel_at(&empty_pixels, width, width / 2, height / 2);
+    assert!(
+        center_px[2] > 230 && center_px[0] < 20 && center_px[1] < 20,
+        "empty-pieces band must clear to NaN so base blue layer shows through, got {center_px:?}"
     );
 }

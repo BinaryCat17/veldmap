@@ -108,17 +108,11 @@ impl BandMathUniformCtx<'_> {
     }
 }
 
-/// Prepared per-band dynamic offsets (`[0]` = primary `band.warp`, `[1..]` =
-/// optional `band.extra_pieces` for multi-geocell DEM operands).
-pub(super) struct PreparedBandPieces {
-    pub(super) primary: Vec<Option<u32>>,
-    pub(super) extra: Vec<Vec<Option<u32>>>,
-}
-
 /// Prepared dynamic uniform offsets for one float-band + optional QA mask epoch.
 pub(super) struct PreparedBandEpoch {
     pub(super) mrt_patch_offsets: Option<Vec<Option<u32>>>,
-    pub(super) per_band_offsets: Vec<PreparedBandPieces>,
+    /// Per-band, per-piece, per-patch dynamic uniform offsets (`[band][piece][patch]`).
+    pub(super) per_band_offsets: Vec<Vec<Vec<Option<u32>>>>,
     pub(super) mask_offsets: Vec<Option<u32>>,
     pub(super) has_active_mask: bool,
 }
@@ -127,19 +121,28 @@ pub(super) fn mrt_tiles_for_bands(
     bands: &[DrawScratchBand],
     patch_idx: usize,
 ) -> Option<[&Arc<GpuTile>; 4]> {
-    let first = &bands.first()?.warp.patches.get(patch_idx)?.texture;
+    let first = &bands
+        .first()?
+        .single_piece()?
+        .warp
+        .patches
+        .get(patch_idx)?
+        .texture;
     let t0 = first;
     let t1 = bands
         .get(1)
-        .and_then(|b| b.warp.patches.get(patch_idx))
+        .and_then(DrawScratchBand::single_piece)
+        .and_then(|p| p.warp.patches.get(patch_idx))
         .map_or(first, |p| &p.texture);
     let t2 = bands
         .get(2)
-        .and_then(|b| b.warp.patches.get(patch_idx))
+        .and_then(DrawScratchBand::single_piece)
+        .and_then(|p| p.warp.patches.get(patch_idx))
         .map_or(first, |p| &p.texture);
     let t3 = bands
         .get(3)
-        .and_then(|b| b.warp.patches.get(patch_idx))
+        .and_then(DrawScratchBand::single_piece)
+        .and_then(|p| p.warp.patches.get(patch_idx))
         .map_or(first, |p| &p.texture);
     Some([t0, t1, t2, t3])
 }
@@ -150,21 +153,25 @@ fn push_mrt_uniforms(
     eye: DVec3,
     bands: &[DrawScratchBand],
 ) -> Vec<Option<u32>> {
-    let first = &bands[0].warp;
+    let Some(first_piece) = bands.first().and_then(DrawScratchBand::single_piece) else {
+        return Vec::new();
+    };
     stage_patch_uniforms(
         meshes,
         arena,
         eye,
-        &first.patches,
+        &first_piece.warp.patches,
         Some(OverlayVertexLayout::Standard),
         |patch_idx, _, offset_eye| {
             let mut uv_rects = [[0.0f32; 4]; 4];
             let mut scale_offsets = [[1.0f32, 0.0, 0.0, 0.0]; 4];
             let mut mip_counts = [1u32; 4];
             for (b_idx, band) in bands.iter().take(4).enumerate() {
-                if let Some(bp) = band.warp.patches.get(patch_idx) {
+                if let Some(piece) = band.single_piece()
+                    && let Some(bp) = piece.warp.patches.get(patch_idx)
+                {
                     uv_rects[b_idx] = bp.uv_rect;
-                    let (sc, of) = sanitize_scale_offset(band.scale, band.offset);
+                    let (sc, of) = sanitize_scale_offset(piece.scale, piece.offset);
                     scale_offsets[b_idx] = [sc, of, 0.0, 0.0];
                     mip_counts[b_idx] = bp.texture.mip_level_count.max(1);
                 }
@@ -212,34 +219,25 @@ fn push_per_band_uniforms(
     arena: &mut DynamicUniformArena,
     eye: DVec3,
     bands: &[DrawScratchBand],
-) -> Vec<PreparedBandPieces> {
-    let mut all_band_offs = Vec::with_capacity(bands.len());
-    for band in bands {
-        let primary = push_band_piece_uniforms(
-            meshes,
-            arena,
-            eye,
-            &band.warp.patches,
-            band.scale,
-            band.offset,
-        );
-        let extra = band
-            .extra_pieces
-            .iter()
-            .map(|piece| {
-                push_band_piece_uniforms(
-                    meshes,
-                    arena,
-                    eye,
-                    &piece.warp.patches,
-                    piece.scale,
-                    piece.offset,
-                )
-            })
-            .collect();
-        all_band_offs.push(PreparedBandPieces { primary, extra });
-    }
-    all_band_offs
+) -> Vec<Vec<Vec<Option<u32>>>> {
+    bands
+        .iter()
+        .map(|band| {
+            band.pieces
+                .iter()
+                .map(|piece| {
+                    push_band_piece_uniforms(
+                        meshes,
+                        arena,
+                        eye,
+                        &piece.warp.patches,
+                        piece.scale,
+                        piece.offset,
+                    )
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn push_mask_uniforms(
@@ -284,14 +282,15 @@ pub(super) fn push_band_epoch_uniforms(
     qa_mask: DrawQaMaskConfig,
     use_mrt: bool,
 ) -> PreparedBandEpoch {
-    let (mrt_patch_offsets, per_band_offsets) = if use_mrt && bands.len() >= 2 {
-        (
-            Some(push_mrt_uniforms(meshes, arena, eye, bands)),
-            Vec::new(),
-        )
-    } else {
-        (None, push_per_band_uniforms(meshes, arena, eye, bands))
-    };
+    let (mrt_patch_offsets, per_band_offsets) =
+        if use_mrt && bands.len() >= 2 && bands.iter().all(|b| b.single_piece().is_some()) {
+            (
+                Some(push_mrt_uniforms(meshes, arena, eye, bands)),
+                Vec::new(),
+            )
+        } else {
+            (None, push_per_band_uniforms(meshes, arena, eye, bands))
+        };
     let (mask_offsets, has_active_mask) = push_mask_uniforms(meshes, arena, eye, qa, qa_mask);
     PreparedBandEpoch {
         mrt_patch_offsets,
@@ -410,7 +409,9 @@ pub(super) fn record_band_epoch_scratch<'a>(
         return false;
     }
 
-    if let Some(mrt_offsets) = &prepared.mrt_patch_offsets {
+    if let Some(mrt_offsets) = &prepared.mrt_patch_offsets
+        && let Some(first_piece) = bands[0].single_piece()
+    {
         let (attachments, n) = float_clear_attachments(float_views, band_count);
         let mut pass = begin_color_only_pass(
             encoder,
@@ -425,7 +426,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
         pass.set_pipeline(ctx.pipelines.mrt_for_count(n));
         pass.set_bind_group(0, ctx.camera_bg, &[]);
         let uniform_bg = ctx.arena.bind_group(UniformSlot::ScratchMrt);
-        let first = &bands[0].warp;
+        let first = &first_piece.warp;
         let mut last_idx_key: Option<(u32, bool)> = None;
         let mut last_mrt_ids: Option<[u64; 4]> = None;
         for (patch_idx, (patch, &dyn_offset)) in
@@ -451,7 +452,7 @@ pub(super) fn record_band_epoch_scratch<'a>(
             meshes.draw_indexed_patch(&mut pass, mesh, &mut last_idx_key, uniform_bg, dyn_offset);
         }
     } else {
-        for ((band, pieces), view) in bands
+        for ((band, piece_offsets), view) in bands
             .iter()
             .zip(prepared.per_band_offsets.iter())
             .zip(float_views[..band_count].iter())
@@ -467,27 +468,23 @@ pub(super) fn record_band_epoch_scratch<'a>(
             pass.set_bind_group(0, ctx.scratch.nan_clear_bind_group(), &[]);
             pass.draw(0..3, 0..1);
 
-            pass.set_pipeline(&ctx.pipelines.band_single);
-            pass.set_bind_group(0, ctx.camera_bg, &[]);
-            record_scratch_single_patches(
-                meshes,
-                &mut pass,
-                &band.warp.patches,
-                &pieces.primary,
-                ctx.arena,
-                UniformSlot::ScratchBand,
-                |t| ctx.bind_groups.get(t, PixelFormat::R32Float),
-            );
-            for (extra_piece, extra_offsets) in band.extra_pieces.iter().zip(pieces.extra.iter()) {
-                record_scratch_single_patches(
-                    meshes,
-                    &mut pass,
-                    &extra_piece.warp.patches,
-                    extra_offsets,
-                    ctx.arena,
-                    UniformSlot::ScratchBand,
-                    |t| ctx.bind_groups.get(t, PixelFormat::R32Float),
-                );
+            if !band.pieces.is_empty() {
+                pass.set_pipeline(&ctx.pipelines.band_single);
+                pass.set_bind_group(0, ctx.camera_bg, &[]);
+                for (piece, offsets) in band.pieces.iter().zip(piece_offsets.iter()) {
+                    if piece.warp.is_empty() {
+                        continue;
+                    }
+                    record_scratch_single_patches(
+                        meshes,
+                        &mut pass,
+                        &piece.warp.patches,
+                        offsets,
+                        ctx.arena,
+                        UniformSlot::ScratchBand,
+                        |t| ctx.bind_groups.get(t, PixelFormat::R32Float),
+                    );
+                }
             }
         }
     }

@@ -22,7 +22,7 @@ use super::super::dem_mosaic::{DemMosaicLayerData, DemMosaicPreset, GeocellCoord
 use super::super::layer::{LayerKind, OverlayLayer};
 use super::super::mosaic::{
     CatalogMosaicCompareMode, CatalogSceneSlot, CatalogSceneSlotKey, CatalogTemporalMosaic,
-    DynamicSceneMosaic, SceneProvenance,
+    SceneProvenance,
 };
 use super::super::runtime::OverlayRuntime;
 use super::super::scene_content::SceneContent;
@@ -53,6 +53,33 @@ pub(crate) struct DemMosaicTarget {
     pub(crate) base_url: String,
     pub(crate) open_geocells: HashMap<GeocellCoord, BandInputSpec>,
     pub(crate) negative_ocean: HashSet<GeocellCoord>,
+}
+
+impl DemMosaicTarget {
+    /// Resolve `coord` from this mosaic snapshot: returns `Ok(None)` when
+    /// `coord` is in `negative_ocean` or returns HTTP `404` ocean on open,
+    /// `Ok(Some(band))` from `open_geocells` or on-demand HTTP COG open, or
+    /// `Err` on cancellation / transport failure.
+    pub(crate) fn resolve_geocell(
+        &self,
+        eval_ctx: &EvalRuntimeCtx,
+        coord: GeocellCoord,
+        cancel: &CancelToken,
+    ) -> Result<Option<BandInputSpec>, String> {
+        if self.negative_ocean.contains(&coord) {
+            return Ok(None);
+        }
+        if let Some(open) = self.open_geocells.get(&coord) {
+            return Ok(Some(open.clone()));
+        }
+        super::open_dem_mosaic_geocell_for_eval(
+            eval_ctx,
+            self.preset,
+            &self.base_url,
+            coord,
+            cancel,
+        )
+    }
 }
 
 /// One ready scene inside [`CatalogMosaicEvalTarget`] paired with exact
@@ -215,12 +242,12 @@ pub(crate) enum GeoTiffExportKind {
         label_a: String,
         label_b: String,
     },
-    /// Global virtual DEM mosaic (`LayerKind::DynamicMosaic(StaticGrid)`) —
-    /// supports single-geocell Float32 GeoTIFF export (AOI or viewport strictly
-    /// inside one `1°×1°` geocell); rejects multi-geocell stitching explicitly.
+    /// Global virtual DEM mosaic (`LayerKind::DemMosaic`) — supports
+    /// single-geocell Float32 GeoTIFF export (AOI or viewport strictly inside
+    /// one `1°×1°` geocell); rejects multi-geocell stitching explicitly.
     DemMosaic(DemMosaicTarget),
-    /// Live Sentinel-2 L2A catalog mosaic (`LayerKind::DynamicMosaic(CatalogTemporal)`)
-    /// — supports single-scene (or single-scene `ScalarDiff`) Float32 GeoTIFF
+    /// Live Sentinel-2 L2A catalog mosaic (`LayerKind::CatalogMosaic`) —
+    /// supports single-scene (or single-scene `ScalarDiff`) Float32 GeoTIFF
     /// export clipped to Active AOI or Current Viewport; rejects multi-scene
     /// stitching explicitly.
     CatalogMosaic(CatalogMosaicEvalTarget),
@@ -468,10 +495,8 @@ fn snapshot_layer_target<K>(
         },
         LayerKind::BandMath(bm) => (mappers.single)(ScalarEvalSpec::from_band_math(bm, &[], None)?),
         LayerKind::Timeline(tl) => (mappers.timeline)(tl)?,
-        LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-            DynamicSceneMosaic::StaticGrid(dm) => (mappers.dem)(snapshot_dem_mosaic_target(dm)),
-            DynamicSceneMosaic::CatalogTemporal(cm) => (mappers.catalog)(cm)?,
-        },
+        LayerKind::DemMosaic(dm) => (mappers.dem)(snapshot_dem_mosaic_target(dm)),
+        LayerKind::CatalogMosaic(cm) => (mappers.catalog)(cm)?,
     };
     Ok(EvalLayerTarget {
         layer_id: layer.id(),

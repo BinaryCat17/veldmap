@@ -19,7 +19,7 @@ use veldmap_core::tile::{
 use crate::gpu_tiles::GpuTileCache;
 use crate::render::{
     DrawBandEpoch, DrawBandMathLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
-    DrawOverlayTrack, DrawScratchBand, DrawScratchBandPiece, DrawScratchMask, OverlayMeshKey,
+    DrawOverlayTrack, DrawScaledPatchSet, DrawScratchBand, DrawScratchMask, OverlayMeshKey,
     OverlayVertexLayout, WarpPatchSet,
 };
 
@@ -28,7 +28,6 @@ use super::band_math::{BandMathBand, BandMathOperand, BandMathStyle, qa_gpu_noda
 use super::dem_mosaic::GeocellCoord;
 use super::jobs::ScheduledAssetWork;
 use super::layer::{LayerKind, OverlayLayer};
-use super::mosaic::DynamicSceneMosaic;
 use super::scene_content::SceneContent;
 use super::style::LayerStyle;
 
@@ -100,25 +99,37 @@ pub(super) struct PreparedAssetPlan {
     pub(super) ladder_cells: Vec<(u8, Vec<(u32, u32)>)>,
 }
 
-pub(super) enum PreparedBandPlan {
-    Asset(PreparedAssetPlan),
-    DemMosaic(Vec<(GeocellCoord, PreparedAssetPlan)>),
+/// Prepared LOD & visible-cell plan for one band input (1 element with `None`
+/// coord for single-asset bands; `N` elements with `Some(GeocellCoord)` for
+/// virtual `DemMosaic` operands).
+pub(super) struct PreparedBandPlan {
+    pub(super) pieces: Vec<(Option<GeocellCoord>, PreparedAssetPlan)>,
+}
+
+impl PreparedBandPlan {
+    pub(super) fn single(plan: PreparedAssetPlan) -> Self {
+        Self {
+            pieces: vec![(None, plan)],
+        }
+    }
+
+    pub(super) fn geocells(plans: Vec<(GeocellCoord, PreparedAssetPlan)>) -> Self {
+        Self {
+            pieces: plans.into_iter().map(|(c, p)| (Some(c), p)).collect(),
+        }
+    }
 }
 
 pub(super) enum PreparedEpochPlan {
     Single(PreparedAssetPlan),
     BandMath {
-        bands: Vec<PreparedAssetPlan>,
+        bands: Vec<PreparedBandPlan>,
         qa: Option<PreparedAssetPlan>,
     },
 }
 
 pub(super) enum PreparedLayerPlan {
     Leaf(PreparedEpochPlan),
-    BandMathOperands {
-        bands: Vec<PreparedBandPlan>,
-        qa: Option<PreparedAssetPlan>,
-    },
     Timeline {
         active: Option<(usize, PreparedEpochPlan)>,
         ref_epoch: Option<(usize, PreparedEpochPlan)>,
@@ -215,10 +226,10 @@ pub(super) fn prepare_band_set_plan(
     qa_enabled: bool,
     ctx: &PrepareFrameCtx<'_>,
     cap_override: Option<usize>,
-) -> (Vec<PreparedAssetPlan>, Option<PreparedAssetPlan>) {
+) -> (Vec<PreparedBandPlan>, Option<PreparedAssetPlan>) {
     let band_plans = bands
         .iter_mut()
-        .map(|b| prepare_single_asset_with_cap(b, ctx, cap_override))
+        .map(|b| PreparedBandPlan::single(prepare_single_asset_with_cap(b, ctx, cap_override)))
         .collect();
     let qa_plan = if let Some(qa_asset) = qa {
         if qa_enabled {
@@ -307,98 +318,72 @@ pub(super) fn finish_single_asset<'layers>(
     }
 }
 
-pub(super) fn finish_band_set_epoch<'layers>(
-    bands: &'layers [RasterAsset],
-    qa: Option<&'layers RasterAsset>,
-    style: &BandMathStyle,
-    band_plans: Vec<PreparedAssetPlan>,
-    qa_plan: Option<PreparedAssetPlan>,
-    ctx: &mut LayerFrameCtx<'_, 'layers>,
-) -> (DrawBandEpoch, bool) {
-    let mut draw_bands = Vec::with_capacity(bands.len());
-    let mut all_have_patches = !bands.is_empty();
-    for (band_asset, band_plan) in bands.iter().zip(band_plans) {
-        let (scale, offset) = band_asset.band_scale_offset();
-        let warp = finish_single_asset(band_asset, band_plan, ctx);
-        if warp.is_empty() {
-            all_have_patches = false;
-        }
-        draw_bands.push(DrawScratchBand::new(warp, scale as f32, offset as f32));
-    }
-    let draw_qa = if let (Some(qa_asset), Some(qa_plan)) = (qa, qa_plan) {
-        let nodata_value = qa_gpu_nodata_value(qa_asset, style.qa_schema(), style.qa_mask_bits());
-        let warp = finish_single_asset(qa_asset, qa_plan, ctx);
-        (!warp.is_empty()).then(|| DrawScratchMask { warp, nodata_value })
-    } else {
-        None
-    };
-    (
-        DrawBandEpoch {
-            bands: draw_bands,
-            qa: draw_qa,
-        },
-        all_have_patches,
-    )
+/// Band input slice finished uniformly into single-piece or multi-geocell
+/// [`DrawScratchBand`]s by [`finish_band_epoch`].
+#[derive(Clone, Copy)]
+pub(super) enum BandEpochSource<'layers> {
+    Assets(&'layers [RasterAsset]),
+    Operands(&'layers [BandMathBand]),
 }
 
-fn finish_band_operands_epoch<'layers>(
-    bands: &'layers [BandMathBand],
+fn finish_scaled_piece<'layers>(
+    asset: &'layers RasterAsset,
+    plan: PreparedAssetPlan,
+    extra_scale: f64,
+    ctx: &mut LayerFrameCtx<'_, 'layers>,
+) -> Option<DrawScaledPatchSet> {
+    let warp = finish_single_asset(asset, plan, ctx);
+    if warp.is_empty() {
+        return None;
+    }
+    let (scale, offset) = asset.band_scale_offset();
+    Some(DrawScaledPatchSet {
+        warp,
+        scale: (scale * extra_scale) as f32,
+        offset: (offset * extra_scale) as f32,
+    })
+}
+
+pub(super) fn finish_band_epoch<'layers>(
+    source: BandEpochSource<'layers>,
     qa: Option<&'layers RasterAsset>,
     style: &BandMathStyle,
     band_plans: Vec<PreparedBandPlan>,
     qa_plan: Option<PreparedAssetPlan>,
     ctx: &mut LayerFrameCtx<'_, 'layers>,
 ) -> (DrawBandEpoch, bool) {
-    let mut draw_bands = Vec::with_capacity(bands.len());
-    let mut all_have_patches = !bands.is_empty();
-    for (band, plan) in bands.iter().zip(band_plans) {
-        match (&band.operand, plan) {
-            (BandMathOperand::Asset(asset), PreparedBandPlan::Asset(asset_plan)) => {
-                let (scale, offset) = asset.band_scale_offset();
-                let warp = finish_single_asset(asset, asset_plan, ctx);
-                if warp.is_empty() {
-                    all_have_patches = false;
+    let band_count = match source {
+        BandEpochSource::Assets(a) => a.len(),
+        BandEpochSource::Operands(b) => b.len(),
+    };
+    let mut draw_bands = Vec::with_capacity(band_count);
+    let mut all_have_patches = band_count > 0 && band_plans.len() == band_count;
+    for (idx, plan) in band_plans.into_iter().enumerate() {
+        let mut pieces = Vec::with_capacity(plan.pieces.len());
+        for (coord_opt, asset_plan) in plan.pieces {
+            let resolved: Option<(&'layers RasterAsset, f64)> = match (source, coord_opt) {
+                (BandEpochSource::Assets(assets), None) => assets.get(idx).map(|a| (a, 1.0)),
+                (BandEpochSource::Operands(operands), coord) => {
+                    operands.get(idx).and_then(|b| match (&b.operand, coord) {
+                        (BandMathOperand::Asset(a), None) => Some((a.as_ref(), b.value_scale)),
+                        (BandMathOperand::DemMosaic(dm), Some(c)) => dm
+                            .open_asset(c)
+                            .map(|a| (a, a.vertical_to_metres() * b.value_scale)),
+                        _ => None,
+                    })
                 }
-                draw_bands.push(DrawScratchBand::new(
-                    warp,
-                    (scale * band.value_scale) as f32,
-                    (offset * band.value_scale) as f32,
-                ));
-            }
-            (BandMathOperand::DemMosaic(dm), PreparedBandPlan::DemMosaic(geocell_plans)) => {
-                let mut pieces: Vec<DrawScratchBandPiece> = Vec::with_capacity(geocell_plans.len());
-                for (coord, g_plan) in geocell_plans {
-                    let Some(asset) = dm.open_asset(coord) else {
-                        continue;
-                    };
-                    let warp = finish_single_asset(asset, g_plan, ctx);
-                    if warp.is_empty() {
-                        continue;
-                    }
-                    let (scale, offset) = asset.band_scale_offset();
-                    let z_to_m = asset.vertical_to_metres() * band.value_scale;
-                    pieces.push(DrawScratchBandPiece {
-                        warp,
-                        scale: (scale * z_to_m) as f32,
-                        offset: (offset * z_to_m) as f32,
-                    });
-                }
-                if pieces.is_empty() {
-                    all_have_patches = false;
-                } else {
-                    let first = pieces.remove(0);
-                    draw_bands.push(DrawScratchBand {
-                        warp: first.warp,
-                        scale: first.scale,
-                        offset: first.offset,
-                        extra_pieces: pieces,
-                    });
-                }
-            }
-            _ => {
-                all_have_patches = false;
+                _ => None,
+            };
+            if let Some((asset, extra_scale)) = resolved
+                && let Some(piece) = finish_scaled_piece(asset, asset_plan, extra_scale, ctx)
+            {
+                pieces.push(piece);
             }
         }
+        if pieces.is_empty() {
+            all_have_patches = false;
+        }
+        draw_bands.push(DrawScratchBand::from_pieces(pieces));
     }
     let draw_qa = if let (Some(qa_asset), Some(qa_plan)) = (qa, qa_plan) {
         let nodata_value = qa_gpu_nodata_value(qa_asset, style.qa_schema(), style.qa_mask_bits());
@@ -496,7 +481,7 @@ pub(super) fn prepare_layer_wanted(
                 let bands = lens
                     .band_assets_mut()
                     .iter_mut()
-                    .map(|b| prepare_single_asset_with_cap(b, ctx, None))
+                    .map(|b| PreparedBandPlan::single(prepare_single_asset_with_cap(b, ctx, None)))
                     .collect();
                 Some(PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath {
                     bands,
@@ -514,10 +499,10 @@ pub(super) fn prepare_layer_wanted(
                 .iter_mut()
                 .map(|b| match &mut b.operand {
                     BandMathOperand::Asset(asset) => {
-                        PreparedBandPlan::Asset(prepare_single_asset_with_cap(asset, ctx, None))
+                        PreparedBandPlan::single(prepare_single_asset_with_cap(asset, ctx, None))
                     }
                     BandMathOperand::DemMosaic(dm) => {
-                        PreparedBandPlan::DemMosaic(prepare_dem_mosaic_layer(dm, ctx))
+                        PreparedBandPlan::geocells(prepare_dem_mosaic_layer(dm, ctx))
                     }
                 })
                 .collect();
@@ -531,17 +516,18 @@ pub(super) fn prepare_layer_wanted(
             } else {
                 None
             };
-            Some(PreparedLayerPlan::BandMathOperands { bands, qa })
+            Some(PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath {
+                bands,
+                qa,
+            }))
         }
         LayerKind::Timeline(tl) => Some(prepare_timeline_layer(tl, ctx)),
-        LayerKind::DynamicMosaic(mosaic) => match mosaic.as_mut() {
-            DynamicSceneMosaic::StaticGrid(dm) => Some(PreparedLayerPlan::DemMosaic(
-                prepare_dem_mosaic_layer(dm, ctx),
-            )),
-            DynamicSceneMosaic::CatalogTemporal(cm) => Some(PreparedLayerPlan::CatalogMosaic(
-                prepare_catalog_mosaic_layer(cm, ctx),
-            )),
-        },
+        LayerKind::DemMosaic(dm) => Some(PreparedLayerPlan::DemMosaic(prepare_dem_mosaic_layer(
+            dm, ctx,
+        ))),
+        LayerKind::CatalogMosaic(cm) => Some(PreparedLayerPlan::CatalogMosaic(
+            prepare_catalog_mosaic_layer(cm, ctx),
+        )),
     }
 }
 
@@ -575,13 +561,28 @@ pub(super) fn finish_scheduled_layer<'layers>(
             },
             PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath { bands, qa }),
         ) => {
-            let (epoch, all_ready) =
-                finish_band_set_epoch(lens.band_assets(), None, lens.style(), bands, qa, ctx);
+            let (epoch, all_ready) = finish_band_epoch(
+                BandEpochSource::Assets(lens.band_assets()),
+                None,
+                lens.style(),
+                bands,
+                qa,
+                ctx,
+            );
             all_ready.then(|| build_band_math_draw_layer(layer_id, opacity, lens.style(), epoch))
         }
-        (LayerKind::BandMath(bm), PreparedLayerPlan::BandMathOperands { bands, qa }) => {
-            let (epoch, all_ready) =
-                finish_band_operands_epoch(&bm.bands, bm.qa.as_ref(), &bm.style, bands, qa, ctx);
+        (
+            LayerKind::BandMath(bm),
+            PreparedLayerPlan::Leaf(PreparedEpochPlan::BandMath { bands, qa }),
+        ) => {
+            let (epoch, all_ready) = finish_band_epoch(
+                BandEpochSource::Operands(&bm.bands),
+                bm.qa.as_ref(),
+                &bm.style,
+                bands,
+                qa,
+                ctx,
+            );
             // Only emit a BandMath draw once every required input band has at
             // least one cached carrier tile so we avoid allocating scratch
             // targets for all-NaN frames while bands are still opening/streaming.
@@ -595,12 +596,12 @@ pub(super) fn finish_scheduled_layer<'layers>(
                 prefetch,
             },
         ) => finish_timeline_layer(layer, tl, active, ref_epoch, prefetch, ctx),
-        (LayerKind::DynamicMosaic(mosaic), PreparedLayerPlan::DemMosaic(plans)) => mosaic
-            .as_static_grid()
-            .and_then(|dm| finish_dem_mosaic_layer(layer_id, opacity, dm, plans, ctx)),
-        (LayerKind::DynamicMosaic(mosaic), PreparedLayerPlan::CatalogMosaic(plan)) => mosaic
-            .as_catalog()
-            .and_then(|cm| finish_catalog_mosaic_layer(layer_id, opacity, cm, plan, ctx)),
+        (LayerKind::DemMosaic(dm), PreparedLayerPlan::DemMosaic(plans)) => {
+            finish_dem_mosaic_layer(layer_id, opacity, dm, plans, ctx)
+        }
+        (LayerKind::CatalogMosaic(cm), PreparedLayerPlan::CatalogMosaic(plan)) => {
+            finish_catalog_mosaic_layer(layer_id, opacity, cm, plan, ctx)
+        }
         _ => None,
     }
 }

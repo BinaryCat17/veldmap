@@ -425,6 +425,48 @@ fn temporal_mode_label(mode: SceneTemporalMode) -> String {
     }
 }
 
+enum TemporalCompareDetail<'a> {
+    Single(&'a str),
+    ScalarDiff {
+        a: &'a str,
+        b: &'a str,
+        diff_sign: DiffSign,
+    },
+    EpochSwipe {
+        a: &'a str,
+        b: &'a str,
+        swapped: bool,
+    },
+    CrossFade {
+        a: &'a str,
+        b: &'a str,
+    },
+}
+
+fn format_temporal_compare_detail(detail: TemporalCompareDetail<'_>) -> String {
+    match detail {
+        TemporalCompareDetail::Single(label) => label.to_owned(),
+        TemporalCompareDetail::ScalarDiff { a, b, diff_sign } => {
+            let pair = match diff_sign {
+                DiffSign::PostMinusPre => format!("{b} \u{2212} {a}"),
+                DiffSign::PreMinusPost => format!("{a} \u{2212} {b}"),
+            };
+            format!("\u{0394} ({pair})")
+        }
+        TemporalCompareDetail::EpochSwipe { a, b, swapped } => {
+            let pair = if swapped {
+                format!("{b} \u{2194} {a}")
+            } else {
+                format!("{a} \u{2194} {b}")
+            };
+            format!("Swipe {pair}")
+        }
+        TemporalCompareDetail::CrossFade { a, b } => {
+            format!("Cross-Fade {a} \u{2194} {b}")
+        }
+    }
+}
+
 fn find_layer_name(layers: &[LayerSummary], id: LayerId) -> Option<&str> {
     layers.iter().find(|l| l.id == id).map(|l| l.name.as_str())
 }
@@ -478,46 +520,58 @@ pub(super) fn build_default_export_caption_and_provenance(
     let mut caption = layer.name.clone();
     let mut provenance: Option<String>;
 
+    let intra_swipe = match swipe {
+        Some(AppSwipeTarget::IntraLayerEpochs { layer_id, swapped }) if layer_id == layer.id => {
+            Some(swapped)
+        }
+        _ => None,
+    };
+
     match &layer.kind {
         LayerSummaryKind::CatalogMosaic(cm) => {
             let mode_lbl = temporal_mode_label(cm.temporal_mode);
-            let intra_swipe = match swipe {
-                Some(AppSwipeTarget::IntraLayerEpochs { layer_id, swapped })
-                    if layer_id == layer.id =>
-                {
-                    Some(swapped)
-                }
-                _ => None,
+            let single_date = if layer.visible
+                && !cm.too_coarse
+                && let Some(winning) = cm.winning_center_date
+            {
+                format!("{winning} UTC")
+            } else {
+                format!("target {} UTC", clock.active_date_iso())
             };
-            let detail = if cm.has_clock_comparison
+            let compare_detail = if cm.has_clock_comparison
                 && (cm.compare != CatalogMosaicCompareMode::Single || intra_swipe.is_some())
             {
                 let a = cm.epoch_a_date.as_deref().unwrap_or("A");
                 let b = cm.epoch_b_date.as_str();
                 if let Some(swapped) = intra_swipe {
-                    let pair = if swapped {
-                        format!("{b} \u{2194} {a}")
-                    } else {
-                        format!("{a} \u{2194} {b}")
-                    };
-                    format!("{mode_lbl} \u{00B7} Swipe {pair}")
-                } else if cm.compare == CatalogMosaicCompareMode::ScalarDiff {
-                    let pair = match cm.band_math.diff_sign {
-                        DiffSign::PostMinusPre => format!("{b} \u{2212} {a}"),
-                        DiffSign::PreMinusPost => format!("{a} \u{2212} {b}"),
-                    };
-                    format!("{mode_lbl} \u{00B7} \u{0394} ({pair})")
+                    TemporalCompareDetail::EpochSwipe { a, b, swapped }
                 } else {
-                    format!("{mode_lbl} \u{00B7} {a} \u{2194} {b}")
+                    match cm.compare {
+                        CatalogMosaicCompareMode::ScalarDiff => TemporalCompareDetail::ScalarDiff {
+                            a,
+                            b,
+                            diff_sign: cm.band_math.diff_sign,
+                        },
+                        CatalogMosaicCompareMode::EpochSwipe => TemporalCompareDetail::EpochSwipe {
+                            a,
+                            b,
+                            swapped: false,
+                        },
+                        CatalogMosaicCompareMode::CrossFade { .. } => {
+                            TemporalCompareDetail::CrossFade { a, b }
+                        }
+                        CatalogMosaicCompareMode::Single => {
+                            TemporalCompareDetail::Single(&single_date)
+                        }
+                    }
                 }
-            } else if layer.visible
-                && !cm.too_coarse
-                && let Some(winning) = cm.winning_center_date
-            {
-                format!("{mode_lbl} \u{00B7} {winning} UTC")
             } else {
-                format!("{mode_lbl} \u{00B7} target {} UTC", clock.active_date_iso())
+                TemporalCompareDetail::Single(&single_date)
             };
+            let detail = format!(
+                "{mode_lbl} \u{00B7} {}",
+                format_temporal_compare_detail(compare_detail)
+            );
             caption = format!("{} \u{00B7} {detail}", layer.name);
             provenance = Some(format!("{} \u{00B7} {detail}", cm.lens.label()));
         }
@@ -528,54 +582,35 @@ pub(super) fn build_default_export_caption_and_provenance(
                 .map(|e| e.date_label.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Current");
-            let intra_swipe = match swipe {
-                Some(AppSwipeTarget::IntraLayerEpochs { layer_id, swapped })
-                    if layer_id == layer.id =>
-                {
-                    Some(swapped)
-                }
-                _ => None,
+            let epoch_a = |ref_idx: usize| {
+                tl.epochs
+                    .get(ref_idx)
+                    .map(|e| e.date_label.as_str())
+                    .unwrap_or("A")
             };
-            let detail = match tl.compare {
-                TimelineCompareMode::ScalarDiff { ref_idx } => {
-                    let a = tl
-                        .epochs
-                        .get(ref_idx)
-                        .map(|e| e.date_label.as_str())
-                        .unwrap_or("A");
-                    let sign = tl
+            let compare_detail = match tl.compare {
+                TimelineCompareMode::ScalarDiff { ref_idx } => TemporalCompareDetail::ScalarDiff {
+                    a: epoch_a(ref_idx),
+                    b: active_date,
+                    diff_sign: tl
                         .band_math
                         .as_ref()
-                        .map_or(DiffSign::PostMinusPre, |bm| bm.diff_sign);
-                    let pair = match sign {
-                        DiffSign::PostMinusPre => format!("{active_date} \u{2212} {a}"),
-                        DiffSign::PreMinusPost => format!("{a} \u{2212} {active_date}"),
-                    };
-                    format!("\u{0394} ({pair})")
-                }
-                TimelineCompareMode::EpochSwipe { ref_idx } => {
-                    let a = tl
-                        .epochs
-                        .get(ref_idx)
-                        .map(|e| e.date_label.as_str())
-                        .unwrap_or("A");
-                    let pair = if intra_swipe == Some(true) {
-                        format!("{active_date} \u{2194} {a}")
-                    } else {
-                        format!("{a} \u{2194} {active_date}")
-                    };
-                    format!("Swipe {pair}")
-                }
+                        .map_or(DiffSign::PostMinusPre, |bm| bm.diff_sign),
+                },
+                TimelineCompareMode::EpochSwipe { ref_idx } => TemporalCompareDetail::EpochSwipe {
+                    a: epoch_a(ref_idx),
+                    b: active_date,
+                    swapped: intra_swipe == Some(true),
+                },
                 TimelineCompareMode::CrossFade { ref_idx, .. } => {
-                    let a = tl
-                        .epochs
-                        .get(ref_idx)
-                        .map(|e| e.date_label.as_str())
-                        .unwrap_or("A");
-                    format!("Cross-Fade {a} \u{2194} {active_date}")
+                    TemporalCompareDetail::CrossFade {
+                        a: epoch_a(ref_idx),
+                        b: active_date,
+                    }
                 }
-                TimelineCompareMode::Single => active_date.to_owned(),
+                TimelineCompareMode::Single => TemporalCompareDetail::Single(active_date),
             };
+            let detail = format_temporal_compare_detail(compare_detail);
             caption = format!("{} \u{00B7} {detail}", layer.name);
             provenance = Some(format!("Timeline \u{00B7} {detail}"));
         }

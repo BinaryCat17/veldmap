@@ -55,10 +55,7 @@ fn clone_loaded_input_band(
             let cloned = asset.clone_for_stream(input.label.clone(), stream_spec)?;
             Ok(BandMathBand::from_asset(cloned, normalize_vertical_metres))
         }
-        LayerKind::DynamicMosaic(mosaic) => {
-            let dm = mosaic.as_static_grid().ok_or_else(|| {
-                "band-math inputs must be single-raster or DEM mosaic layers".to_owned()
-            })?;
+        LayerKind::DemMosaic(dm) => {
             let custom_base_url =
                 (dm.base_url() != dm.preset().default_base_url()).then(|| dm.base_url().to_owned());
             let req = DemMosaicOpenRequest {

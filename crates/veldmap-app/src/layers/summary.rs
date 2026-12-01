@@ -21,9 +21,7 @@ use super::band_math::{
 use super::dem_mosaic::{DemMosaicLayerData, DemMosaicSummary};
 use super::layer::{LayerKind, OverlayLayer};
 use super::local_lens::{LocalLensState, LocalLensSummary, build_local_lens_summary};
-use super::mosaic::{
-    CatalogMosaicCompareMode, CatalogMosaicSummary, CatalogTemporalMosaic, DynamicSceneMosaic,
-};
+use super::mosaic::{CatalogMosaicCompareMode, CatalogMosaicSummary, CatalogTemporalMosaic};
 use super::scene_content::SceneContent;
 use super::style::{
     LayerBandOption, LayerStyle, ReliefStyle, StretchPreset, TrackKind, format_band_label,
@@ -716,41 +714,37 @@ impl OverlayLayer {
                 }
                 TimelineCompareMode::CrossFade { .. } => None,
             },
-            LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-                DynamicSceneMosaic::StaticGrid(dm) => {
-                    relief_colorbar(self.name().to_owned(), dm.style())
+            LayerKind::DemMosaic(dm) => relief_colorbar(self.name().to_owned(), dm.style()),
+            LayerKind::CatalogMosaic(cm) => {
+                if cm.is_too_coarse() {
+                    return None;
                 }
-                DynamicSceneMosaic::CatalogTemporal(cm) => {
-                    if cm.is_too_coarse() {
-                        return None;
-                    }
-                    let style = cm.band_math_style();
-                    if cm.has_active_comparison()
-                        && matches!(cm.compare(), CatalogMosaicCompareMode::ScalarDiff)
-                        && style.is_diffable()
-                    {
-                        let diff = cm.diff_style();
-                        return Some(ColorbarInfo {
-                            title: format!("Δ {} ({})", self.name(), cm.lens().label()),
-                            units: style.resolve_output_units(None),
-                            min: diff.stretch_min,
-                            max: diff.stretch_max,
-                            log10_db: false,
-                            colormap: diff.colormap,
-                            invert_colormap: diff.invert_colormap,
-                        });
-                    }
-                    if cm.lens().is_analytical() && style.is_scalar() {
-                        band_math_colorbar_info(
-                            format!("{} · {}", self.name(), cm.lens().label()),
-                            style,
-                            style.resolve_output_units(None),
-                        )
-                    } else {
-                        None
-                    }
+                let style = cm.band_math_style();
+                if cm.has_active_comparison()
+                    && matches!(cm.compare(), CatalogMosaicCompareMode::ScalarDiff)
+                    && style.is_diffable()
+                {
+                    let diff = cm.diff_style();
+                    return Some(ColorbarInfo {
+                        title: format!("Δ {} ({})", self.name(), cm.lens().label()),
+                        units: style.resolve_output_units(None),
+                        min: diff.stretch_min,
+                        max: diff.stretch_max,
+                        log10_db: false,
+                        colormap: diff.colormap,
+                        invert_colormap: diff.invert_colormap,
+                    });
                 }
-            },
+                if cm.lens().is_analytical() && style.is_scalar() {
+                    band_math_colorbar_info(
+                        format!("{} · {}", self.name(), cm.lens().label()),
+                        style,
+                        style.resolve_output_units(None),
+                    )
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -780,10 +774,8 @@ impl OverlayLayer {
             }
             LayerKind::BandMath(bm) => band_math_summary_fields(self, bm),
             LayerKind::Timeline(tl) => timeline_summary_fields(self, tl),
-            LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-                DynamicSceneMosaic::StaticGrid(dm) => dem_mosaic_summary_fields(self, dm),
-                DynamicSceneMosaic::CatalogTemporal(cm) => catalog_mosaic_summary_fields(self, cm),
-            },
+            LayerKind::DemMosaic(dm) => dem_mosaic_summary_fields(self, dm),
+            LayerKind::CatalogMosaic(cm) => catalog_mosaic_summary_fields(self, cm),
         };
 
         LayerSummary {

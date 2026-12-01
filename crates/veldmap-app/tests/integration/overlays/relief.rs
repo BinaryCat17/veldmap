@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use veldmap_app::gpu_tiles::{GpuTile, GpuTileCache};
 use veldmap_app::render::{
-    ColormapId, DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
-    DrawOverlayPatch, DrawOverlayTrack, OverlayMeshKey, OverlayVertexLayout, ReliefBlendMode,
+    ColormapId, DrawDemMosaicLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
+    DrawOverlayTrack, DrawScaledPatchSet, OverlayMeshKey, OverlayVertexLayout, ReliefBlendMode,
     ReliefMode, ReliefTrackParams, RenderParams, SwipeRenderState, WarpPatchSet,
 };
 use veldmap_core::geo::{Camera, CrsSpec, Frame, Projection};
@@ -680,10 +680,10 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
                         h: u32,
                         src: SourceId,
                         tex: &Arc<GpuTile>|
-     -> DrawDemMosaicGeocell {
+     -> DrawScaledPatchSet {
         let tw = (w + 2) as f32;
         let th = (h + 2) as f32;
-        DrawDemMosaicGeocell {
+        DrawScaledPatchSet {
             warp: WarpPatchSet {
                 frame: Arc::clone(frame),
                 image_width: w,

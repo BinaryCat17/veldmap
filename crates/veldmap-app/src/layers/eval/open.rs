@@ -551,7 +551,7 @@ pub(in crate::layers) fn open_dem_mosaic_geocell_url(
 /// analytics or single-geocell Float32 GeoTIFF export, releasing its initial
 /// HTTP head pin immediately and returning `Ok(None)` when the server responds
 /// with HTTP `404 Not Found` (absent / ocean geocell).
-pub(crate) fn open_dem_mosaic_geocell_for_eval(
+pub(super) fn open_dem_mosaic_geocell_for_eval(
     eval_ctx: &EvalRuntimeCtx,
     preset: DemMosaicPreset,
     base_url: &str,

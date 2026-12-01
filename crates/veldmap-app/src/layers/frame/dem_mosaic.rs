@@ -2,7 +2,7 @@
 //! [`DrawDemMosaicLayer`] assembly for `LayerKind::DemMosaic`.
 
 use crate::render::{
-    DrawDemMosaicGeocell, DrawDemMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
+    DrawDemMosaicLayer, DrawOverlayContent, DrawOverlayLayer, DrawScaledPatchSet,
     OverlayVertexLayout,
 };
 
@@ -78,7 +78,7 @@ pub(super) fn finish_dem_mosaic_layer<'layers>(
         }
         let (scale, offset) = asset.band_scale_offset();
         let z_to_m = asset.vertical_to_metres();
-        geocells.push(DrawDemMosaicGeocell {
+        geocells.push(DrawScaledPatchSet {
             warp,
             scale: (scale * z_to_m) as f32,
             offset: (offset * z_to_m) as f32,

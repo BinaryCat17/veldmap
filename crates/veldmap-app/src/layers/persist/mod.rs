@@ -23,7 +23,6 @@ use super::band_math::BandMathOperand;
 #[cfg(test)]
 use super::crs_override::CrsOverride;
 use super::layer::{LayerKind, OverlayLayer};
-use super::mosaic::DynamicSceneMosaic;
 use super::style::LayerStyleSpec;
 use super::timeline::TimelineDiffStyle;
 
@@ -314,7 +313,10 @@ impl OverlayLayer {
             LayerKind::SingleRaster { asset, style, .. } => {
                 style.saved_style(asset.source().as_ref(), asset.meta().spec)
             }
-            LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DynamicMosaic(_) => None,
+            LayerKind::BandMath(_)
+            | LayerKind::Timeline(_)
+            | LayerKind::DemMosaic(_)
+            | LayerKind::CatalogMosaic(_) => None,
         }
     }
 
@@ -365,24 +367,24 @@ impl OverlayLayer {
             LayerKind::Timeline(tl) => {
                 Some(tl.to_saved_entry(self.name().to_owned(), self.is_visible(), self.opacity()))
             }
-            LayerKind::DynamicMosaic(mosaic) => match mosaic.as_ref() {
-                DynamicSceneMosaic::StaticGrid(dm) => Some(SavedLayerEntry::DemMosaic(
-                    dm.to_saved_entry(self.name().to_owned(), self.is_visible(), self.opacity()),
-                )),
-                DynamicSceneMosaic::CatalogTemporal(cm) => Some(SavedLayerEntry::CatalogMosaic(
-                    Box::new(SavedCatalogMosaicEntry {
-                        title: self.name().to_owned(),
-                        sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
-                        lens: Some(cm.lens().clone()),
-                        visible: self.is_visible(),
-                        opacity: self.opacity(),
-                        max_cloud_cover: cm.max_cloud_cover(),
-                        compare: Some(cm.compare()),
-                        style: Some(cm.band_math_style().to_spec()),
-                        diff: SavedDiffStyle::from_domain(cm.diff_style()),
-                    }),
-                )),
-            },
+            LayerKind::DemMosaic(dm) => Some(SavedLayerEntry::DemMosaic(dm.to_saved_entry(
+                self.name().to_owned(),
+                self.is_visible(),
+                self.opacity(),
+            ))),
+            LayerKind::CatalogMosaic(cm) => Some(SavedLayerEntry::CatalogMosaic(Box::new(
+                SavedCatalogMosaicEntry {
+                    title: self.name().to_owned(),
+                    sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
+                    lens: Some(cm.lens().clone()),
+                    visible: self.is_visible(),
+                    opacity: self.opacity(),
+                    max_cloud_cover: cm.max_cloud_cover(),
+                    compare: Some(cm.compare()),
+                    style: Some(cm.band_math_style().to_spec()),
+                    diff: SavedDiffStyle::from_domain(cm.diff_style()),
+                },
+            ))),
         }
     }
 }

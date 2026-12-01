@@ -14,12 +14,12 @@ use crate::gpu_tiles::{GpuTile, GpuTileCache};
 use super::graticule::adaptive_grid_step_deg;
 
 pub use overlay::{
-    DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawDemMosaicGeocell, DrawDemMosaicLayer,
-    DrawDisplayEpoch, DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer,
-    DrawOverlayPatch, DrawOverlayTrack, DrawQaMaskConfig, DrawScratchBand, DrawScratchBandPiece,
-    DrawScratchMask, DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource,
-    DrawTemporalDiffLayer, DrawTemporalEpochSwipeLayer, OverlayMeshKey, OverlayVertexLayout,
-    ReliefTrackParams, WarpPatchSet,
+    DrawBandEpoch, DrawBandMathLayer, DrawBandMathMode, DrawDemMosaicLayer, DrawDisplayEpoch,
+    DrawDisplayMosaicLayer, DrawOverlayContent, DrawOverlayLayer, DrawOverlayPatch,
+    DrawOverlayTrack, DrawQaMaskConfig, DrawScaledPatchSet, DrawScratchBand, DrawScratchMask,
+    DrawTemporalCrossFadeLayer, DrawTemporalCrossFadeSource, DrawTemporalDiffLayer,
+    DrawTemporalEpochSwipeLayer, OverlayMeshKey, OverlayVertexLayout, ReliefTrackParams,
+    WarpPatchSet,
 };
 pub(super) use overlay::{OverlayPatchSet, WarpPatchSetRef, active_rgb_cross_fade_patch_sets};
 

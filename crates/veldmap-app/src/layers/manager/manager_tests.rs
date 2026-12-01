@@ -1337,9 +1337,7 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
     assert_eq!(mgr.total_appetite_weight_bytes(), initial_appetite);
 
     // Invariant 3: Every open geocell's RemotePrefetcher released its initial head pin (0 bytes).
-    if let LayerKind::DynamicMosaic(mosaic) = mgr.stack.layers()[0].kind()
-        && let Some(dm) = mosaic.as_static_grid()
-    {
+    if let LayerKind::DemMosaic(dm) = mgr.stack.layers()[0].kind() {
         for (_coord, asset) in dm.open_assets_iter() {
             let prefetcher = asset
                 .remote_prefetcher()
@@ -1615,9 +1613,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
         meta_60n,
     );
 
-    if let LayerKind::DynamicMosaic(mosaic) = mgr.stack.layers_mut()[0].kind_mut()
-        && let Some(dm) = mosaic.as_static_grid_mut()
-    {
+    if let LayerKind::DemMosaic(dm) = mgr.stack.layers_mut()[0].kind_mut() {
         let mut seq = 1u64;
         dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_open]));
         let loads = dm.take_geocells_to_load(shutdown, || {
@@ -2223,8 +2219,7 @@ fn overlay_manager_timeline_date_bounds_includes_catalog_mosaic_discovered_ticks
 
     let july = YearMonth::new(2025, 7).expect("july");
     if let Some(layer) = mgr.stack.get_mut(cm_id)
-        && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-        && let Some(cm) = mosaic.as_catalog_mut()
+        && let LayerKind::CatalogMosaic(cm) = layer.kind_mut()
     {
         cm.set_test_viewport_state(
             vec!["32TLS".to_owned()],

@@ -48,8 +48,7 @@ impl OverlayManager {
         let mut changed = false;
         let mut affected = Vec::new();
         for layer in self.stack.layers_mut() {
-            if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-                && let Some(cm) = mosaic.as_catalog_mut()
+            if let LayerKind::CatalogMosaic(cm) = layer.kind_mut()
                 && cm.sync_scene_clock(clock)
             {
                 changed = true;
@@ -75,7 +74,7 @@ impl OverlayManager {
             .iter()
             .filter(|l| l.is_active())
             .filter_map(|l| match l.kind() {
-                LayerKind::DynamicMosaic(m) => m.as_catalog()?.settle_remaining_delay(now),
+                LayerKind::CatalogMosaic(cm) => cm.settle_remaining_delay(now),
                 _ => None,
             })
             .min()
@@ -89,8 +88,7 @@ impl OverlayManager {
         let mut any = false;
         for layer in self.stack.layers_mut() {
             if layer.is_active()
-                && let LayerKind::DynamicMosaic(m) = layer.kind_mut()
-                && let Some(cm) = m.as_catalog_mut()
+                && let LayerKind::CatalogMosaic(cm) = layer.kind_mut()
             {
                 any |= cm.take_elapsed_settle(now);
             }
@@ -158,9 +156,7 @@ impl OverlayManager {
                 self.bump_overlay_rev();
                 return;
             }
-            if let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-                && let Some(cm) = mosaic.as_catalog_mut()
-            {
+            if let LayerKind::CatalogMosaic(cm) = layer.kind_mut() {
                 let prev_snapshot = cm.frame_snapshot();
                 deactivated_streams = cm.take_deactivated_streams();
                 if has_net {
@@ -196,8 +192,7 @@ impl OverlayManager {
                 self.remote_opener
                     .begin_catalog_discover(&self.runtime, workspace_epoch, id, disc)
                 && let Some(layer) = self.stack.get_mut(id)
-                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-                && let Some(cm) = mosaic.as_catalog_mut()
+                && let LayerKind::CatalogMosaic(cm) = layer.kind_mut()
             {
                 let _ = cm.on_discover_complete(mgrs_tile, month, Err(err));
                 self.bump_overlay_rev();
@@ -211,8 +206,7 @@ impl OverlayManager {
                 self.remote_opener
                     .begin_catalog_hydrate(&self.runtime, workspace_epoch, id, hyd)
                 && let Some(layer) = self.stack.get_mut(id)
-                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-                && let Some(cm) = mosaic.as_catalog_mut()
+                && let LayerKind::CatalogMosaic(cm) = layer.kind_mut()
             {
                 let _ = cm.on_hydrate_complete(seq, &requested, Err(err));
                 self.bump_overlay_rev();
@@ -229,8 +223,7 @@ impl OverlayManager {
                 id,
                 open,
             ) && let Some(layer) = self.stack.get_mut(id)
-                && let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut()
-                && let Some(cm) = mosaic.as_catalog_mut()
+                && let LayerKind::CatalogMosaic(cm) = layer.kind_mut()
             {
                 let _ = cm.on_scene_open_complete(
                     slot_key,
@@ -260,10 +253,7 @@ impl OverlayManager {
         let auto_streaming_halted = self.runtime.is_auto_streaming_halted();
         let mapped = outcome.map_err(|e| e.to_string());
         let changed = self.stack.get_mut(layer_id).is_some_and(|layer| {
-            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
-                return false;
-            };
-            let Some(cm) = mosaic.as_catalog_mut() else {
+            let LayerKind::CatalogMosaic(cm) = layer.kind_mut() else {
                 return false;
             };
             if is_cancelled {
@@ -315,10 +305,7 @@ impl OverlayManager {
         let auto_streaming_halted = self.runtime.is_auto_streaming_halted();
         let mapped = outcome.map_err(|e| e.to_string());
         let changed = self.stack.get_mut(layer_id).is_some_and(|layer| {
-            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
-                return false;
-            };
-            let Some(cm) = mosaic.as_catalog_mut() else {
+            let LayerKind::CatalogMosaic(cm) = layer.kind_mut() else {
                 return false;
             };
             if is_cancelled {
@@ -393,10 +380,9 @@ impl OverlayManager {
         };
 
         let result = self.stack.get_mut(layer_id).and_then(|layer| {
-            let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
+            let LayerKind::CatalogMosaic(cm) = layer.kind_mut() else {
                 return None;
             };
-            let cm = mosaic.as_catalog_mut()?;
             Some(cm.on_scene_open_complete(slot_key, open_seq, provenance, content_res))
         });
 
@@ -476,10 +462,9 @@ impl OverlayManager {
             qa: scl_asset.map(Box::new),
         };
         let layer = self.stack.get_mut(layer_id).expect("catalog mosaic layer");
-        let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
-            panic!("expected DynamicMosaic");
+        let LayerKind::CatalogMosaic(cm) = layer.kind_mut() else {
+            panic!("expected CatalogMosaic");
         };
-        let cm = mosaic.as_catalog_mut().expect("CatalogTemporal");
         let stream_kind = CatalogStreamKind::BandMath(cm.lens().physical_recipe_id().to_owned());
         let key = CatalogSceneSlotKey {
             item_id: provenance.scene_id.clone(),

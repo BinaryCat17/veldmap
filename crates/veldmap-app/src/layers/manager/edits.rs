@@ -130,10 +130,7 @@ impl OverlayManager {
                 .map_or((false, false, false), |layer| {
                     let changed = layer.exit_epoch_swipe_if_active();
                     let is_timeline = matches!(layer.kind(), super::LayerKind::Timeline(_));
-                    let is_catalog = matches!(
-                        layer.kind(),
-                        super::LayerKind::DynamicMosaic(m) if m.as_catalog().is_some()
-                    );
+                    let is_catalog = matches!(layer.kind(), super::LayerKind::CatalogMosaic(_));
                     (changed, is_timeline, is_catalog)
                 });
         if !changed {

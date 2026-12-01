@@ -28,10 +28,9 @@ use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect};
 
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
-    AnalyticsTargetKind, BandInputSpec, BandWindowReader, DemMosaicTarget, EvalBandInput,
-    EvalLayerTarget, EvalPixelOutcome, QaMaskConfig, ScalarEvalSpec, eval_scalar_from_samples,
-    gather_3x3_window, open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval,
-    table_geocells,
+    AnalyticsTargetKind, BandInputSpec, BandWindowReader, EvalBandInput, EvalLayerTarget,
+    EvalPixelOutcome, QaMaskConfig, ScalarEvalSpec, eval_scalar_from_samples, gather_3x3_window,
+    open_timeline_epoch_for_eval, table_geocells,
 };
 
 use super::csv::normalize_iso8601_utc;
@@ -198,33 +197,19 @@ pub(super) fn eval_pixel_on_spec(
                         value_scale,
                     } => {
                         let val = if let Some(coord) = GeocellCoord::from_lat_lon(lat_deg, lon_deg)
-                            && !dm_target.negative_ocean.contains(&coord)
+                            && let Some(mut geocell) =
+                                dm_target.resolve_geocell(&target.ctx, coord, ctx.cancel)?
+                            && let Some((px, py)) = geocell.pixel_at(lat_deg, lon_deg)
                         {
-                            let mut geocell_opt = dm_target.open_geocells.get(&coord).cloned();
-                            if geocell_opt.is_none() {
-                                geocell_opt = open_dem_mosaic_geocell_for_eval(
-                                    &target.ctx,
-                                    dm_target.preset,
-                                    &dm_target.base_url,
-                                    coord,
-                                    ctx.cancel,
-                                )?;
-                            }
-                            if let Some(mut geocell) = geocell_opt
-                                && let Some((px, py)) = geocell.pixel_at(lat_deg, lon_deg)
-                            {
-                                let mut win = BandWindowReader::decode_rect(
-                                    &target.ctx,
-                                    &mut geocell,
-                                    PixelRect::new(px, py, 1, 1),
-                                    ChunkCachePolicy::ReadWrite,
-                                    ctx,
-                                )?;
-                                win.sample_f64(px, py)
-                                    .map(|v| v * geocell.vertical_to_metres * *value_scale)
-                            } else {
-                                None
-                            }
+                            let mut win = BandWindowReader::decode_rect(
+                                &target.ctx,
+                                &mut geocell,
+                                PixelRect::new(px, py, 1, 1),
+                                ChunkCachePolicy::ReadWrite,
+                                ctx,
+                            )?;
+                            win.sample_f64(px, py)
+                                .map(|v| v * geocell.vertical_to_metres * *value_scale)
                         } else {
                             None
                         };
@@ -322,12 +307,7 @@ pub(crate) fn run_pixel_series_job(
                 points: vec![pt],
             })
         }
-        AnalyticsTargetKind::DemMosaic(DemMosaicTarget {
-            preset,
-            base_url,
-            open_geocells,
-            negative_ocean,
-        }) => {
+        AnalyticsTargetKind::DemMosaic(dm) => {
             let (formula_or_band, unit) = match metric {
                 AnalyticsMetric::SlopeDeg => ("Slope".to_owned(), Some("°".to_owned())),
                 AnalyticsMetric::Default => ("Elevation".to_owned(), Some("m".to_owned())),
@@ -342,14 +322,7 @@ pub(crate) fn run_pixel_series_job(
                 total_chunks: 1,
                 current_label: coord.short_label(),
             });
-            let band_opt = if negative_ocean.contains(&coord) {
-                None
-            } else if let Some(open) = open_geocells.get(&coord) {
-                Some(open.clone())
-            } else {
-                open_dem_mosaic_geocell_for_eval(&target.ctx, *preset, base_url, coord, cancel)?
-            };
-            let outcome = if let Some(band) = band_opt {
+            let outcome = if let Some(band) = dm.resolve_geocell(&target.ctx, coord, cancel)? {
                 let mut spec = ScalarEvalSpec::Single {
                     input: band,
                     band_label: coord.short_label(),
@@ -594,12 +567,7 @@ pub(crate) fn run_zonal_series_job(
                 secondary_metrics: Vec::new(),
             })
         }
-        AnalyticsTargetKind::DemMosaic(DemMosaicTarget {
-            preset,
-            base_url,
-            open_geocells,
-            negative_ocean,
-        }) => {
+        AnalyticsTargetKind::DemMosaic(dm) => {
             let geocells = table_geocells(table, MAX_AOI_MOSAIC_GEOCELLS).map_err(|_| {
                 format!(
                     "AOI spans more than {MAX_AOI_MOSAIC_GEOCELLS} DEM mosaic geocells (exceeding the {MAX_AOI_MOSAIC_GEOCELLS}-geocell safety guardrail); narrow the AOI or select fewer parcels"
@@ -610,7 +578,7 @@ pub(crate) fn run_zonal_series_job(
             let mut cumulative_bbox_px = 0u64;
             let active_geocells: Vec<GeocellCoord> = geocells
                 .into_iter()
-                .filter(|c| !negative_ocean.contains(c))
+                .filter(|c| !dm.negative_ocean.contains(c))
                 .collect();
             let total_cells = active_geocells.len().max(1);
 
@@ -626,12 +594,7 @@ pub(crate) fn run_zonal_series_job(
                     total_chunks: 1,
                     current_label: cell_label.clone(),
                 });
-                let band_opt = if let Some(open) = open_geocells.get(&coord) {
-                    Some(open.clone())
-                } else {
-                    open_dem_mosaic_geocell_for_eval(&target.ctx, *preset, base_url, coord, cancel)?
-                };
-                let Some(mut band) = band_opt else {
+                let Some(mut band) = dm.resolve_geocell(&target.ctx, coord, cancel)? else {
                     continue;
                 };
                 let cell_meta = EpochScanMeta {
