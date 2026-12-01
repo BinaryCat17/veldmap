@@ -162,6 +162,14 @@ fn show_geocoder_section(ui: &mut egui::Ui, geocoder: &mut GeocoderSettings) -> 
         .weak()
         .small(),
     );
+    ui.label(
+        egui::RichText::new(
+            "Default endpoint uses OpenStreetMap Nominatim — data © OpenStreetMap contributors \
+             (ODbL); follow the Nominatim Usage Policy or configure a self-hosted endpoint.",
+        )
+        .weak()
+        .small(),
+    );
     if geocoder.enabled {
         ui.add_space(4.0);
         egui::Grid::new("geocoder_settings_grid")

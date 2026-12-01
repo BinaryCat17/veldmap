@@ -43,7 +43,7 @@ use crate::stac::AuthTrust;
 use crate::storage::AppStorage;
 use crate::storage::project::is_project_path;
 use crate::storage::session::{SavedCameraPose, WorkspaceSnapshot};
-use crate::storage::settings::AppSettings;
+use crate::storage::settings::{AppSettings, AppSettingsDraft, BasemapSelection};
 use crate::ui::context_drawer::{ContextDrawerState, ContextDrawerTab, PanelAutoCollapseState};
 use crate::ui::crs_picker::CrsPickerState;
 use crate::ui::eo_tools::EoToolsState;
@@ -189,6 +189,7 @@ pub struct VeldmapApp {
     viewport: ViewportInteraction,
     restore_tracker: SessionRestoreTracker,
     deferred_startup_session: Option<WorkspaceSnapshot>,
+    workspace_basemap_override: Option<BasemapSelection>,
     active_domain_pack_id: String,
     last_synced_analytics_gen: u64,
     parcel_table_cache: Option<(
@@ -311,6 +312,51 @@ pub fn parse_cli_args(
     })
 }
 
+/// Resolve the effective active basemap for the current session: an ephemeral
+/// workspace override (from an activated `SavedSite` or `.veldmap.json`
+/// project) takes precedence over persisted `settings.active_basemap` without
+/// mutating global `settings.json`.
+pub(super) fn effective_basemap_selection(
+    settings_basemap: BasemapSelection,
+    workspace_override: Option<BasemapSelection>,
+) -> BasemapSelection {
+    workspace_override.unwrap_or(settings_basemap)
+}
+
+/// Apply an [`AppSettingsDraft`] to persisted `storage`, clearing the ephemeral
+/// `workspace_basemap_override` strictly when the draft changed persisted
+/// `active_basemap` (keeping the workspace override intact when saving
+/// unrelated Settings tabs).
+pub(super) fn apply_settings_draft_with_override(
+    storage: &mut AppStorage,
+    workspace_basemap_override: &mut Option<BasemapSelection>,
+    draft: &AppSettingsDraft,
+) -> bool {
+    let prev_settings_basemap = storage.settings().active_basemap;
+    let mut changed = storage.mutate_settings(|s| draft.apply_into(s));
+    if draft.active_basemap != prev_settings_basemap && workspace_basemap_override.take().is_some()
+    {
+        changed = true;
+    }
+    changed
+}
+
+/// Apply an explicit user basemap choice (e.g. from the toolbar dropdown):
+/// clears any ephemeral workspace override, persists `selection` to
+/// `settings.json`, and mirrors it into the Settings modal draft.
+pub(super) fn apply_explicit_basemap_selection(
+    storage: &mut AppStorage,
+    workspace_basemap_override: &mut Option<BasemapSelection>,
+    settings_ui: &mut SettingsWindowState,
+    selection: BasemapSelection,
+) -> bool {
+    let mut changed = workspace_basemap_override.take().is_some();
+    changed |= storage.mutate_settings(|s| s.active_basemap = selection);
+    let active_basemap = storage.settings().active_basemap;
+    settings_ui.set_draft_active_basemap(active_basemap);
+    changed
+}
+
 /// Reconcile `storage.settings().offline_mode` against the live scene's offline
 /// state when not air-gap locked, reverting persisted settings and the Settings
 /// modal draft back to `actual_offline` if `apply_offline_mode` returns
@@ -422,6 +468,7 @@ impl VeldmapApp {
             viewport: ViewportInteraction::default(),
             restore_tracker: SessionRestoreTracker::default(),
             deferred_startup_session: None,
+            workspace_basemap_override: None,
             active_domain_pack_id,
             last_synced_analytics_gen: 0,
             parcel_table_cache: None,
@@ -453,6 +500,15 @@ impl VeldmapApp {
         self.open_sidebar();
     }
 
+    /// Effective active basemap for the current session (ephemeral workspace
+    /// override when set, otherwise persisted `settings.active_basemap`).
+    pub(super) fn effective_basemap(&self) -> BasemapSelection {
+        effective_basemap_selection(
+            self.storage.settings().active_basemap,
+            self.workspace_basemap_override,
+        )
+    }
+
     pub(super) fn sync_scene_settings(&mut self) -> bool {
         let offline_locked = self.scene.is_offline_locked();
         let (mut changed, err_notice) = reconcile_settings_offline_mode(
@@ -468,14 +524,16 @@ impl VeldmapApp {
         if let Some(err) = err_notice {
             self.set_status_notice(err);
         }
+        let effective_basemap = self.effective_basemap();
         let settings = self.storage.settings();
         if !settings.geocoder.enabled {
             self.scene.clear_online_geocode();
         }
-        changed |= self.scene.sync_settings(
-            settings.basemap_config(),
-            settings.gpu_tile_cache_override_bytes(),
-        );
+        let mut basemap_cfg = settings.basemap_config();
+        basemap_cfg.active_basemap = effective_basemap;
+        changed |= self
+            .scene
+            .sync_settings(basemap_cfg, settings.gpu_tile_cache_override_bytes());
         changed
     }
 
@@ -487,7 +545,7 @@ impl VeldmapApp {
         png_export::build_default_export_caption_and_provenance(
             &layers,
             &clock,
-            settings.active_basemap,
+            self.effective_basemap(),
             &settings.gibs_date,
             swipe,
         )
@@ -872,6 +930,174 @@ mod cli_tests {
         assert!(
             reopened.settings().offline_mode,
             "persisted settings.json on disk must reflect reverted offline_mode=true"
+        );
+        reopened.begin_shutdown();
+        reopened.finish_shutdown();
+    }
+
+    #[test]
+    fn workspace_basemap_override_decouples_sites_from_settings_json_and_handles_clearing() {
+        use std::sync::Arc;
+        use veldmap_core::budget::MemoryBudget;
+        use veldmap_core::clock::SceneClock;
+        use veldmap_core::sync::Wakeup;
+        use veldmap_storage::StoragePaths;
+        use veldmap_storage::test_support::TestTempDir;
+
+        use super::{
+            apply_explicit_basemap_selection, apply_settings_draft_with_override,
+            effective_basemap_selection, png_export,
+        };
+        use crate::scene::{OfflinePolicy, SceneState};
+        use crate::storage::AppStorage;
+        use crate::storage::settings::{AppSettings, AppSettingsDraft, BasemapSelection};
+        use crate::ui::settings::SettingsWindowState;
+
+        let dir = TestTempDir::new("workspace-basemap-override");
+        let paths = StoragePaths::with_root(dir.path());
+        assert_eq!(
+            AppSettings::default().active_basemap,
+            BasemapSelection::BundledBlueMarble
+        );
+
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+        let mut settings_ui = SettingsWindowState::new(storage.settings());
+        let budget = MemoryBudget::default();
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            storage.disk_cache(),
+            storage.catalog_cache(),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("air-gapped scene init");
+
+        let mut workspace_override: Option<BasemapSelection> = None;
+
+        // 1. Bare cold start uses persisted BundledBlueMarble.
+        assert_eq!(
+            effective_basemap_selection(storage.settings().active_basemap, workspace_override),
+            BasemapSelection::BundledBlueMarble
+        );
+
+        // 2. Activating Site A with `basemap: Some(EllipsoidOnly)` applies the
+        //    override to scene & export provenance WITHOUT mutating settings.json.
+        workspace_override = Some(BasemapSelection::EllipsoidOnly);
+        let eff =
+            effective_basemap_selection(storage.settings().active_basemap, workspace_override);
+        assert_eq!(eff, BasemapSelection::EllipsoidOnly);
+        assert_eq!(
+            storage.settings().active_basemap,
+            BasemapSelection::BundledBlueMarble
+        );
+        let mut cfg = storage.settings().basemap_config();
+        cfg.active_basemap = eff;
+        assert!(scene.sync_settings(cfg, None));
+        assert!(
+            scene.basemap().attribution().is_none(),
+            "EllipsoidOnly override must take effect in SceneState"
+        );
+        let (_, prov) = png_export::build_default_export_caption_and_provenance(
+            &[],
+            &SceneClock::default(),
+            eff,
+            &storage.settings().gibs_date,
+            None,
+        );
+        assert!(
+            prov.as_deref()
+                .is_some_and(|p| p.contains("Ellipsoid-only")),
+            "PNG export provenance must reflect effective workspace basemap, got {prov:?}"
+        );
+
+        // 3. Saving an unrelated Settings tab (`disk_cache_max_mb` only;
+        //    `draft.active_basemap == prev_settings_basemap`) preserves the override.
+        let mut unrelated_draft = AppSettingsDraft::from_settings(storage.settings());
+        unrelated_draft.disk_cache_max_mb = 256;
+        assert!(apply_settings_draft_with_override(
+            &mut storage,
+            &mut workspace_override,
+            &unrelated_draft,
+        ));
+        assert_eq!(
+            workspace_override,
+            Some(BasemapSelection::EllipsoidOnly),
+            "saving unrelated Settings tab must keep workspace basemap override intact"
+        );
+        assert_eq!(
+            storage.settings().active_basemap,
+            BasemapSelection::BundledBlueMarble
+        );
+
+        // 4. Switching from Site A (`Some(X)`) to Site B (`None`) unconditionally
+        //    clears the override and reverts to `settings.active_basemap`.
+        workspace_override = None;
+        let eff_after_site_b =
+            effective_basemap_selection(storage.settings().active_basemap, workspace_override);
+        assert_eq!(eff_after_site_b, BasemapSelection::BundledBlueMarble);
+        let mut cfg_b = storage.settings().basemap_config();
+        cfg_b.active_basemap = eff_after_site_b;
+        assert!(scene.sync_settings(cfg_b, None));
+        assert!(
+            scene
+                .basemap()
+                .attribution()
+                .is_some_and(|a| a.contains("NASA Blue Marble"))
+        );
+
+        // 5. Re-apply an override, then explicitly pick the SAME basemap as
+        //    persisted settings from the toolbar -> clears override cleanly.
+        workspace_override = Some(BasemapSelection::NasaGibsBlueMarble);
+        assert!(apply_explicit_basemap_selection(
+            &mut storage,
+            &mut workspace_override,
+            &mut settings_ui,
+            BasemapSelection::BundledBlueMarble,
+        ));
+        assert_eq!(workspace_override, None);
+        assert_eq!(
+            storage.settings().active_basemap,
+            BasemapSelection::BundledBlueMarble
+        );
+
+        // 6. Re-apply an override, then change `draft.active_basemap` in
+        //    Settings (`ApplyDraft`) -> clears override & persists new preference.
+        workspace_override = Some(BasemapSelection::NasaGibsBlueMarble);
+        let mut basemap_draft = AppSettingsDraft::from_settings(storage.settings());
+        basemap_draft.active_basemap = BasemapSelection::EllipsoidOnly;
+        assert!(apply_settings_draft_with_override(
+            &mut storage,
+            &mut workspace_override,
+            &basemap_draft,
+        ));
+        assert_eq!(workspace_override, None);
+        assert_eq!(
+            storage.settings().active_basemap,
+            BasemapSelection::EllipsoidOnly
+        );
+
+        // 7. Apply another override (`NasaGibsViirs`) and shut down: persisted
+        //    `settings.json` on disk must still hold `EllipsoidOnly`, never the
+        //    ephemeral override.
+        workspace_override = Some(BasemapSelection::NasaGibsViirs);
+        assert_eq!(
+            effective_basemap_selection(storage.settings().active_basemap, workspace_override),
+            BasemapSelection::NasaGibsViirs
+        );
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+
+        let mut reopened = AppStorage::open(Arc::new(|| {}), Some(paths));
+        assert_eq!(
+            reopened.settings().active_basemap,
+            BasemapSelection::EllipsoidOnly,
+            "persisted settings.json must never be mutated by workspace basemap overrides"
         );
         reopened.begin_shutdown();
         reopened.finish_shutdown();

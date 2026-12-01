@@ -36,7 +36,7 @@ impl OmnibarTier {
             Self::Site => "Site",
             Self::Bookmark => "Bookmark",
             Self::VectorFeature => "Parcel",
-            Self::OfflineGazetteer => "Place",
+            Self::OfflineGazetteer => "Place (offline)",
             Self::OnlineGeocode => "Online",
         }
     }

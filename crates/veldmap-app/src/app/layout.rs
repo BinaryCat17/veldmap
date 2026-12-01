@@ -69,13 +69,15 @@ impl VeldmapApp {
         let online_results = self.scene.geocoder().results_for_query(&query);
         let omnibar_suggestions = self.omnibar.merged_suggestions(online_results);
         let online_status = self.scene.geocoder().status_for_query(&query);
+        let geocoder_attribution = self.scene.geocoder().attribution_for_query(&query);
 
+        let active_basemap = self.effective_basemap();
         let settings = self.storage.settings();
         let basemap_status = self.scene.basemap().status_snapshot();
         let toolbar_actions = toolbar::show_top_toolbar(
             ui,
             ToolbarInputs {
-                active_basemap: settings.active_basemap,
+                active_basemap,
                 custom_xyz_configured: settings
                     .xyz
                     .active_profile()
@@ -101,6 +103,7 @@ impl VeldmapApp {
                     online_enabled: settings.geocoder.enabled,
                     offline_mode: self.scene.is_network_halted(),
                     online_status: &online_status,
+                    geocoder_attribution,
                 },
             },
             &mut self.panels.toolbar,
@@ -812,7 +815,7 @@ impl VeldmapApp {
             let viewport_mpp = self
                 .camera
                 .metres_per_pixel(self.viewport.viewport_height_px());
-            let basemap_label = self.storage.settings().active_basemap.label();
+            let basemap_label = self.effective_basemap().label();
             let (hud_action, hud_rect) = show_resolution_metered_hud(
                 ctx,
                 rect,

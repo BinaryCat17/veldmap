@@ -14,7 +14,7 @@ use veldmap_core::geo::{
 use veldmap_core::sync::CancelToken;
 use veldmap_net::test_support::{MockHttpResponse, MockHttpServer};
 use veldmap_net::{CatalogCacheStore, GeocodeConfig, NetConfig, NetContext, geocode_cache_key};
-use veldmap_storage::{CatalogDiskCache, DEFAULT_CATALOG_CACHE_MAX_BYTES};
+use veldmap_storage::{CatalogDiskCache, DEFAULT_CATALOG_CACHE_MAX_BYTES, GazetteerIndex};
 
 use crate::stac::SqliteCatalogCacheStore;
 use crate::storage::session::{CameraBookmark, SavedCameraPose, WorkspaceSnapshot};
@@ -24,6 +24,7 @@ use crate::vectors::{BuiltinAoiRequest, VectorManager, VectorStyle};
 
 use super::{
     GeocoderController, OmnibarController, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus,
+    geocoder_attribution_for_url,
 };
 
 fn build_test_vector_manager() -> VectorManager {
@@ -246,8 +247,15 @@ fn geocoder_controller_enforces_opt_in_offline_block_and_sqlite_catalog_cache() 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].tier, OmnibarTier::OnlineGeocode);
     assert_eq!(results[0].title, "Reykjavik");
-    // Query mismatch must NOT bleed stale Tier 5 results.
+    assert_eq!(
+        geocoder.attribution_for_query("Reykjavik"),
+        Some("Results via 127.0.0.1")
+    );
+    // Query mismatch must NOT bleed stale Tier 5 results or attribution.
     assert!(geocoder.results_for_query("Oslo").is_empty());
+    assert!(geocoder.attribution_for_query("Oslo").is_none());
+    geocoder.clear();
+    assert!(geocoder.attribution_for_query("Reykjavik").is_none());
 
     // Verify SQLite persistence in `catalog.sqlite3` under `"geocode:v1:<hash>"`.
     let key = geocode_cache_key(&enabled_cfg.base_url, "Reykjavik", enabled_cfg.limit);
@@ -294,4 +302,45 @@ fn geocoder_controller_enforces_opt_in_offline_block_and_sqlite_catalog_cache() 
 
     shutdown.cancel();
     net.shutdown();
+}
+
+#[test]
+fn omnibar_tier_badges_builtin_gazetteer_count_and_geocoder_attribution_formatting() {
+    assert_eq!(
+        OmnibarTier::OfflineGazetteer.badge_label(),
+        "Place (offline)"
+    );
+    assert_eq!(
+        GazetteerIndex::builtin().len(),
+        42,
+        "built-in offline gazetteer entry count must match UI empty-state disclosure (42)"
+    );
+
+    // Default OpenStreetMap Nominatim emits mandatory ODbL attribution.
+    assert_eq!(
+        geocoder_attribution_for_url("https://nominatim.openstreetmap.org"),
+        "Results via Nominatim · © OpenStreetMap contributors (ODbL)"
+    );
+    assert_eq!(
+        geocoder_attribution_for_url("HTTPS://NOMINATIM.OPENSTREETMAP.ORG:443/search?q=test"),
+        "Results via Nominatim · © OpenStreetMap contributors (ODbL)"
+    );
+
+    // Custom endpoints emit host-only attribution without leaking credentials or query tokens.
+    assert_eq!(
+        geocoder_attribution_for_url("https://geo.example.org/nominatim"),
+        "Results via geo.example.org"
+    );
+    assert_eq!(
+        geocoder_attribution_for_url("https://user:secret@geo.example.org:8443/v1?api_key=xyz"),
+        "Results via geo.example.org"
+    );
+    assert_eq!(
+        geocoder_attribution_for_url("http://[::1]:8080/search"),
+        "Results via [::1]"
+    );
+    assert_eq!(
+        geocoder_attribution_for_url("not-a-url"),
+        "Results via online geocoder"
+    );
 }

@@ -27,6 +27,8 @@ use crate::vectors::VectorManager;
 
 pub(crate) use geocoder::GeocoderController;
 #[cfg(test)]
+pub(crate) use geocoder::geocoder_attribution_for_url;
+#[cfg(test)]
 pub(crate) use types::OnlineGeocodeStatus;
 pub(crate) use types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier};
 

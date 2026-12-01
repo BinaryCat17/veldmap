@@ -26,6 +26,11 @@ fn starter_sites_are_valid_normalized_zero_auth_and_preserve_bundled_default_bas
         assert!(!site.id.is_empty());
         assert!(!site.name.is_empty());
         assert!(site.description.is_some());
+        assert!(
+            site.workspace.basemap.is_none(),
+            "starter site '{}' must keep basemap: None (zero non-commercial basemap lock-in)",
+            site.id
+        );
         assert!(site.has_remote_sources());
 
         let pack_id = site
@@ -70,6 +75,34 @@ fn starter_sites_are_valid_normalized_zero_auth_and_preserve_bundled_default_bas
     };
     assert!((cm.diff_stretch_min - (-0.5)).abs() < 1e-6);
     assert!((cm.diff_stretch_max - 0.8).abs() < 1e-6);
+
+    // Cadastral starter opens zero-auth 10 m Sentinel-2 L2A True Color below its
+    // COP-DEM GLO-30 Hillshade Multiply terrain drape on an explicit summer
+    // SinglePass SceneClock, with basemap: None.
+    let cadastral = find_starter_site(STARTER_SITE_CADASTRAL_ID).expect("cadastral starter");
+    assert!(cadastral.workspace.basemap.is_none());
+    assert_eq!(cadastral.workspace.open_layers.len(), 2);
+    let SavedLayerEntry::CatalogMosaic(cad_s2) = &cadastral.workspace.open_layers[0] else {
+        panic!("expected Sentinel-2 CatalogMosaic at index 0 in cadastral starter");
+    };
+    assert_eq!(cad_s2.lens(), CatalogMosaicLens::TrueColor);
+    assert_eq!(cad_s2.sensor_profile_id.as_deref(), Some("sentinel-2-l2a"));
+    let SavedLayerEntry::DemMosaic(cad_dem) = &cadastral.workspace.open_layers[1] else {
+        panic!("expected COP-DEM DemMosaic at index 1 in cadastral starter");
+    };
+    assert_eq!(cad_dem.preset(), DemMosaicPreset::CopDemGlo30);
+    assert!(cad_dem.visible);
+    let cad_clock_wire = cadastral
+        .workspace
+        .scene_clock
+        .as_ref()
+        .expect("cadastral starter must set an explicit summer SceneClock");
+    let cad_clock = SceneClock::from(cad_clock_wire);
+    assert_eq!(cad_clock.mode(), SceneTemporalMode::SinglePass);
+    assert_eq!(
+        cad_clock.active_date(),
+        UtcDate::new(2024, 8, 20).expect("valid summer date")
+    );
 
     // Cadastral starter AOI uses projected EPSG:32632 (UTM 32N) so Planar vs.
     // Geodesic area comparison works out of the box.

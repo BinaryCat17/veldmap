@@ -39,6 +39,7 @@ pub(crate) struct OmnibarInputs<'a> {
     pub(crate) online_enabled: bool,
     pub(crate) offline_mode: bool,
     pub(crate) online_status: &'a OnlineGeocodeStatus,
+    pub(crate) geocoder_attribution: Option<&'a str>,
 }
 
 /// Transient UI state for the toolbar Omnibar input and dropdown popup.
@@ -184,11 +185,17 @@ pub(crate) fn show_omnibar(
                     state.local_notice = None;
                     actions.push(OmnibarAction::SubmitOnlineSearch(trimmed));
                 } else if inputs.offline_mode {
-                    state.local_notice =
-                        Some("No local match · Online search blocked in Offline Mode.".to_owned());
+                    state.local_notice = Some(
+                        "No local match · Built-in offline list covers 42 major world \
+                         cities/landmarks (try coordinates/MGRS or loaded parcels; Online \
+                         Geocoder blocked in Offline Mode)."
+                            .to_owned(),
+                    );
                 } else {
                     state.local_notice = Some(
-                        "No local match · Enable Online Geocoder in Settings to search Nominatim."
+                        "No local match · Built-in offline list covers 42 major world \
+                         cities/landmarks. Try coordinates/MGRS or enable Online Geocoder in \
+                         Settings."
                             .to_owned(),
                     );
                 }
@@ -241,11 +248,29 @@ pub(crate) fn show_omnibar(
                             });
                     }
 
-                    // Status & explicit Enter-only online geocoder footer.
+                    let has_online_results = inputs
+                        .suggestions
+                        .iter()
+                        .any(|s| s.tier == OmnibarTier::OnlineGeocode);
+                    let online_attribution = if has_online_results {
+                        inputs
+                            .geocoder_attribution
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
+
+                    // Status, mandatory Tier-5 attribution & explicit Enter-only online geocoder footer.
                     let has_status = !matches!(inputs.online_status, OnlineGeocodeStatus::Idle)
-                        || state.local_notice.is_some();
+                        || state.local_notice.is_some()
+                        || online_attribution.is_some();
                     if !inputs.suggestions.is_empty() && (has_status || inputs.online_enabled) {
                         ui.separator();
+                    }
+
+                    if let Some(attr) = online_attribution {
+                        ui.label(egui::RichText::new(attr).small().weak());
                     }
 
                     match inputs.online_status {
@@ -280,6 +305,19 @@ pub(crate) fn show_omnibar(
                         && !inputs.offline_mode
                         && !matches!(inputs.online_status, OnlineGeocodeStatus::Searching { .. })
                     {
+                        if inputs.suggestions.is_empty()
+                            && matches!(inputs.online_status, OnlineGeocodeStatus::Idle)
+                            && state.local_notice.is_none()
+                        {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No local match · Built-in offline list covers 42 major world \
+                                     cities/landmarks. Try coordinates/MGRS or search online:",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                        }
                         let online_btn_label = format!("Search online: \"{trimmed_query}\"");
                         if ui
                             .small_button(online_btn_label)
@@ -297,27 +335,37 @@ pub(crate) fn show_omnibar(
                             if state.local_notice.is_none() {
                                 ui.label(
                                     egui::RichText::new(
-                                        "No local match · Online geocoder blocked in Offline Mode.",
+                                        "No local match · Built-in offline list covers 42 major \
+                                         world cities/landmarks (try coordinates/MGRS or loaded \
+                                         parcels; Online Geocoder blocked in Offline Mode).",
                                     )
                                     .small()
                                     .weak(),
                                 );
                             }
                         } else if !inputs.online_enabled {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("No local match.").small().weak());
-                                if ui
-                                    .small_button("Enable Online Geocoder…")
-                                    .on_hover_text(
-                                        "Configure opt-in Enter-only Nominatim lookup in Settings",
+                            if state.local_notice.is_none() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No local match · Built-in offline list covers 42 major \
+                                         world cities/landmarks. Try coordinates/MGRS, loaded \
+                                         parcels, or opt-in Online Geocoder:",
                                     )
-                                    .clicked()
-                                {
-                                    actions.push(OmnibarAction::OpenGeocoderSettings);
-                                    state.close_popup();
-                                    action_emitted_from_popup = true;
-                                }
-                            });
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                            if ui
+                                .small_button("Enable Online Geocoder…")
+                                .on_hover_text(
+                                    "Configure opt-in Enter-only Nominatim lookup in Settings",
+                                )
+                                .clicked()
+                            {
+                                actions.push(OmnibarAction::OpenGeocoderSettings);
+                                state.close_popup();
+                                action_emitted_from_popup = true;
+                            }
                         }
                     }
                 });

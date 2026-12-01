@@ -38,6 +38,7 @@ pub(crate) struct GeocoderController {
     active_seq: u64,
     active_cancel: Option<CancelToken>,
     last_query: Option<String>,
+    last_attribution: Option<String>,
     results: Vec<OmnibarSuggestion>,
     status: OnlineGeocodeStatus,
     rev: u64,
@@ -69,6 +70,7 @@ impl GeocoderController {
             active_seq: 0,
             active_cancel: None,
             last_query: None,
+            last_attribution: None,
             results: Vec::new(),
             status: OnlineGeocodeStatus::Idle,
             rev: 1,
@@ -98,7 +100,10 @@ impl GeocoderController {
     /// Clear Tier 5 online results, status, and cancel any in-flight request.
     pub(crate) fn clear(&mut self) {
         self.cancel();
-        if self.last_query.take().is_some()
+        let had_query = self.last_query.take().is_some();
+        let had_attr = self.last_attribution.take().is_some();
+        if had_query
+            || had_attr
             || !self.results.is_empty()
             || self.status != OnlineGeocodeStatus::Idle
         {
@@ -121,6 +126,7 @@ impl GeocoderController {
         self.cancel();
         self.results.clear();
         self.last_query = Some(trimmed.to_owned());
+        self.last_attribution = Some(geocoder_attribution_for_url(&config.base_url));
 
         if !config.enabled {
             self.status = OnlineGeocodeStatus::Error(
@@ -246,10 +252,79 @@ impl GeocoderController {
         }
     }
 
+    /// Return the mandatory endpoint attribution notice for Tier 5 online
+    /// results matching `query`, or `None` when no matching Tier 5 results are
+    /// present.
+    pub(crate) fn attribution_for_query(&self, query: &str) -> Option<&str> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || self.results.is_empty() {
+            return None;
+        }
+        match self.last_query.as_deref() {
+            Some(last) if last.eq_ignore_ascii_case(trimmed) => self.last_attribution.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Monotonic revision bumped whenever Tier 5 results or status change.
     #[cfg(test)]
     pub(crate) const fn rev(&self) -> u64 {
         self.rev
+    }
+}
+
+/// Extract the lowercased bare hostname (stripping scheme, `userinfo@`,
+/// `:port`, and path/query/fragment) from an HTTP(S) geocoder endpoint URL
+/// without leaking credentials or query parameters.
+fn extract_http_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let after_scheme = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        &trimmed[8..]
+    } else if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let auth_end = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        &host_port[..=end + 1]
+    } else {
+        match host_port.find(':') {
+            Some(colon) => &host_port[..colon],
+            None => host_port,
+        }
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Compute the attribution notice displayed beneath Tier 5 online geocoder
+/// results for `base_url`.
+pub(crate) fn geocoder_attribution_for_url(base_url: &str) -> String {
+    match extract_http_host(base_url) {
+        Some(host) if host == "nominatim.openstreetmap.org" => {
+            "Results via Nominatim · © OpenStreetMap contributors (ODbL)".to_owned()
+        }
+        Some(host) => format!("Results via {host}"),
+        None => "Results via online geocoder".to_owned(),
     }
 }
 

@@ -62,6 +62,7 @@ fn render_toolbar_with_omnibar(
     online_enabled: bool,
     offline_mode: bool,
     online_status: &OnlineGeocodeStatus,
+    geocoder_attribution: Option<&str>,
 ) -> Vec<ToolbarAction> {
     let basemap_status = BasemapStatusSnapshot::default();
     show_top_toolbar(
@@ -90,6 +91,7 @@ fn render_toolbar_with_omnibar(
                 online_enabled,
                 offline_mode,
                 online_status,
+                geocoder_attribution,
             },
         },
         state,
@@ -113,11 +115,15 @@ fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow(
         };
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status, None)
         });
         assert!(
             output_contains_text(&settled.output.shapes, "Rostov-on-Don"),
             "{label}: expected gazetteer suggestion in dropdown"
+        );
+        assert!(
+            output_contains_text(&settled.output.shapes, "Place (offline)"),
+            "{label}: expected Tier-4 offline gazetteer badge 'Place (offline)'"
         );
         let row_rect =
             find_text_rect(&settled.output.shapes, "Rostov-on-Don").expect("Rostov-on-Don rect");
@@ -125,7 +131,7 @@ fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow(
 
         // Synthetic click on the dropdown suggestion emits SelectSuggestion and closes popup.
         let (press, release) = harness.click_at(row_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status, None)
         });
         let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
         assert!(
@@ -158,11 +164,15 @@ fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths()
         state.omnibar.popup_open = true;
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
         });
+        assert!(
+            output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
+            "empty local match must disclose 42-entry offline gazetteer scope"
+        );
         let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
         let (press, release) = harness.click_at(go_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
         });
         let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
         assert!(
@@ -174,7 +184,7 @@ fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths()
         );
 
         let enable_action = harness.click_text("Enable Online Geocoder…", |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
                 .into_iter()
                 .find(|a| {
                     matches!(
@@ -197,11 +207,15 @@ fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths()
         state.omnibar.popup_open = true;
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status, None)
         });
+        assert!(
+            output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
+            "offline empty local match must disclose 42-entry offline gazetteer scope"
+        );
         let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
         let (press, release) = harness.click_at(go_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status, None)
         });
         let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
         assert!(
@@ -221,11 +235,15 @@ fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths()
         state.omnibar.popup_open = true;
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status, None)
         });
+        assert!(
+            output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
+            "online-enabled idle empty match must disclose 42-entry offline gazetteer scope"
+        );
         let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
         let (press, release) = harness.click_at(go_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status, None)
         });
         let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
         assert!(
@@ -275,12 +293,35 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
         state.omnibar.popup_open = true;
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+            render_toolbar_with_omnibar(
+                ui,
+                &mut state,
+                &dup_suggestions,
+                true,
+                false,
+                &status,
+                Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
+            )
         });
+        assert!(
+            output_contains_text(
+                &settled.output.shapes,
+                "Results via Nominatim · © OpenStreetMap contributors (ODbL)"
+            ),
+            "Tier-5 Nominatim results must display mandatory OSM ODbL attribution"
+        );
         let second_rect = find_text_rect(&settled.output.shapes, "Massachusetts, US")
             .expect("second duplicate-title row rect");
         let (press, release) = harness.click_at(second_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+            render_toolbar_with_omnibar(
+                ui,
+                &mut state,
+                &dup_suggestions,
+                true,
+                false,
+                &status,
+                Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
+            )
         });
         let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
         assert!(
@@ -294,6 +335,48 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
         );
     }
 
+    // 1b. Custom geocoder endpoint displays `"Results via <host>"`, while
+    //     local-only suggestions suppress Tier-5 attribution.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Springfield".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(
+                ui,
+                &mut state,
+                &dup_suggestions,
+                true,
+                false,
+                &status,
+                Some("Results via geo.example.org"),
+            )
+        });
+        assert!(
+            output_contains_text(&settled.output.shapes, "Results via geo.example.org"),
+            "custom Tier-5 endpoint must display host attribution"
+        );
+
+        let local_only = sample_suggestions();
+        let settled_local = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(
+                ui,
+                &mut state,
+                &local_only,
+                true,
+                false,
+                &status,
+                Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
+            )
+        });
+        assert!(
+            !output_contains_text(&settled_local.output.shapes, "Results via Nominatim"),
+            "Tier-5 attribution must only appear when OnlineGeocode results are visible"
+        );
+    }
+
     // 2. Pressing Escape closes the open Omnibar dropdown even after TextEdit
     //    loses focus in `Memory::begin_pass`.
     {
@@ -303,7 +386,15 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
         state.omnibar.popup_open = true;
 
         let _ = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+            render_toolbar_with_omnibar(
+                ui,
+                &mut state,
+                &dup_suggestions,
+                true,
+                false,
+                &status,
+                None,
+            )
         });
         let _ = harness.run_frame(
             vec![egui::Event::Key {
@@ -314,7 +405,15 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
                 modifiers: egui::Modifiers::NONE,
             }],
             |ui| {
-                render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+                render_toolbar_with_omnibar(
+                    ui,
+                    &mut state,
+                    &dup_suggestions,
+                    true,
+                    false,
+                    &status,
+                    None,
+                )
             },
         );
         assert!(
@@ -344,7 +443,7 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
         state.omnibar.popup_open = true;
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &many, true, false, &status)
+            render_toolbar_with_omnibar(ui, &mut state, &many, true, false, &status, None)
         });
         let first_rect = find_text_rect(&settled.output.shapes, "Place 00").expect("Place 00 rect");
         assert_finite_panel_rect(first_rect, VIEWPORT_NARROW);
@@ -377,5 +476,12 @@ fn settings_stac_tab_renders_opt_in_online_geocoder_controls_at_both_viewports()
             &settled.output.shapes,
             "Online Geocoder (Opt-In)"
         ));
+        assert!(
+            output_contains_text(
+                &settled.output.shapes,
+                "© OpenStreetMap contributors (ODbL)"
+            ),
+            "STAC / Cloud settings tab must disclose OSM ODbL attribution for default Nominatim"
+        );
     }
 }

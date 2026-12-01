@@ -22,7 +22,11 @@ impl VeldmapApp {
         let mut needs_repaint = false;
         match action {
             SettingsAction::ApplyDraft(draft) => {
-                needs_repaint |= self.storage.mutate_settings(|s| draft.apply_into(s));
+                needs_repaint |= super::super::apply_settings_draft_with_override(
+                    &mut self.storage,
+                    &mut self.workspace_basemap_override,
+                    &draft,
+                );
                 needs_repaint |= self.sync_scene_settings();
                 self.panels
                     .settings
@@ -30,7 +34,11 @@ impl VeldmapApp {
             }
             SettingsAction::AddActiveXyzAsOverlay(draft) => {
                 let xyz_valid = draft.xyz.validation_error().is_none();
-                let _ = self.storage.mutate_settings(|s| draft.apply_into(s));
+                let _ = super::super::apply_settings_draft_with_override(
+                    &mut self.storage,
+                    &mut self.workspace_basemap_override,
+                    &draft,
+                );
                 let _ = self.sync_scene_settings();
                 if xyz_valid {
                     let xyz_settings = self.storage.settings().xyz.clone();

@@ -378,6 +378,10 @@ fn starter_forestry_site() -> SavedSite {
 }
 
 fn starter_cadastral_site() -> SavedSite {
+    let mut clock =
+        SceneClock::from_utc_date(UtcDate::new(2024, 8, 20).unwrap_or(DEFAULT_SCENE_DATE));
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
     let parcel_style = VectorStyle {
         fill_mode: VectorFillMode::Categorized {
             column: "zoning".to_owned(),
@@ -412,9 +416,17 @@ fn starter_cadastral_site() -> SavedSite {
     let mut workspace = WorkspaceSnapshot {
         domain_pack_id: Some("cadastral".to_owned()),
         basemap: None,
-        open_layers: vec![SavedLayerEntry::DemMosaic(
-            SavedDemMosaicEntry::starter_terrain_drape(DemMosaicPreset::CopDemGlo30, 0.55),
-        )],
+        open_layers: vec![
+            SavedLayerEntry::CatalogMosaic(Box::new(SavedCatalogMosaicEntry::for_lens(
+                "Sentinel-2 L2A · True Color",
+                CatalogMosaicLens::TrueColor,
+                35.0,
+            ))),
+            SavedLayerEntry::DemMosaic(SavedDemMosaicEntry::starter_terrain_drape(
+                DemMosaicPreset::CopDemGlo30,
+                0.55,
+            )),
+        ],
         open_vectors: vec![SavedVectorEntry {
             path: PathBuf::new(),
             builtin_aoi_id: Some(BUILTIN_AOI_CADASTRAL.to_owned()),
@@ -433,7 +445,7 @@ fn starter_cadastral_site() -> SavedSite {
             heading_deg: 0.0,
         }),
         swipe: None,
-        scene_clock: None,
+        scene_clock: Some(SceneClockWire::from(&clock)),
     };
     workspace.normalize();
     SavedSite::new(
@@ -442,7 +454,7 @@ fn starter_cadastral_site() -> SavedSite {
         workspace,
     )
     .with_description(
-        "Engadin demo parcels with categorized zoning, labels, and COP-DEM GLO-30 terrain relief.",
+        "Engadin demo parcels with categorized zoning, labels, zero-auth Sentinel-2 L2A True Color, and COP-DEM GLO-30 terrain relief.",
     )
 }
 

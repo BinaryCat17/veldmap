@@ -38,17 +38,17 @@ enum RestoreTrackerMode {
 }
 
 impl VeldmapApp {
-    /// Update persisted `active_basemap`, sync `SceneState`, and mirror the
-    /// resolved selection back into the Settings modal draft.
+    /// Clear any ephemeral workspace basemap override, update persisted
+    /// `active_basemap`, sync `SceneState`, and mirror the resolved selection
+    /// back into the Settings modal draft.
     pub(super) fn apply_active_basemap(&mut self, selection: BasemapSelection) -> bool {
-        let mut changed = self
-            .storage
-            .mutate_settings(|s| s.active_basemap = selection);
+        let mut changed = super::apply_explicit_basemap_selection(
+            &mut self.storage,
+            &mut self.workspace_basemap_override,
+            &mut self.panels.settings,
+            selection,
+        );
         changed |= self.sync_scene_settings();
-        let active_basemap = self.storage.settings().active_basemap;
-        self.panels
-            .settings
-            .set_draft_active_basemap(active_basemap);
         changed
     }
 
@@ -231,9 +231,12 @@ impl VeldmapApp {
         }
 
         self.active_domain_pack_id = resolve_domain_pack_id(workspace.domain_pack_id.as_deref());
-        if let Some(basemap) = workspace.basemap {
-            let _ = self.apply_active_basemap(basemap);
-        }
+        // Keep workspace basemap overrides strictly ephemeral so loading a
+        // SavedSite or `.veldmap.json` never mutates persisted `settings.json`,
+        // and switching from a site with `Some(X)` to one with `None` cleanly
+        // reverts to `settings.active_basemap`.
+        self.workspace_basemap_override = workspace.basemap;
+        let _ = self.sync_scene_settings();
         if let Some(clock_wire) = workspace.scene_clock {
             self.scene
                 .restore_scene_clock(SceneClock::from(&clock_wire));
@@ -368,7 +371,7 @@ impl VeldmapApp {
         };
         WorkspaceSnapshot {
             domain_pack_id: Some(self.active_domain_pack_id.clone()),
-            basemap: Some(self.storage.settings().active_basemap),
+            basemap: Some(self.effective_basemap()),
             open_layers,
             open_vectors,
             xyz_overlays: self.scene.basemap().saved_xyz_overlays(),
