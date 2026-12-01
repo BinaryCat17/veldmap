@@ -184,6 +184,9 @@ pub(crate) struct VectorEditSession {
     /// Monotonic state ID identifying the currently committed `FeatureTable`
     /// snapshot so Undo back to `saved_state_rev` cleanly clears `dirty`.
     current_state_rev: u64,
+    /// Strictly monotonic allocator for new state IDs so branching after Undo
+    /// never collides with a previously saved `saved_state_rev`.
+    next_state_rev: u64,
     saved_state_rev: Option<u64>,
     overlay_rev: u64,
     cached_overlay: Option<DrawVectorLayer>,
@@ -204,6 +207,7 @@ impl Default for VectorEditSession {
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             current_state_rev: 1,
+            next_state_rev: 2,
             saved_state_rev: Some(1),
             overlay_rev: 1,
             cached_overlay: None,
@@ -263,6 +267,7 @@ impl VectorEditSession {
             self.undo_stack.clear();
             self.redo_stack.clear();
             self.current_state_rev = 1;
+            self.next_state_rev = 2;
             let already_dirty = vectors.is_layer_dirty(layer_id);
             self.saved_state_rev = (!already_dirty).then_some(1);
             self.selected_row = vectors
@@ -293,10 +298,13 @@ impl VectorEditSession {
     }
 
     /// Reset the editing session completely when the workspace or target layer
-    /// is cleared/removed.
+    /// is cleared/removed, preserving a strictly monotonic `overlay_rev` so
+    /// `VectorRenderer`'s `(DrawVectorId::EditOverlay, geometry_rev)` cache
+    /// never collides with stale GPU buffers.
     pub(crate) fn reset_all(&mut self) {
+        let next_overlay_rev = self.overlay_rev.saturating_add(1);
         *self = Self::default();
-        self.overlay_rev = self.overlay_rev.saturating_add(1);
+        self.overlay_rev = next_overlay_rev;
     }
 
     /// Reconcile against `vectors` if the target layer was removed externally.
@@ -800,13 +808,13 @@ impl VectorEditSession {
                 table
                     .set_feature_name(row, next_name)
                     .map_err(|e| e.to_string())?;
-                if table.column_index("name").is_some() {
+                if let Some(name_col) = find_text_name_column(table) {
                     let attr = if trimmed.is_empty() {
                         AttributeValue::Null
                     } else {
                         AttributeValue::Text(trimmed)
                     };
-                    let _ = table.set_attribute(row, "name", attr);
+                    let _ = table.set_attribute(row, &name_col, attr);
                 }
                 Ok(())
             })
@@ -838,7 +846,12 @@ impl VectorEditSession {
             return Ok(false);
         }
         let col_name = column.to_owned();
-        let sync_name = col_name.eq_ignore_ascii_case("name");
+        let sync_name = col_name.eq_ignore_ascii_case("name")
+            && vectors.table(layer_id).is_some_and(|t| {
+                t.schema()
+                    .iter()
+                    .any(|c| c.name == col_name && c.data_type == AttributeType::Text)
+            });
         let name_val = value.as_str().map(str::to_owned);
         self.apply_table_mutation(layer_id, vectors, |table| {
             table
@@ -962,28 +975,36 @@ impl VectorEditSession {
             return Err("Target vector layer is no longer loaded.".to_owned());
         };
         write_table_to_path(&path, format, &table)?;
-        self.mark_saved_to_path(layer_id, path.clone(), format, vectors);
+        self.mark_saved_to_path(layer_id, path.clone(), format, true, vectors);
         Ok(path)
     }
 
-    /// Record that `layer_id` was durably saved to `path` (`format`), clearing
-    /// its dirty flag and updating [`Self::saved_state_rev`] and save policy.
+    /// Record that `layer_id` was durably saved to `path` (`format`), updating
+    /// its backing path/format/save policy and clearing `dirty` + advancing
+    /// [`Self::saved_state_rev`] when `clear_dirty` is `true` (if newer edits
+    /// occurred while an async Save As dialog was open, `clear_dirty` is `false`
+    /// so unsaved edits are never silently discarded).
     pub(crate) fn mark_saved_to_path(
         &mut self,
         layer_id: VectorLayerId,
         path: PathBuf,
         format: VectorFormatKind,
+        clear_dirty: bool,
         vectors: &mut VectorManager,
     ) {
-        let _ = vectors.mark_layer_saved(layer_id, path.clone(), format);
+        let _ = vectors.mark_layer_saved(layer_id, path.clone(), format, clear_dirty);
         if self.target_layer_id == Some(layer_id) {
-            self.saved_state_rev = Some(self.current_state_rev);
+            self.saved_state_rev = clear_dirty.then_some(self.current_state_rev);
             self.refresh_save_policy(vectors);
-            self.notice = Some(format!(
-                "Saved {} ({})",
-                crate::display_name_from_path(&path),
-                format.label()
-            ));
+            let display = crate::display_name_from_path(&path);
+            self.notice = Some(if clear_dirty {
+                format!("Saved {display} ({})", format.label())
+            } else {
+                format!(
+                    "Saved {display} ({}), but newer unsaved edits remain.",
+                    format.label()
+                )
+            });
         }
     }
 
@@ -1127,11 +1148,8 @@ impl VectorEditSession {
                     format!("Point #{next_num}")
                 }
             };
-            let attrs = if table.column_index("name").is_some() {
-                vec![(
-                    "name".to_owned(),
-                    AttributeValue::Text(default_name.clone()),
-                )]
+            let attrs = if let Some(name_col) = find_text_name_column(table) {
+                vec![(name_col, AttributeValue::Text(default_name.clone()))]
             } else {
                 Vec::new()
             };
@@ -1165,7 +1183,8 @@ impl VectorEditSession {
             state_rev: self.current_state_rev,
         });
         self.redo_stack.clear();
-        self.current_state_rev = self.current_state_rev.saturating_add(1);
+        self.current_state_rev = self.next_state_rev;
+        self.next_state_rev = self.next_state_rev.saturating_add(1);
         let is_dirty = self.saved_state_rev != Some(self.current_state_rev);
         let _ = vectors.replace_layer_table(layer_id, next_table, is_dirty);
         Ok(())
@@ -1457,7 +1476,7 @@ pub(crate) fn compute_geometry_metrics(
             let planar = planar_geometry_area_m2(geom, crs);
             EditGeometryMetrics {
                 geometry_kind: "Polygon",
-                vertex_count: poly.exterior.points.len(),
+                vertex_count: strip_closing_dup(&poly.exterior.points).len(),
                 geodesic_length_m: None,
                 planar_length_m: None,
                 geodesic_perimeter_m: Some(ext.perimeter_m),
@@ -1469,7 +1488,10 @@ pub(crate) fn compute_geometry_metrics(
             }
         }
         GeoJsonGeometry::MultiPolygon(polys) => {
-            let vtx: usize = polys.iter().map(|p| p.exterior.points.len()).sum();
+            let vtx: usize = polys
+                .iter()
+                .map(|p| strip_closing_dup(&p.exterior.points).len())
+                .sum();
             let geo_perim: f64 = polys
                 .iter()
                 .map(|p| ring_perimeter_and_area(&p.exterior.points).perimeter_m)
@@ -1492,25 +1514,55 @@ pub(crate) fn compute_geometry_metrics(
     }
 }
 
+fn find_text_name_column(table: &FeatureTable) -> Option<String> {
+    if let Some(col) = table
+        .schema()
+        .iter()
+        .find(|c| c.name == "name" && c.data_type == AttributeType::Text)
+    {
+        return Some(col.name.clone());
+    }
+    table
+        .schema()
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case("name") && c.data_type == AttributeType::Text)
+        .map(|c| c.name.clone())
+}
+
+#[inline]
+fn same_geo_point(a: GeoPoint, b: GeoPoint) -> bool {
+    (a.lat - b.lat).abs() < 1e-12 && (a.lon - b.lon).abs() < 1e-12
+}
+
+/// Strip redundant trailing closing vertex/vertices from a closed polygon ring
+/// (as stored by RFC 7946 GeoJSON and Starter Site rectangles) so handles,
+/// vertex counts, and mutators agree 1:1.
+fn strip_closing_dup(mut pts: &[GeoPoint]) -> &[GeoPoint] {
+    while pts.len() >= 2 && same_geo_point(pts[0], pts[pts.len() - 1]) {
+        pts = &pts[..pts.len() - 1];
+    }
+    pts
+}
+
+fn pop_closing_dup(pts: &mut Vec<GeoPoint>) {
+    while pts.len() >= 2 && same_geo_point(pts[0], pts[pts.len() - 1]) {
+        pts.pop();
+    }
+}
+
 fn dedup_draft_points(points: &[GeoPoint], closed_ring: bool) -> Vec<GeoPoint> {
     let mut out = Vec::with_capacity(points.len());
     for &pt in points {
         if !pt.is_finite() {
             continue;
         }
-        if out.last().is_some_and(|prev: &GeoPoint| {
-            (prev.lat - pt.lat).abs() < 1e-12 && (prev.lon - pt.lon).abs() < 1e-12
-        }) {
+        if out.last().is_some_and(|&prev| same_geo_point(prev, pt)) {
             continue;
         }
         out.push(pt);
     }
-    if closed_ring
-        && out.len() >= 2
-        && (out[0].lat - out[out.len() - 1].lat).abs() < 1e-12
-        && (out[0].lon - out[out.len() - 1].lon).abs() < 1e-12
-    {
-        out.pop();
+    if closed_ring {
+        pop_closing_dup(&mut out);
     }
     out
 }
@@ -1521,10 +1573,10 @@ fn geometry_primary_points(geom: &GeoJsonGeometry) -> Option<(&[GeoPoint], bool)
         GeoJsonGeometry::MultiPoint(pts) => Some((pts.as_slice(), false)),
         GeoJsonGeometry::LineString(pts) => Some((pts.as_slice(), false)),
         GeoJsonGeometry::MultiLineString(lines) => lines.first().map(|l| (l.as_slice(), false)),
-        GeoJsonGeometry::Polygon(poly) => Some((poly.exterior.points.as_slice(), true)),
-        GeoJsonGeometry::MultiPolygon(polys) => {
-            polys.first().map(|p| (p.exterior.points.as_slice(), true))
-        }
+        GeoJsonGeometry::Polygon(poly) => Some((strip_closing_dup(&poly.exterior.points), true)),
+        GeoJsonGeometry::MultiPolygon(polys) => polys
+            .first()
+            .map(|p| (strip_closing_dup(&p.exterior.points), true)),
     }
 }
 
@@ -1559,10 +1611,7 @@ fn set_geometry_primary_vertex(
     if vertex_index >= pts.len() {
         return false;
     }
-    let was_closed_dup = is_closed
-        && pts.len() >= 2
-        && (pts[0].lat - pts[pts.len() - 1].lat).abs() < 1e-12
-        && (pts[0].lon - pts[pts.len() - 1].lon).abs() < 1e-12;
+    let was_closed_dup = is_closed && pts.len() >= 2 && same_geo_point(pts[0], pts[pts.len() - 1]);
     pts[vertex_index] = new_point;
     if was_closed_dup {
         let last = pts.len() - 1;
@@ -1585,12 +1634,8 @@ fn insert_geometry_primary_midpoint(
     }
     // Strip duplicate closing vertex on polygons before inserting so rings
     // stay normalized.
-    if is_closed
-        && pts.len() >= 2
-        && (pts[0].lat - pts[pts.len() - 1].lat).abs() < 1e-12
-        && (pts[0].lon - pts[pts.len() - 1].lon).abs() < 1e-12
-    {
-        pts.pop();
+    if is_closed {
+        pop_closing_dup(pts);
     }
     let seg_count = if is_closed { pts.len() } else { pts.len() - 1 };
     if insert_after >= seg_count {
@@ -1616,12 +1661,8 @@ fn delete_geometry_primary_vertex(
     let Some((pts, is_closed)) = geometry_primary_points_mut(geom) else {
         return Err("Selected geometry has no editable vertices.".to_owned());
     };
-    if is_closed
-        && pts.len() >= 2
-        && (pts[0].lat - pts[pts.len() - 1].lat).abs() < 1e-12
-        && (pts[0].lon - pts[pts.len() - 1].lon).abs() < 1e-12
-    {
-        pts.pop();
+    if is_closed {
+        pop_closing_dup(pts);
     }
     let min_allowed = if is_closed { 3 } else { 2 };
     if pts.len() <= min_allowed {

@@ -42,22 +42,24 @@ pub(super) fn resolve_gpkg_srs(conn: &Connection, srs_id: i32) -> Result<CrsSpec
         });
     };
 
-    // 1. Prefer standard EPSG code first (activates fast exact in-house UTM/GK/3857/WGS84).
+    // 1. Prefer standard EPSG code first (activates fast exact in-house UTM/GK/3857/WGS84),
+    //    retaining validated source WKT1 when `from_epsg` falls back to `Proj4Projection`.
     if org.eq_ignore_ascii_case("EPSG")
         && let Ok(code) = u32::try_from(org_code)
         && code > 0
         && let Ok(crs) = CrsSpec::from_epsg(code)
     {
-        return Ok(crs);
+        return Ok(crs.with_retained_wkt1(&def_wkt1));
     }
 
-    // 2. Try GeoPackage 1.2+ WKT2 (`definition_12_063`) if present and non-undefined.
+    // 2. Try GeoPackage 1.2+ WKT2 (`definition_12_063`) if present and non-undefined,
+    //    preserving validated `definition` WKT1 for GeoPackage 1.2+ Req 11 round-trips.
     if let Some(wkt2) = def_wkt2.as_deref().map(str::trim)
         && !wkt2.is_empty()
         && !wkt2.eq_ignore_ascii_case("undefined")
         && let Ok(crs) = CrsSpec::from_wkt(wkt2)
     {
-        return Ok(crs);
+        return Ok(crs.with_retained_wkt1(&def_wkt1));
     }
 
     // 3. Fall back to WKT1 (`definition`).

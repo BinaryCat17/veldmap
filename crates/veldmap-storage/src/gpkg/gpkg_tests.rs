@@ -485,4 +485,61 @@ fn gpkg_writes_valid_ogc_wkt1_for_projected_and_non4326_geographic_and_rejects_m
         !l93_path.exists(),
         "failed write must not leave partial file"
     );
+
+    // However, when a QGIS-authored EPSG:2154 GeoPackage carries valid WKT1 in
+    // `gpkg_spatial_ref_sys.definition`, `read_gpkg` must retain that WKT1 so
+    // editing and writing it back preserves `srs_id = 2154` and valid WKT1.
+    let l93_wkt1 = concat!(
+        r#"PROJCS["RGF93 v1 / Lambert-93",GEOGCS["RGF93 v1","#,
+        r#"DATUM["Reseau_Geodesique_Francais_1993_v1",SPHEROID["GRS 1980",6378137,298.257222101,"#,
+        r#"AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6171"]],PRIMEM["Greenwich",0,"#,
+        r#"AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,"#,
+        r#"AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4171"]],"#,
+        r#"PROJECTION["Lambert_Conformal_Conic_2SP"],"#,
+        r#"PARAMETER["latitude_of_origin",46.5],PARAMETER["central_meridian",3],"#,
+        r#"PARAMETER["standard_parallel_1",49],PARAMETER["standard_parallel_2",44],"#,
+        r#"PARAMETER["false_easting",700000],PARAMETER["false_northing",6600000],"#,
+        r#"UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","2154"]]"#,
+    );
+    let l93_with_wkt = CrsSpec::from_epsg(2154)
+        .expect("EPSG:2154")
+        .with_retained_wkt1(l93_wkt1);
+    let mut l93_builder = FeatureTableBuilder::new(l93_with_wkt, vec![])
+        .expect("l93 builder")
+        .with_layer_name("l93_parcels");
+    l93_builder
+        .push_row(
+            Some("1".to_owned()),
+            None,
+            Some(GeoJsonGeometry::Point(GeoPoint::new(48.85, 2.35))),
+            vec![],
+        )
+        .expect("l93 row");
+    let l93_src = dir.path().join("qgis_l93.gpkg");
+    write_gpkg(
+        &l93_src,
+        &l93_builder.finish(),
+        &GpkgWriteOptions::default(),
+    )
+    .expect("write l93 with retained WKT1");
+
+    let l93_loaded = read_gpkg(&l93_src, &GpkgReadOptions::default()).expect("read qgis_l93");
+    assert_eq!(l93_loaded.source_crs().standard_epsg(), Some(2154));
+    assert_eq!(l93_loaded.source_crs().to_wkt1().as_deref(), Some(l93_wkt1));
+
+    let l93_roundtrip = dir.path().join("qgis_l93_saved.gpkg");
+    write_gpkg(&l93_roundtrip, &l93_loaded, &GpkgWriteOptions::default())
+        .expect("round-trip save must succeed with retained EPSG:2154 WKT1");
+    let conn = Connection::open(&l93_roundtrip).expect("open roundtrip");
+    let (saved_srs_id, saved_def): (i32, String) = conn
+        .query_row(
+            "SELECT c.srs_id, s.definition FROM gpkg_contents c \
+             JOIN gpkg_spatial_ref_sys s ON s.srs_id = c.srs_id \
+             WHERE c.table_name = 'l93_parcels'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("saved l93 srs");
+    assert_eq!(saved_srs_id, 2154);
+    assert_eq!(saved_def, l93_wkt1);
 }

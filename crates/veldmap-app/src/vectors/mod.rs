@@ -1385,13 +1385,16 @@ impl VectorManager {
         true
     }
 
-    /// Record that `id` was durably written to `path` (`format`), clearing its
-    /// dirty flag and updating its backing path/format/display name.
+    /// Record that `id` was durably written to `path` (`format`), updating its
+    /// backing path/format/display name and clearing its dirty flag when
+    /// `clear_dirty` is `true` (kept `true` if newer edits landed while an
+    /// asynchronous Save As dialog was in flight).
     pub(crate) fn mark_layer_saved(
         &mut self,
         id: VectorLayerId,
         path: PathBuf,
         format: VectorFormatKind,
+        clear_dirty: bool,
     ) -> bool {
         let Some(layer) = self.stack.layers.iter_mut().find(|l| l.id == id) else {
             return false;
@@ -1400,7 +1403,9 @@ impl VectorManager {
         layer.format = format;
         layer.name = display_name_from_path(&path);
         layer.builtin_aoi_id = None;
-        layer.dirty = false;
+        if clear_dirty {
+            layer.dirty = false;
+        }
         self.stack.content_rev = self.stack.content_rev.wrapping_add(1);
         true
     }

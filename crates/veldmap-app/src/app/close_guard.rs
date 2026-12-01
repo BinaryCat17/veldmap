@@ -125,6 +125,12 @@ impl CloseGuard {
         self.pending.as_ref()
     }
 
+    /// Whether the guard is currently awaiting completion of a modal-triggered
+    /// Save before resuming the parked action.
+    pub(super) const fn is_resuming_after_save(&self) -> bool {
+        self.resume_after_save
+    }
+
     /// Mark that the user chose `"Save"` from the modal and any parked action
     /// should automatically resume once the save completes cleanly.
     pub(super) fn mark_resume_after_save(&mut self) {

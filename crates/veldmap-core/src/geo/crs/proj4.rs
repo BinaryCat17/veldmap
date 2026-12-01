@@ -164,6 +164,10 @@ impl Proj4Projection {
             .then_some(wkt)
     }
 
+    pub(super) fn set_wkt(&mut self, wkt: String) {
+        self.wkt = Some(wkt);
+    }
+
     /// Raw trimmed PROJ.4 parameter string used to construct this projection.
     pub fn proj_string(&self) -> &str {
         &self.proj_string

@@ -232,6 +232,7 @@ fn vector_edit_session_gpkg_geojson_roundtrip_and_save_safety_policies() {
         layer_id,
         gpkg_path.clone(),
         VectorFormatKind::GeoPackage,
+        true,
         &mut vm,
     );
     assert!(!vm.is_layer_dirty(layer_id));
@@ -298,6 +299,125 @@ fn vector_edit_session_gpkg_geojson_roundtrip_and_save_safety_policies() {
     assert_eq!(
         wm_metrics.planar_warning,
         Some(PlanarAreaWarning::WebMercatorDistortion)
+    );
+
+    vm.begin_shutdown();
+    vm.finish_shutdown();
+}
+
+#[test]
+fn vector_edit_session_undo_branch_closing_dup_overlay_rev_and_name_sync_regressions() {
+    let dir = TestTempDir::new("vector_edit_regressions");
+    let mut vm = test_vector_manager();
+    let layer_id = vm.create_editable_layer(Some("plots".to_owned()), CrsSpec::wgs84());
+
+    // 1. Save -> Undo -> New Edit must NOT collide with saved_state_rev and clear dirty!
+    let mut session = VectorEditSession::default();
+    session.start_editing(layer_id, &vm, VectorEditTool::DrawPoint);
+    assert!(session.handle_map_click(GeoPoint::new(48.10, 11.50), [0.0, 0.0], 10.0, &[], &mut vm));
+    let gpkg_path = dir.path().join("plots.gpkg");
+    let snap_v1 = vm.table(layer_id).expect("v1");
+    write_table_to_path(&gpkg_path, VectorFormatKind::GeoPackage, &snap_v1).expect("write v1");
+    session.mark_saved_to_path(
+        layer_id,
+        gpkg_path.clone(),
+        VectorFormatKind::GeoPackage,
+        true,
+        &mut vm,
+    );
+    assert!(!vm.is_layer_dirty(layer_id));
+
+    assert!(session.undo(&mut vm));
+    assert!(vm.is_layer_dirty(layer_id));
+    // Branch with a different edit after Undo.
+    assert!(session.handle_map_click(GeoPoint::new(48.20, 11.60), [0.0, 0.0], 10.0, &[], &mut vm));
+    assert!(
+        vm.is_layer_dirty(layer_id),
+        "branching after Undo must keep layer dirty instead of colliding with saved_state_rev"
+    );
+
+    // 2. Async save completion with `clear_dirty = false` updates path but preserves dirty state.
+    let gpkg_path2 = dir.path().join("plots_v2.gpkg");
+    session.mark_saved_to_path(
+        layer_id,
+        gpkg_path2,
+        VectorFormatKind::GeoPackage,
+        false,
+        &mut vm,
+    );
+    assert!(
+        vm.is_layer_dirty(layer_id),
+        "stale async save must preserve dirty flag when newer edits exist"
+    );
+
+    // 3. Monotonic overlay_rev across reset_all() prevents GPU buffer cache collisions.
+    let rev_before_reset = session.overlay_rev();
+    session.reset_all();
+    assert!(
+        session.overlay_rev() > rev_before_reset,
+        "reset_all must keep overlay_rev strictly monotonic"
+    );
+
+    // 4. Duplicate closing vertex (RFC 7946 GeoJSON / Starter Sites): exact handles & 3-gon guard.
+    let closed_tri = GeoJsonGeometry::Polygon(Polygon::new(Ring {
+        points: vec![
+            GeoPoint::new(48.10, 11.50),
+            GeoPoint::new(48.10, 11.52),
+            GeoPoint::new(48.12, 11.51),
+            GeoPoint::new(48.10, 11.50),
+        ],
+    }));
+    let mut tri_table = FeatureTable::new_with_schema(
+        CrsSpec::wgs84(),
+        Some("parcels".to_owned()),
+        vec![ColumnSchema::new("NAME", AttributeType::Text)],
+    )
+    .expect("schema");
+    tri_table
+        .push_feature(
+            Some("P1".to_owned()),
+            Some("Old Name".to_owned()),
+            Some(closed_tri),
+            &[(
+                "NAME".to_owned(),
+                AttributeValue::Text("Old Name".to_owned()),
+            )],
+        )
+        .expect("push tri");
+    let tri_layer = vm.create_editable_layer(Some("tri".to_owned()), CrsSpec::wgs84());
+    assert!(vm.replace_layer_table(tri_layer, tri_table, false));
+
+    session.start_editing(tri_layer, &vm, VectorEditTool::SelectAndEdit);
+    session.selected_vertex_index = Some(0);
+    let summary = session.summary(&vm);
+    assert_eq!(summary.selected_vertex_count, 3);
+    assert!(
+        !summary.can_delete_selected_vertex,
+        "3-vertex GeoJSON triangle with closing duplicate must disable vertex deletion"
+    );
+    assert_eq!(summary.live_metrics.expect("metrics").vertex_count, 3);
+
+    let cam = Camera::at(48.11, 11.51, 8_000.0);
+    let handles = session.project_handles(&cam, [0.0, 0.0, 1200.0, 800.0], 1.5, &vm);
+    let vtx_count = handles
+        .iter()
+        .filter(|h| matches!(h.kind, EditHandleKind::Vertex { .. }))
+        .count();
+    let mid_count = handles
+        .iter()
+        .filter(|h| matches!(h.kind, EditHandleKind::Midpoint { .. }))
+        .count();
+    assert_eq!(
+        vtx_count, 3,
+        "must not emit duplicate closing vertex handle"
+    );
+    assert_eq!(mid_count, 3, "must not emit zero-length closing midpoint");
+
+    // 5. Case-insensitive Text "NAME" column stays in sync on feature rename.
+    assert!(session.set_selected_feature_name("Renamed Parcel".to_owned(), &mut vm));
+    assert_eq!(
+        vm.table(tri_layer).expect("tbl").attribute(0, "NAME"),
+        Some(AttributeValue::Text("Renamed Parcel".to_owned()))
     );
 
     vm.begin_shutdown();

@@ -2,6 +2,7 @@
 //! [`FileDialogEvent`] completion handling for [`VeldmapApp`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui;
 
@@ -301,18 +302,42 @@ impl VeldmapApp {
                     layer_id,
                     path,
                     format,
+                    saved_table,
                     result,
                 } => match result {
                     Ok(()) => {
+                        let Some(current_table) = self.scene.vectors().table(layer_id) else {
+                            self.close_guard.clear_resume_after_save();
+                            self.set_status_notice(format!(
+                                "Saved {}",
+                                crate::display_name_from_path(&path)
+                            ));
+                            continue;
+                        };
+                        let still_matches_current = Arc::ptr_eq(&current_table, &saved_table);
                         self.scene.mutate_vector_edit(|ed, vecs| {
-                            ed.mark_saved_to_path(layer_id, path.clone(), format, vecs);
+                            ed.mark_saved_to_path(
+                                layer_id,
+                                path.clone(),
+                                format,
+                                still_matches_current,
+                                vecs,
+                            );
                         });
                         self.persist_session_snapshot(false, std::slice::from_ref(&path));
-                        self.set_status_notice(format!(
-                            "Saved {}",
-                            crate::display_name_from_path(&path)
-                        ));
-                        self.maybe_resume_guarded_action_after_save(ctx);
+                        if still_matches_current {
+                            self.set_status_notice(format!(
+                                "Saved {}",
+                                crate::display_name_from_path(&path)
+                            ));
+                            self.maybe_resume_guarded_action_after_save(ctx);
+                        } else {
+                            self.close_guard.clear_resume_after_save();
+                            self.set_status_notice(format!(
+                                "Saved {}, but newer unsaved edits remain.",
+                                crate::display_name_from_path(&path)
+                            ));
+                        }
                     }
                     Err(err) => {
                         self.close_guard.clear_resume_after_save();

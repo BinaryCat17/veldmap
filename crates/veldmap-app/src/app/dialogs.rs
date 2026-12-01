@@ -71,6 +71,7 @@ pub(super) enum FileDialogEvent {
         layer_id: VectorLayerId,
         path: PathBuf,
         format: VectorFormatKind,
+        saved_table: Arc<FeatureTable>,
         result: Result<(), String>,
     },
     VectorLayerSaveCancelled,
@@ -538,6 +539,7 @@ impl DialogHost {
                     layer_id,
                     path,
                     format: target_format,
+                    saved_table: table,
                     result,
                 })
             }

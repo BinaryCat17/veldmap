@@ -165,13 +165,31 @@ impl VeldmapApp {
                 needs_repaint |= self.apply_vector_editor_actions(ctx, editor_actions, frame);
             }
         }
-        if let Some(prompt) = self
-            .close_guard
-            .prompt(self.scene.vectors().dirty_layer_names())
-        {
-            let (prompt_action, _rect) = show_unsaved_changes_modal(ctx, &prompt);
-            if let Some(act) = prompt_action {
-                needs_repaint |= self.apply_unsaved_prompt_action(ctx, act, frame);
+        if let Some(pending) = self.close_guard.pending() {
+            let dirty_names: Vec<String> = match pending.target_vector_id() {
+                Some(id) => self
+                    .scene
+                    .vectors()
+                    .is_layer_dirty(id)
+                    .then(|| {
+                        self.scene
+                            .vectors()
+                            .layer_name(id)
+                            .unwrap_or("Vector layer")
+                            .to_owned()
+                    })
+                    .into_iter()
+                    .collect(),
+                None => self.scene.vectors().dirty_layer_names(),
+            };
+            if dirty_names.is_empty() && !self.close_guard.is_resuming_after_save() {
+                self.close_guard.cancel();
+                needs_repaint = true;
+            } else if let Some(prompt) = self.close_guard.prompt(dirty_names) {
+                let (prompt_action, _rect) = show_unsaved_changes_modal(ctx, &prompt);
+                if let Some(act) = prompt_action {
+                    needs_repaint |= self.apply_unsaved_prompt_action(ctx, act, frame);
+                }
             }
         }
         let has_colorbar = self.scene.overlays().topmost_colorbar_info().is_some();
@@ -861,7 +879,10 @@ impl VeldmapApp {
                 active = true;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.panels.quick_help_open {
+                if self.close_guard.pending().is_some() {
+                    self.close_guard.cancel();
+                    active = true;
+                } else if self.panels.quick_help_open {
                     self.panels.quick_help_open = false;
                     active = true;
                 } else if self.panels.toolbar.omnibar.popup_open {
@@ -892,7 +913,7 @@ impl VeldmapApp {
                     active = true;
                 }
             }
-            if self.scene.vector_edit().is_active() {
+            if self.scene.vector_edit().is_active() && self.close_guard.pending().is_none() {
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let _ = self
                         .scene

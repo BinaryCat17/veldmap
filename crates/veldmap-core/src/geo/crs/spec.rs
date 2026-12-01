@@ -212,6 +212,46 @@ impl CrsSpec {
         }
     }
 
+    /// Retain a validated OGC WKT1 definition on a `Proj4`-backed CRS that
+    /// otherwise lacks one (e.g., an EPSG or WKT2 row read from a GeoPackage
+    /// whose `gpkg_spatial_ref_sys.definition` column carries valid WKT1).
+    ///
+    /// Leaves CRSs that already produce WKT1 unchanged, and ignores empty,
+    /// `"undefined"`, non-WKT1, unparseable, or geographic/projected-mismatched
+    /// text.
+    pub fn with_retained_wkt1(self, wkt1: &str) -> Self {
+        if self.to_wkt1().is_some() {
+            return self;
+        }
+        let trimmed = trim_crs_text(wkt1);
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("undefined") {
+            return self;
+        }
+        let Ok(parsed) = Self::from_wkt(trimmed) else {
+            return self;
+        };
+        if parsed.to_wkt1().is_none() || parsed.is_geographic() != self.is_geographic() {
+            return self;
+        }
+        match self {
+            Self::Projected(Projection::Proj4(arc)) => match Arc::try_unwrap(arc) {
+                Ok(mut p4) => {
+                    p4.set_wkt(trimmed.to_owned());
+                    Self::Projected(Projection::Proj4(Arc::new(p4)))
+                }
+                Err(arc) => Self::Projected(Projection::Proj4(arc)),
+            },
+            Self::GeographicProj(arc) => match Arc::try_unwrap(arc) {
+                Ok(mut p4) => {
+                    p4.set_wkt(trimmed.to_owned());
+                    Self::GeographicProj(Arc::new(p4))
+                }
+                Err(arc) => Self::GeographicProj(arc),
+            },
+            other => other,
+        }
+    }
+
     /// Scale factor from this CRS's native linear units to metres, or `None`
     /// for geographic (degree-based) coordinate systems.
     pub fn linear_unit_to_metres(&self) -> Option<f64> {
