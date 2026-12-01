@@ -257,6 +257,7 @@ impl OverlayManager {
         } = payload;
         let is_cancelled = matches!(&outcome, Err(err) if err.is_cancelled());
         let is_offline = matches!(&outcome, Err(veldmap_net::StacError::Offline));
+        let auto_streaming_halted = self.runtime.is_auto_streaming_halted();
         let mapped = outcome.map_err(|e| e.to_string());
         let changed = self.stack.get_mut(layer_id).is_some_and(|layer| {
             let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
@@ -269,10 +270,20 @@ impl OverlayManager {
                 cm.on_discover_aborted(&mgrs_tile, month);
                 false
             } else if is_offline {
-                // Record offline cache miss so we don't spin re-querying SQLite
-                // every frame; cleared automatically on return to Online Mode.
-                cm.on_discover_offline_miss(&mgrs_tile, month);
-                false
+                if auto_streaming_halted {
+                    // Record offline/paused cache miss so we don't spin
+                    // re-querying SQLite every frame; cleared automatically on
+                    // resume / return to Online Mode.
+                    cm.on_discover_offline_miss(&mgrs_tile, month);
+                    false
+                } else {
+                    // Linearize against rapid Pause -> Unpause or
+                    // Online -> Offline -> Online toggles: if auto-streaming is
+                    // already active again, drop in-flight without poisoning
+                    // `offline_missed_discover_pages` and re-sync immediately.
+                    cm.on_discover_aborted(&mgrs_tile, month);
+                    true
+                }
             } else {
                 cm.on_discover_complete(mgrs_tile, month, mapped)
             }
@@ -301,6 +312,7 @@ impl OverlayManager {
         } = payload;
         let is_cancelled = matches!(&outcome, Err(err) if err.is_cancelled());
         let is_offline = matches!(&outcome, Err(veldmap_net::StacError::Offline));
+        let auto_streaming_halted = self.runtime.is_auto_streaming_halted();
         let mapped = outcome.map_err(|e| e.to_string());
         let changed = self.stack.get_mut(layer_id).is_some_and(|layer| {
             let LayerKind::DynamicMosaic(mosaic) = layer.kind_mut() else {
@@ -309,9 +321,12 @@ impl OverlayManager {
             let Some(cm) = mosaic.as_catalog_mut() else {
                 return false;
             };
-            if is_cancelled || is_offline {
+            if is_cancelled {
                 cm.on_hydrate_aborted(seq, &requested_ids);
                 false
+            } else if is_offline {
+                cm.on_hydrate_aborted(seq, &requested_ids);
+                !auto_streaming_halted
             } else {
                 cm.on_hydrate_complete(seq, &requested_ids, mapped)
             }

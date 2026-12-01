@@ -98,6 +98,7 @@ struct StatsCompletionGuard {
     tx: Sender<BandStatsMsg>,
     wakeup: Wakeup,
     disarmed: Arc<AtomicBool>,
+    cancel: CancelToken,
     layer_id: LayerId,
     job_id: u64,
     source_id: SourceId,
@@ -117,7 +118,17 @@ impl Drop for StatsCompletionGuard {
         if self.disarmed.load(Ordering::Acquire) {
             return;
         }
-        let outcome = self.outcome.take().unwrap_or(BandStatsOutcome::Empty);
+        // If `TwoLaneDecodePool` pruned or skipped this queued job because its
+        // cancel token fired (e.g. Pause / Metered), report `Cancelled` so
+        // `BandStatsState::Loading` resets to `NotRequested` instead of
+        // permanently poisoning `BandStatsState::Empty` (reserved for panics).
+        let outcome = self.outcome.take().unwrap_or_else(|| {
+            if self.cancel.is_cancelled() {
+                BandStatsOutcome::Cancelled
+            } else {
+                BandStatsOutcome::Empty
+            }
+        });
         let _ = self.tx.send(BandStatsMsg {
             layer_id: self.layer_id,
             job_id: self.job_id,
@@ -220,15 +231,20 @@ fn spawn_remote_band_stats(
         let job =
             build_stats_decode_job(source, nodata_override, Arc::clone(&rt), cancel, pin, guard);
         let disarm_on_reject = Arc::clone(&disarmed);
-        let _ = rt.try_submit_guarded(&rt.remote_pool, job, true, move || {
+        let _ = rt.try_submit_guarded_with_reason(&rt.remote_pool, job, true, move |is_full| {
             disarm_on_reject.store(true, Ordering::Release);
+            let outcome = if is_full {
+                BandStatsOutcome::DeferredFull
+            } else {
+                BandStatsOutcome::Cancelled
+            };
             let _ = reject_tx.send(BandStatsMsg {
                 layer_id: id,
                 job_id,
                 source_id,
                 band,
                 decode_rev,
-                outcome: BandStatsOutcome::DeferredFull,
+                outcome,
             });
             (reject_wakeup)();
         });
@@ -324,6 +340,7 @@ impl BandStatsTracker {
             tx: self.tx.clone(),
             wakeup: Arc::clone(&runtime.wakeup),
             disarmed: Arc::clone(&disarmed),
+            cancel: cancel.clone(),
             layer_id: id,
             job_id,
             source_id,
@@ -677,6 +694,40 @@ mod tests {
         assert_eq!(
             stack.get(layer_id).expect("layer").needs_band_stats(),
             Some(band)
+        );
+
+        // Dropping a `StatsCompletionGuard` without calling `finish` when its
+        // cancel token is cancelled (e.g. `TwoLaneDecodePool` pruning a queued
+        // remote job on `Pause / Metered`) must emit `Cancelled` so `Loading`
+        // resets to `NotRequested` instead of permanently poisoning `Empty`.
+        let cancelled_tok = CancelToken::new();
+        stack
+            .get_mut(layer_id)
+            .expect("layer")
+            .begin_stats_job(3, cancelled_tok.clone());
+        cancelled_tok.cancel();
+        let cancelled_guard = StatsCompletionGuard {
+            tx: tracker.tx.clone(),
+            wakeup: Arc::new(|| {}),
+            disarmed: Arc::new(AtomicBool::new(false)),
+            cancel: cancelled_tok,
+            layer_id,
+            job_id: 3,
+            source_id,
+            band,
+            decode_rev,
+            outcome: None,
+        };
+        drop(cancelled_guard);
+        assert_eq!(
+            tracker.drain_into(&mut stack),
+            (true, true),
+            "cancelled guard drop must emit Cancelled and mark scene dirty"
+        );
+        assert_eq!(
+            stack.get(layer_id).expect("layer").needs_band_stats(),
+            Some(band),
+            "cancelled guard drop must reset Loading -> NotRequested (never poison Empty)"
         );
 
         // Build runtime to verify:

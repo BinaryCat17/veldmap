@@ -763,7 +763,7 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     };
     use crate::scene::SceneIoEvent;
     use crate::stac::{StacCatalogPreset, StacSearchRequest, StacSortOption};
-    use crate::storage::settings::{StacProfile, StacSettings};
+    use crate::storage::settings::{StacProfile, StacSettings, XyzProfile, XyzSettings};
 
     let tif_bytes = Arc::new(
         build_tiled_f32_epsg4326_point_cog_bytes(47, 10, 512, 128, |lat, lon| {
@@ -772,7 +772,10 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
         .expect("build 512x512 tiled f32 cog"),
     );
     assert!(tif_bytes.len() > 300 * 1024);
+    let png_bytes =
+        Arc::new(veldmap_raster::encode_png_rgba8(2, 2, &[255; 16]).expect("encode 2x2 png"));
 
+    let tile_hits = Arc::new(AtomicUsize::new(0));
     let bg_cog_hits = Arc::new(AtomicUsize::new(0));
     let explicit_cog_hits = Arc::new(AtomicUsize::new(0));
     let timeline_hits = Arc::new(AtomicUsize::new(0));
@@ -780,6 +783,8 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     let geocode_hits = Arc::new(AtomicUsize::new(0));
 
     let tif_srv = Arc::clone(&tif_bytes);
+    let png_srv = Arc::clone(&png_bytes);
+    let tile_hits_srv = Arc::clone(&tile_hits);
     let bg_cog_hits_srv = Arc::clone(&bg_cog_hits);
     let explicit_cog_hits_srv = Arc::clone(&explicit_cog_hits);
     let timeline_hits_srv = Arc::clone(&timeline_hits);
@@ -787,7 +792,15 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     let geocode_hits_srv = Arc::clone(&geocode_hits);
 
     let server = MockHttpServer::start_sync(move |req, _stop| {
-        if req.path_and_query.starts_with("/bg_cog.tif") {
+        if req.path_and_query.starts_with("/tiles/") {
+            tile_hits_srv.fetch_add(1, Ordering::AcqRel);
+            Some(MockHttpResponse {
+                status: 200,
+                reason: "OK".to_owned(),
+                headers: vec![("Content-Type".to_owned(), "image/png".to_owned())],
+                body: (*png_srv).clone(),
+            })
+        } else if req.path_and_query.starts_with("/bg_cog.tif") {
             bg_cog_hits_srv.fetch_add(1, Ordering::AcqRel);
             Some(serve_byte_range(
                 &tif_srv,
@@ -838,6 +851,18 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
 
     let dir = TestTempDir::new("scene-offline-vs-pause-e2e");
     let paths = StoragePaths::with_root(dir.path());
+    let mut initial = AppSettings::default();
+    initial.offline_mode = true;
+    initial.active_basemap = BasemapSelection::CustomXyz;
+    initial.xyz = XyzSettings::from_single_profile(XyzProfile {
+        name: "Loopback Tiles".to_owned(),
+        url_template: format!("{}/tiles/{{z}}/{{x}}/{{y}}.png", server.base_url()),
+        max_level: 4,
+        api_key: String::new(),
+        attribution: "Loopback".to_owned(),
+        tms_flip_y: false,
+    });
+    initial.save_for_test(&paths).expect("save settings");
     let wakeup: Wakeup = Arc::new(|| {});
     let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
     let budget = MemoryBudget::default();
@@ -849,7 +874,7 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
         storage.catalog_cache(),
         wakeup,
         &budget,
-        OfflinePolicy::Online,
+        OfflinePolicy::RuntimeOffline,
     )
     .expect("scene init");
 
@@ -876,7 +901,8 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     };
 
     // --- Phase A: Hard Offline Mode blocks ALL outgoing HTTP ---
-    assert_eq!(scene.set_offline_mode(true), Ok(true));
+    let over_cog_camera = Camera::at(47.5, 10.5, 120_000.0);
+    let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
     assert!(
         scene
             .mutate_stac(|s| s.begin_search(&stac_req, &stac_settings))
@@ -915,16 +941,18 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
             .is_err(),
         "Open Remote URL must be blocked under Offline Mode"
     );
+    assert_eq!(tile_hits.load(Ordering::Acquire), 0);
     assert_eq!(stac_hits.load(Ordering::Acquire), 0);
     assert_eq!(geocode_hits.load(Ordering::Acquire), 0);
     assert_eq!(explicit_cog_hits.load(Ordering::Acquire), 0);
 
-    // --- Phase B: Switch Online, then engage Pause / Metered ---
-    assert_eq!(scene.set_offline_mode(false), Ok(true));
+    // --- Phase B: Engage Pause / Metered, then switch Online ---
     assert_eq!(scene.set_scene_clock_paused(true), Ok(true));
+    assert_eq!(scene.set_offline_mode(false), Ok(true));
 
     // 1. Explicit Open Remote URL succeeds while paused, while background
-    //    remote COG tile prefetch and background `BandStats` stay halted!
+    //    basemap tiles, remote COG tile prefetch, and background `BandStats`
+    //    stay halted!
     scene
         .begin_open_remote_cog(RemoteCogRequest {
             title: "Explicit Remote".to_owned(),
@@ -967,14 +995,18 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     assert!(hits_after_open >= 1, "head probe should have succeeded");
 
     // Pump camera frames directly over the COG while paused: background remote
-    // tiles and background BandStats must issue ZERO additional HTTP requests
-    // and must NOT spin re-admitting!
-    let over_cog_camera = Camera::at(47.5, 10.5, 120_000.0);
+    // tiles, basemap tiles, and background BandStats must issue ZERO additional
+    // HTTP requests and must NOT spin re-admitting!
     for _ in 0..5 {
         let _ = scene.poll_io_events();
         let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(
+        tile_hits.load(Ordering::Acquire),
+        0,
+        "camera-driven basemap tiles must issue 0 HTTP requests while paused"
+    );
     assert_eq!(
         bg_cog_hits.load(Ordering::Acquire),
         hits_after_open,
@@ -992,6 +1024,58 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
         !stats_loaded_while_paused,
         "background BandStats must stay deferred while paused"
     );
+
+    // --- Phase A2: With live NetContext + open remote COG, hard Offline Mode
+    //     (`offline_mode = true, auto_stream_paused = false`) must issue ZERO
+    //     HTTP across tiles, STAC, cold Click-to-Inspect, and geocoding ---
+    assert_eq!(scene.set_offline_mode(true), Ok(true));
+    assert_eq!(scene.set_scene_clock_paused(false), Ok(true));
+    let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
+    assert!(
+        scene
+            .mutate_stac(|s| s.begin_search(&stac_req, &stac_settings))
+            .is_err()
+    );
+    assert!(scene.submit_online_geocode("Innsbruck", geocode_cfg.clone()));
+    // Click on a cold pixel well past the 256 KiB head probe (lat 47.15 => row ~435).
+    scene.start_click_inspect(GeoPoint::new(47.15, 10.15), 500.0, None);
+    let offline_inspect_deadline = Instant::now() + Duration::from_secs(3);
+    let mut offline_inspect_done = false;
+    while Instant::now() < offline_inspect_deadline {
+        let _ = scene.poll_io_events();
+        if let Some((_, entries, _)) = scene.click_inspect_state()
+            && entries.iter().any(|e| {
+                e.layer_id == layer_id && matches!(e.readout.value, CursorReadoutValue::Unavailable)
+            })
+        {
+            offline_inspect_done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        offline_inspect_done,
+        "cold Click-to-Inspect must settle without hanging under Offline Mode"
+    );
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        tile_hits.load(Ordering::Acquire),
+        0,
+        "Offline Mode with live NetContext must issue 0 basemap tile HTTP requests"
+    );
+    assert_eq!(
+        bg_cog_hits.load(Ordering::Acquire),
+        hits_after_open,
+        "Offline Mode must issue 0 HTTP requests for cold Click-to-Inspect or COG tiles"
+    );
+    assert_eq!(stac_hits.load(Ordering::Acquire), 0);
+    assert_eq!(geocode_hits.load(Ordering::Acquire), 0);
+    scene.clear_click_inspect();
+
+    // Return to Pause / Metered (`auto_stream_paused = true, offline_mode = false`)
+    // without leaking background tiles.
+    assert_eq!(scene.set_scene_clock_paused(true), Ok(true));
+    assert_eq!(scene.set_offline_mode(false), Ok(true));
 
     // 2. Background remote Timeline epoch open must stay deferred (`Unloaded`, 0 HTTP) while paused.
     let tl_id = scene
@@ -1138,15 +1222,24 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
         exported && export_path.is_file(),
         "explicit Float32 GeoTIFF Export must succeed while Pause / Metered is engaged"
     );
+    assert_eq!(
+        tile_hits.load(Ordering::Acquire),
+        0,
+        "background basemap tiles must remain halted across all explicit user actions while paused"
+    );
 
     // --- Phase C: Unpausing clears deferred state and resumes background streaming ---
     assert_eq!(scene.set_scene_clock_paused(false), Ok(true));
     let resume_deadline = Instant::now() + Duration::from_secs(6);
     let mut resumed_tl = false;
     let mut resumed_stats = false;
+    let mut resumed_tiles = false;
     while Instant::now() < resume_deadline {
         let _ = scene.poll_io_events();
         let _ = scene.snapshot_for_frame(over_cog_camera, 320, 240, 1.0, false);
+        if tile_hits.load(Ordering::Acquire) > 0 {
+            resumed_tiles = true;
+        }
         for s in scene.overlays().layer_summaries() {
             if s.id == tl_id
                 && matches!(
@@ -1167,11 +1260,15 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
                 resumed_stats = true;
             }
         }
-        if resumed_tl && resumed_stats {
+        if resumed_tl && resumed_stats && resumed_tiles {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        resumed_tiles,
+        "unpausing must resume deferred background basemap tile streaming"
+    );
     assert!(
         resumed_tl,
         "unpausing must resume deferred remote Timeline epoch"
