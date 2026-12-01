@@ -564,9 +564,19 @@ pub(super) fn build_default_export_caption_and_provenance(
         LayerSummaryKind::SingleRaster(single) => {
             if let Some(lens) = single.local_lens.active_recipe_label.as_deref() {
                 caption = format!("{} \u{00B7} {lens}", layer.name);
-                provenance = Some(format!("Local Multispectral Lens: {lens}"));
+                let kind = if layer.is_remote {
+                    "Remote COG Multispectral Lens"
+                } else {
+                    "Local Multispectral Lens"
+                };
+                provenance = Some(format!("{kind}: {lens}"));
             } else {
-                provenance = Some(format!("Local Raster \u{00B7} {}", layer.sample_info));
+                let kind = if layer.is_remote {
+                    "Remote COG"
+                } else {
+                    "Local Raster"
+                };
+                provenance = Some(format!("{kind} \u{00B7} {}", layer.sample_info));
             }
         }
         LayerSummaryKind::BandMath(bm) => {

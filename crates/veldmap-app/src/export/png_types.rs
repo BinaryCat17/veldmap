@@ -213,6 +213,17 @@ impl CartographicOverlaySpec {
             .include_caption
             .then(|| opts.caption_text.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let provenance = opts
+            .include_caption
+            .then(|| {
+                pending
+                    .provenance
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
         let colorbar = pending.legend.as_ref().and_then(|l| l.colorbar.clone());
         let legend = pending.legend.clone().filter(|l| !l.is_empty());
         Self {
@@ -229,12 +240,7 @@ impl CartographicOverlaySpec {
             legend,
             kpi_table: pending.kpi_table.clone(),
             caption,
-            provenance: pending
-                .provenance
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            provenance,
             crs: pending.crs.clone(),
         }
     }

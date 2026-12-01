@@ -121,7 +121,10 @@ pub(super) fn finalize_loaded_table(
 
 /// Read, validate, reproject (if needed), spatially index, and tessellate a
 /// local GeoJSON, GeoPackage (`.gpkg`), or Shapefile (`.shp`) off the UI thread.
-pub(super) fn load_vector_file(path: &Path) -> Result<LoadedVectorData, String> {
+pub(super) fn load_vector_file(
+    path: &Path,
+    layer_name: Option<&str>,
+) -> Result<LoadedVectorData, String> {
     let format = detect_format(path);
     match format {
         VectorFormatKind::GeoJson | VectorFormatKind::DrawnAoi => {
@@ -133,7 +136,14 @@ pub(super) fn load_vector_file(path: &Path) -> Result<LoadedVectorData, String> 
             finalize_loaded_table(path.to_path_buf(), VectorFormatKind::GeoJson, table)
         }
         VectorFormatKind::GeoPackage => {
-            let table = read_gpkg(path, &GpkgReadOptions::default())
+            let opts = GpkgReadOptions {
+                layer_name: layer_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                ..GpkgReadOptions::default()
+            };
+            let table = read_gpkg(path, &opts)
                 .map_err(|e| format!("failed to read GeoPackage '{}': {e}", path.display()))?;
             finalize_loaded_table(path.to_path_buf(), VectorFormatKind::GeoPackage, table)
         }

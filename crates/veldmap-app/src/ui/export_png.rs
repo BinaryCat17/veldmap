@@ -125,7 +125,9 @@ pub(crate) fn show_export_png_window(
                 });
             }
             if is_template {
-                if let Some(prov) = inputs.provenance_preview {
+                if options.include_caption
+                    && let Some(prov) = inputs.provenance_preview
+                {
                     ui.weak(prov);
                 }
                 if options.include_crs_badge

@@ -338,3 +338,58 @@ fn crs_provenance_formats_dual_crs_and_web_mercator_warning() {
             .is_some_and(|w| w.contains("no NADCON5 grid"))
     );
 }
+
+#[test]
+fn printable_template_gates_provenance_on_include_caption_and_keeps_tiny_viewports_in_bounds() {
+    let pending = PendingPngExport {
+        options: CartographicExportOptions {
+            layout: ExportMapLayout::PrintableTemplate,
+            include_scale_bar: true,
+            include_north_arrow: true,
+            include_colorbar: false,
+            include_kpi_table: false,
+            include_crs_badge: true,
+            include_caption: false,
+            caption_text: "Suppressed Title".to_owned(),
+        },
+        legend: None,
+        kpi_table: None,
+        provenance: Some("Suppressed Provenance".to_owned()),
+        crs: ExportCrsProvenance::default(),
+    };
+    let spec = CartographicOverlaySpec::from_pending(&pending, 1.0, 10.0, 0.0);
+    assert!(spec.caption.is_none());
+    assert!(spec.provenance.is_none());
+    let plan = plan_template_layout(320, 240, &spec).expect("valid layout");
+    assert!(
+        plan.header_rect.is_none(),
+        "header card must be omitted when include_caption is false"
+    );
+    assert!(plan.north_arrow_rect.is_some());
+
+    // Tiny viewports (narrower than the North arrow badge) must never place
+    // any card outside `0..out_width` x `0..out_height` or overlap.
+    for (w, h, ppp) in [
+        (24u32, 24u32, 1.0f32),
+        (32, 32, 1.0),
+        (48, 32, 2.0),
+        (64, 48, 2.0),
+    ] {
+        let tiny_spec = CartographicOverlaySpec::from_pending(&pending, ppp, 10.0, 15.0);
+        let tiny_plan = plan_template_layout(w, h, &tiny_spec).expect("tiny layout succeeds");
+        let rects = tiny_plan.all_placed_rects();
+        for (name, r) in &rects {
+            assert!(
+                r.fits_in(tiny_plan.out_width, tiny_plan.out_height),
+                "tiny ({w}x{h} @{ppp}x) card '{name}' {r:?} out of bounds for {}x{}",
+                tiny_plan.out_width,
+                tiny_plan.out_height
+            );
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(!rects[i].1.intersects(rects[j].1));
+            }
+        }
+    }
+}

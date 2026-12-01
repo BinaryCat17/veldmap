@@ -216,7 +216,7 @@ fn spawn_vector_io_worker(
                 if cmd.cancel.is_cancelled() {
                     continue;
                 }
-                let outcome = load_vector_file(&cmd.path);
+                let outcome = load_vector_file(&cmd.path, cmd.layer_name.as_deref());
                 if shutdown.is_cancelled() {
                     break;
                 }
@@ -1438,6 +1438,9 @@ impl VectorManager {
         layer.format = format;
         layer.name = display_name_from_path(&path);
         layer.builtin_aoi_id = None;
+        layer.source_layer_name = (format == VectorFormatKind::GeoPackage)
+            .then(|| layer.table.layer_name().map(str::to_owned))
+            .flatten();
         if clear_dirty {
             layer.dirty = false;
         }

@@ -684,6 +684,26 @@ pub(super) fn plan_template_layout(
     let margin = (16.0 * ppp).round() as i32;
     let gap = (12.0 * ppp).round() as i32;
 
+    let map_w_i32 = i32::try_from(map_w).map_err(|_| "viewport width overflow".to_owned())?;
+    let map_h_i32 = i32::try_from(map_h).map_err(|_| "viewport height overflow".to_owned())?;
+
+    let legend = effective_legend(spec);
+    let kpi_table = effective_kpi_table(spec);
+    let has_sidebar = legend.is_some() || kpi_table.is_some();
+    let sidebar_w = if has_sidebar {
+        let base_pt: f32 = if kpi_table.is_some() { 340.0 } else { 250.0 };
+        (base_pt * ppp).round() as i32
+    } else {
+        0
+    };
+
+    let content_w = map_w_i32
+        .checked_add(if has_sidebar { gap + sidebar_w } else { 0 })
+        .ok_or_else(|| "template width overflow".to_owned())?;
+    let out_w_i32 = content_w
+        .checked_add(margin * 2)
+        .ok_or_else(|| "template width overflow".to_owned())?;
+
     let has_caption = spec
         .caption
         .as_deref()
@@ -692,7 +712,8 @@ pub(super) fn plan_template_layout(
         .provenance
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let has_north = spec.include_north_arrow;
+    let north_size = (52.0 * ppp).round() as i32;
+    let has_north = spec.include_north_arrow && content_w >= north_size;
     let has_header_band = has_caption || has_provenance || has_north;
     let header_h = if has_header_band {
         let text_h = if has_caption && has_provenance {
@@ -706,16 +727,6 @@ pub(super) fn plan_template_layout(
             0
         };
         text_h.max(north_h)
-    } else {
-        0
-    };
-
-    let legend = effective_legend(spec);
-    let kpi_table = effective_kpi_table(spec);
-    let has_sidebar = legend.is_some() || kpi_table.is_some();
-    let sidebar_w = if has_sidebar {
-        let base_pt: f32 = if kpi_table.is_some() { 340.0 } else { 250.0 };
-        (base_pt * ppp).round() as i32
     } else {
         0
     };
@@ -738,7 +749,9 @@ pub(super) fn plan_template_layout(
         None
     };
 
-    let has_footer_band = scale_bar_label.is_some() || spec.include_crs_badge;
+    let min_crs_badge_w = (80.0 * ppp).round() as i32;
+    let has_footer_band =
+        scale_bar_label.is_some() || (spec.include_crs_badge && content_w >= min_crs_badge_w);
     let has_crs_warning = spec.include_crs_badge && spec.crs.warning_line().is_some();
     let footer_h = if has_footer_band {
         if has_crs_warning {
@@ -749,16 +762,6 @@ pub(super) fn plan_template_layout(
     } else {
         0
     };
-
-    let map_w_i32 = i32::try_from(map_w).map_err(|_| "viewport width overflow".to_owned())?;
-    let map_h_i32 = i32::try_from(map_h).map_err(|_| "viewport height overflow".to_owned())?;
-
-    let content_w = map_w_i32
-        .checked_add(if has_sidebar { gap + sidebar_w } else { 0 })
-        .ok_or_else(|| "template width overflow".to_owned())?;
-    let out_w_i32 = content_w
-        .checked_add(margin * 2)
-        .ok_or_else(|| "template width overflow".to_owned())?;
 
     let map_y = margin + if has_header_band { header_h + gap } else { 0 };
     let out_h_i32 = map_y
@@ -779,7 +782,6 @@ pub(super) fn plan_template_layout(
     };
 
     let (header_rect, north_arrow_rect) = if has_header_band {
-        let north_size = (52.0 * ppp).round() as i32;
         if has_north {
             let n_rect = PixelCardRect {
                 x: margin + content_w - north_size,
@@ -1124,7 +1126,7 @@ fn draw_template_kpi_table(
         return 0;
     }
 
-    // Allocate column widths: first (name/ID) column gets wider share (38% when >= 3 cols).
+    // Allocate column widths: first (name/ID) column gets wider share (34% when >= 3 cols).
     let col_gap = (6.0 * m.ppp).round() as i32;
     let total_gaps = col_gap * ((col_count as i32) - 1);
     let usable_w = (inner_w - total_gaps).max(col_count as i32 * 12);

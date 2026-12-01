@@ -278,12 +278,20 @@ fn loads_projected_gpkg_and_shp_with_rstar_hit_test_and_planar_geodesic_areas() 
     write_gpkg(&gpkg_path, &src_table, &GpkgWriteOptions::default()).expect("write gpkg");
     write_minimal_point_shapefile(&shp_path, 39.71, 47.21);
 
-    let gpkg_data = load_vector_file(&gpkg_path).expect("load .gpkg");
+    let gpkg_data = load_vector_file(&gpkg_path, Some("parcels")).expect("load .gpkg");
     assert_eq!(gpkg_data.format, VectorFormatKind::GeoPackage);
     assert_eq!(gpkg_data.feature_count, 1);
     assert_eq!(gpkg_data.polygon_count, 1);
 
-    let shp_data = load_vector_file(&shp_path).expect("load .shp");
+    let missing_err = load_vector_file(&gpkg_path, Some("nonexistent_table"))
+        .err()
+        .expect("explicit missing gpkg layer_name must error");
+    assert!(
+        missing_err.contains("nonexistent_table"),
+        "expected missing layer_name in error, got {missing_err}"
+    );
+
+    let shp_data = load_vector_file(&shp_path, None).expect("load .shp");
     assert_eq!(shp_data.format, VectorFormatKind::Shapefile);
     assert_eq!(shp_data.feature_count, 1);
     assert_eq!(shp_data.mesh.point_count(), 1);

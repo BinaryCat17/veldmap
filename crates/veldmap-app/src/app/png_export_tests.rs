@@ -489,6 +489,96 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
             .as_deref()
             .is_some_and(|p| p.contains("2024-07-01 UTC"))
     );
+
+    // `SingleRaster` provenance must distinguish Remote COGs from Local Rasters.
+    let make_single = |is_remote: bool, lens_label: Option<&str>| LayerSummary {
+        id: LayerId::from_raw_for_test(9),
+        name: "B04.tif".to_owned(),
+        is_remote,
+        remote_url: is_remote.then(|| "https://example.org/b04.tif".to_owned()),
+        visible: true,
+        opacity: 1.0,
+        source_pixel_size_m: Some((10.0, 10.0)),
+        footprint: None,
+        in_flight: 0,
+        pass_active: false,
+        crs_label: "EPSG:32637".to_owned(),
+        datum_warning: None,
+        sample_info: "Float32 · 1 band".to_owned(),
+        detail_limit_level: 0,
+        last_error: None,
+        can_move_up: false,
+        can_move_down: false,
+        kind: LayerSummaryKind::SingleRaster(crate::layers::SingleRasterSummary {
+            path: PathBuf::new(),
+            width: 512,
+            height: 512,
+            reloading: false,
+            can_override_crs: false,
+            has_crs_override: false,
+            active_spec: veldmap_core::tile::TileStreamSpec::new(
+                veldmap_core::tile::BandKey::Display,
+                veldmap_core::tile::PixelFormat::Rgba8UnormSrgb,
+                0,
+                0,
+            ),
+            active_track: crate::layers::TrackKind::Display,
+            nodata_override: veldmap_core::tile::NodataOverride::Source,
+            source_nodata: None,
+            band_options: Vec::new(),
+            scientific: None,
+            categorical: None,
+            relief: None,
+            vertical_geokey_label: None,
+            local_lens: Box::new(crate::layers::LocalLensSummary {
+                active_recipe_id: lens_label.map(|_| "ndvi".to_owned()),
+                active_recipe_label: lens_label.map(str::to_owned),
+                resolved_roles: Vec::new(),
+                role_overrides: Vec::new(),
+                available_recipe_ids: Vec::new(),
+                style: None,
+            }),
+        }),
+    };
+    let (_, remote_prov) = build_default_export_caption_and_provenance(
+        &[make_single(true, None)],
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "",
+        None,
+    );
+    assert!(
+        remote_prov
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Remote COG")),
+        "expected Remote COG provenance, got {remote_prov:?}"
+    );
+    let (_, remote_lens_prov) = build_default_export_caption_and_provenance(
+        &[make_single(true, Some("NDVI"))],
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "",
+        None,
+    );
+    assert!(
+        remote_lens_prov
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Remote COG Multispectral Lens")),
+        "expected Remote COG lens provenance, got {remote_lens_prov:?}"
+    );
+    let (_, local_prov) = build_default_export_caption_and_provenance(
+        &[make_single(false, None)],
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "",
+        None,
+    );
+    assert!(
+        local_prov
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Local Raster")),
+        "expected Local Raster provenance, got {local_prov:?}"
+    );
 }
 
 #[test]
