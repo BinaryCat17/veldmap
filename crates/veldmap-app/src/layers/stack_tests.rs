@@ -540,11 +540,18 @@ fn terrain_drape_z_order_and_four_consumer_semantics() {
     assert_eq!(eff_ids, vec![drape_id, optical_id]);
 
     // Consumer 2: topmost_visible_source_pixel_size_m ignores Multiply drape
-    // and returns the underlying 10 m optical layer's GSD.
+    // and returns the underlying 10 m optical layer's GSD, while falling back
+    // to bare 30 m terrain drape when no optical layer is visible.
     let (px_x, px_y) = stack
         .topmost_visible_source_pixel_size_m()
         .expect("optical GSD");
     assert!((px_x - 10.0).abs() < 1.0 && (px_y - 10.0).abs() < 1.0);
+    assert!(stack.get_mut(optical_id).unwrap().set_visible(false));
+    let (bare_px, _) = stack
+        .topmost_visible_source_pixel_size_m()
+        .expect("bare terrain drape GSD fallback");
+    assert!((bare_px - 30.0).abs() < 1.0);
+    assert!(stack.get_mut(optical_id).unwrap().set_visible(true));
 
     // Consumer 3: topmost_colorbar_info falls through Hillshade Multiply to the
     // underlying optical scientific colorbar.

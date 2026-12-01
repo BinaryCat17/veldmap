@@ -142,6 +142,7 @@ impl LayerStack {
     pub(super) fn topmost_visible_source_pixel_size_m(&self) -> Option<(f64, f64)> {
         self.iter_effective_top_to_bottom()
             .find(|l| l.is_active() && !l.is_multiply_hillshade())
+            .or_else(|| self.iter_effective_top_to_bottom().find(|l| l.is_active()))
             .and_then(OverlayLayer::source_pixel_size_m)
     }
 

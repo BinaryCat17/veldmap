@@ -436,9 +436,9 @@ impl OverlayLayer {
     pub(in crate::layers) fn supports_slope_metric(&self) -> bool {
         match &self.kind {
             LayerKind::DynamicMosaic(m) => m.as_static_grid().is_some(),
-            LayerKind::SingleRaster { asset, .. } => {
-                asset.source().description().data_bands().next().is_some()
-            }
+            LayerKind::SingleRaster {
+                asset, local_lens, ..
+            } => local_lens.is_none() && asset.source().description().data_bands().next().is_some(),
             LayerKind::BandMath(_) => false,
             LayerKind::Timeline(tl) => tl.band_math_style().is_none(),
         }

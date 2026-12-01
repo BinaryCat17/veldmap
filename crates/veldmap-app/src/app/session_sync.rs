@@ -36,7 +36,7 @@ impl VeldmapApp {
                 id: "explore".to_owned(),
                 name: "Explore".to_owned(),
                 description: "General Earth observation workspace".to_owned(),
-                default_sensor_id: "sentinel2_l2a".to_owned(),
+                default_sensor_id: "sentinel-2-l2a".to_owned(),
                 recipe_ids: Vec::new(),
                 default_recipe_id: "true_color".to_owned(),
                 enable_terrain_drape: false,

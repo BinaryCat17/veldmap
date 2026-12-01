@@ -174,6 +174,7 @@ impl OverlayLayer {
                 "only single-raster layers support switching single-band streams".to_owned(),
             );
         };
+        let stream_changed = asset.set_active_stream(spec)?;
         let mut deactivated = Vec::new();
         let lens_cleared = if let Some(mut lens) = local_lens.take() {
             lens.clear_wanted();
@@ -187,7 +188,6 @@ impl OverlayLayer {
         } else {
             false
         };
-        let stream_changed = asset.set_active_stream(spec)?;
         let track_changed = style.on_stream_switched(spec);
         Ok((lens_cleared || stream_changed || track_changed, deactivated))
     }

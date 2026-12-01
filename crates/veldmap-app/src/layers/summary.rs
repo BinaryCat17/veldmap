@@ -653,7 +653,8 @@ impl OverlayLayer {
                     return band_math_colorbar_info(
                         format!("{} · {}", self.name(), lens.style().recipe_label()),
                         lens.style(),
-                        lens.style().resolve_output_units(Some(asset)),
+                        lens.style()
+                            .resolve_output_units(lens.band_assets().first()),
                     );
                 }
                 let spec = asset.meta().spec;

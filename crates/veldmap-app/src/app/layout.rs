@@ -236,6 +236,8 @@ impl VeldmapApp {
                         self.panels.analytics.open = true;
                         self.panels.analytics.mode = crate::analytics::AnalyticsMode::PixelSeries;
                         self.panels.analytics.selected_layer = Some(layer_id);
+                        let layers = self.scene.overlays().layer_list_entries();
+                        self.panels.analytics.reconcile_layers(&layers);
                         let metric = self.panels.analytics.metric;
                         if let Err(err) = self.scene.start_pixel_analytics(layer_id, point, metric)
                         {

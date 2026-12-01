@@ -143,6 +143,16 @@ fn resolve_local_band_roles_and_available_recipes_exclude_chm_and_honor_override
     assert_eq!(overridden_roles.get("rededge1"), Some(&BandKey::Index(2)));
     let overridden_recipes = available_local_recipes(&desc, &overrides);
     assert!(overridden_recipes.iter().any(|r| r.id == "ndre"));
+
+    // SWIR names containing "Infrared" must resolve to swir16/swir22, not nir.
+    assert_eq!(
+        infer_band_role_from_name("Shortwave Infrared 1 (SWIR1)"),
+        Some("swir16")
+    );
+    assert_eq!(
+        infer_band_role_from_name("Shortwave Infrared 2 (SWIR2)"),
+        Some("swir22")
+    );
 }
 
 #[test]
@@ -300,6 +310,10 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
     assert!(mut_res.topology_changed);
 
     let layer = mgr.stack_for_test().get(lid).expect("layer");
+    assert!(
+        !layer.supports_slope_metric(),
+        "active LocalLens (BandMath eval) must not advertise slope metric support"
+    );
     assert_eq!(
         layer
             .single_asset()
@@ -456,6 +470,43 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
         Some("ndvi")
     );
 
+    // Failed set_layer_stream (invalid band index) must leave active LocalLens intact.
+    let bad_spec = stream_spec_for_band(BandKey::Index(99), PixelFormat::R32Float);
+    assert!(mgr.set_layer_stream(lid, bad_spec).is_err());
+    assert_eq!(
+        mgr.stack_for_test()
+            .get(lid)
+            .unwrap()
+            .saved_local_lens()
+            .as_ref()
+            .map(|l| l.recipe_id.as_str()),
+        Some("ndvi"),
+        "failed stream switch must not drop active LocalLens"
+    );
+
+    // Mismatched saved style (NDWI style supplied for NDVI recipe) falls back to NDVI's default style.
+    let mismatched_style = BandMathStyle::from_recipe_id("ndwi", None, false).to_spec();
+    let _ = mgr
+        .set_local_lens(
+            lid,
+            Some(LocalLensSpec {
+                recipe_id: "ndvi".to_owned(),
+                role_overrides: Vec::new(),
+                style: Some(mismatched_style),
+            }),
+        )
+        .expect("re-apply NDVI with mismatched style");
+    assert_eq!(
+        mgr.stack_for_test()
+            .get(lid)
+            .unwrap()
+            .saved_local_lens()
+            .and_then(|l| l.style)
+            .and_then(|s| s.recipe_id)
+            .as_deref(),
+        Some("ndvi")
+    );
+
     // 5. Revert LocalLens back to None -> immediately returns to Display RGBA
     //    with CRS Override and NodataOverride intact!
     let rev = mgr
@@ -464,6 +515,7 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
     assert!(rev.changed);
     let reverted = mgr.stack_for_test().get(lid).expect("reverted layer");
     assert!(reverted.saved_local_lens().is_none());
+    assert!(reverted.supports_slope_metric());
     assert_eq!(reverted.scratch_requirements(), ScratchDemand::NONE);
     assert_eq!(
         reverted.single_asset().unwrap().geo().crs_override(),

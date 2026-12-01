@@ -134,7 +134,13 @@ impl LocalLensState {
 
         let style = if let Some(saved_style) = spec.style.as_ref() {
             let candidate = BandMathStyle::from_spec(saved_style, false);
-            if candidate.required_bands() == band_assets.len() {
+            let recipe_matches = candidate
+                .recipe_id()
+                .is_none_or(|rid| rid.eq_ignore_ascii_case(&recipe.id));
+            if candidate.required_bands() == band_assets.len()
+                && candidate.is_scalar() == recipe.is_scalar()
+                && recipe_matches
+            {
                 candidate
             } else {
                 BandMathStyle::from_recipe(&recipe, None, false)
@@ -303,17 +309,6 @@ fn infer_band_role_from_name(raw_name: &str) -> Option<&'static str> {
     {
         return Some("rededge1");
     }
-    if tokens.iter().any(|t| {
-        matches!(
-            *t,
-            "nir" | "b08" | "b8" | "b8a" | "nearinfrared" | "infrared"
-        )
-    }) || lower.contains("near infrared")
-        || lower.contains("near-infrared")
-        || lower.contains("near_infrared")
-    {
-        return Some("nir");
-    }
     if tokens
         .iter()
         .any(|t| matches!(*t, "swir1" | "swir16" | "b11"))
@@ -329,6 +324,17 @@ fn infer_band_role_from_name(raw_name: &str) -> Option<&'static str> {
         || lower.contains("swir_2")
     {
         return Some("swir22");
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "nir" | "b08" | "b8" | "b8a" | "nearinfrared" | "infrared"
+        )
+    }) || lower.contains("near infrared")
+        || lower.contains("near-infrared")
+        || lower.contains("near_infrared")
+    {
+        return Some("nir");
     }
     if tokens.contains(&"vv") {
         return Some("vv");
