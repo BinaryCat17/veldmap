@@ -3,6 +3,7 @@
 //! `HttpRangeSource` fingerprinting, STAC origin checks, and URL credential
 //! redaction).
 
+use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 
 /// Result of splitting a post-scheme URL slice (`after_scheme`, immediately
@@ -23,7 +24,7 @@ pub(crate) fn has_invalid_url_bytes(s: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HttpScheme {
+pub(crate) enum HttpScheme {
     Http,
     Https,
 }
@@ -31,7 +32,7 @@ enum HttpScheme {
 /// Match an ASCII case-insensitive `https://` or `http://` prefix without ever
 /// slicing across a multi-byte UTF-8 character boundary, returning the matched
 /// scheme and remaining slice.
-fn split_http_scheme(url: &str) -> Option<(HttpScheme, &str)> {
+pub(crate) fn split_http_scheme(url: &str) -> Option<(HttpScheme, &str)> {
     let bytes = url.as_bytes();
     if bytes
         .get(..8)
@@ -125,7 +126,7 @@ pub(crate) fn parse_http_authority(url: &str) -> Option<&str> {
 /// scheme prefix and rejecting ASCII whitespace and control bytes (which
 /// WHATWG URL parsing would otherwise silently normalize, strip, or
 /// percent-encode).
-fn parse_http_url(url: &str) -> Option<reqwest::Url> {
+pub(crate) fn parse_http_url(url: &str) -> Option<reqwest::Url> {
     let trimmed = url.trim();
     if trimmed.is_empty() || has_invalid_url_bytes(trimmed) {
         return None;
@@ -235,157 +236,42 @@ pub fn url_has_presigned_query(url: &str) -> bool {
     })
 }
 
-fn is_secret_query_param_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "key"
-            | "api_key"
-            | "apikey"
-            | "api-key"
-            | "token"
-            | "access_token"
-            | "access-token"
-            | "auth"
-            | "auth_token"
-            | "secret"
-            | "password"
-            | "passwd"
-            | "pwd"
-            | "sig"
-            | "signature"
-            | "sas"
-            | "x-amz-signature"
-            | "x-amz-security-token"
-            | "x-amz-credential"
-            | "x-goog-signature"
-            | "app_code"
-            | "app_id"
-            | "appid"
-            | "client_secret"
-            | "subscription-key"
-            | "subscription_key"
-    ) || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("token")
-        || lower.contains("apikey")
-        || lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("signature")
-}
-
-/// Sanitize an XYZ/TMS URL template for secret-free workspace persistence
-/// (`session.json` / `.veldmap.json`):
-/// - Validates the template via [`crate::validate_custom_url_template`].
-/// - Lowercases the `http://`/`https://` scheme, strips `user:pass@` authority
-///   userinfo, and drops `#fragment`.
-/// - Preserves `{s}`, `{z}`, `{x}`, `{y}`, `{-y}`, `{key}`, and `{api_key}`
-///   placeholders as well as benign query parameters (e.g. `?layers=cadastral&key={key}`),
-///   while stripping query parameters that embed literal credential values
-///   (e.g. `token=abc123`, `key=hardcoded_secret`).
-pub fn sanitize_xyz_url_template_for_persistence(template: &str) -> Option<String> {
-    let valid = crate::basemap::validate_custom_url_template(template).ok()?;
-    let (scheme, after_scheme) = split_http_scheme(valid)?;
-    let scheme_str = match scheme {
-        HttpScheme::Http => "http://",
-        HttpScheme::Https => "https://",
-    };
-    let parts = split_authority_and_userinfo(after_scheme);
-    let (path, query, _frag) = split_url_query_fragment(parts.tail);
-
-    let mut out = String::with_capacity(valid.len());
-    out.push_str(scheme_str);
-    out.push_str(parts.host_port);
-    out.push_str(path);
-
-    if let Some(q) = query {
-        let mut first = true;
-        for pair in q.split('&') {
-            if pair.is_empty() {
-                continue;
-            }
-            let keep = match pair.split_once('=') {
-                Some((k, v)) => {
-                    let v_trim = v.trim();
-                    if v_trim == "{key}" || v_trim == "{api_key}" {
-                        true
-                    } else {
-                        !is_secret_query_param_name(k)
-                    }
-                }
-                None => {
-                    let k = pair.trim();
-                    k == "{key}" || k == "{api_key}" || !is_secret_query_param_name(k)
-                }
-            };
-            if keep {
-                out.push(if first { '?' } else { '&' });
-                first = false;
-                out.push_str(pair);
-            }
+/// RFC 3986 percent-encode `raw` using uppercase hexadecimal escapes (`%XX`),
+/// leaving unreserved ASCII bytes (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`)
+/// unencoded.
+pub(crate) fn percent_encode_upper(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
         }
     }
-    Some(out)
+    out
 }
 
-fn normalized_template_origin_hosts(template: &str) -> Option<(HttpScheme, Vec<String>)> {
-    let trimmed = template.trim();
-    if trimmed.is_empty() || has_invalid_url_bytes(trimmed) {
-        return None;
-    }
-    let (scheme, after_scheme) = split_http_scheme(trimmed)?;
-    let parts = split_authority_and_userinfo(after_scheme);
-    let authority = parts.host_port;
-    if authority.is_empty() {
-        return None;
-    }
-    let scheme_prefix = match scheme {
-        HttpScheme::Http => "http://",
-        HttpScheme::Https => "https://",
-    };
-    let mut hosts = Vec::new();
-    if authority.contains("{s}") {
-        for sub in ["a", "b", "c"] {
-            let expanded = format!("{scheme_prefix}{}/", authority.replace("{s}", sub));
-            let parsed = parse_http_url(&expanded)?;
-            let host = parsed.host_str()?;
-            let entry = match parsed.port() {
-                Some(p) => format!("{host}:{p}"),
-                None => host.to_owned(),
-            };
-            if !hosts.contains(&entry) {
-                hosts.push(entry);
-            }
-        }
+/// Append `/{segment}` to the path portion of `url` if its trimmed path does
+/// not already end with `/{segment}`, preserving any `?query` and `#fragment`.
+pub(crate) fn append_path_segment_if_missing(url: &str, segment: &str) -> String {
+    let seg = segment.trim_matches('/');
+    let (base, query, frag) = split_url_query_fragment(url);
+    let trimmed_base = base.trim_end_matches('/');
+    let suffix = format!("/{seg}");
+    let mut out = if seg.is_empty() || trimmed_base.ends_with(&suffix) {
+        trimmed_base.to_owned()
     } else {
-        let expanded = format!("{scheme_prefix}{authority}/");
-        let parsed = parse_http_url(&expanded)?;
-        let host = parsed.host_str()?;
-        let entry = match parsed.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_owned(),
-        };
-        hosts.push(entry);
-    }
-    Some((scheme, hosts))
-}
-
-/// Return whether every host reachable by XYZ URL template `candidate` shares
-/// the exact `(scheme, host, port)` origin of `profile_template` (handling
-/// `{s}` subdomain expansion, case-insensitive hosts, and default port
-/// normalization).
-///
-/// Used to fence private BYOK API keys from `settings.json` when resolving
-/// persisted or imported `.veldmap.json` Pass-2 XYZ overlay references.
-pub fn same_xyz_template_origin(candidate: &str, profile_template: &str) -> bool {
-    let (Some((scheme_a, hosts_a)), Some((scheme_b, hosts_b))) = (
-        normalized_template_origin_hosts(candidate),
-        normalized_template_origin_hosts(profile_template),
-    ) else {
-        return false;
+        format!("{trimmed_base}{suffix}")
     };
-    scheme_a == scheme_b && !hosts_a.is_empty() && hosts_a.iter().all(|h| hosts_b.contains(h))
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 #[cfg(test)]

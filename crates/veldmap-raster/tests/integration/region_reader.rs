@@ -2,65 +2,21 @@
 //! native `f64` precision on `U32` rasters, `SharedChunkCache` policies,
 //! stripped TIFF budget/cancellation, and `SCL` `GDAL_NODATA = 0` handling.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
-use veldmap_core::io::testing::MemoryByteSource;
-use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{BandKey, PixelFormat, SourceFingerprint};
+use veldmap_core::test_support::TestTempDir;
+use veldmap_core::tile::{BandKey, PixelFormat};
 use veldmap_raster::test_support::{
     TiffIfdHeader, write_ifd_header, write_stripped_u32_geotiff, write_tiled_f32_geotiff,
     write_tiled_scl_u8_geotiff, write_utm37n_geotags,
 };
 use veldmap_raster::{
-    ChunkCachePolicy, DecodeContext, PixelRect, RasterSource, RegionChunkValues, SharedChunkCache,
-    TiffSource, batch_region_chunk_plans,
+    ChunkCachePolicy, PixelRect, RasterSource, RegionChunkValues, batch_region_chunk_plans,
 };
 
-struct TempTestDir(PathBuf);
-
-impl TempTestDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "veldmap_test_region_{tag}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn open_mem_tiff(bytes: Vec<u8>) -> TiffSource {
-    let mut digest = [0u8; 32];
-    let len_bytes = (bytes.len() as u64).to_le_bytes();
-    digest[..8].copy_from_slice(&len_bytes);
-    for (i, b) in bytes.iter().take(24).enumerate() {
-        digest[8 + i] = *b;
-    }
-    let fp = SourceFingerprint::from_digest(digest);
-    let src: Arc<dyn veldmap_core::io::ByteSource> = Arc::new(MemoryByteSource::new(bytes.into()));
-    let cancel = CancelToken::new();
-    TiffSource::open(src, fp, &MemoryBudget::default(), &cancel).expect("open synthetic TIFF")
-}
+use crate::common::{DecodeHarness, open_mem_tiff};
 
 #[test]
 fn tiled_f32_region_reader_applies_scale_offset_nodata_and_cache_policy() {
-    let dir = TempTestDir::new("f32");
+    let dir = TestTempDir::new("region-f32");
     let path = dir.path().join("tiled_f32.tif");
     write_tiled_f32_geotiff(
         &path,
@@ -79,19 +35,15 @@ fn tiled_f32_region_reader_applies_scale_offset_nodata_and_cache_policy() {
         },
     )
     .expect("write tiled f32");
-    let tiff = open_mem_tiff(std::fs::read(&path).expect("read bytes"));
 
-    let budget = MemoryBudget::default();
-    let cache = SharedChunkCache::new(budget.decoded_chunk_cache_bytes);
-    let tracker = DecodeBudgetTracker::new(budget.decode_working_bytes);
-    let cancel = CancelToken::new();
-    let ctx = DecodeContext {
-        chunk_cache: &cache,
-        budget_tracker: &tracker,
-        budget: &budget,
-        cancel: &cancel,
-        nodata_override: veldmap_core::tile::NodataOverride::Source,
-    };
+    let h = DecodeHarness::new();
+    let tiff = open_mem_tiff(
+        std::fs::read(&path).expect("read bytes"),
+        &h.budget,
+        &h.cancel,
+    )
+    .expect("open synthetic TIFF");
+    let ctx = h.ctx();
 
     let plans = tiff
         .plan_region_chunks(
@@ -113,7 +65,7 @@ fn tiled_f32_region_reader_applies_scale_offset_nodata_and_cache_policy() {
         )
         .expect("read chunk 0");
     assert_eq!(
-        cache.stats(),
+        h.chunk_cache.stats(),
         (0, 0, 0),
         "ReadOnly miss must not insert into SharedChunkCache"
     );
@@ -135,7 +87,7 @@ fn tiled_f32_region_reader_applies_scale_offset_nodata_and_cache_policy() {
         )
         .expect("read chunk 0 rw");
     assert_eq!(
-        cache.stats(),
+        h.chunk_cache.stats(),
         (0, 1, 0),
         "ReadWrite must populate SharedChunkCache on miss"
     );
@@ -151,7 +103,7 @@ fn tiled_f32_region_reader_applies_scale_offset_nodata_and_cache_policy() {
         )
         .expect("read chunk 0 warm hit");
     assert_eq!(
-        cache.stats(),
+        h.chunk_cache.stats(),
         (1, 1, 0),
         "ReadOnly must reuse warm SharedChunkCache entries"
     );
@@ -173,25 +125,21 @@ fn tiled_f32_region_reader_applies_scale_offset_nodata_and_cache_policy() {
 
 #[test]
 fn stripped_u32_region_reader_preserves_f64_precision_and_honors_cancel() {
-    let dir = TempTestDir::new("u32");
+    let dir = TestTempDir::new("region-u32");
     let path = dir.path().join("stripped_u32.tif");
     // Value > 2^24 (16_777_217) cannot be represented exactly in f32!
     let exact_big: u32 = 16_777_217;
     write_stripped_u32_geotiff(&path, 16, 16, 4, |x, y| exact_big + x + y * 16)
         .expect("write stripped u32");
-    let tiff = open_mem_tiff(std::fs::read(&path).expect("read bytes"));
 
-    let budget = MemoryBudget::default();
-    let cache = SharedChunkCache::new(budget.decoded_chunk_cache_bytes);
-    let tracker = DecodeBudgetTracker::new(budget.decode_working_bytes);
-    let cancel = CancelToken::new();
-    let ctx = DecodeContext {
-        chunk_cache: &cache,
-        budget_tracker: &tracker,
-        budget: &budget,
-        cancel: &cancel,
-        nodata_override: veldmap_core::tile::NodataOverride::Source,
-    };
+    let h = DecodeHarness::new();
+    let tiff = open_mem_tiff(
+        std::fs::read(&path).expect("read bytes"),
+        &h.budget,
+        &h.cancel,
+    )
+    .expect("open synthetic TIFF");
+    let ctx = h.ctx();
 
     let plans = tiff
         .plan_region_chunks(
@@ -221,7 +169,7 @@ fn stripped_u32_region_reader_preserves_f64_precision_and_honors_cancel() {
     );
 
     // Pre-cancelled token aborts immediately.
-    cancel.cancel();
+    h.cancel.cancel();
     let err = tiff
         .read_region_chunk(
             veldmap_raster::stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
@@ -235,7 +183,7 @@ fn stripped_u32_region_reader_preserves_f64_precision_and_honors_cancel() {
 
 #[test]
 fn scl_region_reader_preserves_class_zero_and_batches_chunks() {
-    let dir = TempTestDir::new("scl");
+    let dir = TestTempDir::new("region-scl");
     let path = dir.path().join("scl.tif");
     write_tiled_scl_u8_geotiff(&path, 32, 32, 16, 20.0, |x, _y| match x % 3 {
         0 => 0, // ESA No Data (also GDAL_NODATA = 0)
@@ -243,19 +191,15 @@ fn scl_region_reader_preserves_class_zero_and_batches_chunks() {
         _ => 9, // Cloud High Probability
     })
     .expect("write scl");
-    let tiff = open_mem_tiff(std::fs::read(&path).expect("read bytes"));
 
-    let budget = MemoryBudget::default();
-    let cache = SharedChunkCache::new(budget.decoded_chunk_cache_bytes);
-    let tracker = DecodeBudgetTracker::new(budget.decode_working_bytes);
-    let cancel = CancelToken::new();
-    let ctx = DecodeContext {
-        chunk_cache: &cache,
-        budget_tracker: &tracker,
-        budget: &budget,
-        cancel: &cancel,
-        nodata_override: veldmap_core::tile::NodataOverride::Source,
-    };
+    let h = DecodeHarness::new();
+    let tiff = open_mem_tiff(
+        std::fs::read(&path).expect("read bytes"),
+        &h.budget,
+        &h.cancel,
+    )
+    .expect("open synthetic TIFF");
+    let ctx = h.ctx();
 
     let plans = tiff
         .plan_region_chunks(
@@ -312,18 +256,9 @@ fn sparse_categorical_chunk_preserves_is_sparse_across_readwrite_and_cached_read
         dir.finish().expect("finish tiff");
     }
 
-    let tiff = open_mem_tiff(raw.into_inner());
-    let budget = MemoryBudget::default();
-    let cache = SharedChunkCache::new(budget.decoded_chunk_cache_bytes);
-    let tracker = DecodeBudgetTracker::new(budget.decode_working_bytes);
-    let cancel = CancelToken::new();
-    let ctx = DecodeContext {
-        chunk_cache: &cache,
-        budget_tracker: &tracker,
-        budget: &budget,
-        cancel: &cancel,
-        nodata_override: veldmap_core::tile::NodataOverride::Source,
-    };
+    let h = DecodeHarness::new();
+    let tiff = open_mem_tiff(raw.into_inner(), &h.budget, &h.cancel).expect("open synthetic TIFF");
+    let ctx = h.ctx();
 
     // Even if a prior ReadWrite read or viewport tile decode runs, sparse tile 0
     // must report `is_sparse: true` and `sample_u16_raw() == None` (never fabricated class 0).

@@ -24,6 +24,7 @@ mod stretch;
 mod tag_ids;
 mod view;
 mod writer;
+mod writer_tags;
 mod ycbcr;
 
 use std::sync::Arc;

@@ -13,6 +13,7 @@ use crate::pipeline::{
     frame_from_description, stream_spec_for_band,
 };
 use crate::tiff::TiffSource;
+use crate::tiff::tag_ids::{SAMPLE_FORMAT_IEEE_FP, TAG_GEO_KEY_DIRECTORY};
 
 use super::*;
 

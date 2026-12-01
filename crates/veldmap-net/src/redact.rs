@@ -1,25 +1,26 @@
 //! Secret percent-encoding and credential / query-string URL redaction helpers
 //! shared across live basemaps, HTTP Range COGs, and STAC API streams.
 
-use std::fmt::Write as _;
+use crate::url::{percent_encode_upper, split_authority_and_userinfo, split_url_query_fragment};
 
-use crate::url::{split_authority_and_userinfo, split_url_query_fragment};
-
-/// Percent-encode a secret string into both uppercase and lowercase hex forms
-/// for URL substitution and redaction matching.
-fn percent_encode_variants(secret: &str) -> (String, String) {
-    let mut upper = String::with_capacity(secret.len());
-    let mut lower = String::with_capacity(secret.len());
-    for &b in secret.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            upper.push(char::from(b));
-            lower.push(char::from(b));
+/// Lowercase only `%XX` hexadecimal escape sequences inside a percent-encoded
+/// string while preserving the case of unreserved literal bytes.
+fn lowercase_percent_escapes(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            out.push(b'%');
+            out.push(bytes[i + 1].to_ascii_lowercase());
+            out.push(bytes[i + 2].to_ascii_lowercase());
+            i += 3;
         } else {
-            let _ = write!(upper, "%{b:02X}");
-            let _ = write!(lower, "%{b:02x}");
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-    (upper, lower)
+    String::from_utf8(out).unwrap_or_else(|_| encoded.to_owned())
 }
 
 /// Pre-encoded API secret variants computed once at configuration construction
@@ -34,7 +35,8 @@ pub(crate) struct EncodedSecret {
 
 impl EncodedSecret {
     pub(crate) fn new(raw: String) -> Self {
-        let (encoded_upper, encoded_lower) = percent_encode_variants(&raw);
+        let encoded_upper = percent_encode_upper(&raw);
+        let encoded_lower = lowercase_percent_escapes(&encoded_upper);
         Self {
             raw,
             encoded_upper,

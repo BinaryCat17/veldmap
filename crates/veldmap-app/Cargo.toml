@@ -23,7 +23,7 @@ dejavu.workspace = true
 eframe.workspace = true
 pollster.workspace = true
 rfd.workspace = true
-serde = { workspace = true, features = ["derive"] }
+serde.workspace = true
 skrifa.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -17,8 +17,8 @@ use crate::http::{
 use crate::limiter::HostLimiters;
 use crate::redact::{EncodedSecret, redact_text_many, sanitize_url_for_display};
 use crate::url::{
-    extract_host, is_https_downgrade, is_valid_http_endpoint, same_http_origin,
-    split_url_query_fragment,
+    append_path_segment_if_missing, extract_host, is_https_downgrade, is_valid_http_endpoint,
+    same_http_origin,
 };
 
 use super::parse::{build_search_payload, parse_search_response, parse_single_item_response};
@@ -130,7 +130,7 @@ fn prepare_search_request(
             endpoint,
         )));
     }
-    let search_base = append_search_path(endpoint);
+    let search_base = append_path_segment_if_missing(endpoint, "search");
     let prepared = prepare_request_auth(&search_base, &catalog.auth)?;
     let body_json = build_search_payload(&catalog.collection, query);
     let body_bytes =
@@ -416,25 +416,6 @@ async fn read_error_detail(
         Some(s) => format!("{reason} ({s})"),
         None => reason,
     })
-}
-
-fn append_search_path(endpoint: &str) -> String {
-    let (base, query, frag) = split_url_query_fragment(endpoint);
-    let trimmed_base = base.trim_end_matches('/');
-    let mut out = if trimmed_base.ends_with("/search") {
-        trimmed_base.to_owned()
-    } else {
-        format!("{trimmed_base}/search")
-    };
-    if let Some(q) = query {
-        out.push('?');
-        out.push_str(q);
-    }
-    if let Some(f) = frag {
-        out.push('#');
-        out.push_str(f);
-    }
-    out
 }
 
 #[cfg(test)]

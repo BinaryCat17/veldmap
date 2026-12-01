@@ -157,7 +157,7 @@ fn runtime_offline_gate_preserves_warm_caches_and_blocks_http_across_subsystems(
         Arc::clone(&decoder) as _,
         wakeup,
     );
-    pipeline.set_active_spec(Some(spec));
+    pipeline.set_active_specs([spec]);
 
     // Flip Online -> Offline BEFORE requesting tiles.
     assert!(net.set_offline(true));
@@ -276,7 +276,7 @@ fn live_tile_pipeline_requeues_inflight_http_across_rapid_offline_online_toggle(
         Arc::clone(&decoder) as _,
         wakeup,
     );
-    pipeline.set_active_spec(Some(spec));
+    pipeline.set_active_specs([spec]);
 
     let wanted = HashSet::from([tile_key]);
     pipeline.reconcile_wanted(&wanted, |_| false);
@@ -455,7 +455,7 @@ fn net_context_received_bytes_accumulates_across_tiles_range_and_stac() {
         Arc::clone(&decoder) as _,
         wakeup,
     );
-    pipeline.set_active_spec(Some(spec));
+    pipeline.set_active_specs([spec]);
     pipeline.reconcile_wanted(&HashSet::from([tile_key]), |_| false);
     assert!(wait_until(Duration::from_secs(2), || {
         decoder.decoded_keys().contains(&tile_key)

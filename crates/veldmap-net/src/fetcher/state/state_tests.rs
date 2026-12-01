@@ -281,7 +281,7 @@ fn plan_dispatch_carries_quad_id_and_defers_cooled_down_hosts() {
     // With disk cache enabled, disk tasks are planned with unpacked QuadTileId
     // and transition atomically to in_flight.
     let mut disk_st = PipelineState::new(true);
-    disk_st.set_active_spec(Some(spec.clone()));
+    disk_st.set_active_specs([spec.clone()]);
     disk_st.reconcile_wanted(&HashSet::from([k0, k1]), &|_| false, now);
     let disk_batch = disk_st.plan_dispatch(1, &shutdown, &shutdown, true, now, |_| Ok(()));
     assert_eq!(disk_batch.disk_tasks.len(), 1);
@@ -292,7 +292,7 @@ fn plan_dispatch_carries_quad_id_and_defers_cooled_down_hosts() {
 
     // Without disk cache, tiles route straight to HTTP and respect host cooldown.
     let mut http_st = PipelineState::new(false);
-    http_st.set_active_spec(Some(spec.clone()));
+    http_st.set_active_specs([spec.clone()]);
     http_st.reconcile_wanted(&HashSet::from([k1]), &|_| false, now);
     // Offline mode suppresses HTTP dispatch while preserving pending HTTP queue.
     let offline_batch = http_st.plan_dispatch(4, &shutdown, &shutdown, true, now, |_| Ok(()));

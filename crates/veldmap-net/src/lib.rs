@@ -50,7 +50,8 @@ mod url;
 
 pub use basemap::{
     CUSTOM_MAX_LEVEL_MAX, CUSTOM_MAX_LEVEL_MIN, CustomBasemapConfig, LiveBasemapSpec,
-    is_valid_gibs_date, validate_custom_url_template,
+    is_valid_gibs_date, same_xyz_template_origin, sanitize_xyz_url_template_for_persistence,
+    validate_custom_url_template,
 };
 pub use catalog::{
     CatalogBoxFuture, CatalogCacheEntry, CatalogCacheError, CatalogCacheStore, CatalogCell,
@@ -82,8 +83,7 @@ pub use stac::{
     StacSearchQuery, StacSearchResult, StacSortBy,
 };
 pub use url::{
-    is_https_downgrade, is_valid_http_endpoint, same_http_origin, same_xyz_template_origin,
-    sanitize_url_for_persistence, sanitize_xyz_url_template_for_persistence,
+    is_https_downgrade, is_valid_http_endpoint, same_http_origin, sanitize_url_for_persistence,
     url_has_presigned_query,
 };
 

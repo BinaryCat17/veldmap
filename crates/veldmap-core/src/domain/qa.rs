@@ -225,20 +225,4 @@ impl QaMaskSchema {
             }
         }
     }
-
-    /// Return whether a given `(bit_index, label, quick_toggle)` toggle list
-    /// can be rendered generically by UI controls.
-    #[must_use]
-    pub fn toggle_entries(&self) -> Vec<(u8, &str, bool)> {
-        match self {
-            Self::ClassIndexMask { classes, .. } => classes
-                .iter()
-                .map(|c| (c.value, c.label.as_str(), c.quick_toggle))
-                .collect(),
-            Self::BitfieldMask { bits, .. } => bits
-                .iter()
-                .map(|b| (b.bit, b.label.as_str(), b.quick_toggle))
-                .collect(),
-        }
-    }
 }

@@ -289,7 +289,7 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
         drop(permit_guard);
         if !ctx.shared.shutdown.is_cancelled() {
             // `requeue_offline_http` is generation- and wanted-checked: stale
-            // cancellations from `reconcile_wanted`/`set_active_spec` return
+            // cancellations from `reconcile_wanted`/`set_active_specs` return
             // `Stale` while Offline-cancelled wanted tiles requeue cleanly even
             // across rapid Online -> Offline -> Online toggles.
             guard.finish(|st, key, generation| st.requeue_offline_http(key, generation));

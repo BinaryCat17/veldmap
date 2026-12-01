@@ -4,15 +4,16 @@
 //! persistent SQLite caching via [`CatalogCacheStore`] using namespaced
 //! `"geocode:v1:<hash>"` keys (`<= 512 B`).
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, HeaderValue, USER_AGENT};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
+use veldmap_core::clock::current_unix_secs;
 use veldmap_core::sync::CancelToken;
 
 use crate::catalog::CatalogCacheStore;
@@ -23,7 +24,10 @@ use crate::http::{
 };
 use crate::limiter::HostLimiters;
 use crate::redact::{redact_text, sanitize_url_for_display};
-use crate::url::{extract_host, is_valid_http_endpoint, split_url_query_fragment};
+use crate::url::{
+    append_path_segment_if_missing, extract_host, is_valid_http_endpoint, percent_encode_upper,
+    split_url_query_fragment,
+};
 
 /// Default Nominatim endpoint URL (configurable via [`GeocodeConfig::base_url`]).
 pub const DEFAULT_NOMINATIM_BASE_URL: &str = "https://nominatim.openstreetmap.org";
@@ -509,14 +513,9 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
 }
 
 fn build_nominatim_search_url(base_url: &str, query: &str, limit: usize) -> String {
-    let (base, existing_query, _frag) = split_url_query_fragment(base_url.trim());
-    let trimmed = base.trim_end_matches('/');
-    let endpoint = if trimmed.ends_with("/search") {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}/search")
-    };
-    let encoded_q = percent_encode_query(query);
+    let with_search = append_path_segment_if_missing(base_url.trim(), "search");
+    let (endpoint, existing_query, _frag) = split_url_query_fragment(&with_search);
+    let encoded_q = percent_encode_upper(query);
     match existing_query.map(|q| q.trim_end_matches('&')) {
         Some(existing) if !existing.is_empty() => {
             format!(
@@ -525,18 +524,6 @@ fn build_nominatim_search_url(base_url: &str, query: &str, limit: usize) -> Stri
         }
         _ => format!("{endpoint}?q={encoded_q}&format=jsonv2&limit={limit}&addressdetails=0"),
     }
-}
-
-fn percent_encode_query(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 16);
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 /// Parse a Nominatim `format=jsonv2` JSON response array into validated
@@ -716,12 +703,6 @@ fn decode_cached_results(bytes: &[u8]) -> Result<Vec<GeocodeResult>, GeocodeErro
         });
     }
     Ok(out)
-}
-
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]

@@ -12,7 +12,10 @@ use veldmap_core::tile::{GlobeScheme, PlanetaryScheme, QuadTileId, SourceId, fnv
 
 use crate::NetError;
 use crate::redact::{EncodedSecret, redact_secret_label, redact_text, sanitize_url_for_display};
-use crate::url::{extract_host, has_invalid_url_bytes, parse_http_authority, strip_http_scheme};
+use crate::url::{
+    HttpScheme, extract_host, has_invalid_url_bytes, parse_http_authority, parse_http_url,
+    split_authority_and_userinfo, split_http_scheme, split_url_query_fragment, strip_http_scheme,
+};
 
 /// Internal validation error returned when checking or resolving a tile key
 /// against a [`LiveBasemapSpec`].
@@ -492,6 +495,159 @@ impl LiveBasemapSpec {
     pub(crate) fn redact_secrets(&self, text: &str) -> String {
         redact_text(text, self.api_key.as_ref())
     }
+}
+
+fn is_secret_query_param_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "key"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "token"
+            | "access_token"
+            | "access-token"
+            | "auth"
+            | "auth_token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "sig"
+            | "signature"
+            | "sas"
+            | "x-amz-signature"
+            | "x-amz-security-token"
+            | "x-amz-credential"
+            | "x-goog-signature"
+            | "app_code"
+            | "app_id"
+            | "appid"
+            | "client_secret"
+            | "subscription-key"
+            | "subscription_key"
+    ) || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("signature")
+}
+
+/// Sanitize an XYZ/TMS URL template for secret-free workspace persistence
+/// (`session.json` / `.veldmap.json`):
+/// - Validates the template via [`validate_custom_url_template`].
+/// - Lowercases the `http://`/`https://` scheme, strips `user:pass@` authority
+///   userinfo, and drops `#fragment`.
+/// - Preserves `{s}`, `{z}`, `{x}`, `{y}`, `{-y}`, `{key}`, and `{api_key}`
+///   placeholders as well as benign query parameters (e.g. `?layers=cadastral&key={key}`),
+///   while stripping query parameters that embed literal credential values
+///   (e.g. `token=abc123`, `key=hardcoded_secret`).
+pub fn sanitize_xyz_url_template_for_persistence(template: &str) -> Option<String> {
+    let valid = validate_custom_url_template(template).ok()?;
+    let (scheme, after_scheme) = split_http_scheme(valid)?;
+    let scheme_str = match scheme {
+        HttpScheme::Http => "http://",
+        HttpScheme::Https => "https://",
+    };
+    let parts = split_authority_and_userinfo(after_scheme);
+    let (path, query, _frag) = split_url_query_fragment(parts.tail);
+
+    let mut out = String::with_capacity(valid.len());
+    out.push_str(scheme_str);
+    out.push_str(parts.host_port);
+    out.push_str(path);
+
+    if let Some(q) = query {
+        let mut first = true;
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let keep = match pair.split_once('=') {
+                Some((k, v)) => {
+                    let v_trim = v.trim();
+                    if v_trim == "{key}" || v_trim == "{api_key}" {
+                        true
+                    } else {
+                        !is_secret_query_param_name(k)
+                    }
+                }
+                None => {
+                    let k = pair.trim();
+                    k == "{key}" || k == "{api_key}" || !is_secret_query_param_name(k)
+                }
+            };
+            if keep {
+                out.push(if first { '?' } else { '&' });
+                first = false;
+                out.push_str(pair);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn normalized_template_origin_hosts(template: &str) -> Option<(HttpScheme, Vec<String>)> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() || has_invalid_url_bytes(trimmed) {
+        return None;
+    }
+    let (scheme, after_scheme) = split_http_scheme(trimmed)?;
+    let parts = split_authority_and_userinfo(after_scheme);
+    let authority = parts.host_port;
+    if authority.is_empty() {
+        return None;
+    }
+    let scheme_prefix = match scheme {
+        HttpScheme::Http => "http://",
+        HttpScheme::Https => "https://",
+    };
+    let mut hosts = Vec::new();
+    if authority.contains("{s}") {
+        for sub in SUBDOMAINS {
+            let expanded = format!("{scheme_prefix}{}/", authority.replace("{s}", sub));
+            let parsed = parse_http_url(&expanded)?;
+            let host = parsed.host_str()?;
+            let entry = match parsed.port() {
+                Some(p) => format!("{host}:{p}"),
+                None => host.to_owned(),
+            };
+            if !hosts.contains(&entry) {
+                hosts.push(entry);
+            }
+        }
+    } else {
+        let expanded = format!("{scheme_prefix}{authority}/");
+        let parsed = parse_http_url(&expanded)?;
+        let host = parsed.host_str()?;
+        let entry = match parsed.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_owned(),
+        };
+        hosts.push(entry);
+    }
+    Some((scheme, hosts))
+}
+
+/// Return whether every host reachable by XYZ URL template `candidate` shares
+/// the exact `(scheme, host, port)` origin of `profile_template` (handling
+/// `{s}` subdomain expansion, case-insensitive hosts, and default port
+/// normalization).
+///
+/// Used to fence private BYOK API keys from `settings.json` when resolving
+/// persisted or imported `.veldmap.json` Pass-2 XYZ overlay references.
+pub fn same_xyz_template_origin(candidate: &str, profile_template: &str) -> bool {
+    let (Some((scheme_a, hosts_a)), Some((scheme_b, hosts_b))) = (
+        normalized_template_origin_hosts(candidate),
+        normalized_template_origin_hosts(profile_template),
+    ) else {
+        return false;
+    };
+    scheme_a == scheme_b && !hosts_a.is_empty() && hosts_a.iter().all(|h| hosts_b.contains(h))
 }
 
 #[cfg(test)]

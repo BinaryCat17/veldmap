@@ -195,7 +195,7 @@ pub fn write_utm37n_geotags<W: Write + Seek, K: TiffKind>(
     write_utm37n_geotags_scaled(dir, 10.0)
 }
 
-pub fn write_utm37n_geotags_scaled<W: Write + Seek, K: TiffKind>(
+fn write_utm37n_geotags_scaled<W: Write + Seek, K: TiffKind>(
     dir: &mut DirectoryEncoder<'_, W, K>,
     pixel_scale_m: f64,
 ) -> io::Result<()> {

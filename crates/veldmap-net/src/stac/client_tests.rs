@@ -4,11 +4,11 @@ use super::*;
 #[test]
 fn append_search_path_and_sas_preserve_query_and_fragment() {
     assert_eq!(
-        append_search_path("https://example.org/stac/v1/?api=1#top"),
+        append_path_segment_if_missing("https://example.org/stac/v1/?api=1#top", "search"),
         "https://example.org/stac/v1/search?api=1#top"
     );
     assert_eq!(
-        append_search_path("https://example.org/stac/v1/search?api=1"),
+        append_path_segment_if_missing("https://example.org/stac/v1/search?api=1", "search"),
         "https://example.org/stac/v1/search?api=1"
     );
 

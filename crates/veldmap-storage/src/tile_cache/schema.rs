@@ -11,10 +11,11 @@ pub(super) use crate::sqlite_util::is_corrupt_sqlite_error;
 
 /// Current SQLite schema version (`PRAGMA user_version`).
 ///
-/// Version 2 vertically partitions `tile_meta` and `tile_blobs`, sets
-/// `page_size = 16384`, adds `(band, format, gutter, decode_rev, encoding)`
-/// columns, and tracks O(1) `tile_count` in `cache_meta`.
-const SCHEMA_VERSION: i32 = 2;
+/// Vertically partitions `tile_meta` and `tile_blobs`, sets `page_size = 16384`,
+/// keys rows by `(source_key, band_kind, band_id, scheme, format, gutter,
+/// decode_rev, level, x, y)` with blob `encoding`, and tracks O(1) `tile_count`
+/// in `cache_meta`.
+const SCHEMA_VERSION: i32 = 1;
 
 /// SQLite page size (`16 KiB`) reducing overflow-chain fragmentation for
 /// 256 KiB–1 MiB tile payloads.
@@ -167,35 +168,42 @@ mod tests {
     }
 
     #[test]
-    fn legacy_v1_database_upgrades_cleanly_to_current_schema() {
-        let dir = TestTempDir::new("schema-v1-upgrade");
+    fn mismatched_user_version_recreates_schema() {
+        let dir = TestTempDir::new("schema-mismatch-recreate");
         let db_path = dir.path().join("tiles.sqlite3");
 
         {
-            let legacy = Connection::open(&db_path).expect("open legacy");
-            legacy
+            let stale = Connection::open(&db_path).expect("open stale db");
+            stale
                 .execute_batch(
                     "PRAGMA journal_mode = WAL;
-                     CREATE TABLE tiles (
-                         source_key TEXT, scheme INTEGER, level INTEGER, x INTEGER, y INTEGER,
-                         payload BLOB, byte_size INTEGER, last_used_ms INTEGER
-                     );
-                     INSERT INTO tiles VALUES ('old', 1, 0, 0, 0, X'DEADBEEF', 4, 1);",
+                     PRAGMA user_version = 99;
+                     CREATE TABLE stale_tiles (id INTEGER PRIMARY KEY, payload BLOB);
+                     INSERT INTO stale_tiles VALUES (1, X'DEADBEEF');",
                 )
-                .expect("seed legacy");
+                .expect("seed mismatched schema");
         }
 
-        let (conn, max_ts) = open_and_init_file_db(&db_path).expect("upgrade legacy db");
+        let (conn, max_ts) = open_and_init_file_db(&db_path).expect("recreate mismatched db");
         assert_eq!(max_ts, 0);
         assert_eq!(read_cache_meta_totals(&conn).expect("totals"), (0, 0));
 
         let page_size: i64 = conn
             .query_row("PRAGMA page_size;", [], |r| r.get(0))
-            .expect("upgraded page_size");
+            .expect("recreated page_size");
         let user_version: i64 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
-            .expect("upgraded user_version");
+            .expect("recreated user_version");
+        let stale_exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stale_tiles'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("check stale table removed");
         assert_eq!(page_size, i64::from(SQLITE_PAGE_SIZE));
         assert_eq!(user_version, i64::from(SCHEMA_VERSION));
+        assert!(stale_exists.is_none());
     }
 }

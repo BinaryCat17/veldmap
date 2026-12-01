@@ -51,7 +51,7 @@ lychee --offline --no-progress docs/ assets/README.md README.md plan.md CONTRIBU
 | `WGPU_POWER_PREF` | Selects adapter power preference: `high` (default), `low`, or `none`. |
 | `VELDMAP_OFFLINE` | Set to `1` / `true` / `yes` / `on` (or pass `--offline` on the CLI) to enforce air-gap Offline Mode (`NetContext` is never initialized; overrides persisted `settings.offline_mode`). |
 | `VELDMAP_REQUIRE_GPU_TEST` | Set to `1` in headless test runs to fail if no `Backends::PRIMARY` adapter is found. |
-| `COPERNICUS_ACCESS_KEY` / `COPERNICUS_ACCESS_SECRET` | *Planned (Slice 4B-1):* optional CDSE S3 credentials (template in [.env.example](../.env.example); not yet read). |
+| `COPERNICUS_ACCESS_KEY` / `COPERNICUS_ACCESS_SECRET` | *Planned (Slice 4B-1):* optional CDSE S3 credentials (not yet read). |
 
 ## Dev Build Ergonomics
 

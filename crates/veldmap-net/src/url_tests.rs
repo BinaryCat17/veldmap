@@ -182,68 +182,32 @@ fn canonical_endpoint_origin_and_query_fragment_helpers_work() {
 }
 
 #[test]
-fn xyz_template_sanitization_preserves_placeholders_and_benign_params_and_strips_secrets() {
-    // Preserves {s}/{z}/{x}/{y}/{key}/{api_key} and benign query params while
-    // stripping user:pass@, #fragment, and literal secret query params.
+fn percent_encode_upper_and_append_path_segment_handle_edge_cases() {
+    assert_eq!(percent_encode_upper("abc-123_4.5~"), "abc-123_4.5~");
     assert_eq!(
-        sanitize_xyz_url_template_for_persistence(
-            "  HTTPS://alice:pw@tiles.example.com/{z}/{x}/{y}.webp?layers=cadastral&key={key}&token=literal_secret&style=light#frag  "
-        )
-        .as_deref(),
-        Some("https://tiles.example.com/{z}/{x}/{y}.webp?layers=cadastral&key={key}&style=light")
+        percent_encode_upper("sec+ret/key 99"),
+        "sec%2Bret%2Fkey%2099"
     );
-    assert_eq!(
-        sanitize_xyz_url_template_for_persistence(
-            "https://{s}.tiles.example.com/{z}/{x}/{-y}.png?api_key={api_key}&access_token=topsecret"
-        )
-        .as_deref(),
-        Some("https://{s}.tiles.example.com/{z}/{x}/{-y}.png?api_key={api_key}")
-    );
-    assert_eq!(
-        sanitize_xyz_url_template_for_persistence(
-            "https://tiles.example.com/{z}/{x}/{y}.png?key=hardcoded_key_123"
-        )
-        .as_deref(),
-        Some("https://tiles.example.com/{z}/{x}/{y}.png")
-    );
-    assert!(sanitize_xyz_url_template_for_persistence("ftp://host/{z}/{x}/{y}.png").is_none());
-    assert!(
-        sanitize_xyz_url_template_for_persistence("https://host/no-placeholders.png").is_none()
-    );
+    assert_eq!(percent_encode_upper("Z\u{00fc}rich"), "Z%C3%BCrich");
 
-    // Origin matching across exact hosts, default ports, and {s} subdomains.
-    assert!(same_xyz_template_origin(
-        "https://tiles.example.com:443/{z}/{x}/{y}.png?key={key}",
-        "HTTPS://TILES.EXAMPLE.COM/{z}/{x}/{y}.webp?key={key}"
-    ));
-    assert!(same_xyz_template_origin(
-        "https://{s}.tiles.example.com/{z}/{x}/{y}.png",
-        "https://{s}.tiles.example.com/{z}/{x}/{y}.webp"
-    ));
-    assert!(same_xyz_template_origin(
-        "https://a.tiles.example.com/{z}/{x}/{y}.png",
-        "https://{s}.tiles.example.com/{z}/{x}/{y}.png"
-    ));
-    assert!(!same_xyz_template_origin(
-        "http://tiles.example.com/{z}/{x}/{y}.png",
-        "https://tiles.example.com/{z}/{x}/{y}.png"
-    ));
-    assert!(!same_xyz_template_origin(
-        "https://evil.example.com/{z}/{x}/{y}.png",
-        "https://tiles.example.com/{z}/{x}/{y}.png"
-    ));
-    // Backslash terminates authority under WHATWG http(s) URL parsing; a
-    // `evil\@trusted` authority-confusion payload must NEVER match `trusted` or
-    // be rewritten into `trusted` during persistence sanitization.
-    assert!(!same_xyz_template_origin(
-        "https://evil.example.com\\@tiles.example.com/{z}/{x}/{y}.png?key={key}",
-        "https://tiles.example.com/{z}/{x}/{y}.png?key={key}"
-    ));
     assert_eq!(
-        sanitize_xyz_url_template_for_persistence(
-            "https://evil.example.com\\@tiles.example.com/{z}/{x}/{y}.png?key={key}"
-        )
-        .as_deref(),
-        Some("https://evil.example.com\\@tiles.example.com/{z}/{x}/{y}.png?key={key}")
+        append_path_segment_if_missing("https://example.com/v1", "search"),
+        "https://example.com/v1/search"
+    );
+    assert_eq!(
+        append_path_segment_if_missing("https://example.com/v1/", "search"),
+        "https://example.com/v1/search"
+    );
+    assert_eq!(
+        append_path_segment_if_missing("https://example.com/v1/search", "search"),
+        "https://example.com/v1/search"
+    );
+    assert_eq!(
+        append_path_segment_if_missing("https://example.com/v1/search/?k=1#frag", "/search/"),
+        "https://example.com/v1/search?k=1#frag"
+    );
+    assert_eq!(
+        append_path_segment_if_missing("https://example.com/v1?k=1#frag", "search"),
+        "https://example.com/v1/search?k=1#frag"
     );
 }

@@ -273,14 +273,6 @@ impl PipelineState {
         Some((cancelled, hosts))
     }
 
-    #[cfg(test)]
-    pub(in crate::fetcher) fn set_active_spec(
-        &mut self,
-        spec: Option<LiveBasemapSpec>,
-    ) -> Option<(Vec<CancelToken>, Vec<String>)> {
-        self.set_active_specs(spec)
-    }
-
     pub(in crate::fetcher) fn reconcile_wanted<F>(
         &mut self,
         wanted: &HashSet<TileKey>,

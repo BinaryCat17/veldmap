@@ -4,10 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::Semaphore;
-use veldmap_core::clock::SECONDS_PER_DAY;
+use veldmap_core::clock::{SECONDS_PER_DAY, current_unix_secs};
 use veldmap_core::sync::CancelToken;
 
 use crate::singleflight::{FlightError, SingleflightTtlCache};
@@ -490,13 +490,6 @@ fn append_unique_ticks(
             out.push(CatalogTickItem::from_stac_item(item));
         }
     }
-}
-
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -162,13 +162,6 @@ impl LiveTilePipeline {
         self.shared.notify.notify_one();
     }
 
-    /// Switch to a single active live basemap specification (or `None` when
-    /// viewing offline / ellipsoid-only), cancelling all in-flight HTTP and
-    /// queued CPU decode jobs from any previous source.
-    pub fn set_active_spec(&self, spec: Option<LiveBasemapSpec>) {
-        self.set_active_specs(spec);
-    }
-
     /// Replace the visible-first fetch queue with `wanted`, immediately
     /// cancelling any in-flight HTTP or decode request no longer wanted
     /// (retaining active-source coarsest roots `key.is_root_of(active_source)`).

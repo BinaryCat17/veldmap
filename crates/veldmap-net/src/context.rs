@@ -342,33 +342,6 @@ impl NetContext {
         });
     }
 
-    /// Execute a Tier-1 catalog month-tick discovery synchronously on a
-    /// non-Tokio worker thread via `Handle::block_on`.
-    pub fn discover_catalog_blocking(
-        &self,
-        provider: &dyn CatalogProvider,
-        cell: CatalogCell,
-        month: YearMonth,
-        cancel: &CancelToken,
-    ) -> Result<Arc<CatalogTickPage>, StacError> {
-        let (linked, _guard) = link_cancel_token(&self.shutdown, cancel);
-        self.handle
-            .block_on(provider.discover_month_ticks(cell, month, &linked))
-    }
-
-    /// Execute a Tier-2 batched item hydration synchronously on a non-Tokio
-    /// worker thread via `Handle::block_on`.
-    pub fn hydrate_catalog_blocking(
-        &self,
-        provider: &dyn CatalogProvider,
-        item_ids: &[String],
-        cancel: &CancelToken,
-    ) -> Result<Vec<StacItem>, StacError> {
-        let (linked, _guard) = link_cancel_token(&self.shutdown, cancel);
-        self.handle
-            .block_on(provider.hydrate_items(item_ids, &linked))
-    }
-
     /// Spawn a single opt-in Enter-only online geocode lookup on this context's
     /// Tokio runtime, delivering the result to `on_done` without retaining
     /// `Arc<NetContext>` inside the spawned task.

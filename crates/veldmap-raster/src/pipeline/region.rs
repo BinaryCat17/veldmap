@@ -73,6 +73,55 @@ impl PixelRect {
         let y1 = self.y1().min(raster_h);
         Self::from_bounds(x0, y0, x1, y1)
     }
+
+    /// Return `true` when pixel `(px, py)` lies inside `[x0, x1) x [y0, y1)`.
+    #[inline]
+    #[must_use]
+    pub const fn contains(&self, px: u32, py: u32) -> bool {
+        px >= self.x0 && px < self.x1() && py >= self.y0 && py < self.y1()
+    }
+
+    /// Return `true` when `self` and `other` share at least one pixel.
+    #[inline]
+    #[must_use]
+    pub const fn intersects(&self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.x0 < other.x1()
+            && other.x0 < self.x1()
+            && self.y0 < other.y1()
+            && other.y0 < self.y1()
+    }
+
+    /// Return the non-empty intersection of `self` and `other`, or `None` if
+    /// they do not overlap.
+    #[inline]
+    #[must_use]
+    pub fn intersect(&self, other: Self) -> Option<Self> {
+        let x0 = self.x0.max(other.x0);
+        let y0 = self.y0.max(other.y0);
+        let x1 = self.x1().min(other.x1());
+        let y1 = self.y1().min(other.y1());
+        (x0 < x1 && y0 < y1).then(|| Self::from_bounds(x0, y0, x1, y1))
+    }
+
+    /// Construct the clamped `3×3` pixel neighborhood centered at `(px, py)`
+    /// inside a raster of dimensions `(raster_w, raster_h)`.
+    ///
+    /// Returns an empty rectangle if `raster_w == 0`, `raster_h == 0`, or
+    /// `(px, py)` lies outside `[0, raster_w) x [0, raster_h)`.
+    #[inline]
+    #[must_use]
+    pub fn neighborhood_3x3(px: u32, py: u32, raster_w: u32, raster_h: u32) -> Self {
+        if raster_w == 0 || raster_h == 0 || px >= raster_w || py >= raster_h {
+            return Self::new(0, 0, 0, 0);
+        }
+        let x0 = px.saturating_sub(1);
+        let y0 = py.saturating_sub(1);
+        let x1 = px.saturating_add(1).min(raster_w - 1).saturating_add(1);
+        let y1 = py.saturating_add(1).min(raster_h - 1).saturating_add(1);
+        Self::from_bounds(x0, y0, x1, y1)
+    }
 }
 
 /// Controls how [`super::RasterSource::read_region_chunk`] interacts with
@@ -342,5 +391,45 @@ mod tests {
                 len: 160 * 1024,
             }])
         );
+    }
+
+    #[test]
+    fn pixel_rect_geometry_helpers_handle_overlap_empty_and_neighborhood() {
+        let a = PixelRect::new(10, 20, 30, 40);
+        let b = PixelRect::new(25, 30, 20, 50);
+        let disjoint = PixelRect::new(40, 20, 10, 10);
+        let empty = PixelRect::new(15, 25, 0, 10);
+
+        assert!(a.contains(10, 20));
+        assert!(a.contains(39, 59));
+        assert!(!a.contains(40, 20));
+        assert!(!a.contains(10, 60));
+        assert!(!empty.contains(15, 25));
+
+        assert!(a.intersects(b));
+        assert_eq!(a.intersect(b), Some(PixelRect::new(25, 30, 15, 30)));
+        assert!(!a.intersects(disjoint));
+        assert_eq!(a.intersect(disjoint), None);
+        assert!(!a.intersects(empty));
+        assert_eq!(a.intersect(empty), None);
+
+        assert_eq!(
+            PixelRect::neighborhood_3x3(0, 0, 10, 10),
+            PixelRect::new(0, 0, 2, 2)
+        );
+        assert_eq!(
+            PixelRect::neighborhood_3x3(5, 5, 10, 10),
+            PixelRect::new(4, 4, 3, 3)
+        );
+        assert_eq!(
+            PixelRect::neighborhood_3x3(9, 9, 10, 10),
+            PixelRect::new(8, 8, 2, 2)
+        );
+        assert_eq!(
+            PixelRect::neighborhood_3x3(0, 0, 1, 1),
+            PixelRect::new(0, 0, 1, 1)
+        );
+        assert!(PixelRect::neighborhood_3x3(10, 5, 10, 10).is_empty());
+        assert!(PixelRect::neighborhood_3x3(0, 0, 0, 10).is_empty());
     }
 }

@@ -294,7 +294,7 @@ pub fn serve_byte_range(
 
 /// Read full HTTP/1.1 request headers and any `Content-Length` body from `stream`,
 /// returning `None` on EOF, I/O error, or `stop` cancellation.
-pub async fn read_http_request(
+async fn read_http_request(
     stream: &mut TcpStream,
     local_addr: SocketAddr,
     stop: &CancelToken,

@@ -106,14 +106,6 @@ impl FeatureTable {
         })
     }
 
-    /// Update the logical layer/table name (e.g., after `"Save As…"`).
-    pub fn set_layer_name(&mut self, name: Option<String>) {
-        self.layer_name = name.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        });
-    }
-
     /// Rebuild the 3D unit-sphere `rstar` spatial index from all current
     /// non-null geometries.
     pub fn rebuild_spatial_index(&mut self) {

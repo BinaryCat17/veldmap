@@ -294,7 +294,7 @@ impl TestPipelineHarness {
             decoder,
             wakeup,
         );
-        pipeline.set_active_spec(Some(spec.clone()));
+        pipeline.set_active_specs([spec.clone()]);
 
         Self {
             pipeline: Some(pipeline),

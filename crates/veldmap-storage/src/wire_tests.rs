@@ -1,8 +1,5 @@
 use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
-use veldmap_core::domain::{
-    DomainPack, ProductRecipe, QaMaskSchema, SensorProfile, builtin_domain_packs,
-    builtin_product_recipes, builtin_sensor_profiles,
-};
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::tile::NodataOverride;
 
@@ -11,10 +8,10 @@ use super::*;
 #[test]
 fn band_expr_and_qa_schema_wire_roundtrip() {
     let expr = BandExpr::evi();
-    let wire = BandExprWire::from(&expr);
+    let wire = BandExprWire::from_expr(&expr);
     let json = serde_json::to_string(&wire).unwrap();
     let back: BandExprWire = serde_json::from_str(&json).unwrap();
-    let parsed = BandExpr::try_from(&back).unwrap();
+    let parsed = back.to_expr().unwrap();
     let c1 = expr.compile().unwrap();
     let c2 = parsed.compile().unwrap();
     assert!((c1.eval_f64(&[0.5, 0.1, 0.05]) - c2.eval_f64(&[0.5, 0.1, 0.05])).abs() < 1e-12);
@@ -34,31 +31,6 @@ fn band_expr_and_qa_schema_wire_roundtrip() {
         let j = serde_json::to_string(&w).unwrap();
         let b: DiffSignWire = serde_json::from_str(&j).unwrap();
         assert_eq!(DiffSign::from(b), sign);
-    }
-}
-
-#[test]
-fn sensor_profile_recipe_and_domain_pack_wire_roundtrip() {
-    for sensor in builtin_sensor_profiles() {
-        let w = SensorProfileWire::from(&sensor);
-        let j = serde_json::to_string(&w).unwrap();
-        let b: SensorProfileWire = serde_json::from_str(&j).unwrap();
-        assert_eq!(SensorProfile::from(&b), sensor);
-    }
-    for recipe in builtin_product_recipes() {
-        let w = ProductRecipeWire::from(&recipe);
-        let j = serde_json::to_string(&w).unwrap();
-        let b: ProductRecipeWire = serde_json::from_str(&j).unwrap();
-        let back = ProductRecipe::try_from(&b).unwrap();
-        assert_eq!(back.id, recipe.id);
-        assert_eq!(back.diff_sign(), recipe.diff_sign());
-        assert_eq!(back.required_roles, recipe.required_roles);
-    }
-    for pack in builtin_domain_packs() {
-        let w = DomainPackWire::from(&pack);
-        let j = serde_json::to_string(&w).unwrap();
-        let b: DomainPackWire = serde_json::from_str(&j).unwrap();
-        assert_eq!(DomainPack::from(&b), pack);
     }
 }
 

@@ -6,6 +6,17 @@
 //! UI/network/C-free `veldmap-core` leaf crate.
 
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Return the current UTC wall-clock time in seconds since Unix epoch
+/// (`1970-01-01T00:00:00Z`), saturating at `0` before the epoch and `i64::MAX`
+/// on overflow.
+#[must_use]
+pub fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
 
 /// Seconds in one UTC calendar day (`24 * 60 * 60`).
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -223,21 +234,6 @@ impl UtcDate {
         };
         let (year, month, day) = civil_from_days(clamped);
         Self { year, month, day }
-    }
-
-    /// Clamp `self` into the inclusive `[min, max]` range.
-    #[must_use]
-    pub const fn clamp_range(self, min: Self, max: Self) -> Self {
-        let d = self.days_since_epoch();
-        let lo = min.days_since_epoch();
-        let hi = max.days_since_epoch();
-        if d < lo {
-            min
-        } else if d > hi {
-            max
-        } else {
-            self
-        }
     }
 }
 

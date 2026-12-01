@@ -38,4 +38,6 @@ pub mod expr;
 pub mod geo;
 pub mod io;
 pub mod sync;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod tile;
