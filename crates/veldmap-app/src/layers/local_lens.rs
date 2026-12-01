@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use veldmap_core::domain::{ProductRecipe, builtin_product_recipes_ref, find_product_recipe};
 use veldmap_core::geo::Frame;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, SourceId, TileStreamSpec};
@@ -20,6 +21,7 @@ use super::CrsOverride;
 use super::asset::RasterAsset;
 use super::band_math::{BandMathStyle, BandMathStyleSpec, BandMathSummary};
 use super::manager::BandMathEdit;
+use super::persist::BandKeyWire;
 use super::summary::build_band_math_summary;
 
 /// Canonical band-role mapping override (`role -> band_key`) persisted alongside
@@ -32,12 +34,47 @@ pub(crate) struct LocalBandRoleOverride {
     pub(crate) band_name: Option<String>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct LocalBandRoleOverrideWire {
+    role: String,
+    #[serde(flatten)]
+    band: BandKeyWire,
+}
+
+impl Serialize for LocalBandRoleOverride {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        LocalBandRoleOverrideWire {
+            role: self.role.clone(),
+            band: BandKeyWire::from_band(self.band, self.band_name.as_deref()),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LocalBandRoleOverride {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut wire = LocalBandRoleOverrideWire::deserialize(deserializer)?;
+        wire.band.sanitize();
+        let band = wire.band.to_band_key();
+        Ok(Self {
+            role: wire.role,
+            band,
+            band_name: wire.band.band_name,
+        })
+    }
+}
+
 /// Serializable/open-time specification of a reversible local multispectral
 /// Lens attached to a [`super::layer::LayerKind::SingleRaster`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct LocalLensSpec {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) recipe_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) role_overrides: Vec<LocalBandRoleOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) style: Option<BandMathStyleSpec>,
 }
 
@@ -49,6 +86,36 @@ impl LocalLensSpec {
             role_overrides: Vec::new(),
             style: None,
         }
+    }
+
+    /// Normalize recipe ID, role overrides, and optional style. Returns `false`
+    /// when both `recipe_id` and `role_overrides` are empty so the lens can be
+    /// dropped cleanly during workspace sanitization.
+    pub(crate) fn sanitize(&mut self) -> bool {
+        self.recipe_id = self.recipe_id.trim().to_owned();
+        self.role_overrides.retain_mut(|ov| {
+            ov.role = ov.role.trim().to_ascii_lowercase();
+            ov.band_name = ov
+                .band_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(name) = ov.band_name.as_deref() {
+                ov.band = BandKey::named(name);
+            } else if matches!(ov.band, BandKey::Named(_)) {
+                ov.band = BandKey::Index(0);
+            }
+            !ov.role.is_empty()
+        });
+        if self.recipe_id.is_empty() {
+            self.style = None;
+            return !self.role_overrides.is_empty();
+        }
+        if let Some(style) = &mut self.style {
+            style.sanitize();
+        }
+        true
     }
 }
 

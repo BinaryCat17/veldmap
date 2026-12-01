@@ -11,11 +11,13 @@ use std::collections::{HashSet, VecDeque};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{SourceId, StreamKey};
 
+use crate::clamp_opacity;
 use crate::render::ScratchDemand;
 use crate::terrain::ReliefBlendMode;
 
 use super::asset::{LayerStream, RasterAsset};
 use super::manager::ReliefEdit;
+use super::persist::SavedDemMosaicEntry;
 use super::scene_content::SceneContent;
 use super::slot_cache::AsyncSlotCache;
 use super::style::ReliefStyle;
@@ -29,8 +31,7 @@ pub(in crate::layers) use types::{
     CompletedGeocellOpen, DemMosaicGeocellComplete, PendingGeocellLoad,
 };
 pub(crate) use types::{
-    DemMosaicOpenRequest, DemMosaicPersistEntry, DemMosaicPreset, DemMosaicSummary,
-    sanitize_dem_mosaic_base_url,
+    DemMosaicOpenRequest, DemMosaicPreset, DemMosaicSummary, sanitize_dem_mosaic_base_url,
 };
 
 /// Maximum concurrently open `1°×1°` remote DEM geocells per mosaic layer.
@@ -510,18 +511,21 @@ impl DemMosaicLayerData {
         }
     }
 
-    pub(in crate::layers) fn to_persist_entry(
+    pub(in crate::layers) fn to_saved_entry(
         &self,
         title: String,
         visible: bool,
         opacity: f32,
-    ) -> DemMosaicPersistEntry {
-        DemMosaicPersistEntry {
+    ) -> SavedDemMosaicEntry {
+        SavedDemMosaicEntry {
             title,
-            preset: self.preset,
-            custom_base_url: self.custom_base_url.clone(),
+            preset: Some(self.preset),
+            custom_base_url: sanitize_dem_mosaic_base_url(
+                self.custom_base_url.as_deref(),
+                self.preset,
+            ),
             visible,
-            opacity,
+            opacity: clamp_opacity(opacity),
             relief: self.style.to_spec(),
             terrain_drape: self.terrain_drape,
         }

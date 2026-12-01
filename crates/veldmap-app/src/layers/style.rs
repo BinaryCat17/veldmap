@@ -1,10 +1,6 @@
 //! Per-layer analytical rendering style (`ScientificStyle`, `CategoricalStyle`,
-//! `ReliefStyle`, `StretchPreset`, `LayerStyleSpec`) and band/track option
-//! descriptors.
-//!
-//! Kept strictly free of `serde` and `session.json` wire-format concerns;
-//! persistence proxies live in `crate::storage::wire` and
-//! `crate::storage::layers`.
+//! `ReliefStyle`, `StretchPreset`, `LayerStyleSpec`, `ReliefStyleSpec`) and
+//! band/track option descriptors.
 
 use std::sync::Arc;
 
@@ -15,6 +11,7 @@ use veldmap_raster::{
     BandInfo, BandStats, DISPLAY_STREAM_SPEC, RasterDescription, RasterSource, SampleType,
     relief_stream_spec_for_band, stream_spec_for_band,
 };
+use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::render::ReliefTrackParams;
@@ -554,17 +551,30 @@ impl ReliefStyle {
     }
 }
 
-/// Pure domain snapshot of terrain relief parameters for persistence/reload.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Canonical domain snapshot of terrain relief parameters for persistence/reload.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct ReliefStyleSpec {
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) mode: Option<ReliefMode>,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) blend_mode: Option<ReliefBlendMode>,
     pub(crate) sun_azimuth_deg: Option<f32>,
     pub(crate) sun_altitude_deg: Option<f32>,
     pub(crate) z_factor: Option<f32>,
     pub(crate) slope_max_deg: Option<f32>,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) colormap: Option<ColormapId>,
     pub(crate) invert_colormap: bool,
+}
+
+impl ReliefStyleSpec {
+    pub(crate) fn sanitize(&mut self) {
+        self.sun_azimuth_deg = self.sun_azimuth_deg.map(clamp_sun_azimuth_deg);
+        self.sun_altitude_deg = self.sun_altitude_deg.map(clamp_sun_altitude_deg);
+        self.z_factor = self.z_factor.map(clamp_z_factor);
+        self.slope_max_deg = self.slope_max_deg.map(clamp_slope_max_deg);
+    }
 }
 
 /// Cohesive per-layer analytical style state: selectable band options, active
@@ -858,31 +868,95 @@ pub(super) fn format_band_label(info: &BandInfo) -> String {
     }
 }
 
-/// Pure domain snapshot of a layer's analytical rendering style used for
+mod serde_nodata_override {
+    use serde::{Deserializer, Serialize, Serializer};
+    use veldmap_core::tile::NodataOverride;
+    use veldmap_storage::wire::{NodataOverrideWire, deserialize_lossy_opt};
+
+    pub(super) fn is_source_default(value: &NodataOverride) -> bool {
+        value.is_source_default()
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &NodataOverride,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        NodataOverrideWire::from_domain(*value).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<NodataOverride, D::Error> {
+        Ok(
+            deserialize_lossy_opt::<D, NodataOverrideWire>(deserializer)?
+                .map_or(NodataOverride::Source, NodataOverrideWire::to_domain),
+        )
+    }
+}
+
+/// Canonical domain snapshot of a layer's analytical rendering style used for
 /// session restore/persistence and in-memory reload preservation.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct LayerStyleSpec {
     /// Selected band index (`None` = Display composite or named variable).
     pub(crate) band_index: Option<u16>,
     /// Selected named variable (`BandKey::Named`) persisted as its raw variable
     /// name (never the FNV-1a hash) so session JSON stays human-readable and
     /// hash-independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) band_name: Option<String>,
     /// Selected track (`Display`, `Scientific`, `Categorical`, or `Relief`).
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) track: Option<TrackKind>,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) stretch_preset: Option<StretchPreset>,
     pub(crate) stretch_min: Option<f64>,
     pub(crate) stretch_max: Option<f64>,
+    #[serde(default)]
     pub(crate) custom_stretch_range: bool,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) colormap: Option<ColormapId>,
     pub(crate) invert_colormap: bool,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
     pub(crate) categorical_palette: Option<CategoricalPaletteId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) relief: Option<ReliefStyleSpec>,
     /// Decode-time user NoData / black-collar override.
+    #[serde(
+        default,
+        skip_serializing_if = "serde_nodata_override::is_source_default",
+        with = "serde_nodata_override"
+    )]
     pub(crate) nodata_override: NodataOverride,
 }
 
 impl LayerStyleSpec {
+    /// Preset categorical style for ESA Sentinel-2 L2A Scene Classification
+    /// Layer (`SCL`) assets (`Band 0`, `Categorical` track, `Sentinel2Scl`
+    /// palette).
+    pub(crate) fn sentinel2_scl() -> Self {
+        Self {
+            band_index: Some(0),
+            track: Some(TrackKind::Categorical),
+            categorical_palette: Some(CategoricalPaletteId::Sentinel2Scl),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn sanitize(&mut self) {
+        self.band_name = self
+            .band_name
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.stretch_min = self.stretch_min.filter(|v| v.is_finite());
+        self.stretch_max = self.stretch_max.filter(|v| v.is_finite());
+        if let Some(relief) = &mut self.relief {
+            relief.sanitize();
+        }
+        self.nodata_override = self.nodata_override.sanitized();
+    }
     fn resolve_band(&self) -> BandKey {
         if let Some(name) = self
             .band_name

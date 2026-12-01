@@ -17,8 +17,9 @@ use veldmap_raster::{ExternalBandMeta, PyramidMeta, RasterSource};
 
 use crate::gpu_tiles::tile_stream_bytes;
 
+use super::CrsOverride;
+use super::persist::{BandKeyWire, SavedBandAssetSource, SavedRemoteAssetRef};
 use super::prefetch::RemotePrefetcher;
-use super::{BandAssetPersistEntry, CrsOverride, RemoteAssetPersistInfo};
 
 /// Authentication policy for opening a remote Cloud-Optimized GeoTIFF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,7 +210,6 @@ pub(super) struct RemoteAssetMeta {
     pub(super) display_url: String,
     pub(super) auth_mode: StacCogAuthMode,
     pub(super) external_bands: Vec<ExternalBandMeta>,
-    pub(super) is_scl: bool,
     pub(super) stac_item_href: Option<String>,
     pub(super) asset_key: Option<String>,
     /// In-memory-only STAC item refresh policy retained for mid-scan `401`/`403`
@@ -218,10 +218,10 @@ pub(super) struct RemoteAssetMeta {
 }
 
 impl RemoteAssetMeta {
-    pub(super) fn to_persist_info(&self) -> RemoteAssetPersistInfo {
-        RemoteAssetPersistInfo {
-            canonical_url: self.canonical_url.clone(),
-            auth_mode: self.auth_mode,
+    pub(super) fn to_saved_ref(&self) -> SavedRemoteAssetRef {
+        SavedRemoteAssetRef {
+            url: self.canonical_url.clone(),
+            auth_mode: Some(self.auth_mode),
             external_bands: self.external_bands.clone(),
             stac_item_href: self.stac_item_href.clone(),
             asset_key: self.asset_key.clone(),
@@ -376,8 +376,9 @@ impl RasterAsset {
         }
     }
 
-    /// Snapshot this constituent band asset for workspace persistence.
-    pub(super) fn persist_band_asset(&self) -> BandAssetPersistEntry {
+    /// Snapshot this constituent band asset directly into a canonical
+    /// [`SavedBandAssetSource`] for workspace persistence.
+    pub(super) fn to_saved_band_asset(&self) -> SavedBandAssetSource {
         let band = self.stream.meta().spec.band;
         let band_name = matches!(band, veldmap_core::tile::BandKey::Named(_))
             .then(|| {
@@ -387,19 +388,18 @@ impl RasterAsset {
                     .and_then(|info| info.name.clone())
             })
             .flatten();
+        let band_wire = BandKeyWire::from_band(band, band_name.as_deref());
         match &self.origin {
-            LayerOrigin::Local { path } => BandAssetPersistEntry::Local {
+            LayerOrigin::Local { path } => SavedBandAssetSource::Local {
                 label: self.label.clone(),
                 path: path.clone(),
                 crs_override: self.geo.crs_override().cloned(),
-                band,
-                band_name,
+                band: band_wire,
             },
-            LayerOrigin::Remote { meta, .. } => BandAssetPersistEntry::Remote {
+            LayerOrigin::Remote { meta, .. } => SavedBandAssetSource::Remote {
                 label: self.label.clone(),
-                remote: meta.to_persist_info(),
-                band,
-                band_name,
+                remote: meta.to_saved_ref(),
+                band: band_wire,
             },
         }
     }

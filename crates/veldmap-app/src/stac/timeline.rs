@@ -8,8 +8,8 @@ use veldmap_core::domain::builtin_product_recipes_ref;
 use veldmap_net::StacItem;
 
 use crate::layers::{
-    RemoteCogSourceSpec, StacCogAuthMode, TimelineEpochSourceSpec, TimelineEpochSpec,
-    TimelineOpenRequest,
+    LayerStyleSpec, RemoteCogSourceSpec, StacCogAuthMode, TimelineEpochSourceSpec,
+    TimelineEpochSpec, TimelineOpenRequest,
 };
 use crate::storage::settings::StacSettings;
 
@@ -182,6 +182,7 @@ pub(super) fn build_stac_timeline_request(
     let filtered = filter_group_items(items, views, group_key);
     let mut epochs = Vec::new();
     let mut qa_schema = None;
+    let mut all_visual_scl = matches!(mode, StacTimelineMode::VisualCog);
     for (item, view) in filtered {
         let date_label = short_date_for_item(item);
         let sort_key = sort_key_for_item(item);
@@ -190,6 +191,7 @@ pub(super) fn build_stac_timeline_request(
                 let Some(asset) = &view.preferred_cog else {
                     continue;
                 };
+                all_visual_scl &= asset.is_scl;
                 let (url, extra_headers) = resolve_auth(asset.href.as_str(), auth_mode);
                 let refresh_policy = build_stac_item_refresh_policy(
                     view.self_href.as_deref(),
@@ -207,7 +209,6 @@ pub(super) fn build_stac_timeline_request(
                         asset_key: Some(asset.key.clone()),
                         refresh_policy,
                     },
-                    is_scl: asset.is_scl,
                 }
             }
             StacTimelineMode::Recipe { recipe_id, .. } => {
@@ -253,6 +254,9 @@ pub(super) fn build_stac_timeline_request(
     let mut req = TimelineOpenRequest::new_default(title, epochs);
     req.recipe_id = recipe_id;
     req.qa_schema = qa_schema;
+    if all_visual_scl {
+        req.single_style = Some(LayerStyleSpec::sentinel2_scl());
+    }
     Ok(req)
 }
 

@@ -209,7 +209,6 @@ impl RemoteOpenTracker {
         runtime: &Arc<OverlayRuntime>,
         epoch: u64,
         remote: RemoteCogSourceSpec,
-        is_scl: bool,
         cancel: CancelToken,
         on_done: F,
     ) -> Result<(), String>
@@ -235,7 +234,6 @@ impl RemoteOpenTracker {
                 url,
                 auth_mode,
                 external_bands: external_bands.clone(),
-                is_scl,
                 stac_item_href,
                 asset_key,
                 refresh_policy,
@@ -274,7 +272,6 @@ impl RemoteOpenTracker {
         let RemoteCogRequest {
             remote,
             title,
-            is_scl,
             visible,
             opacity,
             style,
@@ -293,30 +290,23 @@ impl RemoteOpenTracker {
         let wakeup = Arc::clone(&runtime.wakeup);
         let cancel = workspace_cancel.child_token();
 
-        self.spawn_remote_single(
-            runtime,
-            epoch,
-            remote,
-            is_scl,
-            cancel,
-            move |meta, outcome| {
-                let title = if title.trim().is_empty() {
-                    meta.canonical_url.clone()
-                } else {
-                    title.trim().to_owned()
-                };
-                let _ = tx.send(RemoteOpenResult::Single(RemoteSingleOpenPayload {
-                    epoch,
-                    title,
-                    meta,
-                    options,
-                    fly_to,
-                    restore_id,
-                    outcome: outcome.map_err(OpenSlotError::into_message),
-                }));
-                (wakeup)();
-            },
-        )
+        self.spawn_remote_single(runtime, epoch, remote, cancel, move |meta, outcome| {
+            let title = if title.trim().is_empty() {
+                meta.canonical_url.clone()
+            } else {
+                title.trim().to_owned()
+            };
+            let _ = tx.send(RemoteOpenResult::Single(RemoteSingleOpenPayload {
+                epoch,
+                title,
+                meta,
+                options,
+                fly_to,
+                restore_id,
+                outcome: outcome.map_err(OpenSlotError::into_message),
+            }));
+            (wakeup)();
+        })
     }
 
     fn spawn_validated_band_asset(

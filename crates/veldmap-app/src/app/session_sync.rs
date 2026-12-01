@@ -515,12 +515,8 @@ impl VeldmapApp {
         Vec<SavedVectorEntry>,
         Option<SavedSwipeState>,
     ) {
-        let live_entries: Vec<(LayerId, SavedLayerEntry)> = self
-            .scene
-            .overlays()
-            .saved_entries_iter()
-            .map(|(id, entry)| (id, SavedLayerEntry::from_persist(entry)))
-            .collect();
+        let live_entries: Vec<(LayerId, SavedLayerEntry)> =
+            self.scene.overlays().saved_entries_iter().collect();
         let live_swipe = self
             .swipe
             .is_active()

@@ -8,7 +8,8 @@ use veldmap_net::{
     sanitize_url_for_display,
 };
 
-use super::super::wire::deserialize_lossy_str_default;
+use veldmap_storage::wire::deserialize_lossy_str_default;
+
 use super::{ProfileCollection, SettingsProfile};
 
 /// Authentication mechanism for custom STAC API catalogs and their COG assets.

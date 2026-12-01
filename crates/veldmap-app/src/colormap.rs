@@ -109,6 +109,17 @@ impl CategoricalPaletteId {
             Self::DistinctClasses => "Distinct Classes",
         }
     }
+
+    /// Return the human-readable class label for `class_id` under this palette,
+    /// if the palette defines named semantic classes.
+    pub(crate) fn class_name(self, class_id: u32) -> Option<&'static str> {
+        match self {
+            Self::Sentinel2Scl => u16::try_from(class_id)
+                .ok()
+                .and_then(sentinel2_scl_class_name),
+            Self::SourceColorMap | Self::DistinctClasses => None,
+        }
+    }
 }
 
 /// Convert an sRGB channel to exact linear light (IEC 61966-2-1), clamping

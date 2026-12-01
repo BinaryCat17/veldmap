@@ -158,7 +158,6 @@ impl RemoteOpenTracker {
                     runtime,
                     workspace_epoch,
                     remote,
-                    false,
                     cancel,
                     move |meta, res| {
                         send_scene(res.map(|(prefetcher, source, frame)| {

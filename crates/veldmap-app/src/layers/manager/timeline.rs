@@ -239,7 +239,6 @@ impl OverlayManager {
                         frame,
                         crs_override,
                         style: saved_single_style,
-                        is_scl: false,
                         relaid: 0,
                     });
                 TimelineEpochComplete::Ready(Box::new(ReadyTimelineEpoch {
@@ -254,7 +253,6 @@ impl OverlayManager {
                 source,
                 frame,
             }) => {
-                let is_scl = meta.is_scl;
                 let (content, style) =
                     self.build_single_timeline_epoch_content(SingleRasterPartsInput {
                         name: epoch_label,
@@ -263,7 +261,6 @@ impl OverlayManager {
                         frame,
                         crs_override: None,
                         style: saved_single_style,
-                        is_scl,
                         relaid: 0,
                     });
                 TimelineEpochComplete::Ready(Box::new(ReadyTimelineEpoch {

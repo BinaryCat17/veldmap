@@ -365,7 +365,6 @@ fn two_sweep_round_robin_isolates_remote_saturation_from_local_assets() {
                 display_url: url,
                 auth_mode: StacCogAuthMode::None,
                 external_bands: Vec::new(),
-                is_scl: false,
                 stac_item_href: None,
                 asset_key: None,
                 refresh_policy: None,

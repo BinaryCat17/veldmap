@@ -83,7 +83,6 @@ impl RemoteOpenTracker {
             runtime,
             workspace_epoch,
             remote,
-            false,
             cancel,
             move |meta, res| {
                 let outcome = match res {

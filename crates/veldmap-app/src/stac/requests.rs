@@ -5,8 +5,8 @@ use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::tile::BandKey;
 
 use crate::layers::{
-    BandMathAssetOpenSpec, RemoteBandMathRequest, RemoteCogRequest, RemoteCogSourceSpec,
-    StacCogAuthMode, TimelineOpenRequest,
+    BandMathAssetOpenSpec, LayerStyleSpec, RemoteBandMathRequest, RemoteCogRequest,
+    RemoteCogSourceSpec, StacCogAuthMode, TimelineOpenRequest,
 };
 use crate::storage::settings::StacSettings;
 
@@ -103,10 +103,9 @@ impl StacSession {
                 refresh_policy,
             },
             title: spec.title,
-            is_scl: spec.is_scl,
             visible: true,
             opacity: 1.0,
-            style: None,
+            style: spec.is_scl.then(LayerStyleSpec::sentinel2_scl),
             local_lens: None,
             fly_to: true,
             restore_id: None,

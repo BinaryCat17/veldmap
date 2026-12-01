@@ -141,7 +141,6 @@ pub(in crate::layers) struct RemoteAssetMetaInput {
     pub(in crate::layers) url: String,
     pub(in crate::layers) auth_mode: StacCogAuthMode,
     pub(in crate::layers) external_bands: Vec<ExternalBandMeta>,
-    pub(in crate::layers) is_scl: bool,
     pub(in crate::layers) stac_item_href: Option<String>,
     pub(in crate::layers) asset_key: Option<String>,
     pub(in crate::layers) refresh_policy: Option<StacItemRefreshPolicy>,
@@ -171,7 +170,6 @@ pub(in crate::layers) fn build_remote_asset_meta(
         display_url,
         auth_mode: input.auth_mode,
         external_bands: input.external_bands,
-        is_scl: input.is_scl,
         stac_item_href: input
             .stac_item_href
             .as_deref()

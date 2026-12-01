@@ -1,5 +1,5 @@
-//! Request, persistence, and UI summary DTOs for multi-temporal `Timeline`
-//! overlay layers, decoupled from runtime epoch state and `serde` wire types.
+//! Request and UI summary DTOs for multi-temporal `Timeline` overlay layers,
+//! decoupled from runtime epoch state.
 
 use std::path::{Path, PathBuf};
 
@@ -10,10 +10,10 @@ use crate::colormap::ColormapId;
 
 use super::super::band_math::{BandMathStyleSpec, BandMathSummary};
 use super::super::crs_override::CrsOverride;
+use super::super::persist::{BandKeyWire, SavedBandAssetSource, SavedTimelineEpochSource};
 use super::super::style::LayerStyleSpec;
 use super::super::{
-    BandAssetPersistEntry, BandMathAssetOpenSpec, CategoricalSummary, RemoteAssetPersistInfo,
-    RemoteCogSourceSpec, ScientificSummary,
+    BandMathAssetOpenSpec, CategoricalSummary, RemoteCogSourceSpec, ScientificSummary,
 };
 use super::scan::ScannedTimelineFile;
 
@@ -64,7 +64,6 @@ pub(crate) enum TimelineEpochSourceSpec {
     },
     RemoteSingle {
         remote: RemoteCogSourceSpec,
-        is_scl: bool,
     },
     BandMath {
         bands: Vec<BandMathAssetOpenSpec>,
@@ -84,54 +83,49 @@ impl TimelineEpochSourceSpec {
         }
     }
 
-    pub(super) fn to_persist(&self) -> TimelineEpochPersistSource {
+    pub(super) fn to_saved(&self) -> SavedTimelineEpochSource {
         match self {
-            Self::LocalSingle { path, crs_override } => TimelineEpochPersistSource::LocalSingle {
+            Self::LocalSingle { path, crs_override } => SavedTimelineEpochSource::LocalSingle {
                 path: path.clone(),
                 crs_override: crs_override.clone(),
             },
-            Self::RemoteSingle { remote, is_scl } => TimelineEpochPersistSource::RemoteSingle {
-                remote: remote.to_persist(),
-                is_scl: *is_scl,
+            Self::RemoteSingle { remote } => SavedTimelineEpochSource::RemoteSingle {
+                remote: remote.to_saved_ref(),
             },
-            Self::BandMath { bands, qa } => TimelineEpochPersistSource::BandMath {
-                bands: bands.iter().map(persist_from_band_open_spec).collect(),
-                qa: qa.as_ref().map(persist_from_band_open_spec),
+            Self::BandMath { bands, qa } => SavedTimelineEpochSource::BandMath {
+                bands: bands.iter().map(saved_from_band_open_spec).collect(),
+                qa: qa.as_ref().map(saved_from_band_open_spec),
             },
         }
     }
 }
 
-fn persist_from_band_open_spec(spec: &BandMathAssetOpenSpec) -> BandAssetPersistEntry {
+fn saved_from_band_open_spec(spec: &BandMathAssetOpenSpec) -> SavedBandAssetSource {
     match spec {
         BandMathAssetOpenSpec::Local {
             label,
             path,
             crs_override,
             band,
-        } => BandAssetPersistEntry::Local {
+        } => SavedBandAssetSource::Local {
             label: label.clone(),
             path: path.clone(),
             crs_override: crs_override.clone(),
-            band: *band,
-            band_name: None,
+            band: BandKeyWire::from_band(*band, None),
         },
         BandMathAssetOpenSpec::Remote {
             label,
             remote,
             band,
-        } => BandAssetPersistEntry::Remote {
+        } => SavedBandAssetSource::Remote {
             label: label.clone(),
-            remote: remote.to_persist(),
-            band: *band,
-            band_name: None,
+            remote: remote.to_saved_ref(),
+            band: BandKeyWire::from_band(*band, None),
         },
-        BandMathAssetOpenSpec::DemMosaic { label, preset, .. } => {
-            BandAssetPersistEntry::DemMosaic {
-                label: label.clone(),
-                preset: *preset,
-            }
-        }
+        BandMathAssetOpenSpec::DemMosaic { label, preset, .. } => SavedBandAssetSource::DemMosaic {
+            label: label.clone(),
+            preset: Some(*preset),
+        },
     }
 }
 
@@ -206,35 +200,6 @@ impl TimelineOpenRequest {
             .collect();
         Self::new_default(title, epochs)
     }
-}
-
-/// Owned persistence snapshot of one epoch source inside
-/// [`super::super::OverlayPersistEntry::Timeline`].
-#[derive(Clone, Debug)]
-pub(crate) enum TimelineEpochPersistSource {
-    LocalSingle {
-        path: PathBuf,
-        crs_override: Option<CrsOverride>,
-    },
-    RemoteSingle {
-        remote: RemoteAssetPersistInfo,
-        is_scl: bool,
-    },
-    BandMath {
-        bands: Vec<BandAssetPersistEntry>,
-        qa: Option<BandAssetPersistEntry>,
-    },
-}
-
-/// Owned persistence snapshot of one epoch inside
-/// [`super::super::OverlayPersistEntry::Timeline`].
-#[derive(Clone, Debug)]
-pub(crate) struct TimelineEpochPersistEntry {
-    pub(crate) label: String,
-    pub(crate) date_label: String,
-    pub(crate) sort_key: String,
-    pub(crate) cloud_cover: Option<f32>,
-    pub(crate) source: TimelineEpochPersistSource,
 }
 
 /// UI-facing load status of one epoch in a `Timeline` layer.

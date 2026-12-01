@@ -66,7 +66,7 @@ where
 
 /// Forward-compatible deserializer for internally-tagged JSON object enum
 /// fields (e.g. `TimelineCompareMode`, `SceneTemporalModeWire`,
-/// `VectorFillMode`, `SavedBandMathMode`): unknown future object tag variants
+/// `VectorFillMode`, `BandMathMode`): unknown future object tag variants
 /// warn and fall back to `T::default()`, while non-object JSON (including bare
 /// strings like `"bad"`, numbers, booleans, arrays) or malformed fields inside
 /// recognized variants error as corrupt JSON.

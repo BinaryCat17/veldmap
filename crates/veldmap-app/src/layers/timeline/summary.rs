@@ -1,35 +1,35 @@
 //! UI summary and persistence snapshot projections for [`TimelineLayerData`].
 
 use super::super::band_math::BandMathStyle;
+use super::super::persist::{
+    SavedDiffStyle, SavedLayerEntry, SavedTimelineEntry, SavedTimelineEpoch,
+};
 use super::super::scene_content::SceneContent;
 use super::super::slot_cache::SlotState;
 use super::super::summary::{build_band_math_summary, build_scientific_categorical_summaries};
-use super::super::{OverlayPersistEntry, TimelinePersistEntry};
 use super::TimelineLayerData;
-use super::types::{
-    TimelineEpochLoadState, TimelineEpochPersistEntry, TimelineEpochSummary, TimelineSummary,
-};
+use super::types::{TimelineEpochLoadState, TimelineEpochSummary, TimelineSummary};
 
 impl TimelineLayerData {
-    pub(in crate::layers) fn to_persist_entry(
+    pub(in crate::layers) fn to_saved_entry(
         &self,
         title: String,
         visible: bool,
         opacity: f32,
-    ) -> OverlayPersistEntry {
-        OverlayPersistEntry::Timeline(Box::new(TimelinePersistEntry {
+    ) -> SavedLayerEntry {
+        SavedLayerEntry::Timeline(Box::new(SavedTimelineEntry {
             title,
             visible,
             opacity,
             epochs: self
                 .epochs
                 .iter()
-                .map(|e| TimelineEpochPersistEntry {
+                .map(|e| SavedTimelineEpoch {
                     label: e.label.clone(),
                     date_label: e.date_label.clone(),
                     sort_key: e.sort_key.clone(),
                     cloud_cover: e.cloud_cover,
-                    source: e.source.to_persist(),
+                    source: e.source.to_saved(),
                 })
                 .collect(),
             recipe_id: self.recipe_id.clone(),
@@ -38,10 +38,7 @@ impl TimelineLayerData {
             active_idx: self.active_idx,
             compare: self.compare,
             max_cloud_cover: self.max_cloud_cover,
-            diff_colormap: self.diff_colormap,
-            diff_invert_colormap: self.diff_invert_colormap,
-            diff_stretch_min: self.diff_stretch_min,
-            diff_stretch_max: self.diff_stretch_max,
+            diff: SavedDiffStyle::from_domain(self.diff_style()),
         }))
     }
 

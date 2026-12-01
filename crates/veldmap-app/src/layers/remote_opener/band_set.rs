@@ -201,7 +201,6 @@ fn validate_band_math_asset(
                     url,
                     auth_mode,
                     external_bands: external_bands.clone(),
-                    is_scl: is_qa,
                     stac_item_href,
                     asset_key,
                     refresh_policy,

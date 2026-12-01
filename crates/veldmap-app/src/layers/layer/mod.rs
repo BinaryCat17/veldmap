@@ -10,11 +10,10 @@ use std::sync::Arc;
 
 use veldmap_core::clock::SceneClock;
 use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
-use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileStreamSpec};
-use veldmap_raster::{PyramidMeta, RasterSource, stream_spec_for_band};
+use veldmap_core::tile::{PixelFormat, SourceId, StreamKey, TileStreamSpec};
+use veldmap_raster::{PyramidMeta, RasterSource};
 
 use crate::clamp_opacity;
-use crate::colormap::CategoricalPaletteId;
 use crate::format::display_name_from_path;
 use crate::render::ScratchDemand;
 use crate::terrain::{ReliefBlendMode, ReliefMode};
@@ -29,7 +28,7 @@ use super::mosaic::{
 use super::prefetch::RemotePrefetcher;
 #[cfg(test)]
 use super::scene_content::SceneContent;
-use super::style::{LayerStyle, LayerStyleSpec, TrackKind};
+use super::style::{LayerStyle, LayerStyleSpec};
 use super::timeline::{TimelineLayerData, TimelineOpenRequest};
 use super::{CrsOverride, LayerId, LayerInitOptions};
 
@@ -63,7 +62,6 @@ struct SingleLayerInit {
     source: Arc<dyn RasterSource>,
     frame: Frame,
     options: LayerInitOptions,
-    is_scl: bool,
     relaid: u64,
 }
 
@@ -117,8 +115,8 @@ pub(super) struct OverlayLayer {
 
 /// Shared single-raster asset + style builder used by both
 /// [`OverlayLayer::from_single_parts`] and `Timeline` single-epoch opens so
-/// `is_scl` (`PixelFormat::R8Uint` + `Sentinel2Scl`), preferred stream spec,
-/// `PyramidMeta`, and `GeoBinding` stay strictly consistent.
+/// preferred stream spec, `PyramidMeta`, and `GeoBinding` stay strictly
+/// consistent.
 pub(super) struct SingleRasterPartsInput {
     pub(super) name: String,
     pub(super) origin: LayerOrigin,
@@ -126,7 +124,6 @@ pub(super) struct SingleRasterPartsInput {
     pub(super) frame: Frame,
     pub(super) crs_override: Option<CrsOverride>,
     pub(super) style: Option<LayerStyleSpec>,
-    pub(super) is_scl: bool,
     pub(super) relaid: u64,
 }
 
@@ -139,21 +136,10 @@ pub(super) fn build_single_raster_parts(
         source,
         frame,
         crs_override,
-        mut style,
-        is_scl,
+        style,
         relaid,
     } = input;
     let desc = source.description();
-    if is_scl && style.is_none() {
-        // Explicitly request `PixelFormat::R8Uint` + `Sentinel2Scl` for
-        // ESA SCL assets (`U8 BlackIsZero` otherwise defaults to Display).
-        style = Some(LayerStyleSpec {
-            band_index: Some(0),
-            track: Some(TrackKind::Categorical),
-            categorical_palette: Some(CategoricalPaletteId::Sentinel2Scl),
-            ..LayerStyleSpec::default()
-        });
-    }
     let nodata_override = style
         .as_ref()
         .map_or(veldmap_core::tile::NodataOverride::Source, |s| {
@@ -162,17 +148,7 @@ pub(super) fn build_single_raster_parts(
     let base_preferred_spec = style
         .as_ref()
         .and_then(|s| s.resolve_stream_spec(desc))
-        .unwrap_or_else(|| {
-            if is_scl {
-                let fmt = desc
-                    .band_info(BandKey::Index(0))
-                    .and_then(|b| b.sample_type.categorical_pixel_format())
-                    .unwrap_or(PixelFormat::R8Uint);
-                stream_spec_for_band(BandKey::Index(0), fmt)
-            } else {
-                source.default_stream_spec()
-            }
-        });
+        .unwrap_or_else(|| source.default_stream_spec());
     let preferred_spec = base_preferred_spec.with_nodata_override(nodata_override);
     let fallback_spec = veldmap_raster::DISPLAY_STREAM_SPEC.with_nodata_override(nodata_override);
     let meta = source
@@ -206,7 +182,6 @@ impl OverlayLayer {
             source,
             frame,
             options,
-            is_scl,
             relaid,
         } = init;
         let pin_root = matches!(origin, LayerOrigin::Local { .. });
@@ -218,7 +193,6 @@ impl OverlayLayer {
             frame,
             crs_override: options.crs_override,
             style: options.style,
-            is_scl,
             relaid,
         });
         let initial_role_overrides = local_lens_spec
@@ -285,7 +259,6 @@ impl OverlayLayer {
             source,
             frame,
             options,
-            is_scl: false,
             relaid,
         })
     }
@@ -299,7 +272,6 @@ impl OverlayLayer {
         } else {
             spec.title
         };
-        let is_scl = spec.meta.is_scl;
         Self::from_single_parts(SingleLayerInit {
             id: spec.id,
             name,
@@ -310,7 +282,6 @@ impl OverlayLayer {
             source: spec.source,
             frame: spec.frame,
             options: spec.options,
-            is_scl,
             relaid: spec.relaid,
         })
     }
@@ -952,10 +923,9 @@ impl OverlayLayer {
                 visible: true,
                 opacity: 1.0,
                 crs_override: None,
-                style: None,
+                style: Some(LayerStyleSpec::sentinel2_scl()),
                 local_lens: None,
             },
-            is_scl: true,
             relaid: 1,
         })
     }

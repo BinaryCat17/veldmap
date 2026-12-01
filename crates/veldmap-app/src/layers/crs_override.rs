@@ -1,7 +1,9 @@
-//! Pure domain CRS override specification decoupled from `session.json`
-//! serialization types.
+//! Canonical CRS override specification with flat `v1` JSON serialization
+//! (`{"kind": "epsg" | "wkt" | "proj" | "custom_tm", ...}`).
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use veldmap_core::geo::{CrsSpec, CrsTextKind, CustomTmParams, trim_crs_text};
+use veldmap_storage::wire::CustomTmParamsWire;
 
 /// Domain CRS override applied to a local raster layer or pending file open.
 #[derive(Clone, Debug, PartialEq)]
@@ -10,6 +12,50 @@ pub(crate) enum CrsOverride {
     Wkt(String),
     Proj(String),
     CustomTm(CustomTmParams),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CrsOverrideSer<'a> {
+    Epsg { code: u32 },
+    Wkt { wkt: &'a str },
+    Proj { proj: &'a str },
+    CustomTm(CustomTmParamsWire),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CrsOverrideDe {
+    Epsg { code: u32 },
+    Wkt { wkt: String },
+    Proj { proj: String },
+    CustomTm(CustomTmParamsWire),
+}
+
+impl Serialize for CrsOverride {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Epsg(code) => CrsOverrideSer::Epsg { code: *code },
+            Self::Wkt(wkt) => CrsOverrideSer::Wkt { wkt: wkt.as_str() },
+            Self::Proj(proj) => CrsOverrideSer::Proj {
+                proj: proj.as_str(),
+            },
+            Self::CustomTm(params) => CrsOverrideSer::CustomTm(CustomTmParamsWire::from(params)),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CrsOverride {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CrsOverrideDe::deserialize(deserializer)?;
+        Ok(match wire {
+            CrsOverrideDe::Epsg { code } => Self::Epsg(code),
+            CrsOverrideDe::Wkt { wkt } => Self::Wkt(wkt),
+            CrsOverrideDe::Proj { proj } => Self::Proj(proj),
+            CrsOverrideDe::CustomTm(params) => Self::CustomTm(CustomTmParams::from(&params)),
+        })
+    }
 }
 
 impl CrsOverride {

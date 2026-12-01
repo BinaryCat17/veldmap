@@ -5,9 +5,40 @@
 //! Kept at crate root so `render/`, `layers/`, `storage/`, and `ui/` never
 //! introduce cyclic module edges.
 
+use serde::{Deserialize, Serialize};
 use veldmap_core::expr::{BandExpr, CompiledBandExpr, DiffSign, MAX_EXPR_BANDS_SINGLE};
 
 use crate::colormap::ColormapId;
+
+mod serde_band_expr {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use veldmap_core::expr::BandExpr;
+    use veldmap_storage::wire::BandExprWire;
+
+    pub(super) fn serialize<S: Serializer>(expr: &BandExpr, ser: S) -> Result<S::Ok, S::Error> {
+        BandExprWire::from_expr(expr).serialize(ser)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<BandExpr, D::Error> {
+        let wire = BandExprWire::deserialize(de)?;
+        wire.to_expr().map_err(serde::de::Error::custom)
+    }
+}
+
+mod serde_diff_sign {
+    use serde::{Deserializer, Serialize, Serializer};
+    use veldmap_core::expr::DiffSign;
+    use veldmap_storage::wire::{DiffSignWire, deserialize_lossy_str_default};
+
+    pub(super) fn serialize<S: Serializer>(sign: &DiffSign, ser: S) -> Result<S::Ok, S::Error> {
+        DiffSignWire::from(*sign).serialize(ser)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<DiffSign, D::Error> {
+        let wire: DiffSignWire = deserialize_lossy_str_default(de)?;
+        Ok(DiffSign::from(wire))
+    }
+}
 
 /// Minimum supported RGB composite display gamma.
 const MIN_RGB_GAMMA: f32 = 0.2;
@@ -44,10 +75,25 @@ pub(crate) fn colormap_id_from_name(name: &str) -> ColormapId {
 /// Analytical band-combination mode replacing closed `BandMathFormula` enums:
 /// either a bounded scalar [`BandExpr`] (`<= 4` single / `<= 3` diffable bands)
 /// with [`DiffSign`], or a 3-band physical RGB composite.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum BandMathMode {
-    Scalar { expr: BandExpr, diff_sign: DiffSign },
+    Scalar {
+        #[serde(with = "serde_band_expr")]
+        expr: BandExpr,
+        #[serde(default, with = "serde_diff_sign")]
+        diff_sign: DiffSign,
+    },
     Rgb,
+}
+
+impl Default for BandMathMode {
+    fn default() -> Self {
+        Self::Scalar {
+            expr: BandExpr::normalized_diff(0, 1),
+            diff_sign: DiffSign::PostMinusPre,
+        }
+    }
 }
 
 impl BandMathMode {

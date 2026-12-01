@@ -101,18 +101,6 @@ impl DemMosaicOpenRequest {
     }
 }
 
-/// Owned persistence snapshot for `LayerKind::DemMosaic` (`"kind": "dem_mosaic"`).
-#[derive(Clone, Debug)]
-pub(crate) struct DemMosaicPersistEntry {
-    pub(crate) title: String,
-    pub(crate) preset: DemMosaicPreset,
-    pub(crate) custom_base_url: Option<String>,
-    pub(crate) visible: bool,
-    pub(crate) opacity: f32,
-    pub(crate) relief: ReliefStyleSpec,
-    pub(crate) terrain_drape: bool,
-}
-
 /// Read-only UI summary projected into `LayerSummaryKind::DemMosaic`.
 #[derive(Clone, Debug)]
 pub(crate) struct DemMosaicSummary {

@@ -62,12 +62,11 @@ impl RemoteOpenTracker {
                 );
                 Ok(())
             }
-            TimelineEpochSourceSpec::RemoteSingle { remote, is_scl } => {
+            TimelineEpochSourceSpec::RemoteSingle { remote } => {
                 self.spawn_remote_single(
                     runtime,
                     workspace_epoch,
                     remote,
-                    is_scl,
                     cancel,
                     move |meta, res| {
                         send_epoch(res.map(|(prefetcher, source, frame)| {

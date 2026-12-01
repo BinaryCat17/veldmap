@@ -16,13 +16,14 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
+use veldmap_storage::wire::deserialize_lossy_str_default;
 use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
-use super::layers::default_true;
+use crate::layers::default_true;
+
 use super::session::deserialize_v1_version;
-use super::wire::deserialize_lossy_str_default;
 
 use basemap::DEFAULT_GIBS_DATE;
 pub(crate) use basemap::{

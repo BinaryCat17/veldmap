@@ -18,7 +18,7 @@ use crate::layers::mosaic::{CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicO
 use crate::layers::timeline::{TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest};
 use crate::layers::{
     CrsOverride, CursorReadoutValue, LayerId, OpenOverlayRequest, OverlayEdit, OverlayIoEvent,
-    OverlayManager, OverlayManagerDeps, OverlayPersistEntry, SingleRasterEdit,
+    OverlayManager, OverlayManagerDeps, SavedLayerEntry, SavedLocalRasterEntry, SingleRasterEdit,
 };
 use crate::render::ScratchDemand;
 
@@ -427,22 +427,22 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
         Some("ndvi")
     );
 
-    // 4. Persist OverlayPersistEntry::LocalRaster -> single-handle restore preserves LocalLens!
+    // 4. Persist SavedLayerEntry::LocalRaster -> single-handle restore preserves LocalLens!
     let persisted = mgr
         .saved_entries_iter()
         .next()
         .map(|(_, e)| e)
         .expect("persisted local raster");
-    let OverlayPersistEntry::LocalRaster {
+    let SavedLayerEntry::LocalRaster(SavedLocalRasterEntry {
         path,
         visible,
         opacity,
         crs_override,
         style,
         local_lens,
-    } = persisted
+    }) = persisted
     else {
-        panic!("expected OverlayPersistEntry::LocalRaster");
+        panic!("expected SavedLayerEntry::LocalRaster");
     };
     assert_eq!(
         local_lens.as_ref().map(|l| l.recipe_id.as_str()),

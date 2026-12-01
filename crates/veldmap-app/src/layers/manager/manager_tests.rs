@@ -216,7 +216,6 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
             refresh_policy: None,
         },
         title: "Test Remote COG".to_owned(),
-        is_scl: false,
         visible: true,
         opacity: 1.0,
         style: None,
@@ -251,10 +250,10 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].0, layer_id);
     match &persisted[0].1 {
-        crate::layers::OverlayPersistEntry::RemoteCog { remote, .. } => {
-            assert!(!remote.canonical_url.contains("secret-query"));
-            assert!(remote.canonical_url.ends_with("/scene.tif"));
-            assert_eq!(remote.asset_key.as_deref(), Some("visual"));
+        crate::layers::SavedLayerEntry::RemoteCog(entry) => {
+            assert!(!entry.url().contains("secret-query"));
+            assert!(entry.url().ends_with("/scene.tif"));
+            assert_eq!(entry.asset_key(), Some("visual"));
         }
         other => panic!("expected RemoteCog persist entry, got {other:?}"),
     }
@@ -587,8 +586,8 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         }
     );
 
-    // Verify SCL asset with `is_scl: true` opens directly on PixelFormat::R8Uint + Sentinel2Scl
-    // (instead of defaulting U8 BlackIsZero to Display RGBA8).
+    // Verify SCL asset with `LayerStyleSpec::sentinel2_scl()` opens directly on
+    // PixelFormat::R8Uint + Sentinel2Scl (instead of defaulting U8 BlackIsZero to Display RGBA8).
     let scl_src = mgr
         .stack
         .get(scl_id)
@@ -906,7 +905,6 @@ fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_o
             refresh_policy: None,
         },
         title: "Remote Sci COG".to_owned(),
-        is_scl: false,
         visible: true,
         opacity: 1.0,
         style: None,

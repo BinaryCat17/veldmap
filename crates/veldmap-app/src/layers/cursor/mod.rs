@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{BandKey, PixelFormat, SourceId};
 
+use crate::colormap::CategoricalPaletteId;
+
 use super::LayerId;
 use super::band_math::BandMathReadout;
 use super::mosaic::SceneProvenance;
@@ -144,7 +146,7 @@ pub(super) enum ProbeKey {
     SceneStack {
         layer_id: LayerId,
         style_rev: u64,
-        is_scl_palette: bool,
+        categorical_palette: Option<CategoricalPaletteId>,
         scenes: Vec<SceneProbeKey>,
     },
     DiffStack {

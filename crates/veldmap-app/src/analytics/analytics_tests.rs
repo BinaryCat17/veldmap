@@ -523,7 +523,6 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
                             asset_headers: Vec::new(),
                         }),
                     },
-                    is_scl: false,
                 },
             }],
             recipe_id: None,

@@ -6,7 +6,8 @@ use veldmap_storage::test_support::TestTempDir;
 use super::*;
 use crate::band_math::BandMathMode;
 use crate::layers::{
-    BandAssetPersistEntry, BandMathStyleSpec, OverlayPersistEntry, StacCogAuthMode,
+    BandKeyWire, BandMathStyleSpec, SavedBandAssetSource, SavedBandMathEntry, SavedRemoteAssetRef,
+    SavedRemoteCogEntry, StacCogAuthMode,
 };
 use crate::storage::session::{SavedSwipeState, SavedVectorEntry};
 
@@ -67,10 +68,10 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
         None,
     ));
     proj.open_layers
-        .push(SavedLayerEntry::from_persist(OverlayPersistEntry::RemoteCog {
-            remote: crate::layers::RemoteAssetPersistInfo {
-                canonical_url: "https://user:supersecret@sentinel-cogs.example.org/B04.tif?X-Amz-Signature=deadbeef&sig=secret#frag".to_owned(),
-                auth_mode: StacCogAuthMode::FromSearchResult,
+        .push(SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
+            remote: SavedRemoteAssetRef {
+                url: "https://user:supersecret@sentinel-cogs.example.org/B04.tif?X-Amz-Signature=deadbeef&sig=secret#frag".to_owned(),
+                auth_mode: Some(StacCogAuthMode::FromSearchResult),
                 external_bands: vec![veldmap_raster::ExternalBandMeta {
                     scale: Some(0.0001),
                     offset: Some(-0.1),
@@ -81,40 +82,37 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
                 asset_key: Some("red".to_owned()),
             },
             title: "S2 Red".to_owned(),
-            is_scl: false,
             visible: true,
             opacity: 0.85,
             style: None,
             local_lens: None,
         }));
-    proj.open_layers.push(SavedLayerEntry::from_persist(
-        OverlayPersistEntry::BandMath {
+    proj.open_layers
+        .push(SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
             title: "Mixed NDVI".to_owned(),
             visible: true,
             opacity: 1.0,
             bands: vec![
-                BandAssetPersistEntry::Local {
+                SavedBandAssetSource::Local {
                     label: "NIR".to_owned(),
                     path: local_tif.clone(),
                     crs_override: None,
-                    band: BandKey::Index(3),
-                    band_name: None,
+                    band: BandKeyWire::from_band(BandKey::Index(3), None),
                 },
-                BandAssetPersistEntry::Remote {
+                SavedBandAssetSource::Remote {
                     label: "Red".to_owned(),
-                    remote: crate::layers::RemoteAssetPersistInfo {
-                        canonical_url: "https://api:key@example.org/b04.tif?sig=xyz".to_owned(),
-                        auth_mode: StacCogAuthMode::DirectCustom,
+                    remote: SavedRemoteAssetRef {
+                        url: "https://api:key@example.org/b04.tif?sig=xyz".to_owned(),
+                        auth_mode: Some(StacCogAuthMode::DirectCustom),
                         external_bands: Vec::new(),
                         stac_item_href: None,
                         asset_key: Some("B04".to_owned()),
                     },
-                    band: BandKey::Index(0),
-                    band_name: None,
+                    band: BandKeyWire::from_band(BandKey::Index(0), None),
                 },
             ],
             qa: None,
-            style: Box::new(BandMathStyleSpec {
+            style: BandMathStyleSpec {
                 recipe_id: Some("ndvi".to_owned()),
                 mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
                 recipe_label: "NDVI".to_owned(),
@@ -132,9 +130,8 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
                 qa_schema: QaMaskSchema::sentinel2_scl(),
                 qa_mask_enabled: false,
                 qa_mask_bits: 0,
-            }),
-        },
-    ));
+            },
+        })));
     proj.open_vectors.push(SavedVectorEntry {
         path: local_vec.clone(),
         visible: true,

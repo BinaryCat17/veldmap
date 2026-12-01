@@ -154,7 +154,7 @@ pub(super) enum ResolvedProbeTarget<'a> {
         scenes: Vec<ResolvedScene<'a>>,
         band_math_style: Option<&'a BandMathStyle>,
         style_rev: u64,
-        is_scl_palette: bool,
+        categorical_palette: Option<CategoricalPaletteId>,
         has_affine_scaling: bool,
         log10_db: bool,
         source_pixel_size_m: Option<(f64, f64)>,
@@ -266,7 +266,7 @@ fn resolve_single_asset_target<'a>(
             }],
             band_math_style: None,
             style_rev: 0,
-            is_scl_palette: style.categorical_palette() == CategoricalPaletteId::Sentinel2Scl,
+            categorical_palette: Some(style.categorical_palette()),
             has_affine_scaling: has_affine,
             log10_db,
             source_pixel_size_m: asset.geo().source_pixel_size_m(),
@@ -364,7 +364,7 @@ fn resolve_layer_probe(
                         }],
                         band_math_style: Some(lens.style()),
                         style_rev: lens.style().style_rev(),
-                        is_scl_palette: false,
+                        categorical_palette: None,
                         has_affine_scaling: false,
                         log10_db: false,
                         source_pixel_size_m: ref_asset.geo().source_pixel_size_m(),
@@ -411,7 +411,7 @@ fn resolve_layer_probe(
                     }],
                     band_math_style: Some(&bm.style),
                     style_rev: bm.style.style_rev(),
-                    is_scl_palette: false,
+                    categorical_palette: None,
                     has_affine_scaling: false,
                     log10_db: false,
                     source_pixel_size_m: ref_asset.geo().source_pixel_size_m(),
@@ -504,7 +504,7 @@ fn resolve_layer_probe(
                         }],
                         band_math_style: Some(style),
                         style_rev: style.style_rev(),
-                        is_scl_palette: false,
+                        categorical_palette: None,
                         has_affine_scaling: false,
                         log10_db: false,
                         source_pixel_size_m: content.source_pixel_size_m(),
@@ -669,7 +669,7 @@ fn resolve_layer_probe(
                         scenes,
                         band_math_style: Some(style),
                         style_rev,
-                        is_scl_palette: false,
+                        categorical_palette: None,
                         has_affine_scaling: false,
                         log10_db: false,
                         source_pixel_size_m,
@@ -780,12 +780,12 @@ impl ResolvedProbe<'_> {
             ResolvedProbeTarget::SceneStack {
                 scenes,
                 style_rev,
-                is_scl_palette,
+                categorical_palette,
                 ..
             } => Some(ProbeKey::SceneStack {
                 layer_id: self.layer_id,
                 style_rev: *style_rev,
-                is_scl_palette: *is_scl_palette,
+                categorical_palette: *categorical_palette,
                 scenes: scenes
                     .iter()
                     .map(|s| scene_probe_key(s, self.target))

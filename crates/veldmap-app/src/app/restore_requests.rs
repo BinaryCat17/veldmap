@@ -79,24 +79,23 @@ pub(super) fn build_layer_open_spec(
             fly_to: false,
             visible: e.visible,
             opacity: e.opacity,
-            crs_override: e.crs_override(),
-            style: e.style(),
-            local_lens: e.local_lens(),
+            crs_override: e.crs_override.clone(),
+            style: e.style.clone(),
+            local_lens: e.local_lens.as_deref().cloned(),
             restore_id: Some(restore_id),
         },
         SavedLayerEntry::RemoteCog(e) => LayerOpenSpec::RemoteCog(RemoteCogRequest {
             remote: resolve_remote_source_spec(&e.remote, trust, stac_settings),
             title: e.title.clone(),
-            is_scl: e.is_scl,
             visible: e.visible,
             opacity: e.opacity,
-            style: e.style(),
-            local_lens: e.local_lens(),
+            style: e.style.clone(),
+            local_lens: e.local_lens.as_deref().cloned(),
             fly_to: false,
             restore_id: Some(restore_id),
         }),
         SavedLayerEntry::BandMath(e) => {
-            let style_spec = e.style();
+            let style_spec = e.style.clone();
             let bands = e
                 .bands
                 .iter()
@@ -119,7 +118,7 @@ pub(super) fn build_layer_open_spec(
             })
         }
         SavedLayerEntry::Timeline(e) => {
-            let bm_style = e.band_math_style();
+            let bm_style = e.band_math_style.clone();
             let qa_schema = bm_style.as_ref().map(|s| s.qa_schema.clone());
             let epochs = e
                 .epochs
@@ -132,10 +131,9 @@ pub(super) fn build_layer_open_spec(
                                 crs_override: ep.source.local_crs_override(),
                             }
                         }
-                        SavedTimelineEpochSource::RemoteSingle { remote, is_scl } => {
+                        SavedTimelineEpochSource::RemoteSingle { remote } => {
                             TimelineEpochSourceSpec::RemoteSingle {
                                 remote: resolve_remote_source_spec(remote, trust, stac_settings),
-                                is_scl: *is_scl,
                             }
                         }
                         SavedTimelineEpochSource::BandMath { bands, qa } => {
@@ -165,16 +163,16 @@ pub(super) fn build_layer_open_spec(
                 recipe_id: e.recipe_id.clone(),
                 qa_schema,
                 band_math_style: bm_style,
-                single_style: e.single_style(),
+                single_style: e.single_style.clone(),
                 visible: e.visible,
                 opacity: e.opacity,
                 active_idx: Some(e.active_idx),
                 compare: Some(e.compare),
                 max_cloud_cover: e.max_cloud_cover,
-                diff_colormap: Some(e.diff_colormap()),
-                diff_invert_colormap: e.diff_invert_colormap,
-                diff_stretch_min: Some(e.diff_stretch_min),
-                diff_stretch_max: Some(e.diff_stretch_max),
+                diff_colormap: Some(e.diff.colormap()),
+                diff_invert_colormap: e.diff.diff_invert_colormap,
+                diff_stretch_min: Some(e.diff.diff_stretch_min),
+                diff_stretch_max: Some(e.diff.diff_stretch_max),
                 fly_to: false,
             })
         }
@@ -184,11 +182,11 @@ pub(super) fn build_layer_open_spec(
             title: Some(e.title.clone()),
             visible: e.visible,
             opacity: e.opacity,
-            relief: Some(e.relief()),
+            relief: Some(e.relief.clone()),
             terrain_drape: e.terrain_drape,
         }),
         SavedLayerEntry::CatalogMosaic(e) => {
-            let style = e.style();
+            let style = e.style.clone();
             let qa_mask_enabled = style.as_ref().is_none_or(|s| s.qa_mask_enabled);
             LayerOpenSpec::CatalogMosaic(CatalogMosaicOpenRequest {
                 title: e.title.clone(),

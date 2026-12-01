@@ -5,23 +5,18 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::domain::find_product_recipe;
+use veldmap_storage::wire::{deserialize_lossy_opt, deserialize_lossy_tagged_default};
 
-use crate::colormap::ColormapId;
-use crate::layers::{
-    BandMathStyleSpec, CrsOverride, LayerStyleSpec, StacCogAuthMode, TimelineCompareMode,
-    TimelineEpochPersistSource, TimelinePersistEntry,
-};
 use crate::{clamp_opacity, clamp_unit_ratio};
 
-use super::super::wire::{
-    SavedBandMathStyle, SavedCrsOverride, SavedLayerStyle, deserialize_lossy_opt,
-    deserialize_lossy_tagged_default,
-};
+use super::super::asset::StacCogAuthMode;
+use super::super::band_math::BandMathStyleSpec;
+use super::super::crs_override::CrsOverride;
+use super::super::style::LayerStyleSpec;
+use super::super::timeline::TimelineCompareMode;
 use super::band_math::SavedBandAssetSource;
 use super::remote::SavedRemoteAssetRef;
-use super::{
-    default_diff_max, default_diff_min, default_one_f32, default_true, sanitize_diff_stretch,
-};
+use super::{SavedDiffStyle, default_one_f32, default_true};
 
 /// Saved epoch source inside [`SavedTimelineEpoch`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,13 +29,11 @@ pub(crate) enum SavedTimelineEpochSource {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "deserialize_lossy_opt"
         )]
-        crs_override: Option<SavedCrsOverride>,
+        crs_override: Option<CrsOverride>,
     },
     RemoteSingle {
         #[serde(flatten)]
         remote: SavedRemoteAssetRef,
-        #[serde(default)]
-        is_scl: bool,
     },
     BandMath {
         bands: Vec<SavedBandAssetSource>,
@@ -50,30 +43,10 @@ pub(crate) enum SavedTimelineEpochSource {
 }
 
 impl SavedTimelineEpochSource {
-    pub(super) fn from_persist(src: &TimelineEpochPersistSource) -> Self {
-        match src {
-            TimelineEpochPersistSource::LocalSingle { path, crs_override } => Self::LocalSingle {
-                path: path.clone(),
-                crs_override: crs_override.as_ref().map(SavedCrsOverride::from),
-            },
-            TimelineEpochPersistSource::RemoteSingle { remote, is_scl } => Self::RemoteSingle {
-                remote: SavedRemoteAssetRef::from_persist(remote),
-                is_scl: *is_scl,
-            },
-            TimelineEpochPersistSource::BandMath { bands, qa } => Self::BandMath {
-                bands: bands
-                    .iter()
-                    .map(SavedBandAssetSource::from_persist)
-                    .collect(),
-                qa: qa.as_ref().map(SavedBandAssetSource::from_persist),
-            },
-        }
-    }
-
     pub(crate) fn local_crs_override(&self) -> Option<CrsOverride> {
         match self {
-            Self::LocalSingle { crs_override, .. } => crs_override.as_ref().map(CrsOverride::from),
-            _ => None,
+            Self::LocalSingle { crs_override, .. } => crs_override.clone(),
+            Self::RemoteSingle { .. } | Self::BandMath { .. } => None,
         }
     }
 
@@ -88,7 +61,7 @@ impl SavedTimelineEpochSource {
     fn sanitize(&mut self) -> bool {
         match self {
             Self::LocalSingle { path, .. } => !path.as_os_str().is_empty(),
-            Self::RemoteSingle { remote, .. } => remote.sanitize(),
+            Self::RemoteSingle { remote } => remote.sanitize(),
             Self::BandMath { bands, qa } => {
                 if bands.is_empty() || !bands.iter_mut().all(SavedBandAssetSource::sanitize) {
                     return false;
@@ -129,23 +102,17 @@ pub(crate) struct SavedTimelineEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recipe_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::storage) band_math_style: Option<SavedBandMathStyle>,
+    pub(crate) band_math_style: Option<BandMathStyleSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::storage) single_style: Option<SavedLayerStyle>,
+    pub(crate) single_style: Option<LayerStyleSpec>,
     #[serde(default)]
     pub(crate) active_idx: usize,
     #[serde(default, deserialize_with = "deserialize_lossy_tagged_default")]
     pub(crate) compare: TimelineCompareMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_cloud_cover: Option<f32>,
-    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
-    pub(in crate::storage) diff_colormap: Option<ColormapId>,
-    #[serde(default)]
-    pub(crate) diff_invert_colormap: bool,
-    #[serde(default = "default_diff_min")]
-    pub(crate) diff_stretch_min: f64,
-    #[serde(default = "default_diff_max")]
-    pub(crate) diff_stretch_max: f64,
+    #[serde(flatten)]
+    pub(crate) diff: SavedDiffStyle,
 }
 
 impl Default for SavedTimelineEntry {
@@ -161,44 +128,12 @@ impl Default for SavedTimelineEntry {
             active_idx: 0,
             compare: TimelineCompareMode::Single,
             max_cloud_cover: None,
-            diff_colormap: Some(ColormapId::RdBu),
-            diff_invert_colormap: false,
-            diff_stretch_min: -0.5,
-            diff_stretch_max: 0.5,
+            diff: SavedDiffStyle::default(),
         }
     }
 }
 
 impl SavedTimelineEntry {
-    pub(super) fn from_persist(entry: TimelinePersistEntry) -> Self {
-        Self {
-            title: entry.title,
-            visible: entry.visible,
-            opacity: entry.opacity,
-            epochs: entry
-                .epochs
-                .into_iter()
-                .map(|e| SavedTimelineEpoch {
-                    label: e.label,
-                    date_label: e.date_label,
-                    sort_key: e.sort_key,
-                    cloud_cover: e.cloud_cover,
-                    source: SavedTimelineEpochSource::from_persist(&e.source),
-                })
-                .collect(),
-            recipe_id: entry.recipe_id,
-            band_math_style: entry.band_math_style.as_ref().map(SavedBandMathStyle::from),
-            single_style: entry.single_style.as_ref().map(SavedLayerStyle::from),
-            active_idx: entry.active_idx,
-            compare: entry.compare,
-            max_cloud_cover: entry.max_cloud_cover,
-            diff_colormap: Some(entry.diff_colormap),
-            diff_invert_colormap: entry.diff_invert_colormap,
-            diff_stretch_min: entry.diff_stretch_min,
-            diff_stretch_max: entry.diff_stretch_max,
-        }
-    }
-
     pub(super) fn visit_local_paths_mut(&mut self, mut f: impl FnMut(&mut PathBuf)) {
         for epoch in &mut self.epochs {
             match &mut epoch.source {
@@ -218,7 +153,7 @@ impl SavedTimelineEntry {
         for epoch in &mut self.epochs {
             match &mut epoch.source {
                 SavedTimelineEpochSource::LocalSingle { .. } => {}
-                SavedTimelineEpochSource::RemoteSingle { remote, .. } => {
+                SavedTimelineEpochSource::RemoteSingle { remote } => {
                     remote.map_auth_mode(&mut map_mode);
                 }
                 src @ SavedTimelineEpochSource::BandMath { .. } => {
@@ -228,20 +163,6 @@ impl SavedTimelineEntry {
         }
     }
 
-    pub(crate) fn band_math_style(&self) -> Option<BandMathStyleSpec> {
-        self.band_math_style
-            .as_ref()
-            .map(SavedBandMathStyle::to_spec)
-    }
-
-    pub(crate) fn single_style(&self) -> Option<LayerStyleSpec> {
-        self.single_style.as_ref().map(LayerStyleSpec::from)
-    }
-
-    pub(crate) fn diff_colormap(&self) -> ColormapId {
-        self.diff_colormap.unwrap_or(ColormapId::RdBu)
-    }
-
     pub(super) fn sanitize(&mut self) -> bool {
         self.opacity = clamp_opacity(self.opacity);
         self.recipe_id = self
@@ -249,10 +170,8 @@ impl SavedTimelineEntry {
             .take()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        if let Some(bm) = &mut self.band_math_style
-            && !bm.sanitize()
-        {
-            self.band_math_style = None;
+        if let Some(bm) = &mut self.band_math_style {
+            bm.sanitize();
         }
         if let Some(style) = &mut self.single_style {
             style.sanitize();
@@ -260,7 +179,7 @@ impl SavedTimelineEntry {
         let required_bm_bands = self
             .band_math_style
             .as_ref()
-            .map(|s| s.to_spec().mode.required_bands())
+            .map(|s| s.mode.required_bands())
             .or_else(|| {
                 self.recipe_id
                     .as_deref()
@@ -337,7 +256,7 @@ impl SavedTimelineEntry {
             .max_cloud_cover
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0));
-        sanitize_diff_stretch(&mut self.diff_stretch_min, &mut self.diff_stretch_max);
+        self.diff.sanitize();
         self.title = self.title.trim().to_owned();
         if self.title.is_empty() {
             self.title = "Timeline".to_owned();

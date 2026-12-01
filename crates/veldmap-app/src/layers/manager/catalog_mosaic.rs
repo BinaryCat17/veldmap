@@ -371,7 +371,6 @@ impl OverlayManager {
                     frame,
                     crs_override: None,
                     style: None,
-                    is_scl: false,
                     relaid,
                 });
                 Ok(SceneContent::Single(Box::new(asset)))

@@ -74,8 +74,8 @@ fn starter_sites_are_valid_normalized_zero_auth_and_preserve_bundled_default_bas
     let SavedLayerEntry::CatalogMosaic(cm) = &forestry.workspace.open_layers[0] else {
         panic!("expected CatalogMosaic as first forestry starter layer");
     };
-    assert!((cm.diff_stretch_min - (-0.5)).abs() < 1e-6);
-    assert!((cm.diff_stretch_max - 0.8).abs() < 1e-6);
+    assert!((cm.diff.diff_stretch_min - (-0.5)).abs() < 1e-6);
+    assert!((cm.diff.diff_stretch_max - 0.8).abs() < 1e-6);
 
     // Cadastral starter opens zero-auth 10 m Sentinel-2 L2A True Color below its
     // COP-DEM GLO-30 Hillshade Multiply terrain drape on an explicit summer

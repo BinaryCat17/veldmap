@@ -53,10 +53,7 @@ pub(crate) use cursor::{
 };
 #[cfg(test)]
 pub(crate) use dem_mosaic::DemMosaicSummary;
-pub(crate) use dem_mosaic::{
-    DemMosaicOpenRequest, DemMosaicPersistEntry, DemMosaicPreset, GeocellCoord,
-    sanitize_dem_mosaic_base_url,
-};
+pub(crate) use dem_mosaic::{DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord};
 pub(crate) use local_lens::{LocalBandRoleOverride, LocalLensSpec, LocalLensSummary};
 pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
@@ -64,27 +61,31 @@ pub(crate) use manager::{
 };
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogMosaicSummary, CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER, SceneProvenance,
-    external_bands_from_stac_asset, resolve_stac_item_recipe_assets,
+    CatalogMosaicSummary, CatalogStreamKind, SceneProvenance, external_bands_from_stac_asset,
+    resolve_stac_item_recipe_assets,
+};
+#[cfg(test)]
+pub(crate) use persist::{
+    BandKeyWire, SavedBandMathEntry, SavedDiffStyle, SavedLocalRasterEntry, SavedRemoteCogEntry,
+    SavedTimelineEntry, SavedTimelineEpoch,
 };
 pub(crate) use persist::{
-    BandAssetPersistEntry, CatalogMosaicPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo,
-    TimelinePersistEntry,
+    SavedBandAssetSource, SavedCatalogMosaicEntry, SavedDemMosaicEntry, SavedLayerEntry,
+    SavedRemoteAssetRef, SavedTimelineEpochSource, default_one_f32, default_true,
 };
-pub(crate) use style::{
-    LayerBandOption, LayerStyleSpec, ReliefStyleSpec, StretchPreset, TrackKind,
-};
+#[cfg(test)]
+pub(crate) use style::ReliefStyleSpec;
+pub(crate) use style::{LayerBandOption, LayerStyleSpec, StretchPreset, TrackKind};
 pub(crate) use summary::{
     CategoricalSummary, LayerSummary, LayerSummaryKind, ReliefSummary, ScientificSummary,
     SingleRasterSummary, find_primary_temporal_layer,
 };
-pub(crate) use timeline::{
-    ScannedTimelineFile, TimelineCompareMode, TimelineDiffStyle, TimelineEpochLoadState,
-    TimelineEpochPersistSource, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
-    TimelineSummary, scan_dated_raster_folder,
-};
 #[cfg(test)]
-pub(crate) use timeline::{TimelineEpochPersistEntry, TimelineEpochSummary};
+pub(crate) use timeline::TimelineEpochSummary;
+pub(crate) use timeline::{
+    ScannedTimelineFile, TimelineCompareMode, TimelineEpochLoadState, TimelineEpochSourceSpec,
+    TimelineEpochSpec, TimelineOpenRequest, TimelineSummary, scan_dated_raster_folder,
+};
 
 /// Lightweight raster-layer identity and visibility entry used by split-screen
 /// Swipe controls and export caption defaults without cloning full
@@ -173,13 +174,15 @@ pub(crate) struct RemoteCogSourceSpec {
 }
 
 impl RemoteCogSourceSpec {
-    pub(in crate::layers) fn to_persist(&self) -> RemoteAssetPersistInfo {
-        RemoteAssetPersistInfo {
-            canonical_url: veldmap_net::sanitize_url_for_persistence(&self.url)
-                .unwrap_or_else(|| veldmap_net::sanitize_url_for_display(&self.url)),
-            auth_mode: self.auth_mode,
+    pub(in crate::layers) fn to_saved_ref(&self) -> SavedRemoteAssetRef {
+        SavedRemoteAssetRef {
+            url: veldmap_net::sanitize_url_for_persistence(&self.url).unwrap_or_default(),
+            auth_mode: Some(self.auth_mode),
             external_bands: self.external_bands.clone(),
-            stac_item_href: self.stac_item_href.clone(),
+            stac_item_href: self
+                .stac_item_href
+                .as_deref()
+                .and_then(veldmap_net::sanitize_url_for_persistence),
             asset_key: self.asset_key.clone(),
         }
     }
@@ -190,9 +193,6 @@ impl RemoteCogSourceSpec {
 pub(crate) struct RemoteCogRequest {
     pub(crate) remote: RemoteCogSourceSpec,
     pub(crate) title: String,
-    /// When `true`, explicitly opens the asset on the `R8Uint` track with
-    /// [`crate::colormap::CategoricalPaletteId::Sentinel2Scl`].
-    pub(crate) is_scl: bool,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) style: Option<LayerStyleSpec>,

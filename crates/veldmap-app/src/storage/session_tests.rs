@@ -162,9 +162,11 @@ fn session_custom_tm_omitted_datum_defaults_to_wgs84() {
 #[test]
 fn session_normalize_rejects_out_of_range_poses_and_nan_opacity() {
     let mut session = AppSession::default();
-    let mut nan_layer = SavedLocalRasterEntry::default();
-    nan_layer.path = PathBuf::from("/tmp/a.tif");
-    nan_layer.opacity = f32::NAN;
+    let nan_layer = SavedLocalRasterEntry {
+        path: PathBuf::from("/tmp/a.tif"),
+        opacity: f32::NAN,
+        ..SavedLocalRasterEntry::default()
+    };
     session
         .open_layers
         .push(SavedLayerEntry::LocalRaster(nan_layer));
@@ -306,8 +308,8 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
 fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
     use crate::colormap::ColormapId;
     use crate::layers::{
-        OverlayPersistEntry, StacCogAuthMode, TimelineCompareMode, TimelineEpochPersistEntry,
-        TimelineEpochPersistSource,
+        SavedDiffStyle, SavedRemoteAssetRef, SavedTimelineEntry, SavedTimelineEpoch,
+        SavedTimelineEpochSource, StacCogAuthMode, TimelineCompareMode,
     };
     use crate::storage::project::ProjectFile;
 
@@ -315,57 +317,55 @@ fn timeline_entry_sanitizes_urls_and_round_trips_project_relative_paths() {
     let proj_path = tmp.path().join("study.veldmap.json");
     let local_tif = tmp.path().join("scenes").join("2024-06-01.tif");
 
-    let entry = SavedLayerEntry::from_persist(OverlayPersistEntry::Timeline(Box::new(
-        crate::layers::TimelinePersistEntry {
-            title: "Study Timeline".to_owned(),
-            visible: true,
-            opacity: 0.9,
-            epochs: vec![
-                TimelineEpochPersistEntry {
-                    label: "2024-06-01".to_owned(),
-                    date_label: "2024-06-01".to_owned(),
-                    sort_key: "0:2024-06-01".to_owned(),
-                    cloud_cover: Some(4.5),
-                    source: TimelineEpochPersistSource::LocalSingle {
-                        path: local_tif.clone(),
-                        crs_override: None,
-                    },
+    let entry = SavedLayerEntry::Timeline(Box::new(SavedTimelineEntry {
+        title: "Study Timeline".to_owned(),
+        visible: true,
+        opacity: 0.9,
+        epochs: vec![
+            SavedTimelineEpoch {
+                label: "2024-06-01".to_owned(),
+                date_label: "2024-06-01".to_owned(),
+                sort_key: "0:2024-06-01".to_owned(),
+                cloud_cover: Some(4.5),
+                source: SavedTimelineEpochSource::LocalSingle {
+                    path: local_tif.clone(),
+                    crs_override: None,
                 },
-                TimelineEpochPersistEntry {
-                    label: "2024-07-01".to_owned(),
-                    date_label: "2024-07-01".to_owned(),
-                    sort_key: "0:2024-07-01".to_owned(),
-                    cloud_cover: Some(12.0),
-                    source: TimelineEpochPersistSource::RemoteSingle {
-                        remote: crate::layers::RemoteAssetPersistInfo {
-                            canonical_url: "https://user:pw@cdn.example/b.tif?sig=secret_sas"
-                                .to_owned(),
-                            auth_mode: StacCogAuthMode::DirectCustom,
-                            external_bands: Vec::new(),
-                            stac_item_href: Some(
-                                "https://stac.example/items/i1?api_key=leak".to_owned(),
-                            ),
-                            asset_key: Some("visual".to_owned()),
-                        },
-                        is_scl: false,
-                    },
-                },
-            ],
-            recipe_id: None,
-            band_math_style: None,
-            single_style: None,
-            active_idx: 1,
-            compare: TimelineCompareMode::CrossFade {
-                ref_idx: 0,
-                blend_t: 0.4,
             },
-            max_cloud_cover: Some(25.0),
-            diff_colormap: ColormapId::RdBu,
+            SavedTimelineEpoch {
+                label: "2024-07-01".to_owned(),
+                date_label: "2024-07-01".to_owned(),
+                sort_key: "0:2024-07-01".to_owned(),
+                cloud_cover: Some(12.0),
+                source: SavedTimelineEpochSource::RemoteSingle {
+                    remote: SavedRemoteAssetRef {
+                        url: "https://user:pw@cdn.example/b.tif?sig=secret_sas".to_owned(),
+                        auth_mode: Some(StacCogAuthMode::DirectCustom),
+                        external_bands: Vec::new(),
+                        stac_item_href: Some(
+                            "https://stac.example/items/i1?api_key=leak".to_owned(),
+                        ),
+                        asset_key: Some("visual".to_owned()),
+                    },
+                },
+            },
+        ],
+        recipe_id: None,
+        band_math_style: None,
+        single_style: None,
+        active_idx: 1,
+        compare: TimelineCompareMode::CrossFade {
+            ref_idx: 0,
+            blend_t: 0.4,
+        },
+        max_cloud_cover: Some(25.0),
+        diff: SavedDiffStyle {
+            diff_colormap: Some(ColormapId::RdBu),
             diff_invert_colormap: false,
             diff_stretch_min: -0.5,
             diff_stretch_max: 0.5,
         },
-    )));
+    }));
 
     let project = ProjectFile {
         workspace: WorkspaceSnapshot {
@@ -515,7 +515,7 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
     use crate::band_math::BandMathMode;
     use crate::colormap::ColormapId;
     use crate::layers::{
-        BandAssetPersistEntry, BandMathStyleSpec, LayerStyleSpec, OverlayPersistEntry,
+        BandKeyWire, BandMathStyleSpec, LayerStyleSpec, SavedBandAssetSource, SavedBandMathEntry,
     };
     use crate::storage::project::ProjectFile;
 
@@ -566,36 +566,33 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
                         ..LayerStyleSpec::default()
                     }),
                 ),
-                SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
+                SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
                     title: "Per-channel RGB".to_owned(),
                     visible: true,
                     opacity: 1.0,
                     bands: vec![
-                        BandAssetPersistEntry::Local {
+                        SavedBandAssetSource::Local {
                             label: "R".to_owned(),
                             path: src_tif.clone(),
-                            band: BandKey::Index(0),
-                            band_name: None,
+                            band: BandKeyWire::from_band(BandKey::Index(0), None),
                             crs_override: None,
                         },
-                        BandAssetPersistEntry::Local {
+                        SavedBandAssetSource::Local {
                             label: "G".to_owned(),
                             path: src_tif.clone(),
-                            band: BandKey::Index(1),
-                            band_name: None,
+                            band: BandKeyWire::from_band(BandKey::Index(1), None),
                             crs_override: None,
                         },
-                        BandAssetPersistEntry::Local {
+                        SavedBandAssetSource::Local {
                             label: "B".to_owned(),
                             path: src_tif,
-                            band: BandKey::Index(2),
-                            band_name: None,
+                            band: BandKeyWire::from_band(BandKey::Index(2), None),
                             crs_override: None,
                         },
                     ],
                     qa: None,
-                    style: Box::new(bm_spec),
-                }),
+                    style: bm_spec,
+                })),
             ],
             ..WorkspaceSnapshot::default()
         },
@@ -610,7 +607,7 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
         panic!("expected LocalRaster");
     };
     assert_eq!(
-        lr0.style().expect("style").nodata_override,
+        lr0.style.as_ref().expect("style").nodata_override,
         NodataOverride::Value(-9999.0)
     );
 
@@ -618,14 +615,14 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
         panic!("expected LocalRaster");
     };
     assert_eq!(
-        lr1.style().expect("style").nodata_override,
+        lr1.style.as_ref().expect("style").nodata_override,
         NodataOverride::Disabled
     );
 
     let SavedLayerEntry::BandMath(bm) = &loaded.open_layers[2] else {
         panic!("expected BandMath");
     };
-    let restored = bm.style();
+    let restored = &bm.style;
     assert_eq!(restored.rgb_min, [0.02, 0.05, 0.08]);
     assert_eq!(restored.rgb_max, [0.35, 0.42, 0.50]);
 
@@ -653,42 +650,39 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
         panic!("expected LocalRaster");
     };
     assert_eq!(
-        lr_future.style().expect("style").nodata_override,
+        lr_future.style.as_ref().expect("style").nodata_override,
         NodataOverride::Source
     );
 }
 
 #[test]
 fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknown_preset() {
-    use crate::layers::{
-        DemMosaicPersistEntry, DemMosaicPreset, OverlayPersistEntry, ReliefStyleSpec,
-    };
+    use crate::layers::{DemMosaicPreset, ReliefStyleSpec, SavedDemMosaicEntry};
     use crate::storage::project::ProjectFile;
     use crate::terrain::{ReliefBlendMode, ReliefMode};
 
     let tmp = TestTempDir::new("veldmap-dem-mosaic-persist");
     let paths = StoragePaths::with_root(tmp.path());
-    let entry =
-        SavedLayerEntry::from_persist(OverlayPersistEntry::DemMosaic(DemMosaicPersistEntry {
-            title: "COP-DEM GLO-30".to_owned(),
-            preset: DemMosaicPreset::CopDemGlo30,
-            custom_base_url: Some(
-                "https://user:secret@mirror.example.org/copdem/?token=leak#frag".to_owned(),
-            ),
-            visible: true,
-            opacity: 0.85,
-            relief: ReliefStyleSpec {
-                mode: Some(ReliefMode::Slope),
-                blend_mode: Some(ReliefBlendMode::Normal),
-                sun_azimuth_deg: Some(315.0),
-                sun_altitude_deg: Some(45.0),
-                z_factor: Some(2.0),
-                slope_max_deg: Some(50.0),
-                colormap: Some(crate::colormap::ColormapId::Turbo),
-                invert_colormap: false,
-            },
-            terrain_drape: true,
-        }));
+    let entry = SavedLayerEntry::DemMosaic(SavedDemMosaicEntry {
+        title: "COP-DEM GLO-30".to_owned(),
+        preset: Some(DemMosaicPreset::CopDemGlo30),
+        custom_base_url: Some(
+            "https://user:secret@mirror.example.org/copdem/?token=leak#frag".to_owned(),
+        ),
+        visible: true,
+        opacity: 0.85,
+        relief: ReliefStyleSpec {
+            mode: Some(ReliefMode::Slope),
+            blend_mode: Some(ReliefBlendMode::Normal),
+            sun_azimuth_deg: Some(315.0),
+            sun_altitude_deg: Some(45.0),
+            z_factor: Some(2.0),
+            slope_max_deg: Some(50.0),
+            colormap: Some(crate::colormap::ColormapId::Turbo),
+            invert_colormap: false,
+        },
+        terrain_drape: true,
+    });
 
     let mut session = AppSession::default();
     session.open_layers.push(entry.clone());
@@ -710,8 +704,8 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
         Some("https://mirror.example.org/copdem")
     );
     assert!((dm.opacity - 0.85).abs() < 1e-6);
-    assert_eq!(dm.relief().mode, Some(ReliefMode::Slope));
-    assert_eq!(dm.relief().slope_max_deg, Some(50.0));
+    assert_eq!(dm.relief.mode, Some(ReliefMode::Slope));
+    assert_eq!(dm.relief.slope_max_deg, Some(50.0));
 
     // Forward-compatibility: unknown future preset degrades cleanly to CopDemGlo30.
     let proj_path = tmp.path().join("future_mosaic.veldmap.json");
@@ -836,8 +830,9 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
     use crate::band_math::BandMathMode;
     use crate::colormap::ColormapId;
     use crate::layers::{
-        BandAssetPersistEntry, BandMathStyleSpec, CatalogMosaicCompareMode, CatalogMosaicLens,
-        CatalogMosaicPersistEntry, DemMosaicPreset, OverlayPersistEntry,
+        BandKeyWire, BandMathStyleSpec, CatalogMosaicCompareMode, CatalogMosaicLens,
+        DemMosaicPreset, SavedBandAssetSource, SavedBandMathEntry, SavedCatalogMosaicEntry,
+        SavedDiffStyle,
     };
     use crate::storage::project::ProjectFile;
 
@@ -912,25 +907,24 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
     ));
     clock.set_auto_stream_paused(true);
 
-    let chm_entry = SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
+    let chm_entry = SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
         title: "Canopy Height".to_owned(),
         visible: true,
         opacity: 0.9,
         bands: vec![
-            BandAssetPersistEntry::Local {
+            SavedBandAssetSource::Local {
                 label: "DSM".to_owned(),
                 path: tmp.path().join("dsm.tif"),
                 crs_override: None,
-                band: BandKey::named("dsm_height"),
-                band_name: Some("dsm_height".to_owned()),
+                band: BandKeyWire::from_band(BandKey::named("dsm_height"), Some("dsm_height")),
             },
-            BandAssetPersistEntry::DemMosaic {
+            SavedBandAssetSource::DemMosaic {
                 label: "COP-DEM GLO-30".to_owned(),
-                preset: DemMosaicPreset::CopDemGlo30,
+                preset: Some(DemMosaicPreset::CopDemGlo30),
             },
         ],
         qa: None,
-        style: Box::new(BandMathStyleSpec {
+        style: BandMathStyleSpec {
             recipe_id: Some("chm".to_owned()),
             mode: BandMathMode::scalar(BandExpr::difference(0, 1), DiffSign::PostMinusPre),
             recipe_label: "CHM".to_owned(),
@@ -948,46 +942,45 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
             qa_schema: QaMaskSchema::landsat_qa_pixel(),
             qa_mask_enabled: false,
             qa_mask_bits: 0,
+        },
+    }));
+    let mosaic_entry = SavedLayerEntry::CatalogMosaic(Box::new(SavedCatalogMosaicEntry {
+        title: "Live S2 EVI".to_owned(),
+        sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
+        lens: Some(CatalogMosaicLens::analytical("evi")),
+        visible: true,
+        opacity: 0.85,
+        max_cloud_cover: 30.0,
+        compare: Some(CatalogMosaicCompareMode::ScalarDiff),
+        style: Some(BandMathStyleSpec {
+            recipe_id: Some("evi".to_owned()),
+            mode: BandMathMode::scalar(
+                BandExpr::parse("2.5 * (b0 - b1) / (b0 + 6.0 * b1 - 7.5 * b2 + 1.0)").expect("evi"),
+                DiffSign::PostMinusPre,
+            ),
+            recipe_label: "EVI".to_owned(),
+            output_unit: None,
+            requires_vertical_metres: false,
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+            stretch_min: -0.2,
+            stretch_max: 0.9,
+            default_scalar_range: (-0.2, 0.9),
+            rgb_min: [0.0; 3],
+            rgb_max: [0.35; 3],
+            default_rgb_range: ([0.0; 3], [0.35; 3]),
+            rgb_gamma: 1.0,
+            qa_schema: QaMaskSchema::sentinel2_scl(),
+            qa_mask_enabled: true,
+            qa_mask_bits: QaMaskSchema::sentinel2_scl().default_masked_bits(),
         }),
-    });
-    let mosaic_entry = SavedLayerEntry::from_persist(OverlayPersistEntry::CatalogMosaic(Box::new(
-        CatalogMosaicPersistEntry {
-            title: "Live S2 EVI".to_owned(),
-            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
-            lens: CatalogMosaicLens::analytical("evi"),
-            visible: true,
-            opacity: 0.85,
-            max_cloud_cover: 30.0,
-            compare: CatalogMosaicCompareMode::ScalarDiff,
-            style: BandMathStyleSpec {
-                recipe_id: Some("evi".to_owned()),
-                mode: BandMathMode::scalar(
-                    BandExpr::parse("2.5 * (b0 - b1) / (b0 + 6.0 * b1 - 7.5 * b2 + 1.0)")
-                        .expect("evi"),
-                    DiffSign::PostMinusPre,
-                ),
-                recipe_label: "EVI".to_owned(),
-                output_unit: None,
-                requires_vertical_metres: false,
-                colormap: ColormapId::RdYlGn,
-                invert_colormap: false,
-                stretch_min: -0.2,
-                stretch_max: 0.9,
-                default_scalar_range: (-0.2, 0.9),
-                rgb_min: [0.0; 3],
-                rgb_max: [0.35; 3],
-                default_rgb_range: ([0.0; 3], [0.35; 3]),
-                rgb_gamma: 1.0,
-                qa_schema: QaMaskSchema::sentinel2_scl(),
-                qa_mask_enabled: true,
-                qa_mask_bits: QaMaskSchema::sentinel2_scl().default_masked_bits(),
-            },
-            diff_colormap: ColormapId::RdBu,
+        diff: SavedDiffStyle {
+            diff_colormap: Some(ColormapId::RdBu),
             diff_invert_colormap: false,
             diff_stretch_min: -0.5,
             diff_stretch_max: 0.5,
         },
-    )));
+    }));
 
     let proj_path = tmp.path().join("v1_workspace.veldmap.json");
     let proj = ProjectFile {
@@ -1037,7 +1030,7 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
             ..
         }
     ));
-    let chm_spec = loaded_chm.style();
+    let chm_spec = &loaded_chm.style;
     assert!(chm_spec.requires_vertical_metres);
     assert_eq!(chm_spec.output_unit.as_deref(), Some("m"));
     assert_eq!(chm_spec.qa_schema.id(), "landsat_qa_pixel");
@@ -1394,7 +1387,7 @@ fn v1_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
         SavedLayerEntry::BandMath(bm) => {
             assert_eq!(bm.bands[0].local_crs_override(), None);
             assert_eq!(
-                bm.style().mode.diff_sign(),
+                bm.style.mode.diff_sign(),
                 veldmap_core::expr::DiffSign::PostMinusPre
             );
         }
@@ -1403,7 +1396,7 @@ fn v1_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
     match &loaded.open_layers[2] {
         SavedLayerEntry::BandMath(bm) => {
             // Unknown future `mode` fell back to default 2-band scalar NDVI mode.
-            assert_eq!(bm.style().mode.required_bands(), 2);
+            assert_eq!(bm.style.mode.required_bands(), 2);
         }
         other => panic!("expected BandMath at index 2, got {other:?}"),
     }
@@ -1432,8 +1425,8 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     use veldmap_core::tile::BandKey;
 
     use crate::layers::{
-        LocalBandRoleOverride, LocalLensSpec, OverlayPersistEntry, RemoteAssetPersistInfo,
-        StacCogAuthMode,
+        LocalBandRoleOverride, LocalLensSpec, SavedLocalRasterEntry, SavedRemoteAssetRef,
+        SavedRemoteCogEntry, StacCogAuthMode,
     };
 
     let dir = TestTempDir::new("v1-remote-cog-local-lens");
@@ -1441,17 +1434,17 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     let mut session = AppSession::default();
 
     // 1. Remote COG with active reversible LocalLens.
-    session.open_layers.push(SavedLayerEntry::from_persist(
-        OverlayPersistEntry::RemoteCog {
-            remote: RemoteAssetPersistInfo {
-                canonical_url: "https://example.org/drone_ms.tif".to_owned(),
-                auth_mode: StacCogAuthMode::None,
+    session
+        .open_layers
+        .push(SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
+            remote: SavedRemoteAssetRef {
+                url: "https://example.org/drone_ms.tif".to_owned(),
+                auth_mode: Some(StacCogAuthMode::None),
                 external_bands: Vec::new(),
                 stac_item_href: None,
                 asset_key: None,
             },
             title: "Remote Multispectral COG".to_owned(),
-            is_scl: false,
             visible: true,
             opacity: 0.9,
             style: None,
@@ -1464,13 +1457,13 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
                 }],
                 style: None,
             })),
-        },
-    ));
+        }));
 
     // 2. Local raster reverted to raw bands (`recipe_id == ""`) while retaining
     //    custom `▸ Raw Bands` role overrides.
-    session.open_layers.push(SavedLayerEntry::from_persist(
-        OverlayPersistEntry::LocalRaster {
+    session
+        .open_layers
+        .push(SavedLayerEntry::LocalRaster(SavedLocalRasterEntry {
             path: PathBuf::from("/tmp/generic_4band.tif"),
             visible: true,
             opacity: 1.0,
@@ -1492,8 +1485,7 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
                 ],
                 style: None,
             })),
-        },
-    ));
+        }));
 
     session
         .save(&paths)
@@ -1504,7 +1496,8 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     match &loaded.open_layers[0] {
         SavedLayerEntry::RemoteCog(e) => {
             let lens = e
-                .local_lens()
+                .local_lens
+                .as_deref()
                 .expect("RemoteCog local_lens must round-trip");
             assert_eq!(lens.recipe_id, "ndvi");
             assert_eq!(lens.role_overrides.len(), 1);
@@ -1517,7 +1510,8 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     match &loaded.open_layers[1] {
         SavedLayerEntry::LocalRaster(e) => {
             let retained = e
-                .local_lens()
+                .local_lens
+                .as_deref()
                 .expect("inactive role_overrides must survive raw-band revert");
             assert!(retained.recipe_id.is_empty());
             assert_eq!(retained.role_overrides.len(), 2);

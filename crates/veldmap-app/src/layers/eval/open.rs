@@ -35,7 +35,6 @@ fn open_remote_cog_blocking(
     workspace_epoch: u64,
     flight_cache: &StacItemFlightCache,
     remote: &RemoteCogSourceSpec,
-    is_scl: bool,
     cancel: &CancelToken,
 ) -> Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), String> {
     if cancel.is_cancelled() {
@@ -47,7 +46,6 @@ fn open_remote_cog_blocking(
             url: remote.url.clone(),
             auth_mode: remote.auth_mode,
             external_bands: remote.external_bands.clone(),
-            is_scl,
             stac_item_href: remote.stac_item_href.clone(),
             asset_key: remote.asset_key.clone(),
             refresh_policy: remote.refresh_policy.clone(),
@@ -197,13 +195,12 @@ pub(crate) fn open_timeline_epoch_for_eval(
                 single_nodata_override,
             )
         }
-        TimelineEpochSourceSpec::RemoteSingle { remote, is_scl } => {
+        TimelineEpochSourceSpec::RemoteSingle { remote } => {
             let (range, source, frame) = open_remote_cog_blocking(
                 rt,
                 eval_ctx.workspace_epoch,
                 &eval_ctx.flight_cache,
                 remote,
-                *is_scl,
                 cancel,
             )?;
             build_single_epoch_eval_spec(
@@ -450,7 +447,7 @@ fn open_band_asset_for_eval(
             band,
         } => {
             let (prefetcher, source, frame) =
-                open_remote_cog_blocking(rt, workspace_epoch, flight_cache, remote, is_qa, cancel)
+                open_remote_cog_blocking(rt, workspace_epoch, flight_cache, remote, cancel)
                     .map_err(|e| format!("{label}: {e}"))?;
             (source, frame, Some(prefetcher), *band, Some(remote.clone()))
         }

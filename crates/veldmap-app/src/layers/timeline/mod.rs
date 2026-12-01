@@ -35,9 +35,8 @@ pub(crate) use scan::{ScannedTimelineFile, scan_dated_raster_folder};
 #[cfg(test)]
 pub(crate) use types::TimelineEpochSummary;
 pub(crate) use types::{
-    TimelineCompareMode, TimelineEpochLoadState, TimelineEpochPersistEntry,
-    TimelineEpochPersistSource, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
-    TimelineSummary,
+    TimelineCompareMode, TimelineEpochLoadState, TimelineEpochSourceSpec, TimelineEpochSpec,
+    TimelineOpenRequest, TimelineSummary,
 };
 
 /// Maximum number of epochs kept open concurrently inside one `Timeline` layer.

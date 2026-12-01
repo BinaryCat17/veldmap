@@ -17,10 +17,11 @@ use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
-use crate::layers::{CatalogMosaicLens, DemMosaicPreset};
+use crate::layers::{
+    CatalogMosaicLens, DemMosaicPreset, SavedCatalogMosaicEntry, SavedDemMosaicEntry,
+};
 use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, VectorStyle};
 
-use super::layers::{SavedCatalogMosaicEntry, SavedDemMosaicEntry};
 use super::session::{
     SavedCameraPose, SavedLayerEntry, SavedVectorEntry, WorkspaceSnapshot, deserialize_v1_version,
 };

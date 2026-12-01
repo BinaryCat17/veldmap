@@ -18,7 +18,7 @@ use veldmap_raster::{
     RegionChunkValues, SampleType,
 };
 
-use crate::colormap::sentinel2_scl_class_name;
+use crate::colormap::CategoricalPaletteId;
 
 use super::super::RemoteCogSourceSpec;
 use super::super::asset::RasterAsset;
@@ -140,7 +140,7 @@ pub(super) struct DiffEpochProbeSpec {
 pub(super) enum SceneProbeContent {
     Single {
         input: Box<ProbeBandInput>,
-        is_scl_palette: bool,
+        categorical_palette: Option<CategoricalPaletteId>,
     },
     BandMath {
         expr: Option<Box<CompiledBandExpr>>,
@@ -278,7 +278,7 @@ fn make_bm_operand_slots(
 fn build_scene_probe_job(
     scene: &ResolvedScene<'_>,
     band_math_style: Option<&BandMathStyle>,
-    is_scl_palette: bool,
+    categorical_palette: Option<CategoricalPaletteId>,
     target: ProbeTarget,
     capture_remote_refresh: bool,
 ) -> SceneProbeJob {
@@ -291,7 +291,7 @@ fn build_scene_probe_job(
                 1.0,
                 capture_remote_refresh,
             )),
-            is_scl_palette,
+            categorical_palette,
         },
         ResolvedSceneContent::BandSet { bands, qa } => {
             if let Some(style) = band_math_style {
@@ -317,7 +317,7 @@ fn build_scene_probe_job(
                         1.0,
                         capture_remote_refresh,
                     )),
-                    is_scl_palette,
+                    categorical_palette,
                 }
             }
         }
@@ -432,7 +432,7 @@ pub(super) fn build_layer_probe_job(
         ResolvedProbeTarget::SceneStack {
             scenes,
             band_math_style,
-            is_scl_palette,
+            categorical_palette,
             ..
         } => {
             let any_remote = scenes.iter().any(|s| s.content.is_remote());
@@ -442,7 +442,7 @@ pub(super) fn build_layer_probe_job(
                     build_scene_probe_job(
                         s,
                         *band_math_style,
-                        *is_scl_palette,
+                        *categorical_palette,
                         resolved.target,
                         capture_remote_refresh,
                     )
@@ -978,7 +978,7 @@ pub(super) fn eval_layer_probe_job(
                 let val = match &mut scene.content {
                     SceneProbeContent::Single {
                         input,
-                        is_scl_palette,
+                        categorical_palette,
                     } => match sampler.sample_band(input) {
                         ProbeStep::Cancelled => return None,
                         ProbeStep::Ok(BandSample::Rgba(rgba))
@@ -1004,13 +1004,8 @@ pub(super) fn eval_layer_probe_job(
                             return Some(EvaluatedProbe {
                                 value: CursorReadoutValue::Categorical {
                                     class_id,
-                                    class_name: (*is_scl_palette)
-                                        .then(|| {
-                                            u16::try_from(class_id)
-                                                .ok()
-                                                .and_then(sentinel2_scl_class_name)
-                                        })
-                                        .flatten(),
+                                    class_name: categorical_palette
+                                        .and_then(|pal| pal.class_name(class_id)),
                                 },
                                 provenance: scene.provenance.clone(),
                                 pixel: scene.pixel,

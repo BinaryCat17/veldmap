@@ -8,25 +8,25 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use veldmap_core::geo::Camera;
+use veldmap_storage::wire::{
+    SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default,
+    deserialize_lossy_tagged_vec_slots,
+};
 use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
+#[cfg(test)]
+pub(crate) use crate::layers::SavedLocalRasterEntry;
+pub(crate) use crate::layers::{
+    SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
+};
+use crate::layers::{default_one_f32, default_true};
 use crate::vectors::VectorStyle;
 use crate::{clamp_opacity, clamp_unit_ratio};
 
-#[cfg(test)]
-pub(crate) use super::layers::SavedLocalRasterEntry;
-pub(crate) use super::layers::{
-    SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
-};
-use super::layers::{default_one_f32, default_true};
 use super::settings::{BasemapSelection, CUSTOM_MAX_LEVEL_RANGE};
 use super::sites::is_known_builtin_aoi;
-use super::wire::{
-    SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default,
-    deserialize_lossy_tagged_vec_slots,
-};
 
 /// Current on-disk schema version for both `session.json` and portable
 /// `.veldmap.json` project files (`v1`: unified [`WorkspaceSnapshot`] with

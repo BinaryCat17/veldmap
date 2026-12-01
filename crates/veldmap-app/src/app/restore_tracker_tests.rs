@@ -8,8 +8,8 @@ use super::*;
 use crate::band_math::BandMathMode;
 use crate::colormap::ColormapId;
 use crate::layers::{
-    BandAssetPersistEntry, BandMathStyleSpec, CrsOverride, LayerStyleSpec, OverlayPersistEntry,
-    StacCogAuthMode, StretchPreset,
+    BandKeyWire, BandMathStyleSpec, CrsOverride, LayerStyleSpec, SavedBandAssetSource,
+    SavedBandMathEntry, SavedRemoteAssetRef, SavedRemoteCogEntry, StacCogAuthMode, StretchPreset,
 };
 
 #[test]
@@ -34,53 +34,50 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
         Some(&CrsOverride::Epsg(32637)),
         Some(&custom_style),
     );
-    let saved_remote = SavedLayerEntry::from_persist(OverlayPersistEntry::RemoteCog {
-        remote: crate::layers::RemoteAssetPersistInfo {
-            canonical_url: "https://example.org/s2/B08.tif".to_owned(),
-            auth_mode: StacCogAuthMode::DirectCustom,
+    let saved_remote = SavedLayerEntry::RemoteCog(SavedRemoteCogEntry {
+        remote: SavedRemoteAssetRef {
+            url: "https://example.org/s2/B08.tif".to_owned(),
+            auth_mode: Some(StacCogAuthMode::DirectCustom),
             external_bands: Vec::new(),
             stac_item_href: Some("https://stac.example.org/items/1".to_owned()),
             asset_key: Some("nir".to_owned()),
         },
         title: "S2 NIR".to_owned(),
-        is_scl: false,
         visible: true,
         opacity: 0.9,
         style: Some(custom_style.clone()),
         local_lens: None,
     });
-    let saved_bm = SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
+    let saved_bm = SavedLayerEntry::BandMath(Box::new(SavedBandMathEntry {
         title: "NDVI + SCL".to_owned(),
         visible: true,
         opacity: 0.85,
         bands: vec![
-            BandAssetPersistEntry::Remote {
+            SavedBandAssetSource::Remote {
                 label: "NIR".to_owned(),
-                remote: crate::layers::RemoteAssetPersistInfo {
-                    canonical_url: "https://example.org/b08.tif".to_owned(),
-                    auth_mode: StacCogAuthMode::None,
+                remote: SavedRemoteAssetRef {
+                    url: "https://example.org/b08.tif".to_owned(),
+                    auth_mode: Some(StacCogAuthMode::None),
                     external_bands: Vec::new(),
                     stac_item_href: None,
                     asset_key: Some("B08".to_owned()),
                 },
-                band: BandKey::Index(0),
-                band_name: None,
+                band: BandKeyWire::from_band(BandKey::Index(0), None),
             },
-            BandAssetPersistEntry::Remote {
+            SavedBandAssetSource::Remote {
                 label: "Red".to_owned(),
-                remote: crate::layers::RemoteAssetPersistInfo {
-                    canonical_url: "https://example.org/b04.tif".to_owned(),
-                    auth_mode: StacCogAuthMode::None,
+                remote: SavedRemoteAssetRef {
+                    url: "https://example.org/b04.tif".to_owned(),
+                    auth_mode: Some(StacCogAuthMode::None),
                     external_bands: Vec::new(),
                     stac_item_href: None,
                     asset_key: Some("B04".to_owned()),
                 },
-                band: BandKey::Index(0),
-                band_name: None,
+                band: BandKeyWire::from_band(BandKey::Index(0), None),
             },
         ],
         qa: None,
-        style: Box::new(BandMathStyleSpec {
+        style: BandMathStyleSpec {
             recipe_id: Some("ndvi".to_owned()),
             mode: BandMathMode::scalar(BandExpr::normalized_diff(0, 1), DiffSign::PostMinusPre),
             recipe_label: "NDVI".to_owned(),
@@ -98,8 +95,8 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
             qa_schema: QaMaskSchema::sentinel2_scl(),
             qa_mask_enabled: false,
             qa_mask_bits: 0,
-        }),
-    });
+        },
+    }));
 
     let id_local = tracker.alloc_restore_id();
     let id_remote = tracker.alloc_restore_id();

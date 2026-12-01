@@ -42,9 +42,7 @@ use super::layer::LayerKind;
 use super::remote_opener::RemoteOpenTracker;
 use super::runtime::{OverlayRuntime, OverlayRuntimeDeps};
 use super::stack::{LayerStack, OverlayLayer};
-use super::{
-    CrsOverride, CursorReadout, LayerId, LayerListEntry, LayerSummary, OverlayPersistEntry,
-};
+use super::{CrsOverride, CursorReadout, LayerId, LayerListEntry, LayerSummary, SavedLayerEntry};
 
 pub(crate) use edits::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayMutation, ReliefEdit, SingleRasterEdit,
@@ -644,7 +642,7 @@ impl OverlayManager {
     /// their [`LayerId`] in painter's order (bottom-to-top).
     pub(crate) fn saved_entries_iter(
         &self,
-    ) -> impl Iterator<Item = (LayerId, OverlayPersistEntry)> + '_ {
+    ) -> impl Iterator<Item = (LayerId, SavedLayerEntry)> + '_ {
         self.stack
             .layers()
             .iter()
