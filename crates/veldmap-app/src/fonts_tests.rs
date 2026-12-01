@@ -39,8 +39,40 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Parse a Rust Unicode escape `u{HEX}` immediately following a backslash,
+/// returning the decoded `char` and the number of bytes consumed after `\`.
+fn parse_unicode_escape(after_backslash: &str) -> Option<(char, usize)> {
+    let body = after_backslash.strip_prefix("u{")?;
+    let close_idx = body.find('}')?;
+    let raw_hex = &body[..close_idx];
+    let mut value = 0u32;
+    let mut digits = 0usize;
+    for byte in raw_hex.bytes() {
+        if byte == b'_' {
+            continue;
+        }
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a' + 10),
+            b'A'..=b'F' => u32::from(byte - b'A' + 10),
+            _ => return None,
+        };
+        digits += 1;
+        if digits > 6 {
+            return None;
+        }
+        value = (value << 4) | digit;
+    }
+    if digits == 0 {
+        return None;
+    }
+    let ch = char::from_u32(value)?;
+    Some((ch, 2 + close_idx + 1))
+}
+
 /// Extract every non-ASCII character appearing inside Rust string or char
-/// literals in `source`, skipping `//` and nested `/* ... */` comments.
+/// literals (including `\u{...}` escapes) in `source`, skipping `//` and
+/// nested `/* ... */` comments.
 fn collect_non_ascii_literal_chars(source: &str) -> Vec<(usize, char)> {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -117,7 +149,18 @@ fn collect_non_ascii_literal_chars(source: &str) -> Vec<(usize, char)> {
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    if let Some((ch, consumed)) = parse_unicode_escape(&source[i + 1..]) {
+                        if !ch.is_ascii() {
+                            found.push((line, ch));
+                        }
+                        i += 1 + consumed;
+                        continue;
+                    }
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    let next_len = source[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + next_len;
                     continue;
                 }
                 if bytes[i] == b'"' {
@@ -139,9 +182,22 @@ fn collect_non_ascii_literal_chars(source: &str) -> Vec<(usize, char)> {
             let rest = &source[i + 1..];
             if let Some(ch) = rest.chars().next() {
                 if ch == '\\' {
-                    // Skip escaped char literal such as `'\''` or `'\u{25CE}'`.
-                    if let Some(end) = rest[1..].find('\'') {
-                        i += 1 + 1 + end + 1;
+                    if let Some((esc, consumed)) = parse_unicode_escape(&rest[1..]) {
+                        let after = i + 2 + consumed;
+                        if after < len && bytes[after] == b'\'' {
+                            if !esc.is_ascii() {
+                                found.push((line, esc));
+                            }
+                            i = after + 1;
+                            continue;
+                        }
+                    }
+                    // Skip other escaped char literals (`'\''`, `'\\'`, `'\n'`, `'\x7F'`),
+                    // starting after the escaped byte so `'\''` does not stop on its own `'`.
+                    if let Some(after_esc) = rest.get(2..)
+                        && let Some(end) = after_esc.find('\'')
+                    {
+                        i += 3 + end + 1;
                         continue;
                     }
                 } else {
@@ -229,8 +285,28 @@ fn dejavu_fonts_are_primary_and_cover_non_latin_scripts_and_gis_symbols() {
 }
 
 #[test]
+fn collect_non_ascii_literal_chars_handles_escapes_and_quoted_chars() {
+    let sample = concat!(
+        "// comment \u{2316}\n",
+        "/* nested /* \u{2316} */ */\n",
+        "let a = ['\\'', '\"', '\u{25CE}', '\\u{0394}'];\n",
+        "let b = \"\\u{00_B7} \\\n\u{00B0}\";\n",
+    );
+    assert_eq!(
+        collect_non_ascii_literal_chars(sample),
+        vec![
+            (3, '\u{25CE}'),
+            (3, '\u{0394}'),
+            (4, '\u{00B7}'),
+            (5, '\u{00B0}'),
+        ]
+    );
+}
+
+#[test]
 fn all_non_ascii_ui_glyphs_in_veldmap_app_resolve_in_dejavu_sans() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let self_file = src_root.join("fonts_tests.rs");
     let mut files = Vec::new();
     collect_rs_files(&src_root, &mut files);
     files.sort();
@@ -243,6 +319,9 @@ fn all_non_ascii_ui_glyphs_in_veldmap_app_resolve_in_dejavu_sans() {
     let mut missing: Vec<String> = Vec::new();
 
     for path in files {
+        if path == self_file {
+            continue;
+        }
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let rel = path.strip_prefix(&src_root).unwrap_or(&path);
@@ -261,9 +340,10 @@ fn all_non_ascii_ui_glyphs_in_veldmap_app_resolve_in_dejavu_sans() {
         }
     }
 
+    let bullseye_loc = seen_glyphs.get(&'\u{25CE}');
     assert!(
-        seen_glyphs.contains_key(&'\u{25CE}'),
-        "expected U+25CE ('◎') from cadastral.rs to be verified by the scan"
+        bullseye_loc.is_some_and(|loc| loc.contains("cadastral.rs")),
+        "expected U+25CE from cadastral.rs to be verified by the scan, got {bullseye_loc:?}"
     );
     assert!(
         missing.is_empty(),

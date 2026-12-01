@@ -312,7 +312,7 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 - [ ] **Versioning, schema freeze & release packaging:**
   - Bump workspace version `0.5.0` → `1.0.0`, publish `CHANGELOG.md`, and freeze the unified `v3` `session.json` / `.veldmap.json` schema compatibility contract.
   - Add tag-triggered cross-OS release packaging workflows (Windows archive/installer with `longPathAware` manifest & app icon, macOS `.app`/`.dmg`, Linux tarball/AppImage + `.desktop`).
-  - **Legal compliance gate:** Bundle `LICENSE`, `THIRD_PARTY_NOTICES.md` (including Ubuntu Font License, GeoNames `CC BY 4.0` if bundled, and EOX `CC BY-NC-SA 4.0` notices), and `UFL.txt` in every release archive.
+  - **Legal compliance gate:** Bundle `LICENSE` and `THIRD_PARTY_NOTICES.md` (including DejaVu Bitstream Vera / Arev font licenses, GeoNames `CC BY 4.0` if bundled, and EOX `CC BY-NC-SA 4.0` notices) in every release archive.
 
 ---
 
