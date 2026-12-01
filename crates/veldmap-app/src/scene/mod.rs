@@ -1017,6 +1017,7 @@ impl SceneState {
         if is_vector_path(path) {
             self.begin_open_vector(OpenVectorRequest {
                 path,
+                layer_name: None,
                 fly_to,
                 visible: true,
                 opacity: 1.0,

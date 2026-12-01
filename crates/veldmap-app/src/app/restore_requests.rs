@@ -91,6 +91,7 @@ pub(super) fn build_layer_open_spec(
             visible: e.visible,
             opacity: e.opacity,
             style: e.style(),
+            local_lens: e.local_lens(),
             fly_to: false,
             restore_id: Some(restore_id),
         }),
@@ -191,6 +192,7 @@ pub(super) fn build_layer_open_spec(
             let qa_mask_enabled = style.as_ref().is_none_or(|s| s.qa_mask_enabled);
             LayerOpenSpec::CatalogMosaic(CatalogMosaicOpenRequest {
                 title: e.title.clone(),
+                sensor_profile_id: e.sensor_profile_id.clone(),
                 lens: e.lens(),
                 visible: e.visible,
                 opacity: e.opacity,

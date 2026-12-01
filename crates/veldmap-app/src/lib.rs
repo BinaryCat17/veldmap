@@ -4,41 +4,61 @@
 //! and `naga` shader validation.
 //!
 //! ## Internal Modules
-//! - `analytics` — Off-UI-thread multi-polygon AOI zonal statistics, 1D pixel
+//! - `analytics` — Off-UI-thread multi-polygon AOI zonal statistics (including
+//!   pixelwise co-valid `dNBR` diff, Forestry 2-layer native-grid joins, and
+//!   bounded live `CatalogMosaicSeriesPlan` multi-epoch series), Agronomy
+//!   Leaderboard / Forestry Stand KPIs & `< 1 ms` choropleths, 1D pixel
 //!   time-series, bounded-memory quantiles, and RFC 4180 CSV export.
-//! - `app` — Top-level `eframe::App` shell, input/tool state, native `rfd`
-//!   dialogs, `egui_wgpu::CallbackResources` bridge, and session restoration.
-//! - `band_math` — Dependency-free Band Math formula contract and shared RGB
-//!   gamma bounds.
-//! - `basemap` — Bundled NASA Blue Marble & live HTTP basemap policy/streaming.
+//! - `app` — Top-level `eframe::App` shell (`VeldmapApp` with `App::logic`
+//!   `CloseGuard`), input/tool state, non-blocking `rfd` dialogs, PNG export
+//!   coordinator & printable template DTO assembly, split-screen swipe,
+//!   `egui_wgpu::CallbackResources` bridge, and `v3` session/Site restoration.
+//! - `band_math` — Dependency-free `BandMathMode` (`BandExpr` + `DiffSign` /
+//!   RGB) contract and shared RGB gamma bounds.
+//! - `basemap` — `TileStreamManager` managing Pass-1 bundled/live basemaps and
+//!   multi-source Pass-2 transparent XYZ overlays with BYOK profiles.
 //! - `colormap` — Linear-light scientific colormaps & categorical palettes.
-//! - `export` — Pure-Rust CPU cartographic PNG overlay compositor (metric scale
-//!   bar, rotated North arrow, scientific colorbar, and caption pill).
+//! - `export` — Off-UI-thread cartographic PNG compositor (quick viewport
+//!   overlay & printable framed map templates via `skrifa` + bundled DejaVu
+//!   Sans / Sans Mono) and streaming Float32 GeoTIFF export engine.
 //! - `format` — Pure-Rust GIS display formatters (coordinates, MGRS, metric
 //!   distances, GSD, areas, and 1–2–5 scale bar geometry).
 //! - `gpu_tiles` — Bounded `GpuTileCache` and enqueue-bounded `PendingUploads`.
-//! - `layers` — `OverlayManager`, `LayerStack`, multi-asset `BandMath`,
-//!   multi-temporal `Timeline`, background I/O/decode/tile-write orchestration,
-//!   and CPU cursor probing.
+//! - `layers` — `OverlayManager`, `LayerStack`, unified `RemotePrefetcher`,
+//!   reversible `LocalLens`, composition-only `AsyncSlotCache` / asset-only
+//!   `SceneContent`, multi-asset `BandMath` (including `DemMosaic` operands),
+//!   multi-temporal `Timeline`, live `DynamicSceneMosaic` (`CatalogTemporalMosaic`
+//!   and `DemMosaic`), shared `eval/` seam, background I/O/decode/tile-write
+//!   orchestration, and CPU cursor probing / Click-to-Inspect.
 //! - `measure` — Interactive Karney WGS84 distance/area measurement session.
 //! - `omnibar` — 5-Tier Local-First Omnibar orchestrator and opt-in Enter-only
 //!   online Nominatim geocoder controller.
-//! - `render` — Offscreen two-pass `wgpu` `GlobeRenderer` (Pass 1
-//!   body + segmented depth-less Pass 2 overlays, `BandMath` / `TemporalDiff` /
-//!   `TemporalCrossFade` scratch pool, split-screen swipe scissors, vectors,
-//!   and procedural graticule).
-//! - `scene` — `SceneState` mediator coordinating camera snapshots, caches,
-//!   VRAM budgeting, and deterministic shutdown.
-//! - `stac` — Cloud/STAC search session, named profiles & `401`/`403` refresh,
-//!   MGRS-tile timeline grouping, AOI state, and read-only UI DTOs.
-//! - `storage` — `settings.json`, `session.json`, portable `.veldmap.json`
-//!   project files, tagged layer schemas, and `DiskCacheWorker`.
+//! - `render` — Offscreen two-pass `wgpu` `GlobeRenderer` (Pass 1 body +
+//!   segmented depth-less Pass 2 overlays, `BandExpr` VM & boolean-`R8Uint`
+//!   `QaMaskSchema` scratch pool, `scratch_present.wgsl`, analytical `Relief`
+//!   & Terrain Drape, skirt-free Pass-2 XYZ overlays, `BetweenLayers` +
+//!   zero-VRAM `IntraLayerEpochs` swipe scissors, per-vertex `Unorm8x4` styled
+//!   vectors, and procedural graticule).
+//! - `scene` — `SceneState` mediator coordinating `SceneClock`, camera
+//!   snapshots, caches, VRAM budgeting, two-layer `Offline Mode`, and
+//!   deterministic shutdown.
+//! - `stac` — Cloud/STAC search session, `SqliteCatalogCacheStore` bridge
+//!   (`catalog.sqlite3`), named profiles & `401`/`403` refresh, MGRS-tile
+//!   timeline grouping, AOI state, and read-only UI DTOs.
+//! - `storage` — `0600` `settings.json`, unified `v3` `WorkspaceSnapshot`
+//!   (`session.json`, portable `.veldmap.json` projects, `SavedSite` & curated
+//!   starter Sites), tagged layer schemas, and `DiskCacheWorker`.
 //! - `terrain` — Dependency-free analytical terrain relief domain types
 //!   (`ReliefMode`, `ReliefBlendMode`) and parameter clamping helpers.
 //! - `ui` — Presentation-only `egui` views emitting typed actions (zero
-//!   `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports).
-//! - `vectors` — Retained GeoJSON vector layers and background tessellation.
-//! - `worker` — Lightweight single-thread background worker primitive.
+//!   `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports) and shared
+//!   headless `egui::Context::run_ui` test harness.
+//! - `vectors` — Multi-format vector overlay subsystem (`.geojson`/`.gpkg`/
+//!   `.shp`), `FeatureTable` + `rstar` hit-testing, `< 1 ms` per-feature GPU
+//!   restyling, de-collided projected labels, Cadastral Parcel Table views,
+//!   and lightweight non-topological boundary authoring (`VectorEditSession`).
+//! - `worker` — Lightweight single-thread background worker (`SingleThreadWorker`)
+//!   and `JobController` primitive.
 
 #![forbid(unsafe_code)]
 

@@ -192,22 +192,49 @@ impl VeldmapApp {
                 }
             }
         }
-        let has_colorbar = self.scene.overlays().topmost_colorbar_info().is_some();
-        let export_busy = self.png_export.is_busy();
-        let export_notice = self.png_export.last_notice().map(str::to_owned);
-        let (export_open, export_opts) = self.png_export.modal_state_mut();
-        if let Some(ExportPngUiAction::SaveAs) = show_export_png_window(
-            ctx,
-            export_open,
-            export_opts,
-            ExportPngWindowInputs {
-                has_colorbar,
-                busy: export_busy,
-                last_notice: export_notice.as_deref(),
-            },
-        ) {
-            self.trigger_export_png_save_dialog(frame);
-            needs_repaint = true;
+        let png_modal_open = *self.png_export.modal_state_mut().0;
+        if png_modal_open {
+            let preview_pending = self.build_pending_png_export();
+            let has_colorbar = preview_pending
+                .legend
+                .as_ref()
+                .is_some_and(|l| l.colorbar.is_some());
+            let has_legend = preview_pending.legend.is_some();
+            let has_kpi_table = preview_pending.kpi_table.is_some();
+            let kpi_table_title = preview_pending.kpi_table.as_ref().map(|t| t.title.clone());
+            let provenance_preview = preview_pending.provenance.clone();
+            let crs_preview = Some(preview_pending.crs.primary_line());
+            let export_busy = self.png_export.is_busy();
+            let export_notice = self.png_export.last_notice().map(str::to_owned);
+            let (export_open, export_opts) = self.png_export.modal_state_mut();
+            let (png_action, _modal_rect) = show_export_png_window(
+                ctx,
+                export_open,
+                export_opts,
+                ExportPngWindowInputs {
+                    has_colorbar,
+                    has_legend,
+                    has_kpi_table,
+                    kpi_table_title: kpi_table_title.as_deref(),
+                    provenance_preview: provenance_preview.as_deref(),
+                    crs_preview: crs_preview.as_deref(),
+                    busy: export_busy,
+                    last_notice: export_notice.as_deref(),
+                },
+            );
+            match png_action {
+                Some(ExportPngUiAction::SaveAs) => {
+                    let frozen = self.build_pending_png_export();
+                    self.trigger_export_png_save_dialog(frozen, frame);
+                    needs_repaint = true;
+                }
+                Some(ExportPngUiAction::ResetCaption) => {
+                    let fresh = self.default_export_caption();
+                    self.png_export.reset_caption(fresh);
+                    needs_repaint = true;
+                }
+                None => {}
+            }
         }
         if self.panels.export_geotiff.open {
             let layers = self.scene.overlays().layer_list_entries();

@@ -237,7 +237,7 @@ jobs:
           )
           analytics_types_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
-              r"OverlayManager|VectorManager|SceneState|SingleThreadWorker|DrawVectorLayer)\b|"
+              r"OverlayManager|VectorManager|VectorEditSession|SceneState|SingleThreadWorker|DrawVectorLayer)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|export|measure|omnibar)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )
@@ -262,7 +262,7 @@ jobs:
           )
           export_types_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
-              r"OverlayManager|VectorManager|SceneState|SingleThreadWorker)\b|"
+              r"OverlayManager|VectorManager|VectorEditSession|SceneState|SingleThreadWorker)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|analytics|measure|omnibar)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )
@@ -273,9 +273,9 @@ jobs:
               if not rs_path.name.endswith("_tests.rs"):
                   for match in export_prod_only_forbidden.finditer(stripped):
                       errors.append(f"{rs_path}: forbidden production export/ reference `{match.group(0)}`")
-              if rs_path.name == "geotiff_types.rs":
+              if rs_path.name in ("geotiff_types.rs", "png_types.rs"):
                   for match in export_types_forbidden.finditer(stripped):
-                      errors.append(f"{rs_path}: forbidden export/geotiff_types.rs reference `{match.group(0)}`")
+                      errors.append(f"{rs_path}: forbidden export/{rs_path.name} reference `{match.group(0)}`")
 
           remote_transport_forbidden = re.compile(
               r"\b(HttpRangeSource|HttpRangeConfig|PrefetchPin)\b"

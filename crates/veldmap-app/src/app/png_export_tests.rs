@@ -1,3 +1,21 @@
+use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
+use veldmap_core::expr::DiffSign;
+
+use crate::colormap::ColormapId;
+use crate::export::{CartographicExportOptions, ExportMapLayout};
+use crate::layers::{
+    BandMathSummary, CatalogMosaicCompareMode, CatalogMosaicLens, CatalogMosaicSummary,
+    CatalogStreamKind, DemMosaicPreset, DemMosaicSummary, LayerId, LayerSummary, LayerSummaryKind,
+    ReliefSummary, TimelineCompareMode, TimelineEpochLoadState, TimelineEpochSummary,
+    TimelineSummary,
+};
+use crate::storage::settings::BasemapSelection;
+use crate::terrain::{ReliefBlendMode, ReliefMode};
+use crate::vectors::{
+    ParcelTableRow, ParcelTableSnapshot, VectorCategoryRule, VectorFillMode, VectorFormatKind,
+    VectorLayerId, VectorLayerSummary, VectorStyle,
+};
+
 use super::*;
 
 fn test_wakeup() -> Wakeup {
@@ -5,15 +23,142 @@ fn test_wakeup() -> Wakeup {
 }
 
 fn test_spec() -> CartographicOverlaySpec {
-    CartographicOverlaySpec {
-        pixels_per_point: 1.0,
-        m_per_pt: 10.0,
-        heading_deg: 0.0,
-        include_scale_bar: true,
-        include_north_arrow: true,
-        include_colorbar: false,
-        colorbar: None,
-        caption: None,
+    CartographicOverlaySpec::from_options(
+        &CartographicExportOptions::default(),
+        1.0,
+        10.0,
+        0.0,
+        None,
+    )
+}
+
+fn sample_band_math_summary(diff_sign: DiffSign) -> BandMathSummary {
+    BandMathSummary {
+        width: 512,
+        height: 512,
+        is_scalar: true,
+        formula_display: "(b0 - b1) / (b0 + b1)".to_owned(),
+        diff_sign,
+        recipe_label: "NDVI".to_owned(),
+        colormap: ColormapId::RdYlGn,
+        invert_colormap: false,
+        stretch_min: -0.2,
+        stretch_max: 0.9,
+        rgb_min: [0.0; 3],
+        rgb_max: [0.35; 3],
+        rgb_gamma: 1.0,
+        has_qa: true,
+        qa_schema: veldmap_core::domain::QaMaskSchema::sentinel2_scl(),
+        qa_mask_enabled: true,
+        qa_mask_bits: 1 << 9,
+        inputs: Vec::new(),
+        qa_label: None,
+        unit_warning: None,
+    }
+}
+
+fn sample_dem_drape(id: u64, visible: bool) -> LayerSummary {
+    LayerSummary {
+        id: LayerId::from_raw_for_test(id),
+        name: "COP-DEM GLO-30 (Terrain Drape)".to_owned(),
+        is_remote: true,
+        remote_url: None,
+        visible,
+        opacity: 0.5,
+        source_pixel_size_m: Some((30.0, 30.0)),
+        footprint: None,
+        in_flight: 0,
+        pass_active: false,
+        crs_label: "EPSG:4326 (WGS84 / EGM2008)".to_owned(),
+        datum_warning: None,
+        sample_info: "Global DEM".to_owned(),
+        detail_limit_level: 0,
+        last_error: None,
+        can_move_up: false,
+        can_move_down: false,
+        kind: LayerSummaryKind::DemMosaic(Box::new(DemMosaicSummary {
+            preset: DemMosaicPreset::CopDemGlo30,
+            relief: ReliefSummary {
+                mode: ReliefMode::Hillshade,
+                blend_mode: ReliefBlendMode::Multiply,
+                sun_azimuth_deg: 315.0,
+                sun_altitude_deg: 45.0,
+                z_factor: 1.0,
+                slope_max_deg: 45.0,
+                colormap: ColormapId::Inferno,
+                invert_colormap: false,
+                scale: 1.0,
+                offset: 0.0,
+                vertical_label: Some("m EGM2008".to_owned()),
+                gutter_fallback: false,
+            },
+            terrain_drape: true,
+            open_geocells: 1,
+            max_open_geocells: 16,
+            loading_geocells: 0,
+            failed_geocells: 0,
+            ocean_geocells_cached: 0,
+            visible_geocells: 1,
+            too_coarse: false,
+            last_error: None,
+        })),
+    }
+}
+
+fn sample_catalog_mosaic(
+    id: u64,
+    visible: bool,
+    too_coarse: bool,
+    temporal_mode: SceneTemporalMode,
+    compare: CatalogMosaicCompareMode,
+    diff_sign: DiffSign,
+) -> LayerSummary {
+    let has_cmp = compare != CatalogMosaicCompareMode::Single;
+    LayerSummary {
+        id: LayerId::from_raw_for_test(id),
+        name: "Sentinel-2 L2A".to_owned(),
+        is_remote: true,
+        remote_url: None,
+        visible,
+        opacity: 1.0,
+        source_pixel_size_m: Some((10.0, 10.0)),
+        footprint: None,
+        in_flight: 0,
+        pass_active: false,
+        crs_label: "MGRS UTM (Live STAC)".to_owned(),
+        datum_warning: None,
+        sample_info: "NDVI".to_owned(),
+        detail_limit_level: 0,
+        last_error: None,
+        can_move_up: false,
+        can_move_down: false,
+        kind: LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            active_stream_kind: Some(CatalogStreamKind::BandMath("ndvi".to_owned())),
+            too_coarse,
+            required_mpp: 120.0,
+            visible_mgrs_count: 1,
+            max_tiles: 6,
+            visible_open_scenes: 1,
+            loading_scenes: 0,
+            discovering_pages: 0,
+            hydrating_items: 0,
+            failed_scenes: 0,
+            max_cloud_cover: 35.0,
+            compare,
+            has_clock_comparison: has_cmp,
+            epoch_a_date: has_cmp.then(|| "2024-06-01".to_owned()),
+            epoch_b_date: "2024-07-15".to_owned(),
+            temporal_mode,
+            discovered_ticks: Vec::new(),
+            winning_center_date: UtcDate::new(2024, 7, 14),
+            band_math: sample_band_math_summary(diff_sign),
+            diff_colormap: ColormapId::RdBu,
+            diff_invert_colormap: false,
+            diff_stretch_min: -0.5,
+            diff_stretch_max: 0.5,
+            last_error: None,
+        })),
     }
 }
 
@@ -45,14 +190,42 @@ fn abort_unsubmitted_capture_aborts_armed_only_and_ignores_submitted() {
 }
 
 #[test]
+fn open_modal_refreshes_stale_auto_caption_but_preserves_user_edited_title() {
+    let mut ctrl = PngExportController::new(test_wakeup());
+    ctrl.open_modal("Sentinel-2 \u{00B7} Single Pass \u{00B7} 2024-07-14 UTC".to_owned());
+    assert_eq!(
+        ctrl.options().caption_text,
+        "Sentinel-2 \u{00B7} Single Pass \u{00B7} 2024-07-14 UTC"
+    );
+
+    // Switching Site/date/Lens without editing the caption refreshes it cleanly.
+    ctrl.open_modal("Forestry \u{00B7} Single Pass \u{00B7} 2024-08-20 UTC".to_owned());
+    assert_eq!(
+        ctrl.options().caption_text,
+        "Forestry \u{00B7} Single Pass \u{00B7} 2024-08-20 UTC"
+    );
+
+    // User custom edit is preserved across reopen until explicitly reset or cleared.
+    ctrl.modal_state_mut().1.caption_text = "My Custom Field Report".to_owned();
+    ctrl.open_modal("Other Site \u{00B7} 2024-09-01 UTC".to_owned());
+    assert_eq!(ctrl.options().caption_text, "My Custom Field Report");
+
+    // Explicit Reset restores auto-caption tracking.
+    ctrl.reset_caption("Other Site \u{00B7} 2024-09-01 UTC".to_owned());
+    assert_eq!(
+        ctrl.options().caption_text,
+        "Other Site \u{00B7} 2024-09-01 UTC"
+    );
+    ctrl.open_modal("Next Date \u{00B7} 2024-10-01 UTC".to_owned());
+    assert_eq!(
+        ctrl.options().caption_text,
+        "Next Date \u{00B7} 2024-10-01 UTC"
+    );
+}
+
+#[test]
 fn state_transitions_handle_modal_refresh_submission_and_bridge_errors() {
     let mut ctrl = PngExportController::new(test_wakeup());
-    ctrl.open_modal("Sentinel-2".to_owned());
-    assert_eq!(ctrl.options().caption_text, "Sentinel-2");
-    // Non-empty caption is preserved on reopen.
-    ctrl.open_modal("Other".to_owned());
-    assert_eq!(ctrl.options().caption_text, "Sentinel-2");
-
     assert!(ctrl.begin_capture(PathBuf::from("scene.png"), test_spec()));
     ctrl.refresh_capture_metrics(2.0, 25.0, 45.0);
     // Duplicate begin_capture while busy returns false and is ignored.
@@ -80,7 +253,6 @@ fn state_transitions_handle_modal_refresh_submission_and_bridge_errors() {
             .map(|c| c.spec.pixels_per_point),
         Some(2.0)
     );
-    // While callback still holds the bridge with no completion yet, poll waits.
     assert!(ctrl.advance_capture_state().is_none());
     assert!(ctrl.is_busy());
 
@@ -107,19 +279,16 @@ fn rearm_attempt_cap_rearms_twice_then_fails_cleanly() {
     let mut ctrl = PngExportController::new(test_wakeup());
     assert!(ctrl.begin_capture(PathBuf::from("capture.png"), test_spec()));
 
-    // 1st dropped callback -> transparent re-arm #1.
     let b0 = ctrl.take_bridge_for_callback().expect("handoff 0");
     drop(b0);
     assert!(ctrl.advance_capture_state().is_none());
     assert!(ctrl.is_busy());
 
-    // 2nd dropped callback -> transparent re-arm #2.
     let b1 = ctrl.take_bridge_for_callback().expect("handoff 1");
     drop(b1);
     assert!(ctrl.advance_capture_state().is_none());
     assert!(ctrl.is_busy());
 
-    // 3rd dropped callback -> hits attempt cap (2) and fails without spinning.
     let b2 = ctrl.take_bridge_for_callback().expect("handoff 2");
     drop(b2);
     let done = ctrl
@@ -134,4 +303,293 @@ fn rearm_attempt_cap_rearms_twice_then_fails_cleanly() {
         ctrl.last_notice()
             .is_some_and(|n| n.contains("Export failed"))
     );
+}
+
+#[test]
+fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
+    let mut clock = SceneClock::from_utc_date(UtcDate::new(2024, 7, 15).unwrap());
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    // Terrain drape sits above optical mosaic in painter's order but MUST be skipped.
+    let layers = vec![
+        sample_catalog_mosaic(
+            1,
+            true,
+            false,
+            SceneTemporalMode::SinglePass,
+            CatalogMosaicCompareMode::Single,
+            DiffSign::PostMinusPre,
+        ),
+        sample_dem_drape(2, true),
+    ];
+    let (cap, prov) = build_default_export_caption_and_provenance(
+        &layers,
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "2024-07-01",
+        None,
+    );
+    assert!(cap.contains("Sentinel-2 L2A"), "got {cap}");
+    assert!(cap.contains("Single Pass"), "got {cap}");
+    assert!(cap.contains("2024-07-14 UTC"), "got {cap}");
+    assert!(!cap.contains("COP-DEM"), "drape must be skipped: {cap}");
+    assert!(prov.as_deref().is_some_and(|p| p.contains("2024-07-14")));
+
+    // When `too_coarse == true`, `winning_center_date` must NOT be emitted;
+    // falls back to `SceneClock` target date + Cloud-Free composite window.
+    let coarse_layers = vec![sample_catalog_mosaic(
+        1,
+        true,
+        true,
+        SceneTemporalMode::cloud_free_composite(14),
+        CatalogMosaicCompareMode::Single,
+        DiffSign::PostMinusPre,
+    )];
+    let (coarse_cap, _) = build_default_export_caption_and_provenance(
+        &coarse_layers,
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "2024-07-01",
+        None,
+    );
+    assert!(coarse_cap.contains("Cloud-Free (14d)"), "got {coarse_cap}");
+    assert!(
+        !coarse_cap.contains("2024-07-14"),
+        "winning_center_date must be gated when too_coarse: {coarse_cap}"
+    );
+    assert!(coarse_cap.contains("target 2024-07-15"), "got {coarse_cap}");
+
+    // `dNBR` PreMinusPost scalar diff provenance respects `DiffSign::PreMinusPost`.
+    let diff_layers = vec![sample_catalog_mosaic(
+        1,
+        true,
+        false,
+        SceneTemporalMode::SinglePass,
+        CatalogMosaicCompareMode::ScalarDiff,
+        DiffSign::PreMinusPost,
+    )];
+    clock.pin_comparison(SceneEpochComparison::new(1_717_200_000, 1_721_001_600));
+    let (diff_cap, _) = build_default_export_caption_and_provenance(
+        &diff_layers,
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "2024-07-01",
+        None,
+    );
+    assert!(
+        diff_cap.contains("2024-06-01 \u{2212} 2024-07-15"),
+        "expected Pre - Post order: {diff_cap}"
+    );
+
+    // Intra-layer Swipe provenance.
+    let (swipe_cap, _) = build_default_export_caption_and_provenance(
+        &diff_layers,
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "2024-07-01",
+        Some(AppSwipeTarget::IntraLayerEpochs {
+            layer_id: LayerId::from_raw_for_test(1),
+            swapped: false,
+        }),
+    );
+    assert!(
+        swipe_cap.contains("Swipe 2024-06-01 \u{2194} 2024-07-15"),
+        "got {swipe_cap}"
+    );
+
+    // Timeline layer provenance.
+    let tl_layer = LayerSummary {
+        id: LayerId::from_raw_for_test(3),
+        name: "Farm Timeline".to_owned(),
+        is_remote: false,
+        remote_url: None,
+        visible: true,
+        opacity: 1.0,
+        source_pixel_size_m: Some((10.0, 10.0)),
+        footprint: None,
+        in_flight: 0,
+        pass_active: false,
+        crs_label: "EPSG:32615".to_owned(),
+        datum_warning: None,
+        sample_info: "Timeline".to_owned(),
+        detail_limit_level: 0,
+        last_error: None,
+        can_move_up: false,
+        can_move_down: false,
+        kind: LayerSummaryKind::Timeline(Box::new(TimelineSummary {
+            width: Some(256),
+            height: Some(256),
+            epochs: vec![
+                TimelineEpochSummary {
+                    label: "May".to_owned(),
+                    date_label: "2024-05-10".to_owned(),
+                    cloud_cover: Some(5.0),
+                    load_state: TimelineEpochLoadState::Ready,
+                    error: None,
+                },
+                TimelineEpochSummary {
+                    label: "Jul".to_owned(),
+                    date_label: "2024-07-18".to_owned(),
+                    cloud_cover: Some(2.0),
+                    load_state: TimelineEpochLoadState::Ready,
+                    error: None,
+                },
+            ],
+            filtered_indices: vec![0, 1],
+            active_idx: 1,
+            compare: TimelineCompareMode::EpochSwipe { ref_idx: 0 },
+            max_cloud_cover: None,
+            has_cloud_cover_data: true,
+            supports_scalar_diff: true,
+            supports_cross_fade: false,
+            diff_colormap: ColormapId::RdBu,
+            diff_invert_colormap: false,
+            diff_stretch_min: -0.5,
+            diff_stretch_max: 0.5,
+            band_math: Some(sample_band_math_summary(DiffSign::PostMinusPre)),
+            scientific: None,
+            categorical: None,
+            is_display: false,
+            nodata_override: veldmap_core::tile::NodataOverride::Source,
+            source_nodata: None,
+        })),
+    };
+    let (tl_cap, _) = build_default_export_caption_and_provenance(
+        &[tl_layer],
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "2024-07-01",
+        None,
+    );
+    assert!(
+        tl_cap.contains("Swipe 2024-05-10 \u{2194} 2024-07-18"),
+        "got {tl_cap}"
+    );
+
+    // `gibs_date` is emitted STRICTLY when `active_basemap == BasemapSelection::NasaGibsViirs`.
+    let (bm_blue, _) = build_default_export_caption_and_provenance(
+        &[sample_dem_drape(2, true)],
+        &clock,
+        BasemapSelection::BundledBlueMarble,
+        "2024-07-01",
+        None,
+    );
+    assert_eq!(bm_blue, "VeldMap");
+
+    let (bm_viirs, prov_viirs) = build_default_export_caption_and_provenance(
+        &[sample_dem_drape(2, true)],
+        &clock,
+        BasemapSelection::NasaGibsViirs,
+        "2024-07-01",
+        None,
+    );
+    assert!(bm_viirs.contains("2024-07-01"), "got {bm_viirs}");
+    assert!(
+        prov_viirs
+            .as_deref()
+            .is_some_and(|p| p.contains("2024-07-01 UTC"))
+    );
+}
+
+#[test]
+fn pending_png_export_freezes_template_options_kpi_legend_and_crs() {
+    let parcels = ParcelTableSnapshot {
+        layer_id: VectorLayerId::from_raw_for_test(7),
+        layer_name: "Demo Cadastral Parcels".to_owned(),
+        source_crs_label: Some("EPSG:32632".to_owned()),
+        datum_warning: None,
+        is_web_mercator: false,
+        columns: vec!["parcel_id".to_owned()],
+        rows: (0..20)
+            .map(|i| ParcelTableRow {
+                row_index: i,
+                feature_id: format!("P-{:03}", 200 + i),
+                feature_name: Some(format!("Parcel {}", i + 1)),
+                geometry_kind: "Polygon",
+                geodesic_area_m2: Some(12_500.0 + i as f64 * 100.0),
+                planar_area_m2: Some(12_498.0 + i as f64 * 100.0),
+                planar_warning: None,
+                attributes: Vec::new(),
+                bounds: None,
+            })
+            .collect(),
+        total_feature_count: 20,
+        truncated: false,
+    };
+    let kpi = build_export_kpi_table(ExportKpiInputs {
+        domain_pack_id: "cadastral",
+        analytics_result: None,
+        ref_epoch_pos: None,
+        alert_config: AgronomyAlertConfig::default(),
+        leaderboard_sort: (LeaderboardSortColumn::Mean, false),
+        forestry_sort: (ForestrySortColumn::Primary, false),
+        parcel_table: Some(&parcels),
+    })
+    .expect("cadastral KPI table built");
+    assert_eq!(kpi.rows.len(), MAX_EXPORT_KPI_ROWS);
+    assert_eq!(kpi.total_rows, 20);
+    assert_eq!(kpi.remaining_rows(kpi.rows.len()), 4);
+
+    let vec_summary = VectorLayerSummary {
+        id: VectorLayerId::from_raw_for_test(7),
+        name: "Demo Cadastral Parcels".to_owned(),
+        path: PathBuf::new(),
+        format: VectorFormatKind::GeoPackage,
+        source_crs_label: Some("EPSG:32632".to_owned()),
+        datum_warning: None,
+        is_web_mercator: false,
+        visible: true,
+        opacity: 0.9,
+        outline_only: false,
+        style: VectorStyle {
+            fill_mode: VectorFillMode::Categorized {
+                column: "zoning".to_owned(),
+                rules: vec![VectorCategoryRule {
+                    value: "Agricultural".to_owned(),
+                    rgb: [96, 178, 92],
+                }],
+                fallback_rgb: [150, 150, 150],
+                auto_assign: true,
+            },
+            ..VectorStyle::default()
+        },
+        columns: Vec::new(),
+        feature_count: 20,
+        triangle_count: 40,
+        line_segment_count: 80,
+        point_count: 0,
+        truncated: Default::default(),
+        footprint: None,
+        has_polygons: true,
+        is_dirty: false,
+        color_rgb: [96, 178, 92],
+    };
+    let legend =
+        build_export_legend(None, std::slice::from_ref(&vec_summary)).expect("vector legend built");
+    assert_eq!(legend.swatches.len(), 1);
+    let crs = build_export_crs_provenance(&[], &[vec_summary]);
+    assert_eq!(crs.vector_crs_label.as_deref(), Some("EPSG:32632"));
+
+    let mut opts = CartographicExportOptions {
+        layout: ExportMapLayout::PrintableTemplate,
+        caption_text: "Frozen Title".to_owned(),
+        ..CartographicExportOptions::default()
+    };
+    let pending = freeze_pending_png_export(
+        &opts,
+        Some(legend),
+        Some(kpi),
+        Some("Frozen Provenance".to_owned()),
+        crs,
+    );
+
+    // Subsequent mutations to live dialog options must not alter the frozen request.
+    opts.layout = ExportMapLayout::ViewportOverlay;
+    opts.caption_text = "Mutated Title".to_owned();
+    let spec = CartographicOverlaySpec::from_pending(&pending, 2.0, 12.5, 30.0);
+    assert_eq!(spec.layout, ExportMapLayout::PrintableTemplate);
+    assert_eq!(spec.caption.as_deref(), Some("Frozen Title"));
+    assert_eq!(spec.provenance.as_deref(), Some("Frozen Provenance"));
+    assert!(spec.kpi_table.is_some());
+    assert!(spec.legend.is_some());
 }

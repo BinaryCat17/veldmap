@@ -85,6 +85,7 @@ fn project_file_strips_secrets_relativizes_paths_and_round_trips_swipe_and_band_
             visible: true,
             opacity: 0.85,
             style: None,
+            local_lens: None,
         }));
     proj.open_layers.push(SavedLayerEntry::from_persist(
         OverlayPersistEntry::BandMath {
@@ -231,4 +232,59 @@ fn project_file_sanitizes_xyz_overlays_preserving_placeholders_and_benign_query_
     );
     assert_eq!(ov.max_level, 20);
     assert!((ov.opacity - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn project_file_v3_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserves_optional_fields()
+{
+    let tmp = TestTempDir::new("project-v3-forward");
+    let proj_path = tmp.path().join("forward.veldmap.json");
+    let raw = r#"{
+        "version": 3,
+        "open_layers": [
+            { "kind": "future_eopf_zarr_v4", "url": "https://example.org/a.zarr" },
+            {
+                "kind": "catalog_mosaic",
+                "provider_id": "earth_search_v1",
+                "collection": "sentinel-2-l2a",
+                "sensor_profile_id": "sentinel2_l2a",
+                "title": "S2 Mosaic",
+                "visible": true,
+                "opacity": 1.0
+            }
+        ],
+        "open_vectors": [
+            {
+                "path": "cadastre.gpkg",
+                "layer_name": "  parcels_2026  ",
+                "visible": true,
+                "opacity": 0.9
+            }
+        ],
+        "swipe": {
+            "active": true,
+            "split_t": 0.45,
+            "mode": "intra_layer_epochs",
+            "target_layer_index": 1,
+            "swapped": true
+        }
+    }"#;
+    std::fs::write(&proj_path, raw).expect("write project json");
+
+    let loaded = ProjectFile::load_from(&proj_path).expect("load forward-compat project");
+    assert_eq!(loaded.open_layers.len(), 1);
+    match &loaded.open_layers[0] {
+        SavedLayerEntry::CatalogMosaic(e) => {
+            assert_eq!(e.sensor_profile_id.as_deref(), Some("sentinel2_l2a"));
+        }
+        other => panic!("expected CatalogMosaic, got {other:?}"),
+    }
+    assert_eq!(
+        loaded.open_vectors[0].layer_name.as_deref(),
+        Some("parcels_2026")
+    );
+    assert_eq!(
+        loaded.swipe,
+        Some(SavedSwipeState::intra_layer_epochs(0.45, 0, true))
+    );
 }

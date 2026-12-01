@@ -480,15 +480,76 @@ impl VeldmapApp {
         changed
     }
 
-    pub(super) fn default_export_caption(&self) -> String {
-        if let Some(name) = self.scene.overlays().topmost_visible_layer_name() {
-            return name;
-        }
+    pub(super) fn default_export_caption_and_provenance(&self) -> (String, Option<String>) {
+        let layers = self.scene.overlays().layer_summaries_arc();
+        let clock = self.scene.scene_clock();
         let settings = self.storage.settings();
-        if !settings.gibs_date.trim().is_empty() {
-            return format!("VeldMap · {}", settings.gibs_date.trim());
-        }
-        "VeldMap".to_owned()
+        let swipe = self.swipe.is_active().then(|| self.swipe.target());
+        png_export::build_default_export_caption_and_provenance(
+            &layers,
+            &clock,
+            settings.active_basemap,
+            &settings.gibs_date,
+            swipe,
+        )
+    }
+
+    pub(super) fn default_export_caption(&self) -> String {
+        self.default_export_caption_and_provenance().0
+    }
+
+    /// Assemble the current printable template DTOs (`legend`, `kpi_table`,
+    /// `provenance`, `crs`) strictly in `app/` (keeping `export/` decoupled
+    /// from `analytics` and `vectors`).
+    pub(super) fn build_pending_png_export(&mut self) -> crate::export::PendingPngExport {
+        let layers = self.scene.overlays().layer_summaries_arc();
+        let vectors = self.scene.vectors().summaries();
+        let colorbar = self.scene.overlays().topmost_colorbar_info();
+        let (_, provenance) = self.default_export_caption_and_provenance();
+        let legend = png_export::build_export_legend(colorbar, &vectors);
+        let crs = png_export::build_export_crs_provenance(&layers, &vectors);
+
+        let parcel_vec_id = self
+            .panels
+            .context_drawer
+            .cadastral_vector_id
+            .filter(|id| vectors.iter().any(|v| v.id == *id))
+            .or_else(|| vectors.iter().rev().find(|v| v.visible).map(|v| v.id));
+        let parcel_snap = parcel_vec_id.and_then(|vec_id| {
+            let content_rev = self.scene.vectors().content_rev();
+            if let Some(snap) = self
+                .parcel_table_cache
+                .as_ref()
+                .filter(|(id, rev, _)| *id == vec_id && *rev == content_rev)
+                .map(|(_, _, snap)| std::sync::Arc::clone(snap))
+            {
+                Some(snap)
+            } else if let Some(fresh) = self.scene.vectors().parcel_table_snapshot(vec_id) {
+                let arc = std::sync::Arc::new(fresh);
+                self.parcel_table_cache = Some((vec_id, content_rev, std::sync::Arc::clone(&arc)));
+                Some(arc)
+            } else {
+                None
+            }
+        });
+
+        let cd = &self.panels.context_drawer;
+        let kpi_table = png_export::build_export_kpi_table(png_export::ExportKpiInputs {
+            domain_pack_id: &self.active_domain_pack_id,
+            analytics_result: self.scene.analytics().result(),
+            ref_epoch_pos: cd.ref_epoch_pos,
+            alert_config: cd.alert_config,
+            leaderboard_sort: (cd.leaderboard_sort_col, cd.leaderboard_sort_asc),
+            forestry_sort: (cd.forestry_sort_col, cd.forestry_sort_asc),
+            parcel_table: parcel_snap.as_deref(),
+        });
+        png_export::freeze_pending_png_export(
+            self.png_export.options(),
+            legend,
+            kpi_table,
+            provenance,
+            crs,
+        )
     }
 
     pub(super) fn focus_footprint(&mut self, bounds: FootprintBounds) {

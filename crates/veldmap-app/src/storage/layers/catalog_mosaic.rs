@@ -25,6 +25,8 @@ fn default_max_cloud_cover() -> f32 {
 #[serde(default)]
 pub(crate) struct SavedCatalogMosaicEntry {
     pub(crate) title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sensor_profile_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     lens: Option<CatalogMosaicLens>,
     #[serde(default = "default_true")]
@@ -51,6 +53,7 @@ impl Default for SavedCatalogMosaicEntry {
     fn default() -> Self {
         Self {
             title: "Sentinel-2 L2A Live Mosaic".to_owned(),
+            sensor_profile_id: None,
             lens: Some(CatalogMosaicLens::TrueColor),
             visible: true,
             opacity: 1.0,
@@ -87,6 +90,7 @@ impl SavedCatalogMosaicEntry {
             .unwrap_or(ColormapId::RdBu);
         Self {
             title: title.into(),
+            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
             lens: Some(lens),
             visible: true,
             opacity: 1.0,
@@ -103,6 +107,7 @@ impl SavedCatalogMosaicEntry {
     pub(super) fn from_persist(entry: CatalogMosaicPersistEntry) -> Self {
         Self {
             title: entry.title,
+            sensor_profile_id: entry.sensor_profile_id,
             lens: Some(entry.lens),
             visible: entry.visible,
             opacity: clamp_opacity(entry.opacity),
@@ -145,6 +150,12 @@ impl SavedCatalogMosaicEntry {
     }
 
     pub(super) fn sanitize(&mut self) -> bool {
+        self.sensor_profile_id = self
+            .sensor_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let lens = self.lens();
         self.lens = Some(lens);
         self.opacity = clamp_opacity(self.opacity);

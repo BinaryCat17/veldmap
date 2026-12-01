@@ -531,7 +531,7 @@ impl OverlayManager {
             };
             let source_id = asset.source_id();
             let (changed, deactivated) = layer.set_local_band_role_override(override_entry)?;
-            let has_active_lens = layer.saved_local_lens().is_some();
+            let has_active_lens = layer.has_active_local_lens();
             (changed, deactivated, source_id, has_active_lens)
         };
         if !changed {

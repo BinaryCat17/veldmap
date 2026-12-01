@@ -1,8 +1,10 @@
-//! Read-only multi-format vector overlay subsystem ([`VectorManager`])
-//! supporting GeoJSON (`.geojson`/`.json`), OGC GeoPackage (`.gpkg`), and
-//! ESRI Shapefile (`.shp`) backed by [`FeatureTable`] + 3D unit-sphere `rstar`
-//! hit-testing, `< 1 ms` per-feature GPU restyling, and screen-space projected
-//! de-collided labels.
+//! Multi-format vector overlay and lightweight non-topological boundary
+//! authoring subsystem ([`VectorManager`], [`VectorEditSession`]) supporting
+//! GeoJSON (`.geojson`/`.json`), OGC GeoPackage (`.gpkg` R/W with QGIS R-Tree
+//! triggers, `sqlite_master` overwrite guard, and OGC WKT1 Req 11 SRS), and
+//! read-only ESRI Shapefile (`.shp`) backed by [`FeatureTable`] + 3D
+//! unit-sphere `rstar` hit-testing, `< 1 ms` per-feature GPU restyling, and
+//! screen-space projected de-collided labels.
 
 mod edit;
 mod labels;
@@ -120,6 +122,7 @@ pub(crate) struct FeatureRef {
 pub(crate) struct VectorPersistEntry<'a> {
     pub(crate) path: &'a Path,
     pub(crate) builtin_aoi_id: Option<&'a str>,
+    pub(crate) layer_name: Option<&'a str>,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) outline_only: bool,
@@ -142,6 +145,9 @@ pub(crate) struct BuiltinAoiRequest {
 /// [`VectorManager::begin_open`].
 pub(crate) struct OpenVectorRequest<'a> {
     pub(crate) path: &'a Path,
+    /// Optional GeoPackage sub-layer name reserved for multi-layer `.gpkg`
+    /// addressing.
+    pub(crate) layer_name: Option<&'a str>,
     pub(crate) fly_to: bool,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
@@ -171,6 +177,7 @@ struct VectorIoCmd {
     epoch: u64,
     cancel: CancelToken,
     path: PathBuf,
+    layer_name: Option<String>,
     fly_to: bool,
     visible: bool,
     opacity: f32,
@@ -182,6 +189,7 @@ struct VectorIoCmd {
 struct VectorIoResult {
     epoch: u64,
     path: PathBuf,
+    layer_name: Option<String>,
     fly_to: bool,
     visible: bool,
     opacity: f32,
@@ -218,6 +226,7 @@ fn spawn_vector_io_worker(
                 let _ = res_tx.send(VectorIoResult {
                     epoch: cmd.epoch,
                     path: cmd.path,
+                    layer_name: cmd.layer_name,
                     fly_to: cmd.fly_to,
                     visible: cmd.visible,
                     opacity: cmd.opacity,
@@ -249,6 +258,7 @@ struct VectorLayer {
     name: String,
     path: PathBuf,
     builtin_aoi_id: Option<String>,
+    source_layer_name: Option<String>,
     format: VectorFormatKind,
     visible: bool,
     opacity: f32,
@@ -422,9 +432,22 @@ impl VectorLayerStack {
             .is_some_and(|l| !l.path.as_os_str().is_empty() || l.builtin_aoi_id.is_some())
     }
 
+    #[cfg(test)]
     fn push_loaded(
         &mut self,
         data: LoadedVectorData,
+        visible: bool,
+        opacity: f32,
+        outline_only: bool,
+        style: VectorStyle,
+    ) -> (VectorLayerId, Option<FootprintBounds>) {
+        self.push_loaded_with_layer_name(data, None, visible, opacity, outline_only, style)
+    }
+
+    fn push_loaded_with_layer_name(
+        &mut self,
+        data: LoadedVectorData,
+        layer_name: Option<String>,
         visible: bool,
         opacity: f32,
         outline_only: bool,
@@ -438,6 +461,11 @@ impl VectorLayerStack {
         let (default_fill_color, default_line_color, default_color_rgb) =
             VECTOR_PALETTE[palette_idx];
         let name = display_name_from_path(&data.path);
+        let source_layer_name = layer_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let cached_feature_fill_colors =
             evaluate_feature_fill_colors(&data.table, &style).map(Arc::new);
 
@@ -446,6 +474,7 @@ impl VectorLayerStack {
             name,
             path: data.path,
             builtin_aoi_id: None,
+            source_layer_name,
             format: data.format,
             visible,
             opacity: clamp_opacity(opacity),
@@ -633,6 +662,7 @@ impl VectorLayerStack {
             .map(|l| VectorPersistEntry {
                 path: &l.path,
                 builtin_aoi_id: l.builtin_aoi_id.as_deref(),
+                layer_name: l.source_layer_name.as_deref(),
                 visible: l.visible,
                 opacity: l.opacity,
                 outline_only: l.outline_only,
@@ -727,6 +757,7 @@ impl VectorLayerStack {
             name,
             path: PathBuf::new(),
             builtin_aoi_id: None,
+            source_layer_name: None,
             format: VectorFormatKind::DrawnAoi,
             visible: true,
             opacity: 1.0,
@@ -796,6 +827,7 @@ impl VectorLayerStack {
             name,
             path: PathBuf::new(),
             builtin_aoi_id: Some(builtin_aoi_id),
+            source_layer_name: None,
             format: VectorFormatKind::GeoJson,
             visible,
             opacity: clamp_opacity(opacity),
@@ -995,6 +1027,7 @@ impl VectorManager {
             epoch: self.workspace_epoch,
             cancel: self.workspace_cancel.child_token(),
             path: request.path.to_path_buf(),
+            layer_name: request.layer_name.map(str::to_owned),
             fly_to: request.fly_to,
             visible: request.visible,
             opacity: clamp_opacity(request.opacity),
@@ -1019,8 +1052,9 @@ impl VectorManager {
             match res.outcome {
                 Ok(data) => {
                     let path = data.path.clone();
-                    let (id, bounds) = self.stack.push_loaded(
+                    let (id, bounds) = self.stack.push_loaded_with_layer_name(
                         data,
+                        res.layer_name,
                         res.visible,
                         res.opacity,
                         res.outline_only,
@@ -1311,6 +1345,7 @@ impl VectorManager {
             name: display_name,
             path: PathBuf::new(),
             builtin_aoi_id: None,
+            source_layer_name: None,
             format: VectorFormatKind::DrawnAoi,
             visible: true,
             opacity: 1.0,
@@ -1438,6 +1473,17 @@ impl VectorManager {
     /// Return `true` if any loaded vector layer has unsaved boundary edits.
     pub(crate) fn has_dirty_layers(&self) -> bool {
         self.stack.layers.iter().any(|l| l.dirty)
+    }
+
+    /// Return `true` if any loaded vector layer is an in-memory `DrawnAoi`
+    /// without a backing filesystem path (excluded from `session.json` /
+    /// `.veldmap.json` persistence until saved).
+    pub(crate) fn has_unsaved_drawn_aoi(&self) -> bool {
+        self.stack.layers.iter().any(|l| {
+            l.format == VectorFormatKind::DrawnAoi
+                && l.path.as_os_str().is_empty()
+                && l.builtin_aoi_id.is_none()
+        })
     }
 
     /// Display names of all loaded vector layers with unsaved edits.

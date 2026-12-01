@@ -55,7 +55,7 @@ impl RestoredEntryKind {
 #[derive(Clone)]
 enum SavedEntry {
     Raster(Box<SavedLayerEntry>),
-    Vector(SavedVectorEntry),
+    Vector(Box<SavedVectorEntry>),
 }
 
 impl SavedEntry {
@@ -220,7 +220,7 @@ impl SessionRestoreTracker {
         self.pending.push(PendingEntry {
             restore_id,
             layer_index: None,
-            saved: SavedEntry::Vector(entry),
+            saved: SavedEntry::Vector(Box::new(entry)),
         });
     }
 
@@ -244,7 +244,7 @@ impl SessionRestoreTracker {
     }
 
     pub(super) fn record_unavailable_vector(&mut self, entry: SavedVectorEntry, error: String) {
-        self.record_unavailable(None, SavedEntry::Vector(entry), error);
+        self.record_unavailable(None, SavedEntry::Vector(Box::new(entry)), error);
     }
 
     /// Consume a matching entry when a raster or vector layer opens, returning
@@ -403,7 +403,7 @@ impl SessionRestoreTracker {
         for item in self.unavailable.drain(..) {
             match item.saved {
                 SavedEntry::Raster(e) => layers.push((item.layer_index, *e)),
-                SavedEntry::Vector(e) => vectors.push(e),
+                SavedEntry::Vector(e) => vectors.push(*e),
             }
         }
         (layers, vectors)
@@ -570,7 +570,7 @@ impl SessionRestoreTracker {
 
     pub(super) fn preserved_vectors(&self) -> impl Iterator<Item = &SavedVectorEntry> {
         self.all_preserved().filter_map(|e| match e {
-            SavedEntry::Vector(vec_layer) => Some(vec_layer),
+            SavedEntry::Vector(vec_layer) => Some(vec_layer.as_ref()),
             SavedEntry::Raster(_) => None,
         })
     }

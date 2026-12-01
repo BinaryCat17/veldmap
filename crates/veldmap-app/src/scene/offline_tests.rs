@@ -251,6 +251,7 @@ fn rapid_online_offline_online_toggle_recovers_remote_band_stats_without_camera_
             visible: true,
             opacity: 1.0,
             style: None,
+            local_lens: None,
             fly_to: false,
             restore_id: None,
         })

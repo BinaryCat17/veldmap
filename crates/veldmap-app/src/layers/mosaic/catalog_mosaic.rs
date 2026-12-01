@@ -84,6 +84,7 @@ pub(crate) enum CatalogMosaicCompareMode {
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogMosaicOpenRequest {
     pub(crate) title: String,
+    pub(crate) sensor_profile_id: Option<String>,
     pub(crate) lens: CatalogMosaicLens,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
@@ -98,6 +99,7 @@ impl Default for CatalogMosaicOpenRequest {
     fn default() -> Self {
         Self {
             title: "Sentinel-2 L2A Live Mosaic".to_owned(),
+            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
             lens: CatalogMosaicLens::TrueColor,
             visible: true,
             opacity: 1.0,
@@ -226,6 +228,7 @@ fn default_diff_style_for_lens(lens: &CatalogMosaicLens) -> TimelineDiffStyle {
 /// Live multi-MGRS Sentinel-2 L2A mosaic backed by `CatalogProvider` +
 /// [`AsyncSlotCache`] + [`SceneContent`].
 pub(in crate::layers) struct CatalogTemporalMosaic {
+    sensor_profile_id: Option<String>,
     lens: CatalogMosaicLens,
     band_math_style: BandMathStyle,
     diff_style: TimelineDiffStyle,
@@ -275,7 +278,14 @@ impl CatalogTemporalMosaic {
         let diff_style = req
             .diff_style
             .unwrap_or_else(|| default_diff_style_for_lens(&req.lens));
+        let sensor_profile_id = req
+            .sensor_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let mut mosaic = Self {
+            sensor_profile_id,
             lens: req.lens,
             band_math_style,
             diff_style,
@@ -313,6 +323,10 @@ impl CatalogTemporalMosaic {
             let _ = mosaic.apply_edit(CatalogMosaicEdit::SetCompareMode(req.compare));
         }
         mosaic
+    }
+
+    pub(in crate::layers) fn sensor_profile_id(&self) -> Option<&str> {
+        self.sensor_profile_id.as_deref()
     }
 
     pub(in crate::layers) fn lens(&self) -> &CatalogMosaicLens {

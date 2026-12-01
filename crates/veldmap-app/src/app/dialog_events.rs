@@ -77,10 +77,13 @@ impl VeldmapApp {
 
     pub(super) fn trigger_save_project_dialog(&mut self, frame: &eframe::Frame) {
         let project = self.build_project_file();
-        if let Err(err) = self
-            .dialogs
-            .spawn_save_project("workspace.veldmap.json", project, frame)
-        {
+        let has_unsaved_vectors = self.has_unsaved_vector_edits();
+        if let Err(err) = self.dialogs.spawn_save_project(
+            "workspace.veldmap.json",
+            project,
+            has_unsaved_vectors,
+            frame,
+        ) {
             self.set_status_notice(err.notice(DialogKind::Save).to_owned());
         }
     }
@@ -91,10 +94,14 @@ impl VeldmapApp {
         }
     }
 
-    pub(super) fn trigger_export_png_save_dialog(&mut self, frame: &eframe::Frame) {
-        if let Err(err) = self
-            .dialogs
-            .spawn_pick_png_export_path("veldmap_export.png", frame)
+    pub(super) fn trigger_export_png_save_dialog(
+        &mut self,
+        request: crate::export::PendingPngExport,
+        frame: &eframe::Frame,
+    ) {
+        if let Err(err) =
+            self.dialogs
+                .spawn_pick_png_export_path("veldmap_export.png", request, frame)
         {
             self.set_status_notice(err.notice(DialogKind::Save).to_owned());
         }
@@ -230,13 +237,22 @@ impl VeldmapApp {
                         self.set_status_notice(format!("CSV export failed: {err}"));
                     }
                 },
-                FileDialogEvent::ProjectSaved { path, result } => match result {
+                FileDialogEvent::ProjectSaved {
+                    path,
+                    has_unsaved_vectors,
+                    result,
+                } => match result {
                     Ok(()) => {
                         let _ = self.storage.mutate_session(|s| s.record_recent_file(&path));
-                        self.set_status_notice(format!(
-                            "Saved project {}",
-                            crate::display_name_from_path(&path)
-                        ));
+                        let name = crate::display_name_from_path(&path);
+                        let notice = if has_unsaved_vectors {
+                            format!(
+                                "Saved project {name} (warning: unsaved drawn/edited vector layers were not included until saved to disk)"
+                            )
+                        } else {
+                            format!("Saved project {name}")
+                        };
+                        self.set_status_notice(notice);
                     }
                     Err(err) => {
                         self.report_layer_error(err);
@@ -257,7 +273,7 @@ impl VeldmapApp {
                         }
                     }
                 }
-                FileDialogEvent::PngExportPathPicked(path) => {
+                FileDialogEvent::PngExportPathPicked { path, request } => {
                     let ppp = clamped_ppp(ctx);
                     let height_pt = self
                         .viewport
@@ -266,13 +282,11 @@ impl VeldmapApp {
                             f64::from(r.height()).max(1.0)
                         });
                     let m_per_pt = self.camera.metres_per_pixel(height_pt);
-                    let colorbar = self.scene.overlays().topmost_colorbar_info();
-                    let spec = CartographicOverlaySpec::from_options(
-                        self.png_export.options(),
+                    let spec = CartographicOverlaySpec::from_pending(
+                        &request,
                         ppp,
                         m_per_pt,
                         self.camera.heading_deg(),
-                        colorbar,
                     );
                     if !self.png_export.begin_capture(path, spec) {
                         self.set_status_notice("PNG export is already in progress.".to_owned());

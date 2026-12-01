@@ -17,6 +17,7 @@ use crate::layers::{CatalogMosaicLens, DemMosaicPreset};
 use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, VectorStyle};
 
 use super::layers::{SavedCatalogMosaicEntry, SavedDemMosaicEntry};
+#[cfg(test)]
 use super::project::ProjectFile;
 use super::session::{SavedCameraPose, SavedLayerEntry, SavedVectorEntry, WorkspaceSnapshot};
 use super::settings::BasemapSelection;
@@ -48,8 +49,8 @@ pub(crate) fn is_known_builtin_aoi(id: &str) -> bool {
 /// First-class saved Site wrapping a self-contained `v3` [`WorkspaceSnapshot`].
 ///
 /// Stored outside [`WorkspaceSnapshot`] (on [`super::session::AppSession::saved_sites`])
-/// so exporting a Site as `.veldmap.json` via [`Self::to_project_file`] never
-/// recursively nests other Sites.
+/// so exporting a Site as `.veldmap.json` via [`super::project::ProjectFile::from_workspace`]
+/// never recursively nests other Sites.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedSite {
@@ -110,19 +111,13 @@ impl SavedSite {
     /// Export this Site as a portable `.veldmap.json` [`ProjectFile`] (reusing
     /// `ProjectFile` path relativization and URL sanitization without nesting
     /// `saved_sites`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to Slice 6B-1a-2 Site export UI")
-    )]
+    #[cfg(test)]
     pub(crate) fn to_project_file(&self) -> ProjectFile {
         ProjectFile::from_workspace(self.workspace.clone())
     }
 
     /// Construct a [`SavedSite`] from an imported portable [`ProjectFile`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to Slice 6B-1a-2 Site import UI")
-    )]
+    #[cfg(test)]
     pub(crate) fn from_project_file(name: impl Into<String>, mut project: ProjectFile) -> Self {
         project.normalize();
         let name = name.into();
@@ -206,6 +201,7 @@ fn starter_agronomy_site() -> SavedSite {
         open_vectors: vec![SavedVectorEntry {
             path: PathBuf::new(),
             builtin_aoi_id: Some(BUILTIN_AOI_AGRONOMY.to_owned()),
+            layer_name: None,
             visible: true,
             opacity: 0.9,
             outline_only: true,
@@ -261,6 +257,7 @@ fn starter_forestry_site() -> SavedSite {
         open_vectors: vec![SavedVectorEntry {
             path: PathBuf::new(),
             builtin_aoi_id: Some(BUILTIN_AOI_FORESTRY.to_owned()),
+            layer_name: None,
             visible: true,
             opacity: 0.9,
             outline_only: true,
@@ -335,6 +332,7 @@ fn starter_cadastral_site() -> SavedSite {
         open_vectors: vec![SavedVectorEntry {
             path: PathBuf::new(),
             builtin_aoi_id: Some(BUILTIN_AOI_CADASTRAL.to_owned()),
+            layer_name: None,
             visible: true,
             opacity: 0.85,
             outline_only: false,

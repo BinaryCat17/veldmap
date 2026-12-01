@@ -47,6 +47,7 @@ fn session_restore_tracker_preserves_local_remote_and_band_math_across_offline_f
         visible: true,
         opacity: 0.9,
         style: Some(custom_style.clone()),
+        local_lens: None,
     });
     let saved_bm = SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
         title: "NDVI + SCL".to_owned(),

@@ -29,7 +29,11 @@ use super::{
 pub(crate) enum SavedTimelineEpochSource {
     LocalSingle {
         path: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_lossy_opt"
+        )]
         crs_override: Option<SavedCrsOverride>,
     },
     RemoteSingle {

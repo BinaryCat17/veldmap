@@ -940,6 +940,7 @@ fn v3_workspace_round_trip_and_strict_version_rejection() {
     let mosaic_entry = SavedLayerEntry::from_persist(OverlayPersistEntry::CatalogMosaic(Box::new(
         CatalogMosaicPersistEntry {
             title: "Live S2 EVI".to_owned(),
+            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
             lens: CatalogMosaicLens::analytical("evi"),
             visible: true,
             opacity: 0.85,
@@ -1044,6 +1045,7 @@ fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     session.open_vectors.push(SavedVectorEntry {
         path: PathBuf::from("/tmp/cadastre.gpkg"),
         builtin_aoi_id: None,
+        layer_name: Some("parcels_2026".to_owned()),
         visible: true,
         opacity: 0.85,
         outline_only: false,
@@ -1072,6 +1074,7 @@ fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     session.open_vectors.push(SavedVectorEntry {
         path: PathBuf::from("/tmp/yield.shp"),
         builtin_aoi_id: None,
+        layer_name: None,
         visible: true,
         opacity: 1.0,
         outline_only: false,
@@ -1149,4 +1152,355 @@ fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     assert_eq!(fwd.open_vectors.len(), 1);
     assert_eq!(fwd.open_vectors[0].style.fill_mode, VectorFillMode::Uniform);
     assert_eq!(fwd.open_vectors[0].style.stroke_width_px, 2.5);
+}
+
+#[test]
+fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruption() {
+    let dir = TestTempDir::new("v3-fwd-compat-layers-swipe");
+    let paths = StoragePaths::with_root(dir.path());
+    std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
+
+    // 1. Unknown future layer "kind" at index 0 skips cleanly while IntraLayerEpochs
+    //    swipe pointing at index 2 remaps deterministically to index 1.
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 4,
+          "open_layers": [
+            { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
+            { "kind": "local_raster", "path": "/tmp/a.tif", "visible": true, "opacity": 1.0 },
+            {
+              "kind": "catalog_mosaic",
+              "title": "S2 Live",
+              "sensor_profile_id": "  sentinel-2-l2a  ",
+              "lens": { "kind": "analytical", "recipe_id": "ndvi" }
+            }
+          ],
+          "swipe": {
+            "active": true,
+            "split_t": 0.45,
+            "mode": "intra_layer_epochs",
+            "target_layer_index": 2,
+            "swapped": true
+          }
+        }"#,
+    )
+    .expect("write v4 forward-compat session");
+
+    let loaded = AppSession::load_or_default(&paths);
+    assert_eq!(loaded.open_layers.len(), 2);
+    assert_eq!(
+        loaded.swipe,
+        Some(SavedSwipeState::intra_layer_epochs(0.45, 1, true))
+    );
+    match &loaded.open_layers[1] {
+        SavedLayerEntry::CatalogMosaic(cm) => {
+            assert_eq!(cm.sensor_profile_id.as_deref(), Some("sentinel-2-l2a"));
+        }
+        other => panic!("expected CatalogMosaic at remapped index 1, got {other:?}"),
+    }
+
+    // 2. If swipe references the skipped future layer (index 0), swipe is cleared cleanly.
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 4,
+          "open_layers": [
+            { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
+            { "kind": "local_raster", "path": "/tmp/a.tif" }
+          ],
+          "swipe": {
+            "active": true,
+            "split_t": 0.5,
+            "mode": "intra_layer_epochs",
+            "target_layer_index": 0
+          }
+        }"#,
+    )
+    .expect("write skipped-target swipe json");
+    let skipped_swipe = AppSession::load_or_default(&paths);
+    assert_eq!(skipped_swipe.open_layers.len(), 1);
+    assert_eq!(skipped_swipe.swipe, None);
+
+    // 3. BetweenLayers swipe remaps surviving indices across both lossy deserialize
+    //    and WorkspaceSnapshot::normalize() when invalid entries are dropped.
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 4,
+          "open_layers": [
+            { "kind": "local_raster", "path": "" },
+            { "kind": "future_netcdf_v4", "path": "/tmp/s5p.nc" },
+            { "kind": "local_raster", "path": "/tmp/left.tif" },
+            { "kind": "local_raster", "path": "/tmp/right.tif" }
+          ],
+          "swipe": {
+            "active": true,
+            "split_t": 0.6,
+            "mode": "between_layers",
+            "left_layer_index": 2,
+            "right_layer_index": 3
+          }
+        }"#,
+    )
+    .expect("write between-layers remap json");
+    let remapped_between = AppSession::load_or_default(&paths);
+    assert_eq!(remapped_between.open_layers.len(), 2);
+    assert_eq!(
+        remapped_between.swipe,
+        Some(SavedSwipeState::between_layers(0.6, Some(0), Some(1)))
+    );
+
+    // 4. Structural corruption (non-object array item OR malformed known kind)
+    //    must NOT be silently skipped; triggers `.corrupt` backup recovery.
+    let corrupt_dir = TestTempDir::new("v3-open-layers-corrupt");
+    let corrupt_paths = StoragePaths::with_root(corrupt_dir.path());
+    std::fs::create_dir_all(corrupt_paths.session_path().parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        corrupt_paths.session_path(),
+        r#"{
+          "version": 3,
+          "open_layers": [
+            { "kind": "local_raster", "path": "/tmp/a.tif", "visible": "not-a-bool" }
+          ]
+        }"#,
+    )
+    .expect("write corrupt local_raster json");
+    let recovered = AppSession::load_or_default(&corrupt_paths);
+    assert!(recovered.open_layers.is_empty());
+    assert!(
+        corrupt_paths
+            .session_path()
+            .with_extension("json.corrupt")
+            .exists()
+    );
+}
+
+#[test]
+fn v3_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
+    use crate::colormap::ColormapId;
+    use crate::vectors::VectorFillMode;
+
+    let dir = TestTempDir::new("v3-fwd-compat-fields");
+    let paths = StoragePaths::with_root(dir.path());
+    std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
+
+    std::fs::write(
+        paths.session_path(),
+        r#"{
+          "version": 4,
+          "open_layers": [
+            {
+              "kind": "local_raster",
+              "path": "/tmp/a.tif",
+              "crs_override": { "kind": "future_proj_v9", "payload": 42 }
+            },
+            {
+              "kind": "band_math",
+              "title": "Future Mode",
+              "bands": [
+                {
+                  "source": "local",
+                  "label": "B0",
+                  "path": "/tmp/b0.tif",
+                  "crs_override": { "kind": "future_crs_v9" }
+                },
+                {
+                  "source": "local",
+                  "label": "B1",
+                  "path": "/tmp/b1.tif"
+                }
+              ],
+              "style": {
+                "mode": {
+                  "kind": "scalar",
+                  "expr": "(b0 - b1) / (b0 + b1)",
+                  "diff_sign": "future_symmetric_diff"
+                }
+              }
+            },
+            {
+              "kind": "band_math",
+              "title": "Unknown Mode Variant",
+              "bands": [
+                { "source": "local", "label": "B0", "path": "/tmp/b0.tif" },
+                { "source": "local", "label": "B1", "path": "/tmp/b1.tif" }
+              ],
+              "style": {
+                "mode": { "kind": "future_pca_mode_v9", "components": 3 }
+              }
+            },
+            {
+              "kind": "timeline",
+              "title": "Local TL",
+              "epochs": [
+                {
+                  "label": "2025-01-01",
+                  "date_label": "2025-01-01",
+                  "source": {
+                    "source": "local_single",
+                    "path": "/tmp/ep0.tif",
+                    "crs_override": { "kind": "future_grid_crs" }
+                  }
+                }
+              ]
+            }
+          ],
+          "open_vectors": [
+            {
+              "path": "/tmp/parcels.gpkg",
+              "layer_name": "  cadastre_main  ",
+              "style": {
+                "fill_mode": {
+                  "mode": "graduated",
+                  "column": "score",
+                  "colormap": "future_perceptual_ramp_v9"
+                }
+              }
+            }
+          ]
+        }"#,
+    )
+    .expect("write lossy fields json");
+
+    let loaded = AppSession::load_or_default(&paths);
+    assert_eq!(loaded.open_layers.len(), 4);
+    assert_eq!(loaded.open_layers[0].crs_override(), None);
+
+    match &loaded.open_layers[1] {
+        SavedLayerEntry::BandMath(bm) => {
+            assert_eq!(bm.bands[0].local_crs_override(), None);
+            assert_eq!(
+                bm.style().mode.diff_sign(),
+                veldmap_core::expr::DiffSign::PostMinusPre
+            );
+        }
+        other => panic!("expected BandMath at index 1, got {other:?}"),
+    }
+    match &loaded.open_layers[2] {
+        SavedLayerEntry::BandMath(bm) => {
+            // Unknown future `mode` fell back to default 2-band scalar NDVI mode.
+            assert_eq!(bm.style().mode.required_bands(), 2);
+        }
+        other => panic!("expected BandMath at index 2, got {other:?}"),
+    }
+    match &loaded.open_layers[3] {
+        SavedLayerEntry::Timeline(tl) => {
+            assert_eq!(tl.epochs[0].source.local_crs_override(), None);
+        }
+        other => panic!("expected Timeline at index 3, got {other:?}"),
+    }
+
+    assert_eq!(loaded.open_vectors.len(), 1);
+    assert_eq!(
+        loaded.open_vectors[0].layer_name.as_deref(),
+        Some("cadastre_main")
+    );
+    match &loaded.open_vectors[0].style.fill_mode {
+        VectorFillMode::Graduated { colormap, .. } => {
+            assert_eq!(*colormap, ColormapId::Viridis);
+        }
+        other => panic!("expected Graduated with fallback Viridis, got {other:?}"),
+    }
+}
+
+#[test]
+fn v3_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
+    use veldmap_core::tile::BandKey;
+
+    use crate::layers::{
+        LocalBandRoleOverride, LocalLensSpec, OverlayPersistEntry, RemoteAssetPersistInfo,
+        StacCogAuthMode,
+    };
+
+    let dir = TestTempDir::new("v3-remote-cog-local-lens");
+    let paths = StoragePaths::with_root(dir.path());
+    let mut session = AppSession::default();
+
+    // 1. Remote COG with active reversible LocalLens.
+    session.open_layers.push(SavedLayerEntry::from_persist(
+        OverlayPersistEntry::RemoteCog {
+            remote: RemoteAssetPersistInfo {
+                canonical_url: "https://example.org/drone_ms.tif".to_owned(),
+                auth_mode: StacCogAuthMode::None,
+                external_bands: Vec::new(),
+                stac_item_href: None,
+                asset_key: None,
+            },
+            title: "Remote Multispectral COG".to_owned(),
+            is_scl: false,
+            visible: true,
+            opacity: 0.9,
+            style: None,
+            local_lens: Some(Box::new(LocalLensSpec {
+                recipe_id: "ndvi".to_owned(),
+                role_overrides: vec![LocalBandRoleOverride {
+                    role: "nir".to_owned(),
+                    band: BandKey::Index(3),
+                    band_name: None,
+                }],
+                style: None,
+            })),
+        },
+    ));
+
+    // 2. Local raster reverted to raw bands (`recipe_id == ""`) while retaining
+    //    custom `▸ Raw Bands` role overrides.
+    session.open_layers.push(SavedLayerEntry::from_persist(
+        OverlayPersistEntry::LocalRaster {
+            path: PathBuf::from("/tmp/generic_4band.tif"),
+            visible: true,
+            opacity: 1.0,
+            crs_override: None,
+            style: None,
+            local_lens: Some(Box::new(LocalLensSpec {
+                recipe_id: String::new(),
+                role_overrides: vec![
+                    LocalBandRoleOverride {
+                        role: "red".to_owned(),
+                        band: BandKey::Index(0),
+                        band_name: None,
+                    },
+                    LocalBandRoleOverride {
+                        role: "nir".to_owned(),
+                        band: BandKey::Index(3),
+                        band_name: None,
+                    },
+                ],
+                style: None,
+            })),
+        },
+    ));
+
+    session
+        .save(&paths)
+        .expect("save remote lens + role overrides");
+    let loaded = AppSession::load_or_default(&paths);
+    assert_eq!(loaded.open_layers.len(), 2);
+
+    match &loaded.open_layers[0] {
+        SavedLayerEntry::RemoteCog(e) => {
+            let lens = e
+                .local_lens()
+                .expect("RemoteCog local_lens must round-trip");
+            assert_eq!(lens.recipe_id, "ndvi");
+            assert_eq!(lens.role_overrides.len(), 1);
+            assert_eq!(lens.role_overrides[0].role, "nir");
+            assert_eq!(lens.role_overrides[0].band, BandKey::Index(3));
+        }
+        other => panic!("expected RemoteCog, got {other:?}"),
+    }
+
+    match &loaded.open_layers[1] {
+        SavedLayerEntry::LocalRaster(e) => {
+            let retained = e
+                .local_lens()
+                .expect("inactive role_overrides must survive raw-band revert");
+            assert!(retained.recipe_id.is_empty());
+            assert_eq!(retained.role_overrides.len(), 2);
+            assert_eq!(retained.role_overrides[0].role, "red");
+            assert_eq!(retained.role_overrides[1].role, "nir");
+        }
+        other => panic!("expected LocalRaster, got {other:?}"),
+    }
 }

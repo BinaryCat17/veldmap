@@ -4,23 +4,26 @@ VeldMap itself is licensed under the MIT License ([LICENSE](LICENSE)).
 
 ## Rust Dependencies
 
-Third-party Rust crate licenses are verified on every CI run using `cargo-deny` against the allow-list in [deny.toml](deny.toml). Notable bundled native, cryptographic, root-certificate, and non-MIT/Apache-only crates compiled into desktop builds include:
+Third-party Rust crate licenses are verified on every CI run using `cargo-deny` against the allow-list in [deny.toml](deny.toml). Notable bundled native, cryptographic, character-encoding, root-certificate, and non-MIT/Apache-only crates compiled into desktop builds include:
 
 - **`ring` (`0.17.14`)** — `Apache-2.0 AND ISC` (TLS cryptography via `rustls`).
-- **`zstd-sys` (`2.1.3+zstd.1.5.7`)** — `BSD-3-Clause AND BSD-2-Clause` (bundled Zstandard decoder via `zstd`).
-- **`libsqlite3-sys` (`0.40.0`)** — `MIT` Rust wrapper bundling the **Public Domain** SQLite C amalgamation (via `rusqlite` `bundled`).
+- **`zstd` (`0.13.5`)** — `MIT` (Rust bindings to Zstandard used for GeoTIFF `ZSTD` tile decoding in `veldmap-raster` and `.bin.zst` offline gazetteer decompression in `veldmap-storage`).
+- **`zstd-safe` (`7.4.1`)** — `MIT OR Apache-2.0` (safe FFI wrapper for `zstd-sys`).
+- **`zstd-sys` (`2.1.3+zstd.1.5.7`)** — `BSD-3-Clause AND BSD-2-Clause` (bundled Zstandard C library used by `veldmap-raster` and `veldmap-storage`; Zstandard BSD-3-Clause copyright Meta Platforms, Inc. and affiliates).
+- **`libsqlite3-sys` (`0.40.0`)** — `MIT` Rust wrapper bundling the **Public Domain** SQLite C amalgamation (via `rusqlite` `bundled` + `functions`, powering `tiles.sqlite3`, `catalog.sqlite3`, and pure-Rust OGC GeoPackage `.gpkg` read/write with R-Tree trigger scalar functions).
+- **`encoding_rs` (`0.8.44`)** — `(Apache-2.0 OR MIT) AND BSD-3-Clause` (character-set transcoding for ESRI Shapefile `.cpg` / `.dbf` LDID code pages in `veldmap-storage`, including portions under the Mozilla/ICU BSD-3-Clause terms).
 - **`webpki-root-certs` (`1.0.12`)** — `CDLA-Permissive-2.0` (Mozilla root CA bundle for `rustls`).
 - **`option-ext` (`0.2.0`)** — `MPL-2.0` (file-level copyleft transitive dependency of `directories`).
 
-## UI Fonts
+## UI & Cartographic Export Fonts
 
-No standalone font binaries are stored in this repository. The desktop UI layers two permissively licensed Rust-crate font sources:
+No standalone font binaries are stored in this repository. The desktop UI and off-thread `skrifa` cartographic PNG / printable map template compositor layer two permissively licensed Rust-crate font sources:
 
 - **`epaint_default_fonts` (`0.37.0`)** (`eframe`'s `default_fonts` feature; `monochrome_emoji_fonts` — `NotoEmoji` under `OFL-1.1` and full `emoji-icon-font` — is **not** enabled in VeldMap builds):
   - **Ubuntu-Light** (`Ubuntu-Light.ttf`) — licensed under the **Ubuntu Font Licence 1.0** (`Ubuntu-font-1.0`; compiled binary distributions embedding `Ubuntu-Light.ttf` must accompany the binary with the UFL 1.0 copyright notice and licence text from `epaint_default_fonts/fonts/UFL.txt`).
   - **Hack** (`Hack-Regular.ttf`) — licensed under the **MIT License** (Copyright 2018 Source Foundry Authors) + **DejaVu** (Public Domain) + **Bitstream Vera Fonts License** (reproduced below).
   - **egui-icons** (`egui-icons.ttf`, 5-glyph subset of `emoji-icon-font.ttf`) — licensed under the **MIT License** (Copyright 2014 John Slegers).
-- **`dejavu` (`2.37.0`)** (non-Latin proportional & monospace fallback — **DejaVu Sans** and **DejaVu Sans Mono**):
+- **`dejavu` (`2.37.0`)** (non-Latin proportional & monospace UI fallback plus off-thread `skrifa` cartographic PNG & printable map template typography via `dejavu::sans::regular()` and `dejavu::sans_mono::regular()` — **DejaVu Sans** and **DejaVu Sans Mono**):
   - Rust wrapper crate licensed under `MIT OR Apache-2.0`.
   - DejaVu modifications are in the Public Domain; underlying glyphs are governed by the Bitstream Vera and Arev font licenses reproduced below.
 
@@ -58,7 +61,7 @@ The Font Software may be sold as part of a larger software package but no copy o
 
 THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL TAVMJONG BAH BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER DEALINGS IN THE FONT SOFTWARE.
 
-Except as contained in this notice, the name of Tavmjong Bah shall not be used in advertising or otherwise to promote the sale, use or other dealings in this Font Software without prior written authorization from Tavmjong Bah.
+Except as contained in this notice, the name of Tavmjong Bah shall not be used in advertising or otherwise to promote the sale, use or other dealings in this Font Software without prior written authorization from the Tavmjong Bah.
 
 ## Geospatial Definitions
 
@@ -67,3 +70,12 @@ Except as contained in this notice, the name of Tavmjong Bah shall not be used i
 ## Bundled Imagery Assets
 
 - **`assets/basemap/blue_marble_ng.jpg`** — NASA *Blue Marble Next Generation + Topography + Bathymetry* by Reto Stöckli / NASA Earth Observatory (**Public Domain**, U.S. Government work). See [assets/README.md](assets/README.md) for source provenance, dimensions, and SHA-256 checksum.
+
+## Optional Live Data & Map Services
+
+VeldMap starts in offline-safe bundled basemap mode and connects to external services only when the user explicitly selects a live basemap, opens a live catalog/DEM/STAC source, or opts in to online geocoding (all external network traffic is disabled in `Offline Mode`):
+
+- **NASA GIBS (Global Imagery Browse Services)** — *Blue Marble Shaded Relief + Bathymetry* and *VIIRS SNPP Corrected Reflectance True Color* imagery provided by NASA EOSDIS / Earthdata (**Public Domain**, U.S. Government work; attribution displayed in-app).
+- **EOX Sentinel-2 Cloudless (`s2cloudless-2023_3857`)** — Strictly opt-in basemap preset licensed under **`CC BY-NC-SA 4.0` (Non-Commercial)**: *"Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2023)"*. Not for commercial redistribution without a separate EOX license; surfaced with verbatim non-commercial attribution in the basemap selector, Settings modal, and HUD.
+- **AWS Earth Search / Copernicus Sentinel-2 L2A & COP-DEM GLO-30** — Public zero-auth STAC catalog and Cloud-Optimized GeoTIFF imagery/elevation tiles: *Contains modified Copernicus Sentinel data* (ESA / European Union Copernicus Programme) and *Copernicus DEM GLO-30* (produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA).
+- **OpenStreetMap Nominatim (Strictly Opt-In Online Geocoder)** — Disabled by default, Enter-only (zero autocomplete HTTP traffic), hard-blocked in `Offline Mode`, and paced to `<= 1 req/s`. Map data © OpenStreetMap contributors, licensed under the **Open Database License (`ODbL 1.0`)**.

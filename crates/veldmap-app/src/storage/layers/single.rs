@@ -13,7 +13,9 @@ use crate::layers::{
 };
 use veldmap_core::tile::BandKey;
 
-use super::super::wire::{SavedBandMathStyle, SavedCrsOverride, SavedLayerStyle};
+use super::super::wire::{
+    SavedBandMathStyle, SavedCrsOverride, SavedLayerStyle, deserialize_lossy_opt,
+};
 use super::remote::SavedRemoteAssetRef;
 use super::{default_one_f32, default_true};
 
@@ -76,11 +78,16 @@ impl SavedBandRoleOverride {
 }
 
 /// Persisted reversible local multispectral Lens state attached additively to
-/// [`SavedLocalRasterEntry`] so single-handle session restore preserves the
-/// active Lens alongside `CRS Override` and `NodataOverride`.
+/// [`SavedLocalRasterEntry`] and [`SavedRemoteCogEntry`] so single-handle
+/// session restore preserves the active Lens (or retained `▸ Raw Bands` role
+/// overrides when reverted to raw bands) alongside `CRS Override` and
+/// `NodataOverride`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedLocalLens {
+    /// Active recipe ID (`""` when reverted to raw bands while retaining custom
+    /// `role_overrides`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) recipe_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) role_overrides: Vec<SavedBandRoleOverride>,
@@ -90,14 +97,17 @@ pub(crate) struct SavedLocalLens {
 
 impl From<&LocalLensSpec> for SavedLocalLens {
     fn from(spec: &LocalLensSpec) -> Self {
+        let recipe_id = spec.recipe_id.trim().to_owned();
         Self {
-            recipe_id: spec.recipe_id.clone(),
+            style: (!recipe_id.is_empty())
+                .then(|| spec.style.as_ref().map(SavedBandMathStyle::from))
+                .flatten(),
+            recipe_id,
             role_overrides: spec
                 .role_overrides
                 .iter()
                 .map(SavedBandRoleOverride::from)
                 .collect(),
-            style: spec.style.as_ref().map(SavedBandMathStyle::from),
         }
     }
 }
@@ -105,25 +115,26 @@ impl From<&LocalLensSpec> for SavedLocalLens {
 impl SavedLocalLens {
     fn to_spec(&self) -> Option<LocalLensSpec> {
         let recipe_id = self.recipe_id.trim().to_owned();
-        if recipe_id.is_empty() {
+        let role_overrides: Vec<LocalBandRoleOverride> = self
+            .role_overrides
+            .iter()
+            .filter_map(SavedBandRoleOverride::to_domain)
+            .collect();
+        if recipe_id.is_empty() && role_overrides.is_empty() {
             return None;
         }
+        let style = (!recipe_id.is_empty())
+            .then(|| self.style.as_ref().map(SavedBandMathStyle::to_spec))
+            .flatten();
         Some(LocalLensSpec {
             recipe_id,
-            role_overrides: self
-                .role_overrides
-                .iter()
-                .filter_map(SavedBandRoleOverride::to_domain)
-                .collect(),
-            style: self.style.as_ref().map(SavedBandMathStyle::to_spec),
+            role_overrides,
+            style,
         })
     }
 
     fn sanitize(&mut self) -> bool {
         self.recipe_id = self.recipe_id.trim().to_owned();
-        if self.recipe_id.is_empty() {
-            return false;
-        }
         self.role_overrides.retain_mut(|ov| {
             ov.role = ov.role.trim().to_ascii_lowercase();
             ov.band_name = ov
@@ -134,6 +145,10 @@ impl SavedLocalLens {
                 .map(str::to_owned);
             !ov.role.is_empty()
         });
+        if self.recipe_id.is_empty() {
+            self.style = None;
+            return !self.role_overrides.is_empty();
+        }
         if let Some(style) = &mut self.style
             && !style.sanitize()
         {
@@ -152,7 +167,11 @@ pub(crate) struct SavedLocalRasterEntry {
     pub(crate) visible: bool,
     #[serde(default = "default_one_f32")]
     pub(crate) opacity: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
     pub(super) crs_override: Option<SavedCrsOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) style: Option<SavedLayerStyle>,
@@ -240,6 +259,8 @@ pub(crate) struct SavedRemoteCogEntry {
     pub(crate) opacity: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) style: Option<SavedLayerStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) local_lens: Option<Box<SavedLocalLens>>,
 }
 
 impl Default for SavedRemoteCogEntry {
@@ -251,6 +272,7 @@ impl Default for SavedRemoteCogEntry {
             visible: true,
             opacity: 1.0,
             style: None,
+            local_lens: None,
         }
     }
 }
@@ -263,6 +285,7 @@ impl SavedRemoteCogEntry {
         visible: bool,
         opacity: f32,
         style: Option<LayerStyleSpec>,
+        local_lens: Option<Box<LocalLensSpec>>,
     ) -> Self {
         Self {
             remote: SavedRemoteAssetRef::from_persist(remote),
@@ -271,6 +294,10 @@ impl SavedRemoteCogEntry {
             visible,
             opacity,
             style: style.as_ref().map(SavedLayerStyle::from),
+            local_lens: local_lens
+                .as_deref()
+                .map(SavedLocalLens::from)
+                .map(Box::new),
         }
     }
 
@@ -297,6 +324,10 @@ impl SavedRemoteCogEntry {
         self.style.as_ref().map(LayerStyleSpec::from)
     }
 
+    pub(crate) fn local_lens(&self) -> Option<LocalLensSpec> {
+        self.local_lens.as_deref().and_then(SavedLocalLens::to_spec)
+    }
+
     pub(super) fn sanitize(&mut self) -> bool {
         if !self.remote.sanitize() {
             return false;
@@ -304,6 +335,11 @@ impl SavedRemoteCogEntry {
         self.opacity = clamp_opacity(self.opacity);
         if let Some(style) = &mut self.style {
             style.sanitize();
+        }
+        if let Some(lens) = &mut self.local_lens
+            && !lens.sanitize()
+        {
+            self.local_lens = None;
         }
         if self.title.trim().is_empty() {
             self.title = self.remote.url().to_owned();

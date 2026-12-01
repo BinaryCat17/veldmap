@@ -53,7 +53,7 @@ pub use basemap::{
     decode_map_tile_premultiplied_with_mipmaps, decode_map_tile_with_mipmaps, extract_srgb_rim_row,
     render_harmonic_polar_cap_with_mipmaps,
 };
-pub use image_codec::encode_png_rgba8;
+pub use image_codec::{MAX_PNG_ENCODE_BYTES, MAX_PNG_ENCODE_SIDE, encode_png_rgba8};
 #[cfg(any(test, feature = "test-support"))]
 pub use image_codec::{has_jpeg_magic, has_png_magic, has_webp_magic};
 pub use mipmap::generate_tile_mipmaps;

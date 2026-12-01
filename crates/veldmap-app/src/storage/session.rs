@@ -23,7 +23,10 @@ pub(crate) use super::layers::{
 use super::layers::{default_one_f32, default_true};
 use super::settings::{BasemapSelection, CUSTOM_MAX_LEVEL_RANGE};
 use super::sites::{MAX_SAVED_SITES, SavedSite, is_known_builtin_aoi};
-use super::wire::{SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default};
+use super::wire::{
+    SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default,
+    deserialize_lossy_tagged_vec_slots,
+};
 
 /// Current on-disk schema version for both `session.json` and portable
 /// `.veldmap.json` project files (`v3`: unified [`WorkspaceSnapshot`] with
@@ -139,6 +142,10 @@ pub(crate) struct SavedVectorEntry {
     pub(crate) path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) builtin_aoi_id: Option<String>,
+    /// Optional sub-layer name reserved for multi-layer GeoPackage (`.gpkg`)
+    /// addressing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) layer_name: Option<String>,
     #[serde(default = "default_true")]
     pub(crate) visible: bool,
     #[serde(default = "default_one_f32")]
@@ -154,6 +161,7 @@ impl Default for SavedVectorEntry {
         Self {
             path: PathBuf::new(),
             builtin_aoi_id: None,
+            layer_name: None,
             visible: true,
             opacity: 1.0,
             outline_only: false,
@@ -327,18 +335,83 @@ pub(crate) struct CameraBookmark {
     pub(crate) pose: SavedCameraPose,
 }
 
+/// Remap positional layer indices inside [`SavedSwipeState`] through
+/// `index_map` (`old_index -> Option<new_index>`), clearing `swipe` whenever a
+/// referenced layer was skipped (unknown future `"kind"`) or dropped during
+/// sanitization.
+fn remap_saved_swipe(swipe: &mut Option<SavedSwipeState>, index_map: &[Option<usize>]) {
+    let Some(mut sw) = *swipe else {
+        return;
+    };
+    let remap_slot =
+        |old_idx: usize| -> Option<usize> { index_map.get(old_idx).copied().flatten() };
+    match sw.mode {
+        SavedSwipeMode::BetweenLayers => {
+            if let Some(old_left) = sw.left_layer_index {
+                match remap_slot(old_left) {
+                    Some(new_idx) => sw.left_layer_index = Some(new_idx),
+                    None => {
+                        *swipe = None;
+                        return;
+                    }
+                }
+            }
+            if let Some(old_right) = sw.right_layer_index {
+                match remap_slot(old_right) {
+                    Some(new_idx) => sw.right_layer_index = Some(new_idx),
+                    None => {
+                        *swipe = None;
+                        return;
+                    }
+                }
+            }
+            *swipe = Some(sw);
+        }
+        SavedSwipeMode::IntraLayerEpochs => {
+            if let Some(old_target) = sw.target_layer_index {
+                match remap_slot(old_target) {
+                    Some(new_idx) => {
+                        sw.target_layer_index = Some(new_idx);
+                        *swipe = Some(sw);
+                    }
+                    None => {
+                        *swipe = None;
+                    }
+                }
+            } else {
+                *swipe = None;
+            }
+        }
+    }
+}
+
+/// Wire helper for [`WorkspaceSnapshot`] that deserializes `open_layers` via
+/// [`deserialize_lossy_tagged_vec_slots`] so unknown future layer `"kind"`
+/// variants skip cleanly while surviving [`SavedSwipeState`] positional layer
+/// indices are deterministically remapped (or cleared if their target skipped).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct WorkspaceSnapshotWire {
+    domain_pack_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_lossy_opt")]
+    basemap: Option<BasemapSelection>,
+    #[serde(deserialize_with = "deserialize_lossy_tagged_vec_slots")]
+    open_layers: Vec<Option<SavedLayerEntry>>,
+    open_vectors: Vec<SavedVectorEntry>,
+    xyz_overlays: Vec<SavedXyzOverlayEntry>,
+    bookmarks: Vec<CameraBookmark>,
+    last_camera: Option<SavedCameraPose>,
+    swipe: Option<SavedSwipeState>,
+    scene_clock: Option<SceneClockWire>,
+}
+
 /// Unified workspace state shared identically by [`AppSession`], portable
 /// [`super::project::ProjectFile`] (`#[serde(flatten)]`), and [`SavedSite`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct WorkspaceSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) domain_pack_id: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_lossy_opt"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basemap: Option<BasemapSelection>,
     pub(crate) open_layers: Vec<SavedLayerEntry>,
     pub(crate) open_vectors: Vec<SavedVectorEntry>,
@@ -352,8 +425,42 @@ pub(crate) struct WorkspaceSnapshot {
     pub(crate) scene_clock: Option<SceneClockWire>,
 }
 
+impl<'de> Deserialize<'de> for WorkspaceSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = WorkspaceSnapshotWire::deserialize(deserializer)?;
+        let mut open_layers = Vec::with_capacity(wire.open_layers.len());
+        let mut index_map = Vec::with_capacity(wire.open_layers.len());
+        for slot in wire.open_layers {
+            if let Some(entry) = slot {
+                let new_idx = open_layers.len();
+                open_layers.push(entry);
+                index_map.push(Some(new_idx));
+            } else {
+                index_map.push(None);
+            }
+        }
+        let mut swipe = wire.swipe;
+        remap_saved_swipe(&mut swipe, &index_map);
+        Ok(Self {
+            domain_pack_id: wire.domain_pack_id,
+            basemap: wire.basemap,
+            open_layers,
+            open_vectors: wire.open_vectors,
+            xyz_overlays: wire.xyz_overlays,
+            bookmarks: wire.bookmarks,
+            last_camera: wire.last_camera,
+            swipe,
+            scene_clock: wire.scene_clock,
+        })
+    }
+}
+
 impl WorkspaceSnapshot {
-    /// Normalize bounds, sanitize all remote URLs, and drop invalid entries.
+    /// Normalize bounds, sanitize all remote URLs, drop invalid entries, and
+    /// remap (or clear) [`SavedSwipeState`] positional layer indices.
     pub(crate) fn normalize(&mut self) {
         self.domain_pack_id = self
             .domain_pack_id
@@ -361,13 +468,31 @@ impl WorkspaceSnapshot {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        self.open_layers.retain_mut(SavedLayerEntry::sanitize);
+        let mut kept_layers = Vec::with_capacity(self.open_layers.len());
+        let mut index_map = Vec::with_capacity(self.open_layers.len());
+        for mut entry in std::mem::take(&mut self.open_layers) {
+            if entry.sanitize() {
+                let new_idx = kept_layers.len();
+                kept_layers.push(entry);
+                index_map.push(Some(new_idx));
+            } else {
+                index_map.push(None);
+            }
+        }
+        self.open_layers = kept_layers;
+        remap_saved_swipe(&mut self.swipe, &index_map);
         self.open_vectors.retain_mut(|v| {
             v.builtin_aoi_id = v
                 .builtin_aoi_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|id| is_known_builtin_aoi(id))
+                .map(str::to_owned);
+            v.layer_name = v
+                .layer_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let keep = !v.path.as_os_str().is_empty() || v.builtin_aoi_id.is_some();
             if keep {

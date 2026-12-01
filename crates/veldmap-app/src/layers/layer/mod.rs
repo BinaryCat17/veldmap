@@ -230,6 +230,9 @@ impl OverlayLayer {
             })
             .unwrap_or_default();
         let local_lens = local_lens_spec.and_then(|spec| {
+            if spec.recipe_id.trim().is_empty() {
+                return None;
+            }
             match LocalLensState::from_asset(&asset, *spec) {
                 Ok(lens) => Some(Box::new(lens)),
                 Err(err) => {
@@ -478,11 +481,31 @@ impl OverlayLayer {
         }
     }
 
+    pub(super) fn has_active_local_lens(&self) -> bool {
+        matches!(
+            &self.kind,
+            LayerKind::SingleRaster {
+                local_lens: Some(_),
+                ..
+            }
+        )
+    }
+
     pub(super) fn saved_local_lens(&self) -> Option<LocalLensSpec> {
         match &self.kind {
-            LayerKind::SingleRaster { local_lens, .. } => {
-                local_lens.as_deref().map(LocalLensState::to_spec)
-            }
+            LayerKind::SingleRaster {
+                local_lens,
+                role_overrides,
+                ..
+            } => match local_lens.as_deref() {
+                Some(lens) => Some(lens.to_spec()),
+                None if !role_overrides.is_empty() => Some(LocalLensSpec {
+                    recipe_id: String::new(),
+                    role_overrides: role_overrides.clone(),
+                    style: None,
+                }),
+                None => None,
+            },
             LayerKind::BandMath(_) | LayerKind::Timeline(_) | LayerKind::DynamicMosaic(_) => None,
         }
     }

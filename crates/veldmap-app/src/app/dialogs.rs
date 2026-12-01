@@ -19,7 +19,7 @@ use std::thread;
 use veldmap_core::geo::FeatureTable;
 use veldmap_core::sync::{CancelToken, Wakeup};
 
-use crate::export::{GeoTiffCompressionChoice, GeoTiffExportBounds};
+use crate::export::{GeoTiffCompressionChoice, GeoTiffExportBounds, PendingPngExport};
 use crate::layers::{LayerId, ScannedTimelineFile, scan_dated_raster_folder};
 use crate::storage::project::ProjectFile;
 use crate::vectors::{VectorFormatKind, VectorLayerId, write_table_to_path};
@@ -55,6 +55,7 @@ pub(super) enum FileDialogEvent {
     },
     ProjectSaved {
         path: PathBuf,
+        has_unsaved_vectors: bool,
         result: Result<(), String>,
     },
     ProjectLoaded {
@@ -62,7 +63,10 @@ pub(super) enum FileDialogEvent {
         path: PathBuf,
         result: Result<Box<ProjectFile>, String>,
     },
-    PngExportPathPicked(PathBuf),
+    PngExportPathPicked {
+        path: PathBuf,
+        request: Box<PendingPngExport>,
+    },
     GeoTiffExportPathPicked {
         path: PathBuf,
         request: PendingGeoTiffExport,
@@ -395,6 +399,7 @@ impl DialogHost {
         &self,
         default_name: &str,
         project: ProjectFile,
+        has_unsaved_vectors: bool,
         frame: &eframe::Frame,
     ) -> Result<(), DialogSpawnError> {
         self.run_exclusive_dialog("veldmap-save-project", || {
@@ -410,7 +415,11 @@ impl DialogHost {
                 let result = project
                     .save_to(&path)
                     .map_err(|e| format!("failed to save '{}': {e}", path.display()));
-                Some(FileDialogEvent::ProjectSaved { path, result })
+                Some(FileDialogEvent::ProjectSaved {
+                    path,
+                    has_unsaved_vectors,
+                    result,
+                })
             }
         })
     }
@@ -435,12 +444,15 @@ impl DialogHost {
     }
 
     /// Spawn a non-blocking native save dialog selecting a destination `.png`
-    /// path for cartographic PNG export.
+    /// path for cartographic PNG export, carrying the frozen non-viewport
+    /// `request` (`PendingPngExport`).
     pub(super) fn spawn_pick_png_export_path(
         &self,
         default_name: &str,
+        request: PendingPngExport,
         frame: &eframe::Frame,
     ) -> Result<(), DialogSpawnError> {
+        let request = Box::new(request);
         self.run_exclusive_dialog("veldmap-export-png-dialog", || {
             let fut = rfd::AsyncFileDialog::new()
                 .set_parent(frame)
@@ -451,7 +463,7 @@ impl DialogHost {
             async move {
                 let handle = fut.await?;
                 let path = normalize_png_save_path(PathBuf::from(handle));
-                Some(FileDialogEvent::PngExportPathPicked(path))
+                Some(FileDialogEvent::PngExportPathPicked { path, request })
             }
         })
     }

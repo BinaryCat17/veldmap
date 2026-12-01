@@ -107,6 +107,7 @@ impl StacSession {
             visible: true,
             opacity: 1.0,
             style: None,
+            local_lens: None,
             fly_to: true,
             restore_id: None,
         }

@@ -15,7 +15,7 @@ use veldmap_raster::ExternalBandMeta;
 pub(super) use veldmap_storage::wire::{
     BandExprWire, CustomTmParamsWire, DiffSignWire, NodataOverrideWire, QaMaskSchemaWire,
     SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default,
-    deserialize_lossy_tagged_default,
+    deserialize_lossy_tagged_default, deserialize_lossy_tagged_vec_slots,
 };
 
 use crate::band_math::{BandMathMode, clamp_rgb_gamma};
@@ -255,7 +255,7 @@ impl From<&SavedCrsOverride> for CrsOverride {
 pub(super) enum SavedBandMathMode {
     Scalar {
         expr: BandExprWire,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
         diff_sign: DiffSignWire,
     },
     Rgb,
@@ -301,6 +301,7 @@ impl SavedBandMathMode {
 pub(super) struct SavedBandMathStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) recipe_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_tagged_default")]
     pub(super) mode: SavedBandMathMode,
     pub(super) recipe_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

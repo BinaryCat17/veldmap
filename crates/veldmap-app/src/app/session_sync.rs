@@ -207,6 +207,9 @@ impl VeldmapApp {
             RestoreTrackerMode::SessionRestore,
             false,
         );
+        self.panels
+            .context_drawer
+            .apply_domain_pack_defaults(&self.active_domain_pack_id, false);
     }
 
     fn restore_workspace_contents(
@@ -320,6 +323,7 @@ impl VeldmapApp {
                 .scene
                 .begin_open_vector(crate::vectors::OpenVectorRequest {
                     path: &saved_vec.path,
+                    layer_name: saved_vec.layer_name.as_deref(),
                     fly_to: false,
                     visible: saved_vec.visible,
                     opacity: saved_vec.opacity,
@@ -388,6 +392,13 @@ impl VeldmapApp {
         ProjectFile::from_workspace(self.build_workspace_snapshot(true))
     }
 
+    /// Return `true` when any loaded vector layer has unsaved boundary edits
+    /// or is an unsaved `DrawnAoi` excluded from `session.json` / `.veldmap.json`
+    /// persistence until saved to disk.
+    pub(super) fn has_unsaved_vector_edits(&self) -> bool {
+        self.scene.vectors().has_dirty_layers() || self.scene.vectors().has_unsaved_drawn_aoi()
+    }
+
     /// Pin the active workspace as a first-class [`SavedSite`] stored in
     /// `AppSession::saved_sites`.
     pub(super) fn pin_current_as_site(&mut self, name: impl Into<String>) -> Option<SavedSite> {
@@ -397,11 +408,19 @@ impl VeldmapApp {
         if site.name.is_empty() {
             return None;
         }
+        let has_unsaved_vectors = self.has_unsaved_vector_edits();
         let cloned = site.clone();
         let _ = self.storage.mutate_session(|s| {
             let _ = s.upsert_site(site);
         });
-        self.set_status_notice(format!("Pinned site \"{}\"", cloned.name));
+        if has_unsaved_vectors {
+            self.set_status_notice(format!(
+                "Pinned site \"{}\" (warning: unsaved drawn/edited vector layers are not included until saved to disk)",
+                cloned.name
+            ));
+        } else {
+            self.set_status_notice(format!("Pinned site \"{}\"", cloned.name));
+        }
         Some(cloned)
     }
 
@@ -465,6 +484,10 @@ impl VeldmapApp {
             AuthTrust::ImportedProject,
             std::slice::from_ref(&source_path.to_path_buf()),
         );
+        self.panels
+            .context_drawer
+            .apply_domain_pack_defaults(&self.active_domain_pack_id, false);
+        let _ = self.scene.clear_vector_analytics_color_overrides();
         self.set_status_notice(format!(
             "Loaded project {}",
             display_name_from_path(source_path)
@@ -516,6 +539,7 @@ impl VeldmapApp {
             .map(|entry| SavedVectorEntry {
                 path: entry.path.to_path_buf(),
                 builtin_aoi_id: entry.builtin_aoi_id.map(str::to_owned),
+                layer_name: entry.layer_name.map(str::to_owned),
                 visible: entry.visible,
                 opacity: entry.opacity,
                 outline_only: entry.outline_only,
@@ -544,6 +568,10 @@ impl VeldmapApp {
         let domain_pack_id = Some(self.active_domain_pack_id.clone());
         let _ = self.storage.mutate_session(|s| {
             s.domain_pack_id = domain_pack_id;
+            // Defensively keep `session.json` basemap unset so `settings.json`
+            // remains the single source of truth for user basemap preference
+            // across restarts (Sites/Projects carry their own `basemap`).
+            s.basemap = None;
             s.open_layers = open_layers;
             s.open_vectors = open_vectors;
             s.xyz_overlays = xyz_overlays;

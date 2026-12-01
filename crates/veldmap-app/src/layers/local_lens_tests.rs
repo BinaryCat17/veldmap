@@ -161,6 +161,7 @@ fn product_recipe_diff_scales_apply_to_catalog_mosaic_and_timeline() {
     let mut cm = crate::layers::mosaic::CatalogTemporalMosaic::from_request(
         CatalogMosaicOpenRequest {
             title: "S2 Burn".to_owned(),
+            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
             lens: CatalogMosaicLens::analytical("nbr"),
             visible: true,
             opacity: 1.0,

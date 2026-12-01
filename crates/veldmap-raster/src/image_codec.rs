@@ -9,9 +9,9 @@ use crate::RasterError;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
 /// Maximum image dimension accepted by [`encode_png_rgba8`].
-const MAX_PNG_ENCODE_SIDE: u32 = 16_384;
-/// Maximum uncompressed RGBA8 byte payload accepted by [`encode_png_rgba8`] (256 MiB).
-const MAX_PNG_ENCODE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PNG_ENCODE_SIDE: u32 = 16_384;
+/// Maximum uncompressed RGBA8 byte payload accepted by [`encode_png_rgba8`] (256 MiB / 64 MiPx).
+pub const MAX_PNG_ENCODE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Return whether `head` begins with an 8-byte PNG file signature.
 pub fn has_png_magic(head: &[u8]) -> bool {

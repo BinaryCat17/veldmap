@@ -111,6 +111,7 @@ fn saved_site_v3_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
             SavedVectorEntry {
                 path: PathBuf::new(),
                 builtin_aoi_id: Some(BUILTIN_AOI_AGRONOMY.to_owned()),
+                layer_name: None,
                 visible: true,
                 opacity: 0.8,
                 outline_only: true,

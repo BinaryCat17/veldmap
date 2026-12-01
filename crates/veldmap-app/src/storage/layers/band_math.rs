@@ -44,7 +44,11 @@ pub(crate) enum SavedBandAssetSource {
     Local {
         label: String,
         path: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_lossy_opt"
+        )]
         crs_override: Option<SavedCrsOverride>,
         #[serde(default)]
         band_index: u16,

@@ -194,6 +194,7 @@ pub(crate) struct RemoteCogRequest {
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) style: Option<LayerStyleSpec>,
+    pub(crate) local_lens: Option<LocalLensSpec>,
     pub(crate) fly_to: bool,
     pub(crate) restore_id: Option<u64>,
 }

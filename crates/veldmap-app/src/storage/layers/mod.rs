@@ -117,8 +117,9 @@ impl SavedLayerEntry {
                 visible,
                 opacity,
                 style,
+                local_lens,
             } => Self::RemoteCog(SavedRemoteCogEntry::from_persist(
-                &remote, title, is_scl, visible, opacity, style,
+                &remote, title, is_scl, visible, opacity, style, local_lens,
             )),
             OverlayPersistEntry::BandMath {
                 title,

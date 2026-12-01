@@ -67,33 +67,110 @@ where
     }))
 }
 
-/// Forward-compatible deserializer for internally-tagged / structured enum
-/// fields (e.g. `TimelineCompareMode`, `SceneTemporalModeWire`): unknown string
-/// or object variants warn and fall back to `T::default()`, while primitive
-/// type mismatches (numbers, booleans, arrays) error as corrupt JSON.
+/// Forward-compatible deserializer for internally-tagged JSON object enum
+/// fields (e.g. `TimelineCompareMode`, `SceneTemporalModeWire`,
+/// `VectorFillMode`, `SavedBandMathMode`): unknown future object tag variants
+/// warn and fall back to `T::default()`, while non-object JSON (including bare
+/// strings like `"bad"`, numbers, booleans, arrays) or malformed fields inside
+/// recognized variants error as corrupt JSON.
 pub fn deserialize_lossy_tagged_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: for<'a> Deserialize<'a> + Default,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    match &value {
-        serde_json::Value::String(_) | serde_json::Value::Object(_) => {
-            match serde_json::from_value::<T>(value) {
-                Ok(parsed) => Ok(parsed),
-                Err(err) => {
+    let Some(obj) = value.as_object() else {
+        return Err(serde::de::Error::custom(format!(
+            "expected JSON object for tagged enum, found {value}"
+        )));
+    };
+    let tag_hint = obj
+        .get("kind")
+        .or_else(|| obj.get("mode"))
+        .or_else(|| obj.get("source"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            let msg = err.to_string();
+            if tag_hint.is_some() && msg.starts_with("unknown variant ") {
+                tracing::warn!(
+                    variant = tag_hint.as_deref().unwrap_or(""),
+                    error = %msg,
+                    "Unknown tagged enum variant in persisted JSON; falling back to default"
+                );
+                Ok(T::default())
+            } else {
+                Err(serde::de::Error::custom(msg))
+            }
+        }
+    }
+}
+
+/// Forward-compatible deserializer for arrays of internally-tagged JSON objects
+/// (such as `WorkspaceSnapshot::open_layers`), returning positional `Option<T>`
+/// slots (`None` for unrecognized future tagged object variants, with a
+/// `tracing::warn!`) so callers holding positional cross-references (such as
+/// `SavedSwipeState`) can deterministically remap surviving indices.
+///
+/// Structural corruption (non-array container, non-object elements, missing tag
+/// field, or invalid field types inside a recognized variant) still returns a
+/// serde error so corrupt files fail loudly / trigger `.corrupt` recovery.
+pub fn deserialize_lossy_tagged_vec_slots<'de, D, T>(
+    deserializer: D,
+) -> Result<Vec<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: for<'a> Deserialize<'a>,
+{
+    let raw_items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw_items.len());
+    for (idx, value) in raw_items.into_iter().enumerate() {
+        let Some(obj) = value.as_object() else {
+            return Err(serde::de::Error::custom(format!(
+                "expected JSON object at array index {idx}, found {value}"
+            )));
+        };
+        let tag_hint = obj
+            .get("kind")
+            .or_else(|| obj.get("mode"))
+            .or_else(|| obj.get("source"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        match serde_json::from_value::<T>(value) {
+            Ok(parsed) => out.push(Some(parsed)),
+            Err(err) => {
+                let msg = err.to_string();
+                if tag_hint.is_some() && msg.starts_with("unknown variant ") {
                     tracing::warn!(
-                        error = %err,
-                        "Unknown tagged enum variant in persisted JSON; falling back to default"
+                        index = idx,
+                        variant = tag_hint.as_deref().unwrap_or(""),
+                        error = %msg,
+                        "Skipping unrecognized future tagged entry in persisted JSON array"
                     );
-                    Ok(T::default())
+                    out.push(None);
+                } else {
+                    return Err(serde::de::Error::custom(format!(
+                        "invalid entry at array index {idx}: {msg}"
+                    )));
                 }
             }
         }
-        other => Err(serde::de::Error::custom(format!(
-            "expected string or object for tagged enum, found {other}"
-        ))),
     }
+    Ok(out)
+}
+
+/// Forward-compatible array deserializer built on
+/// [`deserialize_lossy_tagged_vec_slots`], compacting surviving elements into a
+/// `Vec<T>` while skipping unrecognized future tagged object variants.
+pub fn deserialize_lossy_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: for<'a> Deserialize<'a>,
+{
+    let slots = deserialize_lossy_tagged_vec_slots::<D, T>(deserializer)?;
+    Ok(slots.into_iter().flatten().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +423,7 @@ impl From<&BandSpecWire> for BandSpec {
 pub enum RecipeKindWire {
     Scalar {
         expr: BandExprWire,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
         diff_sign: DiffSignWire,
         default_range: (f32, f32),
         default_colormap: String,

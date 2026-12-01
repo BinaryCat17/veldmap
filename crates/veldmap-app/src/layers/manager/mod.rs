@@ -572,16 +572,6 @@ impl OverlayManager {
             .collect()
     }
 
-    /// Display name of the topmost visible raster layer, if any.
-    pub(crate) fn topmost_visible_layer_name(&self) -> Option<String> {
-        self.stack
-            .layers()
-            .iter()
-            .rev()
-            .find(|layer| layer.is_visible())
-            .map(|layer| layer.name().to_owned())
-    }
-
     /// Number of loaded raster layers (O(1), lock-free).
     pub(crate) fn layer_count(&self) -> usize {
         self.stack.layers().len()

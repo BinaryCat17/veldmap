@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::geo::{AttributeType, FeatureTable};
-use veldmap_storage::wire::deserialize_lossy_tagged_default;
+use veldmap_storage::wire::{deserialize_lossy_str_default, deserialize_lossy_tagged_default};
 
 use crate::colormap::{ColormapId, distinct_class_srgb, sample_colormap_srgb};
 
@@ -97,7 +97,7 @@ pub(crate) enum VectorFillMode {
     /// Continuous numeric choropleth coloring via a scientific [`ColormapId`].
     Graduated {
         column: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
         colormap: ColormapId,
         #[serde(default)]
         invert_colormap: bool,

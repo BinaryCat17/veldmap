@@ -263,6 +263,7 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
         visible: true,
         opacity: 1.0,
         style: None,
+        local_lens: None,
         fly_to: true,
         restore_id: None,
     })
@@ -1078,6 +1079,7 @@ fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_o
         visible: true,
         opacity: 1.0,
         style: None,
+        local_lens: None,
         fly_to: false,
         restore_id: None,
     })

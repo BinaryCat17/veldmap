@@ -80,6 +80,7 @@ pub(crate) struct TimelinePersistEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogMosaicPersistEntry {
     pub(crate) title: String,
+    pub(crate) sensor_profile_id: Option<String>,
     pub(crate) lens: CatalogMosaicLens,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
@@ -113,6 +114,7 @@ pub(crate) enum OverlayPersistEntry {
         visible: bool,
         opacity: f32,
         style: Option<LayerStyleSpec>,
+        local_lens: Option<Box<LocalLensSpec>>,
     },
     BandMath {
         title: String,
@@ -155,6 +157,7 @@ impl OverlayLayer {
                     visible: self.is_visible(),
                     opacity: self.opacity(),
                     style: self.saved_style(),
+                    local_lens: self.saved_local_lens().map(Box::new),
                 },
             }),
             LayerKind::BandMath(bm) => Some(OverlayPersistEntry::BandMath {
@@ -187,6 +190,7 @@ impl OverlayLayer {
                     Some(OverlayPersistEntry::CatalogMosaic(Box::new(
                         CatalogMosaicPersistEntry {
                             title: self.name().to_owned(),
+                            sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
                             lens: cm.lens().clone(),
                             visible: self.is_visible(),
                             opacity: self.opacity(),

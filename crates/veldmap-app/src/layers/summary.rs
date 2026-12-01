@@ -141,6 +141,10 @@ pub(crate) struct LayerSummary {
 }
 
 impl LayerSummary {
+    pub(crate) fn is_terrain_drape(&self) -> bool {
+        matches!(&self.kind, LayerSummaryKind::DemMosaic(dm) if dm.terrain_drape)
+    }
+
     pub(crate) fn is_reloading(&self) -> bool {
         match &self.kind {
             LayerSummaryKind::SingleRaster(s) => s.reloading,

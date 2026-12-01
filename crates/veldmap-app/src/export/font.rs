@@ -16,7 +16,9 @@ pub(super) struct TextMetrics {
     pub(super) line_height_px: i32,
 }
 
-/// CPU TrueType text rasterizer backed by bundled `dejavu::sans::regular()`.
+/// CPU TrueType text rasterizer backed by bundled `dejavu::sans::regular()` or
+/// `dejavu::sans_mono::regular()` (both already embedded in `veldmap-app` with
+/// zero additional binary footprint).
 pub(super) struct DejaVuRasterizer {
     font: FontRef<'static>,
 }
@@ -25,6 +27,12 @@ impl DejaVuRasterizer {
     /// Load bundled `dejavu::sans::regular()`.
     pub(super) fn new() -> Option<Self> {
         let font = FontRef::new(dejavu::sans::regular()).ok()?;
+        Some(Self { font })
+    }
+
+    /// Load bundled `dejavu::sans_mono::regular()` for aligned KPI numerals.
+    pub(super) fn mono() -> Option<Self> {
+        let font = FontRef::new(dejavu::sans_mono::regular()).ok()?;
         Some(Self { font })
     }
 
