@@ -47,13 +47,14 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
     let tif_path = h.path("scene_2048.tif");
     write_tiled_geotiff_cog(&tif_path, 2048, 2048, [42, 128, 210]).expect("write geotiff");
 
-    let disk_cache = Arc::clone(h.disk_cache());
     let budget = h.budget;
     let OverlayTestHarness {
         overlays: ref mut mgr,
         ref pending,
+        ref disk_cache,
         ..
     } = h;
+    let disk_cache = disk_cache.as_deref().expect("disk cache");
 
     // 1. Non-blocking open completes off the UI thread.
     mgr.begin_open_file(OpenOverlayRequest {
@@ -194,13 +195,14 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     let addr = srv.addr();
 
     let mut h = OverlayTestHarness::with_disk_cache("remote-cog-lifecycle", true, 32 * 1024 * 1024);
-    let disk_cache = Arc::clone(h.disk_cache());
     let budget = h.budget;
     let OverlayTestHarness {
         overlays: ref mut mgr,
         ref pending,
+        ref disk_cache,
         ..
     } = h;
+    let disk_cache = disk_cache.as_deref().expect("disk cache");
 
     let url = format!("http://{addr}/scene.tif?token=secret-query");
     mgr.begin_open_remote_cog(RemoteCogRequest {
