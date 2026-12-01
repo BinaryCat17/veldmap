@@ -448,6 +448,9 @@ impl VeldmapApp {
             self.set_status_notice(err);
         }
         let settings = self.storage.settings();
+        if !settings.geocoder.enabled {
+            self.scene.clear_online_geocode();
+        }
         changed |= self.scene.sync_settings(
             settings.basemap_config(),
             settings.gpu_tile_cache_override_bytes(),

@@ -4,7 +4,7 @@
 //! persistent SQLite caching via [`CatalogCacheStore`] using namespaced
 //! `"geocode:v1:<hash>"` keys (`<= 512 B`).
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,8 +22,8 @@ use crate::http::{
     read_body_capped,
 };
 use crate::limiter::HostLimiters;
-use crate::redact::sanitize_url_for_display;
-use crate::url::{extract_host, is_valid_http_endpoint};
+use crate::redact::{redact_text, sanitize_url_for_display};
+use crate::url::{extract_host, is_valid_http_endpoint, split_url_query_fragment};
 
 /// Default Nominatim endpoint URL (configurable via [`GeocodeConfig::base_url`]).
 pub const DEFAULT_NOMINATIM_BASE_URL: &str = "https://nominatim.openstreetmap.org";
@@ -58,7 +58,10 @@ const MAX_RESULT_RADIUS_DEG: f64 = 30.0;
 const DEFAULT_RESULT_RADIUS_DEG: f64 = 0.05;
 
 /// Configuration for the strictly opt-in Enter-only online Nominatim geocoder.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Custom `Debug` redacts any credentials or query parameters embedded in
+/// `base_url`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct GeocodeConfig {
     /// Disabled by default; online requests are rejected with
     /// [`GeocodeError::Disabled`] unless explicitly enabled by the user.
@@ -74,6 +77,19 @@ pub struct GeocodeConfig {
     pub min_interval: Duration,
     /// Persistent [`CatalogCacheStore`] TTL in seconds (`7 d` default).
     pub cache_ttl_secs: u64,
+}
+
+impl fmt::Debug for GeocodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeocodeConfig")
+            .field("enabled", &self.enabled)
+            .field("base_url", &sanitize_url_for_display(&self.base_url))
+            .field("user_agent", &self.user_agent)
+            .field("limit", &self.limit)
+            .field("min_interval", &self.min_interval)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .finish()
+    }
 }
 
 impl Default for GeocodeConfig {
@@ -256,18 +272,38 @@ impl GeocoderClient {
         let now_unix_secs = current_unix_secs();
 
         if let Some(store) = &self.cache_store {
-            match store.get(&cache_key, now_unix_secs) {
-                Ok(Some(entry)) => {
+            let store_clone = Arc::clone(store);
+            let key_clone = cache_key.clone();
+            let get_res = tokio::select! {
+                biased;
+                _ = linked_cancel.cancelled() => {
+                    return Err(if online_scope.is_offline_abort() {
+                        GeocodeError::Offline
+                    } else {
+                        GeocodeError::Cancelled
+                    });
+                }
+                res = tokio::task::spawn_blocking(move || store_clone.get(&key_clone, now_unix_secs)) => res,
+            };
+            match get_res {
+                Ok(Ok(Some(entry))) => {
                     if let Ok(cached) = decode_cached_results(&entry.payload) {
                         return Ok(cached);
                     }
                 }
-                Ok(None) => {}
-                Err(err) => {
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
                     tracing::warn!(
                         key = %cache_key,
                         error = %err,
                         "Geocode cache read failed; continuing with live Nominatim request"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        key = %cache_key,
+                        error = %err,
+                        "Geocode cache read task failed; continuing with live Nominatim request"
                     );
                 }
             }
@@ -344,7 +380,9 @@ impl GeocoderClient {
                 });
             }
             Err(BodyReadError::TooLarge) => return Err(GeocodeError::ResponseTooLarge),
-            Err(BodyReadError::Network(err)) => return Err(GeocodeError::Network(err.to_string())),
+            Err(BodyReadError::Network(err)) => {
+                return Err(GeocodeError::Network(redact_text(&err.to_string(), None)));
+            }
         };
 
         if !status.is_success() {
@@ -368,20 +406,34 @@ impl GeocoderClient {
         let results = parse_nominatim_jsonv2(&body)?;
         if let Some(store) = &self.cache_store
             && config.cache_ttl_secs > 0
+            && !linked_cancel.is_cancelled()
             && let Ok(encoded) = encode_cached_results(&results)
-            && let Err(err) = store.put(
-                &cache_key,
-                &encoded,
-                now_unix_secs,
-                config.cache_ttl_secs,
-                linked_cancel,
-            )
         {
-            tracing::warn!(
-                key = %cache_key,
-                error = %err,
-                "Failed to persist online geocode result to catalog cache"
-            );
+            let store_clone = Arc::clone(store);
+            let key_clone = cache_key.clone();
+            let cancel_clone = linked_cancel.clone();
+            let ttl_secs = config.cache_ttl_secs;
+            match tokio::task::spawn_blocking(move || {
+                store_clone.put(&key_clone, &encoded, now_unix_secs, ttl_secs, &cancel_clone)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        key = %cache_key,
+                        error = %err,
+                        "Failed to persist online geocode result to catalog cache"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        key = %cache_key,
+                        error = %err,
+                        "Geocode catalog cache write task failed"
+                    );
+                }
+            }
         }
 
         Ok(results)
@@ -457,15 +509,22 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
 }
 
 fn build_nominatim_search_url(base_url: &str, query: &str, limit: usize) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
+    let (base, existing_query, _frag) = split_url_query_fragment(base_url.trim());
+    let trimmed = base.trim_end_matches('/');
     let endpoint = if trimmed.ends_with("/search") {
         trimmed.to_owned()
     } else {
         format!("{trimmed}/search")
     };
-    let sep = if endpoint.contains('?') { '&' } else { '?' };
     let encoded_q = percent_encode_query(query);
-    format!("{endpoint}{sep}q={encoded_q}&format=jsonv2&limit={limit}&addressdetails=0")
+    match existing_query.map(|q| q.trim_end_matches('&')) {
+        Some(existing) if !existing.is_empty() => {
+            format!(
+                "{endpoint}?{existing}&q={encoded_q}&format=jsonv2&limit={limit}&addressdetails=0"
+            )
+        }
+        _ => format!("{endpoint}?q={encoded_q}&format=jsonv2&limit={limit}&addressdetails=0"),
+    }
 }
 
 fn percent_encode_query(raw: &str) -> String {
@@ -726,5 +785,35 @@ mod tests {
         assert!(url.starts_with("https://nominatim.example.org/search?q="));
         assert!(url.contains("%C3%A3"));
         assert!(url.ends_with("&format=jsonv2&limit=5&addressdetails=0"));
+
+        // Existing query params are preserved before `&q=...` and `#fragment` is stripped.
+        let with_query = build_nominatim_search_url(
+            "https://nominatim.example.org/search?countrycodes=de#top",
+            "Berlin",
+            3,
+        );
+        assert_eq!(
+            with_query,
+            "https://nominatim.example.org/search?countrycodes=de&q=Berlin&format=jsonv2&limit=3&addressdetails=0"
+        );
+
+        let root_with_query =
+            build_nominatim_search_url("https://nominatim.example.org/?key=tok#frag", "Oslo", 2);
+        assert_eq!(
+            root_with_query,
+            "https://nominatim.example.org/search?key=tok&q=Oslo&format=jsonv2&limit=2&addressdetails=0"
+        );
+    }
+
+    #[test]
+    fn geocode_config_debug_redacts_url_credentials_and_query() {
+        let cfg = GeocodeConfig {
+            base_url: "https://user:topsecret@nominatim.example.org/search?api_key=xyz".to_owned(),
+            ..GeocodeConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("topsecret"));
+        assert!(!dbg.contains("api_key=xyz"));
+        assert!(dbg.contains("nominatim.example.org"));
     }
 }

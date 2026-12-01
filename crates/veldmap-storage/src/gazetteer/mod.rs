@@ -218,14 +218,20 @@ impl GazetteerIndex {
     /// Load and decompress a `.bin.zst` gazetteer file from disk, enforcing
     /// compressed and decompressed byte caps before decoding.
     pub fn load_zst_file(path: &Path) -> Result<Self, GazetteerError> {
-        let meta = std::fs::metadata(path)?;
-        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if len > MAX_GAZETTEER_COMPRESSED_BYTES {
-            return Err(GazetteerError::TooLarge {
+        let compressed = crate::file_source::read_regular_file_bytes_limited(
+            path,
+            MAX_GAZETTEER_COMPRESSED_BYTES as u64,
+        )
+        .map_err(|err| match err {
+            crate::StorageError::FileTooLarge { .. } => GazetteerError::TooLarge {
                 limit_bytes: MAX_GAZETTEER_COMPRESSED_BYTES,
-            });
-        }
-        let compressed = std::fs::read(path)?;
+            },
+            crate::StorageError::Io(io_err) => GazetteerError::Io(io_err),
+            other => GazetteerError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                other.to_string(),
+            )),
+        })?;
         Self::decode_zst(&compressed)
     }
 

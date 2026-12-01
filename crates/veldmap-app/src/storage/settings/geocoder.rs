@@ -2,15 +2,21 @@
 //! base URL and optional explicit `User-Agent`), disabled by default and
 //! hard-blocked in Offline Mode.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use veldmap_net::{
     DEFAULT_GEOCODE_CACHE_TTL_SECS, DEFAULT_GEOCODE_LIMIT, DEFAULT_GEOCODE_MIN_INTERVAL,
     DEFAULT_NOMINATIM_BASE_URL, GeocodeConfig, is_valid_http_endpoint, is_valid_user_agent,
+    sanitize_url_for_display,
 };
 
 /// Persistent settings for the strictly opt-in, Enter-only online Nominatim
 /// geocoder (Tier 5 of the Local-First Omnibar).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Custom `Debug` redacts any URL credentials or query parameters embedded in
+/// `base_url`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct GeocoderSettings {
     /// Disabled by default (`false`). When disabled, pressing Enter in the
@@ -22,6 +28,16 @@ pub(crate) struct GeocoderSettings {
     /// compliant `User-Agent`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) user_agent: String,
+}
+
+impl fmt::Debug for GeocoderSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeocoderSettings")
+            .field("enabled", &self.enabled)
+            .field("base_url", &sanitize_url_for_display(&self.base_url))
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
 }
 
 impl Default for GeocoderSettings {
@@ -36,13 +52,19 @@ impl Default for GeocoderSettings {
 
 impl GeocoderSettings {
     /// Trim persisted strings and restore the default Nominatim endpoint if
-    /// left blank.
+    /// left blank (stripping trailing `/` only from the path component so
+    /// query-parameter values are preserved intact).
     pub(crate) fn normalize(&mut self) {
-        let trimmed_url = self.base_url.trim().trim_end_matches('/').to_owned();
-        if trimmed_url.is_empty() {
+        let trimmed = self.base_url.trim();
+        let normalized = if trimmed.contains(['?', '#']) {
+            trimmed.to_owned()
+        } else {
+            trimmed.trim_end_matches('/').to_owned()
+        };
+        if normalized.is_empty() {
             self.base_url = DEFAULT_NOMINATIM_BASE_URL.to_owned();
         } else {
-            self.base_url = trimmed_url;
+            self.base_url = normalized;
         }
         self.user_agent = self.user_agent.trim().to_owned();
     }

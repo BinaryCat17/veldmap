@@ -659,7 +659,10 @@ impl VeldmapApp {
 
         if !ctx.egui_wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.panels.draw_aoi_active
+                if self.panels.toolbar.omnibar.popup_open {
+                    self.panels.toolbar.omnibar.close_popup();
+                    active = true;
+                } else if self.panels.draw_aoi_active
                     || self.swipe.is_active()
                     || self.scene.measure().is_active()
                 {

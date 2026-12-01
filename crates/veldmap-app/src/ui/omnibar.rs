@@ -48,6 +48,7 @@ pub(crate) struct OmnibarUiState {
     pub(crate) popup_open: bool,
     pub(crate) selected_index: usize,
     pub(crate) local_notice: Option<String>,
+    pending_submit: bool,
 }
 
 impl OmnibarUiState {
@@ -61,6 +62,7 @@ impl OmnibarUiState {
         self.popup_open = false;
         self.selected_index = 0;
         self.local_notice = None;
+        self.pending_submit = false;
     }
 
     /// Clear the query text, close the dropdown, and clear inline notices.
@@ -105,15 +107,23 @@ pub(crate) fn show_omnibar(
             .hint_text("Search coords, MGRS, Site, parcel, or place…"),
     );
 
-    if edit_resp.changed() {
+    let query_changed = edit_resp.changed();
+    if query_changed {
         state.selected_index = 0;
         state.local_notice = None;
+        state.pending_submit = false;
         state.popup_open = !state.query.trim().is_empty();
         actions.push(OmnibarAction::QueryChanged(state.query.clone()));
     }
 
     if edit_resp.gained_focus() && !state.query.trim().is_empty() {
         state.popup_open = true;
+    }
+
+    // `Escape` unfocuses `TextEdit` inside `egui::Memory::begin_pass` before
+    // `show_omnibar` runs, so check it outside `edit_resp.has_focus()`.
+    if state.popup_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.close_popup();
     }
 
     // Keyboard navigation while focused in the Omnibar input.
@@ -134,9 +144,6 @@ pub(crate) fn show_omnibar(
                 };
             }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            state.close_popup();
-        }
     } else if !inputs.suggestions.is_empty() && state.selected_index >= inputs.suggestions.len() {
         state.selected_index = inputs.suggestions.len() - 1;
     }
@@ -153,7 +160,15 @@ pub(crate) fn show_omnibar(
     );
     let go_clicked = go_resp.clicked();
 
-    if enter_pressed || go_clicked {
+    // If the text changed on the same frame as Enter/Go (e.g. paste + Enter),
+    // `inputs.suggestions` still reflects the previous query; defer by one
+    // repaint frame so submission executes against the freshly ranked list.
+    if query_changed {
+        if (enter_pressed || go_clicked) && !state.query.trim().is_empty() {
+            state.pending_submit = true;
+            ui.ctx().request_repaint();
+        }
+    } else if enter_pressed || go_clicked || std::mem::take(&mut state.pending_submit) {
         let trimmed = state.query.trim().to_owned();
         if !trimmed.is_empty() {
             if let Some(chosen) = inputs
@@ -203,18 +218,27 @@ pub(crate) fn show_omnibar(
                     ui.set_max_width(popup_width);
 
                     if !inputs.suggestions.is_empty() {
-                        for (idx, suggestion) in inputs.suggestions.iter().enumerate() {
-                            let is_selected = idx == state.selected_index;
-                            let row_clicked = show_suggestion_row(ui, suggestion, is_selected);
-                            if row_clicked {
-                                actions.push(OmnibarAction::SelectSuggestion(
-                                    suggestion.target.clone(),
-                                ));
-                                state.close_popup();
-                                action_emitted_from_popup = true;
-                                break;
-                            }
-                        }
+                        let max_list_h =
+                            (content_rect.bottom() - popup_top - 110.0).clamp(120.0, 420.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("omnibar_suggestions_scroll")
+                            .max_height(max_list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, suggestion) in inputs.suggestions.iter().enumerate() {
+                                    let is_selected = idx == state.selected_index;
+                                    let row_clicked =
+                                        show_suggestion_row(ui, idx, suggestion, is_selected);
+                                    if row_clicked {
+                                        actions.push(OmnibarAction::SelectSuggestion(
+                                            suggestion.target.clone(),
+                                        ));
+                                        state.close_popup();
+                                        action_emitted_from_popup = true;
+                                        break;
+                                    }
+                                }
+                            });
                     }
 
                     // Status & explicit Enter-only online geocoder footer.
@@ -324,7 +348,12 @@ pub(crate) fn show_omnibar(
     edit_resp.rect
 }
 
-fn show_suggestion_row(ui: &mut egui::Ui, suggestion: &OmnibarSuggestion, selected: bool) -> bool {
+fn show_suggestion_row(
+    ui: &mut egui::Ui,
+    idx: usize,
+    suggestion: &OmnibarSuggestion,
+    selected: bool,
+) -> bool {
     let badge_color = tier_badge_color(suggestion.tier);
     let bg = if selected {
         ui.visuals().selection.bg_fill
@@ -367,8 +396,7 @@ fn show_suggestion_row(ui: &mut egui::Ui, suggestion: &OmnibarSuggestion, select
 
     let click_resp = ui.interact(
         row_resp.rect,
-        ui.scope_id()
-            .with(("omnibar_row", &suggestion.title, suggestion.tier)),
+        ui.scope_id().with(("omnibar_row", idx)),
         egui::Sense::click(),
     );
     if click_resp.hovered() {

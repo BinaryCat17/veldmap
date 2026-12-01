@@ -447,4 +447,18 @@ fn geocoder_settings_defaults_disabled_and_round_trips() {
     let mut preserved = loaded.clone();
     bad_draft.apply_into(&mut preserved);
     assert_eq!(preserved.geocoder, loaded.geocoder);
+
+    // Custom Debug redacts credentials/query strings embedded in base_url,
+    // while normalize preserves trailing slashes inside query values.
+    let mut secret_geo = GeocoderSettings {
+        enabled: true,
+        base_url: "https://user:s3cr3t@nominatim.example.org/search?key=tok/".to_owned(),
+        user_agent: String::new(),
+    };
+    secret_geo.normalize();
+    assert!(secret_geo.base_url.ends_with("?key=tok/"));
+    let dbg = format!("{secret_geo:?}");
+    assert!(!dbg.contains("s3cr3t"));
+    assert!(!dbg.contains("key=tok"));
+    assert!(dbg.contains("nominatim.example.org"));
 }

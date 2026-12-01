@@ -105,6 +105,7 @@ fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow(
             popup_open: true,
             selected_index: 0,
             local_notice: None,
+            ..OmnibarUiState::default()
         };
 
         let settled = harness.run_two_frames(|ui| {
@@ -229,6 +230,128 @@ fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths()
                 ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(q)) if q == "Reykjavik"
             )),
             "expected SubmitOnlineSearch for Reykjavik, got {emitted:?}"
+        );
+    }
+}
+
+#[test]
+fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
+    let status = OnlineGeocodeStatus::Idle;
+
+    // 1. Two suggestions sharing `(title, tier)` must have distinct widget IDs
+    //    so clicking the second row selects the second target (not row 0).
+    let dup_suggestions = vec![
+        OmnibarSuggestion {
+            tier: OmnibarTier::OnlineGeocode,
+            title: "Springfield".to_owned(),
+            subtitle: "Illinois, US · 39.7817° N, 89.6501° W".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 39.7817,
+                lon_deg: -89.6501,
+                radius_deg: 0.1,
+                label: "Springfield, Illinois, US".to_owned(),
+            },
+        },
+        OmnibarSuggestion {
+            tier: OmnibarTier::OnlineGeocode,
+            title: "Springfield".to_owned(),
+            subtitle: "Massachusetts, US · 42.1015° N, 72.5898° W".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 42.1015,
+                lon_deg: -72.5898,
+                radius_deg: 0.1,
+                label: "Springfield, Massachusetts, US".to_owned(),
+            },
+        },
+    ];
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Springfield".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+        });
+        let second_rect = find_text_rect(&settled.output.shapes, "Massachusetts, US")
+            .expect("second duplicate-title row rect");
+        let (press, release) = harness.click_at(second_rect.center(), |ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+        });
+        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                ToolbarAction::Omnibar(OmnibarAction::SelectSuggestion(
+                    OmnibarTarget::Coordinates { label, .. }
+                )) if label == "Springfield, Massachusetts, US"
+            )),
+            "expected click on second duplicate row to select Massachusetts, got {emitted:?}"
+        );
+    }
+
+    // 2. Pressing Escape closes the open Omnibar dropdown even after TextEdit
+    //    loses focus in `Memory::begin_pass`.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Springfield".to_owned();
+        state.omnibar.popup_open = true;
+
+        let _ = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+        });
+        let _ = harness.run_frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            |ui| {
+                render_toolbar_with_omnibar(ui, &mut state, &dup_suggestions, true, false, &status)
+            },
+        );
+        assert!(
+            !state.omnibar.popup_open,
+            "Escape must close the Omnibar dropdown"
+        );
+    }
+
+    // 3. Long 16-row dropdown stays bounded inside the narrow 900x700 viewport.
+    {
+        let many: Vec<OmnibarSuggestion> = (0..16)
+            .map(|i| OmnibarSuggestion {
+                tier: OmnibarTier::OfflineGazetteer,
+                title: format!("Place {i:02}"),
+                subtitle: format!("Region {i:02} · 10.0000° N, 20.0000° E"),
+                target: OmnibarTarget::Coordinates {
+                    lat_deg: 10.0,
+                    lon_deg: 20.0,
+                    radius_deg: 0.1,
+                    label: format!("Place {i:02}"),
+                },
+            })
+            .collect();
+        let mut harness = HeadlessUiHarness::narrow();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Place".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &many, true, false, &status)
+        });
+        let first_rect = find_text_rect(&settled.output.shapes, "Place 00").expect("Place 00 rect");
+        assert_finite_panel_rect(first_rect, VIEWPORT_NARROW);
+        // Online footer button stays visible inside the 700 pt narrow viewport.
+        let footer_rect =
+            find_text_rect(&settled.output.shapes, "Search online:").expect("footer button rect");
+        assert_finite_panel_rect(footer_rect, VIEWPORT_NARROW);
+        assert!(
+            footer_rect.bottom() <= VIEWPORT_NARROW.y,
+            "expected scrollable dropdown footer inside 700 pt viewport, got bottom={}",
+            footer_rect.bottom()
         );
     }
 }
