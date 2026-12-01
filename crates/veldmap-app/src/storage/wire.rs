@@ -294,7 +294,7 @@ impl SavedBandMathMode {
     }
 }
 
-/// Persisted v3 style payload for a `BandMath`, `Timeline` BandMath, or
+/// Persisted v1 style payload for a `BandMath`, `Timeline` BandMath, or
 /// `CatalogMosaic` layer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

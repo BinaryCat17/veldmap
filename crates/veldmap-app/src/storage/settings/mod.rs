@@ -19,6 +19,8 @@ use veldmap_storage::{
     StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
 };
 
+use super::layers::default_true;
+use super::session::deserialize_v1_version;
 use super::wire::deserialize_lossy_str_default;
 
 use basemap::DEFAULT_GIBS_DATE;
@@ -123,23 +125,39 @@ impl AppSettingsDraft {
     }
 }
 
+fn default_gibs_date() -> String {
+    DEFAULT_GIBS_DATE.to_owned()
+}
+
+const fn default_disk_cache_max_mb() -> u64 {
+    DEFAULT_DISK_CACHE_MAX_MB
+}
+
 /// Durable user application settings saved at `StoragePaths::settings_path()`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub(crate) struct AppSettings {
+    #[serde(deserialize_with = "deserialize_v1_version")]
     pub(super) version: u32,
-    #[serde(deserialize_with = "deserialize_lossy_str_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
     pub(crate) active_basemap: BasemapSelection,
+    #[serde(default = "default_gibs_date")]
     pub(crate) gibs_date: String,
+    #[serde(default)]
     pub(crate) xyz: XyzSettings,
+    #[serde(default = "default_disk_cache_max_mb")]
     pub(crate) disk_cache_max_mb: u64,
     /// Optional user GPU tile cache cap in MiB (`None` = host-RAM-scaled auto cap).
+    #[serde(default)]
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
+    #[serde(default = "default_true")]
     pub(crate) show_graticule: bool,
     /// Runtime Offline Mode preference (defers `NetContext` at startup or gates
     /// outgoing HTTP while continuing to serve warm SQLite caches).
+    #[serde(default)]
     pub(crate) offline_mode: bool,
+    #[serde(default)]
     pub(crate) stac: StacSettings,
+    #[serde(default)]
     pub(crate) geocoder: GeocoderSettings,
 }
 

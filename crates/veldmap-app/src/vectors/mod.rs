@@ -115,7 +115,7 @@ pub(crate) struct FeatureRef {
     pub(crate) row_index: usize,
 }
 
-/// Borrowed persistence view of a loaded vector overlay layer for `v3`
+/// Borrowed persistence view of a loaded vector overlay layer for `v1`
 /// `session.json` / `.veldmap.json` serialization without coupling `vectors`
 /// to `crate::storage::session`.
 #[derive(Clone, Copy, Debug)]

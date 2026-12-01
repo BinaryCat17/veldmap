@@ -127,7 +127,7 @@ fn session_custom_tm_omitted_datum_defaults_to_wgs84() {
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 3,
+          "version": 1,
           "open_layers": [{
             "kind": "local_raster",
             "path": "/tmp/custom_tm.tif",
@@ -146,7 +146,7 @@ fn session_custom_tm_omitted_datum_defaults_to_wgs84() {
           }]
         }"#,
     )
-    .expect("write legacy session");
+    .expect("write v1 session");
 
     let loaded = AppSession::load_or_default(&paths);
     assert_eq!(loaded.open_layers.len(), 1);
@@ -255,7 +255,7 @@ fn session_layer_style_round_trips_and_tolerates_unknown_future_variants() {
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 3,
+          "version": 1,
           "open_layers": [{
             "kind": "local_raster",
             "path": "/tmp/future.tif",
@@ -417,7 +417,7 @@ fn flattened_remote_asset_serde_tolerates_omitted_fields_and_unknown_auth_mode()
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 3,
+          "version": 1,
           "open_layers": [
             {
               "kind": "remote_cog",
@@ -633,7 +633,7 @@ fn nodata_override_and_per_channel_rgb_stretch_round_trip() {
     // session/project JSON degrades cleanly to `NodataOverride::Source` rather
     // than failing deserialization or backing up the file as `.corrupt`.
     let future_json = r#"{
-        "version": 3,
+        "version": 1,
         "open_layers": [
             {
                 "kind": "local_raster",
@@ -718,7 +718,7 @@ fn dem_mosaic_entry_persists_tagged_kind_sanitizes_custom_url_and_handles_unknow
     std::fs::write(
         &proj_path,
         r#"{
-            "version": 3,
+            "version": 1,
             "open_layers": [{
                 "kind": "dem_mosaic",
                 "preset": "future_fabdem_10m",
@@ -826,7 +826,7 @@ fn named_band_style_persists_raw_variable_name_in_json_and_resolves_stream_spec(
 }
 
 #[test]
-fn v3_workspace_round_trip_and_strict_version_rejection() {
+fn v1_workspace_round_trip_and_strict_version_rejection() {
     use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
     use veldmap_core::domain::QaMaskSchema;
     use veldmap_core::expr::{BandExpr, DiffSign};
@@ -841,36 +841,33 @@ fn v3_workspace_round_trip_and_strict_version_rejection() {
     };
     use crate::storage::project::ProjectFile;
 
-    let tmp = TestTempDir::new("veldmap-v3-workspace");
+    let tmp = TestTempDir::new("veldmap-v1-workspace");
     let paths = StoragePaths::with_root(tmp.path());
     let session_path = paths.session_path();
     std::fs::create_dir_all(session_path.parent().expect("parent")).expect("mkdir");
 
-    // 1. Pre-v3 payloads (omitted version, v1, v2) and corrupt v3 payloads must
-    //    all trigger `.corrupt` backup on `AppSession::load_or_default` and return
-    //    a crisp error on `ProjectFile::load_from` (no untagged legacy fallthrough).
+    // 1. Missing version, version == 0, and structurally corrupt v1 payloads
+    //    must all trigger `.corrupt` backup on `AppSession::load_or_default`
+    //    and return a crisp error on `ProjectFile::load_from`.
     let backup = session_path.with_extension("json.corrupt");
     for (case, bad_json) in [
-        (
-            "v1_untagged",
-            r#"{ "open_layers": [{ "path": "/data/dem.tif", "visible": true }] }"#,
-        ),
-        ("v2_old_version", r#"{ "version": 2, "open_layers": [] }"#),
+        ("missing_version", r#"{ "open_layers": [] }"#),
+        ("version_zero", r#"{ "version": 0, "open_layers": [] }"#),
         (
             "bad_open_layers",
-            r#"{ "version": 3, "open_layers": "not-an-array" }"#,
+            r#"{ "version": 1, "open_layers": "not-an-array" }"#,
         ),
         (
-            "bad_v3_style_mode",
-            r#"{ "version": 3, "open_layers": [{ "kind": "band_math", "title": "Bad", "bands": [], "style": { "mode": "bad" } }] }"#,
+            "bad_v1_style_mode",
+            r#"{ "version": 1, "open_layers": [{ "kind": "band_math", "title": "Bad", "bands": [], "style": { "mode": "bad" } }] }"#,
         ),
         (
-            "bad_v3_catalog_mosaic",
-            r#"{ "version": 3, "open_layers": [{ "kind": "catalog_mosaic", "title": 123 }] }"#,
+            "bad_v1_catalog_mosaic",
+            r#"{ "version": 1, "open_layers": [{ "kind": "catalog_mosaic", "title": 123 }] }"#,
         ),
         (
-            "bad_v3_clock_mode_type",
-            r#"{ "version": 3, "open_layers": [], "scene_clock": { "mode": 123 } }"#,
+            "bad_v1_clock_mode_type",
+            r#"{ "version": 1, "open_layers": [], "scene_clock": { "mode": 123 } }"#,
         ),
     ] {
         let _ = std::fs::remove_file(&backup);
@@ -890,7 +887,22 @@ fn v3_workspace_round_trip_and_strict_version_rejection() {
         );
     }
 
-    // 2. Unified v3 WorkspaceSnapshot round-trip: SceneClock + CatalogMosaic + CHM (Local DSM + DemMosaic)
+    // Forward-compat: version 99 loads cleanly without triggering .corrupt.
+    let _ = std::fs::remove_file(&backup);
+    let fwd_json = r#"{ "version": 99, "open_layers": [] }"#;
+    std::fs::write(&session_path, fwd_json).expect("write v99 session");
+    let fwd_session = AppSession::load_or_default(&paths);
+    assert!(
+        !backup.exists(),
+        "version 99 session must not trigger .corrupt"
+    );
+    assert_eq!(fwd_session.version, WORKSPACE_SCHEMA_VERSION);
+    let fwd_proj_path = tmp.path().join("fwd_v99.veldmap.json");
+    std::fs::write(&fwd_proj_path, fwd_json).expect("write v99 project");
+    let fwd_proj = ProjectFile::load_from(&fwd_proj_path).expect("v99 project loads cleanly");
+    assert_eq!(fwd_proj.version, WORKSPACE_SCHEMA_VERSION);
+
+    // 2. Unified v1 WorkspaceSnapshot round-trip: SceneClock + CatalogMosaic + CHM (Local DSM + DemMosaic)
     //    + Landsat QA_PIXEL + BandKey::Named string persistence (never numeric FNV-1a hash in JSON).
     let mut clock = SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date"));
     clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
@@ -976,7 +988,7 @@ fn v3_workspace_round_trip_and_strict_version_rejection() {
         },
     )));
 
-    let proj_path = tmp.path().join("v3_workspace.veldmap.json");
+    let proj_path = tmp.path().join("v1_workspace.veldmap.json");
     let proj = ProjectFile {
         workspace: WorkspaceSnapshot {
             open_layers: vec![chm_entry, mosaic_entry],
@@ -985,18 +997,19 @@ fn v3_workspace_round_trip_and_strict_version_rejection() {
         },
         ..ProjectFile::default()
     };
-    proj.save_to(&proj_path).expect("save v3 project");
-    let raw_v3_json = std::fs::read_to_string(&proj_path).expect("read v3 json");
+    proj.save_to(&proj_path).expect("save v1 project");
+    let raw_v1_json = std::fs::read_to_string(&proj_path).expect("read v1 json");
+    assert!(raw_v1_json.contains(r#""version": 1"#));
     assert!(
-        raw_v3_json.contains("\"band_name\": \"dsm_height\""),
-        "BandKey::Named must persist raw variable string in JSON: {raw_v3_json}"
+        raw_v1_json.contains("\"band_name\": \"dsm_height\""),
+        "BandKey::Named must persist raw variable string in JSON: {raw_v1_json}"
     );
     assert!(
-        !raw_v3_json.contains("band_named_hash"),
+        !raw_v1_json.contains("band_named_hash"),
         "BandKey::Named must never persist FNV-1a numeric hash in JSON"
     );
 
-    let loaded_proj = ProjectFile::load_from(&proj_path).expect("load v3 project");
+    let loaded_proj = ProjectFile::load_from(&proj_path).expect("load v1 project");
     assert_eq!(loaded_proj.open_layers.len(), 2);
     let restored_clock = SceneClock::from(loaded_proj.scene_clock.as_ref().expect("scene_clock"));
     assert_eq!(restored_clock.active_date(), clock.active_date());
@@ -1028,7 +1041,7 @@ fn v3_workspace_round_trip_and_strict_version_rejection() {
 }
 
 #[test]
-fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mode() {
+fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mode() {
     use crate::colormap::ColormapId;
     use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, VectorStyle};
 
@@ -1137,7 +1150,7 @@ fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 3,
+          "version": 1,
           "open_vectors": [{
             "path": "/tmp/future.gpkg",
             "style": {
@@ -1155,8 +1168,8 @@ fn v3_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
 }
 
 #[test]
-fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruption() {
-    let dir = TestTempDir::new("v3-fwd-compat-layers-swipe");
+fn v1_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruption() {
+    let dir = TestTempDir::new("v1-fwd-compat-layers-swipe");
     let paths = StoragePaths::with_root(dir.path());
     std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
 
@@ -1165,7 +1178,7 @@ fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 4,
+          "version": 99,
           "open_layers": [
             { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
             { "kind": "local_raster", "path": "/tmp/a.tif", "visible": true, "opacity": 1.0 },
@@ -1185,7 +1198,7 @@ fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
           }
         }"#,
     )
-    .expect("write v4 forward-compat session");
+    .expect("write v99 forward-compat session");
 
     let loaded = AppSession::load_or_default(&paths);
     assert_eq!(loaded.open_layers.len(), 2);
@@ -1204,7 +1217,7 @@ fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 4,
+          "version": 99,
           "open_layers": [
             { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
             { "kind": "local_raster", "path": "/tmp/a.tif" }
@@ -1227,7 +1240,7 @@ fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 4,
+          "version": 99,
           "open_layers": [
             { "kind": "local_raster", "path": "" },
             { "kind": "future_netcdf_v4", "path": "/tmp/s5p.nc" },
@@ -1253,13 +1266,13 @@ fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
 
     // 4. Structural corruption (non-object array item OR malformed known kind)
     //    must NOT be silently skipped; triggers `.corrupt` backup recovery.
-    let corrupt_dir = TestTempDir::new("v3-open-layers-corrupt");
+    let corrupt_dir = TestTempDir::new("v1-open-layers-corrupt");
     let corrupt_paths = StoragePaths::with_root(corrupt_dir.path());
     std::fs::create_dir_all(corrupt_paths.session_path().parent().expect("parent")).expect("mkdir");
     std::fs::write(
         corrupt_paths.session_path(),
         r#"{
-          "version": 3,
+          "version": 1,
           "open_layers": [
             { "kind": "local_raster", "path": "/tmp/a.tif", "visible": "not-a-bool" }
           ]
@@ -1277,18 +1290,18 @@ fn v3_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
 }
 
 #[test]
-fn v3_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
+fn v1_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
     use crate::colormap::ColormapId;
     use crate::vectors::VectorFillMode;
 
-    let dir = TestTempDir::new("v3-fwd-compat-fields");
+    let dir = TestTempDir::new("v1-fwd-compat-fields");
     let paths = StoragePaths::with_root(dir.path());
     std::fs::create_dir_all(paths.session_path().parent().expect("parent")).expect("mkdir");
 
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 4,
+          "version": 99,
           "open_layers": [
             {
               "kind": "local_raster",
@@ -1405,7 +1418,7 @@ fn v3_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
 }
 
 #[test]
-fn v3_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
+fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
     use veldmap_core::tile::BandKey;
 
     use crate::layers::{
@@ -1413,7 +1426,7 @@ fn v3_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
         StacCogAuthMode,
     };
 
-    let dir = TestTempDir::new("v3-remote-cog-local-lens");
+    let dir = TestTempDir::new("v1-remote-cog-local-lens");
     let paths = StoragePaths::with_root(dir.path());
     let mut session = AppSession::default();
 

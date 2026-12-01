@@ -51,7 +51,7 @@ pub(super) fn qa_cpu_maskable_nodata_value(
 }
 
 /// Serde-free persisted style descriptor for [`BandMathStyle`] (analogous to
-/// [`super::LayerStyleSpec`]), allowing `v3` `WorkspaceSnapshot` to round-trip
+/// [`super::LayerStyleSpec`]), allowing `v1` `WorkspaceSnapshot` to round-trip
 /// arbitrary [`veldmap_core::expr::BandExpr`], [`DiffSign`], [`QaMaskSchema`], stretch ranges,
 /// colormaps, and gamma without leaking `serde` into `layers/`.
 #[derive(Clone, Debug, PartialEq)]

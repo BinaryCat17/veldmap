@@ -12,7 +12,7 @@
 //! - `app` — Top-level `eframe::App` shell (`VeldmapApp` with `App::logic`
 //!   `CloseGuard`), input/tool state, non-blocking `rfd` dialogs, PNG export
 //!   coordinator & printable template DTO assembly, split-screen swipe,
-//!   `egui_wgpu::CallbackResources` bridge, and `v3` session/Site restoration.
+//!   `egui_wgpu::CallbackResources` bridge, and `v1` session/Site restoration.
 //! - `band_math` — Dependency-free `BandMathMode` (`BandExpr` + `DiffSign` /
 //!   RGB) contract and shared RGB gamma bounds.
 //! - `basemap` — `TileStreamManager` managing Pass-1 bundled/live basemaps and
@@ -47,7 +47,7 @@
 //! - `stac` — Cloud/STAC search session, `SqliteCatalogCacheStore` bridge
 //!   (`catalog.sqlite3`), named profiles & `401`/`403` refresh, MGRS-tile
 //!   timeline grouping, AOI state, and read-only UI DTOs.
-//! - `storage` — `0600` `settings.json`, unified `v3` `WorkspaceSnapshot`
+//! - `storage` — `0600` `settings.json`, `sites.json`, unified `v1` `WorkspaceSnapshot`
 //!   (`session.json`, portable `.veldmap.json` projects, `SavedSite` & curated
 //!   starter Sites), tagged layer schemas, and `DiskCacheWorker`.
 //! - `terrain` — Dependency-free analytical terrain relief domain types

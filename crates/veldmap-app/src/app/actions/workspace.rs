@@ -218,7 +218,7 @@ impl VeldmapApp {
                 // Never issue online requests during autocomplete typing.
                 let _ = self.omnibar.update_local(
                     &query,
-                    &self.storage.session().saved_sites,
+                    self.storage.sites(),
                     &self.storage.session().bookmarks,
                     self.scene.vectors(),
                 );
@@ -356,7 +356,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 SidebarAction::DeleteSavedSite(site_id) => {
-                    let removed = self.storage.mutate_session(|s| {
+                    let removed = self.storage.mutate_sites(|s| {
                         let _ = s.remove_site(&site_id);
                     });
                     if removed {

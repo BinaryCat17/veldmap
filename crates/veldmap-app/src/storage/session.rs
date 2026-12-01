@@ -22,17 +22,17 @@ pub(crate) use super::layers::{
 };
 use super::layers::{default_one_f32, default_true};
 use super::settings::{BasemapSelection, CUSTOM_MAX_LEVEL_RANGE};
-use super::sites::{MAX_SAVED_SITES, SavedSite, is_known_builtin_aoi};
+use super::sites::is_known_builtin_aoi;
 use super::wire::{
     SceneClockWire, deserialize_lossy_opt, deserialize_lossy_str_default,
     deserialize_lossy_tagged_vec_slots,
 };
 
 /// Current on-disk schema version for both `session.json` and portable
-/// `.veldmap.json` project files (`v3`: unified [`WorkspaceSnapshot`] with
+/// `.veldmap.json` project files (`v1`: unified [`WorkspaceSnapshot`] with
 /// `BandExpr`, `DiffSign`, `QaMaskSchema`, `DemMosaic` operands,
 /// `CatalogMosaic`, and `SceneClock`).
-pub(super) const WORKSPACE_SCHEMA_VERSION: u32 = 3;
+pub(super) const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum number of recent files kept in `session.json`.
 const MAX_RECENT_FILES: usize = 16;
@@ -44,18 +44,18 @@ fn default_half_f32() -> f32 {
     0.5
 }
 
-/// Strictly require `version >= WORKSPACE_SCHEMA_VERSION` so older pre-1.0
-/// session/project files fail cleanly instead of being silently misinterpreted.
-pub(super) fn deserialize_v3_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+/// Strictly require `version >= 1` so missing or `"version": 0` payloads fail
+/// cleanly while `v1` and newer forward-compatible versions deserialize.
+pub(super) fn deserialize_v1_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
 {
     let v = u32::deserialize(deserializer)?;
-    if v >= WORKSPACE_SCHEMA_VERSION {
+    if v >= 1 {
         Ok(v)
     } else {
         Err(serde::de::Error::custom(format!(
-            "unsupported workspace schema version {v} (requires v{WORKSPACE_SCHEMA_VERSION})"
+            "unsupported schema version {v} (requires v1 or newer)"
         )))
     }
 }
@@ -134,8 +134,8 @@ impl SavedXyzOverlayEntry {
 }
 
 /// Saved read-only vector layer entry (GeoJSON, GeoPackage, or Shapefile, or
-/// built-in synthetic starter AOI) with additive `v3` per-feature styling and
-/// label configuration.
+/// built-in synthetic starter AOI) with per-feature styling and label
+/// configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedVectorEntry {
@@ -406,7 +406,8 @@ struct WorkspaceSnapshotWire {
 }
 
 /// Unified workspace state shared identically by [`AppSession`], portable
-/// [`super::project::ProjectFile`] (`#[serde(flatten)]`), and [`SavedSite`].
+/// [`super::project::ProjectFile`] (`#[serde(flatten)]`), and
+/// [`super::sites::SavedSite`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct WorkspaceSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -522,18 +523,18 @@ impl WorkspaceSnapshot {
 }
 
 /// Durable workstation session persisted in `session.json`.
+///
+/// User-authored saved Sites are stored separately in `sites.json`
+/// ([`super::sites::SavedSitesFile`]) so session churn or corruption never
+/// affects saved Sites.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AppSession {
-    #[serde(deserialize_with = "deserialize_v3_version")]
+    #[serde(deserialize_with = "deserialize_v1_version")]
     pub(super) version: u32,
     #[serde(flatten)]
     pub(crate) workspace: WorkspaceSnapshot,
     #[serde(default)]
     pub(crate) recent_files: Vec<PathBuf>,
-    /// User-pinned Sites kept strictly outside [`WorkspaceSnapshot`] so
-    /// exported `.veldmap.json` files never recursively nest Sites.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) saved_sites: Vec<SavedSite>,
 }
 
 impl Default for AppSession {
@@ -542,7 +543,6 @@ impl Default for AppSession {
             version: WORKSPACE_SCHEMA_VERSION,
             workspace: WorkspaceSnapshot::default(),
             recent_files: Vec::new(),
-            saved_sites: Vec::new(),
         }
     }
 }
@@ -577,40 +577,6 @@ impl AppSession {
             }
         }
         self.recent_files = deduped;
-
-        let mut sites = Vec::with_capacity(self.saved_sites.len().min(MAX_SAVED_SITES));
-        for mut site in self.saved_sites.drain(..) {
-            if site.normalize()
-                && !sites
-                    .iter()
-                    .any(|existing: &SavedSite| existing.id == site.id)
-            {
-                sites.push(site);
-                if sites.len() >= MAX_SAVED_SITES {
-                    break;
-                }
-            }
-        }
-        self.saved_sites = sites;
-    }
-
-    /// Insert or update a saved Site by ID (moving it to the front, bounded to
-    /// [`MAX_SAVED_SITES`]).
-    pub(crate) fn upsert_site(&mut self, mut site: SavedSite) -> bool {
-        if !site.normalize() {
-            return false;
-        }
-        self.saved_sites.retain(|existing| existing.id != site.id);
-        self.saved_sites.insert(0, site);
-        self.saved_sites.truncate(MAX_SAVED_SITES);
-        true
-    }
-
-    /// Remove a saved Site by ID. Returns `true` if a Site was removed.
-    pub(crate) fn remove_site(&mut self, id: &str) -> bool {
-        let before = self.saved_sites.len();
-        self.saved_sites.retain(|site| site.id != id);
-        self.saved_sites.len() != before
     }
 
     /// Push `path` to the front of `recent_files` (deduplicated, capped).

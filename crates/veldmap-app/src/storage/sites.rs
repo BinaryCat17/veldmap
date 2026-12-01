@@ -1,5 +1,6 @@
-//! First-class saved [`SavedSite`] model and curated zero-auth starter Site
-//! presets (`Agronomy`, `Forestry`, `Cadastral & Terrain`) wrapping `v3`
+//! First-class saved [`SavedSite`] model, durable [`SavedSitesFile`]
+//! (`config_dir/sites.json`), and curated zero-auth starter Site presets
+//! (`Agronomy`, `Forestry`, `Cadastral & Terrain`) wrapping `v1`
 //! [`WorkspaceSnapshot`] with tiny in-repo authored synthetic demo AOI
 //! polygons (zero third-party vector asset licensing).
 
@@ -12,6 +13,9 @@ use veldmap_core::geo::{
     GeoJsonGeometry, GeoPoint, Polygon, Ring,
 };
 use veldmap_storage::wire::SceneClockWire;
+use veldmap_storage::{
+    StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
+};
 
 use crate::layers::{CatalogMosaicLens, DemMosaicPreset};
 use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, VectorStyle};
@@ -19,10 +23,15 @@ use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, Vecto
 use super::layers::{SavedCatalogMosaicEntry, SavedDemMosaicEntry};
 #[cfg(test)]
 use super::project::ProjectFile;
-use super::session::{SavedCameraPose, SavedLayerEntry, SavedVectorEntry, WorkspaceSnapshot};
+use super::session::{
+    SavedCameraPose, SavedLayerEntry, SavedVectorEntry, WorkspaceSnapshot, deserialize_v1_version,
+};
 use super::settings::BasemapSelection;
 
-/// Maximum number of user-pinned [`SavedSite`] entries retained in `session.json`.
+/// Current on-disk schema version for `config_dir/sites.json`.
+pub(super) const SITES_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of user-pinned [`SavedSite`] entries retained in `sites.json`.
 pub(crate) const MAX_SAVED_SITES: usize = 64;
 
 /// Built-in synthetic demo AOI identifier for the Agronomy starter Site.
@@ -32,8 +41,8 @@ pub(crate) const BUILTIN_AOI_FORESTRY: &str = "starter_forestry_stands";
 /// Built-in synthetic demo AOI identifier for the Cadastral & Terrain starter Site.
 pub(crate) const BUILTIN_AOI_CADASTRAL: &str = "starter_cadastral_parcels";
 
-/// Stable IDs of the 3 curated starter Site presets (surfaced in `6B-1a-2`
-/// Sidebar Site switcher).
+/// Stable IDs of the 3 curated starter Site presets (surfaced in the Sidebar
+/// Site switcher).
 pub(crate) const STARTER_SITE_AGRONOMY_ID: &str = "starter_agronomy";
 pub(crate) const STARTER_SITE_FORESTRY_ID: &str = "starter_forestry";
 pub(crate) const STARTER_SITE_CADASTRAL_ID: &str = "starter_cadastral";
@@ -46,11 +55,88 @@ pub(crate) fn is_known_builtin_aoi(id: &str) -> bool {
     )
 }
 
-/// First-class saved Site wrapping a self-contained `v3` [`WorkspaceSnapshot`].
+/// Durable user-authored saved Sites persisted in `config_dir/sites.json`,
+/// isolated from volatile `session.json` so session churn or corruption never
+/// affects saved Sites.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedSitesFile {
+    #[serde(deserialize_with = "deserialize_v1_version")]
+    pub(super) version: u32,
+    #[serde(default)]
+    pub(crate) sites: Vec<SavedSite>,
+}
+
+impl Default for SavedSitesFile {
+    fn default() -> Self {
+        Self {
+            version: SITES_SCHEMA_VERSION,
+            sites: Vec::new(),
+        }
+    }
+}
+
+impl SavedSitesFile {
+    /// Normalize schema version, sanitize/deduplicate Sites by ID, drop invalid
+    /// entries, and enforce [`MAX_SAVED_SITES`].
+    pub(super) fn normalize(&mut self) {
+        self.version = SITES_SCHEMA_VERSION;
+        let mut normalized = Vec::with_capacity(self.sites.len().min(MAX_SAVED_SITES));
+        for mut site in self.sites.drain(..) {
+            if site.normalize()
+                && !normalized
+                    .iter()
+                    .any(|existing: &SavedSite| existing.id == site.id)
+            {
+                normalized.push(site);
+                if normalized.len() >= MAX_SAVED_SITES {
+                    break;
+                }
+            }
+        }
+        self.sites = normalized;
+    }
+
+    /// Insert or update a saved Site by ID (moving it to the front, bounded to
+    /// [`MAX_SAVED_SITES`]).
+    pub(crate) fn upsert_site(&mut self, mut site: SavedSite) -> bool {
+        if !site.normalize() {
+            return false;
+        }
+        self.sites.retain(|existing| existing.id != site.id);
+        self.sites.insert(0, site);
+        self.sites.truncate(MAX_SAVED_SITES);
+        true
+    }
+
+    /// Remove a saved Site by ID. Returns `true` if a Site was removed.
+    pub(crate) fn remove_site(&mut self, id: &str) -> bool {
+        let before = self.sites.len();
+        self.sites.retain(|site| site.id != id);
+        self.sites.len() != before
+    }
+
+    /// Load `sites.json` from `paths` (backing up corrupt files to
+    /// `sites.json.corrupt`).
+    pub(super) fn load_or_default(paths: &StoragePaths) -> Self {
+        let mut file: Self = read_json_or_default_with_backup(&paths.sites_path());
+        file.normalize();
+        file
+    }
+
+    /// Persist a normalized copy to `sites.json` via durable private atomic write.
+    pub(super) fn save(&self, paths: &StoragePaths) -> Result<(), StorageError> {
+        let mut copy = self.clone();
+        copy.normalize();
+        write_json_durable_private(&paths.sites_path(), &copy)
+    }
+}
+
+/// First-class saved Site wrapping a self-contained `v1` [`WorkspaceSnapshot`].
 ///
-/// Stored outside [`WorkspaceSnapshot`] (on [`super::session::AppSession::saved_sites`])
-/// so exporting a Site as `.veldmap.json` via [`super::project::ProjectFile::from_workspace`]
-/// never recursively nests other Sites.
+/// Stored outside [`WorkspaceSnapshot`] (in dedicated `sites.json` via
+/// [`SavedSitesFile`]) so exporting a Site as `.veldmap.json` via
+/// [`super::project::ProjectFile::from_workspace`] never recursively nests
+/// other Sites.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedSite {

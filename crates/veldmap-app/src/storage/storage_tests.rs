@@ -167,3 +167,110 @@ fn persistence_fault_surfaces_save_errors_dismisses_and_auto_clears_on_recovery(
     storage.begin_shutdown();
     storage.finish_shutdown();
 }
+
+#[test]
+fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
+    use super::session::WorkspaceSnapshot;
+    use super::sites::{SavedSite, SavedSitesFile};
+
+    let dir = TestTempDir::new("storage-sites-isolation");
+    let paths = StoragePaths::with_root(dir.path());
+    let sites_path = paths.sites_path();
+    let session_path = paths.session_path();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_c = Arc::clone(&wakes);
+    let wakeup: Wakeup = Arc::new(move || {
+        wakes_c.fetch_add(1, Ordering::AcqRel);
+    });
+
+    let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+    assert!(storage.sites().is_empty());
+
+    // Mutating session does NOT create or touch sites.json.
+    assert!(storage.mutate_session(|s| {
+        s.record_recent_file(std::path::Path::new("/tmp/only_session.tif"));
+    }));
+    storage.begin_shutdown();
+    storage.finish_shutdown();
+    assert!(session_path.exists());
+    assert!(
+        !sites_path.exists(),
+        "saving session.json must not create or rewrite sites.json"
+    );
+
+    // Reopen, save a site into sites.json, and verify session.json stays site-free.
+    let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+    assert!(storage.mutate_sites(|f| {
+        assert!(f.upsert_site(SavedSite::new(
+            "farm_north",
+            "North Farm",
+            WorkspaceSnapshot::default(),
+        )));
+    }));
+    assert_eq!(storage.sites().len(), 1);
+    storage.begin_shutdown();
+    storage.finish_shutdown();
+    assert!(sites_path.exists());
+    let reloaded_sites = SavedSitesFile::load_or_default(&paths);
+    assert_eq!(reloaded_sites.sites.len(), 1);
+    assert_eq!(reloaded_sites.sites[0].id, "farm_north");
+
+    // Corrupt session.json on disk; reopening backs up session.json.corrupt
+    // while keeping sites.json intact.
+    std::fs::write(&session_path, b"{not valid session").expect("corrupt session");
+    let mut reopened = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+    assert!(reopened.session().recent_files.is_empty());
+    assert!(session_path.with_extension("json.corrupt").exists());
+    assert!(!sites_path.with_extension("json.corrupt").exists());
+    assert_eq!(reopened.sites().len(), 1);
+    assert_eq!(reopened.sites()[0].id, "farm_north");
+    reopened.begin_shutdown();
+    reopened.finish_shutdown();
+
+    // Blocking sites.json with a non-empty directory triggers the 3rd `sites`
+    // fault slot independently, dismisses, and auto-clears on recovery.
+    let fault_dir = TestTempDir::new("storage-sites-fault");
+    let fault_paths = StoragePaths::with_root(fault_dir.path());
+    let blocked_sites = fault_paths.sites_path();
+    std::fs::create_dir_all(&blocked_sites).expect("create blocking dir at sites.json");
+    std::fs::write(blocked_sites.join("blocker"), b"x").expect("populate blocker");
+
+    let mut faulty = AppStorage::open(wakeup, Some(fault_paths));
+    assert!(faulty.persistence_fault_summary().is_none());
+    assert!(faulty.mutate_sites(|f| {
+        assert!(f.upsert_site(SavedSite::new(
+            "site_a",
+            "Site A",
+            WorkspaceSnapshot::default(),
+        )));
+    }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while faulty.persistence_fault_summary().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let summary = faulty
+        .persistence_fault_summary()
+        .expect("sites save error surfaced");
+    assert!(summary.contains("sites"), "summary={summary}");
+
+    std::fs::remove_dir_all(&blocked_sites).expect("remove blocking dir");
+    assert!(faulty.mutate_sites(|f| {
+        assert!(f.upsert_site(SavedSite::new(
+            "site_b",
+            "Site B",
+            WorkspaceSnapshot::default(),
+        )));
+    }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while faulty.persistence_fault_summary().is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        faulty.persistence_fault_summary().is_none(),
+        "subsequent successful sites save must auto-clear persistence fault"
+    );
+
+    faulty.begin_shutdown();
+    faulty.finish_shutdown();
+}

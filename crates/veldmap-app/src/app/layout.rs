@@ -62,7 +62,7 @@ impl VeldmapApp {
         let query = self.panels.toolbar.omnibar.query().to_owned();
         let _ = self.omnibar.update_local(
             &query,
-            &self.storage.session().saved_sites,
+            self.storage.sites(),
             &self.storage.session().bookmarks,
             self.scene.vectors(),
         );
@@ -369,7 +369,7 @@ impl VeldmapApp {
             return false;
         }
         let active_domain_pack = self.active_domain_pack();
-        let saved_sites = self.storage.session().saved_sites.clone();
+        let saved_sites = self.storage.sites().to_vec();
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();

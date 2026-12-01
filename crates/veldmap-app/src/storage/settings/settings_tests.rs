@@ -65,24 +65,43 @@ fn corrupt_json_backs_up_file_and_unknown_basemap_variant_is_forward_compatible(
 
     std::fs::write(
         &settings_path,
-        br#"{"active_basemap":"future_provider_v9","disk_cache_max_mb":999999,"gibs_date":"   "}"#,
+        br#"{"version":99,"active_basemap":"future_provider_v9","disk_cache_max_mb":999999,"gibs_date":"   "}"#,
     )
     .expect("write forward-compat json");
+    let _ = std::fs::remove_file(&backup);
     let compat = AppSettings::load_or_default(&paths);
+    assert!(!backup.exists(), "version 99 must not trigger .corrupt");
+    assert_eq!(compat.version, SETTINGS_SCHEMA_VERSION);
     assert_eq!(compat.active_basemap, BasemapSelection::BundledBlueMarble);
     assert_eq!(compat.disk_cache_max_mb, MAX_DISK_CACHE_MAX_MB);
     assert_eq!(compat.gibs_date, DEFAULT_GIBS_DATE);
     assert!(compat.show_graticule);
 
-    // Non-string enum JSON still triggers `.corrupt` backup instead of silently succeeding.
-    let _ = std::fs::remove_file(&backup);
-    std::fs::write(&settings_path, br#"{"active_basemap":123}"#).expect("write non-string json");
-    let invalid_type = AppSettings::load_or_default(&paths);
-    assert_eq!(invalid_type, AppSettings::default());
-    assert_eq!(
-        std::fs::read(&backup).expect("non-string backup preserved"),
-        br#"{"active_basemap":123}"#
-    );
+    // Missing "version", "version": 0, and non-string enum JSON all trigger `.corrupt` backup.
+    for (case, bad_json) in [
+        (
+            "missing_version",
+            br#"{"active_basemap":"bundled_blue_marble"}"#.as_slice(),
+        ),
+        (
+            "version_zero",
+            br#"{"version":0,"active_basemap":"bundled_blue_marble"}"#.as_slice(),
+        ),
+        (
+            "non_string_enum",
+            br#"{"version":1,"active_basemap":123}"#.as_slice(),
+        ),
+    ] {
+        let _ = std::fs::remove_file(&backup);
+        std::fs::write(&settings_path, bad_json).expect("write rejected settings json");
+        let recovered = AppSettings::load_or_default(&paths);
+        assert_eq!(recovered, AppSettings::default(), "case {case}");
+        assert_eq!(
+            std::fs::read(&backup).expect("rejected settings backup preserved"),
+            bad_json,
+            "case {case}"
+        );
+    }
 }
 
 #[test]
@@ -151,7 +170,7 @@ fn basemap_draft_preserves_unrelated_app_settings_and_validates_partial_edits() 
 }
 
 #[test]
-fn gpu_tile_cache_cap_clamps_persists_and_loads_legacy_settings() {
+fn gpu_tile_cache_cap_clamps_persists_and_defaults_when_omitted() {
     let mut settings = AppSettings::default();
     assert_eq!(settings.gpu_tile_cache_max_mb, None);
     assert_eq!(settings.gpu_tile_cache_override_bytes(), None);
@@ -177,19 +196,22 @@ fn gpu_tile_cache_cap_clamps_persists_and_loads_legacy_settings() {
     draft.apply_into(&mut settings);
     assert_eq!(settings.gpu_tile_cache_max_mb, Some(768));
 
-    // Legacy settings JSON without `gpu_tile_cache_max_mb` deserializes cleanly to None (Auto).
-    let dir = TestTempDir::new("settings-legacy-gpu");
+    // Minimal v1 settings JSON omitting optional fields deserializes cleanly to defaults.
+    let dir = TestTempDir::new("settings-minimal-gpu");
     let paths = StoragePaths::with_root(dir.path());
     let settings_path = paths.settings_path();
     std::fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(
         &settings_path,
-        r#"{"active_basemap":"bundled_blue_marble"}"#,
+        r#"{"version":1,"active_basemap":"bundled_blue_marble"}"#,
     )
-    .expect("write legacy settings");
-    let legacy = AppSettings::load_or_default(&paths);
-    assert_eq!(legacy.gpu_tile_cache_max_mb, None);
-    assert_eq!(legacy.stac, StacSettings::default());
+    .expect("write minimal v1 settings");
+    let loaded = AppSettings::load_or_default(&paths);
+    assert_eq!(loaded.gpu_tile_cache_max_mb, None);
+    assert_eq!(loaded.stac, StacSettings::default());
+    assert!(loaded.show_graticule);
+    assert_eq!(loaded.disk_cache_max_mb, DEFAULT_DISK_CACHE_MAX_MB);
+    assert_eq!(loaded.gibs_date, DEFAULT_GIBS_DATE);
 }
 
 #[test]
@@ -255,7 +277,7 @@ fn stac_settings_forward_compat_validation_and_secret_scrub() {
     std::fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(
         &settings_path,
-        br#"{"stac":{"profiles":[{"endpoint":"  https://stac.example/v1  ","auth_kind":"sigv4_future","auth_secret":"leftover"}]}}"#,
+        br#"{"version":1,"stac":{"profiles":[{"endpoint":"  https://stac.example/v1  ","auth_kind":"sigv4_future","auth_secret":"leftover"}]}}"#,
     )
     .expect("write future auth");
     let loaded = AppSettings::load_or_default(&paths);
@@ -320,17 +342,17 @@ fn offline_mode_setting_round_trips_defaults_false_and_eox_label_marks_non_comme
     let settings_path = paths.settings_path();
     std::fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
 
-    // Legacy settings.json without `offline_mode` defaults to false.
+    // Minimal v1 settings.json omitting `offline_mode` defaults to false.
     std::fs::write(
         &settings_path,
-        r#"{"active_basemap":"eox_sentinel2_cloudless"}"#,
+        r#"{"version":1,"active_basemap":"eox_sentinel2_cloudless"}"#,
     )
-    .expect("write legacy");
-    let legacy = AppSettings::load_or_default(&paths);
-    assert!(!legacy.offline_mode);
+    .expect("write v1 settings");
+    let loaded = AppSettings::load_or_default(&paths);
+    assert!(!loaded.offline_mode);
 
     // Enabling offline_mode via AppSettingsDraft persists cleanly across save/load.
-    let mut settings = legacy;
+    let mut settings = loaded;
     let mut draft = AppSettingsDraft::from_settings(&settings);
     draft.offline_mode = true;
     draft.apply_into(&mut settings);

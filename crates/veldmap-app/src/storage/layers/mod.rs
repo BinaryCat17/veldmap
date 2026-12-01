@@ -1,4 +1,4 @@
-//! Tagged v3 persisted raster layer entries (`local_raster`, `remote_cog`,
+//! Tagged v1 persisted raster layer entries (`local_raster`, `remote_cog`,
 //! `band_math`, `timeline`, `dem_mosaic`, `catalog_mosaic`) shared between
 //! `session.json` and portable `.veldmap.json` project files.
 
@@ -52,7 +52,7 @@ pub(super) fn sanitize_diff_stretch(min: &mut f64, max: &mut f64) {
     }
 }
 
-/// Tagged v3 persisted raster layer entry in painter's order (bottom-to-top).
+/// Tagged v1 persisted raster layer entry in painter's order (bottom-to-top).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum SavedLayerEntry {

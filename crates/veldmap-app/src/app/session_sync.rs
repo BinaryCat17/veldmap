@@ -63,13 +63,7 @@ impl VeldmapApp {
 
     /// Look up a user-pinned [`SavedSite`] by `id` and activate it if present.
     pub(super) fn activate_saved_site(&mut self, id: &str) -> bool {
-        let found = self
-            .storage
-            .session()
-            .saved_sites
-            .iter()
-            .find(|s| s.id == id)
-            .cloned();
+        let found = self.storage.sites().iter().find(|s| s.id == id).cloned();
         let Some(site) = found else {
             return false;
         };
@@ -361,7 +355,7 @@ impl VeldmapApp {
         self.queue_restored_entries(layers, vectors, trust);
     }
 
-    /// Build a self-contained `v3` [`WorkspaceSnapshot`] capturing the active
+    /// Build a self-contained `v1` [`WorkspaceSnapshot`] capturing the active
     /// `DomainPack`, layers, vectors, Pass-2 XYZ overlays, bookmarks, camera
     /// pose, swipe state (both `BetweenLayers` and `IntraLayerEpochs`), and
     /// [`SceneClock`].
@@ -387,7 +381,7 @@ impl VeldmapApp {
 
     /// Snapshot live + preserved workspace state into a portable
     /// [`ProjectFile`] (ready for `.veldmap.json` export, never nesting
-    /// `saved_sites`).
+    /// `sites.json` entries).
     pub(super) fn build_project_file(&self) -> ProjectFile {
         ProjectFile::from_workspace(self.build_workspace_snapshot(true))
     }
@@ -400,7 +394,7 @@ impl VeldmapApp {
     }
 
     /// Pin the active workspace as a first-class [`SavedSite`] stored in
-    /// `AppSession::saved_sites`.
+    /// `sites.json` ([`crate::storage::sites::SavedSitesFile`]).
     pub(super) fn pin_current_as_site(&mut self, name: impl Into<String>) -> Option<SavedSite> {
         let name = name.into();
         let id = slugify_site_id(&name);
@@ -410,7 +404,7 @@ impl VeldmapApp {
         }
         let has_unsaved_vectors = self.has_unsaved_vector_edits();
         let cloned = site.clone();
-        let _ = self.storage.mutate_session(|s| {
+        let _ = self.storage.mutate_sites(|s| {
             let _ = s.upsert_site(site);
         });
         if has_unsaved_vectors {

@@ -97,8 +97,8 @@ fn starter_sites_are_valid_normalized_zero_auth_and_preserve_bundled_default_bas
 }
 
 #[test]
-fn saved_site_v3_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
-    let tmp = TestTempDir::new("veldmap-sites-v3");
+fn saved_site_v1_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
+    let tmp = TestTempDir::new("veldmap-sites-v1");
     let paths = StoragePaths::with_root(tmp.path());
     let local_tif = tmp.path().join("field_rgb_nir.tif");
     let proj_path = tmp.path().join("exported_site.veldmap.json");
@@ -143,13 +143,17 @@ fn saved_site_v3_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
     let site = SavedSite::new("my_farm", "My Farm Scouting", workspace.clone())
         .with_description("Pinned intra-layer swipe site");
 
-    // Persist in AppSession::saved_sites (outside WorkspaceSnapshot).
-    let mut session = AppSession::default();
-    assert!(session.upsert_site(site.clone()));
-    session.save(&paths).expect("save session with saved_sites");
-    let loaded_session = AppSession::load_or_default(&paths);
-    assert_eq!(loaded_session.saved_sites.len(), 1);
-    let restored_site = &loaded_session.saved_sites[0];
+    // Persist in dedicated sites.json (SavedSitesFile, outside session.json).
+    let mut sites_file = SavedSitesFile::default();
+    assert_eq!(sites_file.version, SITES_SCHEMA_VERSION);
+    assert!(sites_file.upsert_site(site.clone()));
+    sites_file.save(&paths).expect("save sites.json");
+    let raw_sites_json = std::fs::read_to_string(paths.sites_path()).expect("read sites.json");
+    assert!(raw_sites_json.contains(r#""version": 1"#));
+
+    let loaded_sites = SavedSitesFile::load_or_default(&paths);
+    assert_eq!(loaded_sites.sites.len(), 1);
+    let restored_site = &loaded_sites.sites[0];
     assert_eq!(restored_site.id, "my_farm");
     assert_eq!(restored_site.name, "My Farm Scouting");
     assert_eq!(
@@ -211,46 +215,106 @@ fn saved_site_v3_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
     assert!(bad_ws.swipe.is_none());
 
     // Remove site helper works cleanly.
-    let mut s2 = loaded_session;
+    let mut s2 = loaded_sites;
     assert!(s2.remove_site("my_farm"));
-    assert!(s2.saved_sites.is_empty());
+    assert!(s2.sites.is_empty());
 }
 
 #[test]
-fn saved_local_raster_persists_reversible_local_lens_additively_in_v3() {
-    use veldmap_core::tile::BandKey;
-
-    use crate::layers::{LocalBandRoleOverride, LocalLensSpec, OverlayPersistEntry};
-
-    let tmp = TestTempDir::new("veldmap-local-lens-v3");
+fn sites_file_enforces_v1_version_validation_forward_compat_and_max_cap() {
+    let tmp = TestTempDir::new("veldmap-sites-schema");
     let paths = StoragePaths::with_root(tmp.path());
+    let sites_path = paths.sites_path();
+    std::fs::create_dir_all(sites_path.parent().expect("parent")).expect("mkdir");
+    let backup = sites_path.with_extension("json.corrupt");
+
+    // Missing "version" and "version": 0 are rejected cleanly and backed up to .corrupt.
+    for (case, bad_json) in [
+        ("missing_version", r#"{ "sites": [] }"#),
+        ("version_zero", r#"{ "version": 0, "sites": [] }"#),
+    ] {
+        let _ = std::fs::remove_file(&backup);
+        std::fs::write(&sites_path, bad_json).expect("write bad sites.json");
+        let loaded = SavedSitesFile::load_or_default(&paths);
+        assert!(loaded.sites.is_empty(), "case {case}");
+        assert!(
+            backup.exists(),
+            "rejected sites.json ({case}) must trigger .corrupt backup"
+        );
+    }
+
+    // Forward-compat "version": 99 loads cleanly and normalizes back to v1 on save.
+    let _ = std::fs::remove_file(&backup);
+    std::fs::write(
+        &sites_path,
+        r#"{
+          "version": 99,
+          "sites": [
+            { "id": "alpha", "name": "Alpha Site", "workspace": {} },
+            { "id": "alpha", "name": "Duplicate Alpha", "workspace": {} }
+          ]
+        }"#,
+    )
+    .expect("write v99 sites.json");
+    let loaded = SavedSitesFile::load_or_default(&paths);
+    assert!(!backup.exists(), "version 99 must not trigger .corrupt");
+    assert_eq!(loaded.version, SITES_SCHEMA_VERSION);
+    assert_eq!(loaded.sites.len(), 1);
+    assert_eq!(loaded.sites[0].name, "Alpha Site");
+
+    // MAX_SAVED_SITES (64) cap is strictly enforced in SavedSitesFile::normalize().
+    let mut capped = SavedSitesFile::default();
+    for i in 0..(MAX_SAVED_SITES + 10) {
+        capped.sites.push(SavedSite::new(
+            format!("site_{i}"),
+            format!("Site {i}"),
+            WorkspaceSnapshot::default(),
+        ));
+    }
+    capped.normalize();
+    assert_eq!(capped.sites.len(), MAX_SAVED_SITES);
+}
+
+#[test]
+fn corrupting_session_json_keeps_sites_json_intact_and_session_never_contains_saved_sites() {
+    let tmp = TestTempDir::new("veldmap-session-sites-isolation");
+    let paths = StoragePaths::with_root(tmp.path());
+
+    // Save a durable user site in sites.json.
+    let mut sites_file = SavedSitesFile::default();
+    assert!(sites_file.upsert_site(SavedSite::new(
+        "alpine_plot",
+        "Alpine Plot",
+        WorkspaceSnapshot::default(),
+    )));
+    sites_file.save(&paths).expect("save sites.json");
+
+    // Save session.json and verify it never serializes `saved_sites`.
     let mut session = AppSession::default();
-    session.open_layers.push(SavedLayerEntry::from_persist(
-        OverlayPersistEntry::LocalRaster {
-            path: PathBuf::from("/tmp/drone_5band.tif"),
-            visible: true,
-            opacity: 0.9,
-            crs_override: None,
-            style: None,
-            local_lens: Some(Box::new(LocalLensSpec {
-                recipe_id: "ndre".to_owned(),
-                role_overrides: vec![LocalBandRoleOverride {
-                    role: "rededge1".to_owned(),
-                    band: BandKey::Index(2),
-                    band_name: None,
-                }],
-                style: None,
-            })),
-        },
-    ));
-    session.save(&paths).expect("save session with local_lens");
-    let loaded = AppSession::load_or_default(&paths);
-    let SavedLayerEntry::LocalRaster(entry) = &loaded.open_layers[0] else {
-        panic!("expected LocalRaster");
-    };
-    let lens = entry.local_lens().expect("local_lens must round-trip");
-    assert_eq!(lens.recipe_id, "ndre");
-    assert_eq!(lens.role_overrides.len(), 1);
-    assert_eq!(lens.role_overrides[0].role, "rededge1");
-    assert_eq!(lens.role_overrides[0].band, BandKey::Index(2));
+    session.record_recent_file(std::path::Path::new("/tmp/scene.tif"));
+    session.save(&paths).expect("save session.json");
+    let raw_session = std::fs::read_to_string(paths.session_path()).expect("read session.json");
+    assert!(
+        !raw_session.contains("saved_sites"),
+        "session.json must never contain saved_sites: {raw_session}"
+    );
+
+    // Corrupt session.json on disk.
+    std::fs::write(paths.session_path(), b"{corrupt session json").expect("corrupt session");
+    let recovered_session = AppSession::load_or_default(&paths);
+    assert!(recovered_session.recent_files.is_empty());
+    assert!(
+        paths.session_path().with_extension("json.corrupt").exists(),
+        "corrupt session.json must trigger session.json.corrupt backup"
+    );
+
+    // sites.json remains completely untouched and loads all user-authored Sites.
+    assert!(
+        !paths.sites_path().with_extension("json.corrupt").exists(),
+        "sites.json must NOT be marked corrupt when session.json fails"
+    );
+    let intact_sites = SavedSitesFile::load_or_default(&paths);
+    assert_eq!(intact_sites.sites.len(), 1);
+    assert_eq!(intact_sites.sites[0].id, "alpine_plot");
+    assert_eq!(intact_sites.sites[0].name, "Alpine Plot");
 }

@@ -2,9 +2,9 @@
 //! left Lenses & Sources sidebar (with Site switcher, Domain Packs, 1-click
 //! Lenses, Terrain Drape modifier, Sources checklist, and Advanced / EO Tools),
 //! viewport-docked Timeline Ribbon & Resolution/Metered HUD pill, split-screen
-//! swipe, cartographic PNG/GeoTIFF export, `session.json` & `.veldmap.json`
-//! persistence, native file dialogs, geodesic measurement, AOI drawing, CRS
-//! overrides, and [`SceneState`] frame updates.
+//! swipe, cartographic PNG/GeoTIFF export, `session.json` / `sites.json` /
+//! `.veldmap.json` persistence, native file dialogs, geodesic measurement, AOI
+//! drawing, CRS overrides, and [`SceneState`] frame updates.
 
 mod actions;
 mod close_guard;

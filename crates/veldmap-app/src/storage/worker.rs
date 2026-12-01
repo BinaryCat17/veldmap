@@ -1,6 +1,6 @@
 //! Serialized off-UI-thread maintenance worker (`DiskCacheWorker`) handling
 //! SQLite disk-cache stats, cap updates, full clears, and coalesced durable
-//! `settings.json` / `session.json` saves in FIFO order.
+//! `settings.json` / `session.json` / `sites.json` saves in FIFO order.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -13,16 +13,18 @@ use crate::worker::{CommandSendError, CommandWorker};
 
 use super::session::AppSession;
 use super::settings::AppSettings;
+use super::sites::SavedSitesFile;
 
 #[derive(Default)]
 struct PersistenceFaultInner {
     settings: Option<String>,
     session: Option<String>,
+    sites: Option<String>,
 }
 
-/// Lock-free fast-path tracker for `settings.json` / `session.json` persistence
-/// failures, kept separate from [`DiskCacheStatus::notice`] so opening the
-/// Settings window never clears save errors.
+/// Lock-free fast-path tracker for `settings.json` / `session.json` / `sites.json`
+/// persistence failures, kept separate from [`DiskCacheStatus::notice`] so
+/// opening the Settings window never clears save errors.
 #[derive(Default)]
 pub(super) struct PersistenceFaults {
     has_fault: AtomicBool,
@@ -41,7 +43,7 @@ impl PersistenceFaults {
             return false;
         }
         *slot = next;
-        let any = guard.settings.is_some() || guard.session.is_some();
+        let any = guard.settings.is_some() || guard.session.is_some() || guard.sites.is_some();
         self.has_fault.store(any, Ordering::Release);
         true
     }
@@ -54,18 +56,31 @@ impl PersistenceFaults {
         self.update_slot(err, |inner| &mut inner.session)
     }
 
+    pub(super) fn set_sites_result(&self, err: Option<String>) -> bool {
+        self.update_slot(err, |inner| &mut inner.sites)
+    }
+
     pub(super) fn summary(&self) -> Option<String> {
         if !self.has_fault.load(Ordering::Acquire) {
             return None;
         }
         let guard = lock_unpoisoned(&self.inner);
-        match (&guard.settings, &guard.session) {
-            (Some(s), Some(sess)) => Some(format!(
-                "Failed to save settings ({s}) and session ({sess})"
-            )),
-            (Some(s), None) => Some(format!("Failed to save settings: {s}")),
-            (None, Some(sess)) => Some(format!("Failed to save session: {sess}")),
-            (None, None) => None,
+        let mut parts = Vec::with_capacity(3);
+        if let Some(s) = &guard.settings {
+            parts.push(format!("settings ({s})"));
+        }
+        if let Some(sess) = &guard.session {
+            parts.push(format!("session ({sess})"));
+        }
+        if let Some(sites) = &guard.sites {
+            parts.push(format!("sites ({sites})"));
+        }
+        match parts.as_slice() {
+            [] => None,
+            [a] => Some(format!("Failed to save {a}")),
+            [a, b] => Some(format!("Failed to save {a} and {b}")),
+            [a, b, c] => Some(format!("Failed to save {a}, {b}, and {c}")),
+            _ => unreachable!(),
         }
     }
 
@@ -76,6 +91,7 @@ impl PersistenceFaults {
         let mut guard = lock_unpoisoned(&self.inner);
         guard.settings = None;
         guard.session = None;
+        guard.sites = None;
         self.has_fault.store(false, Ordering::Release);
     }
 }
@@ -128,6 +144,7 @@ enum DiskCacheCmd {
     Clear,
     SaveSettings(Box<AppSettings>),
     SaveSession(Box<AppSession>),
+    SaveSites(Box<SavedSitesFile>),
 }
 
 struct DiskWorkerCtx<'a> {
@@ -244,13 +261,25 @@ fn handle_disk_cmd(
                 PersistenceFaults::set_session_result,
             );
         }
+        DiskCacheCmd::SaveSites(initial) => {
+            let latest = drain_coalesced(rx, pending_cmd, initial, |cmd| match cmd {
+                DiskCacheCmd::SaveSites(newer) => CoalesceStep::Update(newer),
+                other => CoalesceStep::Defer(other),
+            });
+            ctx.persist_json(
+                "saved sites",
+                latest.as_ref(),
+                SavedSitesFile::save,
+                PersistenceFaults::set_sites_result,
+            );
+        }
     }
 }
 
 /// Serialized off-UI-thread worker handling SQLite stats, cap changes, full
-/// clears, and coalesced durable `settings.json` / `session.json` writes in
-/// FIFO order (never blocking the egui frame loop and draining cleanly before
-/// joining on shutdown).
+/// clears, and coalesced durable `settings.json` / `session.json` / `sites.json`
+/// writes in FIFO order (never blocking the egui frame loop and draining cleanly
+/// before joining on shutdown).
 pub(super) struct DiskCacheWorker {
     worker: CommandWorker<DiskCacheCmd>,
     state: Arc<Mutex<DiskCacheStatus>>,
@@ -328,6 +357,12 @@ impl DiskCacheWorker {
     pub(super) fn request_save_session(&self, session: AppSession) -> bool {
         self.worker
             .send(DiskCacheCmd::SaveSession(Box::new(session)))
+            .is_ok()
+    }
+
+    pub(super) fn request_save_sites(&self, sites: SavedSitesFile) -> bool {
+        self.worker
+            .send(DiskCacheCmd::SaveSites(Box::new(sites)))
             .is_ok()
     }
 

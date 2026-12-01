@@ -55,6 +55,13 @@ impl StoragePaths {
         self.config_dir.join("session.json")
     }
 
+    /// Path to durable user-authored saved Sites JSON (`config_dir/sites.json`),
+    /// kept separate from volatile `session.json` so session churn or corruption
+    /// never affects user-pinned Sites.
+    pub fn sites_path(&self) -> PathBuf {
+        self.config_dir.join("sites.json")
+    }
+
     /// Path to the single-file SQLite WAL tile cache (`cache_dir/tiles.sqlite3`).
     pub fn tile_cache_db_path(&self) -> PathBuf {
         self.cache_dir.join("tiles.sqlite3")
@@ -78,6 +85,14 @@ mod tests {
         assert_eq!(
             paths.settings_path(),
             PathBuf::from("/tmp/veldmap-test-root/config/settings.json")
+        );
+        assert_eq!(
+            paths.session_path(),
+            PathBuf::from("/tmp/veldmap-test-root/config/session.json")
+        );
+        assert_eq!(
+            paths.sites_path(),
+            PathBuf::from("/tmp/veldmap-test-root/config/sites.json")
         );
         assert_eq!(
             paths.tile_cache_db_path(),

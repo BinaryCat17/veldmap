@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use veldmap_storage::{StorageError, read_json_limited, write_json_durable};
 
 use super::session::{
-    SavedLayerEntry, WORKSPACE_SCHEMA_VERSION, WorkspaceSnapshot, deserialize_v3_version,
+    SavedLayerEntry, WORKSPACE_SCHEMA_VERSION, WorkspaceSnapshot, deserialize_v1_version,
 };
 
 /// File suffix identifying portable VeldMap project files.
@@ -165,7 +165,7 @@ fn map_layer_paths(layers: &mut [SavedLayerEntry], mut f: impl FnMut(&Path) -> P
 /// local paths on the same drive/root, zero credentials or recent-file history).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ProjectFile {
-    #[serde(deserialize_with = "deserialize_v3_version")]
+    #[serde(deserialize_with = "deserialize_v1_version")]
     pub(super) version: u32,
     #[serde(flatten)]
     pub(crate) workspace: WorkspaceSnapshot,
@@ -205,8 +205,8 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
 }
 
 impl ProjectFile {
-    /// Wrap a [`WorkspaceSnapshot`] into a normalized `v3` portable
-    /// `.veldmap.json` [`ProjectFile`] (never including `AppSession::saved_sites`
+    /// Wrap a [`WorkspaceSnapshot`] into a normalized `v1` portable
+    /// `.veldmap.json` [`ProjectFile`] (never including `sites.json` entries
     /// or `recent_files`).
     pub(crate) fn from_workspace(mut workspace: WorkspaceSnapshot) -> Self {
         workspace.normalize();

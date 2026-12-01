@@ -1,9 +1,9 @@
 //! Application-wide storage ownership (`AppStorage`): platform storage paths,
-//! persisted [`AppSettings`], [`AppSession`], and portable `.veldmap.json`
-//! [`project::ProjectFile`] schemas, shared SQLite WAL [`TileDiskCache`], and
-//! the serialized off-UI-thread [`worker::DiskCacheWorker`] (handling SQLite
-//! maintenance and durable `settings.json` / `session.json` saves off the UI
-//! thread).
+//! persisted [`AppSettings`], [`AppSession`], [`SavedSitesFile`], and portable
+//! `.veldmap.json` [`project::ProjectFile`] schemas, shared SQLite WAL
+//! [`TileDiskCache`], and the serialized off-UI-thread
+//! [`worker::DiskCacheWorker`] (handling SQLite maintenance and durable
+//! `settings.json` / `session.json` / `sites.json` saves off the UI thread).
 //!
 //! `AppStorage` and [`worker::DiskCacheWorker`] stay decoupled from
 //! `veldmap-net` and `LiveTilePipeline` (communicating through
@@ -29,6 +29,7 @@ use veldmap_storage::{
 
 use self::session::AppSession;
 use self::settings::AppSettings;
+use self::sites::{SavedSite, SavedSitesFile};
 pub(crate) use self::worker::{DiskCacheNotice, DiskCacheStatus};
 use self::worker::{DiskCacheWorker, PersistenceFaults};
 
@@ -36,13 +37,14 @@ use self::worker::{DiskCacheWorker, PersistenceFaults};
 /// Settings window is open and new tiles are being written.
 const DISK_STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Top-level application owner for platform paths, persisted [`AppSettings`]
-/// and [`AppSession`], shared SQLite WAL [`TileDiskCache`], and asynchronous
-/// cache/settings/session I/O.
+/// Top-level application owner for platform paths, persisted [`AppSettings`],
+/// [`AppSession`], and [`SavedSitesFile`], shared SQLite WAL [`TileDiskCache`],
+/// and asynchronous cache/settings/session/sites I/O.
 pub(crate) struct AppStorage {
     paths: Option<StoragePaths>,
     settings: AppSettings,
     session: AppSession,
+    sites: SavedSitesFile,
     disk_cache: Option<Arc<TileDiskCache>>,
     catalog_cache: Option<Arc<CatalogDiskCache>>,
     disk_worker: Option<DiskCacheWorker>,
@@ -53,9 +55,9 @@ pub(crate) struct AppStorage {
 }
 
 impl AppStorage {
-    /// Load persisted user settings and session state and open the shared
-    /// SQLite WAL tile disk cache under `paths` (or platform defaults when
-    /// `None`).
+    /// Load persisted user settings, session state, and saved Sites, and open
+    /// the shared SQLite WAL tile disk cache under `paths` (or platform
+    /// defaults when `None`).
     pub(crate) fn open(wakeup: Wakeup, paths: Option<StoragePaths>) -> Self {
         let resolved_paths = paths.or_else(|| match StoragePaths::system_default() {
             Ok(p) => Some(p),
@@ -76,6 +78,11 @@ impl AppStorage {
         let session = resolved_paths
             .as_ref()
             .map(AppSession::load_or_default)
+            .unwrap_or_default();
+
+        let sites = resolved_paths
+            .as_ref()
+            .map(SavedSitesFile::load_or_default)
             .unwrap_or_default();
 
         let disk_cache = resolved_paths.as_ref().and_then(|p| {
@@ -117,6 +124,7 @@ impl AppStorage {
             paths: resolved_paths,
             settings,
             session,
+            sites,
             disk_cache,
             catalog_cache,
             disk_worker,
@@ -135,6 +143,10 @@ impl AppStorage {
         &self.session
     }
 
+    pub(crate) fn sites(&self) -> &[SavedSite] {
+        &self.sites.sites
+    }
+
     /// Update and durably persist [`AppSession`] asynchronously when changed.
     fn update_session(&mut self, mut next: AppSession) -> bool {
         next.normalize();
@@ -151,6 +163,25 @@ impl AppStorage {
         let mut next = self.session.clone();
         edit(&mut next);
         self.update_session(next)
+    }
+
+    /// Update and durably persist [`SavedSitesFile`] asynchronously when changed.
+    fn update_sites(&mut self, mut next: SavedSitesFile) -> bool {
+        next.normalize();
+        if next == self.sites {
+            return false;
+        }
+        self.sites = next;
+        self.save_sites();
+        true
+    }
+
+    /// Mutate [`SavedSitesFile`] in place, normalize, and enqueue durable write
+    /// to `sites.json` if changed.
+    pub(crate) fn mutate_sites(&mut self, edit: impl FnOnce(&mut SavedSitesFile)) -> bool {
+        let mut next = self.sites.clone();
+        edit(&mut next);
+        self.update_sites(next)
     }
 
     fn persist_with_fallback(
@@ -187,8 +218,18 @@ impl AppStorage {
         );
     }
 
-    /// Lock-free fast-path summary of any active `settings.json` / `session.json`
-    /// save failure (`None` with zero mutex acquisitions on healthy frames).
+    fn save_sites(&self) {
+        self.persist_with_fallback(
+            "saved sites",
+            |worker| worker.request_save_sites(self.sites.clone()),
+            |paths| self.sites.save(paths),
+            PersistenceFaults::set_sites_result,
+        );
+    }
+
+    /// Lock-free fast-path summary of any active `settings.json` /
+    /// `session.json` / `sites.json` save failure (`None` with zero mutex
+    /// acquisitions on healthy frames).
     pub(crate) fn persistence_fault_summary(&self) -> Option<String> {
         self.persistence_faults.summary()
     }
@@ -322,8 +363,8 @@ impl AppStorage {
     }
 
     /// Phase 3 of deterministic shutdown: join the maintenance worker thread
-    /// cleanly so pending `SaveSettings` and `SaveSession` writes flush and
-    /// the final `Arc<TileDiskCache>` flushes touches on drop.
+    /// cleanly so pending `SaveSettings`, `SaveSession`, and `SaveSites` writes
+    /// flush and the final `Arc<TileDiskCache>` flushes touches on drop.
     pub(crate) fn finish_shutdown(&mut self) {
         if let Some(worker) = &mut self.disk_worker {
             worker.join();

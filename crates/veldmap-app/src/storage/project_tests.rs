@@ -235,12 +235,12 @@ fn project_file_sanitizes_xyz_overlays_preserving_placeholders_and_benign_query_
 }
 
 #[test]
-fn project_file_v3_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserves_optional_fields()
+fn project_file_v1_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserves_optional_fields()
 {
-    let tmp = TestTempDir::new("project-v3-forward");
+    let tmp = TestTempDir::new("project-v1-forward");
     let proj_path = tmp.path().join("forward.veldmap.json");
     let raw = r#"{
-        "version": 3,
+        "version": 99,
         "open_layers": [
             { "kind": "future_eopf_zarr_v4", "url": "https://example.org/a.zarr" },
             {
@@ -272,6 +272,7 @@ fn project_file_v3_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserv
     std::fs::write(&proj_path, raw).expect("write project json");
 
     let loaded = ProjectFile::load_from(&proj_path).expect("load forward-compat project");
+    assert_eq!(loaded.version, WORKSPACE_SCHEMA_VERSION);
     assert_eq!(loaded.open_layers.len(), 1);
     match &loaded.open_layers[0] {
         SavedLayerEntry::CatalogMosaic(e) => {
@@ -287,4 +288,17 @@ fn project_file_v3_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserv
         loaded.swipe,
         Some(SavedSwipeState::intra_layer_epochs(0.45, 0, true))
     );
+
+    // Reject missing "version" and "version": 0 cleanly.
+    for (case, bad_json) in [
+        ("missing_version", r#"{ "open_layers": [] }"#),
+        ("version_zero", r#"{ "version": 0, "open_layers": [] }"#),
+    ] {
+        let bad_path = tmp.path().join(format!("{case}.veldmap.json"));
+        std::fs::write(&bad_path, bad_json).expect("write bad project");
+        assert!(
+            ProjectFile::load_from(&bad_path).is_err(),
+            "project case {case} must be rejected"
+        );
+    }
 }

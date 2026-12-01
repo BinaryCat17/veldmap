@@ -161,7 +161,7 @@ impl VectorLabelStyle {
     }
 }
 
-/// Persistent vector layer style persisted additively on `v3`
+/// Persistent vector layer style persisted on `v1`
 /// `SavedVectorEntry`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -195,7 +195,7 @@ impl Default for VectorStyle {
 
 impl VectorStyle {
     /// Return `true` when this style matches all defaults (used by
-    /// `skip_serializing_if` to keep unstyled `v3` entries compact).
+    /// `skip_serializing_if` to keep unstyled `v1` entries compact).
     pub(crate) fn is_default(&self) -> bool {
         self.fill_mode == VectorFillMode::Uniform
             && self.fill_rgb.is_none()
