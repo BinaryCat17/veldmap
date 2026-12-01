@@ -201,7 +201,13 @@ impl ContextDrawerState {
                 self.open = true;
                 self.tab = ContextDrawerTab::Analytics;
                 self.analytics.mode = AnalyticsMode::ZonalAoi;
-                if self.choropleth_metric == ChoroplethMetric::Off {
+                if matches!(
+                    self.choropleth_metric,
+                    ChoroplethMetric::Off | ChoroplethMetric::SlopeDeg
+                ) {
+                    if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
+                        self.choropleth_colormap = ColormapId::RdYlGn;
+                    }
                     self.choropleth_metric = ChoroplethMetric::Mean;
                 }
             }
@@ -209,7 +215,10 @@ impl ContextDrawerState {
                 self.open = true;
                 self.tab = ContextDrawerTab::Analytics;
                 self.analytics.mode = AnalyticsMode::ZonalAoi;
-                if self.choropleth_metric == ChoroplethMetric::Off {
+                if matches!(
+                    self.choropleth_metric,
+                    ChoroplethMetric::Off | ChoroplethMetric::DeltaVsRef
+                ) {
                     self.choropleth_metric = ChoroplethMetric::Mean;
                     self.choropleth_colormap = ColormapId::RdBu;
                 }
@@ -221,6 +230,10 @@ impl ContextDrawerState {
                     self.open = false;
                 }
                 self.tab = ContextDrawerTab::Analytics;
+                if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
+                    self.choropleth_metric = ChoroplethMetric::Mean;
+                    self.choropleth_colormap = ColormapId::RdYlGn;
+                }
             }
         }
     }
@@ -552,14 +565,6 @@ fn show_general_analytics_section(
     actions: &mut Vec<ContextDrawerAction>,
 ) {
     let domain_id = inputs.active_domain_pack.id.as_str();
-    if domain_id == "forestry" {
-        ui.weak(
-            egui::RichText::new(
-                "Burn severity (dNBR = Pre − Post), canopy moisture (NDMI), and independent Hillshade drape.",
-            )
-            .small(),
-        );
-    }
 
     let mut analytics_actions = Vec::new();
     show_analytics_controls(

@@ -945,4 +945,24 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
         enable_act,
         Some(ContextDrawerAction::EnableHillshadeDrape)
     ));
+
+    // Cross-domain switches must normalize unsupported ChoroplethMetric modes
+    // rather than leaving no active Globe Fill button or wiping the choropleth.
+    let mut xdom = ContextDrawerState::default();
+    xdom.apply_domain_pack_defaults("agronomy", true);
+    xdom.choropleth_metric = ChoroplethMetric::DeltaVsRef;
+    xdom.apply_domain_pack_defaults("forestry", true);
+    assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
+    assert_eq!(xdom.choropleth_colormap, ColormapId::RdBu);
+
+    xdom.choropleth_metric = ChoroplethMetric::SlopeDeg;
+    xdom.choropleth_colormap = ColormapId::Inferno;
+    xdom.apply_domain_pack_defaults("agronomy", true);
+    assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
+    assert_eq!(xdom.choropleth_colormap, ColormapId::RdYlGn);
+
+    xdom.choropleth_metric = ChoroplethMetric::SlopeDeg;
+    xdom.apply_domain_pack_defaults("explore", true);
+    assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
+    assert_eq!(xdom.choropleth_colormap, ColormapId::RdYlGn);
 }

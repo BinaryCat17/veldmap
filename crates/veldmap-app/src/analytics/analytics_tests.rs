@@ -1638,6 +1638,49 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
     assert_eq!(planned[0].items[0].id, "s2_may_clear");
     assert_eq!(planned[1].date_label, "2024-07-15");
 
+    // 1a-bis. Non-exact `reference_date` (between passes) pins the nearest prior
+    // acquisition rather than dropping it during subsampling.
+    let dense_ticks: Vec<CatalogTickItem> = [
+        "2024-05-01T10:00:00Z",
+        "2024-05-10T10:00:00Z",
+        "2024-05-20T10:00:00Z",
+        "2024-06-05T10:00:00Z",
+        "2024-07-01T10:00:00Z",
+        "2024-07-15T10:00:00Z",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, dt)| CatalogTickItem {
+        id: format!("s2_dense_{i}"),
+        collection: Some("sentinel-2-l2a".into()),
+        datetime: Some(dt.into()),
+        cloud_cover: Some(5.0),
+        platform: None,
+        mgrs_tile: Some(tile.clone()),
+        processing_level: None,
+        bbox: None,
+    })
+    .collect();
+    let pinned_non_exact = select_seasonal_single_pass_epochs(
+        &[(tile.clone(), dense_ticks)],
+        UtcDate::new(2024, 5, 1).expect("start"),
+        UtcDate::new(2024, 7, 31).expect("end"),
+        Some(UtcDate::new(2024, 5, 22).expect("non-exact ref")),
+        50.0,
+        3,
+    );
+    assert_eq!(pinned_non_exact.len(), 3);
+    assert!(
+        pinned_non_exact
+            .iter()
+            .any(|ep| ep.date_label == "2024-05-20"),
+        "nearest prior acquisition (2024-05-20) to non-exact reference_date (2024-05-22) must be preserved, got {:?}",
+        pinned_non_exact
+            .iter()
+            .map(|e| &e.date_label)
+            .collect::<Vec<_>>()
+    );
+
     // 1b. Commutative / order-independent selection with `cloud_cover: None`:
     //     known finite cloud cover beats `None`, and two `None` ticks tie-break
     //     deterministically by ascending scene ID regardless of input order.

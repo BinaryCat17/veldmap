@@ -334,40 +334,7 @@ impl VeldmapApp {
         ctx: &egui::Context,
         frame: &eframe::Frame,
     ) -> bool {
-        if !self.panels.eo_tools.is_open()
-            || self.panels.eo_tools.placement != EoToolPlacement::Floating
-        {
-            return false;
-        }
-        let was_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser);
-        let layer_summaries = self.scene.overlays().layer_summaries_arc();
-        let vector_summaries = self.scene.vectors().summaries();
-        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
-        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
-        let visible_notices = self.restore_tracker.visible_notices();
-        let stac_view = was_stac.then(|| {
-            self.scene
-                .stac()
-                .view_snapshot(&self.storage.settings().stac)
-        });
-        let Some((out, _rect)) = show_eo_tools_floating(
-            ctx,
-            EoToolsInputs {
-                layer_summaries: &layer_summaries,
-                vector_summaries: &vector_summaries,
-                xyz_overlays: &xyz_overlays,
-                xyz_profile_names: &xyz_profile_names,
-                unavailable_notices: &visible_notices,
-                stac: stac_view,
-                draw_aoi_active: self.panels.draw_aoi_active,
-                layers_state: &mut self.panels.layers,
-                stac_state: &mut self.panels.stac,
-                state: &mut self.panels.eo_tools,
-            },
-        ) else {
-            return false;
-        };
-        self.finish_eo_tools_output(ctx, frame, was_stac, out)
+        self.render_eo_tools_for_placement(ctx, None, frame, EoToolPlacement::Floating)
     }
 
     pub(super) fn show_eo_tools_docked_if_open(
@@ -376,53 +343,72 @@ impl VeldmapApp {
         ui: &mut egui::Ui,
         frame: &eframe::Frame,
     ) -> bool {
-        if !self.panels.eo_tools.is_open()
-            || self.panels.eo_tools.placement != EoToolPlacement::DockedLeft
-        {
+        self.render_eo_tools_for_placement(ctx, Some(ui), frame, EoToolPlacement::DockedLeft)
+    }
+
+    fn render_eo_tools_for_placement(
+        &mut self,
+        ctx: &egui::Context,
+        dock_ui: Option<&mut egui::Ui>,
+        frame: &eframe::Frame,
+        placement: EoToolPlacement,
+    ) -> bool {
+        if !self.panels.eo_tools.is_open() || self.panels.eo_tools.placement != placement {
             return false;
         }
-        let was_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser);
+        let prev_tool = self.panels.eo_tools.active_tool;
+        let prev_placement = self.panels.eo_tools.placement;
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
         let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
         let visible_notices = self.restore_tracker.visible_notices();
-        let stac_view = was_stac.then(|| {
+        let stac_view = Some(
             self.scene
                 .stac()
-                .view_snapshot(&self.storage.settings().stac)
-        });
-        let Some((out, _rect)) = show_eo_tools_docked(
-            ui,
-            EoToolsInputs {
-                layer_summaries: &layer_summaries,
-                vector_summaries: &vector_summaries,
-                xyz_overlays: &xyz_overlays,
-                xyz_profile_names: &xyz_profile_names,
-                unavailable_notices: &visible_notices,
-                stac: stac_view,
-                draw_aoi_active: self.panels.draw_aoi_active,
-                layers_state: &mut self.panels.layers,
-                stac_state: &mut self.panels.stac,
-                state: &mut self.panels.eo_tools,
-            },
-        ) else {
+                .view_snapshot(&self.storage.settings().stac),
+        );
+        let inputs = EoToolsInputs {
+            layer_summaries: &layer_summaries,
+            vector_summaries: &vector_summaries,
+            xyz_overlays: &xyz_overlays,
+            xyz_profile_names: &xyz_profile_names,
+            unavailable_notices: &visible_notices,
+            stac: stac_view,
+            draw_aoi_active: self.panels.draw_aoi_active,
+            layers_state: &mut self.panels.layers,
+            stac_state: &mut self.panels.stac,
+            state: &mut self.panels.eo_tools,
+        };
+        let rendered = match dock_ui {
+            Some(ui) => show_eo_tools_docked(ui, inputs),
+            None => show_eo_tools_floating(ctx, inputs),
+        };
+        let Some((out, _rect)) = rendered else {
             return false;
         };
-        self.finish_eo_tools_output(ctx, frame, was_stac, out)
+        self.finish_eo_tools_output(ctx, frame, prev_tool, prev_placement, out)
     }
 
     fn finish_eo_tools_output(
         &mut self,
         ctx: &egui::Context,
         frame: &eframe::Frame,
-        was_stac: bool,
+        prev_tool: Option<EoToolKind>,
+        prev_placement: EoToolPlacement,
         out: crate::ui::eo_tools::EoToolsFrameOutput,
     ) -> bool {
         let mut needs_repaint = self.apply_eo_tools_actions(out.eo_actions);
         needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
         needs_repaint |= self.apply_stac_actions(out.stac_actions, ctx);
-        if was_stac && !self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser) {
+        if prev_tool != self.panels.eo_tools.active_tool
+            || prev_placement != self.panels.eo_tools.placement
+        {
+            needs_repaint = true;
+        }
+        if prev_tool == Some(EoToolKind::StacBrowser)
+            && !self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser)
+        {
             self.cleanup_stac_transient_modes();
             needs_repaint = true;
         }
@@ -436,14 +422,18 @@ impl VeldmapApp {
     pub(super) fn show_timeline_ribbon(&mut self, ui: &mut egui::Ui) -> bool {
         let clock = self.scene.scene_clock();
         let active_date = clock.active_date();
-        let date_range = match self.scene.overlays().timeline_date_bounds() {
+        let (mut lo, mut hi) = match self.scene.overlays().timeline_date_bounds() {
             Some((lo, hi)) => (lo.min(active_date), hi.max(active_date)),
-            None => {
-                let lo = self.clock_anchor_date.add_days(-365).min(active_date);
-                let hi = self.clock_anchor_date.max(active_date);
-                (lo, hi)
-            }
+            None => (
+                self.clock_anchor_date.add_days(-365).min(active_date),
+                self.clock_anchor_date.max(active_date),
+            ),
         };
+        if let Some(cmp) = clock.comparison() {
+            lo = lo.min(cmp.epoch_a_date()).min(cmp.epoch_b_date());
+            hi = hi.max(cmp.epoch_a_date()).max(cmp.epoch_b_date());
+        }
+        let date_range = (lo, hi);
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let context = project_timeline_ribbon_context(&layer_summaries);
         let (actions, _rect) = show_timeline_ribbon(

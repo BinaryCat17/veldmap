@@ -176,7 +176,7 @@ impl VeldmapApp {
 
     /// Clear transient Cloud/STAC interaction modes (AOI drag, live drag
     /// preview, hovered footprint highlight) whenever leaving the STAC browser
-    /// or closing the sidebar so orbit navigation and highlights never stick.
+    /// or closing EO Tools so orbit navigation and highlights never stick.
     pub(super) fn cleanup_stac_transient_modes(&mut self) {
         self.deactivate_draw_aoi();
         self.scene.mutate_stac(|s| s.set_hovered(None));

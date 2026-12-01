@@ -574,6 +574,8 @@ impl eframe::App for VeldmapApp {
         needs_repaint |= self.handle_global_input_and_drops(&ctx);
         needs_repaint |= self.show_toolbar(ui, frame);
         needs_repaint |= self.show_system_fault_banner(ui);
+        let eo_tools_floating_this_frame = self.panels.eo_tools.is_open()
+            && self.panels.eo_tools.placement == crate::ui::eo_tools::EoToolPlacement::Floating;
         needs_repaint |= self.show_floating_windows(&ctx, frame);
 
         self.viewport.update_cursor_probe(&ctx, &self.camera);
@@ -614,9 +616,6 @@ impl eframe::App for VeldmapApp {
             &mut self.panels.sidebar_open,
             &mut self.panels.context_drawer.open,
         ) {
-            if !self.panels.sidebar_open {
-                self.cleanup_stac_transient_modes();
-            }
             if !self.panels.context_drawer.open {
                 self.scene.mutate_analytics(|a| a.clear_highlight());
             }
@@ -624,7 +623,9 @@ impl eframe::App for VeldmapApp {
         }
 
         needs_repaint |= self.show_sidebar_if_open(ui, frame);
-        needs_repaint |= self.show_eo_tools_docked_if_open(&ctx, ui, frame);
+        if !eo_tools_floating_this_frame {
+            needs_repaint |= self.show_eo_tools_docked_if_open(&ctx, ui, frame);
+        }
         needs_repaint |= self.show_context_drawer_if_open(ui, frame);
         let analytics_gen = self.scene.analytics().result_gen();
         if analytics_gen != self.last_synced_analytics_gen {

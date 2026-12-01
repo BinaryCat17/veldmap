@@ -149,32 +149,6 @@ pub(super) fn show_forestry_section(
 ) {
     let mut analytics_actions = Vec::new();
 
-    // Prefer an optical / non-DemMosaic layer as the default primary Forestry
-    // target so `COP-DEM GLO-30` stays paired as the secondary Slope (°) pass.
-    if let Some(sel) = state.analytics.selected_layer {
-        let is_dem_entry = |id: LayerId| -> bool {
-            inputs
-                .layer_summaries
-                .iter()
-                .find(|l| l.id == id)
-                .is_some_and(|l| matches!(l.kind, LayerSummaryKind::DemMosaic(_)))
-                || inputs
-                    .layers
-                    .iter()
-                    .find(|l| l.id == id)
-                    .is_some_and(|l| l.is_terrain_drape)
-        };
-        if is_dem_entry(sel)
-            && let Some(opt_layer) = inputs
-                .layers
-                .iter()
-                .rev()
-                .find(|entry| !is_dem_entry(entry.id))
-        {
-            state.analytics.selected_layer = Some(opt_layer.id);
-        }
-    }
-
     // Independent Hillshade Multiply drape status pill for Forestry stands.
     let drape_layer = inputs.layer_summaries.iter().rev().find(|l| {
         matches!(
@@ -270,6 +244,33 @@ pub(super) fn show_forestry_section(
     }
 
     // Forestry 2-layer native-grid Zonal Join controls.
+    // Prefer an optical / non-DemMosaic layer as the primary Forestry target so
+    // `COP-DEM GLO-30` stays paired as the secondary Slope (°) pass.
+    let is_dem_entry = |id: LayerId| -> bool {
+        inputs
+            .layer_summaries
+            .iter()
+            .find(|l| l.id == id)
+            .is_some_and(|l| matches!(l.kind, LayerSummaryKind::DemMosaic(_)))
+            || inputs
+                .layers
+                .iter()
+                .find(|l| l.id == id)
+                .is_some_and(|l| l.is_terrain_drape)
+    };
+    let has_optical_layer = inputs.layers.iter().any(|entry| !is_dem_entry(entry.id));
+    if has_optical_layer
+        && let Some(sel) = state.analytics.selected_layer
+        && is_dem_entry(sel)
+        && let Some(opt_layer) = inputs
+            .layers
+            .iter()
+            .rev()
+            .find(|entry| !is_dem_entry(entry.id))
+    {
+        state.analytics.selected_layer = Some(opt_layer.id);
+    }
+
     let selected_layer_name = state
         .analytics
         .selected_layer
@@ -281,7 +282,12 @@ pub(super) fn show_forestry_section(
             .selected_text(selected_layer_name)
             .width((ui.available_width() - 8.0).clamp(120.0, 250.0))
             .show_ui(ui, |ui| {
-                for l in inputs.layers.iter().rev() {
+                for l in inputs
+                    .layers
+                    .iter()
+                    .rev()
+                    .filter(|entry| !has_optical_layer || !is_dem_entry(entry.id))
+                {
                     ui.selectable_value(&mut state.analytics.selected_layer, Some(l.id), &l.name);
                 }
             });

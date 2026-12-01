@@ -201,9 +201,12 @@ fn subsample_chronological_dates(
     picked.insert(0);
     picked.insert(dates.len() - 1);
     if let Some(ref_d) = reference_date
-        && let Ok(idx) = dates.binary_search(&ref_d)
         && picked.len() < cap
     {
+        let idx = match dates.binary_search(&ref_d) {
+            Ok(i) => i,
+            Err(ins) => ins.saturating_sub(1),
+        };
         picked.insert(idx);
     }
     let slots = cap.saturating_sub(1);
