@@ -16,7 +16,7 @@ use crate::gpu_tiles::tile_stream_bytes;
 use super::super::disk_cache::load_cached_tile;
 use super::super::prefetch::{RemotePin, RemotePrefetcher};
 use super::super::runtime::OverlayRuntime;
-use super::prefetch_remote_plan;
+use super::{AutoStreamScope, prefetch_remote_plan};
 
 /// RAII guard guaranteeing a pointwise tile never remains stuck in-flight in
 /// [`veldmap_raster::TileScheduler`] if its `DecodeJob` is evicted from
@@ -153,32 +153,19 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
         return;
     }
 
-    let mut _pause_guard = None;
-    let mut pause_tok = None;
-    let decode_cancel;
-    let active_cancel = if source.is_remote() && _pin.is_none() {
-        let tok = rt.auto_stream_cancel_token();
-        if rt.is_auto_streaming_halted() || tok.is_cancelled() {
-            guard.mark_offline();
-            return;
-        }
-        decode_cancel = cancel.child_token();
-        let cancel_on_pause = decode_cancel.clone();
-        _pause_guard = Some(tok.on_cancel_guarded(move || cancel_on_pause.cancel()));
-        pause_tok = Some(tok);
-        &decode_cancel
-    } else {
-        cancel
+    let Some(scope) = AutoStreamScope::enter(rt, cancel, source.is_remote() && _pin.is_none())
+    else {
+        guard.mark_offline();
+        return;
     };
+    let active_cancel = scope.cancel_token();
 
     let spec = tile_key.stream_spec();
     let ctx = rt.decode_context_with_nodata(active_cancel, nodata_override);
     match source.decode_pointwise_tile(spec, tile_key.level, tile_key.x, tile_key.y, &ctx) {
         Ok(mut tile) => {
             if active_cancel.is_cancelled() {
-                if !cancel.is_cancelled()
-                    && pause_tok.as_ref().is_some_and(CancelToken::is_cancelled)
-                {
+                if scope.cancelled_by_pause() {
                     guard.mark_offline();
                 } else {
                     guard.mark_cancelled();
@@ -218,7 +205,7 @@ fn run_pointwise_job(args: PointwiseRunArgs<'_>) {
             }
         }
         Err(err) if err.is_cancelled() => {
-            if !cancel.is_cancelled() && pause_tok.as_ref().is_some_and(CancelToken::is_cancelled) {
+            if scope.cancelled_by_pause() {
                 guard.mark_offline();
             } else {
                 guard.mark_cancelled();
@@ -310,14 +297,10 @@ fn spawn_remote_pointwise_job(
         // 2. Plan and asynchronously prefetch/pin all needed remote blocks/objects
         //    (halted immediately under Offline Mode or Pause / Metered while warm
         //    SQLite hits above still serve).
-        let pause_tok = rt.auto_stream_cancel_token();
-        if rt.is_auto_streaming_halted() || pause_tok.is_cancelled() {
+        let Some(scope) = AutoStreamScope::enter(&rt, &cancel, true) else {
             guard.mark_offline();
             return;
-        }
-        let http_cancel = cancel.child_token();
-        let cancel_on_pause = http_cancel.clone();
-        let _pause_guard = pause_tok.on_cancel_guarded(move || cancel_on_pause.cancel());
+        };
 
         let plan = match plan_remote_tile_prefetch(&rt, source.as_ref(), tile_key, nodata_override)
         {
@@ -343,10 +326,10 @@ fn spawn_remote_pointwise_job(
                 return;
             }
         };
-        let pin = match prefetch_remote_plan(&prefetcher, plan, &http_cancel).await {
+        let pin = match prefetch_remote_plan(&prefetcher, plan, scope.cancel_token()).await {
             Ok(pin) => pin,
             Err(err) if err.is_cancelled() => {
-                if !cancel.is_cancelled() && pause_tok.is_cancelled() {
+                if scope.cancelled_by_pause() {
                     guard.mark_offline();
                 } else {
                     guard.mark_cancelled();
@@ -371,7 +354,7 @@ fn spawn_remote_pointwise_job(
                 return;
             }
         };
-        drop(_pause_guard);
+        drop(scope);
 
         if cancel.is_cancelled() {
             guard.mark_cancelled();

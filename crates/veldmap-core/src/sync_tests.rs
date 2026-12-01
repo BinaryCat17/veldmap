@@ -153,3 +153,25 @@ fn child_cancel_does_not_cancel_parent_and_guard_unregisters_cleanly() {
     assert_eq!(w1.0.load(Ordering::Acquire), 0);
     assert_eq!(w2.0.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn pause_gate_cancels_on_pause_replaces_on_resume_and_respects_shutdown() {
+    let shutdown = CancelToken::new();
+    let gate = PauseGate::new(shutdown.clone());
+    assert!(!gate.is_paused());
+    let first = gate.active_token().expect("active while unpaused");
+    assert!(!first.is_cancelled());
+
+    assert!(!gate.set_paused(false));
+    assert!(gate.set_paused(true));
+    assert!(gate.is_paused());
+    assert!(first.is_cancelled());
+    assert!(gate.active_token().is_none());
+    assert!(gate.current_token().is_cancelled());
+
+    assert!(gate.set_paused(false));
+    let second = gate.active_token().expect("fresh token after resume");
+    assert!(!second.is_cancelled());
+    shutdown.cancel();
+    assert!(second.is_cancelled());
+}

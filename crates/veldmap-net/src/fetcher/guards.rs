@@ -117,7 +117,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use tokio::sync::Notify;
-    use veldmap_core::sync::CancelToken;
+    use veldmap_core::sync::{CancelToken, PauseGate};
 
     use crate::basemap::LiveBasemapSpec;
     use crate::limiter::HostLimiters;
@@ -127,11 +127,9 @@ mod tests {
     #[test]
     fn stale_inflight_guard_never_removes_newer_generation() {
         let shutdown = CancelToken::new();
-        let http_pause_token = shutdown.child_token();
         let shared = Arc::new(PipelineShared {
             network_gate: Arc::new(crate::context::NetworkGate::new(shutdown.clone())),
-            streaming_paused: AtomicBool::new(false),
-            http_pause_token: Mutex::new(http_pause_token),
+            http_pause: PauseGate::new(shutdown.clone()),
             shutdown,
             shutdown_signaled: AtomicBool::new(false),
             state: Mutex::new(PipelineState::default()),

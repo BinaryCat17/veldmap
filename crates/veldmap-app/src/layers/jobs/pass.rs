@@ -16,6 +16,7 @@ use crate::gpu_tiles::tile_stream_bytes;
 
 use super::super::disk_cache::{TileWriteBatch, load_cached_tile};
 use super::super::runtime::OverlayRuntime;
+use super::AutoStreamScope;
 
 pub(super) struct PassJobSpec {
     pub(super) admitted: AdmittedPass,
@@ -235,30 +236,19 @@ fn run_pass_job(spec: PassJobSpec, guard: PassFlightGuard) {
         CacheDrainOutcome::NeedsPass(hits) => hits,
     };
 
-    let mut _pause_guard = None;
-    let mut pause_tok = None;
-    let linked_cancel;
-    let active_cancel = if spec.source.is_remote() {
-        let tok = spec.runtime.auto_stream_cancel_token();
-        if spec.runtime.is_auto_streaming_halted() || tok.is_cancelled() {
-            guard.finish_offline();
-            return;
-        }
-        linked_cancel = spec.admitted.cancel.child_token();
-        let cancel_on_pause = linked_cancel.clone();
-        _pause_guard = Some(tok.on_cancel_guarded(move || cancel_on_pause.cancel()));
-        pause_tok = Some(tok);
-        &linked_cancel
-    } else {
-        &spec.admitted.cancel
+    let Some(scope) = AutoStreamScope::enter(
+        &spec.runtime,
+        &spec.admitted.cancel,
+        spec.source.is_remote(),
+    ) else {
+        guard.finish_offline();
+        return;
     };
 
-    match run_source_pass(&spec, &already_hit, active_cancel) {
+    match run_source_pass(&spec, &already_hit, scope.cancel_token()) {
         Ok(()) => guard.finish(true),
         Err(err) if err.is_cancelled() => {
-            if !spec.admitted.cancel.is_cancelled()
-                && pause_tok.as_ref().is_some_and(CancelToken::is_cancelled)
-            {
+            if scope.cancelled_by_pause() {
                 guard.finish_offline();
             } else {
                 guard.abort();

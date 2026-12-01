@@ -5,7 +5,8 @@ use veldmap_storage::StoragePaths;
 use veldmap_storage::test_support::TestTempDir;
 
 use super::*;
-use crate::storage::session::{AppSession, SavedSwipeMode, SavedSwipeState};
+use crate::storage::project::ProjectFile;
+use crate::storage::session::{SavedSwipeMode, SavedSwipeState};
 use crate::storage::settings::AppSettings;
 
 #[test]
@@ -212,7 +213,7 @@ fn saved_site_v1_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
 
     // Export Site to `.veldmap.json` via ProjectFile: relativizes local raster
     // path, preserves empty path on builtin AOI, and never nests `saved_sites`.
-    let project = restored_site.to_project_file();
+    let project = ProjectFile::from_workspace(restored_site.workspace.clone());
     project.save_to(&proj_path).expect("save exported site");
     let raw_json = std::fs::read_to_string(&proj_path).expect("read exported project");
     assert!(
@@ -224,7 +225,7 @@ fn saved_site_v1_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
         "expected relativized raster path in exported Site"
     );
 
-    let reimported_proj = ProjectFile::load_from(&proj_path).expect("reload exported site");
+    let mut reimported_proj = ProjectFile::load_from(&proj_path).expect("reload exported site");
     assert_eq!(reimported_proj.open_vectors.len(), 1);
     assert!(
         reimported_proj.open_vectors[0].path.as_os_str().is_empty(),
@@ -234,7 +235,12 @@ fn saved_site_v1_roundtrip_intra_layer_swipe_and_project_export_non_nesting() {
         reimported_proj.open_vectors[0].builtin_aoi_id.as_deref(),
         Some(BUILTIN_AOI_AGRONOMY)
     );
-    let reimported_site = SavedSite::from_project_file("Imported Farm", reimported_proj);
+    reimported_proj.normalize();
+    let reimported_site = SavedSite::new(
+        slugify_site_id("Imported Farm"),
+        "Imported Farm",
+        reimported_proj.workspace,
+    );
     assert_eq!(reimported_site.id, "imported_farm");
     assert_eq!(
         reimported_site.workspace.swipe,
@@ -306,48 +312,4 @@ fn sites_file_enforces_v1_version_validation_forward_compat_and_max_cap() {
     }
     capped.normalize();
     assert_eq!(capped.sites.len(), MAX_SAVED_SITES);
-}
-
-#[test]
-fn corrupting_session_json_keeps_sites_json_intact_and_session_never_contains_saved_sites() {
-    let tmp = TestTempDir::new("veldmap-session-sites-isolation");
-    let paths = StoragePaths::with_root(tmp.path());
-
-    // Save a durable user site in sites.json.
-    let mut sites_file = SavedSitesFile::default();
-    assert!(sites_file.upsert_site(SavedSite::new(
-        "alpine_plot",
-        "Alpine Plot",
-        WorkspaceSnapshot::default(),
-    )));
-    sites_file.save(&paths).expect("save sites.json");
-
-    // Save session.json and verify it never serializes `saved_sites`.
-    let mut session = AppSession::default();
-    session.record_recent_file(std::path::Path::new("/tmp/scene.tif"));
-    session.save(&paths).expect("save session.json");
-    let raw_session = std::fs::read_to_string(paths.session_path()).expect("read session.json");
-    assert!(
-        !raw_session.contains("saved_sites"),
-        "session.json must never contain saved_sites: {raw_session}"
-    );
-
-    // Corrupt session.json on disk.
-    std::fs::write(paths.session_path(), b"{corrupt session json").expect("corrupt session");
-    let recovered_session = AppSession::load_or_default(&paths);
-    assert!(recovered_session.recent_files.is_empty());
-    assert!(
-        paths.session_path().with_extension("json.corrupt").exists(),
-        "corrupt session.json must trigger session.json.corrupt backup"
-    );
-
-    // sites.json remains completely untouched and loads all user-authored Sites.
-    assert!(
-        !paths.sites_path().with_extension("json.corrupt").exists(),
-        "sites.json must NOT be marked corrupt when session.json fails"
-    );
-    let intact_sites = SavedSitesFile::load_or_default(&paths);
-    assert_eq!(intact_sites.sites.len(), 1);
-    assert_eq!(intact_sites.sites[0].id, "alpine_plot");
-    assert_eq!(intact_sites.sites[0].name, "Alpine Plot");
 }

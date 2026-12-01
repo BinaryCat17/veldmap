@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
-use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
+use veldmap_core::sync::{CancelToken, PauseGate, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, TileKey};
 
 use crate::basemap::LiveBasemapSpec;
@@ -54,26 +54,11 @@ const DEFAULT_TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 struct PipelineShared {
     shutdown: CancelToken,
     network_gate: Arc<NetworkGate>,
-    streaming_paused: AtomicBool,
-    http_pause_token: Mutex<CancelToken>,
+    http_pause: PauseGate,
     shutdown_signaled: AtomicBool,
     state: Mutex<PipelineState>,
     host_limiters: Arc<HostLimiters>,
     notify: Notify,
-}
-
-impl PipelineShared {
-    /// Atomically snapshot the active HTTP-only pause [`CancelToken`] iff
-    /// background tile streaming is not currently paused, preventing TOCTOU
-    /// races between checking `streaming_paused` and registering a pause guard.
-    fn snapshot_http_pause_token(&self) -> Option<CancelToken> {
-        let token_guard = lock_unpoisoned(&self.http_pause_token);
-        if self.streaming_paused.load(Ordering::Acquire) {
-            None
-        } else {
-            Some(token_guard.clone())
-        }
-    }
 }
 
 /// Shared immutable context passed across the dispatcher and per-tile tasks.
@@ -128,13 +113,11 @@ impl LiveTilePipeline {
         wakeup: Wakeup,
     ) -> Self {
         let shutdown = net.shutdown_token().child_token();
-        let http_pause_token = shutdown.child_token();
 
         let shared = Arc::new(PipelineShared {
+            http_pause: PauseGate::new(shutdown.clone()),
             shutdown,
             network_gate: net.network_gate(),
-            streaming_paused: AtomicBool::new(false),
-            http_pause_token: Mutex::new(http_pause_token),
             shutdown_signaled: AtomicBool::new(false),
             state: Mutex::new(PipelineState::new(disk_cache.is_some())),
             host_limiters: net.host_limiters(),
@@ -249,23 +232,9 @@ impl LiveTilePipeline {
     /// warm SQLite disk-cache hits to keep serving uninterrupted. Resuming
     /// installs a fresh HTTP pause token and wakes the dispatcher immediately.
     pub fn set_streaming_paused(&self, paused: bool) {
-        let to_cancel = {
-            let mut token_guard = lock_unpoisoned(&self.shared.http_pause_token);
-            let prev = self.shared.streaming_paused.swap(paused, Ordering::AcqRel);
-            if prev == paused {
-                return;
-            }
-            if paused {
-                Some(token_guard.clone())
-            } else {
-                *token_guard = self.shared.shutdown.child_token();
-                None
-            }
-        };
-        if let Some(tok) = to_cancel {
-            tok.cancel();
+        if self.shared.http_pause.set_paused(paused) {
+            self.shared.notify.notify_one();
         }
-        self.shared.notify.notify_one();
     }
 
     /// Snapshot observable status counters aggregated across all active sources.

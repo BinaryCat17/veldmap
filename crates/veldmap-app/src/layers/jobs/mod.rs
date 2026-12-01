@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use veldmap_core::io::IoError;
-use veldmap_core::sync::CancelToken;
+use veldmap_core::sync::{CancelGuard, CancelToken};
 use veldmap_core::tile::TileKey;
 use veldmap_raster::{AdmittedTile, DEFAULT_COALESCE_GAP_BYTES, PrefetchPlan, ServeMode};
 
@@ -34,6 +34,60 @@ pub(super) struct ScheduledAssetWork<'a> {
     /// `true` for background adjacent-epoch prefetch (`active_idx ± 1`), which
     /// schedules strictly after primary rendered assets.
     pub(super) is_prefetch: bool,
+}
+
+/// Scoped cancellation link binding a job's caller [`CancelToken`] to the
+/// runtime's background auto-stream pause gate when `gate_auto_stream` is
+/// `true`. Dropping it automatically unregisters the pause callback.
+struct AutoStreamScope<'a> {
+    caller_cancel: &'a CancelToken,
+    linked: Option<(CancelToken, CancelToken, CancelGuard)>,
+}
+
+impl<'a> AutoStreamScope<'a> {
+    /// Enter a job execution scope. When `gate_auto_stream` is `true`, returns
+    /// `None` immediately if background auto-streaming is currently halted
+    /// (Offline Mode or Pause / Metered); otherwise links `caller_cancel` to
+    /// the active auto-stream pause token.
+    fn enter(
+        rt: &OverlayRuntime,
+        caller_cancel: &'a CancelToken,
+        gate_auto_stream: bool,
+    ) -> Option<Self> {
+        if !gate_auto_stream {
+            return Some(Self {
+                caller_cancel,
+                linked: None,
+            });
+        }
+        if rt.is_offline() {
+            return None;
+        }
+        let pause_tok = rt.active_auto_stream_token()?;
+        let linked_cancel = caller_cancel.child_token();
+        let cancel_on_pause = linked_cancel.clone();
+        let guard = pause_tok.on_cancel_guarded(move || cancel_on_pause.cancel());
+        Some(Self {
+            caller_cancel,
+            linked: Some((linked_cancel, pause_tok, guard)),
+        })
+    }
+
+    fn cancel_token(&self) -> &CancelToken {
+        self.linked
+            .as_ref()
+            .map_or(self.caller_cancel, |(linked, _, _)| linked)
+    }
+
+    /// Return `true` when cancellation was caused by engaging Pause / Metered
+    /// rather than caller cancellation.
+    fn cancelled_by_pause(&self) -> bool {
+        !self.caller_cancel.is_cancelled()
+            && self
+                .linked
+                .as_ref()
+                .is_some_and(|(_, pause_tok, _)| pause_tok.is_cancelled())
+    }
 }
 
 /// Coalesce `plan` and asynchronously prefetch/pin all needed remote blocks or

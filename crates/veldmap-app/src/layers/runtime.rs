@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
-use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
+use veldmap_core::sync::{CancelToken, PauseGate, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey, TileKey};
 use veldmap_net::{CatalogProvider, NetContext};
 use veldmap_raster::{
@@ -84,8 +84,7 @@ pub(super) struct OverlayRuntime {
     pub(super) done_tx: UploadSender,
     pub(super) wakeup: Wakeup,
     pub(super) shutdown: CancelToken,
-    auto_stream_paused: AtomicBool,
-    auto_stream_cancel: Mutex<CancelToken>,
+    auto_stream_pause: PauseGate,
     reschedule_needed: AtomicBool,
     submit_backoff_until: Mutex<Option<Instant>>,
     remote_prefetch_in_flight: AtomicUsize,
@@ -106,7 +105,7 @@ impl OverlayRuntime {
             wakeup,
             shutdown,
         } = deps;
-        let auto_stream_cancel = shutdown.child_token();
+        let auto_stream_pause = PauseGate::new(shutdown.clone());
         Self {
             budget,
             chunk_cache: Arc::new(SharedChunkCache::new(budget.decoded_chunk_cache_bytes)),
@@ -126,8 +125,7 @@ impl OverlayRuntime {
             done_tx,
             wakeup,
             shutdown,
-            auto_stream_paused: AtomicBool::new(false),
-            auto_stream_cancel: Mutex::new(auto_stream_cancel),
+            auto_stream_pause,
             reschedule_needed: AtomicBool::new(false),
             submit_backoff_until: Mutex::new(None),
             remote_prefetch_in_flight: AtomicUsize::new(0),
@@ -168,7 +166,7 @@ impl OverlayRuntime {
     /// Return `true` when ephemeral `Pause / Metered` background auto-streaming
     /// is engaged.
     pub(super) fn is_auto_stream_paused(&self) -> bool {
-        self.auto_stream_paused.load(Ordering::Acquire)
+        self.auto_stream_pause.is_paused()
     }
 
     /// Return `true` when background remote auto-streaming (camera-driven tile
@@ -184,30 +182,19 @@ impl OverlayRuntime {
     /// swapping in a fresh child of `shutdown` when resuming. Returns `true` if
     /// the paused state changed.
     pub(super) fn set_auto_stream_paused(&self, paused: bool) -> bool {
-        let to_cancel = {
-            let mut tok_guard = lock_unpoisoned(&self.auto_stream_cancel);
-            let prev = self.auto_stream_paused.swap(paused, Ordering::AcqRel);
-            if prev == paused {
-                return false;
-            }
-            if paused {
-                Some(tok_guard.clone())
-            } else {
-                *tok_guard = self.shutdown.child_token();
-                None
-            }
-        };
-        if let Some(tok) = to_cancel {
-            tok.cancel();
-        }
-        true
+        self.auto_stream_pause.set_paused(paused)
     }
 
-    /// Snapshot the active background auto-streaming [`CancelToken`]. When
-    /// `auto_stream_paused` is already engaged, the returned token is already
-    /// cancelled so remote background tasks abort without TOCTOU races.
+    /// Atomically snapshot the active background auto-streaming [`CancelToken`]
+    /// iff not currently paused.
+    pub(super) fn active_auto_stream_token(&self) -> Option<CancelToken> {
+        self.auto_stream_pause.active_token()
+    }
+
+    /// Snapshot the current background auto-streaming [`CancelToken`]
+    /// unconditionally (already cancelled while paused).
     pub(super) fn auto_stream_cancel_token(&self) -> CancelToken {
-        lock_unpoisoned(&self.auto_stream_cancel).clone()
+        self.auto_stream_pause.current_token()
     }
 
     /// Return the current online [`NetContext`], or a descriptive user-facing

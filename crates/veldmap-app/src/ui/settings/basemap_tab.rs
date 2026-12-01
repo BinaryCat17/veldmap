@@ -44,7 +44,7 @@ fn show_custom_xyz_section(
 ) -> (bool, bool) {
     ui.heading("Custom XYZ / TMS Profiles (BYOK)");
     if state.draft.active_basemap == BasemapSelection::CustomXyz
-        && settings.active_basemap != BasemapSelection::CustomXyz
+        && (state.basemap_selected || settings.active_basemap != BasemapSelection::CustomXyz)
     {
         ui.label(
             egui::RichText::new(

@@ -150,6 +150,48 @@ fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow(
     }
 }
 
+fn click_go_with_empty_local_match(
+    mut harness: HeadlessUiHarness,
+    online_enabled: bool,
+    offline_mode: bool,
+) -> (HeadlessUiHarness, ToolbarState, Vec<ToolbarAction>) {
+    let empty: [OmnibarSuggestion; 0] = [];
+    let status = OnlineGeocodeStatus::Idle;
+    let mut state = ToolbarState::default();
+    state.omnibar.query = "Reykjavik".to_owned();
+    state.omnibar.popup_open = true;
+
+    let settled = harness.run_two_frames(|ui| {
+        render_toolbar_with_omnibar(
+            ui,
+            &mut state,
+            &empty,
+            online_enabled,
+            offline_mode,
+            &status,
+            None,
+        )
+    });
+    assert!(
+        output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
+        "empty local match must disclose 42-entry offline gazetteer scope"
+    );
+    let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
+    let (press, release) = harness.click_at(go_rect.center(), |ui| {
+        render_toolbar_with_omnibar(
+            ui,
+            &mut state,
+            &empty,
+            online_enabled,
+            offline_mode,
+            &status,
+            None,
+        )
+    });
+    let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
+    (harness, state, emitted)
+}
+
 #[test]
 fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths() {
     let empty: [OmnibarSuggestion; 0] = [];
@@ -157,103 +199,51 @@ fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths()
 
     // 1. Online disabled: clicking "Go" with no local match NEVER emits SubmitOnlineSearch,
     //    and offers "Enable Online Geocoder…".
-    {
-        let mut harness = HeadlessUiHarness::desktop();
-        let mut state = ToolbarState::default();
-        state.omnibar.query = "Reykjavik".to_owned();
-        state.omnibar.popup_open = true;
-
-        let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
-        });
-        assert!(
-            output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
-            "empty local match must disclose 42-entry offline gazetteer scope"
-        );
-        let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
-        let (press, release) = harness.click_at(go_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
-        });
-        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
-        assert!(
-            !emitted.iter().any(|a| matches!(
-                a,
-                ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
-            )),
-            "disabled geocoder must never emit SubmitOnlineSearch"
-        );
-
-        let enable_action = harness.click_text("Enable Online Geocoder…", |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
-                .into_iter()
-                .find(|a| {
-                    matches!(
-                        a,
-                        ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings)
-                    )
-                })
-        });
-        assert!(matches!(
-            enable_action,
-            Some(ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings))
-        ));
-    }
+    let (mut harness, mut state, emitted) =
+        click_go_with_empty_local_match(HeadlessUiHarness::desktop(), false, false);
+    assert!(
+        !emitted.iter().any(|a| matches!(
+            a,
+            ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
+        )),
+        "disabled geocoder must never emit SubmitOnlineSearch"
+    );
+    let enable_action = harness.click_text("Enable Online Geocoder…", |ui| {
+        render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
+            .into_iter()
+            .find(|a| {
+                matches!(
+                    a,
+                    ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings)
+                )
+            })
+    });
+    assert!(matches!(
+        enable_action,
+        Some(ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings))
+    ));
 
     // 2. Online enabled + Offline Mode: hard-blocked, never emits SubmitOnlineSearch.
-    {
-        let mut harness = HeadlessUiHarness::desktop();
-        let mut state = ToolbarState::default();
-        state.omnibar.query = "Reykjavik".to_owned();
-        state.omnibar.popup_open = true;
-
-        let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status, None)
-        });
-        assert!(
-            output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
-            "offline empty local match must disclose 42-entry offline gazetteer scope"
-        );
-        let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
-        let (press, release) = harness.click_at(go_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status, None)
-        });
-        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
-        assert!(
-            !emitted.iter().any(|a| matches!(
-                a,
-                ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
-            )),
-            "Offline Mode must never emit SubmitOnlineSearch"
-        );
-    }
+    let (_, _, offline_emitted) =
+        click_go_with_empty_local_match(HeadlessUiHarness::desktop(), true, true);
+    assert!(
+        !offline_emitted.iter().any(|a| matches!(
+            a,
+            ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
+        )),
+        "Offline Mode must never emit SubmitOnlineSearch"
+    );
 
     // 3. Online enabled + Online: clicking "Go" with no local match emits SubmitOnlineSearch.
-    {
-        let mut harness = HeadlessUiHarness::narrow();
-        let mut state = ToolbarState::default();
-        state.omnibar.query = "Reykjavik".to_owned();
-        state.omnibar.popup_open = true;
-
-        let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status, None)
-        });
-        assert!(
-            output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
-            "online-enabled idle empty match must disclose 42-entry offline gazetteer scope"
-        );
-        let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
-        let (press, release) = harness.click_at(go_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status, None)
-        });
-        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
-        assert!(
-            emitted.iter().any(|a| matches!(
-                a,
-                ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(q)) if q == "Reykjavik"
-            )),
-            "expected SubmitOnlineSearch for Reykjavik, got {emitted:?}"
-        );
-    }
+    let (_, _, online_emitted) =
+        click_go_with_empty_local_match(HeadlessUiHarness::narrow(), true, false);
+    assert!(
+        online_emitted.iter().any(|a| matches!(
+            a,
+            ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(q)) if q == "Reykjavik"
+        )),
+        "expected SubmitOnlineSearch for Reykjavik, got {online_emitted:?}"
+    );
 }
 
 #[test]

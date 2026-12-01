@@ -3,12 +3,12 @@
 //! cooldown limiters, the bounded 64 KiB HTTP Range LRU block pool, and the
 //! upfront pinned-prefetch memory permit tracker.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use veldmap_core::budget::MemoryBudget;
-use veldmap_core::sync::{CancelGuard, CancelToken, lock_unpoisoned};
+use veldmap_core::sync::{CancelGuard, CancelToken, PauseGate, lock_unpoisoned};
 
 use crate::NetError;
 use crate::catalog::{CatalogCell, CatalogProvider, CatalogTickPage, YearMonth};
@@ -28,56 +28,32 @@ use crate::stac::{StacError, StacItem};
 /// jobs while leaving disk-cache and RAM-cache reads unaffected. Flipping back
 /// to `false` installs a fresh child of `shutdown`.
 pub(crate) struct NetworkGate {
-    offline: AtomicBool,
     shutdown: CancelToken,
-    online_token: Mutex<CancelToken>,
+    gate: PauseGate,
 }
 
 impl NetworkGate {
     pub(crate) fn new(shutdown: CancelToken) -> Self {
-        let online_token = shutdown.child_token();
         Self {
-            offline: AtomicBool::new(false),
+            gate: PauseGate::new(shutdown.clone()),
             shutdown,
-            online_token: Mutex::new(online_token),
         }
     }
 
     pub(crate) fn is_offline(&self) -> bool {
-        self.offline.load(Ordering::Acquire)
+        self.gate.is_paused()
     }
 
     /// Update the runtime offline gate, returning `true` if the state changed.
     pub(crate) fn set_offline(&self, offline: bool) -> bool {
-        let to_cancel = {
-            let mut token_guard = lock_unpoisoned(&self.online_token);
-            let prev = self.offline.swap(offline, Ordering::AcqRel);
-            if prev == offline {
-                return false;
-            }
-            if offline {
-                Some(token_guard.clone())
-            } else {
-                *token_guard = self.shutdown.child_token();
-                None
-            }
-        };
-        if let Some(tok) = to_cancel {
-            tok.cancel();
-        }
-        true
+        self.gate.set_paused(offline)
     }
 
     /// Atomically snapshot the active online [`CancelToken`] iff currently
     /// online, eliminating TOCTOU races between checking `is_offline()` and
     /// cloning `online_token`.
     pub(crate) fn snapshot_online_token(&self) -> Option<CancelToken> {
-        let token_guard = lock_unpoisoned(&self.online_token);
-        if self.offline.load(Ordering::Acquire) {
-            None
-        } else {
-            Some(token_guard.clone())
-        }
+        self.gate.active_token()
     }
 
     /// Return whether an aborted operation tied to `online_token` was caused

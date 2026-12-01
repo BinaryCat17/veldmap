@@ -1,5 +1,6 @@
 //! Pure-`std` worker coordination primitives (`CancelToken`, `CancelGuard`,
-//! `CancelledFuture`, `Wakeup`, [`lock_unpoisoned`], and [`wait_unpoisoned`]).
+//! `CancelledFuture`, `PauseGate`, `Wakeup`, [`lock_unpoisoned`], and
+//! [`wait_unpoisoned`]).
 //!
 //! Keeps `veldmap-core` permanently free of async runtime (`tokio`) or HTTP
 //! (`reqwest`) dependencies while allowing synchronous decoders, local storage
@@ -257,6 +258,78 @@ impl Drop for CancelledFuture {
                 table.wakers.swap_remove(pos);
             }
         }
+    }
+}
+
+/// Reusable, race-free pause gate pairing an atomic paused flag with a
+/// replaceable [`CancelToken`] parented to a `shutdown` token.
+///
+/// Pausing immediately cancels the active token outside the internal lock so
+/// all linked work aborts; resuming installs a fresh child of `shutdown`.
+pub struct PauseGate {
+    paused: AtomicBool,
+    shutdown: CancelToken,
+    active_token: Mutex<CancelToken>,
+}
+
+impl PauseGate {
+    /// Create an initially unpaused gate parented to `shutdown`.
+    pub fn new(shutdown: CancelToken) -> Self {
+        let active_token = shutdown.child_token();
+        Self {
+            paused: AtomicBool::new(false),
+            shutdown,
+            active_token: Mutex::new(active_token),
+        }
+    }
+
+    /// Return `true` while the gate is paused (lock-free fast path).
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Update the paused state, returning `true` if the state changed.
+    ///
+    /// Transitioning to `paused == true` cancels the active token immediately
+    /// outside the mutex; transitioning to `false` installs a fresh child of
+    /// `shutdown`.
+    pub fn set_paused(&self, paused: bool) -> bool {
+        let to_cancel = {
+            let mut tok_guard = lock_unpoisoned(&self.active_token);
+            let prev = self.paused.swap(paused, Ordering::AcqRel);
+            if prev == paused {
+                return false;
+            }
+            if paused {
+                Some(tok_guard.clone())
+            } else {
+                *tok_guard = self.shutdown.child_token();
+                None
+            }
+        };
+        if let Some(tok) = to_cancel {
+            tok.cancel();
+        }
+        true
+    }
+
+    /// Atomically snapshot the active [`CancelToken`] iff currently unpaused,
+    /// eliminating TOCTOU races between checking [`Self::is_paused`] and
+    /// registering a cancellation callback.
+    pub fn active_token(&self) -> Option<CancelToken> {
+        let tok_guard = lock_unpoisoned(&self.active_token);
+        if self.paused.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(tok_guard.clone())
+        }
+    }
+
+    /// Snapshot the current [`CancelToken`] unconditionally (already cancelled
+    /// while paused).
+    pub fn current_token(&self) -> CancelToken {
+        lock_unpoisoned(&self.active_token).clone()
     }
 }
 

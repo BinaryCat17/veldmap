@@ -83,11 +83,16 @@ pub(crate) enum SettingsTab {
 #[derive(Clone, Debug)]
 pub(crate) enum SettingsAction {
     /// Commit edited basemap, cache/GPU, and STAC settings from the Settings window.
-    ApplyDraft(Box<AppSettingsDraft>),
-    /// Save the current draft and explicitly switch the active Pass-1 basemap
-    /// to Custom XYZ (clearing any ephemeral workspace basemap override).
-    UseCustomXyz(Box<AppSettingsDraft>),
-    /// Save the current draft and add the active BYOK XYZ profile as a Pass-2
+    ///
+    /// When `apply_basemap_selection` is `true`, persists `draft.active_basemap`
+    /// and clears any ephemeral workspace basemap override; when `false`,
+    /// preserves the active basemap and workspace override while saving other fields.
+    ApplyDraft {
+        draft: Box<AppSettingsDraft>,
+        apply_basemap_selection: bool,
+    },
+    /// Save the current draft (preserving the active Pass-1 basemap and any
+    /// workspace override) and add the active BYOK XYZ profile as a Pass-2
     /// transparent XYZ tile overlay.
     AddActiveXyzAsOverlay(Box<AppSettingsDraft>),
     /// Request an asynchronous SQLite disk cache clear off the UI thread.
@@ -100,6 +105,11 @@ pub(crate) struct SettingsWindowState {
     open: bool,
     active_tab: SettingsTab,
     draft: AppSettingsDraft,
+    /// `true` when the user explicitly chose a Pass-1 basemap for this draft
+    /// (e.g. via `Configure Custom XYZ...`) so clicking `Apply & Save` clears
+    /// any active workspace basemap override even if the selection matches
+    /// persisted `settings.active_basemap`.
+    basemap_selected: bool,
 }
 
 impl SettingsWindowState {
@@ -108,6 +118,7 @@ impl SettingsWindowState {
             open: false,
             active_tab: SettingsTab::Basemap,
             draft: AppSettingsDraft::from_settings(initial),
+            basemap_selected: false,
         }
     }
 
@@ -136,13 +147,23 @@ impl SettingsWindowState {
         self.open = false;
     }
 
-    /// Update only the draft's `active_basemap` selection (preserving unsaved
-    /// edits in an open Settings window).
+    /// Mirror an already-applied `active_basemap` into the draft (preserving
+    /// unsaved edits in an open Settings window without staging a new basemap
+    /// override-clear).
     pub(crate) fn set_draft_active_basemap(&mut self, selection: BasemapSelection) {
         self.draft.active_basemap = selection;
+        self.basemap_selected = false;
         if selection == BasemapSelection::CustomXyz && self.draft.xyz.profiles.is_empty() {
             self.draft.xyz.add_profile();
         }
+    }
+
+    /// Stage an explicit user basemap choice in the Settings draft (e.g.
+    /// `Configure Custom XYZ...`) so clicking `Apply & Save` commits it and
+    /// clears any ephemeral workspace basemap override.
+    pub(crate) fn stage_basemap_selection(&mut self, selection: BasemapSelection) {
+        self.set_draft_active_basemap(selection);
+        self.basemap_selected = true;
     }
 
     /// Update only the draft's `offline_mode` toggle (preserving unsaved edits
@@ -165,6 +186,7 @@ impl SettingsWindowState {
     /// Synchronize the Settings draft from persisted [`AppSettings`].
     pub(crate) fn sync_from_settings(&mut self, settings: &AppSettings) {
         self.draft = AppSettingsDraft::from_settings(settings);
+        self.basemap_selected = false;
     }
 
     /// Validate all configured BYOK XYZ profiles and (when `CustomXyz` is
@@ -269,7 +291,10 @@ pub(crate) fn show_settings_window(
                     .add_enabled(can_apply, egui::Button::new("Apply & Save"))
                     .clicked()
                 {
-                    actions.push(SettingsAction::ApplyDraft(Box::new(state.draft.clone())));
+                    actions.push(SettingsAction::ApplyDraft {
+                        draft: Box::new(state.draft.clone()),
+                        apply_basemap_selection: state.basemap_selected,
+                    });
                 }
                 if state.active_tab == SettingsTab::Basemap
                     && ui
@@ -281,7 +306,10 @@ pub(crate) fn show_settings_window(
                 {
                     let mut next = state.draft.clone();
                     next.active_basemap = BasemapSelection::CustomXyz;
-                    actions.push(SettingsAction::UseCustomXyz(Box::new(next)));
+                    actions.push(SettingsAction::ApplyDraft {
+                        draft: Box::new(next),
+                        apply_basemap_selection: true,
+                    });
                 }
                 if state.active_tab == SettingsTab::Basemap
                     && state.draft.xyz.active_profile().is_some()
@@ -336,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn use_custom_xyz_button_emits_explicit_use_custom_xyz_action() {
+    fn use_custom_xyz_button_emits_apply_draft_with_basemap_selection() {
         use crate::ui::test_harness::HeadlessUiHarness;
 
         let mut settings = AppSettings::default();
@@ -352,15 +380,17 @@ mod tests {
         let emitted = harness.click_text("Use Custom XYZ", |ui| {
             show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
                 .into_iter()
-                .find(|a| matches!(a, SettingsAction::UseCustomXyz(_)))
+                .find(|a| matches!(a, SettingsAction::ApplyDraft { .. }))
         });
         assert!(
             matches!(
                 emitted,
-                Some(SettingsAction::UseCustomXyz(draft))
-                    if draft.active_basemap == BasemapSelection::CustomXyz
+                Some(SettingsAction::ApplyDraft {
+                    draft,
+                    apply_basemap_selection: true,
+                }) if draft.active_basemap == BasemapSelection::CustomXyz
             ),
-            "clicking 'Use Custom XYZ' must emit SettingsAction::UseCustomXyz"
+            "clicking 'Use Custom XYZ' must emit ApplyDraft with apply_basemap_selection=true"
         );
     }
 }

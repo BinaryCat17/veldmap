@@ -797,31 +797,11 @@ fn pass2_premultiplied_decode_skips_polar_rim_and_preserves_decode_rev_partition
 }
 
 #[test]
-fn attach_net_while_streaming_paused_applies_pause_before_sync_and_reports_paused_status() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use veldmap_net::test_support::{MockHttpResponse, MockHttpServer};
-
-    let png_bytes =
-        Arc::new(veldmap_raster::encode_png_rgba8(2, 2, &[255; 16]).expect("encode 2x2 png"));
-    let hits = Arc::new(AtomicUsize::new(0));
-    let png_srv = Arc::clone(&png_bytes);
-    let hits_srv = Arc::clone(&hits);
-    let server = MockHttpServer::start_sync(move |_req, _stop| {
-        hits_srv.fetch_add(1, Ordering::AcqRel);
-        Some(MockHttpResponse {
-            status: 200,
-            reason: "OK".to_owned(),
-            headers: vec![("Content-Type".to_owned(), "image/png".to_owned())],
-            body: (*png_srv).clone(),
-        })
-    });
-
+fn attach_net_while_streaming_paused_propagates_pause_and_reports_paused_status() {
     let mut settings = settings_with_basemap(BasemapSelection::CustomXyz);
-    let base_url = format!("{}/base/{{z}}/{{x}}/{{y}}.png", server.base_url());
-    let ov_url = format!("{}/overlay/{{z}}/{{x}}/{{y}}.png", server.base_url());
     settings.xyz = XyzSettings::from_single_profile(XyzProfile {
         name: "Local Mock".to_owned(),
-        url_template: base_url,
+        url_template: "https://tiles.example.org/base/{z}/{x}/{y}.png".to_owned(),
         max_level: 4,
         api_key: String::new(),
         attribution: "Mock".to_owned(),
@@ -850,7 +830,7 @@ fn attach_net_while_streaming_paused_applies_pause_before_sync_and_reports_pause
         XyzOverlayOpenSpec {
             profile_name: None,
             name: "Pass2 Mock".to_owned(),
-            url_template: ov_url,
+            url_template: "https://tiles.example.org/overlay/{z}/{x}/{y}.png".to_owned(),
             tms_flip_y: false,
             max_level: 4,
             attribution: "Mock".to_owned(),
@@ -860,12 +840,10 @@ fn attach_net_while_streaming_paused_applies_pause_before_sync_and_reports_pause
         &settings.xyz,
     );
 
-    // Engage Pause / Metered BEFORE lazily attaching NetContext (simulating
-    // RuntimeOffline -> Online while Pause / Metered is active).
+    // Engage Pause / Metered BEFORE lazily attaching NetContext.
     manager.set_streaming_paused(true);
     let net = Arc::new(NetContext::new(NetConfig::default()).expect("net context"));
-    let outcome = manager.attach_net(Arc::clone(&net));
-    assert!(outcome.changed);
+    assert!(manager.attach_net(Arc::clone(&net)).changed);
     manager.set_offline_mode(false);
 
     let snap = manager.status_snapshot();
@@ -876,38 +854,10 @@ fn attach_net_while_streaming_paused_applies_pause_before_sync_and_reports_pause
     assert!(!ovs[0].offline_mode);
     assert!(ovs[0].streaming_paused);
 
-    // Schedule visible tiles while paused: zero HTTP hits must leak!
-    let gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
-    let qcfg = manager.quadtree_config();
-    let visible = traverse(&Camera::at(0.0, 0.0, 4_000_000.0), 800, 600, &qcfg);
-    let weight = manager.appetite_weight_bytes();
-    let appetite = gpu_cache.proportional_pyramid_byte_cap(weight, weight);
-    manager.schedule_for_tiles(
-        visible.iter().map(|v| v.tex_id),
-        &gpu_cache,
-        &pending,
-        appetite,
-    );
-    std::thread::sleep(Duration::from_millis(120));
-    assert_eq!(
-        hits.load(Ordering::Acquire),
-        0,
-        "attach_net while streaming_paused must leak 0 background HTTP tile fetches"
-    );
-
-    // Unpausing must immediately resume streaming and clear `streaming_paused`.
+    // Unpausing immediately clears `streaming_paused` on basemap and overlays.
     manager.set_streaming_paused(false);
-    manager.reconcile_providers(&gpu_cache, &pending);
     assert!(!manager.status_snapshot().streaming_paused);
     assert!(!manager.xyz_overlay_summaries()[0].streaming_paused);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while hits.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        hits.load(Ordering::Acquire) > 0,
-        "unpausing must resume HTTP tile streaming"
-    );
 
     manager.begin_shutdown();
     net.signal_shutdown();

@@ -21,13 +21,13 @@ impl VeldmapApp {
     fn apply_settings_draft(
         &mut self,
         draft: &crate::storage::settings::AppSettingsDraft,
-        force_clear_override: bool,
+        apply_basemap_selection: bool,
     ) -> bool {
-        let mut needs_repaint = super::super::apply_settings_draft_with_override(
+        let mut needs_repaint = super::super::apply_settings_draft(
             &mut self.storage,
             &mut self.workspace_basemap_override,
             draft,
-            force_clear_override,
+            apply_basemap_selection,
         );
         needs_repaint |= self.sync_scene_settings();
         self.panels
@@ -39,22 +39,15 @@ impl VeldmapApp {
     pub(in crate::app) fn apply_settings_action(&mut self, action: SettingsAction) -> bool {
         let mut needs_repaint = false;
         match action {
-            SettingsAction::ApplyDraft(draft) => {
-                needs_repaint |= self.apply_settings_draft(&draft, false);
-            }
-            SettingsAction::UseCustomXyz(mut draft) => {
-                draft.active_basemap = BasemapSelection::CustomXyz;
-                needs_repaint |= self.apply_settings_draft(&draft, true);
+            SettingsAction::ApplyDraft {
+                draft,
+                apply_basemap_selection,
+            } => {
+                needs_repaint |= self.apply_settings_draft(&draft, apply_basemap_selection);
             }
             SettingsAction::AddActiveXyzAsOverlay(draft) => {
                 let xyz_valid = draft.xyz.validation_error().is_none();
-                let _ = super::super::apply_settings_draft_with_override(
-                    &mut self.storage,
-                    &mut self.workspace_basemap_override,
-                    &draft,
-                    false,
-                );
-                let _ = self.sync_scene_settings();
+                let _ = self.apply_settings_draft(&draft, false);
                 if xyz_valid {
                     let xyz_settings = self.storage.settings().xyz.clone();
                     if let Some(profile) =
@@ -68,9 +61,6 @@ impl VeldmapApp {
                         self.open_sidebar();
                     }
                 }
-                self.panels
-                    .settings
-                    .sync_from_settings(self.storage.settings());
                 needs_repaint = true;
             }
             SettingsAction::ClearDiskCache => {
@@ -91,7 +81,7 @@ impl VeldmapApp {
                 self.open_settings_tab(SettingsTab::Basemap);
                 self.panels
                     .settings
-                    .set_draft_active_basemap(BasemapSelection::CustomXyz);
+                    .stage_basemap_selection(BasemapSelection::CustomXyz);
                 needs_repaint = true;
             }
             BasemapUiAction::ToggleSettings => {

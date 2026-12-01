@@ -21,8 +21,6 @@ use crate::layers::{CatalogMosaicLens, DemMosaicPreset};
 use crate::vectors::{VectorCategoryRule, VectorFillMode, VectorLabelStyle, VectorStyle};
 
 use super::layers::{SavedCatalogMosaicEntry, SavedDemMosaicEntry};
-#[cfg(test)]
-use super::project::ProjectFile;
 use super::session::{
     SavedCameraPose, SavedLayerEntry, SavedVectorEntry, WorkspaceSnapshot, deserialize_v1_version,
 };
@@ -192,23 +190,6 @@ impl SavedSite {
             .map(str::to_owned);
         self.workspace.normalize();
         true
-    }
-
-    /// Export this Site as a portable `.veldmap.json` [`ProjectFile`] (reusing
-    /// `ProjectFile` path relativization and URL sanitization without nesting
-    /// `sites.json` entries).
-    #[cfg(test)]
-    pub(crate) fn to_project_file(&self) -> ProjectFile {
-        ProjectFile::from_workspace(self.workspace.clone())
-    }
-
-    /// Construct a [`SavedSite`] from an imported portable [`ProjectFile`].
-    #[cfg(test)]
-    pub(crate) fn from_project_file(name: impl Into<String>, mut project: ProjectFile) -> Self {
-        project.normalize();
-        let name = name.into();
-        let id = slugify_site_id(&name);
-        Self::new(id, name, project.workspace)
     }
 
     /// Return `true` when this Site references any remote raster, live catalog,

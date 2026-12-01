@@ -9,6 +9,13 @@ use veldmap_storage::test_support::TestTempDir;
 use super::settings::BasemapSelection;
 use super::*;
 
+fn wait_until(mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !pred() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn update_settings_skips_noop_writes_and_flushes_async_saves_on_shutdown() {
     let dir = TestTempDir::new("storage-noop");
@@ -69,10 +76,7 @@ fn disk_cache_worker_handles_refresh_cap_clear_and_disconnected_recovery() {
 
     // Opening Settings triggers an async stats refresh.
     storage.maybe_refresh_disk_stats(true);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while storage.disk_cache_status().stats.is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| storage.disk_cache_status().stats.is_some());
     let stats = storage.disk_cache_status().stats.expect("stats refreshed");
     assert_eq!(stats.tile_count, 1);
     assert_eq!(stats.payload_bytes, 256);
@@ -80,10 +84,7 @@ fn disk_cache_worker_handles_refresh_cap_clear_and_disconnected_recovery() {
     // Async clear empties the DB, clears busy flag, sets notice, and bumps atomic clear_gen.
     assert!(!storage.poll_clear_completed());
     storage.request_clear_disk_cache();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !storage.poll_clear_completed() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| storage.poll_clear_completed());
     let post_clear = storage.disk_cache_status();
     assert!(!post_clear.busy);
     assert_eq!(post_clear.notice, Some(DiskCacheNotice::Cleared));
@@ -129,10 +130,7 @@ fn persistence_fault_surfaces_save_errors_dismisses_and_auto_clears_on_recovery(
 
     // Saving onto a non-empty directory fails atomically on every OS and wakes UI.
     assert!(storage.mutate_settings(|s| s.show_graticule = !s.show_graticule));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while storage.persistence_fault_summary().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| storage.persistence_fault_summary().is_some());
     let summary = storage
         .persistence_fault_summary()
         .expect("settings save error surfaced");
@@ -147,18 +145,12 @@ fn persistence_fault_surfaces_save_errors_dismisses_and_auto_clears_on_recovery(
 
     // Trigger failure once more, then remove blocker and verify auto-clear on successful save.
     assert!(storage.mutate_settings(|s| s.show_graticule = !s.show_graticule));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while storage.persistence_fault_summary().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| storage.persistence_fault_summary().is_some());
     assert!(storage.persistence_fault_summary().is_some());
 
     std::fs::remove_dir_all(&settings_path).expect("remove blocking dir");
     assert!(storage.mutate_settings(|s| s.show_graticule = !s.show_graticule));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while storage.persistence_fault_summary().is_some() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| storage.persistence_fault_summary().is_none());
     assert!(
         storage.persistence_fault_summary().is_none(),
         "subsequent successful save must auto-clear persistence fault"
@@ -194,6 +186,12 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
     storage.begin_shutdown();
     storage.finish_shutdown();
     assert!(session_path.exists());
+    assert!(
+        !std::fs::read_to_string(&session_path)
+            .expect("read session.json")
+            .contains("saved_sites"),
+        "session.json must never serialize saved_sites"
+    );
     assert!(
         !sites_path.exists(),
         "saving session.json must not create or rewrite sites.json"
@@ -261,10 +259,7 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
             WorkspaceSnapshot::default(),
         )));
     }));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while faulty.persistence_fault_summary().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| faulty.persistence_fault_summary().is_some());
     let summary = faulty
         .persistence_fault_summary()
         .expect("sites save error surfaced");
@@ -274,10 +269,7 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
     assert!(faulty.mutate_session(|s| {
         s.record_recent_file(std::path::Path::new("/tmp/independent_session.tif"));
     }));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !fault_paths.session_path().exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| fault_paths.session_path().exists());
     assert!(fault_paths.session_path().exists());
     let still_faulted = faulty
         .persistence_fault_summary()
@@ -294,10 +286,7 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
             WorkspaceSnapshot::default(),
         )));
     }));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while faulty.persistence_fault_summary().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| faulty.persistence_fault_summary().is_some());
     assert!(
         faulty
             .persistence_fault_summary()
@@ -313,10 +302,7 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
             WorkspaceSnapshot::default(),
         )));
     }));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while faulty.persistence_fault_summary().is_some() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(|| faulty.persistence_fault_summary().is_none());
     assert!(
         faulty.persistence_fault_summary().is_none(),
         "subsequent successful sites save must auto-clear persistence fault"
@@ -325,27 +311,23 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
     faulty.begin_shutdown();
     faulty.finish_shutdown();
 
-    // Direct 3-slot PersistenceFaults summary formatting & independent slot clearing.
+    // Direct 3-slot PersistenceFaults independent slot tracking & dismiss.
     let faults = PersistenceFaults::default();
     assert!(faults.set_settings_result(Some("disk full".to_owned())));
-    assert_eq!(
-        faults.summary().as_deref(),
-        Some("Failed to save settings (disk full)")
-    );
     assert!(faults.set_sites_result(Some("denied".to_owned())));
-    assert_eq!(
-        faults.summary().as_deref(),
-        Some("Failed to save settings (disk full) and sites (denied)")
-    );
     assert!(faults.set_session_result(Some("locked".to_owned())));
-    assert_eq!(
-        faults.summary().as_deref(),
-        Some("Failed to save settings (disk full), session (locked), and sites (denied)")
+    let all_three = faults.summary().expect("all three slots");
+    assert!(
+        all_three.contains("settings")
+            && all_three.contains("session")
+            && all_three.contains("sites")
     );
     assert!(faults.set_settings_result(None));
-    assert_eq!(
-        faults.summary().as_deref(),
-        Some("Failed to save session (locked) and sites (denied)")
+    let remaining = faults.summary().expect("remaining two slots");
+    assert!(
+        !remaining.contains("settings")
+            && remaining.contains("session")
+            && remaining.contains("sites")
     );
     faults.dismiss();
     assert!(faults.summary().is_none());

@@ -23,7 +23,7 @@ struct DispatchBatch {
 
 fn plan_dispatch_batch(ctx: &PipelineContext, now: Instant) -> DispatchBatch {
     let online_token = ctx.shared.network_gate.snapshot_online_token();
-    let pause_token = ctx.shared.snapshot_http_pause_token();
+    let pause_token = ctx.shared.http_pause.active_token();
     let http_halted = online_token.is_none() || pause_token.is_none();
     let http_cancel = online_token.as_ref().unwrap_or(&ctx.shared.shutdown);
     let planned = {
