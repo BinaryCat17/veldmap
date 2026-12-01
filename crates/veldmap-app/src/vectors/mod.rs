@@ -4,6 +4,7 @@
 //! hit-testing, `< 1 ms` per-feature GPU restyling, and screen-space projected
 //! de-collided labels.
 
+mod edit;
 mod labels;
 mod loader;
 mod style;
@@ -13,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    Camera, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable, FeatureTableBuilder,
-    FootprintBounds, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry,
-    PlanarPolygonMeasurement, VectorMesh, VectorMeshTruncation,
+    AttributeType, Camera, ColumnSchema, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG, FeatureTable,
+    FeatureTableBuilder, FootprintBounds, GeoJsonFeature, GeoJsonFeatureCollection,
+    GeoJsonGeometry, PlanarPolygonMeasurement, VectorMesh, VectorMeshTruncation,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 
@@ -23,6 +24,12 @@ use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::worker::SingleThreadWorker;
 use crate::{clamp_opacity, display_name_from_path};
 
+pub(crate) use edit::{
+    EDIT_HANDLE_HIT_RADIUS_PT, EditHandleKind, EditSavePolicy, ProjectedEditHandle,
+    VectorEditSession, VectorEditTool, VectorEditorSummary, write_table_to_path,
+};
+#[cfg(test)]
+pub(crate) use edit::{EditAttributeField, EditGeometryMetrics};
 pub(crate) use labels::ProjectedVectorLabel;
 pub(crate) use loader::{VectorFormatKind, is_vector_path};
 pub(crate) use style::{
@@ -93,6 +100,7 @@ pub(crate) struct VectorLayerSummary {
     pub(crate) truncated: VectorMeshTruncation,
     pub(crate) footprint: Option<FootprintBounds>,
     pub(crate) has_polygons: bool,
+    pub(crate) is_dirty: bool,
     pub(crate) color_rgb: [u8; 3],
 }
 
@@ -262,6 +270,7 @@ struct VectorLayer {
     analytics_color_override: Option<Arc<Vec<[u8; 4]>>>,
     feature_count: usize,
     polygon_count: usize,
+    dirty: bool,
     table: Arc<FeatureTable>,
     label_anchors: Vec<Option<FeatureLabelAnchor>>,
     mesh: Arc<VectorMesh>,
@@ -451,6 +460,7 @@ impl VectorLayerStack {
             analytics_color_override: None,
             feature_count: data.feature_count,
             polygon_count: data.polygon_count,
+            dirty: false,
             table: data.table,
             label_anchors: data.label_anchors,
             mesh: data.mesh,
@@ -564,6 +574,7 @@ impl VectorLayerStack {
                 truncated: l.mesh.truncated,
                 footprint: l.mesh.bounds,
                 has_polygons: l.polygon_count > 0,
+                is_dirty: l.dirty,
                 color_rgb: l.swatch_rgb(),
             })
             .collect()
@@ -730,6 +741,7 @@ impl VectorLayerStack {
             analytics_color_override: None,
             feature_count: 1,
             polygon_count,
+            dirty: true,
             table,
             label_anchors,
             mesh,
@@ -798,6 +810,7 @@ impl VectorLayerStack {
             analytics_color_override: None,
             feature_count,
             polygon_count,
+            dirty: false,
             table,
             label_anchors,
             mesh,
@@ -1262,6 +1275,184 @@ impl VectorManager {
         let name = self.stack.alloc_drawn_aoi_name();
         let (id, bounds) = self.stack.push_in_memory_polygon(name.clone(), geometry);
         (id, name, bounds)
+    }
+
+    /// Create a fresh empty editable vector layer (with default `name` and
+    /// `notes` text columns) ready for boundary authoring.
+    pub(crate) fn create_editable_layer(
+        &mut self,
+        name: Option<String>,
+        crs: CrsSpec,
+    ) -> VectorLayerId {
+        let display_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.stack.alloc_drawn_aoi_name());
+        let id = VectorLayerId(self.stack.next_id);
+        self.stack.next_id = self.stack.next_id.saturating_add(1);
+        let palette_idx = id.0.saturating_sub(1) as usize % VECTOR_PALETTE.len();
+        let (default_fill_color, default_line_color, default_color_rgb) =
+            VECTOR_PALETTE[palette_idx];
+        let schema = vec![
+            ColumnSchema::new("name", AttributeType::Text),
+            ColumnSchema::new("notes", AttributeType::Text),
+        ];
+        let table = FeatureTable::new_with_schema(crs, Some(display_name.clone()), schema)
+            .unwrap_or_else(|_| FeatureTable::empty());
+        let table = Arc::new(table);
+        let mesh = Arc::new(VectorMesh::from_feature_table(
+            &table,
+            DEFAULT_VECTOR_MAX_CHORD_DEG,
+        ));
+        self.stack.layers.push(VectorLayer {
+            id,
+            name: display_name,
+            path: PathBuf::new(),
+            builtin_aoi_id: None,
+            format: VectorFormatKind::DrawnAoi,
+            visible: true,
+            opacity: 1.0,
+            outline_only: false,
+            geometry_rev: 1,
+            style_rev: 1,
+            style: VectorStyle::default(),
+            default_fill_color,
+            default_line_color,
+            default_color_rgb,
+            cached_feature_fill_colors: None,
+            analytics_color_override: None,
+            feature_count: 0,
+            polygon_count: 0,
+            dirty: false,
+            table,
+            label_anchors: Vec::new(),
+            mesh,
+        });
+        self.stack.content_rev = self.stack.content_rev.wrapping_add(1);
+        id
+    }
+
+    /// Replace the [`FeatureTable`] of `id` after an editing commit (drag
+    /// release, feature add/delete, midpoint insertion, attribute edit, or
+    /// Undo/Redo), rebuilding [`VectorMesh`], `label_anchors`, style colors,
+    /// and any active selection highlight in one pass.
+    pub(crate) fn replace_layer_table(
+        &mut self,
+        id: VectorLayerId,
+        table: FeatureTable,
+        dirty: bool,
+    ) -> bool {
+        let Some(layer) = self.stack.layers.iter_mut().find(|l| l.id == id) else {
+            return false;
+        };
+        let feature_count = table.len();
+        let polygon_count = table
+            .geometries()
+            .iter()
+            .flatten()
+            .filter(|g| {
+                matches!(
+                    g,
+                    GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
+                )
+            })
+            .count();
+        let table_arc = Arc::new(table);
+        let mesh = Arc::new(VectorMesh::from_feature_table(
+            &table_arc,
+            DEFAULT_VECTOR_MAX_CHORD_DEG,
+        ));
+        let label_anchors = compute_table_label_anchors(&table_arc);
+        layer.feature_count = feature_count;
+        layer.polygon_count = polygon_count;
+        layer.dirty = dirty;
+        layer.table = table_arc;
+        layer.label_anchors = label_anchors;
+        layer.mesh = mesh;
+        layer.analytics_color_override = None;
+        layer.geometry_rev = layer.geometry_rev.saturating_add(1);
+        layer.recompute_style_colors();
+        self.stack.content_rev = self.stack.content_rev.wrapping_add(1);
+
+        if let Some(sel) = self.selected_feature
+            && sel.layer_id == id
+        {
+            self.selected_feature = None;
+            let _ = self.select_feature(Some(sel));
+        }
+        true
+    }
+
+    /// Record that `id` was durably written to `path` (`format`), clearing its
+    /// dirty flag and updating its backing path/format/display name.
+    pub(crate) fn mark_layer_saved(
+        &mut self,
+        id: VectorLayerId,
+        path: PathBuf,
+        format: VectorFormatKind,
+    ) -> bool {
+        let Some(layer) = self.stack.layers.iter_mut().find(|l| l.id == id) else {
+            return false;
+        };
+        layer.path = path.clone();
+        layer.format = format;
+        layer.name = display_name_from_path(&path);
+        layer.builtin_aoi_id = None;
+        layer.dirty = false;
+        self.stack.content_rev = self.stack.content_rev.wrapping_add(1);
+        true
+    }
+
+    /// Return `(path, format, builtin_aoi_id, dirty, name)` for `id`.
+    pub(crate) fn layer_meta(
+        &self,
+        id: VectorLayerId,
+    ) -> Option<(PathBuf, VectorFormatKind, Option<String>, bool, String)> {
+        self.stack.layers.iter().find(|l| l.id == id).map(|l| {
+            (
+                l.path.clone(),
+                l.format,
+                l.builtin_aoi_id.clone(),
+                l.dirty,
+                l.name.clone(),
+            )
+        })
+    }
+
+    /// Return whether vector layer `id` currently has unsaved boundary edits.
+    pub(crate) fn is_layer_dirty(&self, id: VectorLayerId) -> bool {
+        self.stack
+            .layers
+            .iter()
+            .find(|l| l.id == id)
+            .is_some_and(|l| l.dirty)
+    }
+
+    /// Return `true` if any loaded vector layer has unsaved boundary edits.
+    pub(crate) fn has_dirty_layers(&self) -> bool {
+        self.stack.layers.iter().any(|l| l.dirty)
+    }
+
+    /// Display names of all loaded vector layers with unsaved edits.
+    pub(crate) fn dirty_layer_names(&self) -> Vec<String> {
+        self.stack
+            .layers
+            .iter()
+            .filter(|l| l.dirty)
+            .map(|l| l.name.clone())
+            .collect()
+    }
+
+    /// First loaded vector layer ID that currently has unsaved edits.
+    pub(crate) fn first_dirty_layer_id(&self) -> Option<VectorLayerId> {
+        self.stack.layers.iter().find(|l| l.dirty).map(|l| l.id)
+    }
+
+    /// Return the most recently added vector layer ID, if any.
+    pub(crate) fn last_layer_id(&self) -> Option<VectorLayerId> {
+        self.stack.layers.last().map(|l| l.id)
     }
 
     /// Phase 1 shutdown: close the background worker command channel.

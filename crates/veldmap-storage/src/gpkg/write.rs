@@ -11,7 +11,7 @@ use veldmap_core::geo::{
 
 use super::binary::{encode_gpkg_binary, register_gpkg_rtree_functions};
 use super::crs::ensure_gpkg_srs_row;
-use super::{GpkgError, GpkgWriteOptions, quote_ident};
+use super::{GpkgError, GpkgWriteOptions, MAX_GPKG_FILE_BYTES, open_gpkg_readonly, quote_ident};
 use crate::StorageError;
 
 /// GeoPackage 1.2+ SQLite `PRAGMA application_id` (`"GPKG"`).
@@ -19,16 +19,253 @@ const GPKG_APPLICATION_ID: i32 = 0x4750_4B47;
 /// GeoPackage 1.3.0 SQLite `PRAGMA user_version`.
 const GPKG_USER_VERSION: i32 = 10_300;
 
-/// Write a [`FeatureTable`] to a new self-contained OGC GeoPackage (`.gpkg`)
-/// file (using atomic temp-file + rename so partial files are never left
-/// behind), including `gpkg_spatial_ref_sys`, `gpkg_contents`,
-/// `gpkg_geometry_columns`, and optionally QGIS-compatible `gpkg_rtree_index`
-/// virtual table + triggers.
+/// Core metadata tables created and owned by single-table [`write_gpkg`].
+const CORE_GPKG_META_TABLES: &[&str] = &[
+    "gpkg_spatial_ref_sys",
+    "gpkg_contents",
+    "gpkg_geometry_columns",
+    "gpkg_extensions",
+];
+
+/// Optional standard OGC GeoPackage extension metadata tables that are safe to
+/// replace only when empty (any populated rows would be lost on overwrite).
+const OPTIONAL_GPKG_META_TABLES: &[&str] = &[
+    "gpkg_metadata",
+    "gpkg_metadata_reference",
+    "gpkg_tile_matrix_set",
+    "gpkg_tile_matrix",
+    "gpkg_data_columns",
+    "gpkg_data_column_constraints",
+];
+
+/// Result of inspecting an existing `.gpkg` destination before overwriting with
+/// single-table [`write_gpkg`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GpkgOverwriteSafety {
+    /// Destination path does not exist yet; safe to create.
+    SafeNewFile,
+    /// Destination is a single-table GeoPackage containing only the target
+    /// feature table, its R-Tree virtual/shadow tables, and standard `gpkg_*`
+    /// metadata tables; safe to atomically rewrite in place.
+    SafeSingleTable,
+    /// Overwriting with single-table [`write_gpkg`] would destroy additional
+    /// tables, views, non-feature contents, or QGIS project/style metadata
+    /// (`layer_styles`, `qgis_projects`, sibling feature/attribute/tile tables);
+    /// callers must route to `"Save As…"`.
+    UnsafeRequireSaveAs {
+        reason: String,
+        extra_tables: Vec<String>,
+    },
+}
+
+fn resolve_target_layer_name<'a>(
+    table: &'a FeatureTable,
+    options: &'a GpkgWriteOptions,
+) -> &'a str {
+    options
+        .layer_name
+        .as_deref()
+        .or_else(|| table.layer_name())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("features")
+}
+
+fn is_target_rtree_table(
+    table_lower: &str,
+    target_lower: &str,
+    geom_cols_lower: &[String],
+) -> bool {
+    for geom_col in geom_cols_lower {
+        let base = format!("rtree_{target_lower}_{geom_col}");
+        if table_lower == base
+            || table_lower == format!("{base}_node")
+            || table_lower == format!("{base}_parent")
+            || table_lower == format!("{base}_rowid")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect `path` via `sqlite_master` and `gpkg_contents` (across **all**
+/// `data_type`s, never filtering only `data_type = 'features'`) to determine
+/// whether single-table [`write_gpkg`] may safely overwrite it in place without
+/// destroying QGIS metadata (`layer_styles`, `qgis_projects`), sibling feature
+/// or attribute/tile tables, or populated extension metadata.
+pub fn inspect_gpkg_overwrite_safety(
+    path: &Path,
+    target_layer_name: &str,
+) -> Result<GpkgOverwriteSafety, GpkgError> {
+    if !path.exists() {
+        return Ok(GpkgOverwriteSafety::SafeNewFile);
+    }
+
+    let conn = match open_gpkg_readonly(path, MAX_GPKG_FILE_BYTES) {
+        Ok(c) => c,
+        Err(GpkgError::FileTooLarge { .. }) => {
+            return Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs {
+                reason: "existing file exceeds GeoPackage inspection limit; use Save As…"
+                    .to_owned(),
+                extra_tables: Vec::new(),
+            });
+        }
+        Err(_) => {
+            return Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs {
+                reason: "existing file is not a readable GeoPackage database; use Save As…"
+                    .to_owned(),
+                extra_tables: Vec::new(),
+            });
+        }
+    };
+
+    let has_contents: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = 'gpkg_contents')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_contents {
+        return Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs {
+            reason: "existing SQLite file is missing gpkg_contents; use Save As…".to_owned(),
+            extra_tables: Vec::new(),
+        });
+    }
+
+    // Check ALL `gpkg_contents` rows across every `data_type` (features,
+    // attributes, tiles, 2d-gridded-coverage, etc.).
+    let mut contents_stmt =
+        conn.prepare("SELECT table_name, data_type FROM gpkg_contents ORDER BY table_name ASC")?;
+    let mut contents_rows = contents_stmt.query([])?;
+    let mut contents: Vec<(String, String)> = Vec::new();
+    while let Some(row) = contents_rows.next()? {
+        contents.push((row.get(0)?, row.get(1)?));
+    }
+
+    if contents.len() > 1 {
+        let extra_tables: Vec<String> = contents
+            .iter()
+            .filter(|(t, _)| !t.eq_ignore_ascii_case(target_layer_name))
+            .map(|(t, dt)| format!("{t} ({dt})"))
+            .collect();
+        return Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs {
+            reason: format!(
+                "GeoPackage contains {} layers/tables in gpkg_contents ({}); use Save As… to avoid overwriting sibling data",
+                contents.len(),
+                extra_tables.join(", ")
+            ),
+            extra_tables,
+        });
+    }
+    if let Some((existing_table, existing_type)) = contents.first() {
+        if !existing_type.eq_ignore_ascii_case("features") {
+            return Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs {
+                reason: format!(
+                    "GeoPackage contains non-feature layer '{}' (data_type='{}'); use Save As…",
+                    existing_table, existing_type
+                ),
+                extra_tables: vec![existing_table.clone()],
+            });
+        }
+        if !existing_table.eq_ignore_ascii_case(target_layer_name) {
+            return Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs {
+                reason: format!(
+                    "GeoPackage contains a different feature table '{}' (expected '{}'); use Save As…",
+                    existing_table, target_layer_name
+                ),
+                extra_tables: vec![existing_table.clone()],
+            });
+        }
+    }
+
+    // Collect geometry column names for the target table so we only whitelist
+    // that table's own R-Tree virtual & shadow tables.
+    let has_geom_cols: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = 'gpkg_geometry_columns')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut geom_cols_lower = Vec::new();
+    if has_geom_cols {
+        let mut gstmt = conn.prepare(
+            "SELECT column_name FROM gpkg_geometry_columns WHERE lower(table_name) = lower(?1)",
+        )?;
+        let mut grows = gstmt.query(params![target_layer_name])?;
+        while let Some(r) = grows.next()? {
+            let col: String = r.get(0)?;
+            geom_cols_lower.push(col.to_ascii_lowercase());
+        }
+    }
+
+    let target_lower = target_layer_name.to_ascii_lowercase();
+    let mut master_stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name ASC",
+    )?;
+    let mut master_rows = master_stmt.query([])?;
+    let mut extra_tables = Vec::new();
+    while let Some(row) = master_rows.next()? {
+        let name: String = row.get(0)?;
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("sqlite_") {
+            continue;
+        }
+        if CORE_GPKG_META_TABLES.contains(&lower.as_str()) {
+            continue;
+        }
+        if OPTIONAL_GPKG_META_TABLES.contains(&lower.as_str()) {
+            let count_sql = format!("SELECT count(*) FROM {}", quote_ident(&name));
+            let row_count: i64 = conn.query_row(&count_sql, [], |r| r.get(0)).unwrap_or(1);
+            if row_count == 0 {
+                continue;
+            }
+            extra_tables.push(name);
+            continue;
+        }
+        if lower == target_lower {
+            continue;
+        }
+        if is_target_rtree_table(&lower, &target_lower, &geom_cols_lower) {
+            continue;
+        }
+        extra_tables.push(name);
+    }
+
+    if !extra_tables.is_empty() {
+        return Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs {
+            reason: format!(
+                "GeoPackage contains additional tables/views ({}); use Save As… to preserve sibling layers and QGIS metadata",
+                extra_tables.join(", ")
+            ),
+            extra_tables,
+        });
+    }
+
+    Ok(GpkgOverwriteSafety::SafeSingleTable)
+}
+
+/// Write a [`FeatureTable`] to a self-contained OGC GeoPackage (`.gpkg`) file
+/// (using atomic temp-file + rename so partial files are never left behind),
+/// including `gpkg_spatial_ref_sys` (valid OGC WKT1 per Req 11),
+/// `gpkg_contents`, `gpkg_geometry_columns`, and optionally QGIS-compatible
+/// `gpkg_rtree_index` virtual table + triggers.
+///
+/// Refuses with [`GpkgError::UnsafeOverwrite`] if `path` already exists and
+/// contains additional tables, views, non-feature contents, or QGIS project /
+/// style metadata (`layer_styles`, `qgis_projects`).
 pub fn write_gpkg(
     path: &Path,
     table: &FeatureTable,
     options: &GpkgWriteOptions,
 ) -> Result<(), GpkgError> {
+    let target_layer = resolve_target_layer_name(table, options);
+    if let GpkgOverwriteSafety::UnsafeRequireSaveAs { reason, .. } =
+        inspect_gpkg_overwrite_safety(path, target_layer)?
+    {
+        return Err(GpkgError::UnsafeOverwrite {
+            path: path.display().to_string(),
+            reason,
+        });
+    }
     crate::atomic::write_path_atomic_durable(
         path,
         |tmp_path| write_gpkg_to_path(tmp_path, table, options),
@@ -56,13 +293,7 @@ fn write_gpkg_to_path(
 
     let crs = table.source_crs();
     let srs_id = ensure_gpkg_srs_row(&conn, crs)?;
-    let layer_name = options
-        .layer_name
-        .as_deref()
-        .or_else(|| table.layer_name())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("features");
+    let layer_name = resolve_target_layer_name(table, options);
     let geom_type_sql = infer_gpkg_geometry_type(table);
 
     // Choose non-colliding primary-key and geometry column names.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::geo::ground_m;
+use crate::geo::{GeoPoint, ground_m};
 
 #[test]
 fn proj4_epsg_and_wkt_round_trip_and_warn_on_grid_datums() {
@@ -187,4 +187,80 @@ fn crs_spec_unified_reprojection_linear_units_and_web_mercator_detection() {
     )
     .expect("ellipsoidal Mercator");
     assert!(!ellps_merc.is_web_mercator());
+}
+
+#[test]
+fn crs_spec_to_wkt1_covers_geographic_web_mercator_transverse_and_handles_missing_proj4_wkt() {
+    // 1. WGS 84 (EPSG:4326) and non-4326 geographic CRSs emit valid GEOGCS WKT1.
+    for code in [4326u32, 4284, 4269, 4258, 4277] {
+        let crs = CrsSpec::from_epsg(code).expect("geographic EPSG");
+        let wkt1 = crs.to_wkt1().expect("geographic CRS must emit WKT1");
+        assert!(wkt1.starts_with("GEOGCS["), "code {code}: {wkt1}");
+        assert!(
+            wkt1.contains(&format!(r#"AUTHORITY["EPSG","{code}"]"#)),
+            "code {code}: {wkt1}"
+        );
+        let reparsed = CrsSpec::from_wkt(&wkt1).expect("synthesized GEOGCS WKT1 must parse");
+        assert!(reparsed.is_geographic());
+    }
+
+    // 2. Web Mercator (EPSG:3857) emits valid PROJCS WKT1 and round-trips as Web Mercator.
+    let wm = CrsSpec::from_epsg(3857).expect("EPSG:3857");
+    let wm_wkt = wm.to_wkt1().expect("WebMercator WKT1");
+    assert!(wm_wkt.starts_with("PROJCS["));
+    assert!(wm_wkt.contains(r#"AUTHORITY["EPSG","3857"]"#));
+    let wm_reparsed = CrsSpec::from_wkt(&wm_wkt).expect("reparse 3857 WKT1");
+    assert!(wm_reparsed.is_web_mercator());
+
+    // 3. Standard Transverse Mercator CRSs (UTM N/S, Pulkovo GK) include AUTHORITY and round-trip.
+    for (code, lat, lon) in [
+        (32632u32, 48.13, 11.58),
+        (32737, -25.0, 39.0),
+        (28407, 55.75, 37.62),
+    ] {
+        let crs = CrsSpec::from_epsg(code).expect("TM EPSG");
+        let wkt1 = crs.to_wkt1().expect("TM WKT1");
+        assert!(wkt1.starts_with("PROJCS["));
+        assert!(
+            wkt1.contains(&format!(r#"AUTHORITY["EPSG","{code}"]"#)),
+            "code {code}: {wkt1}"
+        );
+        let reparsed = CrsSpec::from_wkt(&wkt1).expect("reparse TM WKT1");
+        let (x, y) = crs.from_wgs84(GeoPoint::new(lat, lon)).expect("forward");
+        let back = reparsed.to_wgs84(x, y).expect("inverse");
+        assert!(
+            ground_m((back.lat, back.lon), (lat, lon)) < 0.05,
+            "EPSG:{code} WKT1 round-trip drift too large"
+        );
+    }
+
+    // 4. MSK-61 custom TM emits valid WKT1 without a fake EPSG authority.
+    let msk = CrsSpec::from_epsg(6_336_101).expect("MSK-61");
+    let msk_wkt = msk.to_wkt1().expect("MSK-61 WKT1");
+    assert!(msk_wkt.starts_with("PROJCS["));
+    assert!(!msk_wkt.contains("6336101"));
+    assert!(CrsSpec::from_wkt(&msk_wkt).is_ok());
+
+    // 5. Retained WKT1 on Proj4 returns Some; Proj4Projection::from_epsg lacking WKT returns None.
+    let retained_wkt1 = concat!(
+        r#"PROJCS["NAD83 / Massachusetts Mainland",GEOGCS["NAD83","#,
+        r#"DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101,"#,
+        r#"AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6269"]],PRIMEM["Greenwich",0,"#,
+        r#"AUTHORITY["EPSG","8901"]],UNIT["degree",0.01745329251994328,"#,
+        r#"AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4269"]],UNIT["metre",1,"#,
+        r#"AUTHORITY["EPSG","9001"]],PROJECTION["Lambert_Conformal_Conic_2SP"],"#,
+        r#"PARAMETER["standard_parallel_1",42.68333333333333],"#,
+        r#"PARAMETER["standard_parallel_2",41.71666666666667],"#,
+        r#"PARAMETER["latitude_of_origin",41],PARAMETER["central_meridian",-71.5],"#,
+        r#"PARAMETER["false_easting",200000],PARAMETER["false_northing",750000],"#,
+        r#"AUTHORITY["EPSG","26986"]]"#,
+    );
+    let from_wkt = CrsSpec::from_wkt(retained_wkt1).expect("from_wkt");
+    assert_eq!(from_wkt.to_wkt1().as_deref(), Some(retained_wkt1));
+
+    let from_epsg_proj4 = CrsSpec::from_epsg(2154).expect("EPSG:2154 via proj4");
+    assert!(
+        from_epsg_proj4.to_wkt1().is_none(),
+        "Proj4Projection::from_epsg lacking WKT must return None explicitly"
+    );
 }

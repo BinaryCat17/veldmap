@@ -252,6 +252,9 @@ impl SceneState {
         if let Some(measure_layer) = self.measure.draw_layer() {
             draw_vectors.push(measure_layer);
         }
+        if let Some(edit_overlay) = self.vector_edit.draw_overlay() {
+            draw_vectors.push(edit_overlay);
+        }
         snapshot_inner.vectors = draw_vectors;
 
         let snapshot = Arc::new(snapshot_inner);

@@ -6,6 +6,7 @@ use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::settings::SettingsTab;
+use crate::vectors::{VectorEditTool, VectorLayerId};
 
 use super::VeldmapApp;
 use super::viewport_input::ViewportToolMode;
@@ -35,6 +36,8 @@ impl VeldmapApp {
     pub(super) fn active_viewport_tool(&self) -> ViewportToolMode {
         if self.panels.draw_aoi_active {
             ViewportToolMode::DrawAoiBox
+        } else if self.scene.vector_edit().is_active() {
+            ViewportToolMode::EditVector
         } else if self.scene.measure().is_active() {
             ViewportToolMode::Measure
         } else if self.swipe.is_active() {
@@ -56,6 +59,8 @@ impl VeldmapApp {
     /// `layer_id`, enforcing mutual exclusion with AOI/Measure tools.
     pub(super) fn activate_intra_layer_swipe(&mut self, layer_id: crate::layers::LayerId) {
         self.deactivate_draw_aoi();
+        self.scene.stop_editing_vector_layer();
+        self.viewport.cancel_edit_drag();
         self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
         self.restore_tracker.clear_pending_swipe();
         self.swipe.activate_intra_layer(layer_id);
@@ -80,6 +85,9 @@ impl VeldmapApp {
     /// persisting an intermediate `session.json` snapshot.
     pub(super) fn reset_transient_tools(&mut self) {
         self.deactivate_draw_aoi();
+        self.scene.stop_editing_vector_layer();
+        self.viewport.cancel_edit_drag();
+        self.panels.vector_editor.invalidate_drafts();
         self.scene.mutate_measure(|m| {
             m.clear();
             m.set_mode(MeasureMode::Off);
@@ -92,7 +100,7 @@ impl VeldmapApp {
     }
 
     /// Single transition point enforcing mutual exclusion between `Navigate`,
-    /// `DrawAoiBox`, `Measure`, and `Swipe` (preserving remembered
+    /// `DrawAoiBox`, `Measure`, `EditVector`, and `Swipe` (preserving remembered
     /// `last_active_mode` when `explicit_measure_mode` is `None`).
     pub(super) fn set_viewport_tool(
         &mut self,
@@ -105,6 +113,10 @@ impl VeldmapApp {
         if tool != ViewportToolMode::Measure {
             self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
         }
+        if tool != ViewportToolMode::EditVector && self.scene.vector_edit().is_active() {
+            self.scene.stop_editing_vector_layer();
+            self.viewport.cancel_edit_drag();
+        }
         if tool != ViewportToolMode::Swipe && self.swipe.is_active() {
             self.deactivate_swipe_ui();
             self.persist_session_snapshot(false, &[]);
@@ -113,6 +125,26 @@ impl VeldmapApp {
             ViewportToolMode::Navigate => {}
             ViewportToolMode::DrawAoiBox => {
                 self.panels.draw_aoi_active = true;
+            }
+            ViewportToolMode::EditVector => {
+                if !self.scene.vector_edit().is_active() {
+                    if let Some(target_id) = self
+                        .scene
+                        .vector_edit()
+                        .target_layer_id()
+                        .filter(|&id| self.scene.vectors().table(id).is_some())
+                        .or_else(|| self.scene.selected_feature().map(|f| f.layer_id))
+                        .or_else(|| self.scene.vectors().last_layer_id())
+                    {
+                        self.scene
+                            .start_editing_vector_layer(target_id, VectorEditTool::SelectAndEdit);
+                    } else {
+                        let _ = self
+                            .scene
+                            .create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
+                    }
+                    self.panels.vector_editor.invalidate_drafts();
+                }
             }
             ViewportToolMode::Measure => match explicit_measure_mode {
                 Some(mode) => {
@@ -133,6 +165,30 @@ impl VeldmapApp {
                 }
             }
         }
+    }
+
+    /// Toggle the lightweight Boundary Editor window/tool on or off.
+    pub(super) fn toggle_vector_editor(&mut self) {
+        if self.scene.vector_edit().is_active() {
+            self.set_viewport_tool(ViewportToolMode::Navigate, None);
+        } else {
+            self.set_viewport_tool(ViewportToolMode::EditVector, None);
+        }
+    }
+
+    /// Open the Boundary Editor on a specific loaded vector layer `id`.
+    pub(super) fn start_editing_vector_layer(&mut self, id: VectorLayerId, tool: VectorEditTool) {
+        self.set_viewport_tool(ViewportToolMode::Navigate, None);
+        self.scene.start_editing_vector_layer(id, tool);
+        self.panels.vector_editor.invalidate_drafts();
+    }
+
+    /// Create a fresh editable boundary layer and immediately open the Boundary
+    /// Editor in `tool` mode (e.g. `DrawPolygon`).
+    pub(super) fn create_and_edit_vector_layer(&mut self, tool: VectorEditTool) {
+        self.set_viewport_tool(ViewportToolMode::Navigate, None);
+        let _ = self.scene.create_and_edit_vector_layer(tool);
+        self.panels.vector_editor.invalidate_drafts();
     }
 
     /// Toggle split-screen swipe mode cleanly via unified tool transitions.

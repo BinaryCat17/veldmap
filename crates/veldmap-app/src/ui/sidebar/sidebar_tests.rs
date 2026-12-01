@@ -261,6 +261,7 @@ fn sample_vector_layer() -> VectorLayerSummary {
         color_rgb: [96, 178, 92],
         feature_count: 4,
         has_polygons: true,
+        is_dirty: false,
         triangle_count: 8,
         line_segment_count: 16,
         point_count: 0,

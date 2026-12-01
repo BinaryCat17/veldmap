@@ -311,3 +311,178 @@ fn gpkg_rtree_functions_handle_envelopeless_blobs_and_empty_geometries() {
     assert_eq!(null_empty, 1);
     assert!(null_minx.is_none());
 }
+
+#[test]
+fn gpkg_sqlite_master_guard_protects_qgis_layer_styles_and_multi_table_contents() {
+    let dir = TempDir::new("gpkg_safety_guard");
+    let path = dir.path().join("qgis_project.gpkg");
+
+    let mut builder = FeatureTableBuilder::new(
+        CrsSpec::wgs84(),
+        vec![ColumnSchema::new("name", AttributeType::Text)],
+    )
+    .expect("builder")
+    .with_layer_name("parcels");
+    builder
+        .push_row(
+            Some("1".to_owned()),
+            Some("Parcel 1".to_owned()),
+            Some(GeoJsonGeometry::Point(GeoPoint::new(47.0, 39.0))),
+            vec![AttributeValue::Text("Parcel 1".to_owned())],
+        )
+        .expect("row");
+    let table = builder.finish();
+
+    // 1. Fresh path -> SafeNewFile; single-table GPKG -> SafeSingleTable.
+    assert_eq!(
+        inspect_gpkg_overwrite_safety(&path, "parcels").expect("new file"),
+        GpkgOverwriteSafety::SafeNewFile
+    );
+    write_gpkg(&path, &table, &GpkgWriteOptions::default()).expect("initial write");
+    assert_eq!(
+        inspect_gpkg_overwrite_safety(&path, "parcels").expect("single table"),
+        GpkgOverwriteSafety::SafeSingleTable
+    );
+    // Different target table name against an existing file must require Save As.
+    assert!(matches!(
+        inspect_gpkg_overwrite_safety(&path, "other_layer").expect("mismatch"),
+        GpkgOverwriteSafety::UnsafeRequireSaveAs { .. }
+    ));
+
+    // 2. Inject a QGIS `layer_styles` table (NOT in `gpkg_contents`, so
+    //    `list_gpkg_layers().len()` is STILL 1!): sqlite_master guard must block overwrite!
+    {
+        let conn = Connection::open(&path).expect("open gpkg");
+        conn.execute_batch(
+            "CREATE TABLE layer_styles (id INTEGER PRIMARY KEY, f_table_name TEXT, styleqml TEXT);
+             INSERT INTO layer_styles (f_table_name, styleqml) VALUES ('parcels', '<qgis/>');",
+        )
+        .expect("insert layer_styles");
+    }
+    assert_eq!(
+        list_gpkg_layers(&path).expect("list layers").len(),
+        1,
+        "list_gpkg_layers still reports only 1 feature layer"
+    );
+    let safety = inspect_gpkg_overwrite_safety(&path, "parcels").expect("inspect");
+    match safety {
+        GpkgOverwriteSafety::UnsafeRequireSaveAs { extra_tables, .. } => {
+            assert!(
+                extra_tables.iter().any(|t| t == "layer_styles"),
+                "expected layer_styles in extra_tables: {extra_tables:?}"
+            );
+        }
+        other => panic!("expected UnsafeRequireSaveAs for QGIS layer_styles, got {other:?}"),
+    }
+    let err = write_gpkg(&path, &table, &GpkgWriteOptions::default())
+        .expect_err("write_gpkg must refuse to clobber layer_styles");
+    assert!(matches!(err, GpkgError::UnsafeOverwrite { .. }));
+    // Verify `layer_styles` row survived completely untouched!
+    {
+        let conn = Connection::open(&path).expect("reopen after blocked write");
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM layer_styles", [], |r| r.get(0))
+            .expect("layer_styles preserved");
+        assert_eq!(count, 1);
+    }
+
+    // 3. Non-feature `gpkg_contents` entry (`data_type = 'attributes'`), where
+    //    `list_gpkg_layers().len()` is STILL 1, must also block overwrite!
+    let attr_path = dir.path().join("with_attributes.gpkg");
+    write_gpkg(&attr_path, &table, &GpkgWriteOptions::default()).expect("write attr gpkg");
+    {
+        let conn = Connection::open(&attr_path).expect("open attr gpkg");
+        conn.execute_batch(
+            "CREATE TABLE owner_notes (id INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, description, last_change)
+             VALUES ('owner_notes', 'attributes', 'owner_notes', '', '2026-01-01T00:00:00Z');",
+        )
+        .expect("insert attributes table");
+    }
+    assert_eq!(list_gpkg_layers(&attr_path).expect("list").len(), 1);
+    assert!(matches!(
+        inspect_gpkg_overwrite_safety(&attr_path, "parcels").expect("inspect attr"),
+        GpkgOverwriteSafety::UnsafeRequireSaveAs { .. }
+    ));
+    assert!(matches!(
+        write_gpkg(&attr_path, &table, &GpkgWriteOptions::default()),
+        Err(GpkgError::UnsafeOverwrite { .. })
+    ));
+}
+
+#[test]
+fn gpkg_writes_valid_ogc_wkt1_for_projected_and_non4326_geographic_and_rejects_missing_wkt1() {
+    let dir = TempDir::new("gpkg_wkt1_req11");
+
+    for (tag, epsg, expected_prefix) in [
+        ("utm37", 32637u32, "PROJCS["),
+        ("webmerc", 3857u32, "PROJCS["),
+        ("pulkovo_geog", 4284u32, "GEOGCS["),
+        ("msk61", 6_336_101u32, "PROJCS["),
+    ] {
+        let crs = CrsSpec::from_epsg(epsg).expect("crs");
+        let mut builder = FeatureTableBuilder::new(crs, vec![])
+            .expect("builder")
+            .with_layer_name("test_layer");
+        builder
+            .push_row(
+                Some("1".to_owned()),
+                None,
+                Some(GeoJsonGeometry::Point(GeoPoint::new(47.2, 39.7))),
+                vec![],
+            )
+            .expect("row");
+        let table = builder.finish();
+        let path = dir.path().join(format!("{tag}.gpkg"));
+        write_gpkg(&path, &table, &GpkgWriteOptions::default()).expect("write gpkg");
+
+        // Inspect `gpkg_spatial_ref_sys` directly: definition must be valid OGC WKT1, never "undefined"!
+        let conn = Connection::open(&path).expect("open written gpkg");
+        let srs_id: i32 = conn
+            .query_row(
+                "SELECT srs_id FROM gpkg_contents WHERE table_name = 'test_layer'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("srs_id");
+        let def: String = conn
+            .query_row(
+                "SELECT definition FROM gpkg_spatial_ref_sys WHERE srs_id = ?1",
+                params![srs_id],
+                |r| r.get(0),
+            )
+            .expect("definition");
+        assert!(
+            !def.eq_ignore_ascii_case("undefined") && def.starts_with(expected_prefix),
+            "{tag} (srs_id={srs_id}) must write valid WKT1, got: {def}"
+        );
+        assert!(
+            CrsSpec::from_wkt(&def).is_ok(),
+            "{tag} WKT1 must parse cleanly: {def}"
+        );
+    }
+
+    // Proj4Projection::from_epsg(2154) lacks WKT1: write_gpkg must fail explicitly
+    // instead of writing non-compliant "undefined" into gpkg_spatial_ref_sys.
+    let lambert93 = CrsSpec::from_epsg(2154).expect("EPSG:2154");
+    let mut builder = FeatureTableBuilder::new(lambert93, vec![])
+        .expect("builder")
+        .with_layer_name("l93");
+    builder
+        .push_row(
+            Some("1".to_owned()),
+            None,
+            Some(GeoJsonGeometry::Point(GeoPoint::new(48.85, 2.35))),
+            vec![],
+        )
+        .expect("row");
+    let l93_table = builder.finish();
+    let l93_path = dir.path().join("l93.gpkg");
+    let err = write_gpkg(&l93_path, &l93_table, &GpkgWriteOptions::default())
+        .expect_err("CRS without WKT1 must fail explicitly per Req 11");
+    assert!(matches!(err, GpkgError::UnsupportedCrs { .. }));
+    assert!(
+        !l93_path.exists(),
+        "failed write must not leave partial file"
+    );
+}

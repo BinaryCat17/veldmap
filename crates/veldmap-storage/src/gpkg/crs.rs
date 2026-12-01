@@ -115,15 +115,25 @@ pub(super) fn ensure_gpkg_srs_row(conn: &Connection, crs: &CrsSpec) -> Result<i3
 
     if let Some(epsg) = crs.standard_epsg() {
         let srs_id = i32::from(epsg);
-        if srs_id != 4326 {
-            let def = crs.wkt().unwrap_or_else(|| "undefined".to_owned());
-            conn.execute(
-                "INSERT OR IGNORE INTO gpkg_spatial_ref_sys \
-                 (srs_name, srs_id, organization, organization_coordsys_id, definition, description) \
-                 VALUES (?1, ?2, 'EPSG', ?3, ?4, '')",
-                params![crs.label(), srs_id, srs_id, def],
-            )?;
+        if srs_id == 4326 && crs.is_geographic() {
+            return Ok(4326);
         }
+        let def = crs
+            .to_wkt1()
+            .filter(|w| !w.trim().is_empty() && !w.trim().eq_ignore_ascii_case("undefined"))
+            .ok_or_else(|| GpkgError::UnsupportedCrs {
+                srs_id,
+                detail: format!(
+                    "CRS '{}' lacks an OGC WKT1 definition required by GeoPackage 1.2+ Requirement 11",
+                    crs.label()
+                ),
+            })?;
+        conn.execute(
+            "INSERT OR IGNORE INTO gpkg_spatial_ref_sys \
+             (srs_name, srs_id, organization, organization_coordsys_id, definition, description) \
+             VALUES (?1, ?2, 'EPSG', ?3, ?4, '')",
+            params![crs.label(), srs_id, srs_id, def],
+        )?;
         return Ok(srs_id);
     }
 
@@ -135,7 +145,16 @@ pub(super) fn ensure_gpkg_srs_row(conn: &Connection, crs: &CrsSpec) -> Result<i3
             |r| r.get(0),
         )
         .unwrap_or(100_000);
-    let def = crs.wkt().unwrap_or_else(|| "undefined".to_owned());
+    let def = crs
+        .to_wkt1()
+        .filter(|w| !w.trim().is_empty() && !w.trim().eq_ignore_ascii_case("undefined"))
+        .ok_or_else(|| GpkgError::UnsupportedCrs {
+            srs_id,
+            detail: format!(
+                "CRS '{}' lacks an OGC WKT1 definition required by GeoPackage 1.2+ Requirement 11",
+                crs.label()
+            ),
+        })?;
     conn.execute(
         "INSERT OR IGNORE INTO gpkg_spatial_ref_sys \
          (srs_name, srs_id, organization, organization_coordsys_id, definition, description) \

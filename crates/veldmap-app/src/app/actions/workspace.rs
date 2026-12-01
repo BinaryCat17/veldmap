@@ -157,6 +157,10 @@ impl VeldmapApp {
                     self.toggle_measure_tool();
                     needs_repaint = true;
                 }
+                ToolbarAction::ToggleVectorEditor => {
+                    self.toggle_vector_editor();
+                    needs_repaint = true;
+                }
                 ToolbarAction::ToggleSwipeTool => {
                     self.toggle_swipe_tool();
                     needs_repaint = true;

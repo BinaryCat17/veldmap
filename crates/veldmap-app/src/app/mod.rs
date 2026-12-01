@@ -7,6 +7,7 @@
 //! overrides, and [`SceneState`] frame updates.
 
 mod actions;
+mod close_guard;
 mod dialog_events;
 mod dialogs;
 mod fonts;
@@ -56,7 +57,9 @@ use crate::ui::stac::StacUiState;
 use crate::ui::status_bar::{self, StatusBarInputs};
 use crate::ui::timeline_ribbon::TimelineRibbonState;
 use crate::ui::toolbar::ToolbarState;
+use crate::ui::vector_editor::VectorEditorUiState;
 
+use close_guard::{CloseDecision, CloseGuard};
 use dialogs::DialogHost;
 use fonts::build_font_definitions;
 use png_export::PngExportController;
@@ -135,6 +138,7 @@ struct UiPanels {
     draw_aoi_active: bool,
     crs_picker: CrsPickerState,
     measure: MeasureUiState,
+    vector_editor: VectorEditorUiState,
     toolbar: ToolbarState,
     export_geotiff: ExportGeoTiffModalState,
 }
@@ -155,6 +159,7 @@ impl UiPanels {
             draw_aoi_active: false,
             crs_picker: CrsPickerState::default(),
             measure: MeasureUiState::default(),
+            vector_editor: VectorEditorUiState::default(),
             toolbar: ToolbarState::default(),
             export_geotiff: ExportGeoTiffModalState::default(),
         }
@@ -198,6 +203,7 @@ pub struct VeldmapApp {
     context_menu_geo: Option<(f64, f64)>,
     status_notice: StatusNotice,
     clock_anchor_date: UtcDate,
+    close_guard: CloseGuard,
 }
 
 impl Drop for VeldmapApp {
@@ -426,6 +432,7 @@ impl VeldmapApp {
             context_menu_geo: None,
             status_notice: StatusNotice::default(),
             clock_anchor_date,
+            close_guard: CloseGuard::default(),
         };
 
         if startup_files.iter().any(|p| is_project_path(p)) {
@@ -549,6 +556,24 @@ impl VeldmapApp {
 }
 
 impl eframe::App for VeldmapApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept OS window close inside `App::logic` (not solely `App::ui`)
+        // because `eframe 0.37`'s `update_logic_only` skips `App::ui` when the
+        // root window is minimized/occluded on taskbar/Dock close.
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested {
+            let has_unsaved = self.scene.vectors().has_dirty_layers();
+            if self.close_guard.on_close_requested(has_unsaved)
+                == CloseDecision::CancelCloseAndPrompt
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Drain native file dialogs, PNG readback/encode completions & scene I/O events BEFORE `begin_frame`.

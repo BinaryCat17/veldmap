@@ -28,6 +28,7 @@ use crate::storage::sites::{
 };
 use crate::ui::context_drawer::ContextDrawerTab;
 
+use super::close_guard::PendingDestructiveAction;
 use super::restore_requests::build_layer_open_spec;
 use super::{VeldmapApp, resolve_domain_pack_id};
 
@@ -404,10 +405,24 @@ impl VeldmapApp {
         Some(cloned)
     }
 
-    /// Activate a saved or curated starter [`SavedSite`], replacing the live
-    /// workspace while enforcing trust boundaries and surfacing an explicit
-    /// notice when `Offline Mode` is active with remote sources.
+    /// Activate a saved or curated starter [`SavedSite`], intercepting via
+    /// [`super::close_guard::CloseGuard`] when unsaved boundary edits exist so work is never lost.
     pub(super) fn apply_site(&mut self, site: &SavedSite, trust: AuthTrust) {
+        let is_dirty = self.scene.vectors().has_dirty_layers();
+        if let Some(PendingDestructiveAction::ApplySite { site, trust }) =
+            self.close_guard.request_action(
+                PendingDestructiveAction::ApplySite {
+                    site: Box::new(site.clone()),
+                    trust,
+                },
+                is_dirty,
+            )
+        {
+            self.apply_site_now(&site, trust);
+        }
+    }
+
+    pub(super) fn apply_site_now(&mut self, site: &SavedSite, trust: AuthTrust) {
         let has_remote = site.has_remote_sources();
         let mut workspace = site.workspace.clone();
         workspace.normalize();
@@ -427,9 +442,24 @@ impl VeldmapApp {
     }
 
     /// Replace the active workspace with a loaded `.veldmap.json` project file,
-    /// enforcing imported-project credential trust boundaries and emitting a
-    /// single clean `session.json` snapshot.
+    /// intercepting via [`super::close_guard::CloseGuard`] when unsaved boundary edits exist.
     pub(super) fn apply_loaded_project(&mut self, project: ProjectFile, source_path: &Path) {
+        let is_dirty = self.scene.vectors().has_dirty_layers();
+        if let Some(PendingDestructiveAction::ApplyProject {
+            project,
+            source_path,
+        }) = self.close_guard.request_action(
+            PendingDestructiveAction::ApplyProject {
+                project: Box::new(project),
+                source_path: source_path.to_path_buf(),
+            },
+            is_dirty,
+        ) {
+            self.apply_loaded_project_now(*project, &source_path);
+        }
+    }
+
+    pub(super) fn apply_loaded_project_now(&mut self, project: ProjectFile, source_path: &Path) {
         self.apply_workspace_snapshot(
             project.workspace,
             AuthTrust::ImportedProject,

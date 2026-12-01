@@ -29,6 +29,12 @@ pub enum FeatureTableError {
     ColumnCountMismatch { expected: usize, got: usize },
     #[error("duplicate column name in feature table schema: '{0}'")]
     DuplicateColumn(String),
+    #[error("feature row index {row} out of bounds (table has {len} rows)")]
+    RowOutOfBounds { row: usize, len: usize },
+    #[error("column not found in feature table schema: '{0}'")]
+    ColumnNotFound(String),
+    #[error("column name cannot be empty")]
+    EmptyColumnName,
 }
 
 /// Column data type in a [`FeatureTable`].
@@ -490,15 +496,15 @@ impl FeatureTableBuilder {
 /// 3D unit-sphere antimeridian-safe `rstar` spatial index.
 #[derive(Clone, Debug)]
 pub struct FeatureTable {
-    source_crs: CrsSpec,
-    layer_name: Option<String>,
-    schema: Vec<ColumnSchema>,
-    columns: Vec<AttributeColumn>,
-    column_index: HashMap<String, usize>,
-    geometries: Vec<Option<GeoJsonGeometry>>,
-    feature_ids: Vec<String>,
-    names: Vec<Option<String>>,
-    spatial_index: FeatureSpatialIndex,
+    pub(super) source_crs: CrsSpec,
+    pub(super) layer_name: Option<String>,
+    pub(super) schema: Vec<ColumnSchema>,
+    pub(super) columns: Vec<AttributeColumn>,
+    pub(super) column_index: HashMap<String, usize>,
+    pub(super) geometries: Vec<Option<GeoJsonGeometry>>,
+    pub(super) feature_ids: Vec<String>,
+    pub(super) names: Vec<Option<String>>,
+    pub(super) spatial_index: FeatureSpatialIndex,
 }
 
 impl FeatureTable {

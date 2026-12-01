@@ -93,6 +93,38 @@ pub fn polyline_length_m(points: &[GeoPoint]) -> f64 {
         .sum()
 }
 
+/// Project an open WGS84 polyline into `crs` and compute its planar
+/// (source-CRS) length in SI metres (`source_units * linear_unit_to_metres`).
+///
+/// Returns `None` for geographic CRSs or if any finite vertex fails projection
+/// into `crs`.
+pub fn planar_polyline_length_m(points: &[GeoPoint], crs: &CrsSpec) -> Option<f64> {
+    let unit_m = crs.linear_unit_to_metres()?;
+    let mut projected = Vec::with_capacity(points.len());
+    for &pt in points {
+        if !pt.is_finite() {
+            continue;
+        }
+        projected.push(crs.from_wgs84(pt)?);
+    }
+    if projected.len() < 2 {
+        return Some(0.0);
+    }
+    let mut total_units = 0.0;
+    for w in projected.windows(2) {
+        let seg = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        if seg.is_finite() {
+            total_units += seg;
+        }
+    }
+    let len_m = total_units * unit_m;
+    Some(if len_m.is_finite() {
+        len_m.max(0.0)
+    } else {
+        0.0
+    })
+}
+
 fn compute_ring_polygon_area(pts: &[GeoPoint]) -> (f64, f64) {
     let g = Geodesic::wgs84();
     let mut pa = PolygonArea::new(&g, Winding::CounterClockwise);

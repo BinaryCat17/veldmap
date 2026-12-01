@@ -35,7 +35,7 @@ pub use footprint::FootprintBounds;
 pub use geodesic::{
     GeodesicPolygonMeasurement, PlanarAreaWarning, PlanarPolygonMeasurement,
     geodesic_geometry_area_m2, planar_geometry_area_m2, planar_polygon_measurement,
-    planar_ring_perimeter_and_area, planar_ring_signed_area_units2,
+    planar_polyline_length_m, planar_ring_perimeter_and_area, planar_ring_signed_area_units2,
     planar_wgs84_polygon_measurement, polygon_area_m2, polyline_length_m, ring_perimeter_and_area,
 };
 pub(crate) use geodesy::{EQUATORIAL_CIRCUMFERENCE_M, unwind as unwind_lon_deg};

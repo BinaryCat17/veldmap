@@ -139,6 +139,9 @@ pub fn web_mercator_lat_deg(merc_rad: f64) -> f64 {
     merc_rad.sinh().atan().to_degrees()
 }
 
+/// Canonical OGC WKT1 definition for Spherical Web Mercator (`EPSG:3857`).
+const WEB_MERCATOR_WKT1: &str = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1,AUTHORITY["EPSG","9001"]],EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs"],AUTHORITY["EPSG","3857"]]"#;
+
 impl Projection {
     /// Construct a named in-house Transverse Mercator projection.
     pub fn transverse_named(system: System, name: impl Into<Arc<str>>) -> Self {
@@ -200,6 +203,22 @@ impl Projection {
                 .is_none()
                 .then(|| system.to_wkt1(name.as_deref())),
             Self::Proj4(proj) => proj.wkt().map(str::to_owned),
+        }
+    }
+
+    /// Synthesize or return a valid OGC WKT1 (`PROJCS[...]`) definition for
+    /// GeoPackage 1.2+ Req 11 and `.prj` sidecar export.
+    ///
+    /// Covers [`Self::WebMercator`], all in-house [`Self::Transverse`] systems
+    /// (UTM, Pulkovo Gauss-Kruger, MSK-61, and custom TM, including standard
+    /// `AUTHORITY["EPSG",...]` when known), and retained WKT1 on
+    /// [`Self::Proj4`]. Returns `None` for `Proj4` projections constructed from
+    /// `crs-definitions` EPSG codes, raw PROJ strings, or WKT2 without WKT1.
+    pub fn to_wkt1(&self) -> Option<String> {
+        match self {
+            Self::WebMercator => Some(WEB_MERCATOR_WKT1.to_owned()),
+            Self::Transverse { system, name } => Some(system.to_wkt1(name.as_deref())),
+            Self::Proj4(proj) => proj.wkt1().map(str::to_owned),
         }
     }
 
@@ -580,8 +599,12 @@ impl System {
             ("user_unit", "")
         };
         let clean_name = name.replace('"', "'");
+        let proj_auth = self
+            .standard_epsg()
+            .map(|code| format!(r#",AUTHORITY["EPSG","{code}"]"#))
+            .unwrap_or_default();
         format!(
-            r#"PROJCS["{clean_name}",GEOGCS["{geog_name}",DATUM["{datum_name}",SPHEROID["{sph_name}",{a},{inv_f}]{towgs}],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",{}],PARAMETER["central_meridian",{}],PARAMETER["scale_factor",{}],PARAMETER["false_easting",{fe_units}],PARAMETER["false_northing",{fn_units}],UNIT["{unit_name}",{unit_m}{unit_auth}]]"#,
+            r#"PROJCS["{clean_name}",GEOGCS["{geog_name}",DATUM["{datum_name}",SPHEROID["{sph_name}",{a},{inv_f}]{towgs}],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",{}],PARAMETER["central_meridian",{}],PARAMETER["scale_factor",{}],PARAMETER["false_easting",{fe_units}],PARAMETER["false_northing",{fn_units}],UNIT["{unit_name}",{unit_m}{unit_auth}]{proj_auth}]"#,
             self.origin_lat_deg, self.central_meridian_deg, self.scale,
         )
     }

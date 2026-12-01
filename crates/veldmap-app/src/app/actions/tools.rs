@@ -16,8 +16,13 @@ use crate::ui::hud::SwipeHudAction;
 use crate::ui::layers::LayerUiAction;
 use crate::ui::measure::MeasureAction;
 use crate::ui::settings::SettingsTab;
+use crate::ui::vector_editor::{UnsavedPromptAction, VectorEditorAction};
+use crate::vectors::{
+    EditSavePolicy, ProjectedEditHandle, VectorEdit, VectorEditTool, VectorFormatKind,
+};
 
 use super::super::VeldmapApp;
+use super::super::close_guard::PendingDestructiveAction;
 use super::super::viewport_input::{ViewportEvent, ViewportToolMode};
 
 impl VeldmapApp {
@@ -210,9 +215,10 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 AnalyticsUiAction::DrawPolygonAoi => {
-                    self.set_measure_mode(MeasureMode::Area);
+                    self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
                     self.set_status_notice(
-                        "Click vertices on the globe, then click 'Use as Zonal AOI'.".to_owned(),
+                        "Click vertices on the globe, then click Finish and Save As .gpkg / .geojson."
+                            .to_owned(),
                     );
                     needs_repaint = true;
                 }
@@ -239,11 +245,62 @@ impl VeldmapApp {
         &mut self,
         ctx: &egui::Context,
         ev: ViewportEvent,
+        edit_handles: &[ProjectedEditHandle],
     ) -> bool {
         match ev {
             ViewportEvent::MeasurePoint(clicked_pt) => {
                 self.scene.mutate_measure(|m| m.add_point(clicked_pt));
                 self.panels.measure.clear_notice();
+                true
+            }
+            ViewportEvent::EditVectorClick { point, screen_pos } => {
+                let ppp = super::super::clamped_ppp(ctx);
+                let vp_h_pt = self
+                    .viewport
+                    .viewport_rect()
+                    .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
+                        f64::from(r.height())
+                    })
+                    .max(1.0);
+                let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
+                let changed = self.scene.mutate_vector_edit(|ed, vecs| {
+                    ed.handle_map_click(
+                        point,
+                        [screen_pos.x, screen_pos.y],
+                        tol_m,
+                        edit_handles,
+                        vecs,
+                    )
+                });
+                if changed {
+                    self.panels.vector_editor.invalidate_drafts();
+                }
+                changed
+            }
+            ViewportEvent::EditVertexDrag {
+                vertex_index,
+                point,
+                started,
+                finished,
+            } => {
+                let changed = self.scene.mutate_vector_edit(|ed, vecs| {
+                    if started || !ed.is_dragging_vertex() {
+                        let _ = ed.begin_vertex_drag(vertex_index, vecs);
+                    }
+                    let mut dirty = ed.update_vertex_drag(point, vecs);
+                    if finished {
+                        dirty |= ed.finish_vertex_drag(vecs);
+                    }
+                    dirty
+                });
+                if finished {
+                    self.panels.vector_editor.invalidate_drafts();
+                }
+                changed
+            }
+            ViewportEvent::EditVertexDragCancelled => {
+                self.scene
+                    .mutate_vector_edit(|ed, vecs| ed.cancel_vertex_drag(vecs));
                 true
             }
             ViewportEvent::MapClick {
@@ -326,6 +383,267 @@ impl VeldmapApp {
             SwipeHudAction::Close => {
                 self.set_viewport_tool(ViewportToolMode::Navigate, None);
                 true
+            }
+        }
+    }
+
+    pub(in crate::app) fn apply_vector_editor_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: Vec<VectorEditorAction>,
+        frame: &eframe::Frame,
+    ) -> bool {
+        let mut needs_repaint = false;
+        for action in actions {
+            match action {
+                VectorEditorAction::StartNewLayer => {
+                    self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
+                    needs_repaint = true;
+                }
+                VectorEditorAction::StartEditingLayer(id) => {
+                    self.start_editing_vector_layer(id, VectorEditTool::SelectAndEdit);
+                    needs_repaint = true;
+                }
+                VectorEditorAction::StopEditing => {
+                    self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                    needs_repaint = true;
+                }
+                VectorEditorAction::SetTool(tool) => {
+                    self.scene
+                        .mutate_vector_edit(|ed, vecs| ed.set_tool(tool, vecs));
+                    self.viewport.cancel_edit_drag();
+                    needs_repaint = true;
+                }
+                VectorEditorAction::FinishDraft => {
+                    let res = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs));
+                    match res {
+                        Ok(Some(_)) => {
+                            self.panels.vector_editor.invalidate_drafts();
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                        }
+                    }
+                    needs_repaint = true;
+                }
+                VectorEditorAction::CancelDraft => {
+                    self.scene
+                        .mutate_vector_edit(|ed, vecs| ed.cancel_draft(vecs));
+                    needs_repaint = true;
+                }
+                VectorEditorAction::DeleteSelectedFeature => {
+                    let _ = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.delete_selected_feature(vecs));
+                    self.panels.vector_editor.invalidate_drafts();
+                    needs_repaint = true;
+                }
+                VectorEditorAction::DeleteSelectedVertex => {
+                    if let Err(err) = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs))
+                    {
+                        self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                    }
+                    needs_repaint = true;
+                }
+                VectorEditorAction::Undo => {
+                    let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.undo(vecs));
+                    self.panels.vector_editor.invalidate_drafts();
+                    needs_repaint = true;
+                }
+                VectorEditorAction::Redo => {
+                    let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.redo(vecs));
+                    self.panels.vector_editor.invalidate_drafts();
+                    needs_repaint = true;
+                }
+                VectorEditorAction::SetFeatureName(name) => {
+                    let _ = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.set_selected_feature_name(name, vecs));
+                    self.panels.vector_editor.invalidate_drafts();
+                    needs_repaint = true;
+                }
+                VectorEditorAction::SetAttribute { column, value } => {
+                    if let Err(err) = self.scene.mutate_vector_edit(|ed, vecs| {
+                        ed.set_selected_attribute(&column, value, vecs)
+                    }) {
+                        self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                    }
+                    self.panels.vector_editor.invalidate_drafts();
+                    needs_repaint = true;
+                }
+                VectorEditorAction::AddColumn { name, data_type } => {
+                    if let Err(err) = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.add_column(name, data_type, vecs))
+                    {
+                        self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                    }
+                    self.panels.vector_editor.invalidate_drafts();
+                    needs_repaint = true;
+                }
+                VectorEditorAction::SaveInPlace => {
+                    let res = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.save_in_place(vecs));
+                    match res {
+                        Ok(path) => {
+                            self.persist_session_snapshot(false, std::slice::from_ref(&path));
+                            self.set_status_notice(format!(
+                                "Saved {}",
+                                crate::display_name_from_path(&path)
+                            ));
+                            self.maybe_resume_guarded_action_after_save(ctx);
+                        }
+                        Err(err) => {
+                            self.scene
+                                .mutate_vector_edit(|ed, _| ed.set_notice(err.clone()));
+                            self.set_status_notice(err);
+                        }
+                    }
+                    needs_repaint = true;
+                }
+                VectorEditorAction::SaveAsGeoPackage => {
+                    if let Some(id) = self.scene.vector_edit().target_layer_id() {
+                        self.trigger_save_vector_layer_dialog(
+                            id,
+                            VectorFormatKind::GeoPackage,
+                            frame,
+                        );
+                        needs_repaint = true;
+                    }
+                }
+                VectorEditorAction::SaveAsGeoJson => {
+                    if let Some(id) = self.scene.vector_edit().target_layer_id() {
+                        self.trigger_save_vector_layer_dialog(id, VectorFormatKind::GeoJson, frame);
+                        needs_repaint = true;
+                    }
+                }
+                VectorEditorAction::PromoteToZonalAnalytics => {
+                    if let Some(id) = self.scene.vector_edit().target_layer_id() {
+                        self.panels.context_drawer.open = true;
+                        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
+                        self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
+                        self.panels.context_drawer.analytics.selected_vector_id = Some(id);
+                        self.set_status_notice(
+                            "Boundary layer selected as Zonal Analytics AOI.".to_owned(),
+                        );
+                        needs_repaint = true;
+                    }
+                }
+                VectorEditorAction::PromoteToStacAoi => {
+                    if let Some(id) = self.scene.vector_edit().target_layer_id() {
+                        let _ = self.apply_layer_actions(
+                            vec![LayerUiAction::UseVectorAsStacAoi(id)],
+                            frame,
+                        );
+                        needs_repaint = true;
+                    }
+                }
+            }
+        }
+        needs_repaint
+    }
+
+    pub(in crate::app) fn apply_unsaved_prompt_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: UnsavedPromptAction,
+        frame: &eframe::Frame,
+    ) -> bool {
+        match action {
+            UnsavedPromptAction::Cancel => {
+                self.close_guard.cancel();
+                true
+            }
+            UnsavedPromptAction::Discard => {
+                if let Some(pending) = self.close_guard.confirm_discard() {
+                    self.execute_pending_destructive_action(ctx, pending);
+                }
+                true
+            }
+            UnsavedPromptAction::Save => {
+                let target_id = self
+                    .close_guard
+                    .pending()
+                    .and_then(PendingDestructiveAction::target_vector_id)
+                    .or_else(|| self.scene.vectors().first_dirty_layer_id());
+                let Some(id) = target_id else {
+                    self.close_guard.cancel();
+                    return true;
+                };
+                self.close_guard.mark_resume_after_save();
+                self.start_editing_vector_layer(id, VectorEditTool::SelectAndEdit);
+                let summary = self.scene.vector_editor_summary();
+                if matches!(summary.save_policy, EditSavePolicy::InPlaceAllowed { .. }) {
+                    let res = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.save_in_place(vecs));
+                    match res {
+                        Ok(path) => {
+                            self.persist_session_snapshot(false, std::slice::from_ref(&path));
+                            self.set_status_notice(format!(
+                                "Saved {}",
+                                crate::display_name_from_path(&path)
+                            ));
+                            self.maybe_resume_guarded_action_after_save(ctx);
+                        }
+                        Err(err) => {
+                            self.close_guard.clear_resume_after_save();
+                            self.scene
+                                .mutate_vector_edit(|ed, _| ed.set_notice(err.clone()));
+                            self.set_status_notice(err);
+                        }
+                    }
+                } else {
+                    self.trigger_save_vector_layer_dialog(id, VectorFormatKind::GeoPackage, frame);
+                }
+                true
+            }
+        }
+    }
+
+    pub(in crate::app) fn maybe_resume_guarded_action_after_save(&mut self, ctx: &egui::Context) {
+        let still_dirty = match self.close_guard.pending() {
+            Some(PendingDestructiveAction::RemoveVectorLayer { id }) => {
+                self.scene.vectors().is_layer_dirty(*id)
+            }
+            Some(_) => self.scene.vectors().has_dirty_layers(),
+            None => false,
+        };
+        if let Some(action) = self.close_guard.take_resumed_after_save(still_dirty) {
+            self.execute_pending_destructive_action(ctx, action);
+        }
+    }
+
+    fn execute_pending_destructive_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: PendingDestructiveAction,
+    ) {
+        match action {
+            PendingDestructiveAction::CloseApp => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            PendingDestructiveAction::ApplySite { site, trust } => {
+                self.apply_site_now(&site, trust);
+            }
+            PendingDestructiveAction::ApplyProject {
+                project,
+                source_path,
+            } => {
+                self.apply_loaded_project_now(*project, &source_path);
+            }
+            PendingDestructiveAction::RemoveVectorLayer { id } => {
+                let is_persisted = self.scene.vectors().is_persisted(id);
+                let changed = self.scene.edit_vector(id, VectorEdit::Remove);
+                if changed && is_persisted {
+                    self.persist_session_snapshot(false, &[]);
+                }
             }
         }
     }

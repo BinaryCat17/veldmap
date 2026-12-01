@@ -340,3 +340,97 @@ fn spatial_index_and_table_regression_edge_cases() {
     assert_eq!(int_col.get(0), AttributeValue::Null);
     assert_eq!(int_col.get(1), AttributeValue::Int(i64::MIN));
 }
+
+#[test]
+fn feature_table_mutation_helpers_keep_columns_ids_and_rstar_in_sync() {
+    let utm = CrsSpec::from_epsg(32632).expect("EPSG:32632");
+    let mut table = FeatureTable::new_with_schema(
+        utm.clone(),
+        Some("fields".to_owned()),
+        vec![
+            ColumnSchema::new("name", AttributeType::Text),
+            ColumnSchema::new("score", AttributeType::Int),
+        ],
+    )
+    .expect("new_with_schema");
+    assert_eq!(table.layer_name(), Some("fields"));
+    assert!(table.is_empty());
+
+    let p0 = GeoJsonGeometry::Polygon(Polygon::new(Ring {
+        points: vec![
+            GeoPoint::new(48.0, 11.0),
+            GeoPoint::new(48.0, 11.1),
+            GeoPoint::new(48.1, 11.1),
+            GeoPoint::new(48.1, 11.0),
+        ],
+    }));
+    let r0 = table
+        .push_feature(
+            Some("F1".to_owned()),
+            Some("North Plot".to_owned()),
+            Some(p0),
+            &[(
+                "name".to_owned(),
+                AttributeValue::Text("North Plot".to_owned()),
+            )],
+        )
+        .expect("push r0");
+    assert_eq!(r0, 0);
+    assert_eq!(table.feature_id(0), Some("F1"));
+    assert_eq!(table.attribute(0, "score"), Some(AttributeValue::Null));
+    assert_eq!(table.hit_test(GeoPoint::new(48.05, 11.05), 0.0), vec![0]);
+
+    // Collision-free duplicate ID allocation.
+    let r1 = table
+        .push_feature(
+            Some("F1".to_owned()),
+            None,
+            Some(GeoJsonGeometry::Point(GeoPoint::new(48.5, 11.5))),
+            &[],
+        )
+        .expect("push r1");
+    assert_eq!(r1, 1);
+    assert_eq!(table.feature_id(1), Some("F1_2"));
+
+    // Mutate geometry and verify rstar reflects the moved location.
+    table
+        .set_geometry(1, Some(GeoJsonGeometry::Point(GeoPoint::new(49.0, 12.0))))
+        .expect("set_geometry");
+    assert!(table.hit_test(GeoPoint::new(48.5, 11.5), 100.0).is_empty());
+    assert_eq!(table.hit_test(GeoPoint::new(49.0, 12.0), 100.0), vec![1]);
+
+    // Attribute updates and schema extension.
+    table
+        .set_attribute(0, "score", AttributeValue::Text("42".to_owned()))
+        .expect("coerce text to int");
+    assert_eq!(table.attribute(0, "score"), Some(AttributeValue::Int(42)));
+    table
+        .add_column(ColumnSchema::new("irrigated", AttributeType::Bool))
+        .expect("add_column");
+    assert_eq!(table.attribute(0, "irrigated"), Some(AttributeValue::Null));
+    table
+        .set_attribute(0, "irrigated", AttributeValue::Bool(true))
+        .expect("set bool");
+    assert_eq!(
+        table.attribute(0, "irrigated"),
+        Some(AttributeValue::Bool(true))
+    );
+    assert!(matches!(
+        table.add_column(ColumnSchema::new("SCORE", AttributeType::Float)),
+        Err(FeatureTableError::DuplicateColumn(_))
+    ));
+
+    // Removing row 0 shifts row 1 -> 0 and rebuilds rstar cleanly.
+    table.remove_feature(0).expect("remove row 0");
+    assert_eq!(table.len(), 1);
+    assert_eq!(table.feature_id(0), Some("F1_2"));
+    assert_eq!(table.hit_test(GeoPoint::new(49.0, 12.0), 100.0), vec![0]);
+    assert!(table.hit_test(GeoPoint::new(48.05, 11.05), 0.0).is_empty());
+
+    // Planar polyline length works on projected UTM and returns None on WGS84.
+    let line = [GeoPoint::new(48.0, 11.0), GeoPoint::new(48.01, 11.0)];
+    let planar_len = crate::geo::planar_polyline_length_m(&line, &utm).expect("utm line length");
+    let geo_len = crate::geo::polyline_length_m(&line);
+    assert!((planar_len - geo_len).abs() < 2.0);
+    assert!(crate::geo::planar_polyline_length_m(&line, &CrsSpec::wgs84()).is_none());
+}

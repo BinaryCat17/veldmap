@@ -64,9 +64,9 @@ pub use gazetteer::{
     MAX_GAZETTEER_NAME_BYTES, MAX_GAZETTEER_UNCOMPRESSED_BYTES,
 };
 pub use gpkg::{
-    GpkgError, GpkgLayerInfo, GpkgReadOptions, GpkgWriteOptions, MAX_GPKG_FEATURES,
-    MAX_GPKG_FILE_BYTES, MAX_GPKG_GEOMETRY_BYTES, list_gpkg_layers, open_gpkg_readwrite, read_gpkg,
-    register_gpkg_rtree_functions, write_gpkg,
+    GpkgError, GpkgLayerInfo, GpkgOverwriteSafety, GpkgReadOptions, GpkgWriteOptions,
+    MAX_GPKG_FEATURES, MAX_GPKG_FILE_BYTES, MAX_GPKG_GEOMETRY_BYTES, inspect_gpkg_overwrite_safety,
+    list_gpkg_layers, open_gpkg_readwrite, read_gpkg, register_gpkg_rtree_functions, write_gpkg,
 };
 pub use host::detect_memory_budget;
 pub use paths::StoragePaths;

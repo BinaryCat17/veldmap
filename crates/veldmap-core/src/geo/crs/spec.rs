@@ -193,6 +193,25 @@ impl CrsSpec {
         }
     }
 
+    /// Synthesize or return a valid OGC WKT1 (`GEOGCS[...]` / `PROJCS[...]`)
+    /// definition satisfying OGC GeoPackage 1.2+ Requirement 11.
+    ///
+    /// Covers WGS 84 and non-4326 [`Self::Geographic`] datums,
+    /// [`Projection::WebMercator`], all [`Projection::Transverse`] systems
+    /// (UTM, Pulkovo GK, MSK-61, and custom TM with `AUTHORITY` when standard),
+    /// and retained WKT1 on `Proj4`-backed CRSs. Returns `None` for
+    /// `Proj4Projection::from_epsg`, raw PROJ strings, or WKT2 definitions that
+    /// lack a WKT1 representation.
+    pub fn to_wkt1(&self) -> Option<String> {
+        match self {
+            Self::Projected(p) => p.to_wkt1(),
+            Self::Geographic {
+                datum, epsg, label, ..
+            } => Some(format_geographic_wkt1(*datum, *epsg, label)),
+            Self::GeographicProj(p) => p.wkt1().map(str::to_owned),
+        }
+    }
+
     /// Scale factor from this CRS's native linear units to metres, or `None`
     /// for geographic (degree-based) coordinate systems.
     pub fn linear_unit_to_metres(&self) -> Option<f64> {
@@ -260,6 +279,54 @@ impl CrsSpec {
         };
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
+}
+
+/// Canonical OGC WKT1 definition for WGS 84 (`EPSG:4326`).
+const WGS84_GEOG_WKT1: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]]"#;
+
+fn format_geographic_wkt1(datum: Datum, epsg: Option<u16>, label: &str) -> String {
+    if epsg == Some(4326) && datum.is_wgs84() {
+        return WGS84_GEOG_WKT1.to_owned();
+    }
+    let (geog_name, datum_name, sph_name) = match epsg {
+        Some(4284) => ("Pulkovo 1942", "Pulkovo_1942", "Krassowsky 1940"),
+        Some(4269) => ("NAD83", "North_American_Datum_1983", "GRS 1980"),
+        Some(4258) => (
+            "ETRS89",
+            "European_Terrestrial_Reference_System_1989",
+            "GRS 1980",
+        ),
+        Some(4277) => ("OSGB36", "OSGB_1936", "Airy 1830"),
+        _ if datum.is_wgs84() => ("WGS 84", "WGS_1984", "WGS 84"),
+        _ if datum.same_datum(&PULKOVO_1942) => ("Pulkovo 1942", "Pulkovo_1942", "Krassowsky 1940"),
+        _ => (label.trim(), "User_Datum", "User_Ellipsoid"),
+    };
+    let clean_name = if geog_name.is_empty() {
+        "User Geographic".to_owned()
+    } else {
+        geog_name.replace('"', "'")
+    };
+    let a = datum.ellipsoid.semi_major_m;
+    let inv_f = if datum.ellipsoid.flattening > 0.0 {
+        1.0 / datum.ellipsoid.flattening
+    } else {
+        0.0
+    };
+    let tw = datum.to_towgs84();
+    let towgs = if datum.is_wgs84() {
+        String::new()
+    } else {
+        format!(
+            ",TOWGS84[{},{},{},{},{},{},{}]",
+            tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6]
+        )
+    };
+    let auth = epsg
+        .map(|code| format!(r#",AUTHORITY["EPSG","{code}"]"#))
+        .unwrap_or_default();
+    format!(
+        r#"GEOGCS["{clean_name}",DATUM["{datum_name}",SPHEROID["{sph_name}",{a},{inv_f}]{towgs}],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]]{auth}]"#
+    )
 }
 
 /// Datum preset choice for custom Transverse Mercator definitions (e.g., MSK-xx).

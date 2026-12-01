@@ -70,6 +70,7 @@ pub enum DrawVectorId {
     StacHighlight,
     AnalyticsHighlight,
     SelectedFeature,
+    EditOverlay,
 }
 
 /// Draped GeoJSON / GeoPackage / Shapefile / measurement vector layer drawn in

@@ -6,6 +6,10 @@
 use eframe::egui;
 use veldmap_core::geo::{Camera, GeoPoint, ZOOM_PER_CLICK};
 
+use crate::vectors::{
+    EDIT_HANDLE_HIT_RADIUS_PT, EditHandleKind, ProjectedEditHandle, VectorEditSession,
+};
+
 use super::viewport_geo::{aoi_drag_bbox, compute_viewport_bbox};
 
 /// Logical scroll points mapped to one discrete globe zoom notch.
@@ -44,6 +48,7 @@ pub(super) enum ViewportToolMode {
     Measure,
     DrawAoiBox,
     Swipe,
+    EditVector,
 }
 
 /// Interactive geodetic or swipe event captured by
@@ -55,6 +60,17 @@ pub(super) enum ViewportEvent {
         point: GeoPoint,
         screen_pos: egui::Pos2,
     },
+    EditVectorClick {
+        point: GeoPoint,
+        screen_pos: egui::Pos2,
+    },
+    EditVertexDrag {
+        vertex_index: usize,
+        point: GeoPoint,
+        started: bool,
+        finished: bool,
+    },
+    EditVertexDragCancelled,
     AoiBox {
         bbox: [f64; 4],
         finished: bool,
@@ -75,6 +91,8 @@ pub(super) struct ViewportInputCtx<'a> {
     pub(super) rect: egui::Rect,
     pub(super) tool_mode: ViewportToolMode,
     pub(super) swipe_divider_x: Option<f32>,
+    pub(super) edit_handles: &'a [ProjectedEditHandle],
+    pub(super) edit_draw_crosshair: bool,
 }
 
 /// Half-width hit radius (logical points) for split-screen swipe divider
@@ -120,6 +138,7 @@ pub(super) struct ViewportInteraction {
     cursor_screen_pos: Option<egui::Pos2>,
     aoi_drag_start: Option<(f64, f64)>,
     swipe_dragging: bool,
+    edit_handle_dragging: Option<usize>,
     last_viewport_rect: Option<egui::Rect>,
     hud_bounds: HudBounds,
     last_viewport_height_px: f64,
@@ -133,6 +152,7 @@ impl Default for ViewportInteraction {
             cursor_screen_pos: None,
             aoi_drag_start: None,
             swipe_dragging: false,
+            edit_handle_dragging: None,
             last_viewport_rect: None,
             hud_bounds: HudBounds::default(),
             last_viewport_height_px: 800.0,
@@ -164,6 +184,7 @@ impl ViewportInteraction {
         self.last_viewport_rect = None;
         self.hud_bounds.clear();
         self.swipe_dragging = false;
+        self.edit_handle_dragging = None;
     }
 
     pub(super) fn set_compass_rect(&mut self, rect: egui::Rect) {
@@ -184,6 +205,10 @@ impl ViewportInteraction {
 
     pub(super) fn cancel_swipe_drag(&mut self) {
         self.swipe_dragging = false;
+    }
+
+    pub(super) fn cancel_edit_drag(&mut self) {
+        self.edit_handle_dragging = None;
     }
 
     pub(super) fn set_hud_rects(
@@ -445,6 +470,75 @@ impl ViewportInteraction {
         }
     }
 
+    fn handle_edit_vertex_drag(
+        &mut self,
+        camera: &Camera,
+        input: ViewportInputCtx<'_>,
+        shift_held: bool,
+    ) -> Option<ViewportEvent> {
+        if input.tool_mode != ViewportToolMode::EditVector {
+            return self
+                .edit_handle_dragging
+                .take()
+                .map(|_| ViewportEvent::EditVertexDragCancelled);
+        }
+
+        let mut just_started = false;
+        if self.edit_handle_dragging.is_none()
+            && !shift_held
+            && input.response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(origin) = input
+                .ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| input.response.interact_pointer_pos())
+            && !self.is_over_hud(origin)
+            && let Some(EditHandleKind::Vertex { vertex_index }) =
+                VectorEditSession::hit_test_handle(
+                    input.edit_handles,
+                    [origin.x, origin.y],
+                    EDIT_HANDLE_HIT_RADIUS_PT,
+                )
+        {
+            self.edit_handle_dragging = Some(vertex_index);
+            just_started = true;
+        }
+
+        let vertex_index = self.edit_handle_dragging?;
+        input.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+
+        if input.response.dragged_by(egui::PointerButton::Primary)
+            && let Some(pos) = input.response.interact_pointer_pos()
+            && let Some((lat, lon)) = self.probe_screen_pos(camera, input.rect, pos)
+        {
+            Some(ViewportEvent::EditVertexDrag {
+                vertex_index,
+                point: GeoPoint::new(lat, lon),
+                started: just_started,
+                finished: false,
+            })
+        } else if input.response.drag_stopped_by(egui::PointerButton::Primary)
+            || !input.ctx.input(|i| i.pointer.primary_down())
+        {
+            self.edit_handle_dragging = None;
+            let final_pt = input
+                .response
+                .interact_pointer_pos()
+                .and_then(|pos| self.probe_screen_pos(camera, input.rect, pos))
+                .map(|(lat, lon)| GeoPoint::new(lat, lon));
+            Some(match final_pt {
+                Some(point) => ViewportEvent::EditVertexDrag {
+                    vertex_index,
+                    point,
+                    started: just_started,
+                    finished: true,
+                },
+                None => ViewportEvent::EditVertexDragCancelled,
+            })
+        } else {
+            None
+        }
+    }
+
     fn handle_camera_gestures(
         &self,
         camera: &mut Camera,
@@ -460,7 +554,10 @@ impl ViewportInteraction {
             if delta.x != 0.0 {
                 camera.rotate_heading(f64::from(delta.x) * ROTATE_RAD_PER_PT);
             }
-        } else if input.tool_mode != ViewportToolMode::DrawAoiBox && !self.swipe_dragging {
+        } else if input.tool_mode != ViewportToolMode::DrawAoiBox
+            && !self.swipe_dragging
+            && self.edit_handle_dragging.is_none()
+        {
             if input.response.dragged_by(egui::PointerButton::Primary) {
                 input.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 let delta = input.response.drag_delta();
@@ -475,9 +572,24 @@ impl ViewportInteraction {
                     && input
                         .swipe_divider_x
                         .is_some_and(|div_x| self.is_hovering_swipe_divider(input.response, div_x));
+                let over_edit_handle = input.tool_mode == ViewportToolMode::EditVector
+                    && input.response.hover_pos().is_some_and(|p| {
+                        !self.is_over_hud(p)
+                            && VectorEditSession::hit_test_handle(
+                                input.edit_handles,
+                                [p.x, p.y],
+                                EDIT_HANDLE_HIT_RADIUS_PT,
+                            )
+                            .is_some()
+                    });
                 input.ctx.set_cursor_icon(if over_swipe_handle {
                     egui::CursorIcon::ResizeHorizontal
-                } else if input.tool_mode == ViewportToolMode::Measure {
+                } else if over_edit_handle {
+                    egui::CursorIcon::PointingHand
+                } else if input.tool_mode == ViewportToolMode::Measure
+                    || (input.tool_mode == ViewportToolMode::EditVector
+                        && input.edit_draw_crosshair)
+                {
                     egui::CursorIcon::Crosshair
                 } else {
                     egui::CursorIcon::Grab
@@ -523,13 +635,19 @@ impl ViewportInteraction {
         // `Shift` is pressed mid-drag so session persistence is never skipped.
         let swipe_ev = self.handle_swipe_drag(input, shift_held);
 
+        // Handle-scoped vertex drag capture in `EditVector` mode: only drags
+        // initiated on an active vertex handle capture pointer drag; off-handle
+        // drags fall through cleanly to globe orbit.
+        let edit_drag_ev = self.handle_edit_vertex_drag(camera, input, shift_held);
+
         let rotating = input.response.dragged_by(egui::PointerButton::Secondary)
             || (!self.swipe_dragging
+                && self.edit_handle_dragging.is_none()
                 && shift_held
                 && input.response.dragged_by(egui::PointerButton::Primary));
 
         let aoi_ev = self.handle_aoi_drag(camera, input, shift_held);
-        let captured_event = aoi_ev.or(swipe_ev);
+        let captured_event = edit_drag_ev.or(aoi_ev).or(swipe_ev);
 
         self.handle_camera_gestures(camera, input, height_pt, rotating);
         Self::handle_scroll_zoom(camera, input, height_pt);
@@ -547,6 +665,12 @@ impl ViewportInteraction {
             match input.tool_mode {
                 ViewportToolMode::Measure => {
                     return Some(ViewportEvent::MeasurePoint(GeoPoint::new(lat, lon)));
+                }
+                ViewportToolMode::EditVector => {
+                    return Some(ViewportEvent::EditVectorClick {
+                        point: GeoPoint::new(lat, lon),
+                        screen_pos: pos,
+                    });
                 }
                 ViewportToolMode::Navigate => {
                     return Some(ViewportEvent::MapClick {

@@ -149,6 +149,21 @@ impl Proj4Projection {
         self.wkt.as_deref()
     }
 
+    /// Retained OGC WKT1 CRS text (`PROJCS[`, `GEOGCS[`, `COMPD_CS[`, or
+    /// `LOCAL_CS[`), returning `None` for WKT2 inputs, raw PROJ strings, and
+    /// `crs-definitions` EPSG lookups that do not carry a WKT1 string.
+    pub fn wkt1(&self) -> Option<&str> {
+        let wkt = self.wkt.as_deref().map(trim_crs_text)?;
+        const WKT1_PREFIXES: &[&str] = &["PROJCS[", "GEOGCS[", "COMPD_CS[", "LOCAL_CS["];
+        WKT1_PREFIXES
+            .iter()
+            .any(|prefix| {
+                wkt.get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            })
+            .then_some(wkt)
+    }
+
     /// Raw trimmed PROJ.4 parameter string used to construct this projection.
     pub fn proj_string(&self) -> &str {
         &self.proj_string

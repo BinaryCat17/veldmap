@@ -27,6 +27,8 @@ use crate::ui::timeline_ribbon::{
     TimelineRibbonInputs, project_timeline_ribbon_context, show_timeline_ribbon,
 };
 use crate::ui::toolbar::{self, ToolbarInputs};
+use crate::ui::vector_editor::{show_unsaved_changes_modal, show_vector_editor_window};
+use crate::vectors::VectorEditTool;
 
 use super::VeldmapApp;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
@@ -88,6 +90,8 @@ impl VeldmapApp {
                 active_eo_tool: self.panels.eo_tools.active_tool,
                 help_open: self.panels.quick_help_open,
                 measure_active: self.scene.measure().is_active(),
+                edit_active: self.scene.vector_edit().is_active(),
+                has_unsaved_edits: self.scene.vectors().has_dirty_layers(),
                 swipe_active: self.swipe.is_active(),
                 analytics_open: self.panels.context_drawer.open,
                 recent_files: &self.storage.session().recent_files,
@@ -147,6 +151,28 @@ impl VeldmapApp {
             show_measure_window(ctx, measure_summary, &self.panels.measure)
         {
             needs_repaint |= self.apply_measure_action(measure_action, frame);
+        }
+        if self.scene.vector_edit().is_active() {
+            let editor_summary = self.scene.vector_editor_summary();
+            let vector_summaries = self.scene.vectors().summaries();
+            let (editor_actions, _rect) = show_vector_editor_window(
+                ctx,
+                &editor_summary,
+                &vector_summaries,
+                &mut self.panels.vector_editor,
+            );
+            if !editor_actions.is_empty() {
+                needs_repaint |= self.apply_vector_editor_actions(ctx, editor_actions, frame);
+            }
+        }
+        if let Some(prompt) = self
+            .close_guard
+            .prompt(self.scene.vectors().dirty_layer_names())
+        {
+            let (prompt_action, _rect) = show_unsaved_changes_modal(ctx, &prompt);
+            if let Some(act) = prompt_action {
+                needs_repaint |= self.apply_unsaved_prompt_action(ctx, act, frame);
+            }
         }
         let has_colorbar = self.scene.overlays().topmost_colorbar_info().is_some();
         let export_busy = self.png_export.is_busy();
@@ -615,6 +641,17 @@ impl VeldmapApp {
                         .then(|| vp.swipe_divider_x(self.swipe.split_t(), ppp));
 
                     let tool_mode = self.active_viewport_tool();
+                    let edit_handles = if tool_mode == ViewportToolMode::EditVector {
+                        self.scene.project_edit_handles(
+                            &self.camera,
+                            [rect.left(), rect.top(), rect.width(), rect.height()],
+                            vp.aspect,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let edit_draw_crosshair = tool_mode == ViewportToolMode::EditVector
+                        && self.scene.vector_edit().tool() != VectorEditTool::SelectAndEdit;
                     if let Some(ev) = self.viewport.handle_viewport_input(
                         &mut self.camera,
                         ViewportInputCtx {
@@ -623,9 +660,11 @@ impl VeldmapApp {
                             rect,
                             tool_mode,
                             swipe_divider_x,
+                            edit_handles: &edit_handles,
+                            edit_draw_crosshair,
                         },
                     ) {
-                        viewport_needs_repaint |= self.apply_viewport_event(ctx, ev);
+                        viewport_needs_repaint |= self.apply_viewport_event(ctx, ev, &edit_handles);
                     }
 
                     let m_per_pt = self.camera.metres_per_pixel(height_pt);
@@ -664,6 +703,15 @@ impl VeldmapApp {
                         vp.aspect,
                     );
                     hud::paint_vector_labels(&painter, rect, &vector_labels);
+
+                    if self.scene.vector_edit().is_active() {
+                        let fresh_handles = self.scene.project_edit_handles(
+                            &self.camera,
+                            [rect.left(), rect.top(), rect.width(), rect.height()],
+                            vp.aspect,
+                        );
+                        hud::paint_edit_handles(&painter, rect, &fresh_handles);
+                    }
 
                     // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
                     swipe_hud_mode = self.swipe.is_active().then(|| self.swipe_hud_mode());
@@ -822,11 +870,57 @@ impl VeldmapApp {
                 } else if self.panels.draw_aoi_active
                     || self.swipe.is_active()
                     || self.scene.measure().is_active()
+                    || self.scene.vector_edit().is_active()
                 {
-                    self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                    if self.scene.vector_edit().is_active()
+                        && self.scene.vector_edit().is_dragging_vertex()
+                    {
+                        self.viewport.cancel_edit_drag();
+                        self.scene
+                            .mutate_vector_edit(|ed, vecs| ed.cancel_vertex_drag(vecs));
+                    } else if self.scene.vector_edit().is_active()
+                        && self.scene.vector_editor_summary().draft_vertex_count > 0
+                    {
+                        self.scene
+                            .mutate_vector_edit(|ed, vecs| ed.cancel_draft(vecs));
+                    } else {
+                        self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                    }
                     active = true;
                 } else if self.scene.click_inspect_state().is_some() {
                     self.scene.clear_click_inspect();
+                    active = true;
+                }
+            }
+            if self.scene.vector_edit().is_active() {
+                if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let _ = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs));
+                    self.panels.vector_editor.invalidate_drafts();
+                    active = true;
+                } else if ctx.input(|i| {
+                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)
+                }) {
+                    let _ = self
+                        .scene
+                        .mutate_vector_edit(|ed, vecs| ed.delete_selected_vertex(vecs));
+                    active = true;
+                } else if ctx.input(|i| {
+                    (i.modifiers.ctrl || i.modifiers.command)
+                        && !i.modifiers.shift
+                        && i.key_pressed(egui::Key::Z)
+                }) {
+                    let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.undo(vecs));
+                    self.panels.vector_editor.invalidate_drafts();
+                    active = true;
+                } else if ctx.input(|i| {
+                    (i.modifiers.ctrl || i.modifiers.command)
+                        && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
+                            || i.key_pressed(egui::Key::Y))
+                }) {
+                    let _ = self.scene.mutate_vector_edit(|ed, vecs| ed.redo(vecs));
+                    self.panels.vector_editor.invalidate_drafts();
                     active = true;
                 }
             }

@@ -46,8 +46,8 @@ use crate::omnibar::GeocoderController;
 use crate::stac::{SqliteCatalogCacheStore, StacSession};
 use crate::storage::settings::{BasemapConfigView, XyzSettings};
 use crate::vectors::{
-    OpenVectorRequest, VectorEdit, VectorIoEvent, VectorLayerId, VectorManager, VectorStyle,
-    is_vector_path,
+    OpenVectorRequest, ProjectedEditHandle, VectorEdit, VectorEditSession, VectorEditTool,
+    VectorEditorSummary, VectorIoEvent, VectorLayerId, VectorManager, VectorStyle, is_vector_path,
 };
 
 pub(crate) use self::frame::SceneRepaintHint;
@@ -147,6 +147,7 @@ pub(crate) struct SceneState {
     basemap: TileStreamManager,
     overlays: OverlayManager,
     vectors: VectorManager,
+    vector_edit: VectorEditSession,
     measure: MeasureSession,
     stac: StacSession,
     geocoder: GeocoderController,
@@ -270,6 +271,7 @@ impl SceneState {
             basemap,
             overlays,
             vectors,
+            vector_edit: VectorEditSession::default(),
             measure: MeasureSession::default(),
             stac,
             geocoder,
@@ -1107,6 +1109,7 @@ impl SceneState {
         }
         self.inspect_vectors.clear();
         self.geotiff_export.clear_last_outcome();
+        self.vector_edit.reset_all();
         let vec_changed = self.vectors.clear();
         let analytics_changed = self.analytics.clear();
         if xyz_changed || vec_changed || analytics_changed {
@@ -1250,9 +1253,79 @@ impl SceneState {
             self.clear_click_inspect();
         }
         if is_remove && changed {
+            self.vector_edit.on_layer_removed(id);
             changed |= self.analytics.invalidate_vector_layer(id);
         }
         self.mark_dirty_if(changed)
+    }
+
+    /// Borrow the active lightweight boundary authoring session.
+    pub(crate) const fn vector_edit(&self) -> &VectorEditSession {
+        &self.vector_edit
+    }
+
+    /// Project the presentation-only [`VectorEditorSummary`] DTO for `ui/`.
+    pub(crate) fn vector_editor_summary(&self) -> VectorEditorSummary {
+        self.vector_edit.summary(&self.vectors)
+    }
+
+    /// Project screen-space interactive vertex/midpoint handles for the active
+    /// boundary editing session.
+    pub(crate) fn project_edit_handles(
+        &self,
+        camera: &veldmap_core::geo::Camera,
+        viewport_rect: [f32; 4],
+        aspect: f64,
+    ) -> Vec<ProjectedEditHandle> {
+        self.vector_edit
+            .project_handles(camera, viewport_rect, aspect, &self.vectors)
+    }
+
+    /// Mutate the boundary authoring session alongside [`VectorManager`] and
+    /// mark the scene dirty whenever overlay, vector content, or selection
+    /// state changes.
+    pub(crate) fn mutate_vector_edit<R>(
+        &mut self,
+        f: impl FnOnce(&mut VectorEditSession, &mut VectorManager) -> R,
+    ) -> R {
+        let ov_before = self.vector_edit.overlay_rev();
+        let content_before = self.vectors.content_rev();
+        let sel_before = self.vectors.selected_feature();
+        let out = f(&mut self.vector_edit, &mut self.vectors);
+        let changed = self.vector_edit.overlay_rev() != ov_before
+            || self.vectors.content_rev() != content_before
+            || self.vectors.selected_feature() != sel_before;
+        if self.vectors.content_rev() != content_before {
+            self.clear_click_inspect();
+        }
+        self.mark_dirty_if(changed);
+        out
+    }
+
+    /// Create a fresh empty editable vector layer and immediately open it in
+    /// the Boundary Editor with `tool`.
+    pub(crate) fn create_and_edit_vector_layer(&mut self, tool: VectorEditTool) -> VectorLayerId {
+        let id = self
+            .vectors
+            .create_editable_layer(None, veldmap_core::geo::CrsSpec::wgs84());
+        self.vector_edit.start_editing(id, &self.vectors, tool);
+        self.mark_dirty();
+        id
+    }
+
+    /// Start editing an existing vector layer `id` with `tool`.
+    pub(crate) fn start_editing_vector_layer(&mut self, id: VectorLayerId, tool: VectorEditTool) {
+        self.vector_edit.start_editing(id, &self.vectors, tool);
+        self.mark_dirty();
+    }
+
+    /// Exit interactive boundary editing mode without discarding unsaved layer
+    /// dirty state.
+    pub(crate) fn stop_editing_vector_layer(&mut self) {
+        if self.vector_edit.is_active() {
+            self.vector_edit.stop_editing();
+            self.mark_dirty();
+        }
     }
 
     fn apply_overlay_mutation(&mut self, mutation: OverlayMutation) -> bool {

@@ -19,7 +19,7 @@ use veldmap_core::geo::{
 };
 
 pub use binary::register_gpkg_rtree_functions;
-pub use write::write_gpkg;
+pub use write::{GpkgOverwriteSafety, inspect_gpkg_overwrite_safety, write_gpkg};
 
 use binary::parse_gpkg_binary;
 use crs::resolve_gpkg_srs;
@@ -54,6 +54,8 @@ pub enum GpkgError {
     LayerNotFound(String),
     #[error("unsupported GeoPackage CRS (srs_id={srs_id}): {detail}")]
     UnsupportedCrs { srs_id: i32, detail: String },
+    #[error("refusing to overwrite GeoPackage '{path}': {reason}")]
+    UnsafeOverwrite { path: String, reason: String },
 }
 
 /// Metadata summary of a vector feature layer inside a GeoPackage.

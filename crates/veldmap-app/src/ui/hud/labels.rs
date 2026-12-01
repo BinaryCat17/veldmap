@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::vectors::ProjectedVectorLabel;
+use crate::vectors::{EditHandleKind, ProjectedEditHandle, ProjectedVectorLabel};
 
 use super::{HUD_INK_PRIMARY, HUD_PANEL_BG};
 
@@ -48,5 +48,58 @@ pub(crate) fn paint_vector_labels(
         );
         let text_pos = egui::pos2(center.x - text_size.x * 0.5, center.y - text_size.y * 0.5);
         clipped.galley(text_pos, galley, HUD_INK_PRIMARY);
+    }
+}
+
+/// Paint interactive vertex handles (squares) and edge-midpoint insertion
+/// handles (translucent circles) inside `viewport_rect` during boundary
+/// editing.
+pub(crate) fn paint_edit_handles(
+    painter: &egui::Painter,
+    viewport_rect: egui::Rect,
+    handles: &[ProjectedEditHandle],
+) {
+    if handles.is_empty() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(viewport_rect);
+    for handle in handles {
+        let center = egui::pos2(handle.screen_pos[0], handle.screen_pos[1]);
+        match handle.kind {
+            EditHandleKind::Midpoint { .. } => {
+                clipped.circle_filled(
+                    center,
+                    4.5,
+                    egui::Color32::from_rgba_unmultiplied(36, 200, 140, 150),
+                );
+                clipped.circle_stroke(
+                    center,
+                    4.5,
+                    egui::Stroke::new(1.2, egui::Color32::from_rgb(12, 22, 32)),
+                );
+            }
+            EditHandleKind::Vertex { .. } => {
+                let half = if handle.dragging {
+                    6.0
+                } else if handle.selected {
+                    5.5
+                } else {
+                    4.5
+                };
+                let rect = egui::Rect::from_center_size(center, egui::vec2(half * 2.0, half * 2.0));
+                let fill = if handle.dragging || handle.selected {
+                    egui::Color32::from_rgb(255, 205, 64)
+                } else {
+                    egui::Color32::from_rgb(245, 250, 248)
+                };
+                clipped.rect_filled(rect, 2.0, fill);
+                clipped.rect_stroke(
+                    rect,
+                    2.0,
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(16, 124, 88)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
     }
 }

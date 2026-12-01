@@ -5,16 +5,16 @@ use eframe::egui;
 
 use crate::analytics::AnalyticsMode;
 use crate::layers::{DemMosaicOpenRequest, OverlayEdit, TimelineEdit};
-use crate::measure::MeasureMode;
 use crate::stac::StacSession;
 use crate::ui::crs_picker::CrsPickerAction;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::layers::{EditPersist, LayerUiAction};
 use crate::ui::settings::SettingsTab;
 use crate::ui::stac::StacUiAction;
-use crate::vectors::VectorLayerId;
+use crate::vectors::{VectorEdit, VectorEditTool, VectorLayerId};
 
 use super::super::VeldmapApp;
+use super::super::close_guard::PendingDestructiveAction;
 use super::super::viewport_input::ViewportToolMode;
 
 impl VeldmapApp {
@@ -142,6 +142,20 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 LayerUiAction::EditVector { id, edit, persist } => {
+                    if matches!(edit, VectorEdit::Remove) {
+                        let is_dirty = self.scene.vectors().is_layer_dirty(id);
+                        if self
+                            .close_guard
+                            .request_action(
+                                PendingDestructiveAction::RemoveVectorLayer { id },
+                                is_dirty,
+                            )
+                            .is_none()
+                        {
+                            needs_repaint = true;
+                            continue;
+                        }
+                    }
                     let is_persisted = self.scene.vectors().is_persisted(id);
                     let changed = self.scene.edit_vector(id, edit);
                     needs_repaint |= changed;
@@ -151,6 +165,10 @@ impl VeldmapApp {
                             EditPersist::OnCommit(commit) => commit,
                         };
                     }
+                }
+                LayerUiAction::EditVectorLayer(id) => {
+                    self.start_editing_vector_layer(id, VectorEditTool::SelectAndEdit);
+                    needs_repaint = true;
                 }
                 LayerUiAction::UseVectorAsStacAoi(id) => {
                     self.use_vector_as_stac_aoi(id);
@@ -166,7 +184,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 LayerUiAction::DrawPolygonAoi => {
-                    self.set_measure_mode(MeasureMode::Area);
+                    self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
                     needs_repaint = true;
                 }
                 LayerUiAction::CreateBandMath(spec) => {

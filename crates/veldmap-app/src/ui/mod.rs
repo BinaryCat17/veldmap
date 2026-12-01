@@ -26,6 +26,7 @@ pub(crate) mod status_bar;
 pub(super) mod test_harness;
 pub(crate) mod timeline_ribbon;
 pub(crate) mod toolbar;
+pub(crate) mod vector_editor;
 mod widgets;
 
 use eframe::egui;

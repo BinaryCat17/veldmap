@@ -79,6 +79,7 @@ pub(crate) enum LayerUiAction {
         edit: VectorEdit,
         persist: EditPersist,
     },
+    EditVectorLayer(VectorLayerId),
     UseVectorAsStacAoi(VectorLayerId),
     AnalyzeVectorAoi(VectorLayerId),
     DrawPolygonAoi,

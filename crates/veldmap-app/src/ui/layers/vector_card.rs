@@ -264,7 +264,12 @@ pub(super) fn show_vector_card(
                 } else {
                     layer.path.display().to_string()
                 };
-                ui.add(egui::Label::new(egui::RichText::new(&layer.name).strong()).truncate())
+                let label_text = if layer.is_dirty {
+                    format!("{} ●", layer.name)
+                } else {
+                    layer.name.clone()
+                };
+                ui.add(egui::Label::new(egui::RichText::new(label_text).strong()).truncate())
                     .on_hover_text(hover_tip);
             });
 
@@ -349,6 +354,13 @@ pub(super) fn show_vector_card(
                         .clicked()
                 {
                     actions.push(LayerUiAction::AnalyzeVectorAoi(layer.id));
+                }
+                if ui
+                    .small_button("Edit")
+                    .on_hover_text("Open lightweight Boundary Editor for this vector layer")
+                    .clicked()
+                {
+                    actions.push(LayerUiAction::EditVectorLayer(layer.id));
                 }
                 if ui.small_button("Remove").clicked() {
                     actions.push(LayerUiAction::edit_vector(layer.id, VectorEdit::Remove));

@@ -16,11 +16,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
+use veldmap_core::geo::FeatureTable;
 use veldmap_core::sync::{CancelToken, Wakeup};
 
 use crate::export::{GeoTiffCompressionChoice, GeoTiffExportBounds};
 use crate::layers::{LayerId, ScannedTimelineFile, scan_dated_raster_folder};
 use crate::storage::project::ProjectFile;
+use crate::vectors::{VectorFormatKind, VectorLayerId, write_table_to_path};
 
 /// Frozen Float32 GeoTIFF export parameters captured when the user clicks
 /// `"Save GeoTIFF…"` so background workspace changes or camera panning while
@@ -65,6 +67,13 @@ pub(super) enum FileDialogEvent {
         path: PathBuf,
         request: PendingGeoTiffExport,
     },
+    VectorLayerSaved {
+        layer_id: VectorLayerId,
+        path: PathBuf,
+        format: VectorFormatKind,
+        result: Result<(), String>,
+    },
+    VectorLayerSaveCancelled,
 }
 
 /// Normalize a user-picked save path to end with `.veldmap.json` without
@@ -465,6 +474,72 @@ impl DialogHost {
                 let handle = fut.await?;
                 let path = normalize_geotiff_save_path(PathBuf::from(handle));
                 Some(FileDialogEvent::GeoTiffExportPathPicked { path, request })
+            }
+        })
+    }
+
+    /// Spawn a non-blocking native save dialog for an authored vector layer
+    /// (`.gpkg` or `.geojson`), writing the [`FeatureTable`] atomically off the
+    /// UI thread (enforcing `.gpkg` `sqlite_master` overwrite safety and OGC
+    /// WKT1 Req 11).
+    pub(super) fn spawn_save_vector_layer(
+        &self,
+        layer_id: VectorLayerId,
+        default_name: &str,
+        format: VectorFormatKind,
+        table: Arc<FeatureTable>,
+        frame: &eframe::Frame,
+    ) -> Result<(), DialogSpawnError> {
+        let (title, filter_label, exts, default_ext) = match format {
+            VectorFormatKind::GeoPackage => (
+                "Save Vector Layer as OGC GeoPackage (.gpkg)",
+                "GeoPackage (*.gpkg)",
+                &["gpkg"][..],
+                "gpkg",
+            ),
+            _ => (
+                "Save Vector Layer as RFC 7946 GeoJSON (.geojson)",
+                "GeoJSON (*.geojson, *.json)",
+                &["geojson", "json"][..],
+                "geojson",
+            ),
+        };
+        let target_format = match format {
+            VectorFormatKind::GeoPackage => VectorFormatKind::GeoPackage,
+            _ => VectorFormatKind::GeoJson,
+        };
+        self.run_exclusive_dialog("veldmap-save-vector", || {
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(frame)
+                .set_title(title)
+                .set_file_name(default_name)
+                .add_filter(filter_label, exts)
+                .save_file();
+            async move {
+                let Some(handle) = fut.await else {
+                    return Some(FileDialogEvent::VectorLayerSaveCancelled);
+                };
+                let raw_path = PathBuf::from(handle);
+                let path = if target_format == VectorFormatKind::GeoPackage {
+                    normalize_extension_save_path(raw_path, default_ext)
+                } else if raw_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("geojson") || e.eq_ignore_ascii_case("json")
+                    })
+                {
+                    raw_path
+                } else {
+                    normalize_extension_save_path(raw_path, default_ext)
+                };
+                let result = write_table_to_path(&path, target_format, &table);
+                Some(FileDialogEvent::VectorLayerSaved {
+                    layer_id,
+                    path,
+                    format: target_format,
+                    result,
+                })
             }
         })
     }

@@ -11,7 +11,7 @@ use crate::colormap::ColorbarInfo;
 use crate::format::{self, compute_scale_bar};
 use crate::ui::widgets::paint_colormap_ramp;
 
-pub(crate) use labels::paint_vector_labels;
+pub(crate) use labels::{paint_edit_handles, paint_vector_labels};
 pub(crate) use swipe::{SwipeHudAction, SwipeHudMode, paint_swipe_curtain, show_swipe_controls};
 
 pub(super) const HUD_PANEL_BG: egui::Color32 =

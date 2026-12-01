@@ -176,6 +176,7 @@ fn sample_cadastral_summary(vec_id: VectorLayerId, is_merc: bool) -> VectorLayer
         truncated: veldmap_core::geo::VectorMeshTruncation::default(),
         footprint: sample_poly().bounds(),
         has_polygons: true,
+        is_dirty: false,
         color_rgb: [72, 198, 255],
     }
 }

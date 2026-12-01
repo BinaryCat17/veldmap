@@ -135,6 +135,49 @@ impl VeldmapApp {
         }
     }
 
+    pub(super) fn trigger_save_vector_layer_dialog(
+        &mut self,
+        layer_id: crate::vectors::VectorLayerId,
+        format: crate::vectors::VectorFormatKind,
+        frame: &eframe::Frame,
+    ) {
+        let Some(table) = self.scene.vectors().table(layer_id) else {
+            self.set_status_notice("Selected vector layer is no longer loaded.".to_owned());
+            return;
+        };
+        let raw_stem = self
+            .scene
+            .vectors()
+            .layer_name(layer_id)
+            .unwrap_or("boundaries");
+        let sanitized: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = sanitized.trim_matches('_');
+        let stem = if stem.is_empty() { "boundaries" } else { stem };
+        let default_name = match format {
+            crate::vectors::VectorFormatKind::GeoPackage => format!("{stem}.gpkg"),
+            _ => format!("{stem}.geojson"),
+        };
+        if let Err(err) =
+            self.dialogs
+                .spawn_save_vector_layer(layer_id, &default_name, format, table, frame)
+        {
+            self.close_guard.clear_resume_after_save();
+            let msg = err.notice(DialogKind::Save).to_owned();
+            self.scene
+                .mutate_vector_edit(|ed, _| ed.set_notice(msg.clone()));
+            self.set_status_notice(msg);
+        }
+    }
+
     pub(super) fn drain_file_dialog_events(&mut self, ctx: &egui::Context) -> bool {
         let events = self.dialogs.poll();
         if events.is_empty() {
@@ -253,6 +296,33 @@ impl VeldmapApp {
                     ) {
                         self.set_status_notice(format!("GeoTIFF export could not start: {err}"));
                     }
+                }
+                FileDialogEvent::VectorLayerSaved {
+                    layer_id,
+                    path,
+                    format,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        self.scene.mutate_vector_edit(|ed, vecs| {
+                            ed.mark_saved_to_path(layer_id, path.clone(), format, vecs);
+                        });
+                        self.persist_session_snapshot(false, std::slice::from_ref(&path));
+                        self.set_status_notice(format!(
+                            "Saved {}",
+                            crate::display_name_from_path(&path)
+                        ));
+                        self.maybe_resume_guarded_action_after_save(ctx);
+                    }
+                    Err(err) => {
+                        self.close_guard.clear_resume_after_save();
+                        self.scene
+                            .mutate_vector_edit(|ed, _| ed.set_notice(err.clone()));
+                        self.set_status_notice(err);
+                    }
+                },
+                FileDialogEvent::VectorLayerSaveCancelled => {
+                    self.close_guard.clear_resume_after_save();
                 }
             }
         }

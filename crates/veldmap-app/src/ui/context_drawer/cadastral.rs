@@ -162,6 +162,15 @@ pub(super) fn show_cadastral_section(
                 .monospace(),
         );
         ui.weak(egui::RichText::new(format!("· {} features", summary.feature_count)).small());
+        if ui
+            .small_button("Edit Boundaries")
+            .on_hover_text("Open Boundary Editor for this parcel layer (save as .gpkg / .geojson)")
+            .clicked()
+        {
+            actions.push(ContextDrawerAction::Layer(Box::new(
+                LayerUiAction::EditVectorLayer(summary.id),
+            )));
+        }
     });
 
     if let Some(warn_msg) = summary.datum_warning.as_deref() {

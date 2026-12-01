@@ -577,12 +577,24 @@ fn show_vector_source(
                 } else {
                     vec_layer.path.display().to_string()
                 };
-                ui.add(egui::Label::new(egui::RichText::new(&vec_layer.name).strong()).truncate())
+                let vec_title = if vec_layer.is_dirty {
+                    format!("{} ●", vec_layer.name)
+                } else {
+                    vec_layer.name.clone()
+                };
+                ui.add(egui::Label::new(egui::RichText::new(vec_title).strong()).truncate())
                     .on_hover_text(tip);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").clicked() {
                         layer_actions
                             .push(LayerUiAction::edit_vector(vec_layer.id, VectorEdit::Remove));
+                    }
+                    if ui
+                        .small_button("Edit")
+                        .on_hover_text("Edit boundaries, vertices & attributes")
+                        .clicked()
+                    {
+                        layer_actions.push(LayerUiAction::EditVectorLayer(vec_layer.id));
                     }
                     if let Some(bounds) = vec_layer.footprint
                         && ui.small_button("Zoom").clicked()

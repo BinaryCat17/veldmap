@@ -79,6 +79,8 @@ fn render_toolbar_with_omnibar(
             active_eo_tool: None,
             help_open: false,
             measure_active: false,
+            edit_active: false,
+            has_unsaved_edits: false,
             swipe_active: false,
             analytics_open: false,
             recent_files: &[],

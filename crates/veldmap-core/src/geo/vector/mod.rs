@@ -3,6 +3,7 @@
 //! ([`AttributeFilter`]), and 3D unit-sphere antimeridian-safe `rstar` spatial
 //! indexing ([`FeatureSpatialIndex`]).
 
+mod mutate;
 mod spatial;
 mod table;
 

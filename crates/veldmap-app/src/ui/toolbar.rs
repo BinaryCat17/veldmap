@@ -40,6 +40,7 @@ pub(crate) enum ToolbarAction {
     ToggleQuickHelp,
     ShowUnavailableSessionLayers,
     ToggleMeasureTool,
+    ToggleVectorEditor,
     ToggleSwipeTool,
     ToggleAnalyticsPanel,
     SaveBookmark(String),
@@ -65,6 +66,8 @@ pub(crate) struct ToolbarInputs<'a> {
     pub(crate) active_eo_tool: Option<EoToolKind>,
     pub(crate) help_open: bool,
     pub(crate) measure_active: bool,
+    pub(crate) edit_active: bool,
+    pub(crate) has_unsaved_edits: bool,
     pub(crate) swipe_active: bool,
     pub(crate) analytics_open: bool,
     pub(crate) recent_files: &'a [PathBuf],
@@ -282,6 +285,19 @@ pub(crate) fn show_top_toolbar(
                 .clicked()
             {
                 actions.push(ToolbarAction::ToggleMeasureTool);
+            }
+
+            let edit_label = if inputs.has_unsaved_edits {
+                "Edit ●"
+            } else {
+                "Edit"
+            };
+            if ui
+                .selectable_label(inputs.edit_active, edit_label)
+                .on_hover_text("Lightweight boundary authoring (draw/edit polygons, lines, points, and attributes; save to .gpkg/.geojson)")
+                .clicked()
+            {
+                actions.push(ToolbarAction::ToggleVectorEditor);
             }
 
             let can_swipe = inputs.raster_layer_count > 0 || inputs.swipe_active;
