@@ -746,13 +746,46 @@ fn analytics_color_override_honors_outline_only_and_restores_persisted_style() {
     assert!(saved_after[0].outline_only);
     assert!(saved_after[0].style.is_default());
 
-    // Clearing the override restores outline_only == true cleanly.
+    // Re-applying identical colors is a no-op (preserving style_rev == 2).
+    assert!(!mgr.set_analytics_color_override(
+        layer_id,
+        Some(Arc::new(vec![[40, 200, 90, 140]; row_count]))
+    ));
+    assert_eq!(mgr.draw_layers()[0].style_rev, 2);
+
+    // Applying a choropleth on a sibling layer clears the previous layer's
+    // override in the same pass without mutating geometry_rev.
+    let (cad_name, cad_table) =
+        build_builtin_aoi_table(crate::storage::sites::BUILTIN_AOI_CADASTRAL)
+            .expect("cadastral demo AOI");
+    let cad_rows = cad_table.len();
+    let (other_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: crate::storage::sites::BUILTIN_AOI_CADASTRAL.to_owned(),
+        name: cad_name,
+        table: cad_table,
+        visible: true,
+        opacity: 0.9,
+        outline_only: true,
+        style: VectorStyle::default(),
+    });
+    assert!(mgr.set_analytics_color_override(
+        other_id,
+        Some(Arc::new(vec![[220, 80, 60, 150]; cad_rows]))
+    ));
+    let draw_pair = mgr.draw_layers();
+    assert!(draw_pair[0].feature_fill_colors.is_none());
+    assert_eq!(draw_pair[0].fill_color[3], 0.0);
+    assert!(draw_pair[1].feature_fill_colors.is_some());
+
+    // Clearing overrides restores outline_only == true cleanly across all layers.
     assert!(mgr.clear_all_analytics_color_overrides());
     let draw2 = mgr.draw_layers();
     assert_eq!(draw2[0].geometry_rev, 1);
     assert_eq!(draw2[0].style_rev, 3);
     assert_eq!(draw2[0].fill_color[3], 0.0);
     assert!(draw2[0].feature_fill_colors.is_none());
+    assert_eq!(draw2[1].fill_color[3], 0.0);
+    assert!(draw2[1].feature_fill_colors.is_none());
 
     shutdown.cancel();
     mgr.begin_shutdown();

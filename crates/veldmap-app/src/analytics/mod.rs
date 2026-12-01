@@ -262,6 +262,7 @@ impl AnalyticsController {
     /// Clear results, hover state, and globe highlight (e.g. on workspace reset).
     pub(crate) fn clear(&mut self) -> bool {
         self.cancel_active();
+        let had_result = self.result.is_some();
         let had_highlight = self.highlight_draw.is_some();
         self.result = None;
         self.result_layer_id = None;
@@ -271,6 +272,9 @@ impl AnalyticsController {
         self.picked_point = None;
         self.rendered_highlight = None;
         self.highlight_draw = None;
+        if had_result {
+            self.result_gen = self.result_gen.saturating_add(1);
+        }
         had_highlight
     }
 
@@ -303,7 +307,8 @@ impl AnalyticsController {
     }
 
     fn clear_result_only(&mut self) -> bool {
-        let had = self.result.is_some() || self.highlight_draw.is_some();
+        let had_result = self.result.is_some();
+        let had = had_result || self.highlight_draw.is_some();
         self.result = None;
         self.result_layer_id = None;
         self.result_vector_id = None;
@@ -311,6 +316,9 @@ impl AnalyticsController {
         self.hovered_polygon_idx = None;
         self.rendered_highlight = None;
         self.highlight_draw = None;
+        if had_result {
+            self.result_gen = self.result_gen.saturating_add(1);
+        }
         had
     }
 

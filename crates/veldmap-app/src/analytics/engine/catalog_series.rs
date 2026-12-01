@@ -123,6 +123,15 @@ pub(crate) fn select_seasonal_single_pass_epochs(
     };
     let cap = max_epochs.max(1);
 
+    // Symmetric cloud-cover rank: known finite percentages in [0, 100] always
+    // beat unknown (`None` / non-finite -> 101.0), and equal ranks tie-break
+    // deterministically by scene ID.
+    let rank_cc = |tick: &CatalogTickItem| -> f32 {
+        tick.cloud_cover
+            .filter(|v| v.is_finite())
+            .map_or(101.0, |v| v.clamp(0.0, 100.0))
+    };
+
     // Map `date -> (tile -> best single-pass tick on that date)`.
     let mut by_date: BTreeMap<UtcDate, BTreeMap<String, CatalogTickItem>> = BTreeMap::new();
     for (tile, ticks) in ticks_by_tile {
@@ -133,23 +142,19 @@ pub(crate) fn select_seasonal_single_pass_epochs(
             if date < start_date || date > end_date {
                 continue;
             }
-            let cc = tick
-                .cloud_cover
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0)
-                .clamp(0.0, 100.0);
-            if cc > max_cc + 1e-4 {
+            if let Some(known_cc) = tick.cloud_cover.filter(|v| v.is_finite())
+                && known_cc.clamp(0.0, 100.0) > max_cc + 1e-4
+            {
                 continue;
             }
+            let cc_rank = rank_cc(tick);
             let tile_map = by_date.entry(date).or_default();
             let replace = match tile_map.get(tile) {
                 None => true,
                 Some(existing) => {
-                    let old_cc = existing
-                        .cloud_cover
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(100.0);
-                    cc < old_cc - 1e-4 || ((cc - old_cc).abs() <= 1e-4 && tick.id < existing.id)
+                    let old_rank = rank_cc(existing);
+                    cc_rank < old_rank - 1e-4
+                        || ((cc_rank - old_rank).abs() <= 1e-4 && tick.id < existing.id)
                 }
             };
             if replace {
@@ -428,6 +433,22 @@ fn eval_catalog_mosaic_pixel_stack(
     })
 }
 
+fn can_discover_live_series(target: &EvalLayerTarget<AnalyticsTargetKind>) -> bool {
+    target.ctx.catalog_provider().is_some() && target.ctx.net().is_some_and(|n| !n.is_offline())
+}
+
+fn empty_catalog_fallback_error(scope_noun: &str, can_discover: bool) -> String {
+    if can_discover {
+        format!(
+            "No open catalog mosaic scenes cover this {scope_noun} and no scenes matched the seasonal lookback / cloud-cover filter; adjust the date, raise max cloud %, or zoom in to <= 150 m/px."
+        )
+    } else {
+        format!(
+            "No open catalog mosaic scenes cover this {scope_noun} and live seasonal discovery is unavailable offline; zoom in to <= 150 m/px or go online."
+        )
+    }
+}
+
 /// Run a bounded seasonal 1D pixel time-series on a live
 /// `CatalogTemporalMosaic`, falling back gracefully to already-open scenes when
 /// offline or without a Tokio `NetContext`.
@@ -443,10 +464,15 @@ pub(super) fn run_catalog_mosaic_pixel_series(
     reject_slope_metric(metric)?;
     let qa_mask_bits = explicit_qa_mask_bits(series);
 
+    let can_discover = can_discover_live_series(target);
     let mgrs_tiles: Vec<String> = wgs84_to_mgrs_tile(point.lat, point.lon)
         .into_iter()
         .collect();
-    let discovered = discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel)?;
+    let discovered = if can_discover {
+        discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel)?
+    } else {
+        None
+    };
 
     if let Some((epochs, hydrated)) = discovered {
         let total = epochs.len();
@@ -577,12 +603,9 @@ pub(super) fn run_catalog_mosaic_pixel_series(
         });
     }
 
-    // Graceful offline / no-Tokio fallback onto already-open scenes.
+    // Graceful offline / no-Tokio / empty-discovery fallback onto already-open scenes.
     if eval.scenes_b.is_empty() && eval.scenes_a.is_empty() {
-        return Err(
-            "No open catalog mosaic scenes cover this location and live seasonal discovery is unavailable offline; zoom in to <= 150 m/px or go online."
-                .to_owned(),
-        );
+        return Err(empty_catalog_fallback_error("location", can_discover));
     }
     let total_epochs =
         usize::from(!eval.scenes_a.is_empty()) + usize::from(!eval.scenes_b.is_empty());
@@ -665,8 +688,7 @@ pub(super) fn run_catalog_mosaic_zonal_series(
     reject_slope_metric(metric)?;
     let qa_mask_bits = explicit_qa_mask_bits(series);
 
-    let can_discover = target.ctx.catalog_provider().is_some()
-        && target.ctx.net().is_some_and(|n| !n.is_offline());
+    let can_discover = can_discover_live_series(target);
     let discovered = if can_discover {
         let mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
         discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel)?
@@ -811,12 +833,9 @@ pub(super) fn run_catalog_mosaic_zonal_series(
         });
     }
 
-    // Graceful offline / no-Tokio fallback onto already-open scenes.
+    // Graceful offline / no-Tokio / empty-discovery fallback onto already-open scenes.
     if eval.scenes_b.is_empty() && eval.scenes_a.is_empty() {
-        return Err(
-            "No open catalog mosaic scenes cover this AOI and live seasonal discovery is unavailable offline; zoom in to <= 150 m/px or go online."
-                .to_owned(),
-        );
+        return Err(empty_catalog_fallback_error("AOI", can_discover));
     }
 
     let total_epochs =

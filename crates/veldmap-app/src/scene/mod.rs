@@ -1072,9 +1072,11 @@ impl SceneState {
         self.vectors.feature_bounds(feature)
     }
 
-    /// Apply or clear an ephemeral per-feature analytics choropleth RGBA table
-    /// on vector layer `id` (`< 1 ms` `style_rev` slot-1 `queue.write_buffer`,
-    /// never persisted).
+    /// Apply or clear the sole ephemeral per-feature analytics choropleth RGBA
+    /// table on vector layer `id` (`< 1 ms` `style_rev` slot-1
+    /// `queue.write_buffer`, clearing overrides on other vector layers in the
+    /// same pass while preserving equality deduplication on `id`; never
+    /// persisted).
     pub(crate) fn set_vector_analytics_color_override(
         &mut self,
         id: VectorLayerId,

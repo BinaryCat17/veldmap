@@ -446,7 +446,9 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
             "P-202 (Agricultural)"
         ));
 
-        // Filter parcels down to Agricultural only.
+        // Stale `parcel_filter_column` from another vector layer self-heals to
+        // `None` instead of silently hiding all matching rows.
+        state.parcel_filter_column = Some("nonexistent_column".to_owned());
         state.parcel_search = "Agricultural".to_owned();
         let filtered = harness.run_two_frames(|ui| {
             show_context_drawer(
@@ -475,6 +477,10 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
                 &mut state,
             )
         });
+        assert!(
+            state.parcel_filter_column.is_none(),
+            "stale parcel_filter_column must self-heal to None"
+        );
         assert!(!output_contains_text(
             &filtered.output.shapes,
             "P-201 (Residential)"

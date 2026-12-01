@@ -1179,19 +1179,22 @@ impl VectorManager {
         ))
     }
 
-    /// Apply or clear an ephemeral per-feature analytics choropleth RGBA table
-    /// on `id` (`< 1 ms` slot-1 `queue.write_buffer` update via `style_rev`),
-    /// honoring the override even when `outline_only == true` and never
-    /// mutating persisted [`VectorStyle`].
+    /// Apply or clear the sole ephemeral per-feature analytics choropleth RGBA
+    /// table on `id` (`< 1 ms` slot-1 `queue.write_buffer` update via
+    /// `style_rev`), clearing overrides on any other vector layers in the same
+    /// pass while preserving equality deduplication on `id`. Honored even when
+    /// `outline_only == true` and never mutating persisted [`VectorStyle`].
     pub(crate) fn set_analytics_color_override(
         &mut self,
         id: VectorLayerId,
         colors: Option<Arc<Vec<[u8; 4]>>>,
     ) -> bool {
-        let Some(layer) = self.stack.layers.iter_mut().find(|l| l.id == id) else {
-            return false;
-        };
-        layer.set_analytics_color_override(colors)
+        let mut changed = false;
+        for layer in &mut self.stack.layers {
+            let target_colors = if layer.id == id { colors.clone() } else { None };
+            changed |= layer.set_analytics_color_override(target_colors);
+        }
+        changed
     }
 
     /// Clear ephemeral analytics choropleth color overrides across all loaded

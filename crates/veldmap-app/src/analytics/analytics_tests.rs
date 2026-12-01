@@ -758,10 +758,16 @@ fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
     }
     assert!(matches!(ctrl.result(), Some(AnalyticsResult::Pixel(_))));
 
-    // Removing the referenced raster layer invalidates the result & highlight.
+    // Removing the referenced raster layer invalidates the result & highlight
+    // and increments `result_gen` so `VeldmapApp` clears stale choropleths.
+    let gen_before_invalidation = ctrl.result_gen();
     assert!(ctrl.invalidate_raster_layer(layer_id));
     assert!(ctrl.result().is_none());
     assert!(ctrl.draw_highlight_layer().is_none());
+    assert!(
+        ctrl.result_gen() > gen_before_invalidation,
+        "result_gen must advance on invalidation so choropleth overrides are cleared"
+    );
 }
 
 fn build_cop_dem_geocell_tiff_bytes(
@@ -1632,6 +1638,66 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
     assert_eq!(planned[0].items[0].id, "s2_may_clear");
     assert_eq!(planned[1].date_label, "2024-07-15");
 
+    // 1b. Commutative / order-independent selection with `cloud_cover: None`:
+    //     known finite cloud cover beats `None`, and two `None` ticks tie-break
+    //     deterministically by ascending scene ID regardless of input order.
+    let tick_none_a = CatalogTickItem {
+        id: "s2_a_unknown".into(),
+        collection: Some("sentinel-2-l2a".into()),
+        datetime: Some("2024-06-01T10:00:00Z".into()),
+        cloud_cover: None,
+        platform: None,
+        mgrs_tile: Some(tile.clone()),
+        processing_level: None,
+        bbox: None,
+    };
+    let tick_none_b = CatalogTickItem {
+        id: "s2_b_unknown".into(),
+        ..tick_none_a.clone()
+    };
+    let tick_known = CatalogTickItem {
+        id: "s2_z_known_5pct".into(),
+        cloud_cover: Some(5.0),
+        ..tick_none_a.clone()
+    };
+    let d_jun1 = UtcDate::new(2024, 6, 1).expect("jun1");
+    let fwd_known = select_seasonal_single_pass_epochs(
+        &[(tile.clone(), vec![tick_known.clone(), tick_none_a.clone()])],
+        d_jun1,
+        d_jun1,
+        None,
+        50.0,
+        4,
+    );
+    let rev_known = select_seasonal_single_pass_epochs(
+        &[(tile.clone(), vec![tick_none_a.clone(), tick_known])],
+        d_jun1,
+        d_jun1,
+        None,
+        50.0,
+        4,
+    );
+    assert_eq!(fwd_known[0].items[0].id, "s2_z_known_5pct");
+    assert_eq!(rev_known[0].items[0].id, "s2_z_known_5pct");
+    let fwd_none = select_seasonal_single_pass_epochs(
+        &[(tile.clone(), vec![tick_none_a.clone(), tick_none_b.clone()])],
+        d_jun1,
+        d_jun1,
+        None,
+        50.0,
+        4,
+    );
+    let rev_none = select_seasonal_single_pass_epochs(
+        &[(tile.clone(), vec![tick_none_b, tick_none_a])],
+        d_jun1,
+        d_jun1,
+        None,
+        50.0,
+        4,
+    );
+    assert_eq!(fwd_none[0].items[0].id, "s2_a_unknown");
+    assert_eq!(rev_none[0].items[0].id, "s2_a_unknown");
+
     // 2. End-to-end live mock CatalogProvider + MockHttpServer with 3 seasonal dates
     //    even when interactive `scenes_b` is initially empty!
     let mut h = TestHarness::new("catalog_series_live", 2 * 1024 * 1024);
@@ -1869,6 +1935,39 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
         let mean = row.stats.mean.expect("zonal mean");
         assert!((mean - exp).abs() < 1e-4, "expected {exp}, got {mean}");
     }
+
+    // 2b. Online empty-discovery error must report no matching scenes rather
+    //     than falsely claiming Offline Mode.
+    let (empty_cm_id, _) = h
+        .overlays
+        .open_catalog_mosaic(
+            CatalogMosaicOpenRequest {
+                title: "S2 NDVI Empty Window".into(),
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            },
+            SceneClock::from_utc_date(UtcDate::new(2020, 1, 15).expect("empty date")),
+        )
+        .expect("open empty-window mosaic");
+    let empty_target = h
+        .overlays
+        .snapshot_analytics_target(empty_cm_id)
+        .expect("snapshot empty-window mosaic");
+    let empty_err = run_zonal_series_job(
+        &empty_target,
+        "fields.gpkg",
+        &poly_table,
+        WeightMode::Unweighted,
+        AnalyticsMetric::Default,
+        &cancel,
+        |_| {},
+    )
+    .expect_err("online empty window must return actionable filter error");
+    assert!(
+        !empty_err.contains("offline") && empty_err.contains("seasonal lookback"),
+        "online empty window must not blame offline mode, got: {empty_err}"
+    );
 
     // 3. Offline / no-Tokio fallback test: with net = None and empty scenes_b,
     //    returns an actionable offline error rather than panicking.

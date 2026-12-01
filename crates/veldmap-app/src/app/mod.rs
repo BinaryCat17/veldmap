@@ -601,12 +601,6 @@ impl eframe::App for VeldmapApp {
             needs_repaint |= self.apply_status_bar_action(status_action);
         }
 
-        let analytics_gen = self.scene.analytics().result_gen();
-        if analytics_gen != self.last_synced_analytics_gen {
-            self.last_synced_analytics_gen = analytics_gen;
-            needs_repaint |= self.sync_analytics_choropleth();
-        }
-
         // Pure `< 1000 pt` opposite-sidebar auto-collapse (triggers on open
         // transitions and width crossings, never clamping statelessly).
         let screen_width = ctx.content_rect().width();
@@ -626,6 +620,11 @@ impl eframe::App for VeldmapApp {
 
         needs_repaint |= self.show_sidebar_if_open(&ctx, ui, frame);
         needs_repaint |= self.show_context_drawer_if_open(ui, frame);
+        let analytics_gen = self.scene.analytics().result_gen();
+        if analytics_gen != self.last_synced_analytics_gen {
+            self.last_synced_analytics_gen = analytics_gen;
+            needs_repaint |= self.sync_analytics_choropleth();
+        }
         self.panels.timeline_ribbon.compact = self.panels.context_drawer.open
             && self.panels.context_drawer.tab == ContextDrawerTab::Analytics
             && self.scene.analytics().result().is_some();

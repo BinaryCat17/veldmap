@@ -208,6 +208,13 @@ pub(super) fn show_cadastral_section(
         ui.weak("Loading parcel table…");
         return;
     };
+    if state
+        .parcel_filter_column
+        .as_deref()
+        .is_some_and(|col| !table.columns.iter().any(|c| c == col))
+    {
+        state.parcel_filter_column = None;
+    }
 
     // Search & optional column filter row.
     ui.horizontal(|ui| {

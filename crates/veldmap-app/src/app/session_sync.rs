@@ -146,7 +146,6 @@ impl VeldmapApp {
     pub(super) fn sync_analytics_choropleth(&mut self) -> bool {
         let metric = self.panels.context_drawer.choropleth_metric;
         let show_choropleth = self.panels.context_drawer.tab == ContextDrawerTab::Analytics
-            && self.active_domain_pack_id != "cadastral"
             && metric != ChoroplethMetric::Off;
 
         if !show_choropleth {
@@ -174,13 +173,8 @@ impl VeldmapApp {
             DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
         )
         .map(std::sync::Arc::new);
-        let mut changed = self.scene.clear_vector_analytics_color_overrides();
-        if colors.is_some() {
-            changed |= self
-                .scene
-                .set_vector_analytics_color_override(vec_id, colors);
-        }
-        changed
+        self.scene
+            .set_vector_analytics_color_override(vec_id, colors)
     }
 
     /// Queue a persisted [`WorkspaceSnapshot`] (domain pack, optional basemap,
