@@ -804,3 +804,20 @@ impl OverlayLayer {
         }
     }
 }
+
+/// Return the primary temporal layer from bottom-to-top painter's-order
+/// `layers`: prefers the topmost visible `CatalogMosaic` or `Timeline`, falling
+/// back to the topmost hidden temporal layer when all are hidden.
+pub(crate) fn find_primary_temporal_layer(layers: &[LayerSummary]) -> Option<&LayerSummary> {
+    let is_temporal = |layer: &&LayerSummary| {
+        matches!(
+            layer.kind,
+            LayerSummaryKind::CatalogMosaic(_) | LayerSummaryKind::Timeline(_)
+        )
+    };
+    layers
+        .iter()
+        .rev()
+        .find(|layer| layer.visible && is_temporal(layer))
+        .or_else(|| layers.iter().rev().find(is_temporal))
+}

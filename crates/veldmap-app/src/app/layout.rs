@@ -16,11 +16,11 @@ use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_expor
 use crate::ui::hud;
 use crate::ui::measure::show_measure_window;
 use crate::ui::omnibar::OmnibarInputs;
+use crate::ui::resolution_hud::{ResolutionHudInputs, show_resolution_metered_hud};
 use crate::ui::settings::show_settings_window;
 use crate::ui::sidebar::{SidebarInputs, SidebarView, show_sidebar_panel};
 use crate::ui::timeline_ribbon::{
-    ResolutionHudInputs, TimelineRibbonInputs, project_timeline_ribbon_context,
-    show_resolution_metered_hud, show_timeline_ribbon,
+    TimelineRibbonInputs, project_timeline_ribbon_context, show_timeline_ribbon,
 };
 use crate::ui::toolbar::{self, ToolbarInputs};
 

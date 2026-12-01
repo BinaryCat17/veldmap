@@ -15,17 +15,18 @@ use crate::layers::{
 use crate::ui::layers::band_math_card::{
     show_band_math_controls, show_band_math_controls_with_options, show_qa_mask_controls,
 };
+use crate::ui::layers::catalog_mosaic_card::{
+    CatalogCompareSalts, show_catalog_mosaic_cloud_slider,
+    show_catalog_mosaic_compare_style_controls,
+};
 use crate::ui::layers::style_controls::{
     show_categorical_controls, show_nodata_override_controls, show_relief_controls,
-    show_relief_controls_with, show_scientific_controls,
+    show_relief_controls_with, show_scientific_controls, show_single_raster_band_selector,
 };
 use crate::ui::layers::timeline_card::show_timeline_controls;
-use crate::ui::layers::timeline_compare::{
-    DiffRampControls, show_cross_fade_slider, show_diff_colormap_and_stretch,
-};
 use crate::ui::layers::vector_card::show_style_and_label_controls;
 use crate::ui::layers::{EditPersist, LayerUiAction};
-use crate::ui::widgets::{show_opacity_slider, track_response_drag_commit};
+use crate::ui::widgets::show_opacity_slider;
 use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 use crate::vectors::{VectorEdit, VectorFormatKind, VectorLayerSummary};
 
@@ -216,32 +217,14 @@ fn show_single_raster_source(
                 .id_salt(("src_raw_crs", id))
                 .default_open(false)
                 .show(ui, |ui| {
-                    if single.band_options.len() > 1 {
-                        let is_selected = |opt: &LayerBandOption| {
-                            opt.track == single.active_track
-                                && opt.spec.band == single.active_spec.band
-                        };
-                        let current_label = single
-                            .band_options
-                            .iter()
-                            .find(|opt| is_selected(opt))
-                            .map_or("Display (RGB)", |opt| opt.label.as_str());
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Band").small());
-                            egui::ComboBox::from_id_salt(("src_band_sel", id))
-                                .selected_text(egui::RichText::new(current_label).small())
-                                .width(156.0)
-                                .show_ui(ui, |ui| {
-                                    for opt in &single.band_options {
-                                        let sel = is_selected(opt);
-                                        if ui.selectable_label(sel, &opt.label).clicked() && !sel {
-                                            layer_actions
-                                                .push(LayerUiAction::SetStream(id, opt.spec));
-                                        }
-                                    }
-                                });
-                        });
-                    }
+                    show_single_raster_band_selector(
+                        ui,
+                        id,
+                        "src_band_sel",
+                        156.0,
+                        single,
+                        layer_actions,
+                    );
 
                     show_local_band_role_overrides(ui, id, single, sidebar_actions);
 
@@ -384,50 +367,17 @@ fn show_satellite_or_composite_source(
                         LayerSummaryKind::CatalogMosaic(cm) => {
                             let is_scalar_diff = cm.has_clock_comparison
                                 && matches!(cm.compare, CatalogMosaicCompareMode::ScalarDiff);
-                            if cm.has_clock_comparison {
-                                if let CatalogMosaicCompareMode::CrossFade { blend_t } = cm.compare
-                                {
-                                    show_cross_fade_slider(
-                                        ui,
-                                        id,
-                                        "src_cm_blend_t",
-                                        blend_t,
-                                        layer_actions,
-                                        |t| {
-                                            OverlayEdit::CatalogMosaic(
-                                                CatalogMosaicEdit::SetBlendT(t),
-                                            )
-                                        },
-                                    );
-                                } else if is_scalar_diff {
-                                    show_diff_colormap_and_stretch(
-                                        ui,
-                                        id,
-                                        DiffRampControls {
-                                            cmap_salt: "src_cm_diff_cmap",
-                                            stretch_salt: "src_cm_diff_stretch",
-                                            colormap: cm.diff_colormap,
-                                            invert_colormap: cm.diff_invert_colormap,
-                                            stretch_min: cm.diff_stretch_min,
-                                            stretch_max: cm.diff_stretch_max,
-                                        },
-                                        layer_actions,
-                                        |colormap, invert| {
-                                            OverlayEdit::CatalogMosaic(
-                                                CatalogMosaicEdit::SetDiffColormap {
-                                                    colormap,
-                                                    invert,
-                                                },
-                                            )
-                                        },
-                                        |min, max| {
-                                            OverlayEdit::CatalogMosaic(
-                                                CatalogMosaicEdit::SetDiffStretchRange { min, max },
-                                            )
-                                        },
-                                    );
-                                }
-                            }
+                            show_catalog_mosaic_compare_style_controls(
+                                ui,
+                                id,
+                                cm,
+                                CatalogCompareSalts {
+                                    blend: "src_cm_blend_t",
+                                    cmap: "src_cm_diff_cmap",
+                                    stretch: "src_cm_diff_stretch",
+                                },
+                                layer_actions,
+                            );
                             if cm.lens.is_analytical() || cm.band_math.qa_mask_enabled {
                                 // QA controls live exclusively under `▸ Raw Bands / QA / CRS`
                                 // to avoid rendering duplicate QA checkboxes on the same card.
@@ -466,28 +416,13 @@ fn show_satellite_or_composite_source(
                     ui.small(format!("Info: {}", layer.sample_info));
                     match &layer.kind {
                         LayerSummaryKind::CatalogMosaic(cm) => {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Max cloud").small());
-                                let mut max_cc = cm.max_cloud_cover;
-                                let r = ui.add(
-                                    egui::Slider::new(&mut max_cc, 0.0..=100.0)
-                                        .step_by(5.0)
-                                        .suffix("%")
-                                        .fixed_decimals(0),
-                                );
-                                if let Some(commit) =
-                                    track_response_drag_commit(ui, ("src_cm_cc", id), &r)
-                                        .into_commit()
-                                {
-                                    layer_actions.push(LayerUiAction::edit_raster_drag(
-                                        id,
-                                        OverlayEdit::CatalogMosaic(
-                                            CatalogMosaicEdit::SetMaxCloudCover(max_cc),
-                                        ),
-                                        commit,
-                                    ));
-                                }
-                            });
+                            show_catalog_mosaic_cloud_slider(
+                                ui,
+                                id,
+                                "src_cm_cc",
+                                cm.max_cloud_cover,
+                                layer_actions,
+                            );
                             if cm.band_math.has_qa {
                                 let mut wrap =
                                     |e| OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(e));

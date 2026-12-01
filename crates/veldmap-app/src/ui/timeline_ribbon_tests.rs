@@ -11,6 +11,9 @@ use crate::layers::{
     CatalogStreamKind, LayerId, LayerSummary, LayerSummaryKind, LocalLensSummary,
     SingleRasterSummary, TrackKind,
 };
+use crate::ui::resolution_hud::{
+    ResolutionHudInputs, format_resolution_hud, show_resolution_metered_hud,
+};
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
     output_contains_text,

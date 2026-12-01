@@ -23,7 +23,7 @@ use crate::ui::test_harness::{
 };
 use crate::vectors::{VectorFormatKind, VectorLayerId, VectorLayerSummary, VectorStyle};
 
-use super::lens_filter::{LensTarget, is_cross_layer_recipe, resolve_domain_lenses};
+use super::lens_filter::{LensTarget, resolve_domain_lenses};
 use super::{SidebarAction, SidebarInputs, SidebarState, SidebarView, show_sidebar_panel};
 
 fn sample_band_math_summary(recipe_label: &str, diff_sign: DiffSign) -> BandMathSummary {
@@ -279,7 +279,7 @@ fn lens_role_filtering_disables_chm_on_sentinel2_and_local_rasters() {
     let agronomy = find_domain_pack("agronomy").expect("agronomy pack");
 
     let chm_recipe = veldmap_core::domain::find_product_recipe("chm").expect("chm recipe");
-    assert!(is_cross_layer_recipe(&chm_recipe));
+    assert!(chm_recipe.is_cross_layer());
 
     // 1. Live Sentinel-2 mosaic in Forestry pack: NBR active/enabled, CHM strictly disabled.
     let s2_id = LayerId::from_raw_for_test(10);

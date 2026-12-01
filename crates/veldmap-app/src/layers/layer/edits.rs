@@ -178,14 +178,8 @@ impl OverlayLayer {
         };
         let stream_changed = asset.set_active_stream(spec)?;
         let mut deactivated = Vec::new();
-        let lens_cleared = if let Some(mut lens) = local_lens.take() {
-            lens.clear_wanted();
-            for b in lens.band_assets() {
-                let k = b.meta().stream_key();
-                if !deactivated.contains(&k) {
-                    deactivated.push(k);
-                }
-            }
+        let lens_cleared = if let Some(lens) = local_lens.take() {
+            collect_deactivated_lens_streams(lens, &mut deactivated);
             true
         } else {
             false
@@ -214,41 +208,22 @@ impl OverlayLayer {
         let mut deactivated = Vec::new();
         match spec {
             None => {
-                let Some(mut prev) = local_lens.take() else {
+                let Some(prev) = local_lens.take() else {
                     return Ok((false, Vec::new()));
                 };
-                prev.clear_wanted();
-                for b in prev.band_assets() {
-                    let k = b.meta().stream_key();
-                    if !deactivated.contains(&k) {
-                        deactivated.push(k);
-                    }
-                }
+                collect_deactivated_lens_streams(prev, &mut deactivated);
                 Ok((true, deactivated))
             }
             Some(lens_spec) => {
                 let next = LocalLensState::from_asset(asset, lens_spec)?;
                 *role_overrides = next.role_overrides().to_vec();
-                if let Some(mut prev) = local_lens.replace(Box::new(next)) {
-                    prev.clear_wanted();
-                    for b in prev.band_assets() {
-                        let k = b.meta().stream_key();
-                        if !deactivated.contains(&k) {
-                            deactivated.push(k);
-                        }
-                    }
+                if let Some(prev) = local_lens.replace(Box::new(next)) {
+                    collect_deactivated_lens_streams(prev, &mut deactivated);
                 } else {
                     asset.clear_wanted();
                     deactivated.push(asset.meta().stream_key());
                 }
-                if let Some(active) = local_lens.as_deref() {
-                    let active_keys: Vec<StreamKey> = active
-                        .band_assets()
-                        .iter()
-                        .map(|b| b.meta().stream_key())
-                        .collect();
-                    deactivated.retain(|k| !active_keys.contains(k));
-                }
+                exclude_active_lens_streams(local_lens.as_deref(), &mut deactivated);
                 Ok((true, deactivated))
             }
         }
@@ -291,23 +266,10 @@ impl OverlayLayer {
                 },
             )?;
             *role_overrides = next.role_overrides().to_vec();
-            if let Some(mut prev) = local_lens.replace(Box::new(next)) {
-                prev.clear_wanted();
-                for b in prev.band_assets() {
-                    let k = b.meta().stream_key();
-                    if !deactivated.contains(&k) {
-                        deactivated.push(k);
-                    }
-                }
+            if let Some(prev) = local_lens.replace(Box::new(next)) {
+                collect_deactivated_lens_streams(prev, &mut deactivated);
             }
-            if let Some(cur) = local_lens.as_deref() {
-                let active_keys: Vec<StreamKey> = cur
-                    .band_assets()
-                    .iter()
-                    .map(|b| b.meta().stream_key())
-                    .collect();
-                deactivated.retain(|k| !active_keys.contains(k));
-            }
+            exclude_active_lens_streams(local_lens.as_deref(), &mut deactivated);
         } else {
             *role_overrides = sanitized;
         }
@@ -526,5 +488,26 @@ impl OverlayLayer {
             }
             self.last_error = None;
         }
+    }
+}
+
+fn collect_deactivated_lens_streams(mut prev: Box<LocalLensState>, out: &mut Vec<StreamKey>) {
+    prev.clear_wanted();
+    for b in prev.band_assets() {
+        let k = b.meta().stream_key();
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+}
+
+fn exclude_active_lens_streams(active: Option<&LocalLensState>, deactivated: &mut Vec<StreamKey>) {
+    if let Some(cur) = active {
+        let active_keys: Vec<StreamKey> = cur
+            .band_assets()
+            .iter()
+            .map(|b| b.meta().stream_key())
+            .collect();
+        deactivated.retain(|k| !active_keys.contains(k));
     }
 }

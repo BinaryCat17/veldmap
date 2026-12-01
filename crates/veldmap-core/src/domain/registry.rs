@@ -130,6 +130,14 @@ impl ProductRecipe {
             RecipeKind::Rgb { .. } => false,
         }
     }
+
+    /// Return `true` when this recipe combines two separate layers/sources
+    /// (e.g., `CHM = Local DSM - Global COP-DEM`) and therefore cannot run as a
+    /// single-sensor optical lens or single-file local multispectral lens.
+    #[must_use]
+    pub fn is_cross_layer(&self) -> bool {
+        self.id.eq_ignore_ascii_case("chm") || self.requires_vertical_metres()
+    }
 }
 
 /// Data-driven Earth-Observation sensor profile.

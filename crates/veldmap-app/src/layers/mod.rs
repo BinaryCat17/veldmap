@@ -60,13 +60,13 @@ pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
+#[cfg(test)]
+pub(crate) use mosaic::SceneProvenance;
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER, external_bands_from_stac_asset,
-    resolve_stac_item_recipe_assets,
+    CatalogMosaicSummary, CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER,
+    external_bands_from_stac_asset, resolve_stac_item_recipe_assets,
 };
-#[cfg(test)]
-pub(crate) use mosaic::{CatalogMosaicSummary, SceneProvenance};
 pub(crate) use persist::{
     BandAssetPersistEntry, CatalogMosaicPersistEntry, OverlayPersistEntry, RemoteAssetPersistInfo,
     TimelinePersistEntry,
@@ -76,7 +76,7 @@ pub(crate) use style::{
 };
 pub(crate) use summary::{
     CategoricalSummary, LayerSummary, LayerSummaryKind, ReliefSummary, ScientificSummary,
-    SingleRasterSummary,
+    SingleRasterSummary, find_primary_temporal_layer,
 };
 pub(crate) use timeline::{
     ScannedTimelineFile, TimelineCompareMode, TimelineDiffStyle, TimelineEpochLoadState,

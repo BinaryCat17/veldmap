@@ -7,7 +7,7 @@
 
 pub(in crate::ui) mod band_math_builder;
 pub(in crate::ui) mod band_math_card;
-mod catalog_mosaic_card;
+pub(in crate::ui) mod catalog_mosaic_card;
 mod histogram;
 mod raster_card;
 pub(in crate::ui) mod style_controls;

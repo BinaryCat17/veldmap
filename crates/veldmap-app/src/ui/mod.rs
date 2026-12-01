@@ -15,6 +15,7 @@ pub(crate) mod inspect_popover;
 pub(crate) mod layers;
 pub(crate) mod measure;
 pub(crate) mod omnibar;
+pub(crate) mod resolution_hud;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
 pub(crate) mod stac;

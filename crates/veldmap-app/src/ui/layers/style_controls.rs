@@ -6,8 +6,8 @@ use eframe::egui;
 
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::layers::{
-    CategoricalSummary, LayerId, OverlayEdit, ReliefEdit, ReliefSummary, ScientificSummary,
-    SingleRasterEdit, StretchPreset,
+    CategoricalSummary, LayerBandOption, LayerId, OverlayEdit, ReliefEdit, ReliefSummary,
+    ScientificSummary, SingleRasterEdit, SingleRasterSummary, StretchPreset, TrackKind,
 };
 use crate::terrain::{
     MAX_SLOPE_MAX_DEG, MAX_Z_FACTOR, MIN_SLOPE_MAX_DEG, MIN_Z_FACTOR, ReliefBlendMode, ReliefMode,
@@ -585,4 +585,50 @@ pub(in crate::ui) fn show_nodata_override_controls(
             }
         });
     }
+}
+
+/// Shared single-raster Band / Track `ComboBox` selector reused across the Raw
+/// Layer Stack card and the Lenses & Sources Sidebar `▸ Raw Bands / QA / CRS`
+/// section.
+pub(in crate::ui) fn show_single_raster_band_selector(
+    ui: &mut egui::Ui,
+    id: LayerId,
+    id_salt: &'static str,
+    width: f32,
+    single: &SingleRasterSummary,
+    actions: &mut Vec<LayerUiAction>,
+) {
+    if single.band_options.len() <= 1 {
+        return;
+    }
+    let is_selected = |opt: &LayerBandOption| {
+        opt.track == single.active_track && opt.spec.band == single.active_spec.band
+    };
+    let fallback_label;
+    let current_label = match single.band_options.iter().find(|opt| is_selected(opt)) {
+        Some(opt) => opt.label.as_str(),
+        None => {
+            fallback_label = match (single.active_spec.band, single.active_track) {
+                (veldmap_core::tile::BandKey::Index(i), TrackKind::Relief) => {
+                    format!("Band {} · Terrain Relief (DEM)", i + 1)
+                }
+                _ => "Display (RGB)".to_owned(),
+            };
+            fallback_label.as_str()
+        }
+    };
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Band").small());
+        egui::ComboBox::from_id_salt((id_salt, id))
+            .selected_text(egui::RichText::new(current_label).small())
+            .width(width)
+            .show_ui(ui, |ui| {
+                for opt in &single.band_options {
+                    let selected = is_selected(opt);
+                    if ui.selectable_label(selected, &opt.label).clicked() && !selected {
+                        actions.push(LayerUiAction::SetStream(id, opt.spec));
+                    }
+                }
+            });
+    });
 }

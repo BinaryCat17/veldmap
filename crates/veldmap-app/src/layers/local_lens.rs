@@ -22,12 +22,6 @@ use super::band_math::{BandMathStyle, BandMathStyleSpec, BandMathSummary};
 use super::manager::BandMathEdit;
 use super::summary::build_band_math_summary;
 
-/// Cross-layer recipes that combine two distinct rasters/sources and therefore
-/// cannot run as a single-file local multispectral lens.
-fn is_cross_layer_recipe(recipe: &ProductRecipe) -> bool {
-    recipe.id.eq_ignore_ascii_case("chm") || recipe.requires_vertical_metres()
-}
-
 /// Canonical band-role mapping override (`role -> band_key`) persisted alongside
 /// a reversible [`LocalLensSpec`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +83,7 @@ impl LocalLensState {
     ) -> Result<Self, String> {
         let recipe = find_product_recipe(&spec.recipe_id)
             .ok_or_else(|| format!("unknown local lens recipe '{}'", spec.recipe_id))?;
-        if is_cross_layer_recipe(&recipe) {
+        if recipe.is_cross_layer() {
             return Err(format!(
                 "recipe '{}' requires separate elevation layers and cannot run as a single-file local lens",
                 recipe.id
@@ -385,7 +379,7 @@ pub(crate) fn available_local_recipes(
     builtin_product_recipes_ref()
         .iter()
         .filter(|recipe| {
-            !is_cross_layer_recipe(recipe)
+            !recipe.is_cross_layer()
                 && !recipe.required_roles.is_empty()
                 && recipe
                     .required_roles

@@ -75,11 +75,10 @@ fn builtin_registries_are_valid_and_consistent() {
         find_product_recipe("ndvi").unwrap().diff_sign(),
         DiffSign::PostMinusPre
     );
-    assert!(
-        find_product_recipe("chm")
-            .unwrap()
-            .requires_vertical_metres()
-    );
+    let chm = find_product_recipe("chm").unwrap();
+    assert!(chm.requires_vertical_metres());
+    assert!(chm.is_cross_layer());
+    assert!(!find_product_recipe("ndvi").unwrap().is_cross_layer());
 
     // Sentinel-2 supports NDRE (rededge1) and EVI (3 bands); Landsat does not have rededge1.
     let s2 = find_sensor_profile("sentinel-2-l2a").unwrap();

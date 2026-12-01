@@ -7,7 +7,9 @@ use veldmap_core::geo::{GeoPoint, PlanarAreaWarning};
 
 use crate::format;
 use crate::layers::{ClickInspectLayerEntry, CursorReadoutValue, LayerId};
-use crate::ui::status_bar::{format_cursor_readout, format_diff_epoch_sample};
+use crate::ui::status_bar::{
+    format_band_channel_sample, format_cursor_readout, format_diff_epoch_sample,
+};
 use crate::vectors::{FeatureRef, InspectedVectorHit};
 
 /// Read-only view data rendered by [`show_inspect_popover`].
@@ -107,18 +109,7 @@ pub(crate) fn show_inspect_popover(
                                             .channels
                                             .iter()
                                             .map(|(lbl, s)| {
-                                                let s_txt = match s {
-                                                    crate::layers::BandChannelSample::Value(v) => {
-                                                        format::format_scalar(*v)
-                                                    }
-                                                    crate::layers::BandChannelSample::Nodata => {
-                                                        "nodata".to_owned()
-                                                    }
-                                                    crate::layers::BandChannelSample::Unavailable => {
-                                                        "n/a".to_owned()
-                                                    }
-                                                };
-                                                format!("{lbl}={s_txt}")
+                                                format!("{lbl}={}", format_band_channel_sample(*s))
                                             })
                                             .collect::<Vec<_>>()
                                             .join(", ");

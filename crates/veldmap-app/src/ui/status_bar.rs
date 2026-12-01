@@ -32,7 +32,7 @@ fn format_unit_suffix(units: Option<&str>) -> String {
     units.map(|u| format!(" {u}")).unwrap_or_default()
 }
 
-fn format_band_channel_sample(sample: BandChannelSample) -> String {
+pub(super) fn format_band_channel_sample(sample: BandChannelSample) -> String {
     match sample {
         BandChannelSample::Value(v) => format::format_scalar(v),
         BandChannelSample::Nodata => "nodata".to_owned(),

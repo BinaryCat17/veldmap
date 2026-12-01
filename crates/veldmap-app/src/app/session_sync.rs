@@ -17,13 +17,59 @@ use crate::storage::session::{
     CameraBookmark, SavedCameraPose, SavedLayerEntry, SavedSwipeState, SavedVectorEntry,
     WorkspaceSnapshot,
 };
-use crate::storage::settings::sanitize_imported_xyz_overlay_profile;
-use crate::storage::sites::{SavedSite, build_builtin_aoi_table, slugify_site_id};
+use crate::storage::settings::{BasemapSelection, sanitize_imported_xyz_overlay_profile};
+use crate::storage::sites::{
+    SavedSite, build_builtin_aoi_table, find_starter_site, slugify_site_id,
+};
 
 use super::restore_requests::build_layer_open_spec;
 use super::{VeldmapApp, resolve_domain_pack_id};
 
+enum RestoreTrackerMode {
+    SessionRestore,
+    ReplaceProject,
+}
+
 impl VeldmapApp {
+    /// Update persisted `active_basemap`, sync `SceneState`, and mirror the
+    /// resolved selection back into the Settings modal draft.
+    pub(super) fn apply_active_basemap(&mut self, selection: BasemapSelection) -> bool {
+        let mut changed = self
+            .storage
+            .mutate_settings(|s| s.active_basemap = selection);
+        changed |= self.sync_scene_settings();
+        let active_basemap = self.storage.settings().active_basemap;
+        self.panels
+            .settings
+            .set_draft_active_basemap(active_basemap);
+        changed
+    }
+
+    /// Look up a curated starter Site by `id` and activate it if present.
+    pub(super) fn activate_starter_site(&mut self, id: &str) -> bool {
+        let Some(site) = find_starter_site(id) else {
+            return false;
+        };
+        self.apply_site(&site, AuthTrust::LocalSession);
+        true
+    }
+
+    /// Look up a user-pinned [`SavedSite`] by `id` and activate it if present.
+    pub(super) fn activate_saved_site(&mut self, id: &str) -> bool {
+        let found = self
+            .storage
+            .session()
+            .saved_sites
+            .iter()
+            .find(|s| s.id == id)
+            .cloned();
+        let Some(site) = found else {
+            return false;
+        };
+        self.apply_site(&site, AuthTrust::LocalSession);
+        true
+    }
+
     /// Return the currently active [`DomainPack`] (falling back to `"explore"`).
     pub(super) fn active_domain_pack(&self) -> DomainPack {
         find_domain_pack(&self.active_domain_pack_id)
@@ -59,34 +105,64 @@ impl VeldmapApp {
         workspace: WorkspaceSnapshot,
         trust: AuthTrust,
     ) {
+        let _ = self.restore_workspace_contents(
+            workspace,
+            trust,
+            RestoreTrackerMode::SessionRestore,
+            false,
+        );
+    }
+
+    fn restore_workspace_contents(
+        &mut self,
+        mut workspace: WorkspaceSnapshot,
+        trust: AuthTrust,
+        tracker_mode: RestoreTrackerMode,
+        apply_camera: bool,
+    ) -> Vec<CameraBookmark> {
+        let stac_settings = self.storage.settings().stac.clone();
+        let xyz_settings = self.storage.settings().xyz.clone();
+        if trust == AuthTrust::ImportedProject {
+            for entry in &mut workspace.open_layers {
+                entry.map_remote_auth_modes(|url, mode| {
+                    sanitize_imported_auth_mode(url, mode, &stac_settings)
+                });
+            }
+            for entry in &mut workspace.xyz_overlays {
+                sanitize_imported_xyz_overlay_profile(
+                    &entry.url_template,
+                    &mut entry.profile_name,
+                    &xyz_settings,
+                );
+            }
+        }
+
         self.active_domain_pack_id = resolve_domain_pack_id(workspace.domain_pack_id.as_deref());
         if let Some(basemap) = workspace.basemap {
-            let _ = self.storage.mutate_settings(|s| s.active_basemap = basemap);
-            let _ = self.sync_scene_settings();
-            let active_basemap = self.storage.settings().active_basemap;
-            self.panels
-                .settings
-                .set_draft_active_basemap(active_basemap);
+            let _ = self.apply_active_basemap(basemap);
         }
         if let Some(clock_wire) = workspace.scene_clock {
             self.scene
                 .restore_scene_clock(SceneClock::from(&clock_wire));
             self.clock_anchor_date = self.scene.scene_clock().active_date();
         }
-        let xyz_settings = self.storage.settings().xyz.clone();
-        for mut saved_xyz in workspace.xyz_overlays {
-            if trust == AuthTrust::ImportedProject {
-                sanitize_imported_xyz_overlay_profile(
-                    &saved_xyz.url_template,
-                    &mut saved_xyz.profile_name,
-                    &xyz_settings,
-                );
-            }
+        for saved_xyz in workspace.xyz_overlays {
             self.scene
                 .add_xyz_overlay(XyzOverlayOpenSpec::from_saved(&saved_xyz), &xyz_settings);
         }
-        self.restore_tracker
-            .begin_session_restore(workspace.swipe, trust);
+        match tracker_mode {
+            RestoreTrackerMode::SessionRestore => {
+                self.restore_tracker
+                    .begin_session_restore(workspace.swipe, trust);
+            }
+            RestoreTrackerMode::ReplaceProject => {
+                self.restore_tracker
+                    .reset_for_project(workspace.swipe, trust);
+            }
+        }
+        if apply_camera && let Some(pose) = workspace.last_camera {
+            self.camera = pose.to_camera();
+        }
         let indexed_layers: Vec<(Option<usize>, SavedLayerEntry)> = workspace
             .open_layers
             .into_iter()
@@ -94,6 +170,7 @@ impl VeldmapApp {
             .map(|(i, e)| (Some(i), e))
             .collect();
         self.queue_restored_entries(indexed_layers, workspace.open_vectors, trust);
+        workspace.bookmarks
     }
 
     fn queue_restored_entries(
@@ -267,61 +344,18 @@ impl VeldmapApp {
 
     fn apply_workspace_snapshot(
         &mut self,
-        mut workspace: WorkspaceSnapshot,
+        workspace: WorkspaceSnapshot,
         trust: AuthTrust,
         recent_paths: &[PathBuf],
     ) {
-        let stac_settings = self.storage.settings().stac.clone();
-        let xyz_settings = self.storage.settings().xyz.clone();
-        if trust == AuthTrust::ImportedProject {
-            for entry in &mut workspace.open_layers {
-                entry.map_remote_auth_modes(|url, mode| {
-                    sanitize_imported_auth_mode(url, mode, &stac_settings)
-                });
-            }
-            for entry in &mut workspace.xyz_overlays {
-                sanitize_imported_xyz_overlay_profile(
-                    &entry.url_template,
-                    &mut entry.profile_name,
-                    &xyz_settings,
-                );
-            }
-        }
-
         self.reset_transient_tools();
         let _ = self.scene.clear_workspace_layers();
-
-        self.active_domain_pack_id = resolve_domain_pack_id(workspace.domain_pack_id.as_deref());
-        if let Some(basemap) = workspace.basemap {
-            let _ = self.storage.mutate_settings(|s| s.active_basemap = basemap);
-            let _ = self.sync_scene_settings();
-            let active_basemap = self.storage.settings().active_basemap;
-            self.panels
-                .settings
-                .set_draft_active_basemap(active_basemap);
-        }
-        for entry in &workspace.xyz_overlays {
-            self.scene
-                .add_xyz_overlay(XyzOverlayOpenSpec::from_saved(entry), &xyz_settings);
-        }
-        if let Some(clock_wire) = &workspace.scene_clock {
-            self.scene.restore_scene_clock(SceneClock::from(clock_wire));
-            self.clock_anchor_date = self.scene.scene_clock().active_date();
-        }
-        self.restore_tracker
-            .reset_for_project(workspace.swipe, trust);
-        if let Some(pose) = workspace.last_camera {
-            self.camera = pose.to_camera();
-        }
-        let bookmarks = workspace.bookmarks;
-        let indexed_layers: Vec<(Option<usize>, SavedLayerEntry)> = workspace
-            .open_layers
-            .into_iter()
-            .enumerate()
-            .map(|(i, e)| (Some(i), e))
-            .collect();
-        self.queue_restored_entries(indexed_layers, workspace.open_vectors, trust);
-
+        let bookmarks = self.restore_workspace_contents(
+            workspace,
+            trust,
+            RestoreTrackerMode::ReplaceProject,
+            true,
+        );
         self.commit_workspace_to_session(true, Some(bookmarks), recent_paths);
     }
 

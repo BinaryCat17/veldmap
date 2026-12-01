@@ -12,7 +12,7 @@ use super::band_math_card::show_band_math_controls;
 use super::catalog_mosaic_card::show_catalog_mosaic_controls;
 use super::style_controls::{
     show_categorical_controls, show_nodata_override_controls, show_relief_controls,
-    show_relief_controls_with, show_scientific_controls,
+    show_relief_controls_with, show_scientific_controls, show_single_raster_band_selector,
 };
 use super::timeline_card::show_timeline_controls;
 
@@ -51,40 +51,7 @@ fn show_layer_controls(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Ve
 
     match &layer.kind {
         LayerSummaryKind::SingleRaster(single) => {
-            if single.band_options.len() > 1 {
-                let is_selected = |opt: &crate::layers::LayerBandOption| {
-                    opt.track == single.active_track && opt.spec.band == single.active_spec.band
-                };
-                let fallback_label;
-                let current_label = match single.band_options.iter().find(|opt| is_selected(opt)) {
-                    Some(opt) => opt.label.as_str(),
-                    None => {
-                        fallback_label = match (single.active_spec.band, single.active_track) {
-                            (
-                                veldmap_core::tile::BandKey::Index(i),
-                                crate::layers::TrackKind::Relief,
-                            ) => format!("Band {} · Terrain Relief (DEM)", i + 1),
-                            _ => "Display (RGB)".to_owned(),
-                        };
-                        fallback_label.as_str()
-                    }
-                };
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Band").small());
-                    egui::ComboBox::from_id_salt(("band_select", layer.id))
-                        .selected_text(egui::RichText::new(current_label).small())
-                        .width(172.0)
-                        .show_ui(ui, |ui| {
-                            for opt in &single.band_options {
-                                let selected = is_selected(opt);
-                                if ui.selectable_label(selected, &opt.label).clicked() && !selected
-                                {
-                                    actions.push(LayerUiAction::SetStream(layer.id, opt.spec));
-                                }
-                            }
-                        });
-                });
-            }
+            show_single_raster_band_selector(ui, layer.id, "band_select", 172.0, single, actions);
 
             if let Some(ref sci) = single.scientific {
                 show_scientific_controls(ui, layer.id, sci, actions);

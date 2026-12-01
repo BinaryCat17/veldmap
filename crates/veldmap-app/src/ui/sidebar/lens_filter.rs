@@ -6,7 +6,7 @@
 //! surfaced with clear disabled explanations rather than dispatched onto an
 //! incompatible source.
 
-use veldmap_core::domain::{DomainPack, ProductRecipe, find_product_recipe, find_sensor_profile};
+use veldmap_core::domain::{DomainPack, find_product_recipe, find_sensor_profile};
 
 use crate::layers::{CatalogMosaicLens, LayerId, LayerSummary, LayerSummaryKind};
 
@@ -48,13 +48,6 @@ pub(crate) struct LensGroup {
     /// (`local_lens.active_recipe_id.is_none()`).
     pub(crate) raw_reset_active: bool,
     pub(crate) options: Vec<LensOption>,
-}
-
-/// Return `true` when `recipe` combines two separate elevation rasters (e.g.
-/// `CHM = Local DSM - Global COP-DEM`) and must never be dispatched as a
-/// single-sensor optical Lens on Sentinel-2 or a single local file.
-pub(crate) fn is_cross_layer_recipe(recipe: &ProductRecipe) -> bool {
-    recipe.id.eq_ignore_ascii_case("chm") || recipe.requires_vertical_metres()
 }
 
 /// Convert a built-in optical `recipe_id` into a [`CatalogMosaicLens`].
@@ -169,7 +162,7 @@ pub(crate) fn resolve_domain_lenses(
             continue;
         };
 
-        if is_cross_layer_recipe(&recipe) {
+        if recipe.is_cross_layer() {
             options.push(LensOption {
                 recipe_id: recipe.id,
                 label: recipe.label,

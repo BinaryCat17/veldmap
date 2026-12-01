@@ -10,8 +10,8 @@ use veldmap_core::domain::{builtin_product_recipes_ref, find_sensor_profile};
 use veldmap_core::expr::DiffSign;
 
 use crate::layers::{
-    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, LayerSummary, LayerSummaryKind,
-    OverlayEdit,
+    CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicSummary, LayerId,
+    LayerSummary, LayerSummaryKind, OverlayEdit,
 };
 use crate::ui::widgets::track_response_drag_commit;
 use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
@@ -40,29 +40,16 @@ fn sentinel2_mosaic_lenses() -> &'static [CatalogMosaicLens] {
     })
 }
 
-/// Render live `CatalogMosaic` streaming status, lens, cloud-cover, dual-epoch
-/// comparison, and Band Math / QA controls inside a raster layer card.
-pub(super) fn show_catalog_mosaic_controls(
-    ui: &mut egui::Ui,
-    layer: &LayerSummary,
-    actions: &mut Vec<LayerUiAction>,
-) {
-    let LayerSummaryKind::CatalogMosaic(cm) = &layer.kind else {
-        return;
-    };
-    let id = layer.id;
-
+/// Format the streaming status line for a `CatalogMosaic` layer (shared across
+/// the Raw Layer Stack card and the Timeline Ribbon `▸ Clouds & Scenes` shelf).
+pub(in crate::ui) fn format_catalog_mosaic_status(cm: &CatalogMosaicSummary) -> String {
     if cm.too_coarse {
-        ui.colored_label(
-            WARN_TEXT_COLOR,
-            egui::RichText::new(format!(
-                "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
-                cm.required_mpp,
-                cm.max_tiles,
-                cm.lens.label()
-            ))
-            .small(),
-        );
+        format!(
+            "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
+            cm.required_mpp,
+            cm.max_tiles,
+            cm.lens.label()
+        )
     } else {
         let mut parts = vec![format!(
             "{} open · {} MGRS",
@@ -77,7 +64,105 @@ pub(super) fn show_catalog_mosaic_controls(
         if cm.loading_scenes > 0 {
             parts.push(format!("{} loading", cm.loading_scenes));
         }
-        ui.weak(egui::RichText::new(parts.join(" · ")).small());
+        parts.join(" · ")
+    }
+}
+
+/// Render the `Max cloud` percentage slider for a `CatalogMosaic` layer with a
+/// caller-supplied `egui` drag-commit salt so Raw Layer Stack and Sidebar cards
+/// never collide when rendered simultaneously.
+pub(in crate::ui) fn show_catalog_mosaic_cloud_slider(
+    ui: &mut egui::Ui,
+    id: LayerId,
+    drag_salt: &'static str,
+    max_cloud_cover: f32,
+    actions: &mut Vec<LayerUiAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Max cloud").small());
+        let mut max_cc = max_cloud_cover;
+        let r = ui.add(
+            egui::Slider::new(&mut max_cc, 0.0..=100.0)
+                .step_by(5.0)
+                .suffix("%")
+                .fixed_decimals(0),
+        );
+        if let Some(commit) = track_response_drag_commit(ui, (drag_salt, id), &r).into_commit() {
+            actions.push(LayerUiAction::edit_raster_drag(
+                id,
+                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetMaxCloudCover(max_cc)),
+                commit,
+            ));
+        }
+    });
+}
+
+/// Distinct `egui` widget ID salts passed into
+/// [`show_catalog_mosaic_compare_style_controls`] so Raw Layer Stack and
+/// Sidebar cards never collide when rendered in the same frame.
+#[derive(Clone, Copy)]
+pub(in crate::ui) struct CatalogCompareSalts {
+    pub(in crate::ui) blend: &'static str,
+    pub(in crate::ui) cmap: &'static str,
+    pub(in crate::ui) stretch: &'static str,
+}
+
+/// Render `CrossFade` blend or `ScalarDiff` colormap/stretch controls for a
+/// `CatalogMosaic` when temporal comparison is active.
+pub(in crate::ui) fn show_catalog_mosaic_compare_style_controls(
+    ui: &mut egui::Ui,
+    id: LayerId,
+    cm: &CatalogMosaicSummary,
+    salts: CatalogCompareSalts,
+    actions: &mut Vec<LayerUiAction>,
+) {
+    if !cm.has_clock_comparison {
+        return;
+    }
+    if let CatalogMosaicCompareMode::CrossFade { blend_t } = cm.compare {
+        show_cross_fade_slider(ui, id, salts.blend, blend_t, actions, |t| {
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetBlendT(t))
+        });
+    } else if matches!(cm.compare, CatalogMosaicCompareMode::ScalarDiff) {
+        show_diff_colormap_and_stretch(
+            ui,
+            id,
+            DiffRampControls {
+                cmap_salt: salts.cmap,
+                stretch_salt: salts.stretch,
+                colormap: cm.diff_colormap,
+                invert_colormap: cm.diff_invert_colormap,
+                stretch_min: cm.diff_stretch_min,
+                stretch_max: cm.diff_stretch_max,
+            },
+            actions,
+            |colormap, invert| {
+                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetDiffColormap { colormap, invert })
+            },
+            |min, max| {
+                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetDiffStretchRange { min, max })
+            },
+        );
+    }
+}
+
+/// Render live `CatalogMosaic` streaming status, lens, cloud-cover, dual-epoch
+/// comparison, and Band Math / QA controls inside a raster layer card.
+pub(super) fn show_catalog_mosaic_controls(
+    ui: &mut egui::Ui,
+    layer: &LayerSummary,
+    actions: &mut Vec<LayerUiAction>,
+) {
+    let LayerSummaryKind::CatalogMosaic(cm) = &layer.kind else {
+        return;
+    };
+    let id = layer.id;
+
+    let status_text = format_catalog_mosaic_status(cm);
+    if cm.too_coarse {
+        ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(status_text).small());
+    } else {
+        ui.weak(egui::RichText::new(status_text).small());
     }
 
     if cm.last_error.is_some() || cm.failed_scenes > 0 {
@@ -118,23 +203,7 @@ pub(super) fn show_catalog_mosaic_controls(
         }
     });
 
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Max cloud").small());
-        let mut max_cc = cm.max_cloud_cover;
-        let r = ui.add(
-            egui::Slider::new(&mut max_cc, 0.0..=100.0)
-                .step_by(5.0)
-                .suffix("%")
-                .fixed_decimals(0),
-        );
-        if let Some(commit) = track_response_drag_commit(ui, ("cm_cloud", id), &r).into_commit() {
-            actions.push(LayerUiAction::edit_raster_drag(
-                id,
-                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetMaxCloudCover(max_cc)),
-                commit,
-            ));
-        }
-    });
+    show_catalog_mosaic_cloud_slider(ui, id, "cm_cloud", cm.max_cloud_cover, actions);
 
     let is_scalar_diff =
         cm.has_clock_comparison && matches!(cm.compare, CatalogMosaicCompareMode::ScalarDiff);
@@ -176,34 +245,17 @@ pub(super) fn show_catalog_mosaic_controls(
                 }
             }
         });
-        if let CatalogMosaicCompareMode::CrossFade { blend_t } = cm.compare {
-            show_cross_fade_slider(ui, id, "cm_blend_t", blend_t, actions, |t| {
-                OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetBlendT(t))
-            });
-        } else if is_scalar_diff {
-            show_diff_colormap_and_stretch(
-                ui,
-                id,
-                DiffRampControls {
-                    cmap_salt: "cm_diff_cmap",
-                    stretch_salt: "cm_diff_stretch",
-                    colormap: cm.diff_colormap,
-                    invert_colormap: cm.diff_invert_colormap,
-                    stretch_min: cm.diff_stretch_min,
-                    stretch_max: cm.diff_stretch_max,
-                },
-                actions,
-                |colormap, invert| {
-                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetDiffColormap {
-                        colormap,
-                        invert,
-                    })
-                },
-                |min, max| {
-                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetDiffStretchRange { min, max })
-                },
-            );
-        }
+        show_catalog_mosaic_compare_style_controls(
+            ui,
+            id,
+            cm,
+            CatalogCompareSalts {
+                blend: "cm_blend_t",
+                cmap: "cm_diff_cmap",
+                stretch: "cm_diff_stretch",
+            },
+            actions,
+        );
     }
 
     if cm.lens.is_analytical() || cm.band_math.qa_mask_enabled {
