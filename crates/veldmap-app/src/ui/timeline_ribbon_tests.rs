@@ -52,6 +52,7 @@ fn sample_catalog_layer(
         can_move_up: false,
         can_move_down: false,
         kind: LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
+            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
             lens,
             active_stream_kind: (!too_coarse)
                 .then(|| CatalogStreamKind::BandMath("ndvi".to_owned())),

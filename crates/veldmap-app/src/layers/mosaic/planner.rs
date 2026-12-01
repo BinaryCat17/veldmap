@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::clock::{SceneTemporalMode, UtcDate};
-use veldmap_core::domain::{
-    ProductRecipe, SensorProfile, find_product_recipe, find_sensor_profile,
-};
+use veldmap_core::domain::{ProductRecipe, SensorProfile, find_product_recipe};
 use veldmap_core::geo::{
     Ball, Camera, CullFrustum, WGS84, mgrs_tile_geo_bounds, wgs84_to_mgrs_tile,
 };
@@ -595,10 +593,10 @@ pub(crate) fn resolve_stac_item_recipe_assets<'a>(
 /// Resolve a hydrated [`StacItem`] into concrete COG open spec(s) for
 /// `stream_kind` using the canonical [`SensorProfile`] + [`ProductRecipe`].
 pub(crate) fn resolve_stac_item_open_plan(
+    profile: &SensorProfile,
     item: &StacItem,
     stream_kind: &CatalogStreamKind,
 ) -> Option<CatalogSceneOpenSpec> {
-    let profile = find_sensor_profile("sentinel-2-l2a")?;
     let item_href = item.self_href.as_deref();
     match stream_kind {
         CatalogStreamKind::Visual => {
@@ -620,7 +618,7 @@ pub(crate) fn resolve_stac_item_open_plan(
         }
         CatalogStreamKind::BandMath(recipe_id) => {
             let recipe = find_product_recipe(recipe_id)?;
-            let (role_assets, qa_asset) = resolve_stac_item_recipe_assets(&profile, item, &recipe)?;
+            let (role_assets, qa_asset) = resolve_stac_item_recipe_assets(profile, item, &recipe)?;
             let bands = role_assets
                 .into_iter()
                 .map(|(role, asset)| {

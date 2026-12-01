@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate, current_unix_secs};
-use veldmap_core::domain::QaMaskSchema;
+use veldmap_core::domain::{SensorProfile, find_sensor_profile};
 use veldmap_core::geo::{Camera, CullFrustum};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{SourceId, StreamKey};
@@ -149,6 +149,7 @@ pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
 /// Presentation-only summary DTO for a live [`CatalogTemporalMosaic`] layer.
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogMosaicSummary {
+    pub(crate) sensor_profile_id: Option<String>,
     pub(crate) lens: CatalogMosaicLens,
     pub(crate) active_stream_kind: Option<CatalogStreamKind>,
     pub(crate) too_coarse: bool,
@@ -226,6 +227,12 @@ fn default_diff_style_for_lens(lens: &CatalogMosaicLens) -> TimelineDiffStyle {
     default_diff_style_for_recipe(Some(lens.physical_recipe_id()))
 }
 
+fn resolve_sensor_profile_or_default(sensor_profile_id: Option<&str>) -> Option<SensorProfile> {
+    sensor_profile_id
+        .and_then(find_sensor_profile)
+        .or_else(|| find_sensor_profile("sentinel-2-l2a"))
+}
+
 /// Live multi-MGRS Sentinel-2 L2A mosaic backed by `CatalogProvider` +
 /// [`AsyncSlotCache`] + [`SceneContent`].
 pub(in crate::layers) struct CatalogTemporalMosaic {
@@ -267,24 +274,27 @@ impl CatalogTemporalMosaic {
         req: CatalogMosaicOpenRequest,
         clock: SceneClock,
     ) -> Self {
-        let band_math_style = if let Some(spec) = req.style.as_ref() {
-            BandMathStyle::from_spec(spec, true)
-        } else {
-            BandMathStyle::from_recipe_id(
-                req.lens.physical_recipe_id(),
-                Some(QaMaskSchema::sentinel2_scl()),
-                req.qa_mask_enabled,
-            )
-        };
-        let diff_style = req
-            .diff_style
-            .unwrap_or_else(|| default_diff_style_for_lens(&req.lens));
         let sensor_profile_id = req
             .sensor_profile_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let qa_schema = resolve_sensor_profile_or_default(sensor_profile_id.as_deref())
+            .and_then(|p| p.qa_schema);
+        let has_qa = qa_schema.is_some();
+        let band_math_style = if let Some(spec) = req.style.as_ref() {
+            BandMathStyle::from_spec(spec, has_qa)
+        } else {
+            BandMathStyle::from_recipe_id(
+                req.lens.physical_recipe_id(),
+                qa_schema,
+                req.qa_mask_enabled && has_qa,
+            )
+        };
+        let diff_style = req
+            .diff_style
+            .unwrap_or_else(|| default_diff_style_for_lens(&req.lens));
         let mut mosaic = Self {
             sensor_profile_id,
             lens: req.lens,
@@ -328,6 +338,10 @@ impl CatalogTemporalMosaic {
 
     pub(in crate::layers) fn sensor_profile_id(&self) -> Option<&str> {
         self.sensor_profile_id.as_deref()
+    }
+
+    fn sensor_profile(&self) -> Option<SensorProfile> {
+        resolve_sensor_profile_or_default(self.sensor_profile_id.as_deref())
     }
 
     pub(in crate::layers) fn lens(&self) -> &CatalogMosaicLens {
@@ -432,12 +446,11 @@ impl CatalogTemporalMosaic {
                 if self.lens == lens {
                     return (false, Vec::new());
                 }
-                let qa_enabled = self.band_math_style.qa_mask_enabled();
-                self.band_math_style = BandMathStyle::from_recipe_id(
-                    lens.physical_recipe_id(),
-                    Some(QaMaskSchema::sentinel2_scl()),
-                    qa_enabled,
-                );
+                let qa_schema = self.sensor_profile().and_then(|p| p.qa_schema);
+                let has_qa = qa_schema.is_some();
+                let qa_enabled = self.band_math_style.qa_mask_enabled() && has_qa;
+                self.band_math_style =
+                    BandMathStyle::from_recipe_id(lens.physical_recipe_id(), qa_schema, qa_enabled);
                 self.lens = lens;
                 self.diff_style = default_diff_style_for_lens(&self.lens);
                 // Reset incompatible compare modes back to Single so app-level
@@ -915,6 +928,7 @@ impl CatalogTemporalMosaic {
 
         // 6. Emit remote COG / BandSet scene opens up to `max_concurrent_opens`
         //    (`<= 2` for BandSet = `<= 8` COGs, `<= 4` for Visual 1-COG).
+        let profile = self.sensor_profile();
         let max_in_flight = stream_kind.max_concurrent_opens();
         for planned in prioritized {
             if self.slots.in_flight_count() >= max_in_flight {
@@ -926,7 +940,10 @@ impl CatalogTemporalMosaic {
             let Some(item) = self.hydrated_cache.get(&planned.key.item_id) else {
                 continue;
             };
-            let Some(spec) = resolve_stac_item_open_plan(item, &planned.key.stream_kind) else {
+            let Some(spec) = profile
+                .as_ref()
+                .and_then(|p| resolve_stac_item_open_plan(p, item, &planned.key.stream_kind))
+            else {
                 // Item lacks required bands for this lens — mark failed so we
                 // don't spin re-checking it every frame.
                 let open_seq = alloc_seq();
@@ -1551,6 +1568,7 @@ impl CatalogTemporalMosaic {
         let discovered_ticks = self.discovered_ticks();
         let winning_center_date = self.winning_center_date();
         CatalogMosaicSummary {
+            sensor_profile_id: self.sensor_profile_id.clone(),
             lens: self.lens.clone(),
             active_stream_kind: self.active_stream_kind.clone(),
             too_coarse,

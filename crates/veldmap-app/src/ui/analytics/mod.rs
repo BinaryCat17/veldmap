@@ -11,8 +11,8 @@ pub(in crate::ui) mod charts;
 use eframe::egui;
 
 use crate::analytics::{
-    AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus, WeightMode,
-    ZonalSeriesResult,
+    AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
+    SecondaryZonalRequest, WeightMode, ZonalSeriesResult,
 };
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry};
@@ -73,16 +73,7 @@ pub(crate) enum AnalyticsUiAction {
         vector_layer_id: VectorLayerId,
         weighting: WeightMode,
         metric: AnalyticsMetric,
-    },
-    /// 2-layer native-grid Forestry stand zonal join (Pass 1 `DemMosaic`
-    /// `EPSG:4326` `CosLat` `SlopeDeg` + Pass 2 optical `dNBR` / index
-    /// `Unweighted`).
-    RunForestryJoin {
-        optical_layer_id: LayerId,
-        dem_layer_id: Option<LayerId>,
-        include_dem_slope: bool,
-        vector_layer_id: VectorLayerId,
-        optical_weighting: WeightMode,
+        secondary: Vec<SecondaryZonalRequest>,
     },
     RunPixel {
         layer_id: LayerId,
@@ -245,6 +236,7 @@ pub(in crate::ui) fn show_analytics_controls(
                             vector_layer_id,
                             weighting: state.weighting,
                             metric: state.metric,
+                            secondary: Vec::new(),
                         });
                     }
                 }

@@ -249,6 +249,41 @@ pub(crate) struct SecondaryZonalMetric {
     pub(crate) rows: Vec<SecondaryMetricPolygonRow>,
 }
 
+/// Secondary native-grid zonal pass requested alongside a primary AOI zonal
+/// scan (e.g. `COP-DEM GLO-30` `Slope (°)` with `WeightMode::CosLat` joined
+/// onto Forestry optical `dNBR` strictly by `feature_row_index`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SecondaryZonalRequest {
+    /// Target raster layer ID, or `None` when the secondary layer is not
+    /// currently loaded (recorded as an independent missing-metric note so
+    /// the primary pass still runs).
+    pub(crate) layer_id: Option<LayerId>,
+    pub(crate) fallback_layer_name: String,
+    pub(crate) metric: AnalyticsMetric,
+    pub(crate) metric_label: String,
+    pub(crate) unit: Option<String>,
+    pub(crate) weighting: WeightMode,
+    pub(crate) missing_reason: String,
+}
+
+impl SecondaryZonalRequest {
+    /// Standard Forestry secondary `COP-DEM GLO-30` `Slope (°)`
+    /// (`WeightMode::CosLat`) pass.
+    pub(crate) fn dem_slope(layer_id: Option<LayerId>) -> Self {
+        Self {
+            layer_id,
+            fallback_layer_name: "COP-DEM GLO-30".to_owned(),
+            metric: AnalyticsMetric::SlopeDeg,
+            metric_label: "Slope".to_owned(),
+            unit: Some("°".to_owned()),
+            weighting: WeightMode::CosLat,
+            missing_reason:
+                "No DEM layer loaded — enable COP-DEM 30 m or open a local DEM to include stand slope."
+                    .to_owned(),
+        }
+    }
+}
+
 /// Completed multi-polygon AOI zonal statistics / temporal series result.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ZonalSeriesResult {

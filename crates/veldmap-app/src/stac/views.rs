@@ -6,8 +6,9 @@
 use std::sync::OnceLock;
 
 use veldmap_core::domain::{
-    QaMaskSchema, SensorProfile, builtin_product_recipes_ref, builtin_sensor_profiles_ref,
-    find_sensor_profile_by_collection, find_sensor_profile_by_platform,
+    QaMaskSchema, SensorProfile, band_role_display_name, builtin_product_recipes_ref,
+    builtin_sensor_profiles_ref, find_sensor_profile_by_collection,
+    find_sensor_profile_by_platform,
 };
 use veldmap_core::geo::GeoJsonGeometry;
 use veldmap_net::{StacAsset, StacItem};
@@ -141,26 +142,8 @@ pub(super) fn builtin_sample_recipe_views() -> &'static [SampleRecipeView] {
     })
 }
 
-fn role_display_name(role: &str) -> &str {
-    match role {
-        "red" => "Red",
-        "green" => "Green",
-        "blue" => "Blue",
-        "nir" => "NIR",
-        "rededge1" => "Red Edge 1",
-        "rededge2" => "Red Edge 2",
-        "swir16" => "SWIR-1",
-        "swir22" => "SWIR-2",
-        "vv" => "VV",
-        "vh" => "VH",
-        "dsm" => "DSM",
-        "dem" => "DEM",
-        other => other,
-    }
-}
-
 fn format_recipe_band_label(key: &str, role: &str) -> String {
-    let display = role_display_name(role);
+    let display = band_role_display_name(role);
     if key.eq_ignore_ascii_case(display) || key.eq_ignore_ascii_case(role) {
         display.to_owned()
     } else {

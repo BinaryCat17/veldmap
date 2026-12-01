@@ -36,9 +36,8 @@ pub(crate) use engine::{MissingSecondaryMetric, ZonalPassSpec};
 pub(crate) use engine::{run_pixel_series_job, run_zonal_join_job, run_zonal_series_job};
 pub(crate) use kpi::{
     AgronomyAlertConfig, BurnSeverityClass, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
-    FieldAlertStatus, ForestrySortColumn, LeaderboardSortColumn, build_analytics_choropleth_colors,
-    build_field_leaderboard, build_forestry_choropleth_colors, build_forestry_stand_table,
-    find_slope_secondary_metric, sort_field_leaderboard, sort_forestry_stand_table,
+    FieldAlertStatus, ZonalSortColumn, build_zonal_choropleth_colors, build_zonal_summary_rows,
+    find_slope_secondary_metric, sort_zonal_summary_rows,
 };
 #[cfg(test)]
 pub(crate) use kpi::{DEFAULT_AGRONOMY_ALERT_DELTA, QaMaskPercent};
@@ -79,7 +78,7 @@ pub(crate) mod types_for_test {
 }
 pub(crate) use types::{
     AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus,
-    PixelSeriesResult, PolygonEpochRow, WeightMode, ZonalSeriesResult,
+    PixelSeriesResult, PolygonEpochRow, SecondaryZonalRequest, WeightMode, ZonalSeriesResult,
 };
 
 const ANALYTICS_HIGHLIGHT_FILL: [f32; 4] = [0.18, 0.85, 0.98, 0.28];
@@ -381,30 +380,6 @@ impl AnalyticsController {
                 point,
                 metric,
             },
-        );
-    }
-
-    /// Queue a single-layer multi-polygon AOI zonal statistics / temporal series scan.
-    pub(crate) fn start_zonal_series(
-        &mut self,
-        target: EvalLayerTarget<AnalyticsTargetKind>,
-        vector_layer_id: VectorLayerId,
-        aoi_name: String,
-        table: Arc<FeatureTable>,
-        weighting: WeightMode,
-        metric: AnalyticsMetric,
-    ) {
-        self.start_zonal_join(
-            ZonalPassSpec {
-                target,
-                metric,
-                weighting,
-            },
-            Vec::new(),
-            Vec::new(),
-            vector_layer_id,
-            aoi_name,
-            table,
         );
     }
 

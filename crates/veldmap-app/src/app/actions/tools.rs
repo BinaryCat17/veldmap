@@ -173,30 +173,14 @@ impl VeldmapApp {
                     vector_layer_id,
                     weighting,
                     metric,
+                    secondary,
                 } => {
                     if let Err(err) = self.scene.start_zonal_analytics(
                         layer_id,
                         vector_layer_id,
                         weighting,
                         metric,
-                    ) {
-                        self.set_status_notice(err);
-                    }
-                    needs_repaint = true;
-                }
-                AnalyticsUiAction::RunForestryJoin {
-                    optical_layer_id,
-                    dem_layer_id,
-                    include_dem_slope,
-                    vector_layer_id,
-                    optical_weighting,
-                } => {
-                    if let Err(err) = self.scene.start_forestry_zonal_join(
-                        optical_layer_id,
-                        dem_layer_id,
-                        include_dem_slope,
-                        vector_layer_id,
-                        optical_weighting,
+                        secondary,
                     ) {
                         self.set_status_notice(err);
                     }

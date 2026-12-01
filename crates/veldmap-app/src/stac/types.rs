@@ -1,7 +1,10 @@
 //! UI-safe STAC catalog presets, server-side sort options, profile views, and
 //! search-request DTOs shared between `ui::stac` and [`super::StacSession`].
 
-use veldmap_net::{StacCatalogConfig, StacSearchQuery, StacSortBy};
+use std::sync::OnceLock;
+
+use veldmap_core::domain::{SensorProfile, builtin_sensor_profiles_ref};
+use veldmap_net::{StacAuth, StacCatalogConfig, StacSearchQuery, StacSortBy};
 
 use crate::storage::settings::StacSettings;
 
@@ -48,31 +51,58 @@ impl StacSortOption {
 }
 
 /// Selectable STAC catalog preset inside the Cloud / STAC panel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Built-in zero-auth presets are derived directly from
+/// [`builtin_sensor_profiles_ref`] filtered by [`SensorProfile::zero_auth_public`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StacCatalogPreset {
-    #[default]
-    AwsSentinel2L2a,
-    AwsCopDemGlo30,
+    Builtin(&'static str),
     CustomProfile(usize),
 }
 
-impl StacCatalogPreset {
-    pub(crate) const BUILTINS: [Self; 2] = [Self::AwsSentinel2L2a, Self::AwsCopDemGlo30];
+impl Default for StacCatalogPreset {
+    fn default() -> Self {
+        Self::builtin_presets()
+            .first()
+            .copied()
+            .unwrap_or(Self::CustomProfile(0))
+    }
+}
 
-    pub(crate) const fn builtin_label(self) -> &'static str {
-        match self {
-            Self::AwsSentinel2L2a => "AWS Sentinel-2 L2A (Zero-Auth)",
-            Self::AwsCopDemGlo30 => "AWS COP-DEM GLO-30 (Zero-Auth)",
-            Self::CustomProfile(_) => "Custom STAC Profile",
+impl StacCatalogPreset {
+    /// Cached slice of zero-auth public built-in STAC presets derived from
+    /// [`builtin_sensor_profiles_ref`].
+    pub(crate) fn builtin_presets() -> &'static [Self] {
+        static PRESETS: OnceLock<Vec<StacCatalogPreset>> = OnceLock::new();
+        PRESETS.get_or_init(|| {
+            builtin_sensor_profiles_ref()
+                .iter()
+                .filter(|p| {
+                    p.zero_auth_public && p.endpoint_url.is_some() && p.collection_id.is_some()
+                })
+                .map(|p| Self::Builtin(p.id.as_str()))
+                .collect()
+        })
+    }
+
+    fn sensor_profile(self) -> Option<&'static SensorProfile> {
+        let Self::Builtin(id) = self else {
+            return None;
+        };
+        builtin_sensor_profiles_ref().iter().find(|p| p.id == id)
+    }
+
+    pub(crate) fn builtin_label(self) -> String {
+        match self.sensor_profile() {
+            Some(p) => format!("{} (Zero-Auth)", p.name),
+            None => "Custom STAC Profile".to_owned(),
         }
     }
 
-    pub(crate) const fn default_collection(self) -> &'static str {
-        match self {
-            Self::AwsSentinel2L2a => "sentinel-2-l2a",
-            Self::AwsCopDemGlo30 => "cop-dem-glo-30",
-            Self::CustomProfile(_) => "",
-        }
+    pub(crate) fn default_collection(self) -> &'static str {
+        self.sensor_profile()
+            .and_then(|p| p.collection_id.as_deref())
+            .unwrap_or("")
     }
 
     pub(crate) const fn is_custom(self) -> bool {
@@ -81,8 +111,11 @@ impl StacCatalogPreset {
 
     /// Return whether date-range and cloud-cover filters apply to this preset
     /// (false for static global elevation mosaics such as COP-DEM GLO-30).
-    pub(crate) const fn supports_temporal_and_cloud_filters(self) -> bool {
-        !matches!(self, Self::AwsCopDemGlo30)
+    pub(crate) fn supports_temporal_and_cloud_filters(self) -> bool {
+        match self {
+            Self::Builtin(_) => self.sensor_profile().is_some_and(|p| p.supports_temporal),
+            Self::CustomProfile(_) => true,
+        }
     }
 
     pub(super) fn to_catalog_config(
@@ -91,8 +124,22 @@ impl StacCatalogPreset {
         stac_settings: &StacSettings,
     ) -> Result<StacCatalogConfig, String> {
         let mut cfg = match self {
-            Self::AwsSentinel2L2a => StacCatalogConfig::aws_sentinel2_l2a(),
-            Self::AwsCopDemGlo30 => StacCatalogConfig::aws_cop_dem_glo30(),
+            Self::Builtin(id) => {
+                let Some(profile) = self.sensor_profile() else {
+                    return Err(format!("Unknown built-in STAC sensor profile '{id}'."));
+                };
+                let Some(endpoint) = profile.endpoint_url.as_deref() else {
+                    return Err(format!(
+                        "Built-in sensor profile '{}' has no STAC endpoint.",
+                        profile.name
+                    ));
+                };
+                StacCatalogConfig {
+                    endpoint: endpoint.to_owned(),
+                    collection: profile.collection_id.clone().unwrap_or_default(),
+                    auth: StacAuth::None,
+                }
+            }
             Self::CustomProfile(idx) => {
                 let Some(profile) = stac_settings
                     .profile(idx)

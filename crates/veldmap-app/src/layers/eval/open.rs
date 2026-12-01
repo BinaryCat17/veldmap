@@ -2,8 +2,12 @@
 //! geocell openers shared across analytics, Float32 GeoTIFF export, and
 //! Click-to-Inspect.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use veldmap_core::domain::{
+    find_sensor_profile, find_sensor_profile_by_collection, find_sensor_profile_by_platform,
+};
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
@@ -237,8 +241,13 @@ pub(crate) fn open_timeline_epoch_for_eval(
 ///
 /// Callers must drop the returned [`ScalarEvalSpec`] immediately after
 /// scanning the epoch so per-epoch remote prefetcher handles are released.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit catalog item opener forwards sensor profile, recipe, style, QA toggle, and cancel token"
+)]
 pub(crate) fn open_catalog_item_for_eval(
     eval_ctx: &EvalRuntimeCtx,
+    sensor_profile_id: Option<&str>,
     item: &StacItem,
     recipe_id: &str,
     style: &BandMathStyleSpec,
@@ -249,13 +258,43 @@ pub(crate) fn open_catalog_item_for_eval(
     if cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let Some(CatalogSceneOpenSpec::BandMath { bands, qa }) =
-        resolve_stac_item_open_plan(item, &CatalogStreamKind::BandMath(recipe_id.to_owned()))
-    else {
+    let profile = sensor_profile_id
+        .and_then(find_sensor_profile)
+        .or_else(|| {
+            item.collection
+                .as_deref()
+                .and_then(find_sensor_profile_by_collection)
+        })
+        .or_else(|| {
+            item.platform
+                .as_deref()
+                .and_then(find_sensor_profile_by_platform)
+        })
+        .or_else(|| find_sensor_profile("sentinel-2-l2a"))
+        .ok_or_else(|| "No sensor profile available for catalog scene".to_owned())?;
+    let Some(CatalogSceneOpenSpec::BandMath { bands, qa }) = resolve_stac_item_open_plan(
+        &profile,
+        item,
+        &CatalogStreamKind::BandMath(recipe_id.to_owned()),
+    ) else {
         return Err(format!(
             "Scene '{}' is missing required bands for recipe '{recipe_id}'",
             item.id
         ));
+    };
+    let effective_style: Cow<'_, BandMathStyleSpec> = match &profile.qa_schema {
+        Some(schema) if schema.id() != style.qa_schema.id() => {
+            let mut aligned = style.clone();
+            aligned.qa_mask_bits = schema.default_masked_bits();
+            aligned.qa_schema = schema.clone();
+            Cow::Owned(aligned)
+        }
+        None if style.qa_mask_enabled => {
+            let mut aligned = style.clone();
+            aligned.qa_mask_enabled = false;
+            Cow::Owned(aligned)
+        }
+        _ => Cow::Borrowed(style),
     };
     let date_label = item.datetime.as_deref().unwrap_or(&item.id);
     open_band_math_assets_for_eval(
@@ -263,7 +302,7 @@ pub(crate) fn open_catalog_item_for_eval(
         date_label,
         &bands,
         qa.as_ref(),
-        style,
+        &effective_style,
         Some(formula_label),
         open_optional_qa,
         cancel,

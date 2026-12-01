@@ -14,9 +14,7 @@ use super::{StacUiAction, StacUiState};
 
 fn selected_preset_label(preset: StacCatalogPreset, stac: &StacViewSnapshot<'_>) -> String {
     match preset {
-        StacCatalogPreset::AwsSentinel2L2a | StacCatalogPreset::AwsCopDemGlo30 => {
-            preset.builtin_label().to_owned()
-        }
+        StacCatalogPreset::Builtin(_) => preset.builtin_label(),
         StacCatalogPreset::CustomProfile(idx) => stac
             .custom_profiles
             .get(idx)
@@ -26,9 +24,7 @@ fn selected_preset_label(preset: StacCatalogPreset, stac: &StacViewSnapshot<'_>)
 
 fn collection_hint(preset: StacCatalogPreset, stac: &StacViewSnapshot<'_>) -> String {
     let default_col = match preset {
-        StacCatalogPreset::AwsSentinel2L2a | StacCatalogPreset::AwsCopDemGlo30 => {
-            preset.default_collection()
-        }
+        StacCatalogPreset::Builtin(_) => preset.default_collection(),
         StacCatalogPreset::CustomProfile(idx) => stac
             .custom_profiles
             .get(idx)
@@ -62,7 +58,7 @@ pub(super) fn show_search_form(
             .selected_text(selected)
             .width((ui.available_width() - 62.0).max(100.0))
             .show_ui(ui, |ui| {
-                for preset in StacCatalogPreset::BUILTINS {
+                for &preset in StacCatalogPreset::builtin_presets() {
                     ui.selectable_value(&mut state.preset, preset, preset.builtin_label());
                 }
                 if stac.custom_profiles.is_empty() {

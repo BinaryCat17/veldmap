@@ -812,7 +812,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
         assert!(output_contains_text(&settled.output.shapes, "High"));
         assert!(output_contains_text(&settled.output.shapes, "Unburned"));
 
-        // Clicking "Run Stand Join" emits RunForestryJoin pairing optical + DEM layer IDs.
+        // Clicking "Run Stand Join" emits RunZonal pairing optical + secondary DEM slope pass.
         let run_act = harness.click_text("Run Stand Join", |ui| {
             let (actions, _) = show_context_drawer(
                 ui,
@@ -846,12 +846,14 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
         });
         assert_eq!(
             run_act,
-            Some(AnalyticsUiAction::RunForestryJoin {
-                optical_layer_id: opt_id,
-                dem_layer_id: Some(dem_id),
-                include_dem_slope: true,
+            Some(AnalyticsUiAction::RunZonal {
+                layer_id: opt_id,
                 vector_layer_id: vid,
-                optical_weighting: WeightMode::Unweighted,
+                weighting: WeightMode::Unweighted,
+                metric: crate::analytics::AnalyticsMetric::Default,
+                secondary: vec![crate::analytics::SecondaryZonalRequest::dem_slope(Some(
+                    dem_id
+                ))],
             })
         );
 

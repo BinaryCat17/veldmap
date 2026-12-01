@@ -592,8 +592,7 @@ impl VeldmapApp {
             analytics_result: self.scene.analytics().result(),
             ref_epoch_pos: cd.ref_epoch_pos,
             alert_config: cd.alert_config,
-            leaderboard_sort: (cd.leaderboard_sort_col, cd.leaderboard_sort_asc),
-            forestry_sort: (cd.forestry_sort_col, cd.forestry_sort_asc),
+            zonal_sort: (cd.zonal_sort_col, cd.zonal_sort_asc),
             parcel_table: parcel_snap.as_deref(),
         });
         png_export::freeze_pending_png_export(

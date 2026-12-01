@@ -3,10 +3,8 @@
 //! cloud-cover slider, dual-epoch comparison controls (sharing
 //! [`super::timeline_compare`] widgets), and Band Math / QA mask styling.
 
-use std::sync::OnceLock;
-
 use eframe::egui;
-use veldmap_core::domain::{builtin_product_recipes_ref, find_sensor_profile};
+use veldmap_core::domain::{builtin_product_recipes_ref, find_product_recipe, find_sensor_profile};
 use veldmap_core::expr::DiffSign;
 
 use crate::layers::{
@@ -22,22 +20,27 @@ use super::timeline_compare::{
     DiffRampControls, show_cross_fade_slider, show_diff_colormap_and_stretch,
 };
 
-fn sentinel2_mosaic_lenses() -> &'static [CatalogMosaicLens] {
-    static LENSES: OnceLock<Vec<CatalogMosaicLens>> = OnceLock::new();
-    LENSES.get_or_init(|| {
-        let mut lenses = vec![CatalogMosaicLens::TrueColor];
-        let s2 = find_sensor_profile("sentinel-2-l2a");
-        for recipe in builtin_product_recipes_ref() {
-            if recipe.id == "true_color" {
-                continue;
-            }
-            let supported = s2.as_ref().is_none_or(|p| p.supports_recipe(recipe));
-            if supported {
-                lenses.push(CatalogMosaicLens::analytical(recipe.id.clone()));
-            }
+fn mosaic_lenses_for_profile(sensor_profile_id: Option<&str>) -> Vec<CatalogMosaicLens> {
+    let profile = sensor_profile_id
+        .and_then(find_sensor_profile)
+        .or_else(|| find_sensor_profile("sentinel-2-l2a"));
+    let mut lenses = Vec::new();
+    let supports_true_color = profile.as_ref().is_none_or(|p| {
+        !p.visual_asset_aliases.is_empty()
+            || find_product_recipe("true_color").is_some_and(|r| p.supports_recipe(&r))
+    });
+    if supports_true_color {
+        lenses.push(CatalogMosaicLens::TrueColor);
+    }
+    for recipe in builtin_product_recipes_ref() {
+        if recipe.id == "true_color" || recipe.is_cross_layer() {
+            continue;
         }
-        lenses
-    })
+        if profile.as_ref().is_none_or(|p| p.supports_recipe(recipe)) {
+            lenses.push(CatalogMosaicLens::analytical(recipe.id.clone()));
+        }
+    }
+    lenses
 }
 
 /// Format the streaming status line for a `CatalogMosaic` layer (shared across
@@ -187,8 +190,8 @@ pub(super) fn show_catalog_mosaic_controls(
 
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Lens").small());
-        for lens in sentinel2_mosaic_lenses() {
-            let active = cm.lens == *lens;
+        for lens in mosaic_lenses_for_profile(cm.sensor_profile_id.as_deref()) {
+            let active = cm.lens == lens;
             let label = lens.label();
             if ui
                 .selectable_label(active, egui::RichText::new(label).small())
@@ -197,7 +200,7 @@ pub(super) fn show_catalog_mosaic_controls(
             {
                 actions.push(LayerUiAction::edit_raster(
                     id,
-                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(lens.clone())),
+                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetLens(lens)),
                 ));
             }
         }

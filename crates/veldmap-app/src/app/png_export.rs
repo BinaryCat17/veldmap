@@ -16,9 +16,8 @@ use veldmap_core::expr::DiffSign;
 use veldmap_core::sync::{Wakeup, lock_unpoisoned};
 
 use crate::analytics::{
-    AgronomyAlertConfig, AnalyticsResult, FieldAlertStatus, ForestrySortColumn,
-    LeaderboardSortColumn, build_field_leaderboard, build_forestry_stand_table,
-    sort_field_leaderboard, sort_forestry_stand_table,
+    AgronomyAlertConfig, AnalyticsResult, FieldAlertStatus, ZonalSortColumn,
+    build_zonal_summary_rows, sort_zonal_summary_rows,
 };
 use crate::clamp_unit_ratio;
 use crate::colormap::ColorbarInfo;
@@ -636,9 +635,16 @@ pub(super) struct ExportKpiInputs<'a> {
     pub(super) analytics_result: Option<&'a AnalyticsResult>,
     pub(super) ref_epoch_pos: Option<usize>,
     pub(super) alert_config: AgronomyAlertConfig,
-    pub(super) leaderboard_sort: (LeaderboardSortColumn, bool),
-    pub(super) forestry_sort: (ForestrySortColumn, bool),
+    pub(super) zonal_sort: (ZonalSortColumn, bool),
     pub(super) parcel_table: Option<&'a ParcelTableSnapshot>,
+}
+
+fn kpi_col(label: impl Into<String>, align_right: bool, monospace: bool) -> ExportKpiColumn {
+    ExportKpiColumn {
+        label: label.into(),
+        align_right,
+        monospace,
+    }
 }
 
 /// Project the active domain's KPI table into a bounded [`ExportKpiTable`]
@@ -651,18 +657,23 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
         && let Some(AnalyticsResult::Zonal(zonal)) = inputs.analytics_result
         && !zonal.polygons.is_empty()
     {
-        if inputs.domain_pack_id == "forestry" {
-            let mut rows = build_forestry_stand_table(zonal);
-            sort_forestry_stand_table(&mut rows, inputs.forestry_sort.0, inputs.forestry_sort.1);
-            let total_rows = rows.len();
+        let mut rows = build_zonal_summary_rows(zonal, inputs.ref_epoch_pos, inputs.alert_config);
+        sort_zonal_summary_rows(&mut rows, inputs.zonal_sort.0, inputs.zonal_sort.1);
+        let total_rows = rows.len();
+        let subtitle = Some(format!(
+            "{} \u{00B7} {}",
+            zonal.layer_name, zonal.formula_or_band
+        ));
+
+        let (title, columns, projected) = if inputs.domain_pack_id == "forestry" {
             let projected = rows
                 .into_iter()
                 .take(MAX_EXPORT_KPI_ROWS)
                 .map(|r| {
                     vec![
-                        r.stand_name,
+                        r.name,
                         format!("{:.1}", r.area_ha),
-                        r.primary_mean
+                        r.mean
                             .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:+.2}")),
                         r.slope_mean_deg
                             .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:.1}\u{00B0}")),
@@ -671,109 +682,50 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
                     ]
                 })
                 .collect();
-            return Some(ExportKpiTable {
-                title: "Forestry Stand Table".to_owned(),
-                subtitle: Some(format!(
-                    "{} \u{00B7} {}",
-                    zonal.layer_name, zonal.formula_or_band
-                )),
-                columns: vec![
-                    ExportKpiColumn {
-                        label: "Stand".to_owned(),
-                        align_right: false,
-                        monospace: false,
-                    },
-                    ExportKpiColumn {
-                        label: "Area ha".to_owned(),
-                        align_right: true,
-                        monospace: true,
-                    },
-                    ExportKpiColumn {
-                        label: zonal.formula_or_band.clone(),
-                        align_right: true,
-                        monospace: true,
-                    },
-                    ExportKpiColumn {
-                        label: "Slope".to_owned(),
-                        align_right: true,
-                        monospace: true,
-                    },
-                    ExportKpiColumn {
-                        label: "Status".to_owned(),
-                        align_right: true,
-                        monospace: false,
-                    },
-                ],
-                rows: projected,
-                total_rows,
-            });
-        }
+            let columns = vec![
+                kpi_col("Stand", false, false),
+                kpi_col("Area ha", true, true),
+                kpi_col(zonal.formula_or_band.clone(), true, true),
+                kpi_col("Slope", true, true),
+                kpi_col("Status", true, false),
+            ];
+            ("Forestry Stand Table", columns, projected)
+        } else {
+            let projected = rows
+                .into_iter()
+                .take(MAX_EXPORT_KPI_ROWS)
+                .map(|r| {
+                    let alert_cell = match &r.alert {
+                        FieldAlertStatus::Normal => "OK".to_owned(),
+                        FieldAlertStatus::Alert(msg) => msg.clone(),
+                    };
+                    vec![
+                        r.name,
+                        format!("{:.1}", r.area_ha),
+                        r.mean
+                            .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:.2}")),
+                        r.delta_vs_ref
+                            .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:+.2}")),
+                        r.qa_masked.format_cell(),
+                        alert_cell,
+                    ]
+                })
+                .collect();
+            let columns = vec![
+                kpi_col("Field", false, false),
+                kpi_col("Area ha", true, true),
+                kpi_col("Mean", true, true),
+                kpi_col("\u{0394} Ref", true, true),
+                kpi_col("QA%", true, true),
+                kpi_col("Alert", true, false),
+            ];
+            ("Agronomy Field Leaderboard", columns, projected)
+        };
 
-        let mut rows = build_field_leaderboard(zonal, inputs.ref_epoch_pos, inputs.alert_config);
-        sort_field_leaderboard(
-            &mut rows,
-            inputs.leaderboard_sort.0,
-            inputs.leaderboard_sort.1,
-        );
-        let total_rows = rows.len();
-        let projected = rows
-            .into_iter()
-            .take(MAX_EXPORT_KPI_ROWS)
-            .map(|r| {
-                let alert_cell = match &r.alert {
-                    FieldAlertStatus::Normal => "OK".to_owned(),
-                    FieldAlertStatus::Alert(msg) => msg.clone(),
-                };
-                vec![
-                    r.field_name,
-                    format!("{:.1}", r.area_ha),
-                    r.mean
-                        .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:.2}")),
-                    r.delta_vs_ref
-                        .map_or_else(|| "\u{2014}".to_owned(), |v| format!("{v:+.2}")),
-                    r.qa_masked.format_cell(),
-                    alert_cell,
-                ]
-            })
-            .collect();
         return Some(ExportKpiTable {
-            title: "Agronomy Field Leaderboard".to_owned(),
-            subtitle: Some(format!(
-                "{} \u{00B7} {}",
-                zonal.layer_name, zonal.formula_or_band
-            )),
-            columns: vec![
-                ExportKpiColumn {
-                    label: "Field".to_owned(),
-                    align_right: false,
-                    monospace: false,
-                },
-                ExportKpiColumn {
-                    label: "Area ha".to_owned(),
-                    align_right: true,
-                    monospace: true,
-                },
-                ExportKpiColumn {
-                    label: "Mean".to_owned(),
-                    align_right: true,
-                    monospace: true,
-                },
-                ExportKpiColumn {
-                    label: "\u{0394} Ref".to_owned(),
-                    align_right: true,
-                    monospace: true,
-                },
-                ExportKpiColumn {
-                    label: "QA%".to_owned(),
-                    align_right: true,
-                    monospace: true,
-                },
-                ExportKpiColumn {
-                    label: "Alert".to_owned(),
-                    align_right: true,
-                    monospace: false,
-                },
-            ],
+            title: title.to_owned(),
+            subtitle,
+            columns,
             rows: projected,
             total_rows,
         });
@@ -784,23 +736,11 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
     {
         let has_planar = parcels.rows.iter().any(|r| r.planar_area_m2.is_some());
         let mut columns = vec![
-            ExportKpiColumn {
-                label: "Parcel".to_owned(),
-                align_right: false,
-                monospace: false,
-            },
-            ExportKpiColumn {
-                label: "Geod. Area".to_owned(),
-                align_right: true,
-                monospace: true,
-            },
+            kpi_col("Parcel", false, false),
+            kpi_col("Geod. Area", true, true),
         ];
         if has_planar {
-            columns.push(ExportKpiColumn {
-                label: "Planar".to_owned(),
-                align_right: true,
-                monospace: true,
-            });
+            columns.push(kpi_col("Planar", true, true));
         }
         let rows = parcels
             .rows

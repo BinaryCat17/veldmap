@@ -12,6 +12,33 @@ use crate::expr::{BandExpr, DiffSign};
 
 use super::qa::QaMaskSchema;
 
+/// Canonical optical multispectral band role keys in UI display order.
+pub const OPTICAL_BAND_ROLES: &[&str] = &[
+    "red", "green", "blue", "nir", "rededge1", "swir16", "swir22",
+];
+
+/// Return the canonical human-readable display label for a sensor band role
+/// key (e.g. `"nir"` → `"NIR"`, `"rededge1"` → `"Red Edge 1"`,
+/// `"swir16"` → `"SWIR-1"`), falling back to `role` for unrecognized keys.
+#[must_use]
+pub fn band_role_display_name(role: &str) -> &str {
+    match role {
+        "red" => "Red",
+        "green" => "Green",
+        "blue" => "Blue",
+        "nir" => "NIR",
+        "rededge1" => "Red Edge 1",
+        "rededge2" => "Red Edge 2",
+        "swir16" => "SWIR-1",
+        "swir22" => "SWIR-2",
+        "vv" => "VV",
+        "vh" => "VH",
+        "dsm" => "DSM",
+        "dem" => "DEM",
+        other => other,
+    }
+}
+
 /// Band role specification inside a [`SensorProfile`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BandSpec {
@@ -167,6 +194,10 @@ pub struct SensorProfile {
     pub visual_asset_aliases: Vec<String>,
     /// Whether this sensor supports temporal & cloud-cover catalog filters.
     pub supports_temporal: bool,
+    /// Whether this sensor's default STAC collection & COG assets are hosted on
+    /// a zero-auth public bucket (false for Requester-Pays or authenticated
+    /// catalogs such as AWS Landsat C2 L2 and Sentinel-1 RTC).
+    pub zero_auth_public: bool,
 }
 
 impl SensorProfile {
@@ -270,6 +301,7 @@ pub fn builtin_sensor_profiles() -> Vec<SensorProfile> {
             qa_schema: Some(QaMaskSchema::sentinel2_scl()),
             visual_asset_aliases: sv(&["visual", "tci", "TCI"]),
             supports_temporal: true,
+            zero_auth_public: true,
         },
         SensorProfile {
             id: s("landsat-c2-l2"),
@@ -315,6 +347,7 @@ pub fn builtin_sensor_profiles() -> Vec<SensorProfile> {
             qa_schema: Some(QaMaskSchema::landsat_qa_pixel()),
             visual_asset_aliases: sv(&["rendered_preview", "visual"]),
             supports_temporal: true,
+            zero_auth_public: false,
         },
         SensorProfile {
             id: s("cop-dem-glo-30"),
@@ -333,6 +366,7 @@ pub fn builtin_sensor_profiles() -> Vec<SensorProfile> {
             qa_schema: None,
             visual_asset_aliases: Vec::new(),
             supports_temporal: false,
+            zero_auth_public: true,
         },
         SensorProfile {
             id: s("sentinel-1-rtc"),
@@ -358,6 +392,7 @@ pub fn builtin_sensor_profiles() -> Vec<SensorProfile> {
             qa_schema: None,
             visual_asset_aliases: Vec::new(),
             supports_temporal: true,
+            zero_auth_public: false,
         },
     ]
 }

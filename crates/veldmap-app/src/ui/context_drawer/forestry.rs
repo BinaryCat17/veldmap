@@ -13,36 +13,23 @@
 use eframe::egui;
 
 use crate::analytics::{
-    AnalyticsMode, AnalyticsResult, BurnSeverityClass, ChoroplethMetric, EpochRowStatus,
-    ForestrySortColumn, WeightMode, build_forestry_stand_table, find_slope_secondary_metric,
-    sort_forestry_stand_table,
+    AnalyticsMetric, AnalyticsMode, AnalyticsResult, ChoroplethMetric, EpochRowStatus,
+    SecondaryZonalRequest, WeightMode, find_slope_secondary_metric,
 };
 use crate::colormap::ColormapId;
 use crate::layers::{LayerId, LayerSummaryKind};
 use crate::terrain::ReliefMode;
 
-use super::super::analytics::charts::fmt_opt_4;
 use super::super::analytics::{
-    AnalyticsUiAction, paint_interactive_zonal_chart, show_analytics_controls,
-    show_analytics_empty_hint, show_analytics_progress_and_error, status_color,
+    AnalyticsUiAction, show_analytics_controls, show_analytics_empty_hint,
+    show_analytics_progress_and_error,
 };
-use super::super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use super::super::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
 use super::{
-    ChoroplethChoice, ContextDrawerAction, ContextDrawerInputs, ContextDrawerState,
+    ChoroplethChoice, ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, ZonalTableMode,
     show_choropleth_strip, show_missing_starter_actions, show_pixel_series_body,
-    show_polygon_name_cell, sort_header_button,
+    show_zonal_chart_and_table,
 };
-
-fn severity_color(sev: BurnSeverityClass) -> egui::Color32 {
-    match sev {
-        BurnSeverityClass::Regrowth => BADGE_CLOUD_COLOR,
-        BurnSeverityClass::Unburned => BADGE_RECIPE_COLOR,
-        BurnSeverityClass::Low => egui::Color32::from_rgb(205, 220, 110),
-        BurnSeverityClass::ModerateLow => WARN_TEXT_COLOR,
-        BurnSeverityClass::ModerateHigh => egui::Color32::from_rgb(240, 140, 75),
-        BurnSeverityClass::High => ERROR_TEXT_COLOR,
-    }
-}
 
 fn find_loaded_dem_layer(inputs: &ContextDrawerInputs<'_>) -> Option<(LayerId, String)> {
     inputs
@@ -87,7 +74,7 @@ pub(super) fn show_forestry_section(
         }
     });
 
-    // Mode tabs (`AOI Zonal` | `1D Pixel`).
+    // Mode tabs (`Stand Table` | `1D Pixel`).
     ui.horizontal(|ui| {
         if ui
             .selectable_label(
@@ -253,17 +240,19 @@ pub(super) fn show_forestry_section(
                     state.analytics.selected_vector_id,
                 )
             {
-                let dem_layer_id = if state.forestry_include_dem_slope {
-                    dem_layer.as_ref().map(|(id, _)| *id)
+                let secondary = if state.forestry_include_dem_slope {
+                    vec![SecondaryZonalRequest::dem_slope(
+                        dem_layer.as_ref().map(|(id, _)| *id),
+                    )]
                 } else {
-                    None
+                    Vec::new()
                 };
-                analytics_actions.push(AnalyticsUiAction::RunForestryJoin {
-                    optical_layer_id: layer_id,
-                    dem_layer_id,
-                    include_dem_slope: state.forestry_include_dem_slope,
+                analytics_actions.push(AnalyticsUiAction::RunZonal {
+                    layer_id,
                     vector_layer_id,
-                    optical_weighting: WeightMode::Unweighted,
+                    weighting: WeightMode::Unweighted,
+                    metric: AnalyticsMetric::Default,
+                    secondary,
                 });
             }
         }
@@ -331,220 +320,50 @@ pub(super) fn show_forestry_section(
     ui.separator();
     show_analytics_progress_and_error(ui, inputs.running, inputs.progress, inputs.last_error);
 
-    let Some(AnalyticsResult::Zonal(zonal)) = inputs.result else {
-        show_analytics_empty_hint(
-            ui,
-            AnalyticsMode::ZonalAoi,
-            inputs.picked_point,
-            !inputs.layers.is_empty(),
-            !inputs.aois.is_empty(),
-        );
-        show_missing_starter_actions(
-            ui,
-            "forestry",
-            !inputs.layers.is_empty(),
-            !inputs.vector_summaries.is_empty(),
-            actions,
-        );
-        for act in analytics_actions {
-            actions.push(ContextDrawerAction::Analytics(act));
-        }
-        return;
-    };
-
-    // Acquisition-date & native-grid provenance header.
-    let latest_date = zonal
-        .epochs
-        .last()
-        .map_or("Current", |e| e.date_label.as_str());
-    ui.label(
-        egui::RichText::new(format!(
-            "{} · {} · {}",
-            zonal.layer_name, zonal.formula_or_band, latest_date
-        ))
-        .small()
-        .strong(),
-    );
-    let slope_sec = find_slope_secondary_metric(zonal);
-    let grid_note = match slope_sec {
-        Some(sec) if sec.error.is_none() => format!(
-            "Optical: {} ({}) + Slope: {} ({})",
-            if zonal.crs.is_empty() {
-                "native"
-            } else {
-                &zonal.crs
-            },
-            zonal.weighting.label(),
-            if sec.crs.is_empty() {
-                "EPSG:4326"
-            } else {
-                &sec.crs
-            },
-            sec.weighting.label()
-        ),
-        _ => format!(
-            "Optical: {} ({})",
-            if zonal.crs.is_empty() {
-                "native"
-            } else {
-                &zonal.crs
-            },
-            zonal.weighting.label()
-        ),
-    };
-    ui.weak(egui::RichText::new(grid_note).small());
-
-    if let Some(sec) = slope_sec
-        && let Some(err) = &sec.error
-    {
-        ui.group(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    WARN_TEXT_COLOR,
-                    egui::RichText::new(format!("DEM Slope unavailable: {err}")).small(),
-                );
-                if sec.layer_id.is_none() && ui.small_button("Enable COP-DEM 30 m").clicked() {
-                    actions.push(ContextDrawerAction::EnableHillshadeDrape);
-                }
-            });
-        });
-    }
-
-    // Vertically stacked chart above the Multi-Metric Stand Table.
-    let chart_w = ui.available_width().max(200.0);
-    let chart_h = 155.0;
-    let mut next_hover = paint_interactive_zonal_chart(
-        ui,
-        zonal,
-        inputs.selected_polygon,
-        inputs.hovered_polygon,
-        chart_w,
-        chart_h,
-        &mut analytics_actions,
-    );
-
-    let mut rows = build_forestry_stand_table(zonal);
-    sort_forestry_stand_table(&mut rows, state.forestry_sort_col, state.forestry_sort_asc);
-    let show_severity = rows.iter().any(|r| r.severity.is_some());
-    let primary_col_label = zonal.formula_or_band.as_str();
-
-    ui.add_space(6.0);
-    egui::ScrollArea::vertical()
-        .id_salt("forestry_stand_table_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new("forestry_stand_table_grid")
-                .striped(true)
-                .spacing([6.0, 3.0])
-                .show(ui, |ui| {
-                    let sort_col = &mut state.forestry_sort_col;
-                    let sort_asc = &mut state.forestry_sort_asc;
-                    sort_header_button(
-                        ui,
-                        "Stand",
-                        ForestrySortColumn::Stand,
-                        true,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "Area ha",
-                        ForestrySortColumn::AreaHa,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        primary_col_label,
-                        ForestrySortColumn::Primary,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "Slope °",
-                        ForestrySortColumn::SlopeDeg,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "QA%",
-                        ForestrySortColumn::QaPct,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    if show_severity {
-                        sort_header_button(
-                            ui,
-                            "Severity",
-                            ForestrySortColumn::Severity,
-                            false,
-                            sort_col,
-                            sort_asc,
+    match inputs.result {
+        Some(AnalyticsResult::Zonal(zonal)) => {
+            if let Some(sec) = find_slope_secondary_metric(zonal)
+                && let Some(err) = &sec.error
+            {
+                ui.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            WARN_TEXT_COLOR,
+                            egui::RichText::new(format!("DEM Slope unavailable: {err}")).small(),
                         );
-                    }
-                    ui.end_row();
-
-                    for row in &rows {
-                        let provenance_tip = match &row.scene_id {
-                            Some(sid) => format!("Date: {}\nScenes: {sid}", row.date_label),
-                            None => format!("Date: {}", row.date_label),
-                        };
-                        if show_polygon_name_cell(
-                            ui,
-                            inputs,
-                            row.polygon_index,
-                            row.feature_row_index,
-                            &row.stand_name,
-                            Some(&provenance_tip),
-                            &mut analytics_actions,
-                        ) {
-                            next_hover = Some(row.polygon_index);
+                        if sec.layer_id.is_none()
+                            && ui.small_button("Enable COP-DEM 30 m").clicked()
+                        {
+                            actions.push(ContextDrawerAction::EnableHillshadeDrape);
                         }
-
-                        ui.monospace(egui::RichText::new(format!("{:.1}", row.area_ha)).small());
-                        if let Some(m) = row.primary_mean {
-                            ui.monospace(egui::RichText::new(format!("{m:+.3}")).small());
-                        } else {
-                            ui.colored_label(
-                                status_color(row.primary_status),
-                                egui::RichText::new(fmt_opt_4(None)).small(),
-                            );
-                        }
-
-                        if let Some(slope) = row.slope_mean_deg {
-                            ui.monospace(egui::RichText::new(format!("{slope:.1}°")).small());
-                        } else if let Some(st) = row.slope_status {
-                            ui.colored_label(status_color(st), egui::RichText::new("—").small());
-                        } else {
-                            ui.weak(egui::RichText::new("—").small());
-                        }
-
-                        ui.monospace(egui::RichText::new(row.qa_masked.format_cell()).small());
-
-                        if show_severity {
-                            if let Some(sev) = row.severity {
-                                ui.colored_label(
-                                    severity_color(sev),
-                                    egui::RichText::new(sev.label()).small().strong(),
-                                );
-                            } else {
-                                ui.weak(egui::RichText::new("—").small());
-                            }
-                        }
-                        ui.end_row();
-                    }
+                    });
                 });
-        });
-
-    if next_hover != inputs.hovered_polygon {
-        analytics_actions.push(AnalyticsUiAction::HoverPolygon(next_hover));
+            }
+            show_zonal_chart_and_table(
+                ui,
+                inputs,
+                zonal,
+                ZonalTableMode::Forestry,
+                state,
+                &mut analytics_actions,
+            );
+        }
+        _ => {
+            show_analytics_empty_hint(
+                ui,
+                AnalyticsMode::ZonalAoi,
+                inputs.picked_point,
+                !inputs.layers.is_empty(),
+                !inputs.aois.is_empty(),
+            );
+            show_missing_starter_actions(
+                ui,
+                "forestry",
+                !inputs.layers.is_empty(),
+                !inputs.vector_summaries.is_empty(),
+                actions,
+            );
+        }
     }
 
     for act in analytics_actions {

@@ -24,8 +24,9 @@ use veldmap_core::clock::SceneTemporalMode;
 use veldmap_core::domain::DomainPack;
 
 use crate::analytics::{
-    AgronomyAlertConfig, AnalyticsMode, AnalyticsProgress, AnalyticsResult, ChoroplethMetric,
-    ForestrySortColumn, LeaderboardSortColumn,
+    AgronomyAlertConfig, AnalyticsMode, AnalyticsProgress, AnalyticsResult, BurnSeverityClass,
+    ChoroplethMetric, FieldAlertStatus, ZonalSeriesResult, ZonalSortColumn,
+    build_zonal_summary_rows, find_slope_secondary_metric, sort_zonal_summary_rows,
 };
 use crate::basemap::XyzOverlaySummary;
 use crate::colormap::ColormapId;
@@ -37,13 +38,14 @@ use crate::vectors::{
     FeatureRef, ParcelTableSnapshot, PolygonAoiOption, VectorLayerId, VectorLayerSummary,
 };
 
-use super::analytics::charts::series_color;
+use super::analytics::charts::{fmt_opt_4, series_color};
 use super::analytics::{
-    AnalyticsPanelState, AnalyticsUiAction, show_analytics_controls, show_analytics_empty_hint,
-    show_analytics_progress_and_error, show_analytics_result_vertical,
+    AnalyticsPanelState, AnalyticsUiAction, paint_interactive_zonal_chart, show_analytics_controls,
+    show_analytics_empty_hint, show_analytics_progress_and_error, show_analytics_result_vertical,
+    status_color,
 };
 use super::layers::LayerUiAction;
-use super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
+use super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 use agronomy::show_agronomy_section;
 use cadastral::show_cadastral_section;
@@ -146,10 +148,8 @@ pub(crate) struct ContextDrawerState {
     pub(crate) analytics: AnalyticsPanelState,
     pub(crate) choropleth_metric: ChoroplethMetric,
     pub(crate) choropleth_colormap: ColormapId,
-    pub(crate) leaderboard_sort_col: LeaderboardSortColumn,
-    pub(crate) leaderboard_sort_asc: bool,
-    pub(crate) forestry_sort_col: ForestrySortColumn,
-    pub(crate) forestry_sort_asc: bool,
+    pub(crate) zonal_sort_col: ZonalSortColumn,
+    pub(crate) zonal_sort_asc: bool,
     pub(crate) forestry_include_dem_slope: bool,
     pub(crate) alert_config: AgronomyAlertConfig,
     pub(crate) ref_epoch_pos: Option<usize>,
@@ -170,10 +170,8 @@ impl Default for ContextDrawerState {
             },
             choropleth_metric: ChoroplethMetric::Mean,
             choropleth_colormap: ColormapId::RdYlGn,
-            leaderboard_sort_col: LeaderboardSortColumn::Mean,
-            leaderboard_sort_asc: false,
-            forestry_sort_col: ForestrySortColumn::Primary,
-            forestry_sort_asc: false,
+            zonal_sort_col: ZonalSortColumn::Mean,
+            zonal_sort_asc: false,
             forestry_include_dem_slope: true,
             alert_config: AgronomyAlertConfig::default(),
             ref_epoch_pos: None,
@@ -203,6 +201,13 @@ impl ContextDrawerState {
                 self.tab = ContextDrawerTab::Analytics;
                 self.analytics.mode = AnalyticsMode::ZonalAoi;
                 if matches!(
+                    self.zonal_sort_col,
+                    ZonalSortColumn::SlopeDeg | ZonalSortColumn::Severity
+                ) {
+                    self.zonal_sort_col = ZonalSortColumn::Mean;
+                    self.zonal_sort_asc = false;
+                }
+                if matches!(
                     self.choropleth_metric,
                     ChoroplethMetric::Off | ChoroplethMetric::SlopeDeg
                 ) {
@@ -216,6 +221,13 @@ impl ContextDrawerState {
                 self.open = true;
                 self.tab = ContextDrawerTab::Analytics;
                 self.analytics.mode = AnalyticsMode::ZonalAoi;
+                if matches!(
+                    self.zonal_sort_col,
+                    ZonalSortColumn::DeltaVsRef | ZonalSortColumn::Alert
+                ) {
+                    self.zonal_sort_col = ZonalSortColumn::Mean;
+                    self.zonal_sort_asc = false;
+                }
                 if matches!(
                     self.choropleth_metric,
                     ChoroplethMetric::Off | ChoroplethMetric::DeltaVsRef
@@ -693,8 +705,321 @@ fn show_general_analytics_section(
     }
 }
 
+/// Display variant for the shared vertically stacked zonal chart + sortable
+/// summary table helper [`show_zonal_chart_and_table`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZonalTableMode {
+    Agronomy,
+    Forestry,
+}
+
+fn severity_color(sev: BurnSeverityClass) -> egui::Color32 {
+    match sev {
+        BurnSeverityClass::Regrowth => BADGE_CLOUD_COLOR,
+        BurnSeverityClass::Unburned => BADGE_RECIPE_COLOR,
+        BurnSeverityClass::Low => egui::Color32::from_rgb(205, 220, 110),
+        BurnSeverityClass::ModerateLow => WARN_TEXT_COLOR,
+        BurnSeverityClass::ModerateHigh => egui::Color32::from_rgb(240, 140, 75),
+        BurnSeverityClass::High => ERROR_TEXT_COLOR,
+    }
+}
+
+/// Shared vertically stacked header, interactive zonal chart, sortable
+/// `ScrollArea`/`Grid`, unified `FeatureRef` selection, and globe hover
+/// forwarding for Agronomy Field Leaderboard and Forestry Stand tables.
+pub(super) fn show_zonal_chart_and_table(
+    ui: &mut egui::Ui,
+    inputs: &ContextDrawerInputs<'_>,
+    zonal: &ZonalSeriesResult,
+    mode: ZonalTableMode,
+    state: &mut ContextDrawerState,
+    analytics_actions: &mut Vec<AnalyticsUiAction>,
+) {
+    let latest_label = zonal
+        .epochs
+        .last()
+        .map_or("Current", |e| e.date_label.as_str());
+    match mode {
+        ZonalTableMode::Agronomy => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} · {} ({} epochs)",
+                    zonal.layer_name,
+                    zonal.formula_or_band,
+                    latest_label,
+                    zonal.epochs.len()
+                ))
+                .small()
+                .strong(),
+            );
+        }
+        ZonalTableMode::Forestry => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} · {}",
+                    zonal.layer_name, zonal.formula_or_band, latest_label
+                ))
+                .small()
+                .strong(),
+            );
+            let slope_sec = find_slope_secondary_metric(zonal);
+            let optical_crs = if zonal.crs.is_empty() {
+                "native"
+            } else {
+                &zonal.crs
+            };
+            let grid_note = match slope_sec {
+                Some(sec) if sec.error.is_none() => {
+                    let slope_crs = if sec.crs.is_empty() {
+                        "EPSG:4326"
+                    } else {
+                        &sec.crs
+                    };
+                    format!(
+                        "Optical: {optical_crs} ({}) + Slope: {slope_crs} ({})",
+                        zonal.weighting.label(),
+                        sec.weighting.label()
+                    )
+                }
+                _ => format!("Optical: {optical_crs} ({})", zonal.weighting.label()),
+            };
+            ui.weak(egui::RichText::new(grid_note).small());
+        }
+    }
+
+    let chart_w = ui.available_width().max(200.0);
+    let chart_h = match mode {
+        ZonalTableMode::Agronomy => 165.0,
+        ZonalTableMode::Forestry => 155.0,
+    };
+    let mut next_hover = paint_interactive_zonal_chart(
+        ui,
+        zonal,
+        inputs.selected_polygon,
+        inputs.hovered_polygon,
+        chart_w,
+        chart_h,
+        analytics_actions,
+    );
+
+    let mut rows = build_zonal_summary_rows(zonal, state.ref_epoch_pos, state.alert_config);
+    sort_zonal_summary_rows(&mut rows, state.zonal_sort_col, state.zonal_sort_asc);
+    let show_severity =
+        mode == ZonalTableMode::Forestry && rows.iter().any(|r| r.severity.is_some());
+    let (scroll_salt, grid_salt) = match mode {
+        ZonalTableMode::Agronomy => ("agronomy_leaderboard_scroll", "agronomy_leaderboard_grid"),
+        ZonalTableMode::Forestry => ("forestry_stand_table_scroll", "forestry_stand_table_grid"),
+    };
+
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical()
+        .id_salt(scroll_salt)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new(grid_salt)
+                .striped(true)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    let sort_col = &mut state.zonal_sort_col;
+                    let sort_asc = &mut state.zonal_sort_asc;
+                    let name_label = match mode {
+                        ZonalTableMode::Agronomy => "Field",
+                        ZonalTableMode::Forestry => "Stand",
+                    };
+                    sort_header_button(
+                        ui,
+                        name_label,
+                        ZonalSortColumn::Name,
+                        true,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "Area ha",
+                        ZonalSortColumn::AreaHa,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    let mean_label = match mode {
+                        ZonalTableMode::Agronomy => "Mean",
+                        ZonalTableMode::Forestry => zonal.formula_or_band.as_str(),
+                    };
+                    sort_header_button(
+                        ui,
+                        mean_label,
+                        ZonalSortColumn::Mean,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    match mode {
+                        ZonalTableMode::Agronomy => {
+                            sort_header_button(
+                                ui,
+                                "Δ vs Ref",
+                                ZonalSortColumn::DeltaVsRef,
+                                false,
+                                sort_col,
+                                sort_asc,
+                            );
+                            sort_header_button(
+                                ui,
+                                "QA/Cloud%",
+                                ZonalSortColumn::QaPct,
+                                false,
+                                sort_col,
+                                sort_asc,
+                            );
+                            sort_header_button(
+                                ui,
+                                "Alert",
+                                ZonalSortColumn::Alert,
+                                false,
+                                sort_col,
+                                sort_asc,
+                            );
+                        }
+                        ZonalTableMode::Forestry => {
+                            sort_header_button(
+                                ui,
+                                "Slope °",
+                                ZonalSortColumn::SlopeDeg,
+                                false,
+                                sort_col,
+                                sort_asc,
+                            );
+                            sort_header_button(
+                                ui,
+                                "QA%",
+                                ZonalSortColumn::QaPct,
+                                false,
+                                sort_col,
+                                sort_asc,
+                            );
+                            if show_severity {
+                                sort_header_button(
+                                    ui,
+                                    "Severity",
+                                    ZonalSortColumn::Severity,
+                                    false,
+                                    sort_col,
+                                    sort_asc,
+                                );
+                            }
+                        }
+                    }
+                    ui.end_row();
+
+                    for row in &rows {
+                        let provenance_tip =
+                            (mode == ZonalTableMode::Forestry).then(|| match &row.scene_id {
+                                Some(sid) => format!("Date: {}\nScenes: {sid}", row.date_label),
+                                None => format!("Date: {}", row.date_label),
+                            });
+                        if show_polygon_name_cell(
+                            ui,
+                            inputs,
+                            row.polygon_index,
+                            row.feature_row_index,
+                            &row.name,
+                            provenance_tip.as_deref(),
+                            analytics_actions,
+                        ) {
+                            next_hover = Some(row.polygon_index);
+                        }
+
+                        ui.monospace(egui::RichText::new(format!("{:.1}", row.area_ha)).small());
+                        if let Some(m) = row.mean {
+                            let formatted = match mode {
+                                ZonalTableMode::Agronomy => format!("{m:.3}"),
+                                ZonalTableMode::Forestry => format!("{m:+.3}"),
+                            };
+                            ui.monospace(egui::RichText::new(formatted).small());
+                        } else {
+                            ui.colored_label(
+                                status_color(row.status),
+                                egui::RichText::new(fmt_opt_4(None)).small(),
+                            );
+                        }
+
+                        match mode {
+                            ZonalTableMode::Agronomy => {
+                                if let Some(d) = row.delta_vs_ref {
+                                    let col = if d <= state.alert_config.delta_threshold {
+                                        ERROR_TEXT_COLOR
+                                    } else if d > 0.01 {
+                                        BADGE_RECIPE_COLOR
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    ui.colored_label(
+                                        col,
+                                        egui::RichText::new(format!("{d:+.3}")).monospace().small(),
+                                    );
+                                } else {
+                                    ui.weak(egui::RichText::new("—").small());
+                                }
+                            }
+                            ZonalTableMode::Forestry => {
+                                if let Some(slope) = row.slope_mean_deg {
+                                    ui.monospace(
+                                        egui::RichText::new(format!("{slope:.1}°")).small(),
+                                    );
+                                } else if let Some(st) = row.slope_status {
+                                    ui.colored_label(
+                                        status_color(st),
+                                        egui::RichText::new("—").small(),
+                                    );
+                                } else {
+                                    ui.weak(egui::RichText::new("—").small());
+                                }
+                            }
+                        }
+
+                        ui.monospace(egui::RichText::new(row.qa_masked.format_cell()).small());
+
+                        match mode {
+                            ZonalTableMode::Agronomy => match &row.alert {
+                                FieldAlertStatus::Normal => {
+                                    ui.colored_label(
+                                        BADGE_RECIPE_COLOR,
+                                        egui::RichText::new("OK").small(),
+                                    );
+                                }
+                                FieldAlertStatus::Alert(msg) => {
+                                    ui.colored_label(
+                                        WARN_TEXT_COLOR,
+                                        egui::RichText::new(msg).small().strong(),
+                                    );
+                                }
+                            },
+                            ZonalTableMode::Forestry => {
+                                if show_severity {
+                                    if let Some(sev) = row.severity {
+                                        ui.colored_label(
+                                            severity_color(sev),
+                                            egui::RichText::new(sev.label()).small().strong(),
+                                        );
+                                    } else {
+                                        ui.weak(egui::RichText::new("—").small());
+                                    }
+                                }
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+    if next_hover != inputs.hovered_polygon {
+        analytics_actions.push(AnalyticsUiAction::HoverPolygon(next_hover));
+    }
+}
+
 /// Shared sortable grid header button for Agronomy and Forestry drawer tables.
-pub(super) fn sort_header_button<C: Copy + PartialEq>(
+fn sort_header_button<C: Copy + PartialEq>(
     ui: &mut egui::Ui,
     label: &str,
     col: C,
@@ -731,7 +1056,7 @@ pub(super) fn sort_header_button<C: Copy + PartialEq>(
 /// Render a polygon/stand name cell with series color swatch, unified
 /// [`FeatureRef`] selection sync, optional hover tooltip, and click-to-toggle
 /// [`AnalyticsUiAction::SelectPolygon`]. Returns `true` while hovered.
-pub(super) fn show_polygon_name_cell(
+fn show_polygon_name_cell(
     ui: &mut egui::Ui,
     inputs: &ContextDrawerInputs<'_>,
     polygon_index: usize,

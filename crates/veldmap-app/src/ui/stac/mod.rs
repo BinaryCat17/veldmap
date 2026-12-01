@@ -84,7 +84,7 @@ pub(crate) struct StacUiState {
 impl Default for StacUiState {
     fn default() -> Self {
         Self {
-            preset: StacCatalogPreset::AwsSentinel2L2a,
+            preset: StacCatalogPreset::default(),
             collection_override: String::new(),
             datetime_input: rolling_days_utc_interval(90),
             filter_clouds: true,

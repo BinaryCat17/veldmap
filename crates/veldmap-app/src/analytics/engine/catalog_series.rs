@@ -679,6 +679,7 @@ fn open_epoch_scenes(
         };
         match open_catalog_item_for_eval(
             &target.ctx,
+            series.sensor_profile_id.as_deref(),
             item,
             &series.recipe_id,
             &series.band_math_style,

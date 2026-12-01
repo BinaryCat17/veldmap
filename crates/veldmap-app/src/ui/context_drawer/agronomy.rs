@@ -7,21 +7,15 @@
 
 use eframe::egui;
 
-use crate::analytics::{
-    AnalyticsMode, AnalyticsResult, FieldAlertStatus, LeaderboardSortColumn,
-    build_field_leaderboard, sort_field_leaderboard,
-};
+use crate::analytics::{AnalyticsMode, AnalyticsResult};
 
-use super::super::analytics::charts::fmt_opt_4;
 use super::super::analytics::{
-    AnalyticsUiAction, paint_interactive_zonal_chart, show_analytics_controls,
-    show_analytics_empty_hint, show_analytics_progress_and_error, status_color,
+    show_analytics_controls, show_analytics_empty_hint, show_analytics_progress_and_error,
 };
-use super::super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 use super::{
-    ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, show_default_choropleth_strip,
-    show_missing_starter_actions, show_pixel_series_body, show_polygon_name_cell,
-    sort_header_button,
+    ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, ZonalTableMode,
+    show_default_choropleth_strip, show_missing_starter_actions, show_pixel_series_body,
+    show_zonal_chart_and_table,
 };
 
 pub(super) fn show_agronomy_section(
@@ -93,186 +87,33 @@ pub(super) fn show_agronomy_section(
     ui.separator();
     show_analytics_progress_and_error(ui, inputs.running, inputs.progress, inputs.last_error);
 
-    let Some(AnalyticsResult::Zonal(zonal)) = inputs.result else {
-        show_analytics_empty_hint(
-            ui,
-            AnalyticsMode::ZonalAoi,
-            inputs.picked_point,
-            !inputs.layers.is_empty(),
-            !inputs.aois.is_empty(),
-        );
-        show_missing_starter_actions(
-            ui,
-            "agronomy",
-            !inputs.layers.is_empty(),
-            !inputs.vector_summaries.is_empty(),
-            actions,
-        );
-        for act in analytics_actions {
-            actions.push(ContextDrawerAction::Analytics(act));
+    match inputs.result {
+        Some(AnalyticsResult::Zonal(zonal)) => {
+            show_zonal_chart_and_table(
+                ui,
+                inputs,
+                zonal,
+                ZonalTableMode::Agronomy,
+                state,
+                &mut analytics_actions,
+            );
         }
-        return;
-    };
-
-    // Vertically stacked Seasonal Curve Chart above the Sortable Field Leaderboard.
-    let chart_w = ui.available_width().max(200.0);
-    let chart_h = 165.0;
-    let latest_label = zonal
-        .epochs
-        .last()
-        .map_or("Current", |e| e.date_label.as_str());
-    ui.label(
-        egui::RichText::new(format!(
-            "{} · {} · {} ({} epochs)",
-            zonal.layer_name,
-            zonal.formula_or_band,
-            latest_label,
-            zonal.epochs.len()
-        ))
-        .small()
-        .strong(),
-    );
-
-    let mut next_hover = paint_interactive_zonal_chart(
-        ui,
-        zonal,
-        inputs.selected_polygon,
-        inputs.hovered_polygon,
-        chart_w,
-        chart_h,
-        &mut analytics_actions,
-    );
-
-    let mut rows = build_field_leaderboard(zonal, state.ref_epoch_pos, state.alert_config);
-    sort_field_leaderboard(
-        &mut rows,
-        state.leaderboard_sort_col,
-        state.leaderboard_sort_asc,
-    );
-
-    ui.add_space(6.0);
-    egui::ScrollArea::vertical()
-        .id_salt("agronomy_leaderboard_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new("agronomy_leaderboard_grid")
-                .striped(true)
-                .spacing([6.0, 3.0])
-                .show(ui, |ui| {
-                    let sort_col = &mut state.leaderboard_sort_col;
-                    let sort_asc = &mut state.leaderboard_sort_asc;
-                    sort_header_button(
-                        ui,
-                        "Field",
-                        LeaderboardSortColumn::Field,
-                        true,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "Area ha",
-                        LeaderboardSortColumn::AreaHa,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "Mean",
-                        LeaderboardSortColumn::Mean,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "Δ vs Ref",
-                        LeaderboardSortColumn::DeltaVsRef,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "QA/Cloud%",
-                        LeaderboardSortColumn::QaPct,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    sort_header_button(
-                        ui,
-                        "Alert",
-                        LeaderboardSortColumn::Alert,
-                        false,
-                        sort_col,
-                        sort_asc,
-                    );
-                    ui.end_row();
-
-                    for row in &rows {
-                        if show_polygon_name_cell(
-                            ui,
-                            inputs,
-                            row.polygon_index,
-                            row.feature_row_index,
-                            &row.field_name,
-                            None,
-                            &mut analytics_actions,
-                        ) {
-                            next_hover = Some(row.polygon_index);
-                        }
-
-                        ui.monospace(egui::RichText::new(format!("{:.1}", row.area_ha)).small());
-                        if let Some(m) = row.mean {
-                            ui.monospace(egui::RichText::new(format!("{m:.3}")).small());
-                        } else {
-                            ui.colored_label(
-                                status_color(row.status),
-                                egui::RichText::new(fmt_opt_4(None)).small(),
-                            );
-                        }
-
-                        if let Some(d) = row.delta_vs_ref {
-                            let col = if d <= state.alert_config.delta_threshold {
-                                ERROR_TEXT_COLOR
-                            } else if d > 0.01 {
-                                BADGE_RECIPE_COLOR
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            ui.colored_label(
-                                col,
-                                egui::RichText::new(format!("{d:+.3}")).monospace().small(),
-                            );
-                        } else {
-                            ui.weak(egui::RichText::new("—").small());
-                        }
-
-                        ui.monospace(egui::RichText::new(row.qa_masked.format_cell()).small());
-
-                        match &row.alert {
-                            FieldAlertStatus::Normal => {
-                                ui.colored_label(
-                                    BADGE_RECIPE_COLOR,
-                                    egui::RichText::new("OK").small(),
-                                );
-                            }
-                            FieldAlertStatus::Alert(msg) => {
-                                ui.colored_label(
-                                    WARN_TEXT_COLOR,
-                                    egui::RichText::new(msg).small().strong(),
-                                );
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-        });
-
-    if next_hover != inputs.hovered_polygon {
-        analytics_actions.push(AnalyticsUiAction::HoverPolygon(next_hover));
+        _ => {
+            show_analytics_empty_hint(
+                ui,
+                AnalyticsMode::ZonalAoi,
+                inputs.picked_point,
+                !inputs.layers.is_empty(),
+                !inputs.aois.is_empty(),
+            );
+            show_missing_starter_actions(
+                ui,
+                "agronomy",
+                !inputs.layers.is_empty(),
+                !inputs.vector_summaries.is_empty(),
+                actions,
+            );
+        }
     }
 
     for act in analytics_actions {

@@ -203,3 +203,41 @@ fn builtin_samples_and_recipes_use_https_cog_urls() {
         "all Alps Sentinel-2 sample recipes should reference one consistent scene: {s2_prefixes:?}"
     );
 }
+
+#[test]
+fn stac_catalog_presets_derive_from_zero_auth_sensor_profiles() {
+    use super::super::StacCatalogPreset;
+    use crate::storage::settings::StacSettings;
+
+    let presets = StacCatalogPreset::builtin_presets();
+    assert_eq!(
+        presets,
+        &[
+            StacCatalogPreset::Builtin("sentinel-2-l2a"),
+            StacCatalogPreset::Builtin("cop-dem-glo-30"),
+        ]
+    );
+    assert_eq!(StacCatalogPreset::default(), presets[0]);
+
+    let s2 = presets[0];
+    let dem = presets[1];
+    assert_eq!(s2.default_collection(), "sentinel-2-l2a");
+    assert!(s2.supports_temporal_and_cloud_filters());
+    assert_eq!(dem.default_collection(), "cop-dem-glo-30");
+    assert!(!dem.supports_temporal_and_cloud_filters());
+
+    let cfg = s2
+        .to_catalog_config("", &StacSettings::default())
+        .expect("s2 catalog config");
+    assert_eq!(cfg.endpoint, "https://earth-search.aws.element84.com/v1");
+    assert_eq!(cfg.collection, "sentinel-2-l2a");
+
+    let dem_cfg = dem
+        .to_catalog_config("", &StacSettings::default())
+        .expect("dem catalog config");
+    assert_eq!(
+        dem_cfg.endpoint,
+        "https://earth-search.aws.element84.com/v1"
+    );
+    assert_eq!(dem_cfg.collection, "cop-dem-glo-30");
+}

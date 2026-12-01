@@ -3,6 +3,7 @@
 //! for the Lenses & Sources Sidebar.
 
 use eframe::egui;
+use veldmap_core::domain::{OPTICAL_BAND_ROLES, band_role_display_name};
 use veldmap_core::tile::BandKey;
 
 use crate::basemap::XyzOverlaySummary;
@@ -31,16 +32,6 @@ use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TE
 use crate::vectors::{VectorEdit, VectorFormatKind, VectorLayerSummary};
 
 use super::SidebarAction;
-
-const LOCAL_ROLE_SLOTS: [(&str, &str); 7] = [
-    ("red", "Red"),
-    ("green", "Green"),
-    ("blue", "Blue"),
-    ("nir", "NIR"),
-    ("rededge1", "RedEdge"),
-    ("swir16", "SWIR1"),
-    ("swir22", "SWIR2"),
-];
 
 fn distinct_data_band_choices(band_options: &[LayerBandOption]) -> Vec<(BandKey, String)> {
     let mut out: Vec<(BandKey, String)> = Vec::new();
@@ -72,7 +63,8 @@ fn show_local_band_role_overrides(
             .small()
             .strong(),
     );
-    for &(role_key, role_label) in &LOCAL_ROLE_SLOTS {
+    for &role_key in OPTICAL_BAND_ROLES {
+        let role_label = band_role_display_name(role_key);
         let current_band = ll
             .resolved_roles
             .iter()

@@ -255,20 +255,121 @@ fn settle_debouncer_enforces_300ms_and_allows_explicit_bypass() {
 
 #[test]
 fn stac_item_open_plan_maps_visual_and_analytical_presets_without_stac_module() {
+    let s2 = veldmap_core::domain::find_sensor_profile("sentinel-2-l2a").expect("s2 profile");
     let item = make_s2_stac_item("S2A_32TLS_20250715");
-    assert!(resolve_stac_item_open_plan(&item, &CatalogStreamKind::Visual).is_some());
+    assert!(resolve_stac_item_open_plan(&s2, &item, &CatalogStreamKind::Visual).is_some());
     assert!(
-        resolve_stac_item_open_plan(&item, &CatalogStreamKind::BandMath("ndvi".to_owned()))
+        resolve_stac_item_open_plan(&s2, &item, &CatalogStreamKind::BandMath("ndvi".to_owned()))
             .is_some()
     );
     assert!(
-        resolve_stac_item_open_plan(&item, &CatalogStreamKind::BandMath("nbr".to_owned()))
+        resolve_stac_item_open_plan(&s2, &item, &CatalogStreamKind::BandMath("nbr".to_owned()))
             .is_some()
     );
     assert!(
-        resolve_stac_item_open_plan(&item, &CatalogStreamKind::BandMath("true_color".to_owned()))
-            .is_some()
+        resolve_stac_item_open_plan(
+            &s2,
+            &item,
+            &CatalogStreamKind::BandMath("true_color".to_owned())
+        )
+        .is_some()
     );
+
+    // Multi-sensor wiring: Landsat C2 L2 profile maps SR_B5/SR_B4 + QA_PIXEL
+    // and rejects Sentinel-2-only NDRE (no rededge1 band).
+    let landsat =
+        veldmap_core::domain::find_sensor_profile("landsat-c2-l2").expect("landsat profile");
+    let landsat_item = StacItem {
+        id: "LC09_L2SP_025031_20250715".to_owned(),
+        collection: Some("landsat-c2-l2".to_owned()),
+        datetime: Some("2025-07-15T16:40:00Z".to_owned()),
+        cloud_cover: Some(3.0),
+        platform: Some("landsat-9".to_owned()),
+        processing_level: Some("L2".to_owned()),
+        mgrs_tile: None,
+        self_href: None,
+        bbox: None,
+        geometry: None,
+        assets: vec![
+            StacAsset {
+                key: "SR_B5".to_owned(),
+                href: "https://example.invalid/SR_B5.tif".to_owned(),
+                title: None,
+                media_type: Some("image/tiff; application=geotiff".to_owned()),
+                roles: vec!["data".to_owned()],
+                gsd: Some(30.0),
+                eo_bands: Vec::new(),
+                raster_bands: Vec::new(),
+            },
+            StacAsset {
+                key: "SR_B4".to_owned(),
+                href: "https://example.invalid/SR_B4.tif".to_owned(),
+                title: None,
+                media_type: Some("image/tiff; application=geotiff".to_owned()),
+                roles: vec!["data".to_owned()],
+                gsd: Some(30.0),
+                eo_bands: Vec::new(),
+                raster_bands: Vec::new(),
+            },
+            StacAsset {
+                key: "QA_PIXEL".to_owned(),
+                href: "https://example.invalid/QA_PIXEL.tif".to_owned(),
+                title: None,
+                media_type: Some("image/tiff; application=geotiff".to_owned()),
+                roles: vec!["cloud".to_owned()],
+                gsd: Some(30.0),
+                eo_bands: Vec::new(),
+                raster_bands: Vec::new(),
+            },
+        ],
+    };
+    let plan = resolve_stac_item_open_plan(
+        &landsat,
+        &landsat_item,
+        &CatalogStreamKind::BandMath("ndvi".to_owned()),
+    )
+    .expect("Landsat NDVI plan");
+    match plan {
+        super::planner::CatalogSceneOpenSpec::BandMath { bands, qa } => {
+            assert_eq!(bands.len(), 2);
+            assert!(qa.is_some(), "Landsat NDVI plan must attach QA_PIXEL");
+        }
+        other => panic!("expected BandMath plan, got {other:?}"),
+    }
+    assert!(
+        resolve_stac_item_open_plan(
+            &landsat,
+            &landsat_item,
+            &CatalogStreamKind::BandMath("ndre".to_owned())
+        )
+        .is_none(),
+        "Landsat C2 L2 lacks rededge1 and must not resolve NDRE"
+    );
+
+    // CatalogTemporalMosaic derives its QA schema & summary sensor_profile_id from SensorProfile.
+    let mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            sensor_profile_id: Some("landsat-c2-l2".to_owned()),
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            ..CatalogMosaicOpenRequest::default()
+        },
+        SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date")),
+    );
+    let summary = mosaic.to_summary();
+    assert_eq!(summary.sensor_profile_id.as_deref(), Some("landsat-c2-l2"));
+    assert_eq!(summary.band_math.qa_schema.id(), "landsat_qa_pixel");
+
+    // QA-less sensor profiles (e.g. SAR Sentinel-1 RTC) keep qa_mask_enabled false even if requested.
+    let sar_mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            sensor_profile_id: Some("sentinel-1-rtc".to_owned()),
+            lens: CatalogMosaicLens::analytical("sar_vv_vh_db"),
+            qa_mask_enabled: true,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        SceneClock::from_utc_date(UtcDate::new(2025, 7, 15).expect("date")),
+    );
+    assert!(!sar_mosaic.band_math_style().qa_mask_enabled());
 }
 
 #[test]

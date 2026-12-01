@@ -96,6 +96,7 @@ pub(crate) const DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS: i64 = 120;
 /// for single-state GPU-parity evaluation and Float32 GeoTIFF export.
 #[derive(Clone, Debug)]
 pub(crate) struct CatalogMosaicSeriesPlan {
+    pub(crate) sensor_profile_id: Option<String>,
     pub(crate) recipe_id: String,
     pub(crate) formula_label: String,
     pub(crate) band_math_style: BandMathStyleSpec,
@@ -408,6 +409,7 @@ fn snapshot_catalog_mosaic_for_analytics(
     let (reference_date, anchor_date) = cm.target_dates();
     let style = cm.band_math_style();
     let series = Box::new(CatalogMosaicSeriesPlan {
+        sensor_profile_id: cm.sensor_profile_id().map(str::to_owned),
         recipe_id: cm.lens().physical_recipe_id().to_owned(),
         formula_label: style.recipe_label().to_owned(),
         band_math_style: style.to_spec(),

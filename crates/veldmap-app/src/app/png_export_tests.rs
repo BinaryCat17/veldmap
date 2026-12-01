@@ -133,6 +133,7 @@ fn sample_catalog_mosaic(
         can_move_up: false,
         can_move_down: false,
         kind: LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
+            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
             lens: CatalogMosaicLens::analytical("ndvi"),
             active_stream_kind: Some(CatalogStreamKind::BandMath("ndvi".to_owned())),
             too_coarse,
@@ -649,8 +650,7 @@ fn pending_png_export_freezes_template_options_kpi_legend_and_crs() {
         analytics_result: None,
         ref_epoch_pos: None,
         alert_config: AgronomyAlertConfig::default(),
-        leaderboard_sort: (LeaderboardSortColumn::Mean, false),
-        forestry_sort: (ForestrySortColumn::Primary, false),
+        zonal_sort: (ZonalSortColumn::Mean, false),
         parcel_table: Some(&parcels),
     })
     .expect("cadastral KPI table built");

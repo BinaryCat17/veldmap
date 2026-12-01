@@ -390,15 +390,20 @@ fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
     // 4. AnalyticsController lifecycle, linked highlight, and deterministic shutdown.
     let ctrl_shutdown = CancelToken::new();
     let mut ctrl = AnalyticsController::new(Arc::new(|| {}), ctrl_shutdown.clone());
-    ctrl.start_zonal_series(
-        h.overlays
-            .snapshot_analytics_target(tl_id)
-            .expect("target for ctrl"),
+    ctrl.start_zonal_join(
+        super::ZonalPassSpec {
+            target: h
+                .overlays
+                .snapshot_analytics_target(tl_id)
+                .expect("target for ctrl"),
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        Vec::new(),
+        Vec::new(),
         crate::vectors::VectorLayerId::from_raw_for_test(1),
         "blocks.geojson".to_owned(),
         Arc::clone(&col),
-        WeightMode::Unweighted,
-        AnalyticsMetric::Default,
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     while ctrl.is_running() {
@@ -616,13 +621,17 @@ fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
     let mut ctrl = AnalyticsController::new(wakeup, shutdown);
     let vec_id = crate::vectors::VectorLayerId::from_raw_for_test(1);
 
-    ctrl.start_zonal_series(
-        target_zonal,
+    ctrl.start_zonal_join(
+        super::ZonalPassSpec {
+            target: target_zonal,
+            metric: AnalyticsMetric::Default,
+            weighting: WeightMode::Unweighted,
+        },
+        Vec::new(),
+        Vec::new(),
         vec_id,
         "Drawn AOI #1".to_owned(),
         Arc::clone(&col),
-        WeightMode::Unweighted,
-        AnalyticsMetric::Default,
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while ctrl.is_running() && Instant::now() < deadline {
@@ -1277,8 +1286,8 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
 
     use super::{
         AgronomyAlertConfig, ChoroplethMetric, DEFAULT_AGRONOMY_ALERT_DELTA, FieldAlertStatus,
-        LeaderboardSortColumn, QaMaskPercent, build_analytics_choropleth_colors,
-        build_field_leaderboard, sort_field_leaderboard,
+        QaMaskPercent, ZonalSortColumn, build_zonal_choropleth_colors, build_zonal_summary_rows,
+        sort_zonal_summary_rows,
     };
 
     // 1. QaMaskPercent edge cases: disabled (None or Some(0)), enabled 0/0, enabled valid ratio.
@@ -1370,10 +1379,10 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
 
     // QA masking disabled (`qa_mask_bits == None` or `Some(0)`) -> QaMaskPercent::Disabled ("n/a").
     assert!(zonal.qa_mask_bits.is_none());
-    let rows_disabled = build_field_leaderboard(&zonal, None, AgronomyAlertConfig::default());
+    let rows_disabled = build_zonal_summary_rows(&zonal, None, AgronomyAlertConfig::default());
     assert_eq!(rows_disabled[0].qa_masked, QaMaskPercent::Disabled);
     zonal.qa_mask_bits = Some(0);
-    let rows_zero_bits = build_field_leaderboard(&zonal, None, AgronomyAlertConfig::default());
+    let rows_zero_bits = build_zonal_summary_rows(&zonal, None, AgronomyAlertConfig::default());
     assert_eq!(rows_zero_bits[0].qa_masked, QaMaskPercent::Disabled);
 
     // Add a second epoch where Field A drops -0.15 (alert!) and Field B improves +0.05 (OK),
@@ -1421,7 +1430,7 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
         error: None,
     });
 
-    let mut lb = build_field_leaderboard(
+    let mut lb = build_zonal_summary_rows(
         &zonal,
         Some(0),
         AgronomyAlertConfig {
@@ -1434,12 +1443,12 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
     assert_eq!(lb[1].qa_masked, QaMaskPercent::NoPixels);
     assert_eq!(lb[1].alert, FieldAlertStatus::Normal);
 
-    sort_field_leaderboard(&mut lb, LeaderboardSortColumn::Alert, false);
+    sort_zonal_summary_rows(&mut lb, ZonalSortColumn::Alert, false);
     assert_eq!(lb[0].feature_row_index, 2);
 
     // Choropleth table must align strictly to original feature_row_index (2 and 4),
     // leaving non-polygon / null rows (0, 1, 3) transparent [0,0,0,0].
-    let colors = build_analytics_choropleth_colors(
+    let colors = build_zonal_choropleth_colors(
         &lb,
         table.len(),
         ChoroplethMetric::Mean,
@@ -2151,9 +2160,9 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     };
 
     use super::{
-        AnalyticsController, BurnSeverityClass, ChoroplethMetric, ForestrySortColumn,
-        MissingSecondaryMetric, ZonalPassSpec, build_forestry_choropleth_colors,
-        build_forestry_stand_table, run_zonal_join_job, sort_forestry_stand_table,
+        AgronomyAlertConfig, AnalyticsController, BurnSeverityClass, ChoroplethMetric,
+        MissingSecondaryMetric, ZonalPassSpec, ZonalSortColumn, build_zonal_choropleth_colors,
+        build_zonal_summary_rows, run_zonal_join_job, sort_zonal_summary_rows,
     };
 
     let mut h = OverlayTestHarness::with_remote_prefetch("forestry_2layer_join", 2 * 1024 * 1024);
@@ -2341,22 +2350,22 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     assert_eq!(slope_sec.rows[1].feature_row_index, 3);
 
     // Verify Forestry stand table join by feature_row_index + USGS severity + choropleth alignment.
-    let mut stands = build_forestry_stand_table(&joined);
+    let mut stands = build_zonal_summary_rows(&joined, None, AgronomyAlertConfig::default());
     assert_eq!(stands.len(), 2);
     assert_eq!(stands[0].feature_row_index, 1);
-    assert!((stands[0].primary_mean.expect("S-01 dNBR") - 0.80).abs() < 1e-3);
+    assert!((stands[0].mean.expect("S-01 dNBR") - 0.80).abs() < 1e-3);
     assert_eq!(stands[0].severity, Some(BurnSeverityClass::High));
     assert!(stands[0].slope_mean_deg.is_some_and(|s| s > 5.0));
 
     assert_eq!(stands[1].feature_row_index, 3);
-    assert!((stands[1].primary_mean.expect("S-02 dNBR") - 0.02).abs() < 1e-3);
+    assert!((stands[1].mean.expect("S-02 dNBR") - 0.02).abs() < 1e-3);
     assert_eq!(stands[1].severity, Some(BurnSeverityClass::Unburned));
     assert!(stands[1].slope_mean_deg.is_some_and(|s| s > 5.0));
 
-    sort_forestry_stand_table(&mut stands, ForestrySortColumn::Primary, false);
+    sort_zonal_summary_rows(&mut stands, ZonalSortColumn::Mean, false);
     assert_eq!(stands[0].feature_row_index, 1);
 
-    let dnbr_colors = build_forestry_choropleth_colors(
+    let dnbr_colors = build_zonal_choropleth_colors(
         &stands,
         table.len(),
         ChoroplethMetric::Mean,
@@ -2368,7 +2377,7 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     assert_eq!(dnbr_colors[2], [0, 0, 0, 0]);
     assert!(dnbr_colors[1][3] > 0 && dnbr_colors[3][3] > 0);
 
-    let slope_colors = build_forestry_choropleth_colors(
+    let slope_colors = build_zonal_choropleth_colors(
         &stands,
         table.len(),
         ChoroplethMetric::SlopeDeg,

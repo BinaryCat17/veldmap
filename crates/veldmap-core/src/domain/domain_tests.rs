@@ -111,6 +111,28 @@ fn builtin_registries_are_valid_and_consistent() {
     );
     assert!(find_sensor_profile_by_platform("unknown-sat-99").is_none());
 
+    // Zero-auth public flags match public AWS Open Data vs Requester-Pays collections.
+    assert!(s2.zero_auth_public);
+    assert!(
+        find_sensor_profile("cop-dem-glo-30")
+            .unwrap()
+            .zero_auth_public
+    );
+    assert!(!landsat.zero_auth_public);
+    assert!(
+        !find_sensor_profile("sentinel-1-rtc")
+            .unwrap()
+            .zero_auth_public
+    );
+
+    // Canonical optical band roles and human-readable display names.
+    assert_eq!(OPTICAL_BAND_ROLES.len(), 7);
+    assert_eq!(band_role_display_name("nir"), "NIR");
+    assert_eq!(band_role_display_name("rededge1"), "Red Edge 1");
+    assert_eq!(band_role_display_name("swir16"), "SWIR-1");
+    assert_eq!(band_role_display_name("swir22"), "SWIR-2");
+    assert_eq!(band_role_display_name("custom_band"), "custom_band");
+
     // OnceLock-backed borrowed registries match the owned constructors.
     assert_eq!(builtin_sensor_profiles_ref(), sensors.as_slice());
     assert_eq!(builtin_product_recipes_ref(), recipes.as_slice());
