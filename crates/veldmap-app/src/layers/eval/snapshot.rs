@@ -139,6 +139,22 @@ pub(crate) struct EvalRuntimeCtx {
 }
 
 impl EvalRuntimeCtx {
+    pub(in crate::layers) fn new(
+        workspace_epoch: u64,
+        flight_cache: StacItemFlightCache,
+        runtime: Arc<OverlayRuntime>,
+    ) -> Self {
+        Self {
+            workspace_epoch,
+            flight_cache,
+            runtime,
+        }
+    }
+
+    pub(in crate::layers) fn runtime(&self) -> &Arc<OverlayRuntime> {
+        &self.runtime
+    }
+
     /// Build a [`DecodeContext`] borrowing the shared `SharedChunkCache`,
     /// `DecodeBudgetTracker`, and `MemoryBudget` with the caller's `cancel`.
     pub(crate) fn decode_context<'a>(&'a self, cancel: &'a CancelToken) -> DecodeContext<'a> {

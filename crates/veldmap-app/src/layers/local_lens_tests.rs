@@ -234,6 +234,7 @@ fn make_overlay_manager() -> (
     let mgr = OverlayManager::new(OverlayManagerDeps {
         budget,
         disk_cache: None,
+        tile_writer: None,
         net: None,
         fast_pool: pool.fast_handle(),
         bulk_pool: pool.bulk_handle(),

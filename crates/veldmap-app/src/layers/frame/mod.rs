@@ -166,7 +166,7 @@ pub(super) fn prepare_single_asset_with_cap(
     ctx: &PrepareFrameCtx<'_>,
     cap_override: Option<usize>,
 ) -> PreparedAssetPlan {
-    let desc = asset.source().description();
+    let desc = asset.description();
     let (img_w, img_h) = (desc.width, desc.height);
     let max_level = asset.meta().max_level();
 

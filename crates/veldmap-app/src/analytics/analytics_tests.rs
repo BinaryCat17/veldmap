@@ -461,7 +461,7 @@ fn spawn_mock_range_and_stac_server(
             // trailing IFD/tag block (`start >= 393_216`) succeed during
             // open, then returns `401` on mid-scan tile blocks
             // (`262_144..393_216`) to exercise
-            // `prefetch_band_batch_with_retry -> refresh_and_reopen_remote_band`.
+            // `ManagedBandSource::prefetch_plan_with_retry -> refresh_blocking`.
             if query.contains("midscan_expired") && (262_144..393_216).contains(&range_start) {
                 return Some(MockHttpResponse::unauthorized(b"expired".to_vec()));
             }

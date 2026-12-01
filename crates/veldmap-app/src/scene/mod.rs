@@ -45,6 +45,7 @@ use crate::measure::MeasureSession;
 use crate::omnibar::GeocoderController;
 use crate::stac::{SqliteCatalogCacheStore, StacSession};
 use crate::storage::settings::{BasemapConfigView, XyzSettings};
+use crate::tile_writer::TileWriteWorker;
 use crate::vectors::{
     OpenVectorRequest, ProjectedEditHandle, VectorEdit, VectorEditSession, VectorEditTool,
     VectorEditorSummary, VectorIoEvent, VectorLayerId, VectorManager, VectorStyle, is_vector_path,
@@ -146,6 +147,7 @@ pub(crate) struct SceneState {
     catalog_provider: Option<Arc<dyn CatalogProvider>>,
     basemap: TileStreamManager,
     overlays: OverlayManager,
+    tile_writer: Option<TileWriteWorker>,
     vectors: VectorManager,
     vector_edit: VectorEditSession,
     measure: MeasureSession,
@@ -203,10 +205,19 @@ impl SceneState {
             .unwrap_or(2)
             .clamp(2, 4);
         let decode_pool = TwoLaneDecodePool::spawn(decode_cfg, decode_shutdown.clone());
+        let (tile_writer, tile_write_handle) = match &disk_cache {
+            Some(disk) => {
+                let (worker, handle) =
+                    TileWriteWorker::spawn(Arc::clone(disk), decode_shutdown.clone());
+                (Some(worker), Some(handle))
+            }
+            None => (None, None),
+        };
 
         let basemap = TileStreamManager::new(TileStreamManagerDeps {
             config: basemap_config,
             disk_cache: disk_cache.clone(),
+            tile_writer: tile_write_handle.clone(),
             net: net.clone(),
             net_init_error,
             offline_mode,
@@ -223,6 +234,7 @@ impl SceneState {
         let mut overlays = OverlayManager::new(OverlayManagerDeps {
             budget: *budget,
             disk_cache,
+            tile_writer: tile_write_handle,
             net: net.clone(),
             fast_pool: decode_pool.fast_handle(),
             bulk_pool: decode_pool.bulk_handle(),
@@ -270,6 +282,7 @@ impl SceneState {
             catalog_provider,
             basemap,
             overlays,
+            tile_writer,
             vectors,
             vector_edit: VectorEditSession::default(),
             measure: MeasureSession::default(),
@@ -1474,6 +1487,9 @@ impl SceneState {
         if let Some(net) = &self.net {
             net.signal_shutdown();
         }
+        if let Some(writer) = &self.tile_writer {
+            writer.close();
+        }
     }
 
     /// Phase 2 of deterministic shutdown: close bounded upload queue so
@@ -1483,9 +1499,11 @@ impl SceneState {
     }
 
     /// Phase 3 of deterministic shutdown: join the analytics and GeoTIFF export
-    /// workers, shared CPU decode pool, remote I/O pool, local I/O + tile-write
-    /// workers, and basemap pipeline BEFORE shutting down the shared
-    /// `NetContext` `tokio::Runtime`.
+    /// workers, shared CPU decode pool, remote I/O pool, local I/O worker, and
+    /// basemap pipeline BEFORE shutting down the shared `NetContext`
+    /// `tokio::Runtime`, and finally join the shared batched [`TileWriteWorker`]
+    /// strictly after every tile producer (`decode_pool`, `overlays`,
+    /// `basemap`, and `net`) has stopped.
     pub(crate) fn finish_shutdown(&mut self) {
         self.analytics.join();
         self.geotiff_export.join();
@@ -1504,6 +1522,9 @@ impl SceneState {
         }
         if let Some(net) = self.net.take() {
             net.shutdown();
+        }
+        if let Some(mut writer) = self.tile_writer.take() {
+            writer.join();
         }
     }
 }

@@ -12,15 +12,13 @@ use std::sync::Arc;
 use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::Frame;
 use veldmap_core::sync::CancelToken;
-use veldmap_core::tile::{NodataOverride, PixelFormat, TileStreamSpec, sample_terrain_from_3x3};
+use veldmap_core::tile::{NodataOverride, PixelFormat, sample_terrain_from_3x3};
 use veldmap_raster::{
-    BandSample, ChunkCachePolicy, DecodeJob, DecodeJobKey, PixelRect, RasterSource,
-    RegionChunkValues, SampleType,
+    BandSample, ChunkCachePolicy, DecodeJob, DecodeJobKey, PixelRect, RegionChunkValues, SampleType,
 };
 
 use crate::colormap::CategoricalPaletteId;
 
-use super::super::RemoteCogSourceSpec;
 use super::super::asset::RasterAsset;
 use super::super::band_math::{
     BandChannelSample, BandMathBand, BandMathOperand, BandMathReadout, BandMathStyle,
@@ -28,11 +26,10 @@ use super::super::band_math::{
 };
 use super::super::dem_mosaic::GeocellCoord;
 use super::super::eval::{
-    EvalPixelOutcome, QaMaskConfig, eval_scalar_from_samples, eval_temporal_delta,
-    gather_3x3_window,
+    EvalPixelOutcome, ManagedBandSource, QaMaskConfig, eval_scalar_from_samples,
+    eval_temporal_delta, gather_3x3_window,
 };
 use super::super::mosaic::SceneProvenance;
-use super::super::prefetch::RemotePrefetcher;
 use super::super::runtime::OverlayRuntime;
 use super::resolve::{
     ProbeTarget, ResolvedProbe, ResolvedProbeTarget, ResolvedScene, ResolvedSceneContent,
@@ -67,11 +64,7 @@ pub(super) enum ProbeStep<T> {
 #[derive(Clone)]
 pub(super) struct ProbeBandInput {
     pub(super) label: String,
-    pub(super) source: Arc<dyn RasterSource>,
-    pub(super) spec: TileStreamSpec,
-    pub(super) nodata_override: NodataOverride,
-    pub(super) prefetcher: Option<RemotePrefetcher>,
-    pub(super) refresh_remote: Option<RemoteCogSourceSpec>,
+    pub(super) managed: ManagedBandSource,
     pub(super) pixel: Option<(u32, u32)>,
     pub(super) scale_offset: (f64, f64),
     /// Multiplier applied to physical samples during `BandMath` evaluation
@@ -96,25 +89,30 @@ impl ProbeBandInput {
         let spec = asset.meta().spec;
         let qa_maskable_nodata =
             qa_mask.and_then(|cfg| qa_cpu_maskable_nodata_value(asset, &cfg.schema, cfg.mask_bits));
-        let (prefetcher, refresh_remote) = if capture_remote_refresh {
+        let (source, prefetcher, refresh_remote) = if capture_remote_refresh {
+            let (source, prefetcher) = asset.source_and_prefetcher();
             (
-                asset.remote_prefetcher().cloned(),
+                source,
+                prefetcher,
                 asset.remote_meta().and_then(|m| m.to_refresh_remote_spec()),
             )
         } else {
-            (None, None)
+            (asset.source(), None, None)
+        };
+        let nodata_override = if is_qa {
+            NodataOverride::Source
+        } else {
+            asset.nodata_override()
         };
         Self {
             label: asset.label().to_owned(),
-            source: Arc::clone(asset.source()),
-            spec,
-            nodata_override: if is_qa {
-                NodataOverride::Source
-            } else {
-                asset.nodata_override()
-            },
-            prefetcher,
-            refresh_remote,
+            managed: ManagedBandSource::new(
+                source,
+                spec,
+                nodata_override,
+                prefetcher,
+                refresh_remote,
+            ),
             pixel,
             scale_offset: asset.band_scale_offset(),
             value_scale,
@@ -527,7 +525,7 @@ pub(super) fn build_layer_probe_job(
                 1.0,
                 capture_remote_refresh,
             );
-            let desc = asset.source().description();
+            let desc = asset.description();
             (
                 LayerProbeJob::Terrain {
                     input: Box::new(input),
@@ -661,12 +659,13 @@ pub(super) trait ProbeSampler {
 /// `RegionChunk` re-decoding. `U32`/`I32`/`F64` scientific rasters return
 /// `false` so they decode natively in `f64` via `read_region_chunk`.
 pub(super) fn is_lossless_in_chunk_cache(input: &ProbeBandInput) -> bool {
-    match input.spec.format {
+    match input.managed.spec.format {
         PixelFormat::R8Uint | PixelFormat::R16Uint => true,
         PixelFormat::R32Float => input
+            .managed
             .source
             .description()
-            .band_info(input.spec.band)
+            .band_info(input.managed.spec.band)
             .is_some_and(|b| {
                 matches!(
                     b.sample_type,
@@ -698,8 +697,12 @@ pub(super) fn sample_terrain_3x3_via_sample_band(
     if px >= width || py >= height {
         return ProbeStep::Ok(TerrainWindowOutcome::Nodata);
     }
-    let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
-    let center = match input.source.sample_band(input.spec, px, py, &ctx) {
+    let ctx = rt.decode_context_with_nodata(cancel, input.managed.nodata_override);
+    let center = match input
+        .managed
+        .source
+        .sample_band(input.managed.spec, px, py, &ctx)
+    {
         Ok(BandSample::Scalar { physical, .. }) => physical,
         Ok(BandSample::Nodata) => return ProbeStep::Ok(TerrainWindowOutcome::Nodata),
         Ok(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
@@ -723,8 +726,9 @@ pub(super) fn sample_terrain_3x3_via_sample_band(
                 continue;
             }
             match input
+                .managed
                 .source
-                .sample_band(input.spec, nx as u32, ny as u32, &ctx)
+                .sample_band(input.managed.spec, nx as u32, ny as u32, &ctx)
             {
                 Ok(BandSample::Scalar { physical, .. }) => {
                     window[(dy + 1) as usize][(dx + 1) as usize] = Some(physical);
@@ -747,7 +751,7 @@ pub(super) fn sample_terrain_3x3_via_sample_band(
 }
 
 /// Read the `3×3` physical elevation neighborhood around `(px, py)` from a
-/// local raster while honoring `input.nodata_override` across all 9 neighbors:
+/// local raster while honoring `input.managed.nodata_override` across all 9 neighbors:
 /// - Lossless `SharedChunkCache` types (`U8`/`I8`/`U16`/`I16`/`F16`/`F32`)
 ///   sample directly via `sample_band` (zero per-move `Vec<f64>` allocation and
 ///   enforces `MAX_CURSOR_CHUNK_BYTES`).
@@ -769,19 +773,23 @@ pub(super) fn sample_local_terrain_3x3(
         return sample_terrain_3x3_via_sample_band(rt, input, px, py, width, height, cancel);
     }
     let rect = PixelRect::neighborhood_3x3(px, py, width, height);
-    let plans = match input.source.plan_region_chunks(input.spec, rect) {
+    let plans = match input
+        .managed
+        .source
+        .plan_region_chunks(input.managed.spec, rect)
+    {
         Ok(plans) => plans,
         Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
         Err(_) => return ProbeStep::Ok(TerrainWindowOutcome::Unavailable),
     };
-    let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
+    let ctx = rt.decode_context_with_nodata(cancel, input.managed.nodata_override);
     let mut chunks = Vec::with_capacity(plans.len());
     for plan in plans {
         if cancel.is_cancelled() {
             return ProbeStep::Cancelled;
         }
-        let chunk = match input.source.read_region_chunk(
-            input.spec,
+        let chunk = match input.managed.source.read_region_chunk(
+            input.managed.spec,
             plan.chunk_index,
             ChunkCachePolicy::ReadWrite,
             &ctx,
@@ -1200,8 +1208,12 @@ impl ProbeSampler for HoverSampler<'_> {
         };
         let ctx = self
             .rt
-            .decode_context_with_nodata(self.cancel, input.nodata_override);
-        match input.source.sample_band(input.spec, px, py, &ctx) {
+            .decode_context_with_nodata(self.cancel, input.managed.nodata_override);
+        match input
+            .managed
+            .source
+            .sample_band(input.managed.spec, px, py, &ctx)
+        {
             Ok(sample) => ProbeStep::Ok(sample),
             Err(err) if err.is_cancelled() => ProbeStep::Cancelled,
             Err(_) => ProbeStep::Ok(BandSample::Unavailable),
@@ -1216,7 +1228,7 @@ impl ProbeSampler for HoverSampler<'_> {
         width: u32,
         height: u32,
     ) -> ProbeStep<TerrainWindowOutcome> {
-        if !input.source.is_remote() {
+        if !input.managed.source.is_remote() {
             sample_local_terrain_3x3(self.rt, input, px, py, width, height, self.cancel)
         } else {
             sample_terrain_3x3_via_sample_band(self.rt, input, px, py, width, height, self.cancel)

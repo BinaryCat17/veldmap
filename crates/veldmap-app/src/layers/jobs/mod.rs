@@ -14,11 +14,15 @@ use std::sync::Arc;
 use veldmap_core::io::IoError;
 use veldmap_core::sync::{CancelGuard, CancelToken};
 use veldmap_core::tile::TileKey;
-use veldmap_raster::{AdmittedTile, DEFAULT_COALESCE_GAP_BYTES, PrefetchPlan, ServeMode};
+use veldmap_net::NetContext;
+use veldmap_raster::{
+    AdmittedTile, DEFAULT_COALESCE_GAP_BYTES, PrefetchPlan, RasterError, RasterSource, ServeMode,
+};
 
 use crate::gpu_tiles::{GpuTileCache, PendingUploads};
 
 use super::asset::RasterAsset;
+use super::live_remote::{LiveRefreshError, LiveRemoteHandle};
 use super::prefetch::{RemotePin, RemotePrefetcher};
 use super::runtime::OverlayRuntime;
 
@@ -102,6 +106,72 @@ async fn prefetch_remote_plan(
         .await
 }
 
+/// Typed failure returned by [`prefetch_live_remote_with_retry`].
+enum LivePrefetchError {
+    Cancelled,
+    Offline,
+    Busy,
+    Plan(RasterError),
+    Io(IoError),
+    Refresh(String),
+}
+
+/// Plan and asynchronously prefetch/pin a live remote streaming operation
+/// (`pointwise` tile or `band_stats`), performing at most one coalesced STAC
+/// `401`/`403` URL refresh + `remote_pool` COG reopen via [`LiveRemoteHandle`]
+/// when a presigned/SAS token expires mid-session.
+async fn prefetch_live_remote_with_retry<F>(
+    live: &LiveRemoteHandle,
+    net: &Arc<NetContext>,
+    rt: &Arc<OverlayRuntime>,
+    cancel: &CancelToken,
+    mut build_plan: F,
+) -> Result<(Arc<dyn RasterSource>, Option<RemotePin>), LivePrefetchError>
+where
+    F: FnMut(&dyn RasterSource) -> Result<PrefetchPlan, RasterError>,
+{
+    let mut snap = live.snapshot();
+    let mut refreshed_once = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LivePrefetchError::Cancelled);
+        }
+        let plan = match build_plan(snap.source.as_ref()) {
+            Ok(plan) => plan,
+            Err(err) if err.is_cancelled() => return Err(LivePrefetchError::Cancelled),
+            Err(RasterError::Io(ref io_err)) if io_err.is_offline() => {
+                return Err(LivePrefetchError::Offline);
+            }
+            Err(err) => return Err(LivePrefetchError::Plan(err)),
+        };
+        match prefetch_remote_plan(&snap.prefetcher, plan, cancel).await {
+            Ok(pin) => return Ok((snap.source, pin)),
+            Err(err) if err.is_cancelled() => return Err(LivePrefetchError::Cancelled),
+            Err(err) if err.is_offline() => return Err(LivePrefetchError::Offline),
+            Err(err)
+                if matches!(err.http_status(), Some(401 | 403))
+                    && !refreshed_once
+                    && live.can_refresh() =>
+            {
+                refreshed_once = true;
+                snap = match live
+                    .refresh_after_auth_failure(snap.generation, net, rt, cancel)
+                    .await
+                {
+                    Ok(updated) => updated,
+                    Err(LiveRefreshError::Cancelled) => return Err(LivePrefetchError::Cancelled),
+                    Err(LiveRefreshError::Offline) => return Err(LivePrefetchError::Offline),
+                    Err(LiveRefreshError::Busy) => return Err(LivePrefetchError::Busy),
+                    Err(LiveRefreshError::Failed(msg)) => {
+                        return Err(LivePrefetchError::Refresh(msg));
+                    }
+                };
+            }
+            Err(err) => return Err(LivePrefetchError::Io(err)),
+        }
+    }
+}
+
 /// Schedule missing tiles across all active scenes, bands, and `QA` masks in
 /// two sweeps:
 /// - **Sweep 1 (`depth = 0`)**: coarsest fitting rung round-robin across every
@@ -130,7 +200,7 @@ pub(super) fn schedule_assets_two_sweep_round_robin(
             submit_pointwise_job(
                 tile,
                 asset.source(),
-                asset.remote_prefetcher(),
+                asset.live_remote(),
                 asset.fingerprint_hex(),
                 asset.nodata_override(),
                 rt,
@@ -279,7 +349,7 @@ fn schedule_group_two_sweep<F>(
                         submit_pass_job(PassJobSpec {
                             admitted,
                             wanted_shared: asset.stream().wanted_shared(),
-                            source: Arc::clone(asset.source()),
+                            source: asset.source(),
                             meta: asset.meta().clone(),
                             fingerprint_hex: asset.fingerprint_hex().to_owned(),
                             nodata_override: asset.nodata_override(),

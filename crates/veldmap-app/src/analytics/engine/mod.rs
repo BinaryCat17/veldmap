@@ -117,15 +117,8 @@ fn eval_pixel_slope_on_band(
     let w = input.width();
     let h = input.height();
     let rect = PixelRect::neighborhood_3x3(px, py, w, h);
-    let mut refreshed_once = false;
-    let mut win = BandWindowReader::decode_rect(
-        &target.ctx,
-        input,
-        rect,
-        ChunkCachePolicy::ReadWrite,
-        &mut refreshed_once,
-        ctx,
-    )?;
+    let mut win =
+        BandWindowReader::decode_rect(&target.ctx, input, rect, ChunkCachePolicy::ReadWrite, ctx)?;
     let window = gather_3x3_window(px, py, w, h, |nx, ny| win.sample_f64(nx, ny));
     let slope =
         sample_terrain_from_3x3(&input.frame, w, h, px, py, window, input.vertical_to_metres)
@@ -154,7 +147,6 @@ pub(super) fn eval_pixel_on_spec(
                 let outcome = eval_pixel_slope_on_band(target, input, lat_deg, lon_deg, ctx)?;
                 return Ok((outcome, None, None));
             }
-            let mut refreshed_once = false;
             let Some((px, py)) = input.pixel_at(lat_deg, lon_deg) else {
                 return Ok((EvalPixelOutcome::Nodata, None, None));
             };
@@ -163,7 +155,6 @@ pub(super) fn eval_pixel_on_spec(
                 input,
                 PixelRect::new(px, py, 1, 1),
                 ChunkCachePolicy::ReadWrite,
-                &mut refreshed_once,
                 ctx,
             )?;
             let val = win.sample_f64(px, py);
@@ -189,14 +180,12 @@ pub(super) fn eval_pixel_on_spec(
             for band_input in bands.iter_mut() {
                 match band_input {
                     EvalBandInput::Single(band) => {
-                        let mut band_refreshed = false;
                         if let Some((px, py)) = band.pixel_at(lat_deg, lon_deg) {
                             let mut win = BandWindowReader::decode_rect(
                                 &target.ctx,
                                 band,
                                 PixelRect::new(px, py, 1, 1),
                                 ChunkCachePolicy::ReadWrite,
-                                &mut band_refreshed,
                                 ctx,
                             )?;
                             vals.push(win.sample_f64(px, py).map(|v| v * band.value_scale));
@@ -224,13 +213,11 @@ pub(super) fn eval_pixel_on_spec(
                             if let Some(mut geocell) = geocell_opt
                                 && let Some((px, py)) = geocell.pixel_at(lat_deg, lon_deg)
                             {
-                                let mut refreshed = false;
                                 let mut win = BandWindowReader::decode_rect(
                                     &target.ctx,
                                     &mut geocell,
                                     PixelRect::new(px, py, 1, 1),
                                     ChunkCachePolicy::ReadWrite,
-                                    &mut refreshed,
                                     ctx,
                                 )?;
                                 win.sample_f64(px, py)
@@ -246,14 +233,12 @@ pub(super) fn eval_pixel_on_spec(
                 }
             }
             let qa_value = if let Some(qa_band) = qa.as_deref_mut() {
-                let mut qa_refreshed = false;
                 if let Some((px, py)) = qa_band.pixel_at(lat_deg, lon_deg) {
                     let mut win = BandWindowReader::decode_rect(
                         &target.ctx,
                         qa_band,
                         PixelRect::new(px, py, 1, 1),
                         ChunkCachePolicy::ReadWrite,
-                        &mut qa_refreshed,
                         ctx,
                     )?;
                     win.sample_qa_value(px, py, qa_band.qa_maskable_nodata)

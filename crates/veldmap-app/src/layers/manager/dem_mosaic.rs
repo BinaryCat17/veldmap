@@ -2,6 +2,8 @@
 //! geocell synchronization, and asynchronous geocell completion handling for
 //! [`OverlayManager`].
 
+use std::sync::Arc;
+
 use veldmap_core::tile::BandKey;
 use veldmap_raster::relief_stream_spec_for_band;
 
@@ -113,7 +115,7 @@ impl OverlayManager {
     pub(super) fn sync_dem_mosaic_geocells(&mut self, id: LayerId) {
         let mut to_spawn: Vec<PendingGeocellLoad> = Vec::new();
         let mut deactivated_streams = Vec::new();
-        let workspace_epoch = self.workspace_epoch;
+        let workspace_epoch = self.runtime.workspace_epoch();
         let workspace_cancel = self.workspace_cancel.clone();
 
         let halted = self.runtime.is_auto_streaming_halted();
@@ -265,12 +267,14 @@ impl OverlayManager {
                             None,
                             relaid,
                         );
+                        let origin = LayerOrigin::remote(
+                            opened.meta,
+                            opened.prefetcher,
+                            Arc::clone(&opened.source),
+                        );
                         let asset = RasterAsset::new(
                             coord.short_label(),
-                            LayerOrigin::Remote {
-                                meta: opened.meta,
-                                prefetcher: opened.prefetcher,
-                            },
+                            origin,
                             opened.source,
                             geo,
                             pyramid_meta,

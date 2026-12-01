@@ -359,8 +359,8 @@ fn two_sweep_round_robin_isolates_remote_saturation_from_local_assets() {
     let geo = GeoBinding::new(frame, desc.width, desc.height, meta.max_level(), None, 99);
     let remote = RasterAsset::new(
         "RemoteCOG".to_owned(),
-        LayerOrigin::Remote {
-            meta: RemoteAssetMeta {
+        LayerOrigin::remote(
+            RemoteAssetMeta {
                 canonical_url: url.clone(),
                 display_url: url,
                 auth_mode: StacCogAuthMode::None,
@@ -370,7 +370,8 @@ fn two_sweep_round_robin_isolates_remote_saturation_from_local_assets() {
                 refresh_policy: None,
             },
             prefetcher,
-        },
+            Arc::clone(&src),
+        ),
         src,
         geo,
         meta,

@@ -2,6 +2,8 @@
 //! open, local Band Math builder construction, cache-bypassing reload, and
 //! background completion reconciliation for [`OverlayManager`].
 
+use std::sync::Arc;
+
 use veldmap_core::domain::find_product_recipe;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_core::tile::{BandKey, PixelFormat};
@@ -106,9 +108,10 @@ fn build_band_asset(
         OpenedBandAssetOrigin::Local { path, crs_override } => {
             (LayerOrigin::Local { path }, crs_override)
         }
-        OpenedBandAssetOrigin::Remote { meta, prefetcher } => {
-            (LayerOrigin::Remote { meta, prefetcher }, None)
-        }
+        OpenedBandAssetOrigin::Remote { meta, prefetcher } => (
+            LayerOrigin::remote(meta, prefetcher, Arc::clone(&opened.source)),
+            None,
+        ),
     };
     let geo = GeoBinding::new(
         opened.frame,
@@ -128,10 +131,7 @@ fn build_band_asset(
 }
 
 fn suggest_rgb_max_hint(asset: &RasterAsset) -> Option<f64> {
-    let band_info = asset
-        .source()
-        .description()
-        .band_info(asset.meta().spec.band)?;
+    let band_info = asset.description().band_info(asset.meta().spec.band)?;
     if has_affine_scaling(band_info) {
         // Scaled reflectance (e.g. Sentinel-2 L2A scale=0.0001, offset=-0.1).
         return Some(0.35);
@@ -151,7 +151,7 @@ impl OverlayManager {
     pub(crate) fn begin_open_remote_cog(&self, request: RemoteCogRequest) -> Result<(), String> {
         self.remote_opener.begin_open(
             &self.runtime,
-            self.workspace_epoch,
+            self.runtime.workspace_epoch(),
             &self.workspace_cancel,
             request,
         )
@@ -166,7 +166,7 @@ impl OverlayManager {
     ) -> Result<(), String> {
         self.remote_opener.begin_open_band_math(
             &self.runtime,
-            self.workspace_epoch,
+            self.runtime.workspace_epoch(),
             &self.workspace_cancel,
             request,
         )
@@ -266,7 +266,7 @@ impl OverlayManager {
     /// opacity, optional CRS override, and optional saved analytical style.
     pub(crate) fn begin_open_file(&self, request: OpenOverlayRequest<'_>) -> Result<(), String> {
         if self.io_worker.send(OverlayIoCmd::Open {
-            epoch: self.workspace_epoch,
+            epoch: self.runtime.workspace_epoch(),
             cancel: self.workspace_cancel.child_token(),
             path: request.path.to_path_buf(),
             fly_to: request.fly_to,
@@ -368,11 +368,12 @@ impl OverlayManager {
     pub(crate) fn poll_io_events(&mut self) -> (Vec<OverlayIoEvent>, OverlayMutation) {
         let mut events = Vec::new();
         let mut mutation = OverlayMutation::default();
+        let workspace_epoch = self.runtime.workspace_epoch();
 
         while let Some(res) = self.io_worker.try_recv() {
             match res {
                 OverlayIoResult::Opened(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_opened_result(*payload, &mut events, &mut mutation);
@@ -386,43 +387,43 @@ impl OverlayManager {
         for remote in self.remote_opener.drain() {
             match remote {
                 RemoteOpenResult::Single(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_remote_single_result(payload, &mut events, &mut mutation);
                 }
                 RemoteOpenResult::BandMath(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_remote_band_math_result(*payload, &mut events, &mut mutation);
                 }
                 RemoteOpenResult::TimelineEpoch(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_timeline_epoch_result(payload, &mut events, &mut mutation);
                 }
                 RemoteOpenResult::DemMosaicGeocell(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_dem_mosaic_geocell_result(payload, &mut mutation);
                 }
                 RemoteOpenResult::CatalogDiscover(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_catalog_discover_result(payload, &mut mutation);
                 }
                 RemoteOpenResult::CatalogHydrate(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_catalog_hydrate_result(payload, &mut mutation);
                 }
                 RemoteOpenResult::CatalogSceneOpen(payload) => {
-                    if payload.epoch != self.workspace_epoch {
+                    if payload.epoch != workspace_epoch {
                         continue;
                     }
                     self.handle_catalog_scene_open_result(payload, &mut mutation);

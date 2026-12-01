@@ -47,6 +47,7 @@ impl BasemapTestHarness {
         let manager = TileStreamManager::new(TileStreamManagerDeps {
             config: storage.settings().basemap_config(),
             disk_cache: storage.disk_cache(),
+            tile_writer: None,
             net: Some(Arc::clone(&net)),
             net_init_error: None,
             offline_mode: false,
@@ -80,6 +81,7 @@ impl BasemapTestHarness {
         let manager = TileStreamManager::new(TileStreamManagerDeps {
             config: settings.basemap_config(),
             disk_cache: None,
+            tile_writer: None,
             net: Some(Arc::clone(&net)),
             net_init_error: None,
             offline_mode: false,
@@ -546,6 +548,7 @@ fn offline_startup_holds_pending_live_spec_and_attaches_net_without_evicting_war
     let mut manager = TileStreamManager::new(TileStreamManagerDeps {
         config: settings.basemap_config(),
         disk_cache: None,
+        tile_writer: None,
         net: None,
         net_init_error: None,
         offline_mode: true,
@@ -818,6 +821,7 @@ fn attach_net_while_streaming_paused_propagates_pause_and_reports_paused_status(
     let mut manager = TileStreamManager::new(TileStreamManagerDeps {
         config: settings.basemap_config(),
         disk_cache: None,
+        tile_writer: None,
         net: None,
         net_init_error: None,
         offline_mode: true,

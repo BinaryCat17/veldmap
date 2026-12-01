@@ -7,19 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use veldmap_core::geo::GeoPoint;
-use veldmap_core::io::IoError;
 use veldmap_core::sync::{CancelToken, Wakeup};
-use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, RASTER_TILE_SIZE};
+use veldmap_core::tile::{BandKey, PixelFormat, RASTER_TILE_SIZE};
 use veldmap_net::StacItemFlightCache;
 use veldmap_raster::{
-    BandSample, ChunkCachePolicy, DecodeContext, DecodeJob, DecodeJobKey, PixelRect, PrefetchPlan,
-    RegionChunk, RegionChunkValues,
+    BandSample, ChunkCachePolicy, DecodeContext, DecodeJob, DecodeJobKey, PixelRect,
+    RegionChunkValues,
 };
 
 use super::super::LayerId;
 use super::super::eval::{
-    EvalRemoteError, RemoteRetryFailure, frame_pixel_at, gather_3x3_window,
-    open_dem_mosaic_geocell_url, refresh_remote_cog_blocking, with_remote_retry,
+    EvalRuntimeCtx, RemoteRetryFailure, frame_pixel_at, gather_3x3_window,
+    open_dem_mosaic_geocell_url,
 };
 use super::super::mosaic::SceneProvenance;
 use super::super::runtime::OverlayRuntime;
@@ -94,11 +93,6 @@ impl Drop for InspectSlotGuard {
     }
 }
 
-struct InspectRefreshEnv {
-    workspace_epoch: u64,
-    flight_cache: StacItemFlightCache,
-}
-
 /// Probe one pixel of `input` on click:
 /// - Local rasters use `RasterSource::sample_band` (native-`f64` for
 ///   `U32`/`I32`/`F64` scientific bands).
@@ -109,8 +103,7 @@ struct InspectRefreshEnv {
 /// - Remote `U32`/`I32`/`F64` scientific COGs always read native `f64` from the
 ///   base IFD via `read_region_chunk` (`ChunkCachePolicy::ReadWrite`).
 fn probe_band_on_click(
-    rt: &OverlayRuntime,
-    env: &InspectRefreshEnv,
+    eval_ctx: &EvalRuntimeCtx,
     input: &mut ProbeBandInput,
     cancel: &CancelToken,
 ) -> ProbeStep<BandSample> {
@@ -120,28 +113,33 @@ fn probe_band_on_click(
     let Some((px, py)) = input.pixel else {
         return ProbeStep::Ok(BandSample::Nodata);
     };
-    let ctx = rt.decode_context_with_nodata(cancel, input.nodata_override);
-    if !input.source.is_remote() {
-        return match input.source.sample_band(input.spec, px, py, &ctx) {
+    let ctx = eval_ctx
+        .runtime()
+        .decode_context_with_nodata(cancel, input.managed.nodata_override);
+    if !input.managed.source.is_remote() {
+        return match input
+            .managed
+            .source
+            .sample_band(input.managed.spec, px, py, &ctx)
+        {
             Ok(sample) => ProbeStep::Ok(sample),
             Err(err) if err.is_cancelled() => ProbeStep::Cancelled,
             Err(_) => ProbeStep::Ok(BandSample::Unavailable),
         };
     }
 
-    match input.spec.format {
+    match input.managed.spec.format {
         PixelFormat::R32Float | PixelFormat::R8Uint | PixelFormat::R16Uint => {
-            probe_remote_region_single_pixel(rt, env, input, px, py, &ctx)
+            probe_remote_region_single_pixel(eval_ctx, input, px, py, &ctx)
         }
         PixelFormat::Rgba8UnormSrgb => {
-            probe_remote_display_single_pixel(rt, env, input, px, py, &ctx)
+            probe_remote_display_single_pixel(eval_ctx, input, px, py, &ctx)
         }
     }
 }
 
 fn probe_remote_region_single_pixel(
-    rt: &OverlayRuntime,
-    env: &InspectRefreshEnv,
+    eval_ctx: &EvalRuntimeCtx,
     input: &mut ProbeBandInput,
     px: u32,
     py: u32,
@@ -151,7 +149,11 @@ fn probe_remote_region_single_pixel(
     // `SharedChunkCache` (avoids unnecessary HTTP GETs after RangeBlockPool
     // eviction or presigned URL expiry while keeping U32/I32/F64 native f64).
     if is_lossless_in_chunk_cache(input) {
-        match input.source.sample_band(input.spec, px, py, ctx) {
+        match input
+            .managed
+            .source
+            .sample_band(input.managed.spec, px, py, ctx)
+        {
             Ok(BandSample::Unavailable) => {}
             Ok(other) => return ProbeStep::Ok(other),
             Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
@@ -159,76 +161,45 @@ fn probe_remote_region_single_pixel(
         }
     }
 
-    let mut refreshed_once = false;
-    let res = with_remote_retry(
-        input,
-        ctx.cancel,
-        |i| i.refresh_remote.is_some(),
-        &mut refreshed_once,
-        |i| -> Result<Option<RegionChunk>, EvalRemoteError> {
-            let plans = i
-                .source
-                .plan_region_chunks(i.spec, PixelRect::new(px, py, 1, 1))?;
-            let Some(plan) = plans.first() else {
-                return Ok(None);
-            };
-            let pin = if let (Some(prefetcher), Some(net)) = (i.prefetcher.as_ref(), rt.net()) {
-                let safe_cap = prefetcher.safe_batch_cap_bytes();
-                prefetcher.prefetch_blocking(
-                    &net,
-                    plan.prefetch.clone(),
-                    0,
-                    Some(safe_cap),
-                    ctx.cancel,
-                )?
-            } else {
-                None
-            };
-            let read_res = i.source.read_region_chunk(
-                i.spec,
-                plan.chunk_index,
-                ChunkCachePolicy::ReadWrite,
-                ctx,
-            );
-            drop(pin);
-            Ok(Some(read_res?))
-        },
-        |i| try_refresh_inspect_band(rt, env, i, ctx.cancel),
-    );
-
-    match res {
-        Ok(Some(chunk)) => match &chunk.values {
-            RegionChunkValues::ScalarF64(_) => {
-                let Some(physical) = chunk.sample_f64(px, py) else {
-                    return ProbeStep::Ok(BandSample::Nodata);
-                };
-                let (scale, offset) = input.scale_offset;
-                let raw = if scale.abs() > 1e-18 {
-                    (physical - offset) / scale
-                } else {
-                    physical
-                };
-                ProbeStep::Ok(BandSample::Scalar { raw, physical })
-            }
-            RegionChunkValues::CategoricalU16 { nodata, .. } => {
-                if let Some(cls) = chunk.sample_u16_raw(px, py)
-                    && *nodata != Some(u32::from(cls))
-                {
-                    ProbeStep::Ok(BandSample::Categorical(u32::from(cls)))
-                } else {
-                    ProbeStep::Ok(BandSample::Nodata)
+    match input.managed.read_region_chunks_with_retry(
+        eval_ctx,
+        PixelRect::new(px, py, 1, 1),
+        ChunkCachePolicy::ReadWrite,
+        ctx,
+    ) {
+        Ok(chunks) => match chunks.first() {
+            Some(chunk) => match &chunk.values {
+                RegionChunkValues::ScalarF64(_) => {
+                    let Some(physical) = chunk.sample_f64(px, py) else {
+                        return ProbeStep::Ok(BandSample::Nodata);
+                    };
+                    let (scale, offset) = input.scale_offset;
+                    let raw = if scale.abs() > 1e-18 {
+                        (physical - offset) / scale
+                    } else {
+                        physical
+                    };
+                    ProbeStep::Ok(BandSample::Scalar { raw, physical })
                 }
-            }
+                RegionChunkValues::CategoricalU16 { nodata, .. } => {
+                    if let Some(cls) = chunk.sample_u16_raw(px, py)
+                        && *nodata != Some(u32::from(cls))
+                    {
+                        ProbeStep::Ok(BandSample::Categorical(u32::from(cls)))
+                    } else {
+                        ProbeStep::Ok(BandSample::Nodata)
+                    }
+                }
+            },
+            None => ProbeStep::Ok(BandSample::Nodata),
         },
-        Ok(None) => ProbeStep::Ok(BandSample::Nodata),
         Err(RemoteRetryFailure::Cancelled) => ProbeStep::Cancelled,
         Err(RemoteRetryFailure::Failed(_)) => ProbeStep::Ok(BandSample::Unavailable),
     }
 }
 
 struct ClickInspectSampler<'a> {
-    rt: &'a OverlayRuntime,
-    env: &'a InspectRefreshEnv,
+    eval_ctx: &'a EvalRuntimeCtx,
     cancel: &'a CancelToken,
     resolved_pixel: Option<(u32, u32)>,
     resolved_pixel_size_m: Option<(f64, f64)>,
@@ -236,7 +207,7 @@ struct ClickInspectSampler<'a> {
 
 impl ClickInspectSampler<'_> {
     /// Probe a `3×3` elevation neighborhood on click for a remote COG using a
-    /// single batched `plan_region_chunks` + `prefetch_ranges_with_retry` pass
+    /// single batched `ManagedBandSource::read_region_chunks_with_retry` pass
     /// (fast-pathing warm lossless `SharedChunkCache` hits with zero HTTP I/O).
     fn probe_remote_terrain_3x3(
         &self,
@@ -251,7 +222,7 @@ impl ClickInspectSampler<'_> {
         }
         if is_lossless_in_chunk_cache(input) {
             match sample_terrain_3x3_via_sample_band(
-                self.rt,
+                self.eval_ctx.runtime(),
                 input,
                 px,
                 py,
@@ -278,74 +249,29 @@ impl ClickInspectSampler<'_> {
 
         let rect = PixelRect::neighborhood_3x3(px, py, width, height);
         let ctx = self
-            .rt
-            .decode_context_with_nodata(self.cancel, input.nodata_override);
+            .eval_ctx
+            .runtime()
+            .decode_context_with_nodata(self.cancel, input.managed.nodata_override);
 
-        enum TerrainChunksOutcome {
-            Nodata,
-            Unavailable,
-            Chunks(Vec<RegionChunk>),
-        }
-
-        let mut refreshed_once = false;
-        let res = with_remote_retry(
-            input,
-            self.cancel,
-            |i| i.refresh_remote.is_some(),
-            &mut refreshed_once,
-            |i| -> Result<TerrainChunksOutcome, EvalRemoteError> {
-                let plans = i.source.plan_region_chunks(i.spec, rect)?;
-                if plans.is_empty() {
-                    return Ok(TerrainChunksOutcome::Nodata);
-                }
-                let mut combined_plan = PrefetchPlan::None;
-                for p in &plans {
-                    combined_plan.extend(p.prefetch.clone());
-                }
-                let pin =
-                    if let (Some(prefetcher), Some(net)) = (i.prefetcher.as_ref(), self.rt.net()) {
-                        let safe_cap = prefetcher.safe_batch_cap_bytes();
-                        prefetcher.prefetch_blocking(
-                            &net,
-                            combined_plan,
-                            0,
-                            Some(safe_cap),
-                            self.cancel,
-                        )?
-                    } else {
-                        None
-                    };
-                let mut chunks = Vec::with_capacity(plans.len());
-                for plan in &plans {
-                    if self.cancel.is_cancelled() {
-                        drop(pin);
-                        return Err(EvalRemoteError::Io(IoError::Cancelled));
-                    }
-                    let chunk = i.source.read_region_chunk(
-                        i.spec,
-                        plan.chunk_index,
-                        ChunkCachePolicy::ReadWrite,
-                        &ctx,
-                    )?;
-                    if !matches!(chunk.values, RegionChunkValues::ScalarF64(_)) {
-                        drop(pin);
-                        return Ok(TerrainChunksOutcome::Unavailable);
-                    }
-                    chunks.push(chunk);
-                }
-                drop(pin);
-                Ok(TerrainChunksOutcome::Chunks(chunks))
-            },
-            |i| try_refresh_inspect_band(self.rt, self.env, i, self.cancel),
-        );
-
-        let chunks = match res {
-            Ok(TerrainChunksOutcome::Chunks(chunks)) => chunks,
-            Ok(TerrainChunksOutcome::Nodata) => return ProbeStep::Ok(TerrainWindowOutcome::Nodata),
-            Ok(TerrainChunksOutcome::Unavailable) | Err(RemoteRetryFailure::Failed(_)) => {
+        let chunks = match input.managed.read_region_chunks_with_retry(
+            self.eval_ctx,
+            rect,
+            ChunkCachePolicy::ReadWrite,
+            &ctx,
+        ) {
+            Ok(chunks) if chunks.is_empty() => return ProbeStep::Ok(TerrainWindowOutcome::Nodata),
+            Ok(chunks)
+                if !chunks
+                    .iter()
+                    .all(|c| matches!(c.values, RegionChunkValues::ScalarF64(_))) =>
+            {
                 return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
             }
+            Ok(chunks) => chunks,
             Err(RemoteRetryFailure::Cancelled) => return ProbeStep::Cancelled,
+            Err(RemoteRetryFailure::Failed(_)) => {
+                return ProbeStep::Ok(TerrainWindowOutcome::Unavailable);
+            }
         };
         let window = gather_3x3_window(px, py, width, height, |nx, ny| {
             chunks.iter().find_map(|c| c.sample_f64(nx, ny))
@@ -363,7 +289,7 @@ impl ClickInspectSampler<'_> {
 
 impl ProbeSampler for ClickInspectSampler<'_> {
     fn sample_band(&mut self, input: &mut ProbeBandInput) -> ProbeStep<BandSample> {
-        probe_band_on_click(self.rt, self.env, input, self.cancel)
+        probe_band_on_click(self.eval_ctx, input, self.cancel)
     }
 
     fn sample_terrain_3x3(
@@ -374,8 +300,16 @@ impl ProbeSampler for ClickInspectSampler<'_> {
         width: u32,
         height: u32,
     ) -> ProbeStep<TerrainWindowOutcome> {
-        if !input.source.is_remote() {
-            sample_local_terrain_3x3(self.rt, input, px, py, width, height, self.cancel)
+        if !input.managed.source.is_remote() {
+            sample_local_terrain_3x3(
+                self.eval_ctx.runtime(),
+                input,
+                px,
+                py,
+                width,
+                height,
+                self.cancel,
+            )
         } else {
             self.probe_remote_terrain_3x3(input, px, py, width, height)
         }
@@ -388,37 +322,37 @@ impl ProbeSampler for ClickInspectSampler<'_> {
         lon_deg: f64,
         vertical_label: Option<String>,
     ) -> ProbeStep<CursorReadoutValue> {
-        let band_spec = match open_dem_mosaic_geocell_url(self.rt, url, self.cancel) {
+        let band_spec = match open_dem_mosaic_geocell_url(self.eval_ctx.runtime(), url, self.cancel)
+        {
             Ok(Some(spec)) => spec,
             Ok(None) => return ProbeStep::Ok(CursorReadoutValue::Nodata),
             Err(_) if self.cancel.is_cancelled() => return ProbeStep::Cancelled,
             Err(_) => return ProbeStep::Ok(CursorReadoutValue::Unavailable),
         };
-        let desc = band_spec.source.description();
-        let Some((px, py)) =
-            frame_pixel_at(&band_spec.frame, desc.width, desc.height, lat_deg, lon_deg)
+        let (width, height) = (band_spec.width(), band_spec.height());
+        let Some((px, py)) = frame_pixel_at(&band_spec.frame, width, height, lat_deg, lon_deg)
         else {
             return ProbeStep::Ok(CursorReadoutValue::Nodata);
         };
         self.resolved_pixel = Some((px, py));
-        self.resolved_pixel_size_m = band_spec.frame.pixel_size_m(desc.width, desc.height);
+        self.resolved_pixel_size_m = band_spec.frame.pixel_size_m(width, height);
+        let desc = band_spec.managed.source.description();
         let scale_offset = desc
             .band_info(BandKey::Index(0))
             .map_or((1.0, 0.0), |b| (b.scale, b.offset));
+        let resolved_vertical_label = desc
+            .vertical_label_for_band(BandKey::Index(0))
+            .or(vertical_label);
         let mut input = ProbeBandInput {
             label: "DEM".to_owned(),
-            source: Arc::clone(&band_spec.source),
-            spec: band_spec.spec,
-            nodata_override: NodataOverride::Source,
-            prefetcher: band_spec.prefetcher,
-            refresh_remote: None,
+            managed: band_spec.managed,
             pixel: Some((px, py)),
             scale_offset,
             value_scale: 1.0,
             qa_maskable_nodata: None,
         };
         let (window, has_unavailable) =
-            match self.probe_remote_terrain_3x3(&mut input, px, py, desc.width, desc.height) {
+            match self.probe_remote_terrain_3x3(&mut input, px, py, width, height) {
                 ProbeStep::Cancelled => return ProbeStep::Cancelled,
                 ProbeStep::Ok(TerrainWindowOutcome::Nodata) => {
                     return ProbeStep::Ok(CursorReadoutValue::Nodata);
@@ -431,13 +365,10 @@ impl ProbeSampler for ClickInspectSampler<'_> {
                     has_unavailable,
                 }) => (window, has_unavailable),
             };
-        let resolved_vertical_label = desc
-            .vertical_label_for_band(BandKey::Index(0))
-            .or(vertical_label);
         ProbeStep::Ok(terrain_readout_from_window(
             &band_spec.frame,
-            desc.width,
-            desc.height,
+            width,
+            height,
             px,
             py,
             window,
@@ -449,15 +380,18 @@ impl ProbeSampler for ClickInspectSampler<'_> {
 }
 
 fn probe_remote_display_single_pixel(
-    rt: &OverlayRuntime,
-    env: &InspectRefreshEnv,
+    eval_ctx: &EvalRuntimeCtx,
     input: &mut ProbeBandInput,
     px: u32,
     py: u32,
     ctx: &DecodeContext<'_>,
 ) -> ProbeStep<BandSample> {
     // Fast path: already warm in `SharedChunkCache`.
-    match input.source.sample_band(input.spec, px, py, ctx) {
+    match input
+        .managed
+        .source
+        .sample_band(input.managed.spec, px, py, ctx)
+    {
         Ok(BandSample::Unavailable) => {}
         Ok(other) => return ProbeStep::Ok(other),
         Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,
@@ -469,35 +403,10 @@ fn probe_remote_display_single_pixel(
     let lx = (px % RASTER_TILE_SIZE) as usize;
     let ly = (py % RASTER_TILE_SIZE) as usize;
 
-    let mut refreshed_once = false;
-    let res = with_remote_retry(
-        input,
-        ctx.cancel,
-        |i| i.refresh_remote.is_some(),
-        &mut refreshed_once,
-        |i| -> Result<_, EvalRemoteError> {
-            let mut plan = i
-                .source
-                .plan_pointwise_prefetch(i.spec, 0, &[(tx, ty)], &rt.budget)?;
-            if i.source.needs_display_stretch(i.nodata_override)
-                && let Ok(stretch_plan) = i.source.plan_stretch_prefetch(i.nodata_override)
-            {
-                plan.extend(stretch_plan);
-            }
-            let pin = if let (Some(prefetcher), Some(net)) = (i.prefetcher.as_ref(), rt.net()) {
-                let safe_cap = prefetcher.safe_batch_cap_bytes();
-                prefetcher.prefetch_blocking(&net, plan, 0, Some(safe_cap), ctx.cancel)?
-            } else {
-                None
-            };
-            let tile_res = i.source.decode_pointwise_tile(i.spec, 0, tx, ty, ctx);
-            drop(pin);
-            Ok(tile_res?)
-        },
-        |i| try_refresh_inspect_band(rt, env, i, ctx.cancel),
-    );
-
-    match res {
+    match input
+        .managed
+        .decode_pointwise_tile_with_retry(eval_ctx, 0, tx, ty, ctx)
+    {
         Ok(tile) => {
             if lx >= tile.valid_w() as usize || ly >= tile.valid_h() as usize {
                 return ProbeStep::Ok(BandSample::Unavailable);
@@ -516,23 +425,6 @@ fn probe_remote_display_single_pixel(
         Err(RemoteRetryFailure::Cancelled) => ProbeStep::Cancelled,
         Err(RemoteRetryFailure::Failed(_)) => ProbeStep::Ok(BandSample::Unavailable),
     }
-}
-
-fn try_refresh_inspect_band(
-    rt: &OverlayRuntime,
-    env: &InspectRefreshEnv,
-    input: &mut ProbeBandInput,
-    cancel: &CancelToken,
-) -> Result<(), String> {
-    let remote = input
-        .refresh_remote
-        .as_ref()
-        .ok_or_else(|| "remote asset has no STAC refresh metadata".to_owned())?;
-    let (prefetcher, source, _frame) =
-        refresh_remote_cog_blocking(rt, env.workspace_epoch, &env.flight_cache, remote, cancel)?;
-    input.source = source;
-    input.prefetcher = Some(prefetcher);
-    Ok(())
 }
 
 /// Coordinates on-click multi-layer raster stack probes across local and remote
@@ -619,20 +511,16 @@ impl ClickInspector {
                 source_pixel_size_m: None,
                 provenance: None,
             };
-            let rt = Arc::clone(runtime);
+            let eval_ctx =
+                EvalRuntimeCtx::new(workspace_epoch, flight_cache.clone(), Arc::clone(runtime));
             let job_cancel = cancel.clone();
-            let env = InspectRefreshEnv {
-                workspace_epoch,
-                flight_cache: flight_cache.clone(),
-            };
             let job = DecodeJob {
                 key: DecodeJobKey::ClickInspect(nonce),
                 queued_bytes: 8 * 1024,
                 cancel: cancel.clone(),
                 work: Box::new(move || {
                     let mut sampler = ClickInspectSampler {
-                        rt: &rt,
-                        env: &env,
+                        eval_ctx: &eval_ctx,
                         cancel: &job_cancel,
                         resolved_pixel: None,
                         resolved_pixel_size_m: None,

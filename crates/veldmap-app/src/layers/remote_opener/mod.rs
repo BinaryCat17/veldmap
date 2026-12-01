@@ -183,22 +183,18 @@ pub(super) struct RemoteOpenTracker {
 }
 
 impl RemoteOpenTracker {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(item_flight_cache: StacItemFlightCache) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             next_open_id: AtomicU64::new(1),
             tx,
             rx,
-            item_flight_cache: StacItemFlightCache::new(),
+            item_flight_cache,
         }
     }
 
     fn alloc_open_id(&self) -> u64 {
         self.next_open_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    pub(super) fn item_flight_cache(&self) -> StacItemFlightCache {
-        self.item_flight_cache.clone()
     }
 
     /// Validate a single [`RemoteCogSourceSpec`] and spawn its non-blocking

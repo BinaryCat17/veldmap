@@ -740,7 +740,7 @@ pub(super) struct BandMathBand {
 
 impl BandMathBand {
     pub(super) fn from_asset(asset: RasterAsset, normalize_vertical_metres: bool) -> Self {
-        let desc = asset.source().description();
+        let desc = asset.description();
         let band = asset.meta().spec.band;
         let vertical_unit_label = desc.vertical_unit_for_band(band).map(str::to_owned);
         let value_scale = if normalize_vertical_metres {

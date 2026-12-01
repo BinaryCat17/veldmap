@@ -156,7 +156,7 @@ impl LocalLensState {
                 recipe.id
             ));
         }
-        let desc = parent_asset.source().description();
+        let desc = parent_asset.description();
         let role_map = resolve_local_band_roles(desc, &spec.role_overrides);
         let nodata = parent_asset.nodata_override();
 

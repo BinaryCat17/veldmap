@@ -134,8 +134,7 @@ fn prepare_projected_zonal_grid(
 
     let union_rect = PixelRect::from_bounds(union_x0, union_y0, union_x1, union_y1);
     let all_plans = ref_band
-        .source
-        .plan_region_chunks(ref_band.spec, union_rect)
+        .plan_region_chunks(union_rect)
         .map_err(|e| EpochScanError::from_io_err(e.to_string(), cancel))?;
     let plans: Vec<RegionChunkPlan> = all_plans
         .into_iter()
@@ -211,7 +210,6 @@ pub(super) fn scan_zonal_slope_into(
     };
 
     let z_to_metres = ref_band.vertical_to_metres;
-    let mut ref_refreshed = false;
     let mut halo_cache = BandWindowReader::new();
     for (done_chunks, plan) in plans.iter().enumerate() {
         if ctx.cancel.is_cancelled() {
@@ -257,7 +255,6 @@ pub(super) fn scan_zonal_slope_into(
                 keep_y0,
                 SLOPE_CACHE_MAX_BYTES,
                 ChunkCachePolicy::ReadOnly,
-                &mut ref_refreshed,
                 ctx,
             )
             .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;

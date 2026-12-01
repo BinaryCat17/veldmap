@@ -248,7 +248,7 @@ impl OverlayLayer {
                 "local multispectral band roles apply only to single-raster layers".to_owned(),
             );
         };
-        let desc = asset.source().description();
+        let desc = asset.description();
         let mut candidate = role_overrides.clone();
         candidate.push(override_entry);
         let sanitized = super::super::local_lens::sanitize_role_overrides(desc, &candidate);

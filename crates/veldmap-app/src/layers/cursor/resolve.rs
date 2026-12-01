@@ -245,7 +245,7 @@ fn resolve_single_asset_target<'a>(
     provenance: Option<SceneProvenance>,
 ) -> ResolvedProbeTarget<'a> {
     let spec = asset.meta().spec;
-    let band_info = asset.source().description().band_info(spec.band);
+    let band_info = asset.description().band_info(spec.band);
     let has_affine = band_info.is_some_and(has_affine_scaling);
     let log10_db =
         spec.format == PixelFormat::R32Float && style.scientific().preset().is_log10_db();

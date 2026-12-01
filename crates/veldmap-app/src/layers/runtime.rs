@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::sync::{CancelToken, PauseGate, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey, TileKey};
-use veldmap_net::{CatalogProvider, NetContext};
+use veldmap_net::{CatalogProvider, NetContext, StacItemFlightCache};
 use veldmap_raster::{
     AdmittedPass, AdmittedTile, DecodeContext, DecodeJob, DecodePoolHandle, PyramidMeta,
     SharedChunkCache, SubmitError, TileFailureOutcome, TileScheduler,
@@ -17,8 +17,7 @@ use veldmap_raster::{
 use veldmap_storage::{LocalFingerprintCache, TileDiskCache};
 
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadSender};
-
-use super::disk_cache::TileWriteHandle;
+use crate::tile_writer::TileWriteHandle;
 
 /// Backoff window applied when a decode lane queue is saturated (`SubmitError::Full`)
 /// so the UI retries cleanly without spinning at 100% CPU.
@@ -72,6 +71,9 @@ pub(super) struct OverlayRuntime {
     pub(super) fingerprint_cache: Arc<LocalFingerprintCache>,
     scheduler: Mutex<TileScheduler>,
     flight_rev: AtomicU64,
+    workspace_epoch: AtomicU64,
+    item_flight_cache: StacItemFlightCache,
+    next_refresh_open_id: AtomicU64,
     source_write_tokens: Mutex<HashMap<SourceId, (u64, CancelToken)>>,
     next_write_gen: AtomicU64,
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
@@ -113,6 +115,9 @@ impl OverlayRuntime {
             fingerprint_cache: Arc::new(LocalFingerprintCache::new()),
             scheduler: Mutex::new(TileScheduler::default()),
             flight_rev: AtomicU64::new(1),
+            workspace_epoch: AtomicU64::new(1),
+            item_flight_cache: StacItemFlightCache::new(),
+            next_refresh_open_id: AtomicU64::new(1 << 63),
             source_write_tokens: Mutex::new(HashMap::new()),
             next_write_gen: AtomicU64::new(1),
             disk_cache,
@@ -131,6 +136,34 @@ impl OverlayRuntime {
             remote_prefetch_in_flight: AtomicUsize::new(0),
             remote_prefetch_saturated: AtomicBool::new(false),
         }
+    }
+
+    /// Current monotonic workspace epoch used to fence STAC item refreshes
+    /// and in-flight opens across workspace clears.
+    pub(super) fn workspace_epoch(&self) -> u64 {
+        self.workspace_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advance the monotonic workspace epoch (called on `OverlayManager::clear_all`)
+    /// and return the new epoch value.
+    pub(super) fn bump_workspace_epoch(&self) -> u64 {
+        self.workspace_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Shared workspace [`StacItemFlightCache`] coalescing `401`/`403` STAC
+    /// item refreshes across opens, live streaming jobs, Click-to-Inspect,
+    /// analytics, and GeoTIFF export.
+    pub(super) fn item_flight_cache(&self) -> &StacItemFlightCache {
+        &self.item_flight_cache
+    }
+
+    /// Allocate a unique `DecodeJobKey::Open` identifier in the high-bit
+    /// refresh namespace so live `401`/`403` COG reopens on `remote_pool`
+    /// never collide with `RemoteOpenTracker` open IDs.
+    pub(super) fn alloc_refresh_open_id(&self) -> u64 {
+        self.next_refresh_open_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Clone the currently attached [`NetContext`], if initialized.
@@ -221,7 +254,10 @@ impl OverlayRuntime {
         if let Some((write_gen, tok)) = map.get(&source_id) {
             return (*write_gen, tok.clone());
         }
-        let write_gen = self.next_write_gen.fetch_add(1, Ordering::Relaxed);
+        let write_gen = self.tile_writer.as_ref().map_or_else(
+            || self.next_write_gen.fetch_add(1, Ordering::Relaxed),
+            TileWriteHandle::alloc_write_gen,
+        );
         let tok = self.shutdown.child_token();
         map.insert(source_id, (write_gen, tok.clone()));
         (write_gen, tok)

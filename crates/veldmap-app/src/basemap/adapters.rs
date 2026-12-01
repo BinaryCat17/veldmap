@@ -15,15 +15,30 @@ use veldmap_raster::{
 use veldmap_storage::{DiskTileEntry, DiskTileKey, StorageError, TileBlobEncoding, TileDiskCache};
 
 use crate::gpu_tiles::UploadSender;
+use crate::tile_writer::TileWriteHandle;
 
 use super::polar_rim::PolarRimTracker;
 
-/// Adapter bridging `veldmap-storage`'s [`TileDiskCache`] into `veldmap-net`'s
-/// storage-agnostic [`TileBlobStore`] trait using ABA-safe [`DiskTileEntry`]
-/// leases and cancellation-checked writes.
-pub(super) struct SqliteBlobStore(pub(super) Arc<TileDiskCache>);
+/// Adapter bridging `veldmap-storage`'s [`TileDiskCache`] (and optional shared
+/// batched [`TileWriteHandle`]) into `veldmap-net`'s storage-agnostic
+/// [`TileBlobStore`] trait using ABA-safe [`DiskTileEntry`] leases and
+/// cancellation-checked writes.
+pub(super) struct SqliteBlobStore {
+    cache: Arc<TileDiskCache>,
+    writer: Option<TileWriteHandle>,
+    write_gen: u64,
+}
 
 impl SqliteBlobStore {
+    pub(super) fn new(cache: Arc<TileDiskCache>, writer: Option<TileWriteHandle>) -> Self {
+        let write_gen = writer.as_ref().map_or(0, TileWriteHandle::alloc_write_gen);
+        Self {
+            cache,
+            writer,
+            write_gen,
+        }
+    }
+
     fn disk_key(source_key: &str, id: QuadTileId) -> DiskTileKey {
         DiskTileKey::new(
             source_key,
@@ -47,7 +62,7 @@ impl TileBlobStore for SqliteBlobStore {
     ) -> Result<Option<(Vec<u8>, BlobLease)>, BlobStoreError> {
         let key = Self::disk_key(source_key, id);
         let Some((entry, _, payload)) = self
-            .0
+            .cache
             .get_encoded_entry(&key, Some(TileBlobEncoding::EncodedImage))
             .map_err(Self::map_err)?
         else {
@@ -58,7 +73,7 @@ impl TileBlobStore for SqliteBlobStore {
 
     fn touch(&self, lease: BlobLease) {
         if let Some(entry) = lease.downcast::<DiskTileEntry>() {
-            self.0.touch_entry(entry);
+            self.cache.touch_entry(entry);
         }
     }
 
@@ -70,16 +85,29 @@ impl TileBlobStore for SqliteBlobStore {
         cancel: &CancelToken,
     ) -> Result<(), BlobStoreError> {
         let key = Self::disk_key(source_key, id);
-        self.0
-            .put_encoded_if_uncancelled(&key, TileBlobEncoding::EncodedImage, payload, cancel)
-            .map_err(Self::map_err)
+        if let Some(writer) = &self.writer {
+            if self.cache.max_bytes() > 0 && !cancel.is_cancelled() {
+                writer.enqueue_pre_encoded(
+                    key,
+                    TileBlobEncoding::EncodedImage,
+                    payload.to_vec(),
+                    self.write_gen,
+                    cancel.clone(),
+                );
+            }
+            Ok(())
+        } else {
+            self.cache
+                .put_encoded_if_uncancelled(&key, TileBlobEncoding::EncodedImage, payload, cancel)
+                .map_err(Self::map_err)
+        }
     }
 
     fn delete(&self, lease: BlobLease) -> Result<(), BlobStoreError> {
         let Some(entry) = lease.downcast::<DiskTileEntry>() else {
             return Ok(());
         };
-        self.0
+        self.cache
             .delete_entry(entry)
             .map(|_| ())
             .map_err(Self::map_err)
@@ -152,5 +180,82 @@ impl TileDecodeExecutor for RasterDecodeExecutor {
                 }
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use veldmap_core::sync::CancelToken;
+    use veldmap_core::test_support::TestTempDir;
+    use veldmap_core::tile::{PlanetaryScheme, QuadTileId};
+    use veldmap_net::TileBlobStore;
+    use veldmap_storage::TileDiskCache;
+
+    use crate::tile_writer::TileWriteWorker;
+
+    use super::SqliteBlobStore;
+
+    #[test]
+    fn sqlite_blob_store_with_tile_writer_flushes_pre_encoded_tiles_in_fifo_order() {
+        let dir = TestTempDir::new("sqlite-blob-store-writer");
+        let cache = Arc::new(
+            TileDiskCache::open(dir.path().join("tiles.sqlite"), 16 * 1024 * 1024)
+                .expect("open disk cache"),
+        );
+        let shutdown = CancelToken::new();
+        let (mut worker, handle) = TileWriteWorker::spawn(Arc::clone(&cache), shutdown.clone());
+        let store = SqliteBlobStore::new(Arc::clone(&cache), Some(handle));
+
+        let tile_a = QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 4,
+            x: 7,
+            y: 5,
+        };
+        let tile_b = QuadTileId {
+            scheme: PlanetaryScheme::WebMercator,
+            level: 4,
+            x: 8,
+            y: 5,
+        };
+        let blob_a_v1 = b"\x89PNG-v1-stale";
+        let blob_a_v2 = b"\x89PNG-v2-latest";
+        let blob_b = b"\xFF\xD8\xFF\xE0jpeg-tile-b";
+
+        store
+            .put("osm-test", tile_a, blob_a_v1, &shutdown)
+            .expect("enqueue tile_a v1");
+        store
+            .put("osm-test", tile_a, blob_a_v2, &shutdown)
+            .expect("enqueue tile_a v2");
+        store
+            .put("osm-test", tile_b, blob_b, &shutdown)
+            .expect("enqueue tile_b");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (got_a, got_b) = loop {
+            let a = store.get("osm-test", tile_a).expect("get tile_a");
+            let b = store.get("osm-test", tile_b).expect("get tile_b");
+            if let (Some((a_bytes, _)), Some((b_bytes, _))) = (a, b) {
+                break (a_bytes, b_bytes);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for SqliteBlobStore TileWriteWorker flush"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(
+            got_a, blob_a_v2,
+            "stable sort must preserve FIFO overwrite order for duplicate keys"
+        );
+        assert_eq!(got_b, blob_b);
+
+        shutdown.cancel();
+        worker.join();
     }
 }

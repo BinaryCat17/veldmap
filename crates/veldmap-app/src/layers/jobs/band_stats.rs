@@ -11,10 +11,11 @@ use veldmap_net::NetContext;
 use veldmap_raster::{BandStats, DecodeJob, DecodeJobKey, RasterError, RasterSource};
 
 use super::super::LayerId;
-use super::super::prefetch::{RemotePin, RemotePrefetcher};
+use super::super::live_remote::LiveRemoteHandle;
+use super::super::prefetch::RemotePin;
 use super::super::runtime::OverlayRuntime;
 use super::super::stack::{LayerStack, OverlayLayer};
-use super::prefetch_remote_plan;
+use super::{LivePrefetchError, prefetch_live_remote_with_retry};
 
 enum BandStatsOutcome {
     Ready(Arc<BandStats>),
@@ -155,11 +156,7 @@ struct StatsJobParams {
     guard: StatsCompletionGuard,
 }
 
-fn spawn_remote_band_stats(
-    params: StatsJobParams,
-    prefetcher: RemotePrefetcher,
-    net: Arc<NetContext>,
-) {
+fn spawn_remote_band_stats(params: StatsJobParams, live: LiveRemoteHandle, net: Arc<NetContext>) {
     let StatsJobParams {
         id,
         job_id,
@@ -167,7 +164,7 @@ fn spawn_remote_band_stats(
         band,
         decode_rev,
         nodata_override,
-        source,
+        source: _initial_source,
         cancel,
         rt,
         disarmed,
@@ -179,17 +176,21 @@ fn spawn_remote_band_stats(
             guard.finish(BandStatsOutcome::Cancelled);
             return;
         }
-        let plan = match source.plan_band_stats_prefetch(band, nodata_override) {
-            Ok(plan) => plan,
-            Err(RasterError::Cancelled) => {
+        let (source, pin) = match prefetch_live_remote_with_retry(&live, &net, &rt, &cancel, |s| {
+            s.plan_band_stats_prefetch(band, nodata_override)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(LivePrefetchError::Cancelled | LivePrefetchError::Offline) => {
                 guard.finish(BandStatsOutcome::Cancelled);
                 return;
             }
-            Err(RasterError::Io(ref io_err)) if io_err.is_offline() => {
-                guard.finish(BandStatsOutcome::Cancelled);
+            Err(LivePrefetchError::Busy) => {
+                guard.finish(BandStatsOutcome::DeferredFull);
                 return;
             }
-            Err(err) => {
+            Err(LivePrefetchError::Plan(err)) => {
                 tracing::warn!(
                     source = ?source_id,
                     ?band,
@@ -199,19 +200,22 @@ fn spawn_remote_band_stats(
                 guard.finish(BandStatsOutcome::Empty);
                 return;
             }
-        };
-        let pin = match prefetch_remote_plan(&prefetcher, plan, &cancel).await {
-            Ok(pin) => pin,
-            Err(err) if err.is_cancelled() || err.is_offline() => {
-                guard.finish(BandStatsOutcome::Cancelled);
-                return;
-            }
-            Err(err) => {
+            Err(LivePrefetchError::Io(err)) => {
                 tracing::warn!(
                     source = ?source_id,
                     ?band,
                     error = %err,
                     "Remote raster band-stats prefetch failed"
+                );
+                guard.finish(BandStatsOutcome::Empty);
+                return;
+            }
+            Err(LivePrefetchError::Refresh(msg)) => {
+                tracing::warn!(
+                    source = ?source_id,
+                    ?band,
+                    error = %msg,
+                    "Remote raster band-stats STAC 401/403 refresh failed"
                 );
                 guard.finish(BandStatsOutcome::Empty);
                 return;
@@ -313,14 +317,14 @@ impl BandStatsTracker {
             return false;
         };
         let id = layer.id();
-        let source = Arc::clone(asset.source());
+        let source = asset.source();
         if source.is_remote() && runtime.is_auto_streaming_halted() {
             return false;
         }
         let source_id = asset.source_id();
         let decode_rev = asset.meta().spec.decode_rev;
         let nodata_override = asset.nodata_override();
-        let remote_prefetcher = asset.remote_prefetcher().cloned();
+        let live_remote = asset.live_remote();
 
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.saturating_add(1);
@@ -363,9 +367,9 @@ impl BandStatsTracker {
         };
 
         if source.is_remote()
-            && let (Some(prefetcher), Some(net)) = (remote_prefetcher, runtime.net())
+            && let (Some(live), Some(net)) = (live_remote, runtime.net())
         {
-            spawn_remote_band_stats(params, prefetcher, net);
+            spawn_remote_band_stats(params, live, net);
             true
         } else if !submit_direct_band_stats(params) {
             layer.cancel_stats_job();

@@ -597,7 +597,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
     let scl_layer = OverlayLayer::from_scl_source_for_test(
         LayerId(999),
         scl_path.clone(),
-        Arc::clone(scl_src.source()),
+        scl_src.source(),
         (**scl_src.geo().frame()).clone(),
     );
     assert_eq!(
@@ -2268,4 +2268,361 @@ fn overlay_manager_timeline_date_bounds_includes_catalog_mosaic_discovered_ticks
             UtcDate::new(2025, 7, 28).expect("hi"),
         ))
     );
+}
+
+#[test]
+fn pointwise_tile_403_refreshes_stac_url_once_and_updates_live_transport() {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    use veldmap_core::geo::Camera;
+    use veldmap_net::StacAuth;
+    use veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes;
+
+    use crate::layers::{
+        RemoteCogRequest, RemoteCogSourceSpec, RemoteLayerKind, StacCogAuthMode,
+        StacItemRefreshPolicy,
+    };
+
+    // 1024x1024 F32 tiled COG (~4 MiB) guarantees tile payloads lie well beyond
+    // the 256 KiB open-time head probe so pointwise streaming must issue Range GETs.
+    let cog_bytes = Arc::new(
+        build_tiled_f32_epsg4326_point_cog_bytes(47, 10, 1024, 256, |lat, lon| {
+            ((lat - 47.0) * 100.0 + (lon - 10.0) * 10.0) as f32
+        })
+        .expect("build 1024x1024 tiled COG"),
+    );
+
+    let token_expired = Arc::new(AtomicBool::new(false));
+    let expired_hits = Arc::new(AtomicUsize::new(0));
+    let item_get_count = Arc::new(AtomicUsize::new(0));
+    let fresh_hits = Arc::new(AtomicUsize::new(0));
+
+    let cog_srv = Arc::clone(&cog_bytes);
+    let expired_srv = Arc::clone(&token_expired);
+    let expired_hits_srv = Arc::clone(&expired_hits);
+    let item_hits_srv = Arc::clone(&item_get_count);
+    let fresh_hits_srv = Arc::clone(&fresh_hits);
+
+    let srv = MockHttpServer::start_sync(move |req, stop| {
+        if req.path() == "/stac/items/LIVE_COG_1" {
+            item_hits_srv.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            if stop.is_cancelled() {
+                return None;
+            }
+            let base = req.base_url();
+            let json = format!(
+                r#"{{
+                    "type": "Feature",
+                    "id": "LIVE_COG_1",
+                    "properties": {{"datetime": "2026-07-01T10:00:00Z"}},
+                    "assets": {{
+                        "data": {{"href": "{base}/cogs/dem.tif?sig=fresh_v2"}}
+                    }}
+                }}"#
+            );
+            Some(MockHttpResponse::geo_json(json))
+        } else if req.query().is_some_and(|q| q.contains("sig=fresh_v2")) {
+            fresh_hits_srv.fetch_add(1, Ordering::SeqCst);
+            Some(serve_byte_range(
+                &cog_srv,
+                req.header("range"),
+                Some("\"live-cog-v1\""),
+            ))
+        } else if req.query().is_some_and(|q| q.contains("sig=initial_v1")) {
+            if expired_srv.load(Ordering::Acquire) {
+                expired_hits_srv.fetch_add(1, Ordering::SeqCst);
+                Some(MockHttpResponse::forbidden(b"sas token expired".to_vec()))
+            } else {
+                Some(serve_byte_range(
+                    &cog_srv,
+                    req.header("range"),
+                    Some("\"live-cog-v1\""),
+                ))
+            }
+        } else {
+            Some(MockHttpResponse::not_found())
+        }
+    });
+
+    let addr = srv.addr();
+    let mut h = OverlayTestHarness::with_net("pointwise-403-refresh");
+    let item_href = format!("http://{addr}/stac/items/LIVE_COG_1");
+    let initial_url = format!("http://{addr}/cogs/dem.tif?sig=initial_v1");
+
+    h.overlays
+        .begin_open_remote_cog(RemoteCogRequest {
+            remote: RemoteCogSourceSpec {
+                url: initial_url,
+                auth_mode: StacCogAuthMode::None,
+                extra_headers: Vec::new(),
+                external_bands: Vec::new(),
+                stac_item_href: Some(item_href),
+                asset_key: Some("data".to_owned()),
+                refresh_policy: Some(StacItemRefreshPolicy {
+                    item_auth: StacAuth::None,
+                    asset_auth_origin: None,
+                    asset_headers: Vec::new(),
+                }),
+            },
+            title: "Live Refresh COG".to_owned(),
+            visible: true,
+            opacity: 1.0,
+            style: None,
+            local_lens: None,
+            fly_to: false,
+            restore_id: None,
+        })
+        .expect("queue remote COG open");
+
+    let layer_id = match wait_for_io_event(&mut h.overlays) {
+        OverlayIoEvent::RemoteOpened {
+            id,
+            kind: RemoteLayerKind::SingleCog,
+            ..
+        } => id,
+        other => panic!("expected RemoteOpened SingleCog, got {other:?}"),
+    };
+    assert_eq!(
+        item_get_count.load(Ordering::SeqCst),
+        0,
+        "initial open with valid token must not hit STAC item refresh"
+    );
+
+    // Expire the initial presigned URL mid-session before streaming tiles.
+    token_expired.store(true, Ordering::Release);
+
+    let cam = Camera::at(47.5, 10.5, 15_000.0);
+    let mut gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+    let mut carriers = HashSet::new();
+    let total_w = h.overlays.total_appetite_weight_bytes().max(1);
+    let _ = h.overlays.build_and_schedule(&mut OverlayFrameCtx {
+        camera: &cam,
+        width_px: 1024,
+        height_px: 1024,
+        gpu_cache: &mut gpu_cache,
+        pending: &h.pending,
+        total_appetite_weight: total_w,
+        carrier_keys: &mut carriers,
+    });
+
+    // Wait for pointwise tile(s) to recover from 403 via STAC refresh and land
+    // in PendingUploads.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.pending.queued_bytes() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pointwise tile after mid-session 403 STAC refresh"
+        );
+        if h.overlays.take_reschedule_needed() {
+            let _ = h.overlays.build_and_schedule(&mut OverlayFrameCtx {
+                camera: &cam,
+                width_px: 1024,
+                height_px: 1024,
+                gpu_cache: &mut gpu_cache,
+                pending: &h.pending,
+                total_appetite_weight: total_w,
+                carrier_keys: &mut carriers,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        expired_hits.load(Ordering::SeqCst) >= 1,
+        "expired presigned URL must have returned 403 during pointwise prefetch"
+    );
+    assert_eq!(
+        item_get_count.load(Ordering::SeqCst),
+        1,
+        "STAC item refresh must coalesce to a single HTTP GET"
+    );
+    assert!(
+        fresh_hits.load(Ordering::SeqCst) >= 1,
+        "refreshed presigned URL must serve pointwise tile ranges"
+    );
+
+    // Verify shared LiveRemoteHandle updated in place so subsequent tiles
+    // immediately use fresh_v2 without hitting expired_v1 or re-fetching STAC.
+    let asset = h
+        .overlays
+        .stack
+        .get(layer_id)
+        .expect("layer")
+        .single_asset()
+        .expect("single asset");
+    let source_id = asset.source_id();
+    let live_gen = asset
+        .live_remote()
+        .expect("live remote handle")
+        .snapshot()
+        .generation;
+    assert_eq!(
+        live_gen, 1,
+        "LiveRemoteHandle generation must advance to 1 after refresh"
+    );
+
+    // Clear queued uploads for this source, then force a fresh tile schedule
+    // and assert zero additional expired hits and zero extra STAC refreshes.
+    std::thread::sleep(Duration::from_millis(50));
+    h.pending.clear_source(source_id);
+    let expired_after_refresh = expired_hits.load(Ordering::SeqCst);
+    let _ = h.overlays.build_and_schedule(&mut OverlayFrameCtx {
+        camera: &cam,
+        width_px: 1024,
+        height_px: 1024,
+        gpu_cache: &mut gpu_cache,
+        pending: &h.pending,
+        total_appetite_weight: total_w,
+        carrier_keys: &mut carriers,
+    });
+    let second_deadline = Instant::now() + Duration::from_secs(5);
+    while h.pending.queued_bytes() == 0 {
+        assert!(
+            Instant::now() < second_deadline,
+            "timed out waiting for second-wave tile on refreshed LiveRemoteHandle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        expired_hits.load(Ordering::SeqCst),
+        expired_after_refresh,
+        "subsequent tiles must use refreshed transport directly without hitting expired URL"
+    );
+    assert_eq!(
+        item_get_count.load(Ordering::SeqCst),
+        1,
+        "subsequent tiles must not trigger additional STAC item refreshes"
+    );
+
+    drop(h);
+    drop(srv);
+}
+
+#[test]
+fn live_remote_403_refresh_rejects_mismatched_etag_without_swapping_transport() {
+    use veldmap_net::StacAuth;
+    use veldmap_net::test_support::{MockHttpResponse, MockHttpServer, serve_byte_range};
+    use veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes;
+
+    use crate::layers::live_remote::LiveRefreshError;
+    use crate::layers::{
+        RemoteCogRequest, RemoteCogSourceSpec, RemoteLayerKind, StacCogAuthMode,
+        StacItemRefreshPolicy,
+    };
+
+    let cog_bytes = Arc::new(
+        build_tiled_f32_epsg4326_point_cog_bytes(47, 10, 128, 64, |lat, lon| {
+            ((lat - 47.0) * 100.0 + (lon - 10.0) * 10.0) as f32
+        })
+        .expect("build 128x128 tiled COG"),
+    );
+
+    let cog_srv = Arc::clone(&cog_bytes);
+    let srv = MockHttpServer::start_sync(move |req, _stop| {
+        if req.path() == "/stac/items/MISMATCH_COG" {
+            let base = req.base_url();
+            let json = format!(
+                r#"{{
+                    "type": "Feature",
+                    "id": "MISMATCH_COG",
+                    "properties": {{"datetime": "2026-07-01T10:00:00Z"}},
+                    "assets": {{
+                        "data": {{"href": "{base}/cogs/dem.tif?sig=fresh_v2"}}
+                    }}
+                }}"#
+            );
+            Some(MockHttpResponse::geo_json(json))
+        } else if req.query().is_some_and(|q| q.contains("sig=fresh_v2")) {
+            // Serve a different strong ETag so fingerprint identity diverges.
+            Some(serve_byte_range(
+                &cog_srv,
+                req.header("range"),
+                Some("\"etag-mutated-v2\""),
+            ))
+        } else if req.query().is_some_and(|q| q.contains("sig=initial_v1")) {
+            Some(serve_byte_range(
+                &cog_srv,
+                req.header("range"),
+                Some("\"etag-original-v1\""),
+            ))
+        } else {
+            Some(MockHttpResponse::not_found())
+        }
+    });
+
+    let addr = srv.addr();
+    let mut h = OverlayTestHarness::with_net("live-refresh-etag-mismatch");
+    h.overlays
+        .begin_open_remote_cog(RemoteCogRequest {
+            remote: RemoteCogSourceSpec {
+                url: format!("http://{addr}/cogs/dem.tif?sig=initial_v1"),
+                auth_mode: StacCogAuthMode::None,
+                extra_headers: Vec::new(),
+                external_bands: Vec::new(),
+                stac_item_href: Some(format!("http://{addr}/stac/items/MISMATCH_COG")),
+                asset_key: Some("data".to_owned()),
+                refresh_policy: Some(StacItemRefreshPolicy {
+                    item_auth: StacAuth::None,
+                    asset_auth_origin: None,
+                    asset_headers: Vec::new(),
+                }),
+            },
+            title: "Mismatch COG".to_owned(),
+            visible: true,
+            opacity: 1.0,
+            style: None,
+            local_lens: None,
+            fly_to: false,
+            restore_id: None,
+        })
+        .expect("queue remote COG open");
+
+    let layer_id = match wait_for_io_event(&mut h.overlays) {
+        OverlayIoEvent::RemoteOpened {
+            id,
+            kind: RemoteLayerKind::SingleCog,
+            ..
+        } => id,
+        other => panic!("expected RemoteOpened SingleCog, got {other:?}"),
+    };
+
+    let live = h
+        .overlays
+        .stack
+        .get(layer_id)
+        .expect("layer")
+        .single_asset()
+        .expect("single asset")
+        .live_remote()
+        .expect("live remote handle");
+    let net = h.overlays.runtime.net().expect("online net");
+    let rt = Arc::clone(&h.overlays.runtime);
+    let cancel = h.shutdown.child_token();
+
+    match net
+        .handle()
+        .block_on(live.refresh_after_auth_failure(0, &net, &rt, &cancel))
+    {
+        Err(LiveRefreshError::Failed(msg)) => {
+            assert!(
+                msg.contains("changed identity or layout"),
+                "expected identity/layout mismatch error, got: {msg}"
+            );
+        }
+        Err(other) => panic!("expected LiveRefreshError::Failed, got {other:?}"),
+        Ok(t) => panic!(
+            "refreshed COG with different strong ETag must be rejected, got generation {}",
+            t.generation
+        ),
+    }
+    assert_eq!(
+        live.snapshot().generation,
+        0,
+        "rejected refresh must not advance LiveRemoteHandle generation"
+    );
+
+    drop(h);
+    drop(srv);
 }

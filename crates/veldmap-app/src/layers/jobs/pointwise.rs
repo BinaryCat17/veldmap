@@ -14,9 +14,10 @@ use veldmap_storage::DiskTileKey;
 use crate::gpu_tiles::tile_stream_bytes;
 
 use super::super::disk_cache::load_cached_tile;
-use super::super::prefetch::{RemotePin, RemotePrefetcher};
+use super::super::live_remote::LiveRemoteHandle;
+use super::super::prefetch::RemotePin;
 use super::super::runtime::OverlayRuntime;
-use super::{AutoStreamScope, prefetch_remote_plan};
+use super::{AutoStreamScope, LivePrefetchError, prefetch_live_remote_with_retry};
 
 /// RAII guard guaranteeing a pointwise tile never remains stuck in-flight in
 /// [`veldmap_raster::TileScheduler`] if its `DecodeJob` is evicted from
@@ -249,10 +250,9 @@ fn plan_remote_tile_prefetch(
 
 fn spawn_remote_pointwise_job(
     admitted: AdmittedTile,
-    source: Arc<dyn RasterSource>,
+    live: LiveRemoteHandle,
     fp: String,
     nodata_override: NodataOverride,
-    prefetcher: RemotePrefetcher,
     net: Arc<NetContext>,
     runtime: &Arc<OverlayRuntime>,
 ) -> bool {
@@ -295,65 +295,74 @@ fn spawn_remote_pointwise_job(
         }
 
         // 2. Plan and asynchronously prefetch/pin all needed remote blocks/objects
-        //    (halted immediately under Offline Mode or Pause / Metered while warm
-        //    SQLite hits above still serve).
+        //    with 1-retry STAC `401`/`403` URL refresh (halted immediately under
+        //    Offline Mode or Pause / Metered while warm SQLite hits above still serve).
         let Some(scope) = AutoStreamScope::enter(&rt, &cancel, true) else {
             guard.mark_offline();
             return;
         };
 
-        let plan = match plan_remote_tile_prefetch(&rt, source.as_ref(), tile_key, nodata_override)
-        {
-            Ok(plan) => plan,
-            Err(err) if err.is_cancelled() => {
-                guard.mark_cancelled();
-                return;
-            }
-            Err(RasterError::Io(ref io_err)) if io_err.is_offline() => {
-                guard.mark_offline();
-                return;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    source = ?tile_key.source,
-                    level = tile_key.level,
-                    x = tile_key.x,
-                    y = tile_key.y,
-                    error = %err,
-                    "Remote raster prefetch planning failed"
-                );
-                guard.mark_failed(err.is_terminal());
-                return;
-            }
-        };
-        let pin = match prefetch_remote_plan(&prefetcher, plan, scope.cancel_token()).await {
-            Ok(pin) => pin,
-            Err(err) if err.is_cancelled() => {
-                if scope.cancelled_by_pause() {
-                    guard.mark_offline();
-                } else {
-                    guard.mark_cancelled();
+        let (source, pin) =
+            match prefetch_live_remote_with_retry(&live, &net, &rt, scope.cancel_token(), |src| {
+                plan_remote_tile_prefetch(&rt, src, tile_key, nodata_override)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(LivePrefetchError::Cancelled) => {
+                    if scope.cancelled_by_pause() {
+                        guard.mark_offline();
+                    } else {
+                        guard.mark_cancelled();
+                    }
+                    return;
                 }
-                return;
-            }
-            Err(err) if err.is_offline() => {
-                guard.mark_offline();
-                return;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    source = ?tile_key.source,
-                    level = tile_key.level,
-                    x = tile_key.x,
-                    y = tile_key.y,
-                    error = %err,
-                    "Remote raster prefetch failed"
-                );
-                let terminal = matches!(err, veldmap_core::io::IoError::InvalidInput(_));
-                guard.mark_failed(terminal);
-                return;
-            }
-        };
+                Err(LivePrefetchError::Offline) => {
+                    guard.mark_offline();
+                    return;
+                }
+                Err(LivePrefetchError::Plan(err)) => {
+                    tracing::warn!(
+                        source = ?tile_key.source,
+                        level = tile_key.level,
+                        x = tile_key.x,
+                        y = tile_key.y,
+                        error = %err,
+                        "Remote raster prefetch planning failed"
+                    );
+                    guard.mark_failed(err.is_terminal());
+                    return;
+                }
+                Err(LivePrefetchError::Io(err)) => {
+                    tracing::warn!(
+                        source = ?tile_key.source,
+                        level = tile_key.level,
+                        x = tile_key.x,
+                        y = tile_key.y,
+                        error = %err,
+                        "Remote raster prefetch failed"
+                    );
+                    let terminal = matches!(err, veldmap_core::io::IoError::InvalidInput(_));
+                    guard.mark_failed(terminal);
+                    return;
+                }
+                Err(LivePrefetchError::Busy) => {
+                    guard.mark_failed(false);
+                    return;
+                }
+                Err(LivePrefetchError::Refresh(msg)) => {
+                    tracing::warn!(
+                        source = ?tile_key.source,
+                        level = tile_key.level,
+                        x = tile_key.x,
+                        y = tile_key.y,
+                        error = %msg,
+                        "Remote raster STAC 401/403 refresh failed"
+                    );
+                    guard.mark_failed(false);
+                    return;
+                }
+            };
         drop(scope);
 
         if cancel.is_cancelled() {
@@ -441,26 +450,17 @@ fn submit_direct_pointwise_job(
 /// the caller stops submitting this rung and backs off cleanly without spinning.
 pub(super) fn submit_pointwise_job(
     admitted: AdmittedTile,
-    source: &Arc<dyn RasterSource>,
-    remote_prefetcher: Option<&RemotePrefetcher>,
+    source: Arc<dyn RasterSource>,
+    live_remote: Option<LiveRemoteHandle>,
     fingerprint_hex: &str,
     nodata_override: NodataOverride,
     runtime: &Arc<OverlayRuntime>,
 ) -> bool {
-    let source = Arc::clone(source);
     let fp = fingerprint_hex.to_owned();
     if source.is_remote()
-        && let (Some(prefetcher), Some(net)) = (remote_prefetcher.cloned(), runtime.net())
+        && let (Some(live), Some(net)) = (live_remote, runtime.net())
     {
-        spawn_remote_pointwise_job(
-            admitted,
-            source,
-            fp,
-            nodata_override,
-            prefetcher,
-            net,
-            runtime,
-        )
+        spawn_remote_pointwise_job(admitted, live, fp, nodata_override, net, runtime)
     } else {
         submit_direct_pointwise_job(admitted, source, fp, nodata_override, runtime)
     }

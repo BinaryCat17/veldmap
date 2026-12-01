@@ -19,6 +19,7 @@ use crate::gpu_tiles::PendingUploads;
 use crate::layers::{
     LayerId, OpenOverlayRequest, OverlayIoEvent, OverlayManager, OverlayManagerDeps,
 };
+use crate::tile_writer::TileWriteWorker;
 
 /// Configuration options for [`OverlayTestHarness::new`].
 #[derive(Clone, Debug, Default)]
@@ -39,6 +40,7 @@ pub(crate) struct OverlayTestHarness {
     pub(crate) wakeups: Arc<AtomicUsize>,
     pub(crate) shutdown: CancelToken,
     decode_pool: Option<TwoLaneDecodePool>,
+    tile_writer: Option<TileWriteWorker>,
     tmp_dir: TestTempDir,
 }
 
@@ -68,9 +70,17 @@ impl OverlayTestHarness {
         let wakeup: Wakeup = Arc::new(move || {
             wake_counter.fetch_add(1, Ordering::Relaxed);
         });
+        let (tile_writer, tile_write_handle) = match &disk_cache {
+            Some(disk) => {
+                let (worker, handle) = TileWriteWorker::spawn(Arc::clone(disk), shutdown.clone());
+                (Some(worker), Some(handle))
+            }
+            None => (None, None),
+        };
         let overlays = OverlayManager::new(OverlayManagerDeps {
             budget,
             disk_cache: disk_cache.clone(),
+            tile_writer: tile_write_handle,
             net: net.clone(),
             fast_pool: decode_pool.fast_handle(),
             bulk_pool: decode_pool.bulk_handle(),
@@ -87,6 +97,7 @@ impl OverlayTestHarness {
             wakeups,
             shutdown,
             decode_pool: Some(decode_pool),
+            tile_writer,
             tmp_dir,
         }
     }
@@ -194,6 +205,9 @@ impl Drop for OverlayTestHarness {
         if let Some(net) = &self.net {
             net.signal_shutdown();
         }
+        if let Some(writer) = &self.tile_writer {
+            writer.close();
+        }
         self.pending.close();
         if let Some(pool) = self.decode_pool.take() {
             pool.shutdown();
@@ -201,6 +215,9 @@ impl Drop for OverlayTestHarness {
         self.overlays.finish_shutdown();
         if let Some(net) = &self.net {
             net.shutdown();
+        }
+        if let Some(mut writer) = self.tile_writer.take() {
+            writer.join();
         }
     }
 }

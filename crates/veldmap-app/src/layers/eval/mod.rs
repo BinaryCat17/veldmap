@@ -21,8 +21,10 @@ use std::sync::Arc;
 use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::Frame;
-use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
-use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RasterSource};
+use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat};
+use veldmap_raster::{
+    ChunkCachePolicy, DecodeContext, PixelRect, RasterError, RasterSource, RegionChunkPlan,
+};
 
 use super::asset::RasterAsset;
 use super::band_math::{BandMathLayerData, BandMathOperand, BandMathStyle};
@@ -32,14 +34,13 @@ use super::scene_content::SceneContent;
 use super::timeline::TimelineEpochSourceSpec;
 use super::{BandMathAssetOpenSpec, RemoteCogSourceSpec};
 
+pub(in crate::layers) use batch::RemoteRetryFailure;
 pub(crate) use batch::{
-    BandWindowReader, MAX_REF_BATCH_DECODED_BYTES, map_ref_pixel_to_band,
+    BandWindowReader, MAX_REF_BATCH_DECODED_BYTES, ManagedBandSource, map_ref_pixel_to_band,
     map_ref_rect_to_band_rect, partition_ref_batches, safe_remote_batch_cap_bytes,
 };
-pub(in crate::layers) use batch::{EvalRemoteError, RemoteRetryFailure, with_remote_retry};
 pub(crate) use open::{
     open_catalog_item_for_eval, open_dem_mosaic_geocell_for_eval, open_timeline_epoch_for_eval,
-    refresh_and_reopen_remote_band_ctx,
 };
 pub(in crate::layers) use open::{open_dem_mosaic_geocell_url, refresh_remote_cog_blocking};
 pub(crate) use polygon_mask::{ProjectedPolygonMask, table_geocells};
@@ -102,7 +103,7 @@ pub(super) fn asset_pixel_at(
     lat_deg: f64,
     lon_deg: f64,
 ) -> Option<(u32, u32)> {
-    let desc = asset.source().description();
+    let desc = asset.description();
     frame_pixel_at(
         asset.geo().frame(),
         desc.width,
@@ -272,15 +273,14 @@ enum PreparedBandSlot {
         band: Box<BandInputSpec>,
         affine: Option<[f64; 6]>,
         is_identity: bool,
-        refreshed: bool,
         reader: BandWindowReader,
     },
     DemMosaic {
         target: DemMosaicTarget,
         value_scale: f64,
-        /// Per-geocell `(BandInputSpec, BandWindowReader, refreshed)` cache
-        /// opened lazily for the current batch's covering geocells.
-        geocell_readers: HashMap<GeocellCoord, (BandInputSpec, BandWindowReader, bool)>,
+        /// Per-geocell `(BandInputSpec, BandWindowReader)` cache opened lazily
+        /// for the current batch's covering geocells.
+        geocell_readers: HashMap<GeocellCoord, (BandInputSpec, BandWindowReader)>,
         absent_geocells: HashSet<GeocellCoord>,
     },
 }
@@ -353,7 +353,6 @@ pub(crate) struct PreparedScalarEvaluator {
     qa: Option<BandInputSpec>,
     qa_affine: Option<[f64; 6]>,
     qa_mask: QaMaskConfig,
-    qa_refreshed: bool,
     qa_reader: BandWindowReader,
 }
 
@@ -403,7 +402,6 @@ impl PreparedScalarEvaluator {
                         band: b,
                         affine,
                         is_identity,
-                        refreshed: false,
                         reader: BandWindowReader::new(),
                     }
                 }
@@ -434,7 +432,6 @@ impl PreparedScalarEvaluator {
             qa,
             qa_affine,
             qa_mask,
-            qa_refreshed: false,
             qa_reader: BandWindowReader::new(),
         }
     }
@@ -481,18 +478,10 @@ impl PreparedScalarEvaluator {
                     band,
                     affine,
                     is_identity,
-                    refreshed,
                     reader,
                 } => {
                     if *is_identity {
-                        reader.update_for_rects(
-                            eval_ctx,
-                            band,
-                            ref_rects,
-                            cache_policy,
-                            refreshed,
-                            ctx,
-                        )?;
+                        reader.update_for_rects(eval_ctx, band, ref_rects, cache_policy, ctx)?;
                     } else {
                         let mapped: Vec<PixelRect> = ref_rects
                             .iter()
@@ -507,14 +496,7 @@ impl PreparedScalarEvaluator {
                                 )
                             })
                             .collect();
-                        reader.update_for_rects(
-                            eval_ctx,
-                            band,
-                            &mapped,
-                            cache_policy,
-                            refreshed,
-                            ctx,
-                        )?;
+                        reader.update_for_rects(eval_ctx, band, &mapped, cache_policy, ctx)?;
                     }
                 }
                 PreparedBandSlot::DemMosaic {
@@ -545,7 +527,7 @@ impl PreparedScalarEvaluator {
                             };
                             match opened {
                                 Some(spec) => {
-                                    e.insert((spec, BandWindowReader::new(), false));
+                                    e.insert((spec, BandWindowReader::new()));
                                 }
                                 None => {
                                     absent_geocells.insert(coord);
@@ -553,7 +535,7 @@ impl PreparedScalarEvaluator {
                                 }
                             }
                         }
-                        if let Some((spec, reader, refreshed)) = geocell_readers.get_mut(&coord) {
+                        if let Some((spec, reader)) = geocell_readers.get_mut(&coord) {
                             let mapped: Vec<PixelRect> = ref_rects
                                 .iter()
                                 .filter_map(|&r| {
@@ -567,14 +549,7 @@ impl PreparedScalarEvaluator {
                                     )
                                 })
                                 .collect();
-                            reader.update_for_rects(
-                                eval_ctx,
-                                spec,
-                                &mapped,
-                                cache_policy,
-                                refreshed,
-                                ctx,
-                            )?;
+                            reader.update_for_rects(eval_ctx, spec, &mapped, cache_policy, ctx)?;
                         }
                     }
                 }
@@ -597,14 +572,8 @@ impl PreparedScalarEvaluator {
                     )
                 })
                 .collect();
-            self.qa_reader.update_for_rects(
-                eval_ctx,
-                qa_band,
-                &mapped,
-                cache_policy,
-                &mut self.qa_refreshed,
-                ctx,
-            )?;
+            self.qa_reader
+                .update_for_rects(eval_ctx, qa_band, &mapped, cache_policy, ctx)?;
         } else {
             self.qa_reader.clear();
         }
@@ -672,7 +641,7 @@ impl PreparedScalarEvaluator {
                     let fy = (f64::from(py) + 0.5) / f64::from(self.out_h.max(1));
                     let (lat, lon) = self.out_frame.geodetic(fx, fy);
                     GeocellCoord::from_lat_lon(lat, lon).and_then(|coord| {
-                        let (spec, reader, _) = geocell_readers.get_mut(&coord)?;
+                        let (spec, reader) = geocell_readers.get_mut(&coord)?;
                         let (gx, gy) = spec.pixel_at(lat, lon)?;
                         reader
                             .sample_f64(gx, gy)
@@ -697,14 +666,8 @@ impl PreparedScalarEvaluator {
 /// (or QA mask) usable off the UI thread without holding `&LayerStack`.
 #[derive(Clone)]
 pub(crate) struct BandInputSpec {
-    pub(crate) source: Arc<dyn RasterSource>,
+    pub(crate) managed: ManagedBandSource,
     pub(crate) frame: Arc<Frame>,
-    /// Active stream spec (including band key, pixel format, and deterministic
-    /// `decode_rev`) for `SharedChunkCache`-consistent region planning & reading.
-    pub(crate) spec: TileStreamSpec,
-    /// Decode-time user NoData override applied when reading this band.
-    pub(crate) nodata_override: NodataOverride,
-    pub(crate) prefetcher: Option<RemotePrefetcher>,
     /// Maskable QA nodata code when this band is a QA mask and its declared
     /// `GDAL_NODATA` is covered by the active [`QaMaskSchema`] + `mask_bits`.
     pub(crate) qa_maskable_nodata: Option<u32>,
@@ -716,9 +679,6 @@ pub(crate) struct BandInputSpec {
     /// Optional multiplier applied during `BandMath` evaluation (e.g. feet→m
     /// normalization for `CHM = DSM - DEM`; `1.0` otherwise).
     pub(crate) value_scale: f64,
-    /// Optional remote reopen/refresh descriptor so mid-scan `401`/`403` errors
-    /// on already-open remote assets can perform a 1-retry STAC URL refresh.
-    pub(crate) refresh_remote: Option<RemoteCogSourceSpec>,
 }
 
 /// Resolve physical units for `band` on `desc`, applying canonical vertical
@@ -739,15 +699,24 @@ fn resolve_eval_band_units(
 
 impl BandInputSpec {
     pub(crate) fn width(&self) -> u32 {
-        self.source.description().width
+        self.managed.width()
     }
 
     pub(crate) fn height(&self) -> u32 {
-        self.source.description().height
+        self.managed.height()
     }
 
     pub(crate) fn is_remote(&self) -> bool {
-        self.prefetcher.is_some()
+        self.managed.is_remote()
+    }
+
+    pub(crate) fn plan_region_chunks(
+        &self,
+        rect: PixelRect,
+    ) -> Result<Vec<RegionChunkPlan>, RasterError> {
+        self.managed
+            .source
+            .plan_region_chunks(self.managed.spec, rect)
     }
 
     pub(crate) fn pixel_at(&self, lat_deg: f64, lon_deg: f64) -> Option<(u32, u32)> {
@@ -798,16 +767,18 @@ impl BandInputSpec {
         let units = resolve_eval_band_units(desc, band, is_qa);
         let vertical_to_metres = super::asset::resolve_vertical_to_metres(desc, band);
         Self {
-            source,
+            managed: ManagedBandSource::new(
+                source,
+                spec,
+                nodata_override,
+                prefetcher,
+                refresh_remote,
+            ),
             frame,
-            spec,
-            nodata_override,
-            prefetcher,
             qa_maskable_nodata,
             units,
             vertical_to_metres,
             value_scale: 1.0,
-            refresh_remote,
         }
     }
 
@@ -820,14 +791,15 @@ impl BandInputSpec {
     ) -> Self {
         let refresh_remote =
             refresh_remote.or_else(|| asset.remote_meta().and_then(|m| m.to_refresh_remote_spec()));
+        let (source, prefetcher) = asset.source_and_prefetcher();
         Self::from_source(
-            Arc::clone(asset.source()),
+            source,
             Arc::clone(asset.geo().frame()),
             band,
             format,
             qa_mask,
             asset.nodata_override(),
-            asset.remote_prefetcher().cloned(),
+            prefetcher,
             refresh_remote,
         )
     }
@@ -975,7 +947,7 @@ impl ScalarEvalSpec {
         refresh_remote: Option<RemoteCogSourceSpec>,
     ) -> Result<Self, String> {
         let spec = asset.meta().spec;
-        let desc = asset.source().description();
+        let desc = asset.description();
         let target_band = match spec.band {
             BandKey::Index(idx) => BandKey::Index(idx),
             BandKey::Named(hash) => BandKey::Named(hash),

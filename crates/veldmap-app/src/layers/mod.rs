@@ -16,6 +16,7 @@ mod frame;
 mod io_worker;
 mod jobs;
 mod layer;
+mod live_remote;
 mod local_lens;
 mod manager;
 mod mosaic;
@@ -174,6 +175,12 @@ pub(crate) struct RemoteCogSourceSpec {
 }
 
 impl RemoteCogSourceSpec {
+    /// Return `true` when this remote descriptor carries all three fields
+    /// required for origin-fenced STAC `401`/`403` URL refresh.
+    pub(in crate::layers) fn can_refresh(&self) -> bool {
+        self.refresh_policy.is_some() && self.stac_item_href.is_some() && self.asset_key.is_some()
+    }
+
     pub(in crate::layers) fn to_saved_ref(&self) -> SavedRemoteAssetRef {
         SavedRemoteAssetRef {
             url: veldmap_net::sanitize_url_for_persistence(&self.url).unwrap_or_default(),

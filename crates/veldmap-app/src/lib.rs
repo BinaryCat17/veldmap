@@ -52,6 +52,9 @@
 //!   starter Sites), tagged layer schemas, and `DiskCacheWorker`.
 //! - `terrain` — Dependency-free analytical terrain relief domain types
 //!   (`ReliefMode`, `ReliefBlendMode`) and parameter clamping helpers.
+//! - `tile_writer` — Unified batched SQLite tile persistence worker
+//!   (`TileWriteWorker` / `TileWriteHandle`) shared by pointwise overlays and
+//!   live basemap / Pass-2 XYZ tile streams.
 //! - `ui` — Presentation-only `egui` views emitting typed actions (zero
 //!   `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports) and shared
 //!   headless `egui::Context::run_ui` test harness.
@@ -87,6 +90,7 @@ mod scene;
 mod stac;
 mod storage;
 mod terrain;
+pub(crate) mod tile_writer;
 mod ui;
 mod vectors;
 mod worker;

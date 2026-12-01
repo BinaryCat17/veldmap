@@ -121,31 +121,6 @@ pub(in crate::layers) fn refresh_remote_cog_blocking(
     Ok((prefetcher, source, frame))
 }
 
-/// Perform a single-attempt STAC `stac_item_href` refresh and reopen for an
-/// already-open remote [`BandInputSpec`] using [`EvalRuntimeCtx`].
-pub(crate) fn refresh_and_reopen_remote_band_ctx(
-    eval_ctx: &EvalRuntimeCtx,
-    input: &BandInputSpec,
-    cancel: &CancelToken,
-) -> Result<BandInputSpec, String> {
-    let Some(remote) = input.refresh_remote.as_ref() else {
-        return Err("remote asset has no STAC refresh metadata".to_owned());
-    };
-    let (prefetcher, source, frame) = refresh_remote_cog_blocking(
-        &eval_ctx.runtime,
-        eval_ctx.workspace_epoch,
-        &eval_ctx.flight_cache,
-        remote,
-        cancel,
-    )?;
-
-    let mut refreshed = input.clone();
-    refreshed.source = source;
-    refreshed.frame = Arc::new(frame);
-    refreshed.prefetcher = Some(prefetcher);
-    Ok(refreshed)
-}
-
 /// Stream/open an unopened `Timeline` epoch off the UI thread directly into an
 /// owned [`ScalarEvalSpec`] without mutating `LayerStack` or touching the
 /// interactive 6-epoch GPU LRU.

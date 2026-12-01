@@ -1,6 +1,8 @@
 //! Multi-temporal `Timeline` layer open, edit dispatch, epoch synchronization,
 //! and asynchronous epoch completion handling for [`OverlayManager`].
 
+use std::sync::Arc;
+
 use super::super::asset::LayerOrigin;
 use super::super::band_math::BandMathStyle;
 use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster_parts};
@@ -136,7 +138,7 @@ impl OverlayManager {
     pub(super) fn sync_timeline_epochs(&mut self, id: LayerId) {
         let mut to_spawn: Vec<PendingEpochLoad> = Vec::new();
         let mut cancelled_streams = Vec::new();
-        let workspace_epoch = self.workspace_epoch;
+        let workspace_epoch = self.runtime.workspace_epoch();
         let workspace_cancel = self.workspace_cancel.clone();
 
         let halted = self.runtime.is_auto_streaming_halted();
@@ -253,10 +255,11 @@ impl OverlayManager {
                 source,
                 frame,
             }) => {
+                let origin = LayerOrigin::remote(meta, prefetcher, Arc::clone(&source));
                 let (content, style) =
                     self.build_single_timeline_epoch_content(SingleRasterPartsInput {
                         name: epoch_label,
-                        origin: LayerOrigin::Remote { meta, prefetcher },
+                        origin,
                         source,
                         frame,
                         crs_override: None,

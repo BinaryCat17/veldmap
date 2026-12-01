@@ -18,6 +18,7 @@ use veldmap_raster::{ExternalBandMeta, PyramidMeta, RasterSource};
 use crate::gpu_tiles::tile_stream_bytes;
 
 use super::CrsOverride;
+use super::live_remote::LiveRemoteHandle;
 use super::persist::{BandKeyWire, SavedBandAssetSource, SavedRemoteAssetRef};
 use super::prefetch::RemotePrefetcher;
 
@@ -229,24 +230,26 @@ impl RemoteAssetMeta {
     }
 
     /// Build a [`super::RemoteCogSourceSpec`] carrying the retained in-memory
-    /// refresh policy so analytics can perform 1-retry `401`/`403` refresh on
-    /// already-open remote layers.
+    /// refresh policy when all three refresh fields (`refresh_policy`,
+    /// `stac_item_href`, `asset_key`) are present.
     pub(super) fn to_refresh_remote_spec(&self) -> Option<super::RemoteCogSourceSpec> {
         let refresh_policy = self.refresh_policy.clone()?;
+        let stac_item_href = self.stac_item_href.clone()?;
+        let asset_key = self.asset_key.clone()?;
         Some(super::RemoteCogSourceSpec {
             url: self.canonical_url.clone(),
             auth_mode: self.auth_mode,
             extra_headers: Vec::new(),
             external_bands: self.external_bands.clone(),
-            stac_item_href: self.stac_item_href.clone(),
-            asset_key: self.asset_key.clone(),
+            stac_item_href: Some(stac_item_href),
+            asset_key: Some(asset_key),
             refresh_policy: Some(refresh_policy),
         })
     }
 }
 
 /// Origin of a [`RasterAsset`]: either a local file on disk or a remote
-/// asset backed by a unified [`RemotePrefetcher`].
+/// asset backed by a shared interior-mutable [`LiveRemoteHandle`].
 #[derive(Clone)]
 pub(super) enum LayerOrigin {
     Local {
@@ -254,8 +257,25 @@ pub(super) enum LayerOrigin {
     },
     Remote {
         meta: RemoteAssetMeta,
-        prefetcher: RemotePrefetcher,
+        transport: LiveRemoteHandle,
     },
+}
+
+impl LayerOrigin {
+    /// Construct a [`Self::Remote`] origin wrapping `(prefetcher, source)` in a
+    /// shared [`LiveRemoteHandle`] with optional STAC `401`/`403` refresh
+    /// metadata retained in memory.
+    pub(super) fn remote(
+        meta: RemoteAssetMeta,
+        prefetcher: RemotePrefetcher,
+        source: Arc<dyn RasterSource>,
+    ) -> Self {
+        let refresh_remote = meta.to_refresh_remote_spec();
+        Self::Remote {
+            meta,
+            transport: LiveRemoteHandle::new(prefetcher, source, refresh_remote),
+        }
+    }
 }
 
 /// Cohesive raster asset bundling its backing [`RasterSource`], optional
@@ -362,10 +382,32 @@ impl RasterAsset {
         }
     }
 
-    pub(super) fn remote_prefetcher(&self) -> Option<&RemotePrefetcher> {
+    #[cfg(test)]
+    pub(super) fn remote_prefetcher(&self) -> Option<RemotePrefetcher> {
         match &self.origin {
-            LayerOrigin::Remote { prefetcher, .. } => Some(prefetcher),
+            LayerOrigin::Remote { transport, .. } => Some(transport.snapshot().prefetcher),
             LayerOrigin::Local { .. } => None,
+        }
+    }
+
+    pub(super) fn live_remote(&self) -> Option<LiveRemoteHandle> {
+        match &self.origin {
+            LayerOrigin::Remote { transport, .. } => Some(transport.clone()),
+            LayerOrigin::Local { .. } => None,
+        }
+    }
+
+    /// Atomically snapshot `(source, remote_prefetcher)` from the same refresh
+    /// generation (single `RwLock::read` for remote assets).
+    pub(super) fn source_and_prefetcher(
+        &self,
+    ) -> (Arc<dyn RasterSource>, Option<RemotePrefetcher>) {
+        match &self.origin {
+            LayerOrigin::Local { .. } => (Arc::clone(&self.source), None),
+            LayerOrigin::Remote { transport, .. } => {
+                let snap = transport.snapshot();
+                (snap.source, Some(snap.prefetcher))
+            }
         }
     }
 
@@ -404,8 +446,19 @@ impl RasterAsset {
         }
     }
 
-    pub(super) fn source(&self) -> &Arc<dyn RasterSource> {
-        &self.source
+    /// Static raster metadata (immutable across `401`/`403` URL refreshes of
+    /// the same canonical COG).
+    pub(super) fn description(&self) -> &veldmap_raster::RasterDescription {
+        self.source.description()
+    }
+
+    /// Clone the currently active [`RasterSource`] (reflecting any live
+    /// `401`/`403` STAC URL refresh for remote assets).
+    pub(super) fn source(&self) -> Arc<dyn RasterSource> {
+        match &self.origin {
+            LayerOrigin::Local { .. } => Arc::clone(&self.source),
+            LayerOrigin::Remote { transport, .. } => transport.source(),
+        }
     }
 
     pub(super) fn source_id(&self) -> SourceId {

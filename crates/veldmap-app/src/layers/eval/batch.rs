@@ -10,14 +10,17 @@ use std::sync::Arc;
 use veldmap_core::geo::Frame;
 use veldmap_core::io::IoError;
 use veldmap_core::sync::CancelToken;
+use veldmap_core::tile::{DecodedTile, NodataOverride, PixelFormat, TileStreamSpec};
 use veldmap_net::NetContext;
 use veldmap_raster::{
-    ChunkCachePolicy, DecodeContext, PixelRect, RasterError, RegionChunk, RegionChunkPlan,
-    batch_region_chunk_plans, collect_batch_prefetch_plan,
+    ChunkCachePolicy, DecodeContext, PixelRect, PrefetchPlan, RasterError, RasterSource,
+    RegionChunk, RegionChunkPlan, batch_region_chunk_plans, collect_batch_prefetch_plan,
 };
 
+use super::super::RemoteCogSourceSpec;
+use super::super::opener::validate_refreshed_source_matches;
 use super::super::prefetch::{RemotePin, RemotePrefetcher};
-use super::{BandInputSpec, EvalRuntimeCtx, refresh_and_reopen_remote_band_ctx};
+use super::{BandInputSpec, EvalRuntimeCtx, refresh_remote_cog_blocking};
 
 /// Soft cap on decoded `bands[0]` `f64` bytes held in RAM for a single batch
 /// (`16 MiB` = 2M `f64` samples).
@@ -26,19 +29,276 @@ pub(crate) const MAX_REF_BATCH_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// Default fallback prefetch batch cap when a source has no remote prefetcher.
 pub(crate) const DEFAULT_LOCAL_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Owned, `Send + Sync + 'static` sync worker handle for a single raster band
+/// bundling its backing [`RasterSource`], active [`TileStreamSpec`],
+/// decode-time [`NodataOverride`], optional [`RemotePrefetcher`], optional
+/// STAC `401`/`403` refresh spec, and single-retry latch (`refreshed_once`).
+///
+/// Embedded directly in both [`BandInputSpec`] (analytics & Float32 GeoTIFF
+/// export) and `ProbeBandInput` (hover & Click-to-Inspect) so prefetching,
+/// chunk/tile reads, and 1-retry STAC URL refreshes share one canonical path.
+#[derive(Clone)]
+pub(crate) struct ManagedBandSource {
+    pub(crate) source: Arc<dyn RasterSource>,
+    pub(crate) spec: TileStreamSpec,
+    pub(crate) nodata_override: NodataOverride,
+    pub(crate) prefetcher: Option<RemotePrefetcher>,
+    pub(crate) refresh_remote: Option<RemoteCogSourceSpec>,
+    pub(crate) refreshed_once: bool,
+}
+
+impl ManagedBandSource {
+    pub(crate) fn new(
+        source: Arc<dyn RasterSource>,
+        spec: TileStreamSpec,
+        nodata_override: NodataOverride,
+        prefetcher: Option<RemotePrefetcher>,
+        refresh_remote: Option<RemoteCogSourceSpec>,
+    ) -> Self {
+        Self {
+            source,
+            spec,
+            nodata_override,
+            prefetcher,
+            refresh_remote,
+            refreshed_once: false,
+        }
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.source.description().width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.source.description().height
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        self.prefetcher.is_some()
+    }
+
+    pub(crate) fn safe_remote_batch_cap_bytes(&self, net: Option<&Arc<NetContext>>) -> usize {
+        let cap = self
+            .prefetcher
+            .as_ref()
+            .map(RemotePrefetcher::budget_cap_bytes)
+            .or_else(|| net.map(|n| n.prefetch_budget_cap_bytes()))
+            .unwrap_or(DEFAULT_LOCAL_BATCH_BYTES);
+        (cap / 2).max(RemotePrefetcher::block_alignment_bytes())
+    }
+
+    fn refresh_blocking(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let remote = self
+            .refresh_remote
+            .as_ref()
+            .ok_or_else(|| "remote asset has no STAC refresh metadata".to_owned())?;
+        let (prefetcher, source, _frame) = refresh_remote_cog_blocking(
+            &eval_ctx.runtime,
+            eval_ctx.workspace_epoch,
+            &eval_ctx.flight_cache,
+            remote,
+            cancel,
+        )?;
+        validate_refreshed_source_matches(self.source.as_ref(), source.as_ref())?;
+        self.source = source;
+        self.prefetcher = Some(prefetcher);
+        Ok(())
+    }
+
+    /// Execute `op(self)` with at most one STAC `401`/`403` refresh and reopen.
+    pub(in crate::layers) fn with_retry<T, E: RemoteRetryError>(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        cancel: &CancelToken,
+        op: impl FnMut(&Self) -> Result<T, E>,
+    ) -> Result<T, RemoteRetryFailure> {
+        let mut refreshed_once = self.refreshed_once;
+        let res = with_remote_retry(
+            self,
+            cancel,
+            |m| {
+                m.refresh_remote
+                    .as_ref()
+                    .is_some_and(RemoteCogSourceSpec::can_refresh)
+            },
+            &mut refreshed_once,
+            op,
+            |m| m.refresh_blocking(eval_ctx, cancel),
+        );
+        self.refreshed_once = refreshed_once;
+        res
+    }
+
+    /// Prefetch `plan` for a remote band on `NetContext` (skipping pinning when
+    /// a single oversized chunk exceeds `budget_cap_bytes()` so chunk reads
+    /// stream safely through `RangeBlockPool`), performing at most one STAC
+    /// `401`/`403` refresh and reopen.
+    pub(in crate::layers) fn prefetch_plan_with_retry(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        plan: &PrefetchPlan,
+        cancel: &CancelToken,
+    ) -> Result<Option<RemotePin>, RemoteRetryFailure> {
+        if cancel.is_cancelled() {
+            return Err(RemoteRetryFailure::Cancelled);
+        }
+        if self.prefetcher.is_none() || plan.is_empty() {
+            return Ok(None);
+        }
+        let Some(net) = eval_ctx.net() else {
+            return Err(RemoteRetryFailure::Failed(
+                "Offline Mode is enabled".to_owned(),
+            ));
+        };
+        self.with_retry(eval_ctx, cancel, |m| {
+            let Some(prefetcher) = m.prefetcher.as_ref() else {
+                return Ok(None);
+            };
+            let cap = prefetcher.budget_cap_bytes();
+            prefetcher.prefetch_blocking(&net, plan.clone(), 0, Some(cap), cancel)
+        })
+    }
+
+    /// Read a single region chunk with at most one STAC `401`/`403` refresh
+    /// and reopen (covering the oversized-chunk fallback where
+    /// [`Self::prefetch_plan_with_retry`] skips pinning).
+    pub(in crate::layers) fn read_region_chunk_with_retry(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        chunk_index: u32,
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<RegionChunk, RemoteRetryFailure> {
+        self.with_retry(eval_ctx, ctx.cancel, |m| {
+            let band_ctx = DecodeContext {
+                nodata_override: m.nodata_override,
+                ..*ctx
+            };
+            m.source
+                .read_region_chunk(m.spec, chunk_index, cache_policy, &band_ctx)
+        })
+    }
+
+    /// Plan, prefetch (capped at `safe_batch_cap_bytes()`), and read all
+    /// [`RegionChunk`]s covering `rect` with at most one STAC `401`/`403`
+    /// refresh and reopen.
+    pub(in crate::layers) fn read_region_chunks_with_retry(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        rect: PixelRect,
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<Vec<RegionChunk>, RemoteRetryFailure> {
+        self.with_retry(
+            eval_ctx,
+            ctx.cancel,
+            |m| -> Result<Vec<RegionChunk>, EvalRemoteError> {
+                let plans = m.source.plan_region_chunks(m.spec, rect)?;
+                if plans.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut combined_plan = PrefetchPlan::None;
+                for p in &plans {
+                    combined_plan.extend(p.prefetch.clone());
+                }
+                let pin = if let (Some(prefetcher), Some(net)) =
+                    (m.prefetcher.as_ref(), eval_ctx.net())
+                {
+                    let safe_cap = prefetcher.safe_batch_cap_bytes();
+                    prefetcher.prefetch_blocking(
+                        &net,
+                        combined_plan,
+                        0,
+                        Some(safe_cap),
+                        ctx.cancel,
+                    )?
+                } else {
+                    None
+                };
+                let band_ctx = DecodeContext {
+                    nodata_override: m.nodata_override,
+                    ..*ctx
+                };
+                let mut chunks = Vec::with_capacity(plans.len());
+                for plan in &plans {
+                    if ctx.cancel.is_cancelled() {
+                        drop(pin);
+                        return Err(EvalRemoteError::Io(IoError::Cancelled));
+                    }
+                    let chunk = m.source.read_region_chunk(
+                        m.spec,
+                        plan.chunk_index,
+                        cache_policy,
+                        &band_ctx,
+                    )?;
+                    chunks.push(chunk);
+                }
+                drop(pin);
+                Ok(chunks)
+            },
+        )
+    }
+
+    /// Plan, prefetch (capped at `safe_batch_cap_bytes()`, including display
+    /// stretch prefetch when needed), and decode a single pointwise tile
+    /// `(level, tx, ty)` with at most one STAC `401`/`403` refresh and reopen.
+    pub(in crate::layers) fn decode_pointwise_tile_with_retry(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        level: u8,
+        tx: u32,
+        ty: u32,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<DecodedTile, RemoteRetryFailure> {
+        self.with_retry(
+            eval_ctx,
+            ctx.cancel,
+            |m| -> Result<DecodedTile, EvalRemoteError> {
+                let mut plan = m.source.plan_pointwise_prefetch(
+                    m.spec,
+                    level,
+                    &[(tx, ty)],
+                    &eval_ctx.runtime.budget,
+                )?;
+                if m.spec.format == PixelFormat::Rgba8UnormSrgb
+                    && m.source.needs_display_stretch(m.nodata_override)
+                    && let Ok(stretch_plan) = m.source.plan_stretch_prefetch(m.nodata_override)
+                {
+                    plan.extend(stretch_plan);
+                }
+                let pin = if let (Some(prefetcher), Some(net)) =
+                    (m.prefetcher.as_ref(), eval_ctx.net())
+                {
+                    let safe_cap = prefetcher.safe_batch_cap_bytes();
+                    prefetcher.prefetch_blocking(&net, plan, 0, Some(safe_cap), ctx.cancel)?
+                } else {
+                    None
+                };
+                let band_ctx = DecodeContext {
+                    nodata_override: m.nodata_override,
+                    ..*ctx
+                };
+                let tile_res = m
+                    .source
+                    .decode_pointwise_tile(m.spec, level, tx, ty, &band_ctx);
+                drop(pin);
+                Ok(tile_res?)
+            },
+        )
+    }
+}
+
 /// Compute the safe per-batch remote prefetch cap (`<= PrefetchBudget / 2`,
 /// floored at one block alignment unit).
 pub(crate) fn safe_remote_batch_cap_bytes(
     band: &BandInputSpec,
     net: Option<&Arc<NetContext>>,
 ) -> usize {
-    let cap = band
-        .prefetcher
-        .as_ref()
-        .map(RemotePrefetcher::budget_cap_bytes)
-        .or_else(|| net.map(|n| n.prefetch_budget_cap_bytes()))
-        .unwrap_or(DEFAULT_LOCAL_BATCH_BYTES);
-    (cap / 2).max(RemotePrefetcher::block_alignment_bytes())
+    band.managed.safe_remote_batch_cap_bytes(net)
 }
 
 /// Trait unifying cancellation and HTTP status inspection across `IoError`,
@@ -171,86 +431,6 @@ pub(in crate::layers) fn with_remote_retry<S, T, E: RemoteRetryError>(
     } else {
         Err(RemoteRetryFailure::Failed(first_err.to_string()))
     }
-}
-
-/// Prefetch `plans[batch_range]` for a remote band on `NetContext`, performing
-/// at most one STAC `401`/`403` refresh + reopen if `refreshed_once` is false.
-fn prefetch_band_batch_with_retry(
-    eval_ctx: &EvalRuntimeCtx,
-    band: &mut BandInputSpec,
-    plans: &[RegionChunkPlan],
-    batch_range: Range<usize>,
-    refreshed_once: &mut bool,
-    cancel: &CancelToken,
-) -> Result<Option<RemotePin>, String> {
-    if cancel.is_cancelled() {
-        return Err("cancelled".to_owned());
-    }
-    if band.prefetcher.is_none() {
-        return Ok(None);
-    }
-    let Some(net) = eval_ctx.net() else {
-        return Err("Offline Mode is enabled".to_owned());
-    };
-    let plan = collect_batch_prefetch_plan(plans, batch_range);
-    if plan.is_empty() {
-        return Ok(None);
-    }
-    with_remote_retry(
-        band,
-        cancel,
-        |b| b.refresh_remote.is_some(),
-        refreshed_once,
-        |b| {
-            let Some(prefetcher) = b.prefetcher.as_ref() else {
-                return Ok(None);
-            };
-            // If a single oversized chunk's aligned footprint exceeds the total
-            // PrefetchBudget cap, skip pinning so `read_region_chunk` streams blocks
-            // safely through `RangeBlockPool` instead of failing with `InvalidInput`.
-            let cap = prefetcher.budget_cap_bytes();
-            prefetcher.prefetch_blocking(&net, plan.clone(), 0, Some(cap), cancel)
-        },
-        |b| {
-            let refreshed = refresh_and_reopen_remote_band_ctx(eval_ctx, b, cancel)?;
-            *b = refreshed;
-            Ok(())
-        },
-    )
-    .map_err(RemoteRetryFailure::into_string)
-}
-
-/// Read a single region chunk, performing at most one STAC `401`/`403` refresh
-/// and reopen if `refreshed_once` is false (covering the oversized-chunk
-/// fallback where `prefetch_band_batch_with_retry` skips pinning).
-fn read_region_chunk_with_retry(
-    eval_ctx: &EvalRuntimeCtx,
-    band: &mut BandInputSpec,
-    chunk_index: u32,
-    cache_policy: ChunkCachePolicy,
-    refreshed_once: &mut bool,
-    ctx: &DecodeContext<'_>,
-) -> Result<RegionChunk, String> {
-    with_remote_retry(
-        band,
-        ctx.cancel,
-        |b| b.refresh_remote.is_some(),
-        refreshed_once,
-        |b| {
-            let band_ctx = DecodeContext {
-                nodata_override: b.nodata_override,
-                ..*ctx
-            };
-            b.source
-                .read_region_chunk(b.spec, chunk_index, cache_policy, &band_ctx)
-        },
-        |b| {
-            let refreshed = refresh_and_reopen_remote_band_ctx(eval_ctx, b, ctx.cancel)?;
-            *b = refreshed;
-            Ok(())
-        },
-    )
-    .map_err(RemoteRetryFailure::into_string)
 }
 
 /// Map a pixel coordinate `(px + 0.5, py + 0.5)` from reference grid `ref_frame`
@@ -452,11 +632,10 @@ impl BandWindowReader {
         band: &mut BandInputSpec,
         rects: &[PixelRect],
         cache_policy: ChunkCachePolicy,
-        refreshed_once: &mut bool,
         ctx: &DecodeContext<'_>,
     ) -> Result<Self, String> {
         let mut reader = Self::new();
-        reader.update_for_rects(eval_ctx, band, rects, cache_policy, refreshed_once, ctx)?;
+        reader.update_for_rects(eval_ctx, band, rects, cache_policy, ctx)?;
         Ok(reader)
     }
 
@@ -466,7 +645,6 @@ impl BandWindowReader {
         band: &mut BandInputSpec,
         rect: PixelRect,
         cache_policy: ChunkCachePolicy,
-        refreshed_once: &mut bool,
         ctx: &DecodeContext<'_>,
     ) -> Result<Self, String> {
         Self::decode_rects(
@@ -474,7 +652,6 @@ impl BandWindowReader {
             band,
             std::slice::from_ref(&rect),
             cache_policy,
-            refreshed_once,
             ctx,
         )
     }
@@ -485,18 +662,9 @@ impl BandWindowReader {
         band: &mut BandInputSpec,
         rects: &[PixelRect],
         cache_policy: ChunkCachePolicy,
-        refreshed_once: &mut bool,
         ctx: &DecodeContext<'_>,
     ) -> Result<(), String> {
-        self.update_for_rects_inner(
-            eval_ctx,
-            band,
-            rects,
-            None,
-            cache_policy,
-            refreshed_once,
-            ctx,
-        )
+        self.update_for_rects_inner(eval_ctx, band, rects, None, cache_policy, ctx)
     }
 
     /// Variant of [`Self::update_for_rects`] for row-major sliding-window scans
@@ -518,7 +686,6 @@ impl BandWindowReader {
         keep_y0: u32,
         max_bytes: usize,
         cache_policy: ChunkCachePolicy,
-        refreshed_once: &mut bool,
         ctx: &DecodeContext<'_>,
     ) -> Result<(), String> {
         self.update_for_rects_inner(
@@ -527,15 +694,10 @@ impl BandWindowReader {
             std::slice::from_ref(&rect),
             Some((keep_x0, keep_y0, max_bytes)),
             cache_policy,
-            refreshed_once,
             ctx,
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal sliding chunk cache update helper"
-    )]
     fn update_for_rects_inner(
         &mut self,
         eval_ctx: &EvalRuntimeCtx,
@@ -543,7 +705,6 @@ impl BandWindowReader {
         rects: &[PixelRect],
         retain_budget: Option<(u32, u32, usize)>,
         cache_policy: ChunkCachePolicy,
-        refreshed_once: &mut bool,
         ctx: &DecodeContext<'_>,
     ) -> Result<(), String> {
         let mut needed = HashSet::new();
@@ -553,8 +714,9 @@ impl BandWindowReader {
                 continue;
             }
             let rect_plans = band
+                .managed
                 .source
-                .plan_region_chunks(band.spec, rect)
+                .plan_region_chunks(band.managed.spec, rect)
                 .map_err(|e| e.to_string())?;
             for plan in rect_plans {
                 if needed.insert(plan.chunk_index) {
@@ -627,14 +789,12 @@ impl BandWindowReader {
                 RemotePrefetcher::block_alignment_bytes(),
             );
             'batches: for range in batches {
-                let _pin = match prefetch_band_batch_with_retry(
-                    eval_ctx,
-                    band,
-                    &missing,
-                    range.clone(),
-                    refreshed_once,
-                    ctx.cancel,
-                ) {
+                let batch_plan = collect_batch_prefetch_plan(&missing, range.clone());
+                let _pin = match band
+                    .managed
+                    .prefetch_plan_with_retry(eval_ctx, &batch_plan, ctx.cancel)
+                    .map_err(RemoteRetryFailure::into_string)
+                {
                     Ok(pin) => pin,
                     Err(err) => {
                         res = Err(err);
@@ -642,14 +802,11 @@ impl BandWindowReader {
                     }
                 };
                 for plan in &missing[range] {
-                    match read_region_chunk_with_retry(
-                        eval_ctx,
-                        band,
-                        plan.chunk_index,
-                        cache_policy,
-                        refreshed_once,
-                        ctx,
-                    ) {
+                    match band
+                        .managed
+                        .read_region_chunk_with_retry(eval_ctx, plan.chunk_index, cache_policy, ctx)
+                        .map_err(RemoteRetryFailure::into_string)
+                    {
                         Ok(chunk) => {
                             self.chunks.push(chunk);
                             changed = true;
@@ -1029,19 +1186,20 @@ mod tests {
             .expect("frame"),
         );
         let mut band = BandInputSpec {
-            source,
+            managed: ManagedBandSource::new(
+                source,
+                stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
+                NodataOverride::Source,
+                None,
+                None,
+            ),
             frame,
-            spec: stream_spec_for_band(BandKey::Index(0), PixelFormat::R32Float),
-            nodata_override: NodataOverride::Source,
-            prefetcher: None,
             qa_maskable_nodata: None,
             units: None,
             vertical_to_metres: 1.0,
             value_scale: 1.0,
-            refresh_remote: None,
         };
         let decode_ctx = eval_ctx.decode_context(&shutdown);
-        let mut refreshed_once = false;
 
         let mut reader = BandWindowReader::new();
         // 1. Load chunk 0 ([0..16, 0..16], value 10.0).
@@ -1051,7 +1209,6 @@ mod tests {
                 &mut band,
                 &[PixelRect::new(0, 0, 16, 16)],
                 ChunkCachePolicy::ReadOnly,
-                &mut refreshed_once,
                 &decode_ctx,
             )
             .expect("chunk 0 load succeeds");
@@ -1068,7 +1225,6 @@ mod tests {
                 &mut band,
                 &[PixelRect::new(16, 0, 16, 16), PixelRect::new(0, 16, 16, 16)],
                 ChunkCachePolicy::ReadOnly,
-                &mut refreshed_once,
                 &decode_ctx,
             )
             .expect_err("chunk 2 failure must propagate");

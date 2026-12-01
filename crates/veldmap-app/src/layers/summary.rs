@@ -205,7 +205,7 @@ pub(super) fn build_scientific_categorical_summaries(
     style: &LayerStyle,
 ) -> (Option<ScientificSummary>, Option<CategoricalSummary>) {
     let active_spec = asset.meta().spec;
-    let desc = asset.source().description();
+    let desc = asset.description();
     let active_band_info = desc.band_info(active_spec.band);
     let sci = style.scientific();
     let scientific =
@@ -418,7 +418,7 @@ fn band_math_summary_fields(
 ) -> LayerKindSummaryFields {
     let (width, height, source_pixel_size_m, footprint, crs_label, datum_warning) =
         if let Some(ref_asset) = bm.reference_asset() {
-            let ref_desc = ref_asset.source().description();
+            let ref_desc = ref_asset.description();
             let ref_geo = ref_asset.geo();
             (
                 ref_desc.width,
@@ -660,7 +660,7 @@ impl OverlayLayer {
                     );
                 }
                 let spec = asset.meta().spec;
-                let info = asset.source().description().band_info(spec.band);
+                let info = asset.description().band_info(spec.band);
                 let title = match info.map(format_band_label) {
                     Some(bt) => format!("{} · {bt}", self.name()),
                     None => self.name().to_owned(),
@@ -768,7 +768,7 @@ impl OverlayLayer {
                 local_lens,
                 role_overrides,
             } => {
-                let desc = asset.source().description();
+                let desc = asset.description();
                 single_raster_summary_fields(
                     self,
                     asset,

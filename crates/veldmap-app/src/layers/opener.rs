@@ -204,3 +204,40 @@ pub(super) fn open_remote_cog_source(
     prefetcher.release_head_pin();
     Ok((source, frame))
 }
+
+const REFRESH_MISMATCH_ERR: &str = "refreshed remote COG changed identity or layout; reload layer";
+
+/// Validate that a STAC `401`/`403` refreshed remote [`RasterSource`] preserves
+/// the exact content identity (`fingerprint`, `source_id`), pyramid geometry
+/// (`width`, `height`, `levels`), and per-band layout (`band_key`, `index`,
+/// `pixel_format`, `sample_type`, `channels`, `has_alpha`) of `old` before
+/// swapping it into a live asset or sync evaluation handle.
+pub(super) fn validate_refreshed_source_matches(
+    old: &dyn RasterSource,
+    new: &dyn RasterSource,
+) -> Result<(), String> {
+    if new.fingerprint() != old.fingerprint() || new.source_id() != old.source_id() {
+        return Err(REFRESH_MISMATCH_ERR.to_owned());
+    }
+    let old_desc = old.description();
+    let new_desc = new.description();
+    if new_desc.width != old_desc.width
+        || new_desc.height != old_desc.height
+        || new_desc.levels != old_desc.levels
+        || new_desc.bands.len() != old_desc.bands.len()
+    {
+        return Err(REFRESH_MISMATCH_ERR.to_owned());
+    }
+    for (a, b) in old_desc.bands.iter().zip(&new_desc.bands) {
+        if a.band_key != b.band_key
+            || a.index != b.index
+            || a.pixel_format != b.pixel_format
+            || a.sample_type != b.sample_type
+            || a.channels != b.channels
+            || a.has_alpha != b.has_alpha
+        {
+            return Err(REFRESH_MISMATCH_ERR.to_owned());
+        }
+    }
+    Ok(())
+}

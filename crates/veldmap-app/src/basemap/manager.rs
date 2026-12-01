@@ -28,6 +28,7 @@ use super::xyz_overlays::XyzOverlayLayer;
 use super::{BasemapStatusSnapshot, BasemapSyncOutcome, LiveStreamStatus};
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadBatchReport, UploadSender};
 use crate::storage::settings::{BasemapConfigView, BasemapSelection, XyzSettings};
+use crate::tile_writer::TileWriteHandle;
 
 /// Attribution string displayed for the bundled public-domain Blue Marble
 /// offline basemap.
@@ -60,6 +61,7 @@ fn spec_from_config(config: BasemapConfigView<'_>) -> Result<Option<LiveBasemapS
 pub(crate) struct TileStreamManagerDeps<'a> {
     pub(crate) config: BasemapConfigView<'a>,
     pub(crate) disk_cache: Option<Arc<TileDiskCache>>,
+    pub(crate) tile_writer: Option<TileWriteHandle>,
     pub(crate) net: Option<Arc<NetContext>>,
     pub(crate) net_init_error: Option<String>,
     pub(crate) offline_mode: bool,
@@ -118,6 +120,7 @@ impl TileStreamManager {
         let TileStreamManagerDeps {
             config,
             disk_cache,
+            tile_writer,
             net,
             net_init_error,
             offline_mode,
@@ -141,8 +144,9 @@ impl TileStreamManager {
             shutdown: decode_shutdown,
             polar_rim: Arc::clone(&polar_rim),
         });
-        let blob_store: Option<Arc<dyn TileBlobStore>> =
-            disk_cache.map(|cache| Arc::new(SqliteBlobStore(cache)) as Arc<dyn TileBlobStore>);
+        let blob_store: Option<Arc<dyn TileBlobStore>> = disk_cache.map(|cache| {
+            Arc::new(SqliteBlobStore::new(cache, tile_writer)) as Arc<dyn TileBlobStore>
+        });
 
         let (live_pipeline, live_pipeline_factory, live_pipeline_error) = match net {
             Some(net_ctx) => (

@@ -31,10 +31,10 @@ use veldmap_storage::TileDiskCache;
 use crate::colormap::ColorbarInfo;
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadBatchReport, UploadSender};
 use crate::render::{DrawOverlayLayer, ScratchDemand};
+use crate::tile_writer::TileWriteHandle;
 use crate::worker::SingleThreadWorker;
 
 use super::cursor::CursorProber;
-use super::disk_cache::TileWriteWorker;
 use super::frame::{LayerFrameCtx, PrepareFrameCtx, finish_scheduled_layer, prepare_layer_wanted};
 use super::io_worker::{OverlayIoCmd, OverlayIoResult, spawn_overlay_io_worker};
 use super::jobs::{BandStatsTracker, ScheduledAssetWork, schedule_assets_two_sweep_round_robin};
@@ -59,6 +59,7 @@ pub(super) fn alloc_seq(counter: &mut u64) -> u64 {
 pub(crate) struct OverlayManagerDeps {
     pub(crate) budget: MemoryBudget,
     pub(crate) disk_cache: Option<Arc<TileDiskCache>>,
+    pub(crate) tile_writer: Option<TileWriteHandle>,
     pub(crate) net: Option<Arc<NetContext>>,
     pub(crate) fast_pool: DecodePoolHandle,
     pub(crate) bulk_pool: DecodePoolHandle,
@@ -94,13 +95,11 @@ pub(crate) struct OverlayManager {
     next_layer_id: u64,
     next_relaid: u64,
     next_async_open_seq: u64,
-    workspace_epoch: u64,
     workspace_cancel: CancelToken,
     overlay_rev: u64,
     summaries_cache: Mutex<Option<CachedLayerSummaries>>,
     runtime: Arc<OverlayRuntime>,
     remote_pool: Option<DecodePool>,
-    tile_writer: Option<TileWriteWorker>,
     remote_opener: RemoteOpenTracker,
     cursor: CursorProber,
     click_inspect: super::cursor::ClickInspector,
@@ -173,6 +172,7 @@ impl OverlayManager {
         let OverlayManagerDeps {
             budget,
             disk_cache,
+            tile_writer,
             net,
             fast_pool,
             bulk_pool,
@@ -189,17 +189,10 @@ impl OverlayManager {
             },
             shutdown.clone(),
         );
-        let (tile_writer, tile_write_handle) = match &disk_cache {
-            Some(disk) => {
-                let (worker, handle) = TileWriteWorker::spawn(Arc::clone(disk), shutdown.clone());
-                (Some(worker), Some(handle))
-            }
-            None => (None, None),
-        };
         let runtime = Arc::new(OverlayRuntime::new(OverlayRuntimeDeps {
             budget,
             disk_cache,
-            tile_writer: tile_write_handle,
+            tile_writer,
             net,
             fast_pool,
             bulk_pool,
@@ -209,20 +202,19 @@ impl OverlayManager {
             shutdown,
         }));
         let workspace_cancel = runtime.shutdown.child_token();
+        let remote_opener = RemoteOpenTracker::new(runtime.item_flight_cache().clone());
         let io_worker = spawn_overlay_io_worker(Arc::clone(&runtime));
         Self {
             stack: LayerStack::default(),
             next_layer_id: 1,
             next_relaid: 1,
             next_async_open_seq: 1,
-            workspace_epoch: 1,
             workspace_cancel,
             overlay_rev: 1,
             summaries_cache: Mutex::new(None),
             runtime,
             remote_pool: Some(remote_pool),
-            tile_writer,
-            remote_opener: RemoteOpenTracker::new(),
+            remote_opener,
             cursor: CursorProber::new(),
             click_inspect: super::cursor::ClickInspector::new(),
             io_worker,
@@ -368,8 +360,8 @@ impl OverlayManager {
             .ok_or_else(|| "Selected raster layer is no longer loaded".to_owned())?;
         super::eval::snapshot_layer_for_analytics(
             layer,
-            self.workspace_epoch,
-            self.remote_opener.item_flight_cache(),
+            self.runtime.workspace_epoch(),
+            self.runtime.item_flight_cache().clone(),
             Arc::clone(&self.runtime),
         )
     }
@@ -926,8 +918,8 @@ impl OverlayManager {
             .ok_or_else(|| "Selected layer is no longer loaded".to_owned())?;
         super::eval::snapshot_layer_for_geotiff_export(
             layer,
-            self.workspace_epoch,
-            self.remote_opener.item_flight_cache(),
+            self.runtime.workspace_epoch(),
+            self.runtime.item_flight_cache().clone(),
             Arc::clone(&self.runtime),
         )
     }
@@ -944,8 +936,8 @@ impl OverlayManager {
             pt,
             &self.stack,
             &self.runtime,
-            self.workspace_epoch,
-            self.remote_opener.item_flight_cache(),
+            self.runtime.workspace_epoch(),
+            self.runtime.item_flight_cache().clone(),
             swipe_filter,
         );
     }
@@ -968,8 +960,8 @@ impl OverlayManager {
     }
 
     /// Phase 1 shutdown: cancel active workspace opens, overlay passes,
-    /// pointwise jobs, reloads, cursor probes, and close the I/O and
-    /// tile-write worker channels.
+    /// pointwise jobs, reloads, cursor probes, and close the local I/O worker
+    /// channel.
     pub(crate) fn begin_shutdown(&mut self) {
         self.bump_overlay_rev();
         self.workspace_cancel.cancel();
@@ -992,21 +984,15 @@ impl OverlayManager {
         self.cursor.cancel();
         self.click_inspect.clear();
         self.io_worker.close_channel();
-        if let Some(writer) = &self.tile_writer {
-            writer.close();
-        }
     }
 
-    /// Phase 3 shutdown: deterministically join the remote I/O pool, overlay
-    /// I/O worker, and offloaded tile-write worker.
+    /// Phase 3 shutdown: deterministically join the remote I/O pool and local
+    /// overlay I/O worker.
     pub(crate) fn finish_shutdown(&mut self) {
         if let Some(pool) = self.remote_pool.take() {
             pool.shutdown();
         }
         self.io_worker.join();
-        if let Some(mut writer) = self.tile_writer.take() {
-            writer.join();
-        }
     }
 }
 

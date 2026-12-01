@@ -199,7 +199,7 @@ impl OverlayLayer {
             .as_deref()
             .map(|spec| {
                 super::local_lens::sanitize_role_overrides(
-                    asset.source().description(),
+                    asset.description(),
                     &spec.role_overrides,
                 )
             })
@@ -272,13 +272,11 @@ impl OverlayLayer {
         } else {
             spec.title
         };
+        let origin = LayerOrigin::remote(spec.meta, spec.prefetcher, Arc::clone(&spec.source));
         Self::from_single_parts(SingleLayerInit {
             id: spec.id,
             name,
-            origin: LayerOrigin::Remote {
-                meta: spec.meta,
-                prefetcher: spec.prefetcher,
-            },
+            origin,
             source: spec.source,
             frame: spec.frame,
             options: spec.options,

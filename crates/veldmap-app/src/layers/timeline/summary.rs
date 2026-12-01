@@ -69,7 +69,7 @@ impl TimelineLayerData {
             .collect();
 
         let dims = self.any_ready_content().map(|c| {
-            let d = c.reference_asset().source().description();
+            let d = c.reference_asset().description();
             (d.width, d.height)
         });
 
@@ -96,7 +96,7 @@ impl TimelineLayerData {
                         let (sci, cat) = build_scientific_categorical_summaries(asset, style);
                         let is_display = asset.meta().spec.format
                             == veldmap_core::tile::PixelFormat::Rgba8UnormSrgb;
-                        let desc = asset.source().description();
+                        let desc = asset.description();
                         let src_nd = desc
                             .band_info(asset.meta().spec.band)
                             .and_then(|b| b.nodata)

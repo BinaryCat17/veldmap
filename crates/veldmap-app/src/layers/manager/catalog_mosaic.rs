@@ -143,7 +143,7 @@ impl OverlayManager {
     /// Reconcile in-flight Tier-1 discoveries, Tier-2 batch hydrations, remote
     /// COG / BandSet scene opens, and off-screen stream cancellations for `id`.
     pub(super) fn sync_catalog_mosaic(&mut self, id: LayerId, settled: bool) {
-        let workspace_epoch = self.workspace_epoch;
+        let workspace_epoch = self.runtime.workspace_epoch();
         let workspace_cancel = self.workspace_cancel.clone();
         let halted = self.runtime.is_auto_streaming_halted();
         let has_net = self.runtime.net().is_some();
@@ -364,9 +364,10 @@ impl OverlayManager {
                 frame,
             }) => {
                 let relaid = alloc_seq(&mut self.next_relaid);
+                let origin = LayerOrigin::remote(meta, prefetcher, Arc::clone(&source));
                 let (asset, _style) = build_single_raster_parts(SingleRasterPartsInput {
                     name: provenance.scene_id.clone(),
-                    origin: LayerOrigin::Remote { meta, prefetcher },
+                    origin,
                     source,
                     frame,
                     crs_override: None,

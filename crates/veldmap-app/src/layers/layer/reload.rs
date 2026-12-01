@@ -132,7 +132,7 @@ impl OverlayLayer {
             asset.geo_mut().set_crs_override_epoch(old_epoch);
             if role_overrides.is_empty() && !old_role_overrides.is_empty() {
                 *role_overrides = super::super::local_lens::sanitize_role_overrides(
-                    asset.source().description(),
+                    asset.description(),
                     &old_role_overrides,
                 );
             }
