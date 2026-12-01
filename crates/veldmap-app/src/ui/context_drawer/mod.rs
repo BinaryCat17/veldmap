@@ -24,7 +24,7 @@ use veldmap_core::clock::SceneTemporalMode;
 use veldmap_core::domain::DomainPack;
 
 use crate::analytics::{
-    AgronomyAlertConfig, AnalyticsMode, AnalyticsProgress, AnalyticsResult, BurnSeverityClass,
+    AnalyticsMode, AnalyticsProgress, AnalyticsResult, AnalyticsViewConfig, BurnSeverityClass,
     ChoroplethMetric, FieldAlertStatus, ZonalSeriesResult, ZonalSortColumn,
     build_zonal_summary_rows, find_slope_secondary_metric, sort_zonal_summary_rows,
 };
@@ -45,7 +45,9 @@ use super::analytics::{
     status_color,
 };
 use super::layers::LayerUiAction;
-use super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use super::{
+    BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
+};
 
 use agronomy::show_agronomy_section;
 use cadastral::show_cadastral_section;
@@ -140,19 +142,13 @@ pub(crate) enum ContextDrawerTab {
     ParcelTable,
 }
 
-/// Transient presentation state for the collapsible Right Context Drawer.
+/// Transient presentation chrome state for the collapsible Right Context Drawer.
 #[derive(Clone, Debug)]
 pub(crate) struct ContextDrawerState {
     pub(crate) open: bool,
     pub(crate) tab: ContextDrawerTab,
     pub(crate) analytics: AnalyticsPanelState,
-    pub(crate) choropleth_metric: ChoroplethMetric,
-    pub(crate) choropleth_colormap: ColormapId,
-    pub(crate) zonal_sort_col: ZonalSortColumn,
-    pub(crate) zonal_sort_asc: bool,
     pub(crate) forestry_include_dem_slope: bool,
-    pub(crate) alert_config: AgronomyAlertConfig,
-    pub(crate) ref_epoch_pos: Option<usize>,
     pub(crate) cadastral_vector_id: Option<VectorLayerId>,
     pub(crate) parcel_search: String,
     pub(crate) parcel_filter_column: Option<String>,
@@ -168,13 +164,7 @@ impl Default for ContextDrawerState {
                 mode: AnalyticsMode::ZonalAoi,
                 ..AnalyticsPanelState::default()
             },
-            choropleth_metric: ChoroplethMetric::Mean,
-            choropleth_colormap: ColormapId::RdYlGn,
-            zonal_sort_col: ZonalSortColumn::Mean,
-            zonal_sort_asc: false,
             forestry_include_dem_slope: true,
-            alert_config: AgronomyAlertConfig::default(),
-            ref_epoch_pos: None,
             cadastral_vector_id: None,
             parcel_search: String::new(),
             parcel_filter_column: None,
@@ -184,8 +174,8 @@ impl Default for ContextDrawerState {
 }
 
 impl ContextDrawerState {
-    /// Declaratively configure drawer defaults for `domain_pack_id` without
-    /// destroying any user layers or cached analytics results.
+    /// Declaratively configure drawer chrome defaults for `domain_pack_id`
+    /// without destroying any user layers or cached analytics results.
     pub(crate) fn apply_domain_pack_defaults(
         &mut self,
         domain_pack_id: &str,
@@ -196,45 +186,10 @@ impl ContextDrawerState {
                 self.open = true;
                 self.tab = ContextDrawerTab::ParcelTable;
             }
-            "agronomy" => {
+            "agronomy" | "forestry" => {
                 self.open = true;
                 self.tab = ContextDrawerTab::Analytics;
                 self.analytics.mode = AnalyticsMode::ZonalAoi;
-                if matches!(
-                    self.zonal_sort_col,
-                    ZonalSortColumn::SlopeDeg | ZonalSortColumn::Severity
-                ) {
-                    self.zonal_sort_col = ZonalSortColumn::Mean;
-                    self.zonal_sort_asc = false;
-                }
-                if matches!(
-                    self.choropleth_metric,
-                    ChoroplethMetric::Off | ChoroplethMetric::SlopeDeg
-                ) {
-                    if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
-                        self.choropleth_colormap = ColormapId::RdYlGn;
-                    }
-                    self.choropleth_metric = ChoroplethMetric::Mean;
-                }
-            }
-            "forestry" => {
-                self.open = true;
-                self.tab = ContextDrawerTab::Analytics;
-                self.analytics.mode = AnalyticsMode::ZonalAoi;
-                if matches!(
-                    self.zonal_sort_col,
-                    ZonalSortColumn::DeltaVsRef | ZonalSortColumn::Alert
-                ) {
-                    self.zonal_sort_col = ZonalSortColumn::Mean;
-                    self.zonal_sort_asc = false;
-                }
-                if matches!(
-                    self.choropleth_metric,
-                    ChoroplethMetric::Off | ChoroplethMetric::DeltaVsRef
-                ) {
-                    self.choropleth_metric = ChoroplethMetric::Mean;
-                    self.choropleth_colormap = ColormapId::RdBu;
-                }
             }
             _ => {
                 // Explore: non-destructive — keep open if results are visible,
@@ -243,10 +198,6 @@ impl ContextDrawerState {
                     self.open = false;
                 }
                 self.tab = ContextDrawerTab::Analytics;
-                if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
-                    self.choropleth_metric = ChoroplethMetric::Mean;
-                    self.choropleth_colormap = ColormapId::RdYlGn;
-                }
             }
         }
     }
@@ -299,13 +250,11 @@ pub(crate) enum ContextDrawerAction {
     Close,
     Analytics(AnalyticsUiAction),
     Layer(Box<LayerUiAction>),
+    Workspace(WorkspaceCommand),
     SelectFeature(Option<FeatureRef>),
     ZoomToFeature(FeatureRef),
     ChoroplethChanged,
-    OpenFileDialog,
-    OpenXyzSettings,
     AddXyzOverlayProfile(String),
-    ActivateStarterSite(&'static str),
     SetSinglePassMode,
     EnableHillshadeDrape,
 }
@@ -402,10 +351,14 @@ fn show_missing_starter_actions(
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         if ui.small_button(label).clicked() {
-            actions.push(ContextDrawerAction::ActivateStarterSite(site_id));
+            actions.push(ContextDrawerAction::Workspace(
+                WorkspaceCommand::ActivateStarterSite(site_id.to_owned()),
+            ));
         }
         if ui.small_button("Open Local File…").clicked() {
-            actions.push(ContextDrawerAction::OpenFileDialog);
+            actions.push(ContextDrawerAction::Workspace(
+                WorkspaceCommand::OpenFileDialog,
+            ));
         }
     });
 }
@@ -422,40 +375,46 @@ pub(super) fn show_choropleth_strip(
     combo_id_salt: &str,
     choices: &[ChoroplethChoice<'_>],
     colormaps: &[ColormapId],
-    state: &mut ContextDrawerState,
+    analytics_view: &mut AnalyticsViewConfig,
     actions: &mut Vec<ContextDrawerAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Globe Fill:").small().strong());
-        let prev_metric = state.choropleth_metric;
+        let prev_metric = analytics_view.choropleth_metric;
         for choice in choices {
-            let active = state.choropleth_metric == choice.metric;
+            let active = analytics_view.choropleth_metric == choice.metric;
             let resp = ui.add_enabled(
                 choice.enabled,
                 egui::Button::selectable(active, egui::RichText::new(choice.label).small()),
             );
             if choice.enabled && resp.clicked() && !active {
-                state.choropleth_metric = choice.metric;
+                analytics_view.choropleth_metric = choice.metric;
                 if let Some(cmap) = choice.default_colormap {
-                    state.choropleth_colormap = cmap;
+                    analytics_view.choropleth_colormap = cmap;
                 }
             }
         }
-        if state.choropleth_metric != ChoroplethMetric::Off {
-            let prev_cmap = state.choropleth_colormap;
+        if analytics_view.choropleth_metric != ChoroplethMetric::Off {
+            let prev_cmap = analytics_view.choropleth_colormap;
             egui::ComboBox::from_id_salt(combo_id_salt)
-                .selected_text(egui::RichText::new(state.choropleth_colormap.label()).small())
+                .selected_text(
+                    egui::RichText::new(analytics_view.choropleth_colormap.label()).small(),
+                )
                 .width(88.0)
                 .show_ui(ui, |ui| {
                     for &id in colormaps {
-                        ui.selectable_value(&mut state.choropleth_colormap, id, id.label());
+                        ui.selectable_value(
+                            &mut analytics_view.choropleth_colormap,
+                            id,
+                            id.label(),
+                        );
                     }
                 });
-            if state.choropleth_colormap != prev_cmap {
+            if analytics_view.choropleth_colormap != prev_cmap {
                 actions.push(ContextDrawerAction::ChoroplethChanged);
             }
         }
-        if state.choropleth_metric != prev_metric {
+        if analytics_view.choropleth_metric != prev_metric {
             actions.push(ContextDrawerAction::ChoroplethChanged);
         }
     });
@@ -464,7 +423,7 @@ pub(super) fn show_choropleth_strip(
 pub(super) fn show_default_choropleth_strip(
     ui: &mut egui::Ui,
     has_multi_epoch: bool,
-    state: &mut ContextDrawerState,
+    analytics_view: &mut AnalyticsViewConfig,
     actions: &mut Vec<ContextDrawerAction>,
 ) {
     let choices = [
@@ -498,7 +457,7 @@ pub(super) fn show_default_choropleth_strip(
             ColormapId::BrBG,
             ColormapId::Inferno,
         ],
-        state,
+        analytics_view,
         actions,
     );
 }
@@ -546,6 +505,7 @@ pub(super) fn show_pixel_series_body(
 pub(crate) fn show_context_drawer(
     ui: &mut egui::Ui,
     inputs: ContextDrawerInputs<'_>,
+    analytics_view: &mut AnalyticsViewConfig,
     state: &mut ContextDrawerState,
 ) -> (Vec<ContextDrawerAction>, Option<egui::Rect>) {
     if !state.open {
@@ -631,11 +591,17 @@ pub(crate) fn show_context_drawer(
                 }
                 ContextDrawerTab::Analytics => {
                     if domain_id == "agronomy" {
-                        show_agronomy_section(ui, &inputs, state, &mut actions);
+                        show_agronomy_section(ui, &inputs, analytics_view, state, &mut actions);
                     } else if domain_id == "forestry" {
-                        show_forestry_section(ui, &inputs, state, &mut actions);
+                        show_forestry_section(ui, &inputs, analytics_view, state, &mut actions);
                     } else {
-                        show_general_analytics_section(ui, &inputs, state, &mut actions);
+                        show_general_analytics_section(
+                            ui,
+                            &inputs,
+                            analytics_view,
+                            state,
+                            &mut actions,
+                        );
                     }
                 }
             }
@@ -647,6 +613,7 @@ pub(crate) fn show_context_drawer(
 fn show_general_analytics_section(
     ui: &mut egui::Ui,
     inputs: &ContextDrawerInputs<'_>,
+    analytics_view: &mut AnalyticsViewConfig,
     state: &mut ContextDrawerState,
     actions: &mut Vec<ContextDrawerAction>,
 ) {
@@ -666,7 +633,7 @@ fn show_general_analytics_section(
     );
 
     if let Some(AnalyticsResult::Zonal(zonal)) = inputs.result {
-        show_default_choropleth_strip(ui, zonal.epochs.len() >= 2, state, actions);
+        show_default_choropleth_strip(ui, zonal.epochs.len() >= 2, analytics_view, actions);
     }
 
     ui.separator();
@@ -732,7 +699,7 @@ pub(super) fn show_zonal_chart_and_table(
     inputs: &ContextDrawerInputs<'_>,
     zonal: &ZonalSeriesResult,
     mode: ZonalTableMode,
-    state: &mut ContextDrawerState,
+    analytics_view: &mut AnalyticsViewConfig,
     analytics_actions: &mut Vec<AnalyticsUiAction>,
 ) {
     let latest_label = zonal
@@ -802,8 +769,16 @@ pub(super) fn show_zonal_chart_and_table(
         analytics_actions,
     );
 
-    let mut rows = build_zonal_summary_rows(zonal, state.ref_epoch_pos, state.alert_config);
-    sort_zonal_summary_rows(&mut rows, state.zonal_sort_col, state.zonal_sort_asc);
+    let mut rows = build_zonal_summary_rows(
+        zonal,
+        analytics_view.ref_epoch_pos,
+        analytics_view.alert_config,
+    );
+    sort_zonal_summary_rows(
+        &mut rows,
+        analytics_view.zonal_sort_col,
+        analytics_view.zonal_sort_asc,
+    );
     let show_severity =
         mode == ZonalTableMode::Forestry && rows.iter().any(|r| r.severity.is_some());
     let (scroll_salt, grid_salt) = match mode {
@@ -820,8 +795,8 @@ pub(super) fn show_zonal_chart_and_table(
                 .striped(true)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    let sort_col = &mut state.zonal_sort_col;
-                    let sort_asc = &mut state.zonal_sort_asc;
+                    let sort_col = &mut analytics_view.zonal_sort_col;
+                    let sort_asc = &mut analytics_view.zonal_sort_asc;
                     let name_label = match mode {
                         ZonalTableMode::Agronomy => "Field",
                         ZonalTableMode::Forestry => "Stand",
@@ -947,7 +922,7 @@ pub(super) fn show_zonal_chart_and_table(
                         match mode {
                             ZonalTableMode::Agronomy => {
                                 if let Some(d) = row.delta_vs_ref {
-                                    let col = if d <= state.alert_config.delta_threshold {
+                                    let col = if d <= analytics_view.alert_config.delta_threshold {
                                         ERROR_TEXT_COLOR
                                     } else if d > 0.01 {
                                         BADGE_RECIPE_COLOR

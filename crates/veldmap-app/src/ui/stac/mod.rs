@@ -19,10 +19,10 @@ use crate::stac::{
     StacCogStreamSpec, StacRecipeAssetView, StacSearchRequest, StacSortOption,
     StacTimelineGroupView, StacTimelineMode, StacViewSnapshot, rolling_days_utc_interval,
 };
-use crate::vectors::{VectorLayerId, VectorLayerSummary};
+use crate::vectors::VectorLayerSummary;
 
-use super::BADGE_RECIPE_COLOR;
 use super::widgets::submitted_with_enter;
+use super::{BADGE_RECIPE_COLOR, WorkspaceCommand};
 
 use aoi_section::show_aoi_section;
 use item_card::show_item_card;
@@ -31,6 +31,7 @@ use search_form::show_search_form;
 /// User intent emitted by the Cloud / STAC panel, applied by `VeldmapApp`.
 #[derive(Clone, Debug)]
 pub(crate) enum StacUiAction {
+    Workspace(WorkspaceCommand),
     Search(StacSearchRequest),
     LoadMore,
     CancelSearch,
@@ -38,7 +39,6 @@ pub(crate) enum StacUiAction {
     DismissError,
     CaptureViewportAoi,
     ToggleDrawAoiBox,
-    UseVectorAoi(VectorLayerId),
     ClearAoi,
     CopyAoiGeoJson,
     CopyAoiWkt,
@@ -60,7 +60,6 @@ pub(crate) enum StacUiAction {
     },
     OpenGlobalDemMosaic,
     OpenLiveSentinel2Mosaic,
-    OpenStacSettings,
 }
 
 /// Transient form/filter state for the Cloud / STAC workbench tab.

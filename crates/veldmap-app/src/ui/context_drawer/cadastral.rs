@@ -18,7 +18,8 @@ use crate::vectors::FeatureRef;
 
 use super::super::layers::LayerUiAction;
 use super::super::layers::vector_card::show_style_and_label_controls;
-use super::super::{BADGE_CLOUD_COLOR, WARN_TEXT_COLOR};
+use super::super::settings::SettingsTab;
+use super::super::{BADGE_CLOUD_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 use super::{ContextDrawerAction, ContextDrawerInputs, ContextDrawerState};
 
 fn show_orthophoto_and_byok_strip(
@@ -53,7 +54,9 @@ fn show_orthophoto_and_byok_strip(
                 .on_hover_text("Open local GeoTIFF orthophoto, .gpkg, .shp, or .geojson")
                 .clicked()
             {
-                actions.push(ContextDrawerAction::OpenFileDialog);
+                actions.push(ContextDrawerAction::Workspace(
+                    WorkspaceCommand::OpenFileDialog,
+                ));
             }
             if inputs.xyz_profile_names.is_empty() {
                 if ui
@@ -63,7 +66,9 @@ fn show_orthophoto_and_byok_strip(
                     )
                     .clicked()
                 {
-                    actions.push(ContextDrawerAction::OpenXyzSettings);
+                    actions.push(ContextDrawerAction::Workspace(
+                        WorkspaceCommand::OpenSettings(SettingsTab::Basemap),
+                    ));
                 }
             } else {
                 egui::ComboBox::from_id_salt("cadastral_byok_xyz_add")
@@ -79,7 +84,9 @@ fn show_orthophoto_and_byok_strip(
                         }
                         ui.separator();
                         if ui.button("Manage BYOK Profiles…").clicked() {
-                            actions.push(ContextDrawerAction::OpenXyzSettings);
+                            actions.push(ContextDrawerAction::Workspace(
+                                WorkspaceCommand::OpenSettings(SettingsTab::Basemap),
+                            ));
                             ui.close();
                         }
                     });
@@ -109,11 +116,15 @@ pub(super) fn show_cadastral_section(
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Open Vector File…").clicked() {
-                    actions.push(ContextDrawerAction::OpenFileDialog);
+                    actions.push(ContextDrawerAction::Workspace(
+                        WorkspaceCommand::OpenFileDialog,
+                    ));
                 }
                 if ui.small_button("Load Cadastral Starter Site").clicked() {
-                    actions.push(ContextDrawerAction::ActivateStarterSite(
-                        STARTER_SITE_CADASTRAL_ID,
+                    actions.push(ContextDrawerAction::Workspace(
+                        WorkspaceCommand::ActivateStarterSite(
+                            STARTER_SITE_CADASTRAL_ID.to_owned(),
+                        ),
                     ));
                 }
             });

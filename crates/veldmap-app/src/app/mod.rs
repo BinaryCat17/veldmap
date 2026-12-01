@@ -33,6 +33,7 @@ use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::Wakeup;
 use veldmap_storage::detect_memory_budget;
 
+use crate::analytics::AnalyticsViewConfig;
 use crate::export::{GeoTiffExportBounds, GeoTiffExportPreview};
 use crate::fonts::build_font_definitions;
 use crate::gpu_tiles::UploadChannelClosed;
@@ -134,7 +135,6 @@ struct UiPanels {
     context_drawer: ContextDrawerState,
     panel_collapse: PanelAutoCollapseState,
     timeline_ribbon: TimelineRibbonState,
-    draw_aoi_active: bool,
     crs_picker: CrsPickerState,
     measure: MeasureUiState,
     vector_editor: VectorEditorUiState,
@@ -155,7 +155,6 @@ impl UiPanels {
             context_drawer: ContextDrawerState::default(),
             panel_collapse: PanelAutoCollapseState::default(),
             timeline_ribbon: TimelineRibbonState::default(),
-            draw_aoi_active: false,
             crs_picker: CrsPickerState::default(),
             measure: MeasureUiState::default(),
             vector_editor: VectorEditorUiState::default(),
@@ -191,12 +190,14 @@ pub struct VeldmapApp {
     deferred_startup_session: Option<WorkspaceSnapshot>,
     workspace_basemap_override: Option<BasemapSelection>,
     active_domain_pack_id: String,
+    analytics_view: AnalyticsViewConfig,
     last_synced_analytics_gen: u64,
     parcel_table_cache: Option<(
         crate::vectors::VectorLayerId,
         u64,
         Arc<crate::vectors::ParcelTableSnapshot>,
     )>,
+    draw_aoi_active: bool,
     swipe: SwipeState,
     png_export: PngExportController,
     geotiff_preview_cache: Option<(GeoTiffPreviewKey, Result<GeoTiffExportPreview, String>)>,
@@ -466,8 +467,10 @@ impl VeldmapApp {
             deferred_startup_session: None,
             workspace_basemap_override: None,
             active_domain_pack_id,
+            analytics_view: AnalyticsViewConfig::default(),
             last_synced_analytics_gen: 0,
             parcel_table_cache: None,
+            draw_aoi_active: false,
             swipe: SwipeState::default(),
             png_export,
             geotiff_preview_cache: None,
@@ -586,13 +589,13 @@ impl VeldmapApp {
             }
         });
 
-        let cd = &self.panels.context_drawer;
+        let av = &self.analytics_view;
         let kpi_table = png_export::build_export_kpi_table(png_export::ExportKpiInputs {
             domain_pack_id: &self.active_domain_pack_id,
             analytics_result: self.scene.analytics().result(),
-            ref_epoch_pos: cd.ref_epoch_pos,
-            alert_config: cd.alert_config,
-            zonal_sort: (cd.zonal_sort_col, cd.zonal_sort_asc),
+            ref_epoch_pos: av.ref_epoch_pos,
+            alert_config: av.alert_config,
+            zonal_sort: (av.zonal_sort_col, av.zonal_sort_asc),
             parcel_table: parcel_snap.as_deref(),
         });
         png_export::freeze_pending_png_export(
@@ -755,7 +758,7 @@ impl eframe::App for VeldmapApp {
             &mut self.panels.context_drawer.open,
         ) {
             if !self.panels.context_drawer.open {
-                self.scene.mutate_analytics(|a| a.clear_highlight());
+                self.close_context_drawer();
             }
             needs_repaint = true;
         }

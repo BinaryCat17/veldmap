@@ -4,7 +4,7 @@
 use eframe::egui;
 
 use crate::stac::StacViewSnapshot;
-use crate::ui::WARN_TEXT_COLOR;
+use crate::ui::{WARN_TEXT_COLOR, WorkspaceCommand};
 use crate::vectors::VectorLayerSummary;
 
 use super::{StacUiAction, StacUiState};
@@ -42,7 +42,9 @@ pub(super) fn show_aoi_section(
                 for vec_layer in vectors.iter().filter(|v| v.has_polygons) {
                     if ui.button(&vec_layer.name).clicked() {
                         state.clear_copy_notice();
-                        actions.push(StacUiAction::UseVectorAoi(vec_layer.id));
+                        actions.push(StacUiAction::Workspace(
+                            WorkspaceCommand::UseVectorAsStacAoi(vec_layer.id),
+                        ));
                         ui.close();
                     }
                 }

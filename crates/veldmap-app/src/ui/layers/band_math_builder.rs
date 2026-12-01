@@ -417,7 +417,9 @@ pub(in crate::ui) fn show_band_math_builder_embedded(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Open Local File…").clicked() {
-                actions.push(LayerUiAction::OpenFileDialog);
+                actions.push(LayerUiAction::Workspace(
+                    crate::ui::WorkspaceCommand::OpenFileDialog,
+                ));
             }
             if ui.small_button("Attach COP-DEM GLO-30").clicked() {
                 eo_actions.push(EoToolsAction::AttachCopDemGlo30);

@@ -17,24 +17,23 @@ use crate::format::display_name_from_path;
 use crate::storage::session::{CameraBookmark, MAX_BOOKMARKS};
 use crate::storage::settings::BasemapSelection;
 
-use super::WARN_TEXT_COLOR;
 use super::basemap::{BasemapUiAction, show_toolbar_controls};
 use super::eo_tools::EoToolKind;
 use super::omnibar::{OmnibarAction, OmnibarInputs, OmnibarUiState, show_omnibar};
 use super::widgets::submitted_with_enter;
+use super::{WARN_TEXT_COLOR, WorkspaceCommand};
 
 /// User intent emitted by the top workstation toolbar and applied by
 /// `VeldmapApp`.
 #[derive(Clone, Debug)]
 pub(crate) enum ToolbarAction {
-    OpenFileDialog,
+    Workspace(WorkspaceCommand),
     OpenPathPrompt,
     OpenRecentFile(PathBuf),
     ClearRecentFiles,
     SaveProjectDialog,
     OpenProjectDialog,
     OpenExportPngModal,
-    OpenExportGeoTiffModal,
     ToggleSidebar,
     OpenEoTool(EoToolKind),
     ToggleQuickHelp,
@@ -203,7 +202,7 @@ pub(crate) fn show_top_toolbar(
                 )
                 .clicked()
             {
-                actions.push(ToolbarAction::OpenFileDialog);
+                actions.push(ToolbarAction::Workspace(WorkspaceCommand::OpenFileDialog));
             }
 
             ui.menu_button("Project", |ui| {
@@ -246,7 +245,9 @@ pub(crate) fn show_top_toolbar(
                     )
                     .clicked()
                 {
-                    actions.push(ToolbarAction::OpenExportGeoTiffModal);
+                    actions.push(ToolbarAction::Workspace(
+                        WorkspaceCommand::OpenExportGeoTiff(None),
+                    ));
                     ui.close();
                 }
             });

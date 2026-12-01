@@ -85,6 +85,14 @@ impl VeldmapApp {
             })
     }
 
+    fn apply_domain_pack_view_defaults(&mut self, has_active_result: bool) {
+        self.analytics_view
+            .apply_domain_pack_defaults(&self.active_domain_pack_id);
+        self.panels
+            .context_drawer
+            .apply_domain_pack_defaults(&self.active_domain_pack_id, has_active_result);
+    }
+
     /// Switch the active [`DomainPack`] by ID (falling back to `"explore"` if
     /// unknown) non-destructively: preserves all loaded user layers/vectors,
     /// tailors Right Context Drawer visibility/mode, gently aligns any
@@ -95,13 +103,11 @@ impl VeldmapApp {
         if self.active_domain_pack_id == resolved {
             return;
         }
-        self.active_domain_pack_id = resolved.clone();
+        self.active_domain_pack_id = resolved;
         let pack = self.active_domain_pack();
 
         let has_result = self.scene.analytics().result().is_some();
-        self.panels
-            .context_drawer
-            .apply_domain_pack_defaults(&resolved, has_result);
+        self.apply_domain_pack_view_defaults(has_result);
 
         // Non-destructively align already-loaded live catalog mosaic lenses and
         // already-loaded terrain drape visibility without spawning or removing
@@ -139,7 +145,7 @@ impl VeldmapApp {
     /// zonal result's vector layer (honoring `outline_only: true` starter AOIs
     /// without mutating persisted `VectorStyle`).
     pub(super) fn sync_analytics_choropleth(&mut self) -> bool {
-        let metric = self.panels.context_drawer.choropleth_metric;
+        let metric = self.analytics_view.choropleth_metric;
         let show_choropleth = self.panels.context_drawer.tab == ContextDrawerTab::Analytics
             && metric != ChoroplethMetric::Off;
 
@@ -157,14 +163,14 @@ impl VeldmapApp {
         };
         let rows = build_zonal_summary_rows(
             zonal,
-            self.panels.context_drawer.ref_epoch_pos,
-            self.panels.context_drawer.alert_config,
+            self.analytics_view.ref_epoch_pos,
+            self.analytics_view.alert_config,
         );
         let colors = build_zonal_choropleth_colors(
             &rows,
             table.len(),
             metric,
-            self.panels.context_drawer.choropleth_colormap,
+            self.analytics_view.choropleth_colormap,
             DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
         )
         .map(std::sync::Arc::new);
@@ -188,9 +194,7 @@ impl VeldmapApp {
             RestoreTrackerMode::SessionRestore,
             false,
         );
-        self.panels
-            .context_drawer
-            .apply_domain_pack_defaults(&self.active_domain_pack_id, false);
+        self.apply_domain_pack_view_defaults(false);
     }
 
     fn restore_workspace_contents(
@@ -430,9 +434,7 @@ impl VeldmapApp {
         let mut workspace = site.workspace.clone();
         workspace.normalize();
         self.apply_workspace_snapshot(workspace, trust, &[]);
-        self.panels
-            .context_drawer
-            .apply_domain_pack_defaults(&self.active_domain_pack_id, false);
+        self.apply_domain_pack_view_defaults(false);
         let _ = self.scene.clear_vector_analytics_color_overrides();
         if self.scene.is_offline() && has_remote {
             self.set_status_notice(format!(
@@ -468,9 +470,7 @@ impl VeldmapApp {
             AuthTrust::ImportedProject,
             std::slice::from_ref(&source_path.to_path_buf()),
         );
-        self.panels
-            .context_drawer
-            .apply_domain_pack_defaults(&self.active_domain_pack_id, false);
+        self.apply_domain_pack_view_defaults(false);
         let _ = self.scene.clear_vector_analytics_color_overrides();
         self.set_status_notice(format!(
             "Loaded project {}",

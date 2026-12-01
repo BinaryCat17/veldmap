@@ -170,7 +170,9 @@ fn show_chm_handoff_banner(
                         .on_hover_text("Open a local GeoTIFF DSM / elevation raster")
                         .clicked()
                 {
-                    layer_actions.push(LayerUiAction::OpenFileDialog);
+                    layer_actions.push(LayerUiAction::Workspace(
+                        crate::ui::WorkspaceCommand::OpenFileDialog,
+                    ));
                 }
             });
         }

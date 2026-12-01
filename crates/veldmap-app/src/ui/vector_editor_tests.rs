@@ -139,7 +139,12 @@ fn vector_editor_window_renders_and_emits_actions_at_desktop_and_narrow_viewport
             let (acts, _) = show_vector_editor_window(ui.ctx(), &summary, &layers, &mut ui_state);
             acts.into_iter().next()
         });
-        assert_eq!(zonal_act, Some(VectorEditorAction::PromoteToZonalAnalytics));
+        assert_eq!(
+            zonal_act,
+            Some(VectorEditorAction::Workspace(
+                WorkspaceCommand::AnalyzeVectorAoi(VectorLayerId::from_raw_for_test(3))
+            ))
+        );
 
         let draft_summary = sample_editor_summary(shp_policy.clone(), VectorEditTool::DrawPolygon);
         let finish_act = harness.click_text("Finish", |ui| {

@@ -343,7 +343,9 @@ pub(super) fn show_vector_card(
                         .on_hover_text("Use this polygon layer as the Cloud / STAC search AOI")
                         .clicked()
                 {
-                    actions.push(LayerUiAction::UseVectorAsStacAoi(layer.id));
+                    actions.push(LayerUiAction::Workspace(
+                        crate::ui::WorkspaceCommand::UseVectorAsStacAoi(layer.id),
+                    ));
                 }
                 if layer.has_polygons
                     && ui
@@ -351,7 +353,9 @@ pub(super) fn show_vector_card(
                         .on_hover_text("Open Analytics zonal statistics for this polygon AOI")
                         .clicked()
                 {
-                    actions.push(LayerUiAction::AnalyzeVectorAoi(layer.id));
+                    actions.push(LayerUiAction::Workspace(
+                        crate::ui::WorkspaceCommand::AnalyzeVectorAoi(layer.id),
+                    ));
                 }
                 if ui
                     .small_button("Edit")

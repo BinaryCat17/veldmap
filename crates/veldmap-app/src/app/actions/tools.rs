@@ -5,17 +5,15 @@
 use eframe::egui;
 use veldmap_core::clock::SceneTemporalMode;
 
-use crate::analytics::AnalyticsMode;
 use crate::layers::{LayerId, OverlayEdit, ReliefEdit};
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::terrain::ReliefMode;
 use crate::ui::analytics::AnalyticsUiAction;
-use crate::ui::context_drawer::{ContextDrawerAction, ContextDrawerTab};
+use crate::ui::context_drawer::ContextDrawerAction;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::hud::SwipeHudAction;
 use crate::ui::layers::LayerUiAction;
 use crate::ui::measure::MeasureAction;
-use crate::ui::settings::SettingsTab;
 use crate::ui::vector_editor::{UnsavedPromptAction, VectorEditorAction};
 use crate::vectors::{
     EditSavePolicy, ProjectedEditHandle, VectorEdit, VectorEditTool, VectorFormatKind,
@@ -72,10 +70,7 @@ impl VeldmapApp {
                     self.scene.mutate_measure(|m| m.clear());
                     self.set_viewport_tool(ViewportToolMode::Navigate, None);
                     let (vec_id, name, _) = self.scene.add_drawn_polygon_aoi(poly);
-                    self.panels.context_drawer.open = true;
-                    self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
-                    self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
-                    self.panels.context_drawer.analytics.selected_vector_id = Some(vec_id);
+                    self.open_analytics_zonal(Some(vec_id));
                     self.set_status_notice(format!("Saved '{name}' for Zonal Stats."));
                 }
                 true
@@ -95,12 +90,14 @@ impl VeldmapApp {
         for action in actions {
             match action {
                 ContextDrawerAction::Close => {
-                    self.panels.context_drawer.open = false;
-                    self.scene.mutate_analytics(|a| a.clear_highlight());
+                    self.close_context_drawer();
                     needs_repaint = true;
                 }
                 ContextDrawerAction::Analytics(act) => analytics_actions.push(act),
                 ContextDrawerAction::Layer(act) => layer_actions.push(*act),
+                ContextDrawerAction::Workspace(cmd) => {
+                    needs_repaint |= self.apply_workspace_command(cmd, frame);
+                }
                 ContextDrawerAction::SelectFeature(fref) => {
                     needs_repaint |= self.scene.select_feature(fref);
                 }
@@ -114,19 +111,8 @@ impl VeldmapApp {
                 ContextDrawerAction::ChoroplethChanged => {
                     needs_repaint |= self.sync_analytics_choropleth();
                 }
-                ContextDrawerAction::OpenFileDialog => {
-                    self.trigger_native_open_dialog(frame);
-                    needs_repaint = true;
-                }
-                ContextDrawerAction::OpenXyzSettings => {
-                    self.open_settings_tab(SettingsTab::Basemap);
-                    needs_repaint = true;
-                }
                 ContextDrawerAction::AddXyzOverlayProfile(profile_name) => {
                     layer_actions.push(LayerUiAction::AddXyzOverlayFromProfile(profile_name));
-                }
-                ContextDrawerAction::ActivateStarterSite(site_id) => {
-                    needs_repaint |= self.activate_starter_site(site_id);
                 }
                 ContextDrawerAction::SetSinglePassMode => {
                     if self
@@ -198,13 +184,8 @@ impl VeldmapApp {
                     self.scene.mutate_analytics(|a| a.cancel_active());
                     needs_repaint = true;
                 }
-                AnalyticsUiAction::DrawPolygonAoi => {
-                    self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
-                    self.set_status_notice(
-                        "Click vertices on the globe, then click Finish and Save As .gpkg / .geojson."
-                            .to_owned(),
-                    );
-                    needs_repaint = true;
+                AnalyticsUiAction::Workspace(cmd) => {
+                    needs_repaint |= self.apply_workspace_command(cmd, frame);
                 }
                 AnalyticsUiAction::ExportCsv => {
                     if let Some((default_name, payload)) = self.scene.analytics().export_csv() {
@@ -364,6 +345,9 @@ impl VeldmapApp {
         let mut needs_repaint = false;
         for action in actions {
             match action {
+                VectorEditorAction::Workspace(cmd) => {
+                    needs_repaint |= self.apply_workspace_command(cmd, frame);
+                }
                 VectorEditorAction::StartNewLayer => {
                     self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
                     needs_repaint = true;
@@ -471,27 +455,6 @@ impl VeldmapApp {
                 VectorEditorAction::SaveAsGeoJson => {
                     if let Some(id) = self.scene.vector_edit().target_layer_id() {
                         self.trigger_save_vector_layer_dialog(id, VectorFormatKind::GeoJson, frame);
-                        needs_repaint = true;
-                    }
-                }
-                VectorEditorAction::PromoteToZonalAnalytics => {
-                    if let Some(id) = self.scene.vector_edit().target_layer_id() {
-                        self.panels.context_drawer.open = true;
-                        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
-                        self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
-                        self.panels.context_drawer.analytics.selected_vector_id = Some(id);
-                        self.set_status_notice(
-                            "Boundary layer selected as Zonal Analytics AOI.".to_owned(),
-                        );
-                        needs_repaint = true;
-                    }
-                }
-                VectorEditorAction::PromoteToStacAoi => {
-                    if let Some(id) = self.scene.vector_edit().target_layer_id() {
-                        let _ = self.apply_layer_actions(
-                            vec![LayerUiAction::UseVectorAsStacAoi(id)],
-                            frame,
-                        );
                         needs_repaint = true;
                     }
                 }

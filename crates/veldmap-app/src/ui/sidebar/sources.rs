@@ -28,7 +28,9 @@ use crate::ui::layers::timeline_card::show_timeline_controls;
 use crate::ui::layers::vector_card::show_style_and_label_controls;
 use crate::ui::layers::{LayerUiAction, show_add_xyz_menu, show_xyz_overlay_card};
 use crate::ui::widgets::{paint_color_swatch, show_opacity_slider};
-use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use crate::ui::{
+    BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
+};
 use crate::vectors::{VectorEdit, VectorFormatKind, VectorLayerSummary};
 
 use super::SidebarAction;
@@ -260,7 +262,9 @@ fn show_single_raster_source(
                             layer_actions.push(LayerUiAction::ReloadBypassCache(id));
                         }
                         if ui.small_button("GeoTIFF…").clicked() {
-                            layer_actions.push(LayerUiAction::OpenExportGeoTiff(id));
+                            layer_actions.push(LayerUiAction::Workspace(
+                                WorkspaceCommand::OpenExportGeoTiff(Some(id)),
+                            ));
                         }
                     });
                 });
@@ -459,7 +463,9 @@ fn show_satellite_or_composite_source(
                         _ => {}
                     }
                     if ui.small_button("Export Float32 GeoTIFF…").clicked() {
-                        layer_actions.push(LayerUiAction::OpenExportGeoTiff(id));
+                        layer_actions.push(LayerUiAction::Workspace(
+                            WorkspaceCommand::OpenExportGeoTiff(Some(id)),
+                        ));
                     }
                 });
         });
@@ -552,10 +558,14 @@ fn show_vector_source(
                                 ));
                             }
                             if ui.small_button("STAC AOI").clicked() {
-                                layer_actions.push(LayerUiAction::UseVectorAsStacAoi(vec_layer.id));
+                                layer_actions.push(LayerUiAction::Workspace(
+                                    WorkspaceCommand::UseVectorAsStacAoi(vec_layer.id),
+                                ));
                             }
                             if ui.small_button("Zonal Stats").clicked() {
-                                layer_actions.push(LayerUiAction::AnalyzeVectorAoi(vec_layer.id));
+                                layer_actions.push(LayerUiAction::Workspace(
+                                    WorkspaceCommand::AnalyzeVectorAoi(vec_layer.id),
+                                ));
                             }
                         }
                     });
@@ -584,7 +594,7 @@ pub(super) fn show_sources_section(
                 .on_hover_text("Draw a polygon AOI on the globe")
                 .clicked()
             {
-                layer_actions.push(LayerUiAction::DrawPolygonAoi);
+                layer_actions.push(LayerUiAction::Workspace(WorkspaceCommand::DrawPolygonAoi));
             }
             show_add_xyz_menu(ui, "+ XYZ…", "+ XYZ", xyz_profile_names, layer_actions);
             if ui
@@ -592,7 +602,7 @@ pub(super) fn show_sources_section(
                 .on_hover_text("Open local GeoTIFF, PNG/JPEG, GeoJSON, GeoPackage, or Shapefile")
                 .clicked()
             {
-                layer_actions.push(LayerUiAction::OpenFileDialog);
+                layer_actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenFileDialog));
             }
         });
     });

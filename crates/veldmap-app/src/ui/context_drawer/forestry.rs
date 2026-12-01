@@ -13,8 +13,8 @@
 use eframe::egui;
 
 use crate::analytics::{
-    AnalyticsMetric, AnalyticsMode, AnalyticsResult, ChoroplethMetric, EpochRowStatus,
-    SecondaryZonalRequest, WeightMode, find_slope_secondary_metric,
+    AnalyticsMetric, AnalyticsMode, AnalyticsResult, AnalyticsViewConfig, ChoroplethMetric,
+    EpochRowStatus, SecondaryZonalRequest, WeightMode, find_slope_secondary_metric,
 };
 use crate::colormap::ColormapId;
 use crate::layers::{LayerId, LayerSummaryKind};
@@ -24,7 +24,7 @@ use super::super::analytics::{
     AnalyticsUiAction, show_analytics_controls, show_analytics_empty_hint,
     show_analytics_progress_and_error,
 };
-use super::super::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
+use super::super::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 use super::{
     ChoroplethChoice, ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, ZonalTableMode,
     show_choropleth_strip, show_missing_starter_actions, show_pixel_series_body,
@@ -43,6 +43,7 @@ fn find_loaded_dem_layer(inputs: &ContextDrawerInputs<'_>) -> Option<(LayerId, S
 pub(super) fn show_forestry_section(
     ui: &mut egui::Ui,
     inputs: &ContextDrawerInputs<'_>,
+    analytics_view: &mut AnalyticsViewConfig,
     state: &mut ContextDrawerState,
     actions: &mut Vec<ContextDrawerAction>,
 ) {
@@ -262,7 +263,9 @@ pub(super) fn show_forestry_section(
             .on_hover_text("Draw a forest stand polygon on the globe")
             .clicked()
         {
-            analytics_actions.push(AnalyticsUiAction::DrawPolygonAoi);
+            analytics_actions.push(AnalyticsUiAction::Workspace(
+                WorkspaceCommand::DrawPolygonAoi,
+            ));
         }
 
         if ui
@@ -312,7 +315,7 @@ pub(super) fn show_forestry_section(
                 ColormapId::Viridis,
                 ColormapId::BrBG,
             ],
-            state,
+            analytics_view,
             actions,
         );
     }
@@ -344,7 +347,7 @@ pub(super) fn show_forestry_section(
                 inputs,
                 zonal,
                 ZonalTableMode::Forestry,
-                state,
+                analytics_view,
                 &mut analytics_actions,
             );
         }

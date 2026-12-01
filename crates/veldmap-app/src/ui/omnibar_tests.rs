@@ -214,13 +214,17 @@ fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths()
             .find(|a| {
                 matches!(
                     a,
-                    ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings)
+                    ToolbarAction::Omnibar(OmnibarAction::Workspace(
+                        crate::ui::WorkspaceCommand::OpenSettings(SettingsTab::StacCloud)
+                    ))
                 )
             })
     });
     assert!(matches!(
         enable_action,
-        Some(ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings))
+        Some(ToolbarAction::Omnibar(OmnibarAction::Workspace(
+            crate::ui::WorkspaceCommand::OpenSettings(SettingsTab::StacCloud)
+        )))
     ));
 
     // 2. Online enabled + Offline Mode: hard-blocked, never emits SubmitOnlineSearch.

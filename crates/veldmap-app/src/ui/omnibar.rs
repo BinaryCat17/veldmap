@@ -10,10 +10,11 @@ use eframe::egui;
 
 use crate::omnibar::types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus};
 
+use super::settings::SettingsTab;
 use super::widgets::submitted_with_enter;
 use super::{
     BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, SELECTION_ACCENT_COLOR,
-    WARN_TEXT_COLOR,
+    WARN_TEXT_COLOR, WorkspaceCommand,
 };
 
 /// User intent emitted by the Omnibar widget and handled by `VeldmapApp`.
@@ -28,8 +29,8 @@ pub(crate) enum OmnibarAction {
     SubmitOnlineSearch(String),
     /// User cleared the Omnibar query (cancels any in-flight online search).
     Clear,
-    /// Open Settings -> STAC / Cloud to configure the opt-in online geocoder.
-    OpenGeocoderSettings,
+    /// Shared cross-panel workspace command (e.g. open Settings -> STAC / Cloud).
+    Workspace(WorkspaceCommand),
 }
 
 /// Read-only inputs rendered by the Omnibar widget.
@@ -362,7 +363,9 @@ pub(crate) fn show_omnibar(
                                 )
                                 .clicked()
                             {
-                                actions.push(OmnibarAction::OpenGeocoderSettings);
+                                actions.push(OmnibarAction::Workspace(
+                                    WorkspaceCommand::OpenSettings(SettingsTab::StacCloud),
+                                ));
                                 state.close_popup();
                                 action_emitted_from_popup = true;
                             }

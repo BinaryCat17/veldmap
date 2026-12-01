@@ -3,15 +3,12 @@
 
 use eframe::egui;
 
-use crate::analytics::AnalyticsMode;
 use crate::layers::{DemMosaicOpenRequest, OverlayEdit, TimelineEdit};
 use crate::stac::StacSession;
 use crate::ui::crs_picker::CrsPickerAction;
-use crate::ui::eo_tools::EoToolKind;
 use crate::ui::layers::{EditPersist, LayerUiAction};
-use crate::ui::settings::SettingsTab;
 use crate::ui::stac::StacUiAction;
-use crate::vectors::{VectorEdit, VectorEditTool, VectorLayerId};
+use crate::vectors::{VectorEdit, VectorEditTool};
 
 use super::super::VeldmapApp;
 use super::super::close_guard::PendingDestructiveAction;
@@ -27,9 +24,8 @@ impl VeldmapApp {
         let mut session_dirty = false;
         for action in actions {
             match action {
-                LayerUiAction::OpenFileDialog => {
-                    self.trigger_native_open_dialog(frame);
-                    needs_repaint = true;
+                LayerUiAction::Workspace(cmd) => {
+                    needs_repaint |= self.apply_workspace_command(cmd, frame);
                 }
                 LayerUiAction::OpenTimelineFolderDialog => {
                     self.trigger_open_timeline_folder_dialog(frame);
@@ -131,16 +127,6 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
-                LayerUiAction::OpenExportGeoTiff(id) => {
-                    if self.scene.geotiff_export().progress().is_some() {
-                        self.panels.export_geotiff.open = true;
-                    } else {
-                        let aois = self.scene.vectors().polygon_aoi_options();
-                        self.scene.clear_geotiff_export_outcome();
-                        self.panels.export_geotiff.open_for_layer(Some(id), &aois);
-                    }
-                    needs_repaint = true;
-                }
                 LayerUiAction::EditVector { id, edit, persist } => {
                     if matches!(edit, VectorEdit::Remove) {
                         let is_dirty = self.scene.vectors().is_layer_dirty(id);
@@ -168,23 +154,6 @@ impl VeldmapApp {
                 }
                 LayerUiAction::EditVectorLayer(id) => {
                     self.start_editing_vector_layer(id, VectorEditTool::SelectAndEdit);
-                    needs_repaint = true;
-                }
-                LayerUiAction::UseVectorAsStacAoi(id) => {
-                    self.use_vector_as_stac_aoi(id);
-                    self.open_eo_tool(EoToolKind::StacBrowser);
-                    needs_repaint = true;
-                }
-                LayerUiAction::AnalyzeVectorAoi(id) => {
-                    self.panels.context_drawer.open = true;
-                    self.panels.context_drawer.tab =
-                        crate::ui::context_drawer::ContextDrawerTab::Analytics;
-                    self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
-                    self.panels.context_drawer.analytics.selected_vector_id = Some(id);
-                    needs_repaint = true;
-                }
-                LayerUiAction::DrawPolygonAoi => {
-                    self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
                     needs_repaint = true;
                 }
                 LayerUiAction::CreateBandMath(spec) => {
@@ -221,10 +190,6 @@ impl VeldmapApp {
                         needs_repaint = true;
                     }
                 }
-                LayerUiAction::OpenXyzOverlaySettings => {
-                    self.open_settings_tab(SettingsTab::Basemap);
-                    needs_repaint = true;
-                }
             }
         }
         if session_dirty {
@@ -233,37 +198,18 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    fn use_vector_as_stac_aoi(&mut self, id: VectorLayerId) {
-        if let Some((geom, poly_count)) = self.scene.vectors().combined_polygon_geometry(id) {
-            let base_label = self
-                .scene
-                .vectors()
-                .layer_name(id)
-                .map_or_else(|| "GeoJSON AOI".to_owned(), str::to_owned);
-            let label = if poly_count > 1 {
-                format!("{base_label} ({poly_count} polygons)")
-            } else {
-                base_label.clone()
-            };
-            self.deactivate_draw_aoi();
-            self.panels.stac.clear_copy_notice();
-            self.scene.mutate_stac(|s| s.set_aoi_geometry(geom, label));
-            if poly_count > 1 {
-                self.set_status_notice(format!(
-                    "STAC AOI set from '{base_label}' ({poly_count} polygons combined)."
-                ));
-            }
-        }
-    }
-
     pub(in crate::app) fn apply_stac_actions(
         &mut self,
         actions: Vec<StacUiAction>,
         ctx: &egui::Context,
+        frame: &eframe::Frame,
     ) -> bool {
         let mut needs_repaint = false;
         for action in actions {
             match action {
+                StacUiAction::Workspace(cmd) => {
+                    needs_repaint |= self.apply_workspace_command(cmd, frame);
+                }
                 StacUiAction::Search(request) => {
                     let stac_settings = &self.storage.settings().stac;
                     let res = self
@@ -308,11 +254,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 StacUiAction::ToggleDrawAoiBox => {
-                    self.set_draw_aoi_active(!self.panels.draw_aoi_active);
-                    needs_repaint = true;
-                }
-                StacUiAction::UseVectorAoi(id) => {
-                    self.use_vector_as_stac_aoi(id);
+                    self.toggle_draw_aoi();
                     needs_repaint = true;
                 }
                 StacUiAction::ClearAoi => {
@@ -443,10 +385,6 @@ impl VeldmapApp {
                             self.scene.mutate_stac(|s| s.set_error(err));
                         }
                     }
-                    needs_repaint = true;
-                }
-                StacUiAction::OpenStacSettings => {
-                    self.open_settings_tab(SettingsTab::StacCloud);
                     needs_repaint = true;
                 }
             }

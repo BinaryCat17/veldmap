@@ -18,7 +18,7 @@ use crate::format;
 use crate::layers::{LayerId, LayerListEntry};
 use crate::vectors::{PolygonAoiOption, VectorLayerId};
 
-use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 
 /// Transient presentation state for Analytics controls inside the Right Context
 /// Drawer.
@@ -80,7 +80,7 @@ pub(crate) enum AnalyticsUiAction {
         metric: AnalyticsMetric,
     },
     Cancel,
-    DrawPolygonAoi,
+    Workspace(WorkspaceCommand),
     ExportCsv,
     HoverPolygon(Option<usize>),
     SelectPolygon(Option<usize>),
@@ -210,7 +210,9 @@ pub(in crate::ui) fn show_analytics_controls(
                 .on_hover_text("Draw a polygon on the globe using the Measure Area tool")
                 .clicked()
             {
-                actions.push(AnalyticsUiAction::DrawPolygonAoi);
+                actions.push(AnalyticsUiAction::Workspace(
+                    WorkspaceCommand::DrawPolygonAoi,
+                ));
             }
         }
     });

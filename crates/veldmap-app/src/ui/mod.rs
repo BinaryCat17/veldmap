@@ -31,6 +31,31 @@ mod widgets;
 
 use eframe::egui;
 
+use crate::layers::LayerId;
+use crate::vectors::VectorLayerId;
+
+use self::settings::SettingsTab;
+
+/// Shared cross-panel workspace commands emitted by multiple UI panels and
+/// dispatched in one place by `VeldmapApp::apply_workspace_command`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceCommand {
+    /// Open the native OS file picker for rasters, vectors, or `.veldmap.json` projects.
+    OpenFileDialog,
+    /// Open the unified Settings modal directly on the requested tab.
+    OpenSettings(SettingsTab),
+    /// Activate a curated starter Site by its built-in ID.
+    ActivateStarterSite(String),
+    /// Create a fresh editable polygon layer and begin drawing an AOI on the globe.
+    DrawPolygonAoi,
+    /// Open the Right Context Drawer in Zonal Analytics mode targeting `VectorLayerId`.
+    AnalyzeVectorAoi(VectorLayerId),
+    /// Use the combined polygon geometry of `VectorLayerId` as the active STAC search AOI.
+    UseVectorAsStacAoi(VectorLayerId),
+    /// Open the Float32 GeoTIFF export modal, optionally pre-selecting `LayerId`.
+    OpenExportGeoTiff(Option<LayerId>),
+}
+
 /// Validation / fatal badge text color (`#EB6E5F`).
 const ERROR_TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(235, 110, 95);
 /// Warning / offline fallback badge text color (`#F0B955`).

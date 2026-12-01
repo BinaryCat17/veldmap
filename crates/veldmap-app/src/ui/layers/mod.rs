@@ -25,8 +25,9 @@ use crate::basemap::{XyzOverlayEdit, XyzOverlayId, XyzOverlaySummary};
 use crate::layers::{LayerId, LayerSummary, LocalBandMathSpec, OverlayEdit};
 use crate::vectors::{VectorEdit, VectorLayerId, VectorLayerSummary};
 
+use super::settings::SettingsTab;
 use super::widgets::{show_opacity_slider, submitted_with_enter};
-use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 
 use band_math_builder::{BandMathBuilderState, has_band_math_inputs, show_band_math_builder};
 use raster_card::show_raster_card;
@@ -57,7 +58,7 @@ pub(crate) enum EditPersist {
 /// User intent emitted by the Layer List panel, applied by `VeldmapApp`.
 #[derive(Clone, Debug)]
 pub(crate) enum LayerUiAction {
-    OpenFileDialog,
+    Workspace(WorkspaceCommand),
     OpenTimelineFolderDialog,
     OpenPath(PathBuf),
     RetryUnavailableSessionLayers,
@@ -73,16 +74,12 @@ pub(crate) enum LayerUiAction {
     OpenCrsPickerForPendingPath(PathBuf),
     ZoomToExtent(FootprintBounds),
     ReloadBypassCache(LayerId),
-    OpenExportGeoTiff(LayerId),
     EditVector {
         id: VectorLayerId,
         edit: VectorEdit,
         persist: EditPersist,
     },
     EditVectorLayer(VectorLayerId),
-    UseVectorAsStacAoi(VectorLayerId),
-    AnalyzeVectorAoi(VectorLayerId),
-    DrawPolygonAoi,
     CreateBandMath(LocalBandMathSpec),
     EditXyzOverlay {
         id: XyzOverlayId,
@@ -90,7 +87,6 @@ pub(crate) enum LayerUiAction {
         persist: EditPersist,
     },
     AddXyzOverlayFromProfile(String),
-    OpenXyzOverlaySettings,
 }
 
 impl LayerUiAction {
@@ -246,14 +242,14 @@ fn show_panel_header(
                 .on_hover_text("Open raster or GeoJSON via native file dialog")
                 .clicked()
             {
-                actions.push(LayerUiAction::OpenFileDialog);
+                actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenFileDialog));
             }
             if ui
                 .small_button("+ AOI")
                 .on_hover_text("Draw a polygon AOI on the globe using the Measure Area tool")
                 .clicked()
             {
-                actions.push(LayerUiAction::DrawPolygonAoi);
+                actions.push(LayerUiAction::Workspace(WorkspaceCommand::DrawPolygonAoi));
             }
             if has_raster_sources
                 && ui
@@ -379,7 +375,9 @@ pub(in crate::ui) fn show_add_xyz_menu(
             .on_hover_text("Configure a named BYOK XYZ/TMS profile in Settings")
             .clicked()
         {
-            actions.push(LayerUiAction::OpenXyzOverlaySettings);
+            actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenSettings(
+                SettingsTab::Basemap,
+            )));
         }
     } else {
         ui.menu_button(menu_label, |ui| {
@@ -391,7 +389,9 @@ pub(in crate::ui) fn show_add_xyz_menu(
             }
             ui.separator();
             if ui.button("Manage BYOK Profiles…").clicked() {
-                actions.push(LayerUiAction::OpenXyzOverlaySettings);
+                actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenSettings(
+                    SettingsTab::Basemap,
+                )));
                 ui.close();
             }
         });

@@ -317,6 +317,8 @@ fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewpor
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
+        let mut analytics_view = AnalyticsViewConfig::default();
+        analytics_view.apply_domain_pack_defaults("agronomy");
         let mut state = ContextDrawerState::default();
         state.apply_domain_pack_defaults("agronomy", true);
 
@@ -344,6 +346,7 @@ fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewpor
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             );
             (actions, rect)
@@ -384,6 +387,7 @@ fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewpor
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             );
             actions.into_iter().find_map(|a| match a {
@@ -404,6 +408,8 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
+        let mut analytics_view = AnalyticsViewConfig::default();
+        analytics_view.apply_domain_pack_defaults("cadastral");
         let mut state = ContextDrawerState::default();
         state.apply_domain_pack_defaults("cadastral", false);
         state.cadastral_vector_id = Some(vid);
@@ -432,6 +438,7 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             )
         });
@@ -480,6 +487,7 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             )
         });
@@ -521,6 +529,7 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             );
             actions.into_iter().find_map(|a| match a {
@@ -549,6 +558,7 @@ fn explore_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
         is_terrain_drape: false,
     }];
     let mut harness = HeadlessUiHarness::desktop();
+    let mut analytics_view = AnalyticsViewConfig::default();
     let mut state = ContextDrawerState {
         open: true,
         ..Default::default()
@@ -580,6 +590,7 @@ fn explore_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
                 selected_polygon: None,
                 hovered_polygon: None,
             },
+            &mut analytics_view,
             &mut state,
         )
     });
@@ -766,6 +777,8 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
+        let mut analytics_view = AnalyticsViewConfig::default();
+        analytics_view.apply_domain_pack_defaults("forestry");
         let mut state = ContextDrawerState::default();
         state.apply_domain_pack_defaults("forestry", true);
         let summaries = vec![dem_summary.clone()];
@@ -794,6 +807,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             )
             .1
@@ -837,6 +851,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             );
             actions.into_iter().find_map(|a| match a {
@@ -882,6 +897,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
                     selected_polygon: None,
                     hovered_polygon: None,
                 },
+                &mut analytics_view,
                 &mut state,
             );
             actions
@@ -892,7 +908,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
             choro_act,
             Some(ContextDrawerAction::ChoroplethChanged)
         ));
-        assert_eq!(state.choropleth_metric, ChoroplethMetric::SlopeDeg);
+        assert_eq!(analytics_view.choropleth_metric, ChoroplethMetric::SlopeDeg);
     }
 
     // Missing-DEM degradation renders actionable "Enable COP-DEM 30 m" CTA alongside optical dNBR.
@@ -912,6 +928,8 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
     }];
     let degraded = AnalyticsResult::Zonal(missing_dem_res);
     let mut h_deg = HeadlessUiHarness::desktop();
+    let mut av_deg = AnalyticsViewConfig::default();
+    av_deg.apply_domain_pack_defaults("forestry");
     let mut s_deg = ContextDrawerState::default();
     s_deg.apply_domain_pack_defaults("forestry", true);
     let enable_act = h_deg.click_text("Enable COP-DEM 30 m", |ui| {
@@ -938,6 +956,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
                 selected_polygon: None,
                 hovered_polygon: None,
             },
+            &mut av_deg,
             &mut s_deg,
         );
         actions
@@ -949,23 +968,32 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
         Some(ContextDrawerAction::EnableHillshadeDrape)
     ));
 
-    // Cross-domain switches must normalize unsupported ChoroplethMetric modes
-    // rather than leaving no active Globe Fill button or wiping the choropleth.
-    let mut xdom = ContextDrawerState::default();
-    xdom.apply_domain_pack_defaults("agronomy", true);
+    // Cross-domain switches must normalize unsupported ChoroplethMetric and
+    // ZonalSortColumn modes rather than leaving no active Globe Fill button or
+    // sorting on a column hidden in the target Domain Pack.
+    let mut xdom = AnalyticsViewConfig::default();
+    xdom.apply_domain_pack_defaults("agronomy");
     xdom.choropleth_metric = ChoroplethMetric::DeltaVsRef;
-    xdom.apply_domain_pack_defaults("forestry", true);
+    xdom.zonal_sort_col = ZonalSortColumn::Alert;
+    xdom.zonal_sort_asc = true;
+    xdom.apply_domain_pack_defaults("forestry");
     assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
     assert_eq!(xdom.choropleth_colormap, ColormapId::RdBu);
+    assert_eq!(xdom.zonal_sort_col, ZonalSortColumn::Mean);
+    assert!(!xdom.zonal_sort_asc);
 
     xdom.choropleth_metric = ChoroplethMetric::SlopeDeg;
     xdom.choropleth_colormap = ColormapId::Inferno;
-    xdom.apply_domain_pack_defaults("agronomy", true);
+    xdom.zonal_sort_col = ZonalSortColumn::Severity;
+    xdom.zonal_sort_asc = true;
+    xdom.apply_domain_pack_defaults("agronomy");
     assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
     assert_eq!(xdom.choropleth_colormap, ColormapId::RdYlGn);
+    assert_eq!(xdom.zonal_sort_col, ZonalSortColumn::Mean);
+    assert!(!xdom.zonal_sort_asc);
 
     xdom.choropleth_metric = ChoroplethMetric::SlopeDeg;
-    xdom.apply_domain_pack_defaults("explore", true);
+    xdom.apply_domain_pack_defaults("explore");
     assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
     assert_eq!(xdom.choropleth_colormap, ColormapId::RdYlGn);
 }

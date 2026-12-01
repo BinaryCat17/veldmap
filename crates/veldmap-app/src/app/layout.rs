@@ -328,21 +328,7 @@ impl VeldmapApp {
                         self.copy_coord_to_clipboard(ctx, label, text);
                     }
                     InspectPopoverAction::PlotTimeSeries { layer_id, point } => {
-                        self.panels.context_drawer.open = true;
-                        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
-                        self.panels.context_drawer.analytics.mode =
-                            crate::analytics::AnalyticsMode::PixelSeries;
-                        self.panels.context_drawer.analytics.selected_layer = Some(layer_id);
-                        let layers = self.scene.overlays().layer_list_entries();
-                        self.panels
-                            .context_drawer
-                            .analytics
-                            .reconcile_layers(&layers);
-                        let metric = self.panels.context_drawer.analytics.metric;
-                        if let Err(err) = self.scene.start_pixel_analytics(layer_id, point, metric)
-                        {
-                            self.set_status_notice(err);
-                        }
+                        self.open_analytics_pixel(layer_id, point);
                     }
                     InspectPopoverAction::SelectFeature(feature_ref) => {
                         let _ = self.scene.select_feature(Some(feature_ref));
@@ -385,7 +371,7 @@ impl VeldmapApp {
                 state: &mut self.panels.sidebar,
             },
         );
-        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions);
+        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions, frame);
         needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
         if out.close_requested {
             self.close_sidebar();
@@ -440,7 +426,7 @@ impl VeldmapApp {
             xyz_profile_names: &xyz_profile_names,
             unavailable_notices: &visible_notices,
             stac: stac_view,
-            draw_aoi_active: self.panels.draw_aoi_active,
+            draw_aoi_active: self.draw_aoi_active,
             layers_state: &mut self.panels.layers,
             stac_state: &mut self.panels.stac,
             state: &mut self.panels.eo_tools,
@@ -465,7 +451,7 @@ impl VeldmapApp {
     ) -> bool {
         let mut needs_repaint = self.apply_eo_tools_actions(out.eo_actions);
         needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
-        needs_repaint |= self.apply_stac_actions(out.stac_actions, ctx);
+        needs_repaint |= self.apply_stac_actions(out.stac_actions, ctx, frame);
         if prev_tool != self.panels.eo_tools.active_tool
             || prev_placement != self.panels.eo_tools.placement
         {
@@ -589,6 +575,7 @@ impl VeldmapApp {
                 selected_polygon,
                 hovered_polygon: self.scene.analytics().hovered_polygon_idx(),
             },
+            &mut self.analytics_view,
             &mut self.panels.context_drawer,
         );
         let mut needs_repaint = self.apply_context_drawer_actions(actions, frame);
@@ -926,11 +913,7 @@ impl VeldmapApp {
                 } else if self.panels.toolbar.omnibar.popup_open {
                     self.panels.toolbar.omnibar.close_popup();
                     active = true;
-                } else if self.panels.draw_aoi_active
-                    || self.swipe.is_active()
-                    || self.scene.measure().is_active()
-                    || self.scene.vector_edit().is_active()
-                {
+                } else if self.active_viewport_tool() != ViewportToolMode::Navigate {
                     if self.scene.vector_edit().is_active()
                         && self.scene.vector_edit().is_dragging_vertex()
                     {

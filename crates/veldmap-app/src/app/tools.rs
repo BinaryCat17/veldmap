@@ -2,8 +2,13 @@
 //! `Swipe`), workbench tab management, and Settings modal toggles for
 //! [`VeldmapApp`].
 
+use veldmap_core::geo::GeoPoint;
+
+use crate::analytics::AnalyticsMode;
+use crate::layers::LayerId;
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::stac::StacSession;
+use crate::ui::context_drawer::ContextDrawerTab;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::settings::SettingsTab;
 use crate::vectors::{VectorEditTool, VectorLayerId};
@@ -34,7 +39,7 @@ impl VeldmapApp {
 
     /// Currently active exclusive viewport interaction tool.
     pub(super) fn active_viewport_tool(&self) -> ViewportToolMode {
-        if self.panels.draw_aoi_active {
+        if self.draw_aoi_active {
             ViewportToolMode::DrawAoiBox
         } else if self.scene.vector_edit().is_active() {
             ViewportToolMode::EditVector
@@ -50,18 +55,44 @@ impl VeldmapApp {
     /// Clear AOI box drawing state, active drag, and live preview without
     /// disturbing an unrelated active measurement session.
     pub(super) fn deactivate_draw_aoi(&mut self) {
-        self.panels.draw_aoi_active = false;
+        self.draw_aoi_active = false;
         self.viewport.cancel_aoi_drag();
         self.scene.mutate_stac(StacSession::clear_aoi_preview);
     }
 
+    /// Tear down every exclusive viewport interaction tool other than `keep`.
+    fn teardown_exclusive_tools_except(
+        &mut self,
+        keep: ViewportToolMode,
+        persist_swipe_exit: bool,
+    ) {
+        if keep != ViewportToolMode::DrawAoiBox {
+            self.deactivate_draw_aoi();
+        }
+        if keep != ViewportToolMode::Measure {
+            self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
+        }
+        if keep != ViewportToolMode::EditVector && self.scene.vector_edit().is_active() {
+            self.scene.stop_editing_vector_layer();
+            self.viewport.cancel_edit_drag();
+        }
+        if keep != ViewportToolMode::Swipe && self.swipe.is_active() {
+            self.deactivate_swipe_ui();
+            if persist_swipe_exit {
+                self.persist_session_snapshot(false, &[]);
+            }
+        }
+    }
+
     /// Activate zero-extra-VRAM intra-layer `Epoch A <-> B` swipe for
-    /// `layer_id`, enforcing mutual exclusion with AOI/Measure tools.
-    pub(super) fn activate_intra_layer_swipe(&mut self, layer_id: crate::layers::LayerId) {
-        self.deactivate_draw_aoi();
-        self.scene.stop_editing_vector_layer();
-        self.viewport.cancel_edit_drag();
-        self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
+    /// `layer_id`, enforcing mutual exclusion with AOI/Measure/EditVector tools.
+    pub(super) fn activate_intra_layer_swipe(&mut self, layer_id: LayerId) {
+        self.teardown_exclusive_tools_except(ViewportToolMode::Swipe, false);
+        if let Some(prev_id) = self.swipe.intra_layer_id()
+            && prev_id != layer_id
+        {
+            let _ = self.scene.exit_epoch_swipe_if_active(prev_id);
+        }
         self.restore_tracker.clear_pending_swipe();
         self.swipe.activate_intra_layer(layer_id);
         let _ = self
@@ -84,14 +115,9 @@ impl VeldmapApp {
     /// Reset transient viewport tools and floating panel/picker errors without
     /// persisting an intermediate `session.json` snapshot.
     pub(super) fn reset_transient_tools(&mut self) {
-        self.deactivate_draw_aoi();
-        self.scene.stop_editing_vector_layer();
-        self.viewport.cancel_edit_drag();
+        self.teardown_exclusive_tools_except(ViewportToolMode::Navigate, false);
         self.panels.vector_editor.invalidate_drafts();
-        self.scene.mutate_measure(|m| {
-            m.clear();
-            m.set_mode(MeasureMode::Off);
-        });
+        self.scene.mutate_measure(MeasureSession::clear);
         self.panels.measure.clear_notice();
         self.panels.layers.clear_error();
         self.panels.crs_picker.close();
@@ -107,24 +133,11 @@ impl VeldmapApp {
         tool: ViewportToolMode,
         explicit_measure_mode: Option<MeasureMode>,
     ) {
-        if tool != ViewportToolMode::DrawAoiBox {
-            self.deactivate_draw_aoi();
-        }
-        if tool != ViewportToolMode::Measure {
-            self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
-        }
-        if tool != ViewportToolMode::EditVector && self.scene.vector_edit().is_active() {
-            self.scene.stop_editing_vector_layer();
-            self.viewport.cancel_edit_drag();
-        }
-        if tool != ViewportToolMode::Swipe && self.swipe.is_active() {
-            self.deactivate_swipe_ui();
-            self.persist_session_snapshot(false, &[]);
-        }
+        self.teardown_exclusive_tools_except(tool, true);
         match tool {
             ViewportToolMode::Navigate => {}
             ViewportToolMode::DrawAoiBox => {
-                self.panels.draw_aoi_active = true;
+                self.draw_aoi_active = true;
             }
             ViewportToolMode::EditVector => {
                 if !self.scene.vector_edit().is_active() {
@@ -178,7 +191,7 @@ impl VeldmapApp {
 
     /// Open the Boundary Editor on a specific loaded vector layer `id`.
     pub(super) fn start_editing_vector_layer(&mut self, id: VectorLayerId, tool: VectorEditTool) {
-        self.set_viewport_tool(ViewportToolMode::Navigate, None);
+        self.teardown_exclusive_tools_except(ViewportToolMode::Navigate, true);
         self.scene.start_editing_vector_layer(id, tool);
         self.panels.vector_editor.invalidate_drafts();
     }
@@ -186,7 +199,7 @@ impl VeldmapApp {
     /// Create a fresh editable boundary layer and immediately open the Boundary
     /// Editor in `tool` mode (e.g. `DrawPolygon`).
     pub(super) fn create_and_edit_vector_layer(&mut self, tool: VectorEditTool) {
-        self.set_viewport_tool(ViewportToolMode::Navigate, None);
+        self.teardown_exclusive_tools_except(ViewportToolMode::Navigate, true);
         let _ = self.scene.create_and_edit_vector_layer(tool);
         self.panels.vector_editor.invalidate_drafts();
     }
@@ -201,12 +214,83 @@ impl VeldmapApp {
     }
 
     /// Enable or disable interactive AOI box drawing, enforcing mutual
-    /// exclusion with geodesic measurement and swipe.
+    /// exclusion with geodesic measurement, boundary editing, and swipe.
     pub(super) fn set_draw_aoi_active(&mut self, active: bool) {
         if active {
             self.set_viewport_tool(ViewportToolMode::DrawAoiBox, None);
         } else {
             self.deactivate_draw_aoi();
+        }
+    }
+
+    /// Toggle interactive STAC AOI box drawing on or off.
+    pub(super) fn toggle_draw_aoi(&mut self) {
+        self.set_draw_aoi_active(!self.draw_aoi_active);
+    }
+
+    /// Close the Right Context Drawer and clear any transient analytics hover
+    /// highlight on the globe.
+    pub(super) fn close_context_drawer(&mut self) {
+        self.panels.context_drawer.open = false;
+        self.scene.mutate_analytics(|a| a.clear_highlight());
+    }
+
+    /// Open the Right Context Drawer in Zonal Analytics mode, optionally
+    /// targeting `vector_id`, and sync vector choropleth colors if switching tabs.
+    pub(super) fn open_analytics_zonal(&mut self, vector_id: Option<VectorLayerId>) {
+        let prev_tab = self.panels.context_drawer.tab;
+        self.panels.context_drawer.open = true;
+        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
+        self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
+        if let Some(id) = vector_id {
+            self.panels.context_drawer.analytics.selected_vector_id = Some(id);
+        }
+        if prev_tab != ContextDrawerTab::Analytics {
+            let _ = self.sync_analytics_choropleth();
+        }
+    }
+
+    /// Open the Right Context Drawer in 1D Pixel Time-Series mode for
+    /// `(layer_id, point)` and kick off the background pixel scan.
+    pub(super) fn open_analytics_pixel(&mut self, layer_id: LayerId, point: GeoPoint) {
+        let prev_tab = self.panels.context_drawer.tab;
+        self.panels.context_drawer.open = true;
+        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
+        self.panels.context_drawer.analytics.mode = AnalyticsMode::PixelSeries;
+        self.panels.context_drawer.analytics.selected_layer = Some(layer_id);
+        let layers = self.scene.overlays().layer_list_entries();
+        self.panels
+            .context_drawer
+            .analytics
+            .reconcile_layers(&layers);
+        let metric = self.panels.context_drawer.analytics.metric;
+        if prev_tab != ContextDrawerTab::Analytics {
+            let _ = self.sync_analytics_choropleth();
+        }
+        if let Err(err) = self.scene.start_pixel_analytics(layer_id, point, metric) {
+            self.set_status_notice(err);
+        }
+    }
+
+    /// Open the Float32 GeoTIFF export modal, keeping an in-flight export
+    /// progress view intact or pre-selecting `preferred_layer` (defaulting to
+    /// the topmost loaded raster layer).
+    pub(super) fn open_export_geotiff(&mut self, preferred_layer: Option<LayerId>) {
+        if self.scene.geotiff_export().progress().is_some() {
+            self.panels.export_geotiff.open = true;
+        } else {
+            let aois = self.scene.vectors().polygon_aoi_options();
+            let target_layer = preferred_layer.or_else(|| {
+                self.scene
+                    .overlays()
+                    .layer_list_entries()
+                    .last()
+                    .map(|l| l.id)
+            });
+            self.scene.clear_geotiff_export_outcome();
+            self.panels
+                .export_geotiff
+                .open_for_layer(target_layer, &aois);
         }
     }
 

@@ -7,7 +7,7 @@
 
 use eframe::egui;
 
-use crate::analytics::{AnalyticsMode, AnalyticsResult};
+use crate::analytics::{AnalyticsMode, AnalyticsResult, AnalyticsViewConfig};
 
 use super::super::analytics::{
     show_analytics_controls, show_analytics_empty_hint, show_analytics_progress_and_error,
@@ -21,6 +21,7 @@ use super::{
 pub(super) fn show_agronomy_section(
     ui: &mut egui::Ui,
     inputs: &ContextDrawerInputs<'_>,
+    analytics_view: &mut AnalyticsViewConfig,
     state: &mut ContextDrawerState,
     actions: &mut Vec<ContextDrawerAction>,
 ) {
@@ -45,12 +46,12 @@ pub(super) fn show_agronomy_section(
     // Agronomy Zonal Leaderboard controls: Choropleth binding + Alert threshold + Ref epoch.
     if let Some(AnalyticsResult::Zonal(zonal)) = inputs.result {
         let has_multi_epoch = zonal.epochs.len() >= 2;
-        show_default_choropleth_strip(ui, has_multi_epoch, state, actions);
+        show_default_choropleth_strip(ui, has_multi_epoch, analytics_view, actions);
 
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Alert Δ ≤").small());
             ui.add(
-                egui::DragValue::new(&mut state.alert_config.delta_threshold)
+                egui::DragValue::new(&mut analytics_view.alert_config.delta_threshold)
                     .speed(0.01)
                     .range(-1.0..=0.0)
                     .fixed_decimals(2),
@@ -59,7 +60,7 @@ pub(super) fn show_agronomy_section(
 
             if has_multi_epoch {
                 let ref_max = zonal.epochs.len().saturating_sub(2);
-                let ref_pos = state.ref_epoch_pos.unwrap_or(0).min(ref_max);
+                let ref_pos = analytics_view.ref_epoch_pos.unwrap_or(0).min(ref_max);
                 let ref_label = zonal
                     .epochs
                     .get(ref_pos)
@@ -73,9 +74,9 @@ pub(super) fn show_agronomy_section(
                             if ui
                                 .selectable_label(pos == ref_pos, &ep.date_label)
                                 .clicked()
-                                && state.ref_epoch_pos != Some(pos)
+                                && analytics_view.ref_epoch_pos != Some(pos)
                             {
-                                state.ref_epoch_pos = Some(pos);
+                                analytics_view.ref_epoch_pos = Some(pos);
                                 actions.push(ContextDrawerAction::ChoroplethChanged);
                             }
                         }
@@ -94,7 +95,7 @@ pub(super) fn show_agronomy_section(
                 inputs,
                 zonal,
                 ZonalTableMode::Agronomy,
-                state,
+                analytics_view,
                 &mut analytics_actions,
             );
         }

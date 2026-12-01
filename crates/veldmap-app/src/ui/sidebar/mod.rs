@@ -35,7 +35,7 @@ use super::layers::{
     show_unavailable_session_banner,
 };
 use super::widgets::{show_opacity_slider, submitted_with_enter};
-use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 
 use lens_filter::{LensTarget, catalog_lens_for_recipe_id, resolve_domain_lenses};
 
@@ -51,8 +51,8 @@ pub(crate) struct SidebarState {
 /// [`show_sidebar_panel`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SidebarAction {
+    Workspace(WorkspaceCommand),
     SelectDomainPack(String),
-    ActivateStarterSite(String),
     ActivateSavedSite(String),
     PinCurrentAsSite(String),
     DeleteSavedSite(String),
@@ -130,7 +130,9 @@ fn show_site_and_domain_section(
                         resp.on_hover_text(tip)
                     };
                     if resp.clicked() {
-                        sidebar_actions.push(SidebarAction::ActivateStarterSite(site.id));
+                        sidebar_actions.push(SidebarAction::Workspace(
+                            WorkspaceCommand::ActivateStarterSite(site.id),
+                        ));
                         ui.close();
                     }
                 }

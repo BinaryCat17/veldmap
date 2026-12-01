@@ -7,17 +7,83 @@ use crate::layers::{CatalogMosaicOpenRequest, DemMosaicEdit, DemMosaicOpenReques
 use crate::omnibar::OmnibarTarget;
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
+use crate::ui::WorkspaceCommand;
 use crate::ui::basemap::BasemapUiAction;
-use crate::ui::eo_tools::EoToolsAction;
+use crate::ui::eo_tools::{EoToolKind, EoToolsAction};
 use crate::ui::omnibar::OmnibarAction;
 use crate::ui::settings::{SettingsAction, SettingsTab};
 use crate::ui::sidebar::SidebarAction;
 use crate::ui::status_bar::StatusBarAction;
 use crate::ui::toolbar::ToolbarAction;
+use crate::vectors::{VectorEditTool, VectorLayerId};
 
 use super::super::VeldmapApp;
 
 impl VeldmapApp {
+    /// Unified dispatch for shared cross-panel [`WorkspaceCommand`] intents
+    /// emitted by Toolbar, Omnibar, Sidebar, Layers, STAC, Context Drawer,
+    /// Analytics, and Boundary Editor.
+    pub(in crate::app) fn apply_workspace_command(
+        &mut self,
+        cmd: WorkspaceCommand,
+        frame: &eframe::Frame,
+    ) -> bool {
+        match cmd {
+            WorkspaceCommand::OpenFileDialog => {
+                self.trigger_native_open_dialog(frame);
+                true
+            }
+            WorkspaceCommand::OpenSettings(tab) => {
+                self.open_settings_tab(tab);
+                true
+            }
+            WorkspaceCommand::ActivateStarterSite(site_id) => self.activate_starter_site(&site_id),
+            WorkspaceCommand::DrawPolygonAoi => {
+                self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
+                self.set_status_notice(
+                    "Click vertices on the globe, then click Finish and Save As .gpkg / .geojson."
+                        .to_owned(),
+                );
+                true
+            }
+            WorkspaceCommand::AnalyzeVectorAoi(id) => {
+                self.open_analytics_zonal(Some(id));
+                true
+            }
+            WorkspaceCommand::UseVectorAsStacAoi(id) => {
+                self.use_vector_as_stac_aoi(id);
+                self.open_eo_tool(EoToolKind::StacBrowser);
+                true
+            }
+            WorkspaceCommand::OpenExportGeoTiff(preferred_layer) => {
+                self.open_export_geotiff(preferred_layer);
+                true
+            }
+        }
+    }
+
+    fn use_vector_as_stac_aoi(&mut self, id: VectorLayerId) {
+        if let Some((geom, poly_count)) = self.scene.vectors().combined_polygon_geometry(id) {
+            let base_label = self
+                .scene
+                .vectors()
+                .layer_name(id)
+                .map_or_else(|| "GeoJSON AOI".to_owned(), str::to_owned);
+            let label = if poly_count > 1 {
+                format!("{base_label} ({poly_count} polygons)")
+            } else {
+                base_label.clone()
+            };
+            self.deactivate_draw_aoi();
+            self.panels.stac.clear_copy_notice();
+            self.scene.mutate_stac(|s| s.set_aoi_geometry(geom, label));
+            if poly_count > 1 {
+                self.set_status_notice(format!(
+                    "STAC AOI set from '{base_label}' ({poly_count} polygons combined)."
+                ));
+            }
+        }
+    }
     fn apply_settings_draft(
         &mut self,
         draft: &crate::storage::settings::AppSettingsDraft,
@@ -104,9 +170,8 @@ impl VeldmapApp {
         let mut needs_repaint = false;
         for action in actions {
             match action {
-                ToolbarAction::OpenFileDialog => {
-                    self.trigger_native_open_dialog(frame);
-                    needs_repaint = true;
+                ToolbarAction::Workspace(cmd) => {
+                    needs_repaint |= self.apply_workspace_command(cmd, frame);
                 }
                 ToolbarAction::OpenPathPrompt => {
                     self.panels.sidebar.advanced_open = true;
@@ -133,20 +198,6 @@ impl VeldmapApp {
                 ToolbarAction::OpenExportPngModal => {
                     let caption = self.default_export_caption();
                     self.png_export.open_modal(caption);
-                    needs_repaint = true;
-                }
-                ToolbarAction::OpenExportGeoTiffModal => {
-                    if self.scene.geotiff_export().progress().is_some() {
-                        self.panels.export_geotiff.open = true;
-                    } else {
-                        let aois = self.scene.vectors().polygon_aoi_options();
-                        let layers = self.scene.overlays().layer_list_entries();
-                        let default_layer = layers.last().map(|l| l.id);
-                        self.scene.clear_geotiff_export_outcome();
-                        self.panels
-                            .export_geotiff
-                            .open_for_layer(default_layer, &aois);
-                    }
                     needs_repaint = true;
                 }
                 ToolbarAction::ToggleSidebar => {
@@ -179,9 +230,10 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 ToolbarAction::ToggleAnalyticsPanel => {
-                    self.panels.context_drawer.open = !self.panels.context_drawer.open;
-                    if !self.panels.context_drawer.open {
-                        self.scene.mutate_analytics(|a| a.clear_highlight());
+                    if self.panels.context_drawer.open {
+                        self.close_context_drawer();
+                    } else {
+                        self.panels.context_drawer.open = true;
                     }
                     needs_repaint = true;
                 }
@@ -209,7 +261,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 ToolbarAction::Omnibar(omnibar_action) => {
-                    needs_repaint |= self.apply_omnibar_action(omnibar_action);
+                    needs_repaint |= self.apply_omnibar_action(omnibar_action, frame);
                 }
                 ToolbarAction::SetGraticule(show_graticule) => {
                     needs_repaint |= self
@@ -224,7 +276,7 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    fn apply_omnibar_action(&mut self, action: OmnibarAction) -> bool {
+    fn apply_omnibar_action(&mut self, action: OmnibarAction, frame: &eframe::Frame) -> bool {
         match action {
             OmnibarAction::QueryChanged(query) => {
                 // Local Tiers 1-4 recompute strictly synchronously (< 1 ms, 0 HTTP).
@@ -300,10 +352,7 @@ impl VeldmapApp {
                 self.scene.clear_online_geocode();
                 true
             }
-            OmnibarAction::OpenGeocoderSettings => {
-                self.open_settings_tab(SettingsTab::StacCloud);
-                true
-            }
+            OmnibarAction::Workspace(cmd) => self.apply_workspace_command(cmd, frame),
         }
     }
 
@@ -342,17 +391,21 @@ impl VeldmapApp {
         }
     }
 
-    pub(in crate::app) fn apply_sidebar_actions(&mut self, actions: Vec<SidebarAction>) -> bool {
+    pub(in crate::app) fn apply_sidebar_actions(
+        &mut self,
+        actions: Vec<SidebarAction>,
+        frame: &eframe::Frame,
+    ) -> bool {
         let mut needs_repaint = false;
         let mut session_dirty = false;
         for action in actions {
             match action {
+                SidebarAction::Workspace(cmd) => {
+                    needs_repaint |= self.apply_workspace_command(cmd, frame);
+                }
                 SidebarAction::SelectDomainPack(pack_id) => {
                     self.set_domain_pack(&pack_id);
                     needs_repaint = true;
-                }
-                SidebarAction::ActivateStarterSite(site_id) => {
-                    needs_repaint |= self.activate_starter_site(&site_id);
                 }
                 SidebarAction::ActivateSavedSite(site_id) => {
                     needs_repaint |= self.activate_saved_site(&site_id);

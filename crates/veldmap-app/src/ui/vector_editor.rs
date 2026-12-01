@@ -13,7 +13,7 @@ use crate::vectors::{
     EditSavePolicy, VectorEditTool, VectorEditorSummary, VectorLayerId, VectorLayerSummary,
 };
 
-use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 
 /// Plain presentation DTO for the unsaved-changes confirmation modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub(crate) struct UnsavedChangesPrompt {
 /// User action emitted by the floating Boundary Editor window.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum VectorEditorAction {
+    Workspace(WorkspaceCommand),
     StartNewLayer,
     StartEditingLayer(VectorLayerId),
     StopEditing,
@@ -48,8 +49,6 @@ pub(crate) enum VectorEditorAction {
     SaveInPlace,
     SaveAsGeoPackage,
     SaveAsGeoJson,
-    PromoteToZonalAnalytics,
-    PromoteToStacAoi,
 }
 
 /// User action emitted by the Unsaved Changes confirmation modal.
@@ -502,7 +501,9 @@ pub(crate) fn show_vector_editor_window(
                 }
             }
 
-            if summary.has_polygons {
+            if summary.has_polygons
+                && let Some(target_id) = summary.target_layer_id
+            {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -512,14 +513,18 @@ pub(crate) fn show_vector_editor_window(
                         )
                         .clicked()
                     {
-                        actions.push(VectorEditorAction::PromoteToZonalAnalytics);
+                        actions.push(VectorEditorAction::Workspace(
+                            WorkspaceCommand::AnalyzeVectorAoi(target_id),
+                        ));
                     }
                     if ui
                         .small_button("Use as STAC AOI")
                         .on_hover_text("Use this polygon layer as the Cloud / STAC search AOI")
                         .clicked()
                     {
-                        actions.push(VectorEditorAction::PromoteToStacAoi);
+                        actions.push(VectorEditorAction::Workspace(
+                            WorkspaceCommand::UseVectorAsStacAoi(target_id),
+                        ));
                     }
                 });
             }

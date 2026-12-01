@@ -259,7 +259,9 @@ fn show_layer_actions(ui: &mut egui::Ui, layer: &LayerSummary, actions: &mut Vec
             .on_hover_text("Export Float32 GeoTIFF (preserving CRS, Band Math, QA/NoData masks)")
             .clicked()
         {
-            actions.push(LayerUiAction::OpenExportGeoTiff(layer.id));
+            actions.push(LayerUiAction::Workspace(
+                crate::ui::WorkspaceCommand::OpenExportGeoTiff(Some(layer.id)),
+            ));
         }
         if ui
             .small_button("Remove")

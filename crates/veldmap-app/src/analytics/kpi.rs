@@ -182,6 +182,82 @@ impl ChoroplethMetric {
     }
 }
 
+/// Domain analytics view configuration (vector choropleth metric/colormap,
+/// reference epoch index, Agronomy alert thresholds, and zonal table sort
+/// order) owned by `VeldmapApp` and edited by the Right Context Drawer UI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AnalyticsViewConfig {
+    pub(crate) choropleth_metric: ChoroplethMetric,
+    pub(crate) choropleth_colormap: ColormapId,
+    pub(crate) ref_epoch_pos: Option<usize>,
+    pub(crate) alert_config: AgronomyAlertConfig,
+    pub(crate) zonal_sort_col: ZonalSortColumn,
+    pub(crate) zonal_sort_asc: bool,
+}
+
+impl Default for AnalyticsViewConfig {
+    fn default() -> Self {
+        Self {
+            choropleth_metric: ChoroplethMetric::Mean,
+            choropleth_colormap: ColormapId::RdYlGn,
+            ref_epoch_pos: None,
+            alert_config: AgronomyAlertConfig::default(),
+            zonal_sort_col: ZonalSortColumn::Mean,
+            zonal_sort_asc: false,
+        }
+    }
+}
+
+impl AnalyticsViewConfig {
+    /// Align default choropleth metric/colormap and reset unsupported sort
+    /// columns when switching between Domain Packs.
+    pub(crate) fn apply_domain_pack_defaults(&mut self, domain_id: &str) {
+        match domain_id {
+            "cadastral" => {}
+            "agronomy" => {
+                if matches!(
+                    self.zonal_sort_col,
+                    ZonalSortColumn::SlopeDeg | ZonalSortColumn::Severity
+                ) {
+                    self.zonal_sort_col = ZonalSortColumn::Mean;
+                    self.zonal_sort_asc = false;
+                }
+                if matches!(
+                    self.choropleth_metric,
+                    ChoroplethMetric::Off | ChoroplethMetric::SlopeDeg
+                ) {
+                    if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
+                        self.choropleth_colormap = ColormapId::RdYlGn;
+                    }
+                    self.choropleth_metric = ChoroplethMetric::Mean;
+                }
+            }
+            "forestry" => {
+                if matches!(
+                    self.zonal_sort_col,
+                    ZonalSortColumn::DeltaVsRef | ZonalSortColumn::Alert
+                ) {
+                    self.zonal_sort_col = ZonalSortColumn::Mean;
+                    self.zonal_sort_asc = false;
+                }
+                if matches!(
+                    self.choropleth_metric,
+                    ChoroplethMetric::Off | ChoroplethMetric::DeltaVsRef
+                ) {
+                    self.choropleth_metric = ChoroplethMetric::Mean;
+                    self.choropleth_colormap = ColormapId::RdBu;
+                }
+            }
+            _ => {
+                if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
+                    self.choropleth_metric = ChoroplethMetric::Mean;
+                    self.choropleth_colormap = ColormapId::RdYlGn;
+                }
+            }
+        }
+    }
+}
+
 /// Unified per-polygon zonal summary row serving both Agronomy Field
 /// Leaderboards (`Δ vs Ref` + stress alerts) and Forestry Multi-Metric Stand
 /// tables (optical `dNBR`/index joined with native-grid `DemMosaic` `Slope (°)`

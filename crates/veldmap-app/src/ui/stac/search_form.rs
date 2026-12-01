@@ -8,7 +8,8 @@ use crate::stac::{
     StacCatalogPreset, StacSearchRequest, StacSortOption, StacViewSnapshot,
     rolling_days_utc_interval,
 };
-use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use crate::ui::settings::SettingsTab;
+use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 
 use super::{StacUiAction, StacUiState};
 
@@ -82,7 +83,9 @@ pub(super) fn show_search_form(
             .on_hover_text("Manage named Custom STAC profiles and credentials in Settings")
             .clicked()
         {
-            actions.push(StacUiAction::OpenStacSettings);
+            actions.push(StacUiAction::Workspace(WorkspaceCommand::OpenSettings(
+                SettingsTab::StacCloud,
+            )));
         }
     });
 
