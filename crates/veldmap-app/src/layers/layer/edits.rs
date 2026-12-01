@@ -67,6 +67,7 @@ impl OverlayLayer {
                 asset,
                 style,
                 local_lens,
+                ..
             } => {
                 if local_lens.is_some() {
                     None
@@ -168,6 +169,7 @@ impl OverlayLayer {
             asset,
             style,
             local_lens,
+            ..
         } = &mut self.kind
         else {
             return Err(
@@ -201,7 +203,10 @@ impl OverlayLayer {
         spec: Option<LocalLensSpec>,
     ) -> Result<(bool, Vec<StreamKey>), String> {
         let LayerKind::SingleRaster {
-            asset, local_lens, ..
+            asset,
+            local_lens,
+            role_overrides,
+            ..
         } = &mut self.kind
         else {
             return Err("local multispectral lenses apply only to single-raster layers".to_owned());
@@ -223,6 +228,7 @@ impl OverlayLayer {
             }
             Some(lens_spec) => {
                 let next = LocalLensState::from_asset(asset, lens_spec)?;
+                *role_overrides = next.role_overrides().to_vec();
                 if let Some(mut prev) = local_lens.replace(Box::new(next)) {
                     prev.clear_wanted();
                     for b in prev.band_assets() {
@@ -246,6 +252,66 @@ impl OverlayLayer {
                 Ok((true, deactivated))
             }
         }
+    }
+
+    /// Assign or update a single semantic band-role override (`▸ Raw Bands`)
+    /// on a `SingleRaster` layer without forcing a Lens to activate while raw
+    /// bands are displayed. When a [`LocalLensState`] is already active,
+    /// rebuilds its band bindings cleanly in place while preserving its style.
+    pub(in crate::layers) fn set_local_band_role_override(
+        &mut self,
+        override_entry: super::super::local_lens::LocalBandRoleOverride,
+    ) -> Result<(bool, Vec<StreamKey>), String> {
+        let LayerKind::SingleRaster {
+            asset,
+            local_lens,
+            role_overrides,
+            ..
+        } = &mut self.kind
+        else {
+            return Err(
+                "local multispectral band roles apply only to single-raster layers".to_owned(),
+            );
+        };
+        let desc = asset.source().description();
+        let mut candidate = role_overrides.clone();
+        candidate.push(override_entry);
+        let sanitized = super::super::local_lens::sanitize_role_overrides(desc, &candidate);
+        if sanitized == *role_overrides {
+            return Ok((false, Vec::new()));
+        }
+        let mut deactivated = Vec::new();
+        if let Some(active) = local_lens.as_deref() {
+            let next = LocalLensState::from_asset(
+                asset,
+                LocalLensSpec {
+                    recipe_id: active.recipe_id().to_owned(),
+                    role_overrides: sanitized.clone(),
+                    style: Some(active.style().to_spec()),
+                },
+            )?;
+            *role_overrides = next.role_overrides().to_vec();
+            if let Some(mut prev) = local_lens.replace(Box::new(next)) {
+                prev.clear_wanted();
+                for b in prev.band_assets() {
+                    let k = b.meta().stream_key();
+                    if !deactivated.contains(&k) {
+                        deactivated.push(k);
+                    }
+                }
+            }
+            if let Some(cur) = local_lens.as_deref() {
+                let active_keys: Vec<StreamKey> = cur
+                    .band_assets()
+                    .iter()
+                    .map(|b| b.meta().stream_key())
+                    .collect();
+                deactivated.retain(|k| !active_keys.contains(k));
+            }
+        } else {
+            *role_overrides = sanitized;
+        }
+        Ok((true, deactivated))
     }
 
     pub(in crate::layers) fn set_visible(&mut self, visible: bool) -> bool {
@@ -281,6 +347,7 @@ impl OverlayLayer {
                 asset,
                 style,
                 local_lens,
+                ..
             } => {
                 if let SingleRasterEdit::SetNodataOverride(nodata) = edit {
                     let sanitized = nodata.sanitized();

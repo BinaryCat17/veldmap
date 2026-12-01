@@ -103,6 +103,10 @@ impl OverlayLayer {
         let old_epoch = asset.geo().crs_override_epoch();
         let saved_style = self.saved_style();
         let saved_local_lens = self.saved_local_lens();
+        let old_role_overrides = match &self.kind {
+            LayerKind::SingleRaster { role_overrides, .. } => role_overrides.clone(),
+            _ => Vec::new(),
+        };
         let mut replacement = Self::from_source(
             self.id,
             path,
@@ -119,8 +123,19 @@ impl OverlayLayer {
         );
         replacement.pin_root = self.pin_root;
         replacement.reload.seq = self.reload.seq();
-        if let LayerKind::SingleRaster { asset, .. } = &mut replacement.kind {
+        if let LayerKind::SingleRaster {
+            asset,
+            role_overrides,
+            ..
+        } = &mut replacement.kind
+        {
             asset.geo_mut().set_crs_override_epoch(old_epoch);
+            if role_overrides.is_empty() && !old_role_overrides.is_empty() {
+                *role_overrides = super::super::local_lens::sanitize_role_overrides(
+                    asset.source().description(),
+                    &old_role_overrides,
+                );
+            }
         }
         *self = replacement;
         Some(old_src)

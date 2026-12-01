@@ -533,6 +533,88 @@ fn reversible_local_lens_preserves_crs_override_nodata_reload_and_single_open_re
 }
 
 #[test]
+fn local_band_role_override_persists_before_lens_activation_and_after_revert() {
+    use crate::layers::LayerSummaryKind;
+
+    let tmp = TestTempDir::new("veldmap-local-lens-roles");
+    let tif_path = tmp.path().join("drone_roles.tif");
+    write_rgbnir_u16_geotiff(&tif_path, 32, 32, [1000, 1200, 800, 3000], 0.0001)
+        .expect("write rgbnir geotiff");
+
+    let (mut mgr, pool, _pending, shutdown) = make_overlay_manager();
+    mgr.begin_open_file(OpenOverlayRequest {
+        path: &tif_path,
+        fly_to: false,
+        visible: true,
+        opacity: 1.0,
+        crs_override: None,
+        style: None,
+        local_lens: None,
+        restore_id: None,
+    })
+    .expect("queue open");
+    let lid = wait_for_opened(&mut mgr);
+
+    // 1. Assigning RedEdge while viewing raw bands must NOT force a Lens to
+    //    activate, and must immediately unlock NDRE in the summary.
+    let m1 = mgr
+        .set_local_band_role_override(
+            lid,
+            LocalBandRoleOverride {
+                role: "rededge1".to_owned(),
+                band: BandKey::Index(1),
+                band_name: None,
+            },
+        )
+        .expect("set rededge1 role override");
+    assert!(m1.changed);
+    assert!(!m1.topology_changed);
+    let summaries = mgr.layer_summaries_arc();
+    let LayerSummaryKind::SingleRaster(single) = &summaries[0].kind else {
+        panic!("expected SingleRaster summary");
+    };
+    assert_eq!(single.local_lens.active_recipe_id, None);
+    assert!(
+        single
+            .local_lens
+            .available_recipe_ids
+            .iter()
+            .any(|id| id == "ndre"),
+        "expected NDRE to unlock after assigning rededge1 role"
+    );
+    assert_eq!(single.local_lens.role_overrides.len(), 1);
+
+    // 2. Activating NDRE with the override and reverting to raw bands keeps
+    //    the user's role override intact.
+    let mut spec = LocalLensSpec::for_recipe("ndre");
+    spec.role_overrides = single.local_lens.role_overrides.clone();
+    assert!(
+        mgr.set_local_lens(lid, Some(spec))
+            .expect("activate NDRE")
+            .changed
+    );
+    assert!(mgr.set_local_lens(lid, None).expect("revert NDRE").changed);
+    let summaries_after = mgr.layer_summaries_arc();
+    let LayerSummaryKind::SingleRaster(single_after) = &summaries_after[0].kind else {
+        panic!("expected SingleRaster summary");
+    };
+    assert_eq!(single_after.local_lens.active_recipe_id, None);
+    assert_eq!(single_after.local_lens.role_overrides.len(), 1);
+    assert!(
+        single_after
+            .local_lens
+            .available_recipe_ids
+            .iter()
+            .any(|id| id == "ndre")
+    );
+
+    shutdown.cancel();
+    mgr.begin_shutdown();
+    mgr.finish_shutdown();
+    pool.shutdown();
+}
+
+#[test]
 fn terrain_drape_modifier_toggles_lazily_and_exposes_is_terrain_drape_entry() {
     use crate::layers::ReliefEdit;
     use crate::terrain::ReliefMode;

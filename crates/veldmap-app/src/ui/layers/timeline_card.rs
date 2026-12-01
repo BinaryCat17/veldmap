@@ -197,7 +197,7 @@ pub(in crate::ui) fn show_timeline_controls(
     // redundant single-epoch colormap/stretch controls while in ScalarDiff
     // mode, while keeping band labels and QA cloud/shadow masking visible).
     if let Some(ref bm) = tl.band_math {
-        show_band_math_controls_with_options(ui, id, bm, !is_scalar_diff, actions, |edit| {
+        show_band_math_controls_with_options(ui, id, bm, !is_scalar_diff, true, actions, |edit| {
             OverlayEdit::Timeline(TimelineEdit::BandMath(edit))
         });
     } else {

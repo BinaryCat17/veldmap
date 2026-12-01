@@ -8,9 +8,9 @@ use veldmap_core::tile::BandKey;
 use crate::basemap::{XyzOverlayEdit, XyzOverlaySummary};
 use crate::format;
 use crate::layers::{
-    CatalogMosaicEdit, DemMosaicEdit, LayerBandOption, LayerId, LayerSummary, LayerSummaryKind,
-    LocalBandRoleOverride, LocalLensSpec, LocalLensSummary, OverlayEdit, SingleRasterEdit,
-    SingleRasterSummary,
+    CatalogMosaicCompareMode, CatalogMosaicEdit, DemMosaicEdit, LayerBandOption, LayerId,
+    LayerSummary, LayerSummaryKind, LocalBandRoleOverride, LocalLensSummary, OverlayEdit,
+    SingleRasterEdit, SingleRasterSummary,
 };
 use crate::ui::layers::band_math_card::{
     show_band_math_controls, show_band_math_controls_with_options, show_qa_mask_controls,
@@ -20,6 +20,9 @@ use crate::ui::layers::style_controls::{
     show_relief_controls_with, show_scientific_controls,
 };
 use crate::ui::layers::timeline_card::show_timeline_controls;
+use crate::ui::layers::timeline_compare::{
+    DiffRampControls, show_cross_fade_slider, show_diff_colormap_and_stretch,
+};
 use crate::ui::layers::vector_card::show_style_and_label_controls;
 use crate::ui::layers::{EditPersist, LayerUiAction};
 use crate::ui::widgets::{show_opacity_slider, track_response_drag_commit};
@@ -91,25 +94,13 @@ fn show_local_band_role_overrides(
                     for (bk, lbl) in &band_choices {
                         let sel = current_band == Some(*bk);
                         if ui.selectable_label(sel, lbl).clicked() && !sel {
-                            let mut overrides = ll.role_overrides.clone();
-                            overrides.retain(|ov| ov.role != role_key);
-                            overrides.push(LocalBandRoleOverride {
-                                role: role_key.to_owned(),
-                                band: *bk,
-                                band_name: None,
-                            });
-                            let recipe_id = ll
-                                .active_recipe_id
-                                .clone()
-                                .or_else(|| ll.available_recipe_ids.first().cloned())
-                                .unwrap_or_else(|| "ndvi".to_owned());
-                            sidebar_actions.push(SidebarAction::SetLocalLens {
+                            sidebar_actions.push(SidebarAction::SetLocalBandRoleOverride {
                                 id: layer_id,
-                                spec: Some(Box::new(LocalLensSpec {
-                                    recipe_id,
-                                    role_overrides: overrides,
-                                    style: None,
-                                })),
+                                override_entry: LocalBandRoleOverride {
+                                    role: role_key.to_owned(),
+                                    band: *bk,
+                                    band_name: None,
+                                },
                             });
                         }
                     }
@@ -204,6 +195,7 @@ fn show_single_raster_source(
                             ui,
                             id,
                             lens_bm,
+                            true,
                             true,
                             layer_actions,
                             |bm_edit| {
@@ -390,12 +382,61 @@ fn show_satellite_or_composite_source(
                     }
                     match &layer.kind {
                         LayerSummaryKind::CatalogMosaic(cm) => {
+                            let is_scalar_diff = cm.has_clock_comparison
+                                && matches!(cm.compare, CatalogMosaicCompareMode::ScalarDiff);
+                            if cm.has_clock_comparison {
+                                if let CatalogMosaicCompareMode::CrossFade { blend_t } = cm.compare
+                                {
+                                    show_cross_fade_slider(
+                                        ui,
+                                        id,
+                                        "src_cm_blend_t",
+                                        blend_t,
+                                        layer_actions,
+                                        |t| {
+                                            OverlayEdit::CatalogMosaic(
+                                                CatalogMosaicEdit::SetBlendT(t),
+                                            )
+                                        },
+                                    );
+                                } else if is_scalar_diff {
+                                    show_diff_colormap_and_stretch(
+                                        ui,
+                                        id,
+                                        DiffRampControls {
+                                            cmap_salt: "src_cm_diff_cmap",
+                                            stretch_salt: "src_cm_diff_stretch",
+                                            colormap: cm.diff_colormap,
+                                            invert_colormap: cm.diff_invert_colormap,
+                                            stretch_min: cm.diff_stretch_min,
+                                            stretch_max: cm.diff_stretch_max,
+                                        },
+                                        layer_actions,
+                                        |colormap, invert| {
+                                            OverlayEdit::CatalogMosaic(
+                                                CatalogMosaicEdit::SetDiffColormap {
+                                                    colormap,
+                                                    invert,
+                                                },
+                                            )
+                                        },
+                                        |min, max| {
+                                            OverlayEdit::CatalogMosaic(
+                                                CatalogMosaicEdit::SetDiffStretchRange { min, max },
+                                            )
+                                        },
+                                    );
+                                }
+                            }
                             if cm.lens.is_analytical() || cm.band_math.qa_mask_enabled {
+                                // QA controls live exclusively under `▸ Raw Bands / QA / CRS`
+                                // to avoid rendering duplicate QA checkboxes on the same card.
                                 show_band_math_controls_with_options(
                                     ui,
                                     id,
                                     &cm.band_math,
-                                    true,
+                                    !is_scalar_diff,
+                                    false,
                                     layer_actions,
                                     |e| OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(e)),
                                 );

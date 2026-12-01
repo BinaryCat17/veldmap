@@ -511,4 +511,46 @@ impl OverlayManager {
             prune_streams: Vec::new(),
         })
     }
+
+    /// Assign or update one semantic band-role override (`▸ Raw Bands`) on a
+    /// `SingleRaster` layer without forcing a Lens to activate while raw bands
+    /// are displayed.
+    pub(crate) fn set_local_band_role_override(
+        &mut self,
+        id: LayerId,
+        override_entry: super::super::LocalBandRoleOverride,
+    ) -> Result<OverlayMutation, String> {
+        let (changed, deactivated, source_id, has_active_lens) = {
+            let Some(layer) = self.stack.get_mut(id) else {
+                return Err("layer no longer exists".to_owned());
+            };
+            let Some(asset) = layer.single_asset() else {
+                return Err(
+                    "local multispectral band roles apply only to single-raster layers".to_owned(),
+                );
+            };
+            let source_id = asset.source_id();
+            let (changed, deactivated) = layer.set_local_band_role_override(override_entry)?;
+            let has_active_lens = layer.saved_local_lens().is_some();
+            (changed, deactivated, source_id, has_active_lens)
+        };
+        if !changed {
+            return Ok(OverlayMutation::default());
+        }
+        self.bump_overlay_rev();
+        for sk in deactivated {
+            self.cancel_stream_if_unused(sk);
+        }
+        if has_active_lens {
+            self.cursor.invalidate_source(source_id);
+            self.click_inspect.clear();
+            self.runtime.request_reschedule();
+        }
+        Ok(OverlayMutation {
+            changed: true,
+            topology_changed: has_active_lens,
+            purge_sources: Vec::new(),
+            prune_streams: Vec::new(),
+        })
+    }
 }

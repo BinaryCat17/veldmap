@@ -338,6 +338,7 @@ fn single_raster_summary_fields(
     asset: &RasterAsset,
     style: &LayerStyle,
     local_lens: Option<&LocalLensState>,
+    role_overrides: &[super::local_lens::LocalBandRoleOverride],
     desc: &RasterDescription,
 ) -> LayerKindSummaryFields {
     let geo = asset.geo();
@@ -401,7 +402,7 @@ fn single_raster_summary_fields(
             vertical_geokey_label,
             local_lens: Box::new(match local_lens {
                 Some(lens) => lens.summary(desc),
-                None => build_local_lens_summary(desc, None, &[]),
+                None => build_local_lens_summary(desc, None, role_overrides),
             }),
         }),
     }
@@ -644,6 +645,7 @@ impl OverlayLayer {
                 asset,
                 style,
                 local_lens,
+                ..
             } => {
                 if let Some(lens) = local_lens.as_deref() {
                     return band_math_colorbar_info(
@@ -760,9 +762,17 @@ impl OverlayLayer {
                 asset,
                 style,
                 local_lens,
+                role_overrides,
             } => {
                 let desc = asset.source().description();
-                single_raster_summary_fields(self, asset, style, local_lens.as_deref(), desc)
+                single_raster_summary_fields(
+                    self,
+                    asset,
+                    style,
+                    local_lens.as_deref(),
+                    role_overrides,
+                    desc,
+                )
             }
             LayerKind::BandMath(bm) => band_math_summary_fields(self, bm),
             LayerKind::Timeline(tl) => timeline_summary_fields(self, tl),

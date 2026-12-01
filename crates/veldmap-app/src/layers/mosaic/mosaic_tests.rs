@@ -801,4 +801,75 @@ fn catalog_mosaic_projects_deduplicated_cloud_ticks_winning_center_date_and_date
         "winning center-scene date must come from closest-to-center tile 32TLS"
     );
     assert_eq!(mosaic.date_bounds(), Some((d_jun25, d_jul25)));
+
+    // Hiding the mosaic (`clear_all_wanted`) clears planned scenes so
+    // `winning_center_date` does not linger on pre-hide state.
+    mosaic.clear_all_wanted();
+    assert_eq!(mosaic.winning_center_date(), None);
+}
+
+#[test]
+fn catalog_mosaic_frame_snapshot_detects_in_place_tick_cloud_and_interior_date_changes() {
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::analytical("ndvi"),
+            max_cloud_cover: 60.0,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    let july = YearMonth::new(2025, 7).expect("july");
+    let t0 = Instant::now();
+
+    // Two MGRS tiles sharing identical tick count (3) and identical min/max
+    // dates (Jul 1 .. Jul 25), differing only in an interior tick date/cloud.
+    let _ = mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![
+                make_tick("S2_A1", "2025-07-01T10:00:00Z", Some(5.0), "32TLS"),
+                make_tick("S2_A2", "2025-07-10T10:00:00Z", Some(10.0), "32TLS"),
+                make_tick("S2_A3", "2025-07-25T10:00:00Z", Some(20.0), "32TLS"),
+            ],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+    let _ = mosaic.on_discover_complete_at(
+        "32TLT".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![
+                make_tick("S2_B1", "2025-07-01T10:00:00Z", Some(5.0), "32TLT"),
+                make_tick("S2_B2", "2025-07-10T10:00:00Z", Some(45.0), "32TLT"),
+                make_tick("S2_B3", "2025-07-25T10:00:00Z", Some(20.0), "32TLT"),
+            ],
+            fetched_at_unix_secs: 0,
+        })),
+        t0,
+        1_752_600_000,
+    );
+
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned()],
+        CatalogStreamKind::BandMath("ndvi".to_owned()),
+    );
+    let snap_a = mosaic.frame_snapshot();
+
+    mosaic.set_test_viewport_state(
+        vec!["32TLT".to_owned()],
+        CatalogStreamKind::BandMath("ndvi".to_owned()),
+    );
+    let snap_b = mosaic.frame_snapshot();
+
+    assert_ne!(
+        snap_a, snap_b,
+        "frame_snapshot must change when cached tile panning alters tick cloud cover with constant count & bounds"
+    );
 }

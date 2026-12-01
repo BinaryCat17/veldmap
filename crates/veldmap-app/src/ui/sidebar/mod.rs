@@ -20,8 +20,8 @@ use veldmap_core::domain::{DomainPack, builtin_domain_packs_ref};
 
 use crate::basemap::XyzOverlaySummary;
 use crate::layers::{
-    CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerSummary, LayerSummaryKind, LocalLensSpec,
-    OverlayEdit, ReliefEdit,
+    CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerSummary, LayerSummaryKind,
+    LocalBandRoleOverride, LocalLensSpec, OverlayEdit, ReliefEdit,
 };
 use crate::stac::StacViewSnapshot;
 use crate::storage::sites::{SavedSite, builtin_starter_sites};
@@ -73,6 +73,10 @@ pub(crate) enum SidebarAction {
     SetLocalLens {
         id: LayerId,
         spec: Option<Box<LocalLensSpec>>,
+    },
+    SetLocalBandRoleOverride {
+        id: LayerId,
+        override_entry: LocalBandRoleOverride,
     },
     SetTerrainDrapeEnabled(bool),
     EditTerrainDrape(ReliefEdit),

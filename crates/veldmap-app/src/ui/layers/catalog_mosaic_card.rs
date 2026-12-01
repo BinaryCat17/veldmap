@@ -212,6 +212,7 @@ pub(super) fn show_catalog_mosaic_controls(
             id,
             &cm.band_math,
             !is_scalar_diff,
+            true,
             actions,
             |e| OverlayEdit::CatalogMosaic(CatalogMosaicEdit::BandMath(e)),
         );

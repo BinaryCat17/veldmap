@@ -32,6 +32,8 @@ pub(super) use epoch::{
     TimelineEpochComplete,
 };
 pub(crate) use scan::{ScannedTimelineFile, scan_dated_raster_folder};
+#[cfg(test)]
+pub(crate) use types::TimelineEpochSummary;
 pub(crate) use types::{
     TimelineCompareMode, TimelineEpochLoadState, TimelineEpochPersistEntry,
     TimelineEpochPersistSource, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,

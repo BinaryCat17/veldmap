@@ -78,13 +78,13 @@ pub(crate) use summary::{
     CategoricalSummary, LayerSummary, LayerSummaryKind, ReliefSummary, ScientificSummary,
     SingleRasterSummary,
 };
-#[cfg(test)]
-pub(crate) use timeline::TimelineEpochPersistEntry;
 pub(crate) use timeline::{
     ScannedTimelineFile, TimelineCompareMode, TimelineDiffStyle, TimelineEpochLoadState,
     TimelineEpochPersistSource, TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
     TimelineSummary, scan_dated_raster_folder,
 };
+#[cfg(test)]
+pub(crate) use timeline::{TimelineEpochPersistEntry, TimelineEpochSummary};
 
 /// Lightweight raster-layer identity and visibility entry used by split-screen
 /// Swipe controls and export caption defaults without cloning full

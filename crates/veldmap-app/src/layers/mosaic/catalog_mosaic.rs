@@ -140,8 +140,7 @@ pub(in crate::layers) struct CatalogMosaicFrameSnapshot {
     pub(in crate::layers) has_qa: bool,
     pub(in crate::layers) source_pixel_size_m_bits: Option<(u64, u64)>,
     pub(in crate::layers) has_last_error: bool,
-    pub(in crate::layers) discovered_tick_count: usize,
-    pub(in crate::layers) discovered_date_bounds: Option<(UtcDate, UtcDate)>,
+    pub(in crate::layers) discovered_ticks_digest: u64,
     pub(in crate::layers) winning_center_date: Option<UtcDate>,
 }
 
@@ -1272,6 +1271,8 @@ impl CatalogTemporalMosaic {
 
     pub(in crate::layers) fn clear_all_wanted(&mut self) {
         self.visible_mgrs.clear();
+        self.planned_epoch_a.clear();
+        self.planned_epoch_b.clear();
         self.deactivated_streams.clear();
         self.was_visible.clear();
         for (_, slot) in self.slots.ready_iter_mut() {
@@ -1459,10 +1460,28 @@ impl CatalogTemporalMosaic {
             .ready_epoch_b_iter()
             .any(|(_, s)| matches!(&s.content, SceneContent::BandSet { qa: Some(_), .. }));
         let discovered_ticks = self.discovered_ticks();
-        let discovered_date_bounds = discovered_ticks
-            .first()
-            .zip(discovered_ticks.last())
-            .map(|(a, b)| (a.0, b.0));
+        let mut discovered_ticks_digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix_bytes(
+            &mut discovered_ticks_digest,
+            &(discovered_ticks.len() as u64).to_le_bytes(),
+        );
+        for &(date, cloud) in &discovered_ticks {
+            mix_bytes(
+                &mut discovered_ticks_digest,
+                &date.days_since_epoch().to_le_bytes(),
+            );
+            let cloud_tag: u64 = match cloud {
+                Some(c) => (1u64 << 32) | u64::from(if c == 0.0 { 0.0_f32 } else { c }.to_bits()),
+                None => 0,
+            };
+            mix_bytes(&mut discovered_ticks_digest, &cloud_tag.to_le_bytes());
+        }
         CatalogMosaicFrameSnapshot {
             too_coarse,
             active_stream_kind: self.active_stream_kind.clone(),
@@ -1478,8 +1497,7 @@ impl CatalogTemporalMosaic {
                 .source_pixel_size_m()
                 .map(|(x, y)| (x.to_bits(), y.to_bits())),
             has_last_error: self.last_error.is_some(),
-            discovered_tick_count: discovered_ticks.len(),
-            discovered_date_bounds,
+            discovered_ticks_digest,
             winning_center_date: self.winning_center_date(),
         }
     }

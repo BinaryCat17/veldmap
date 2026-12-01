@@ -15,18 +15,18 @@ use super::timeline_card::show_epoch_load_badge;
 /// Visual state and egui ID salts for shared scalar-diff colormap + stretch
 /// controls across `Timeline` and `CatalogMosaic` layer cards.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DiffRampControls {
-    pub(super) cmap_salt: &'static str,
-    pub(super) stretch_salt: &'static str,
-    pub(super) colormap: ColormapId,
-    pub(super) invert_colormap: bool,
-    pub(super) stretch_min: f64,
-    pub(super) stretch_max: f64,
+pub(in crate::ui) struct DiffRampControls {
+    pub(in crate::ui) cmap_salt: &'static str,
+    pub(in crate::ui) stretch_salt: &'static str,
+    pub(in crate::ui) colormap: ColormapId,
+    pub(in crate::ui) invert_colormap: bool,
+    pub(in crate::ui) stretch_min: f64,
+    pub(in crate::ui) stretch_max: f64,
 }
 
 /// Shared scalar-diff colormap picker, ramp preview, and `Min`/`Max` drag-commit
 /// stretch controls reused across `Timeline` and `CatalogMosaic` cards.
-pub(super) fn show_diff_colormap_and_stretch(
+pub(in crate::ui) fn show_diff_colormap_and_stretch(
     ui: &mut egui::Ui,
     id: LayerId,
     spec: DiffRampControls,
@@ -71,7 +71,7 @@ pub(super) fn show_diff_colormap_and_stretch(
 
 /// Shared cross-fade `blend_t` slider with drag-commit tracking reused across
 /// `Timeline` and `CatalogMosaic` cards.
-pub(super) fn show_cross_fade_slider(
+pub(in crate::ui) fn show_cross_fade_slider(
     ui: &mut egui::Ui,
     id: LayerId,
     drag_salt: &str,

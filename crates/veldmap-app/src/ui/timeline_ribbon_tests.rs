@@ -379,3 +379,100 @@ fn timeline_ribbon_and_hud_pill_headless_smoke_and_actions_at_both_viewports() {
         );
     }
 }
+
+#[test]
+fn visible_timeline_takes_precedence_over_hidden_catalog_mosaic_and_zero_day_track_stays_clamped() {
+    use crate::layers::{TimelineEpochLoadState, TimelineEpochSummary, TimelineSummary};
+
+    let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+    let cm_id = LayerId::from_raw_for_test(10);
+    let tl_id = LayerId::from_raw_for_test(20);
+
+    let mut hidden_catalog = sample_catalog_layer(
+        cm_id,
+        CatalogMosaicLens::analytical("ndvi"),
+        false,
+        DiffSign::PostMinusPre,
+        false,
+        CatalogMosaicCompareMode::Single,
+    );
+    hidden_catalog.visible = false;
+
+    // 1. Hidden CatalogMosaic alone must not override active_date via winning_center_date.
+    let hidden_only = project_timeline_ribbon_context(&[hidden_catalog.clone()]);
+    assert_eq!(hidden_only.active_temporal_layer, Some((cm_id, true)));
+    assert_eq!(hidden_only.winning_center_date, None);
+
+    // 2. Visible Timeline below a hidden CatalogMosaic must win primary temporal selection.
+    let visible_timeline = LayerSummary {
+        id: tl_id,
+        name: "Local Folder Timeline".to_owned(),
+        is_remote: false,
+        remote_url: None,
+        visible: true,
+        opacity: 1.0,
+        source_pixel_size_m: Some((0.5, 0.5)),
+        footprint: None,
+        in_flight: 0,
+        pass_active: false,
+        crs_label: "EPSG:32637".to_owned(),
+        datum_warning: None,
+        sample_info: "3 ch, U8".to_owned(),
+        detail_limit_level: 0,
+        last_error: None,
+        can_move_up: false,
+        can_move_down: false,
+        kind: LayerSummaryKind::Timeline(Box::new(TimelineSummary {
+            width: Some(1024),
+            height: Some(1024),
+            epochs: vec![
+                TimelineEpochSummary {
+                    label: "2024-07-05".to_owned(),
+                    date_label: "2024-07-05".to_owned(),
+                    cloud_cover: None,
+                    load_state: TimelineEpochLoadState::Ready,
+                    error: None,
+                },
+                TimelineEpochSummary {
+                    label: "2024-07-15".to_owned(),
+                    date_label: "2024-07-15".to_owned(),
+                    cloud_cover: None,
+                    load_state: TimelineEpochLoadState::Ready,
+                    error: None,
+                },
+            ],
+            filtered_indices: vec![0, 1],
+            active_idx: 1,
+            compare: TimelineCompareMode::EpochSwipe { ref_idx: 0 },
+            max_cloud_cover: None,
+            has_cloud_cover_data: false,
+            supports_scalar_diff: false,
+            supports_cross_fade: true,
+            diff_colormap: ColormapId::RdBu,
+            diff_invert_colormap: false,
+            diff_stretch_min: -0.5,
+            diff_stretch_max: 0.5,
+            band_math: None,
+            scientific: None,
+            categorical: None,
+            is_display: true,
+            nodata_override: NodataOverride::Source,
+            source_nodata: None,
+        })),
+    };
+    let projected = project_timeline_ribbon_context(&[visible_timeline, hidden_catalog]);
+    assert_eq!(projected.active_temporal_layer, Some((tl_id, false)));
+    assert_eq!(projected.compare_choice, RibbonCompareChoice::EpochSwipe);
+    assert_eq!(projected.winning_center_date, None);
+
+    // 3. Zero-day date span (d1 == d1) centers the tick and never scrubs past d1.
+    let rect = egui::Rect::from_min_max(egui::pos2(10.0, 0.0), egui::pos2(210.0, 18.0));
+    assert!((date_to_track_x(d1, d1, 0, rect) - rect.center().x).abs() < 1e-4);
+    assert_eq!(track_x_to_date(rect.left(), d1, 0, rect), d1);
+    assert_eq!(track_x_to_date(rect.right(), d1, 0, rect), d1);
+    assert_ne!(
+        track_x_to_date(rect.right(), d1, d2.days_since(d1), rect),
+        d1
+    );
+}

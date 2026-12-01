@@ -52,7 +52,15 @@ pub(in crate::ui) fn show_band_math_controls(
     bm: &BandMathSummary,
     actions: &mut Vec<LayerUiAction>,
 ) {
-    show_band_math_controls_with_options(ui, layer_id, bm, true, actions, OverlayEdit::BandMath);
+    show_band_math_controls_with_options(
+        ui,
+        layer_id,
+        bm,
+        true,
+        true,
+        actions,
+        OverlayEdit::BandMath,
+    );
 }
 
 fn rgb_channels_differ(min: [f64; 3], max: [f64; 3]) -> bool {
@@ -311,6 +319,7 @@ pub(in crate::ui) fn show_band_math_controls_with_options(
     layer_id: LayerId,
     bm: &BandMathSummary,
     show_style_controls: bool,
+    show_qa_controls: bool,
     actions: &mut Vec<LayerUiAction>,
     mut wrap_edit: impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
@@ -370,7 +379,7 @@ pub(in crate::ui) fn show_band_math_controls_with_options(
         show_rgb_stretch_controls(ui, layer_id, bm, actions, &mut wrap_edit);
     }
 
-    if bm.has_qa {
+    if show_qa_controls && bm.has_qa {
         show_qa_mask_controls(ui, layer_id, bm, actions, &mut wrap_edit);
     }
 }

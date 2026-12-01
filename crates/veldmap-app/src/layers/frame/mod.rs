@@ -561,6 +561,7 @@ pub(super) fn finish_scheduled_layer<'layers>(
                 asset,
                 style,
                 local_lens: None,
+                ..
             },
             PreparedLayerPlan::Leaf(PreparedEpochPlan::Single(asset_plan)),
         ) => {

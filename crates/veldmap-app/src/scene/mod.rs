@@ -1108,6 +1108,19 @@ impl SceneState {
         Ok(self.apply_overlay_mutation(mutation))
     }
 
+    /// Assign or update one semantic band-role override (`▸ Raw Bands`) on a
+    /// `SingleRaster` layer without forcing a Lens to activate.
+    pub(crate) fn set_local_band_role_override(
+        &mut self,
+        id: LayerId,
+        override_entry: crate::layers::LocalBandRoleOverride,
+    ) -> Result<bool, String> {
+        let mutation = self
+            .overlays
+            .set_local_band_role_override(id, override_entry)?;
+        Ok(self.apply_overlay_mutation(mutation))
+    }
+
     /// Apply an infallible [`VectorEdit`] to `id` and mark the scene dirty
     /// whenever layer state changed (also invalidating any analytics result or
     /// highlight referencing a removed AOI vector layer).

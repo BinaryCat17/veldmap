@@ -309,6 +309,7 @@ fn resolve_layer_probe(
             asset,
             style,
             local_lens,
+            ..
         } => {
             if let Some(lens) = local_lens.as_deref() {
                 let ref_asset = lens.band_assets().first().unwrap_or(asset);

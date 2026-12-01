@@ -146,6 +146,14 @@ impl LocalLensState {
         })
     }
 
+    pub(in crate::layers) fn recipe_id(&self) -> &str {
+        &self.recipe_id
+    }
+
+    pub(in crate::layers) fn role_overrides(&self) -> &[LocalBandRoleOverride] {
+        &self.role_overrides
+    }
+
     pub(in crate::layers) fn band_assets(&self) -> &[RasterAsset] {
         &self.band_assets
     }
@@ -236,7 +244,7 @@ pub(in crate::layers) fn build_local_lens_summary(
     }
 }
 
-fn sanitize_role_overrides(
+pub(in crate::layers) fn sanitize_role_overrides(
     desc: &RasterDescription,
     overrides: &[LocalBandRoleOverride],
 ) -> Vec<LocalBandRoleOverride> {

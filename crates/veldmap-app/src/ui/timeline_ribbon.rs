@@ -53,10 +53,10 @@ pub(crate) struct TimelineRibbonContext {
     /// Sorted unique `(date, min_cloud_cover)` acquisition ticks across active
     /// `CatalogMosaic` / `Timeline` layers.
     pub(crate) ticks: Vec<(UtcDate, Option<f32>)>,
-    /// Topmost live `CatalogMosaic` layer ID, if any.
-    pub(crate) active_catalog_id: Option<LayerId>,
-    /// Topmost `Timeline` layer ID, if any.
-    pub(crate) active_timeline_id: Option<LayerId>,
+    /// Primary temporal layer `(layer_id, is_catalog)` controlled by the ribbon
+    /// (preferring the topmost visible `CatalogMosaic`/`Timeline` before hidden
+    /// fallbacks).
+    pub(crate) active_temporal_layer: Option<(LayerId, bool)>,
     /// Active max cloud cover filter (`0..=100%`) on the primary temporal layer.
     pub(crate) max_cloud_cover: Option<f32>,
     /// Current comparison mode on the primary temporal layer.
@@ -109,105 +109,111 @@ pub(crate) fn project_timeline_ribbon_context(layers: &[LayerSummary]) -> Timeli
         }
     }
 
-    let primary_catalog = layers
+    let primary_temporal = layers
         .iter()
         .rev()
-        .find(|l| l.visible && matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)))
+        .find(|l| {
+            l.visible
+                && matches!(
+                    l.kind,
+                    LayerSummaryKind::CatalogMosaic(_) | LayerSummaryKind::Timeline(_)
+                )
+        })
         .or_else(|| {
-            layers
-                .iter()
-                .rev()
-                .find(|l| matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)))
-        });
-    let primary_timeline = layers
-        .iter()
-        .rev()
-        .find(|l| l.visible && matches!(l.kind, LayerSummaryKind::Timeline(_)))
-        .or_else(|| {
-            layers
-                .iter()
-                .rev()
-                .find(|l| matches!(l.kind, LayerSummaryKind::Timeline(_)))
+            layers.iter().rev().find(|l| {
+                matches!(
+                    l.kind,
+                    LayerSummaryKind::CatalogMosaic(_) | LayerSummaryKind::Timeline(_)
+                )
+            })
         });
 
     let mut ctx = TimelineRibbonContext {
         ticks: by_date.into_iter().collect(),
-        active_catalog_id: primary_catalog.map(|l| l.id),
-        active_timeline_id: primary_timeline.map(|l| l.id),
+        active_temporal_layer: primary_temporal
+            .map(|l| (l.id, matches!(l.kind, LayerSummaryKind::CatalogMosaic(_)))),
         diff_sign: DiffSign::PostMinusPre,
         diff_label: "Δ Change (B−A)".to_owned(),
         ..TimelineRibbonContext::default()
     };
 
-    if let Some(layer) = primary_catalog
-        && let LayerSummaryKind::CatalogMosaic(cm) = &layer.kind
-    {
-        ctx.max_cloud_cover = Some(cm.max_cloud_cover);
-        ctx.winning_center_date = cm.winning_center_date;
-        ctx.supports_scalar_diff = cm.lens.is_analytical() && cm.band_math.is_scalar;
-        ctx.supports_cross_fade = !ctx.supports_scalar_diff;
-        ctx.diff_sign = cm.band_math.diff_sign;
-        ctx.diff_label = format_diff_button_label(cm.band_math.diff_sign, &cm.lens.label());
-        ctx.compare_choice = if !cm.has_clock_comparison {
-            RibbonCompareChoice::Off
-        } else {
-            match cm.compare {
-                CatalogMosaicCompareMode::Single => RibbonCompareChoice::Off,
-                CatalogMosaicCompareMode::EpochSwipe => RibbonCompareChoice::EpochSwipe,
-                CatalogMosaicCompareMode::ScalarDiff => RibbonCompareChoice::ScalarDiff,
-                CatalogMosaicCompareMode::CrossFade { .. } => RibbonCompareChoice::CrossFade,
+    if let Some(layer) = primary_temporal {
+        match &layer.kind {
+            LayerSummaryKind::CatalogMosaic(cm) => {
+                ctx.max_cloud_cover = Some(cm.max_cloud_cover);
+                ctx.winning_center_date = if layer.visible && !cm.too_coarse {
+                    cm.winning_center_date
+                } else {
+                    None
+                };
+                ctx.supports_scalar_diff = cm.lens.is_analytical() && cm.band_math.is_scalar;
+                ctx.supports_cross_fade = !ctx.supports_scalar_diff;
+                ctx.diff_sign = cm.band_math.diff_sign;
+                ctx.diff_label = format_diff_button_label(cm.band_math.diff_sign, &cm.lens.label());
+                ctx.compare_choice = if !cm.has_clock_comparison {
+                    RibbonCompareChoice::Off
+                } else {
+                    match cm.compare {
+                        CatalogMosaicCompareMode::Single => RibbonCompareChoice::Off,
+                        CatalogMosaicCompareMode::EpochSwipe => RibbonCompareChoice::EpochSwipe,
+                        CatalogMosaicCompareMode::ScalarDiff => RibbonCompareChoice::ScalarDiff,
+                        CatalogMosaicCompareMode::CrossFade { .. } => {
+                            RibbonCompareChoice::CrossFade
+                        }
+                    }
+                };
+                ctx.scene_status = Some(if cm.too_coarse {
+                    format!(
+                        "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
+                        cm.required_mpp,
+                        cm.max_tiles,
+                        cm.lens.label()
+                    )
+                } else {
+                    let mut parts = vec![format!(
+                        "{} open · {} MGRS",
+                        cm.visible_open_scenes, cm.visible_mgrs_count
+                    )];
+                    if cm.discovering_pages > 0 {
+                        parts.push(format!("{} catalog", cm.discovering_pages));
+                    }
+                    if cm.hydrating_items > 0 {
+                        parts.push(format!("{} hydrating", cm.hydrating_items));
+                    }
+                    if cm.loading_scenes > 0 {
+                        parts.push(format!("{} loading", cm.loading_scenes));
+                    }
+                    parts.join(" · ")
+                });
             }
-        };
-        ctx.scene_status = Some(if cm.too_coarse {
-            format!(
-                "Zoom in to ≤{:.0} m/px (≤{} MGRS tiles) to stream 10 m {}",
-                cm.required_mpp,
-                cm.max_tiles,
-                cm.lens.label()
-            )
-        } else {
-            let mut parts = vec![format!(
-                "{} open · {} MGRS",
-                cm.visible_open_scenes, cm.visible_mgrs_count
-            )];
-            if cm.discovering_pages > 0 {
-                parts.push(format!("{} catalog", cm.discovering_pages));
+            LayerSummaryKind::Timeline(tl) => {
+                ctx.max_cloud_cover = tl.max_cloud_cover;
+                ctx.supports_scalar_diff = tl.supports_scalar_diff;
+                ctx.supports_cross_fade = tl.supports_cross_fade;
+                let diff_sign = tl
+                    .band_math
+                    .as_ref()
+                    .map_or(DiffSign::PostMinusPre, |bm| bm.diff_sign);
+                ctx.diff_sign = diff_sign;
+                let recipe = tl
+                    .band_math
+                    .as_ref()
+                    .map_or("Change", |bm| bm.recipe_label.as_str());
+                ctx.diff_label = format_diff_button_label(diff_sign, recipe);
+                ctx.compare_choice = match tl.compare {
+                    TimelineCompareMode::Single => RibbonCompareChoice::Off,
+                    TimelineCompareMode::EpochSwipe { .. } => RibbonCompareChoice::EpochSwipe,
+                    TimelineCompareMode::ScalarDiff { .. } => RibbonCompareChoice::ScalarDiff,
+                    TimelineCompareMode::CrossFade { .. } => RibbonCompareChoice::CrossFade,
+                };
+                ctx.scene_status = Some(format!(
+                    "Timeline · {} / {} epochs",
+                    tl.filtered_indices.len(),
+                    tl.epochs.len()
+                ));
             }
-            if cm.hydrating_items > 0 {
-                parts.push(format!("{} hydrating", cm.hydrating_items));
-            }
-            if cm.loading_scenes > 0 {
-                parts.push(format!("{} loading", cm.loading_scenes));
-            }
-            parts.join(" · ")
-        });
-    } else if let Some(layer) = primary_timeline
-        && let LayerSummaryKind::Timeline(tl) = &layer.kind
-    {
-        ctx.max_cloud_cover = tl.max_cloud_cover;
-        ctx.supports_scalar_diff = tl.supports_scalar_diff;
-        ctx.supports_cross_fade = tl.supports_cross_fade;
-        let diff_sign = tl
-            .band_math
-            .as_ref()
-            .map_or(DiffSign::PostMinusPre, |bm| bm.diff_sign);
-        ctx.diff_sign = diff_sign;
-        let recipe = tl
-            .band_math
-            .as_ref()
-            .map_or("Change", |bm| bm.recipe_label.as_str());
-        ctx.diff_label = format_diff_button_label(diff_sign, recipe);
-        ctx.compare_choice = match tl.compare {
-            TimelineCompareMode::Single => RibbonCompareChoice::Off,
-            TimelineCompareMode::EpochSwipe { .. } => RibbonCompareChoice::EpochSwipe,
-            TimelineCompareMode::ScalarDiff { .. } => RibbonCompareChoice::ScalarDiff,
-            TimelineCompareMode::CrossFade { .. } => RibbonCompareChoice::CrossFade,
-        };
-        ctx.scene_status = Some(format!(
-            "Timeline · {} / {} epochs",
-            tl.filtered_indices.len(),
-            tl.epochs.len()
-        ));
+            _ => {}
+        }
     }
 
     ctx
@@ -263,18 +269,24 @@ pub(crate) fn tick_cloud_color(cloud_cover: Option<f32>) -> egui::Color32 {
 }
 
 fn date_to_track_x(date: UtcDate, range_min: UtcDate, span_days: i64, rect: egui::Rect) -> f32 {
+    if span_days <= 0 {
+        return rect.center().x;
+    }
     let pad = 6.0;
     let inner_w = (rect.width() - pad * 2.0).max(1.0);
     let offset = date.days_since(range_min).clamp(0, span_days);
-    let t = (offset as f64 / span_days.max(1) as f64) as f32;
+    let t = (offset as f64 / span_days as f64) as f32;
     rect.left() + pad + t * inner_w
 }
 
 fn track_x_to_date(x: f32, range_min: UtcDate, span_days: i64, rect: egui::Rect) -> UtcDate {
+    if span_days <= 0 {
+        return range_min;
+    }
     let pad = 6.0;
     let inner_w = (rect.width() - pad * 2.0).max(1.0);
     let t = ((x - (rect.left() + pad)) / inner_w).clamp(0.0, 1.0);
-    let offset = (f64::from(t) * span_days.max(1) as f64).round() as i64;
+    let offset = (f64::from(t) * span_days as f64).round() as i64;
     range_min.add_days(offset.clamp(0, span_days))
 }
 
@@ -288,7 +300,7 @@ fn show_tick_track(
     ticks: &[(UtcDate, Option<f32>)],
     actions: &mut Vec<TimelineRibbonAction>,
 ) {
-    let span_days = range_max.days_since(range_min).max(1);
+    let span_days = range_max.days_since(range_min).max(0);
     let active_date = clock.active_date();
 
     ui.horizontal(|ui| {
@@ -617,12 +629,7 @@ pub(crate) fn show_timeline_ribbon(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if let Some((layer_id, is_catalog)) = inputs
-                        .context
-                        .active_catalog_id
-                        .map(|id| (id, true))
-                        .or_else(|| inputs.context.active_timeline_id.map(|id| (id, false)))
-                    {
+                    if let Some((layer_id, is_catalog)) = inputs.context.active_temporal_layer {
                         let mut max_cc = inputs.context.max_cloud_cover.unwrap_or(80.0);
                         ui.label(egui::RichText::new("Max cloud").small());
                         let r = ui.add(

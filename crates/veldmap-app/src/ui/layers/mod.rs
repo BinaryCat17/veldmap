@@ -12,7 +12,7 @@ mod histogram;
 mod raster_card;
 pub(in crate::ui) mod style_controls;
 pub(in crate::ui) mod timeline_card;
-mod timeline_compare;
+pub(in crate::ui) mod timeline_compare;
 pub(in crate::ui) mod vector_card;
 
 use std::path::PathBuf;

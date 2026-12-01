@@ -89,6 +89,10 @@ pub(super) enum LayerKind {
         /// Optional reversible local multispectral lens sharing `asset`'s single
         /// `Arc<dyn RasterSource>` / `SourceId` / `GeoBinding` / `NodataOverride`.
         local_lens: Option<Box<LocalLensState>>,
+        /// Persisted/user-assigned `▸ Raw Bands` role overrides retained even
+        /// while `local_lens` is inactive (so generic-band GeoTIFFs can assign
+        /// `Red`, `NIR`, etc. sequentially before activating a Lens).
+        role_overrides: Vec<super::local_lens::LocalBandRoleOverride>,
     },
     BandMath(Box<BandMathLayerData>),
     Timeline(Box<TimelineLayerData>),
@@ -216,6 +220,15 @@ impl OverlayLayer {
             is_scl,
             relaid,
         });
+        let initial_role_overrides = local_lens_spec
+            .as_deref()
+            .map(|spec| {
+                super::local_lens::sanitize_role_overrides(
+                    asset.source().description(),
+                    &spec.role_overrides,
+                )
+            })
+            .unwrap_or_default();
         let local_lens = local_lens_spec.and_then(|spec| {
             match LocalLensState::from_asset(&asset, *spec) {
                 Ok(lens) => Some(Box::new(lens)),
@@ -229,6 +242,11 @@ impl OverlayLayer {
                 }
             }
         });
+        let role_overrides = local_lens
+            .as_deref()
+            .map_or(initial_role_overrides, |lens| {
+                lens.role_overrides().to_vec()
+            });
 
         Self {
             id,
@@ -237,6 +255,7 @@ impl OverlayLayer {
                 asset: Box::new(asset),
                 style,
                 local_lens,
+                role_overrides,
             },
             pin_root,
             last_error: None,
@@ -496,6 +515,7 @@ impl OverlayLayer {
                 asset,
                 style,
                 local_lens,
+                ..
             } => {
                 local_lens.is_none()
                     && style.is_relief()
