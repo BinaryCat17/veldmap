@@ -34,6 +34,7 @@ impl HeadlessUiHarness {
     /// Create a fresh headless harness for `viewport` logical points.
     pub(super) fn new(viewport: egui::Vec2) -> Self {
         let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::build_font_definitions());
         Self {
             ctx,
             viewport,

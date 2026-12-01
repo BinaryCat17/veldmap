@@ -21,6 +21,8 @@
 //! - `export` — Off-UI-thread cartographic PNG compositor (quick viewport
 //!   overlay & printable framed map templates via `skrifa` + bundled DejaVu
 //!   Sans / Sans Mono) and streaming Float32 GeoTIFF export engine.
+//! - `fonts` — Pure leaf building bundled DejaVu Sans / Sans Mono
+//!   `egui::FontDefinitions` (primary and sole UI fonts; zero default fonts).
 //! - `format` — Pure-Rust GIS display formatters (coordinates, MGRS, metric
 //!   distances, GSD, areas, and 1–2–5 scale bar geometry).
 //! - `gpu_tiles` — Bounded `GpuTileCache` and enqueue-bounded `PendingUploads`.
@@ -70,6 +72,7 @@ mod band_math;
 mod basemap;
 mod colormap;
 mod export;
+mod fonts;
 mod format;
 #[cfg(not(any(test, feature = "test-support")))]
 mod gpu_tiles;

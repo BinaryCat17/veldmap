@@ -7,8 +7,8 @@ VeldMap itself is licensed under the MIT License ([LICENSE](LICENSE)).
 Third-party Rust crate licenses are verified on every CI run using `cargo-deny` against the allow-list in [deny.toml](deny.toml). Notable bundled native, cryptographic, character-encoding, root-certificate, and non-MIT/Apache-only crates compiled into desktop builds include:
 
 - **`ring` (`0.17.14`)** — `Apache-2.0 AND ISC` (TLS cryptography via `rustls`).
-- **`zstd` (`0.13.5`)** — `MIT` (Rust bindings to Zstandard used for GeoTIFF `ZSTD` tile decoding in `veldmap-raster` and `.bin.zst` offline gazetteer decompression in `veldmap-storage`).
-- **`zstd-safe` (`7.4.1`)** — `MIT OR Apache-2.0` (safe FFI wrapper for `zstd-sys`).
+- **`zstd` (`0.13.5`)** — `BSD-3-Clause` (Rust bindings to Zstandard used for GeoTIFF `ZSTD` tile decoding in `veldmap-raster` and `.bin.zst` offline gazetteer decompression in `veldmap-storage`).
+- **`zstd-safe` (`7.4.1`)** — `BSD-3-Clause` (safe FFI wrapper for `zstd-sys`).
 - **`zstd-sys` (`2.1.3+zstd.1.5.7`)** — `BSD-3-Clause AND BSD-2-Clause` (bundled Zstandard C library used by `veldmap-raster` and `veldmap-storage`; Zstandard BSD-3-Clause copyright Meta Platforms, Inc. and affiliates).
 - **`libsqlite3-sys` (`0.40.0`)** — `MIT` Rust wrapper bundling the **Public Domain** SQLite C amalgamation (via `rusqlite` `bundled` + `functions`, powering `tiles.sqlite3`, `catalog.sqlite3`, and pure-Rust OGC GeoPackage `.gpkg` read/write with R-Tree trigger scalar functions).
 - **`encoding_rs` (`0.8.44`)** — `(Apache-2.0 OR MIT) AND BSD-3-Clause` (character-set transcoding for ESRI Shapefile `.cpg` / `.dbf` LDID code pages in `veldmap-storage`, including portions under the Mozilla/ICU BSD-3-Clause terms).
@@ -17,13 +17,9 @@ Third-party Rust crate licenses are verified on every CI run using `cargo-deny` 
 
 ## UI & Cartographic Export Fonts
 
-No standalone font binaries are stored in this repository. The desktop UI and off-thread `skrifa` cartographic PNG / printable map template compositor layer two permissively licensed Rust-crate font sources:
+No standalone font binaries are stored in this repository. Both the desktop UI and the off-thread `skrifa` cartographic PNG / printable map template compositor use a single permissively licensed Rust-crate font source (`eframe`'s `default_fonts` feature is disabled):
 
-- **`epaint_default_fonts` (`0.37.0`)** (`eframe`'s `default_fonts` feature; `monochrome_emoji_fonts` — `NotoEmoji` under `OFL-1.1` and full `emoji-icon-font` — is **not** enabled in VeldMap builds):
-  - **Ubuntu-Light** (`Ubuntu-Light.ttf`) — licensed under the **Ubuntu Font Licence 1.0** (`Ubuntu-font-1.0`; compiled binary distributions embedding `Ubuntu-Light.ttf` must accompany the binary with the UFL 1.0 copyright notice and licence text from `epaint_default_fonts/fonts/UFL.txt`).
-  - **Hack** (`Hack-Regular.ttf`) — licensed under the **MIT License** (Copyright 2018 Source Foundry Authors) + **DejaVu** (Public Domain) + **Bitstream Vera Fonts License** (reproduced below).
-  - **egui-icons** (`egui-icons.ttf`, 5-glyph subset of `emoji-icon-font.ttf`) — licensed under the **MIT License** (Copyright 2014 John Slegers).
-- **`dejavu` (`2.37.0`)** (non-Latin proportional & monospace UI fallback plus off-thread `skrifa` cartographic PNG & printable map template typography via `dejavu::sans::regular()` and `dejavu::sans_mono::regular()` — **DejaVu Sans** and **DejaVu Sans Mono**):
+- **`dejavu` (`2.37.0`)** (primary and sole proportional & monospace UI fonts plus off-thread `skrifa` cartographic PNG & printable map template typography via `dejavu::sans::regular()` and `dejavu::sans_mono::regular()` — **DejaVu Sans** and **DejaVu Sans Mono**):
   - Rust wrapper crate licensed under `MIT OR Apache-2.0`.
   - DejaVu modifications are in the Public Domain; underlying glyphs are governed by the Bitstream Vera and Arev font licenses reproduced below.
 

@@ -10,7 +10,6 @@ mod actions;
 mod close_guard;
 mod dialog_events;
 mod dialogs;
-mod fonts;
 mod io_events;
 mod layout;
 mod png_export;
@@ -35,6 +34,7 @@ use veldmap_core::sync::Wakeup;
 use veldmap_storage::detect_memory_budget;
 
 use crate::export::{GeoTiffExportBounds, GeoTiffExportPreview};
+use crate::fonts::build_font_definitions;
 use crate::gpu_tiles::UploadChannelClosed;
 use crate::layers::LayerId;
 use crate::omnibar::OmnibarController;
@@ -61,7 +61,6 @@ use crate::ui::vector_editor::VectorEditorUiState;
 
 use close_guard::{CloseDecision, CloseGuard};
 use dialogs::DialogHost;
-use fonts::build_font_definitions;
 use png_export::PngExportController;
 use restore_tracker::SessionRestoreTracker;
 use swipe::SwipeState;
@@ -358,8 +357,8 @@ impl VeldmapApp {
             startup_files,
             offline_locked,
         } = startup;
-        // Install permissively licensed DejaVu Sans / Mono non-Latin fallback
-        // fonts for Cyrillic, international file paths, and GIS symbols.
+        // Install bundled DejaVu Sans / Mono as the primary and sole UI fonts
+        // for Latin, non-Latin scripts, international file paths, and GIS symbols.
         cc.egui_ctx.set_fonts(build_font_definitions());
 
         let render_state = cc.wgpu_render_state.as_ref().ok_or(AppError::MissingWgpu)?;

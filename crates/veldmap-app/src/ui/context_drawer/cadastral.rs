@@ -311,7 +311,7 @@ pub(super) fn show_cadastral_section(
                             }
                             if row.bounds.is_some()
                                 && ui
-                                    .small_button("⌖")
+                                    .small_button("◎")
                                     .on_hover_text("Select and zoom to parcel")
                                     .clicked()
                             {
