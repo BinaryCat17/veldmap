@@ -139,11 +139,7 @@ fn prepare_projected_zonal_grid(
         .map_err(|e| EpochScanError::from_io_err(e.to_string(), cancel))?;
     let plans: Vec<RegionChunkPlan> = all_plans
         .into_iter()
-        .filter(|plan| {
-            projected
-                .iter()
-                .any(|p| rects_intersect(p.bounds, plan.rect))
-        })
+        .filter(|plan| projected.iter().any(|p| p.bounds.intersects(plan.rect)))
         .collect();
 
     Ok(Some(PreparedZonalGrid { projected, plans }))
@@ -234,7 +230,7 @@ pub(super) fn scan_zonal_slope_into(
         let mut ax1 = 0u32;
         let mut ay1 = 0u32;
         for proj in &projected {
-            if let Some(inter) = intersect_rects(plan.rect, proj.bounds) {
+            if let Some(inter) = plan.rect.intersect(proj.bounds) {
                 ax0 = ax0.min(inter.x0);
                 ay0 = ay0.min(inter.y0);
                 ax1 = ax1.max(inter.x1());
@@ -267,7 +263,7 @@ pub(super) fn scan_zonal_slope_into(
             .map_err(|e| EpochScanError::from_io_err(e, ctx.cancel))?;
 
         for proj in &projected {
-            if !rects_intersect(proj.bounds, plan.rect) {
+            if !proj.bounds.intersects(plan.rect) {
                 continue;
             }
             let acc = &mut accumulators[proj.polygon_index];
@@ -364,7 +360,7 @@ pub(super) fn scan_zonal_scene_stack(
         let mut active_rects = Vec::new();
         for plan in &plans[range.clone()] {
             for proj in &projected {
-                if let Some(inter) = intersect_rects(plan.rect, proj.bounds) {
+                if let Some(inter) = plan.rect.intersect(proj.bounds) {
                     active_rects.push(inter);
                 }
             }
@@ -383,7 +379,7 @@ pub(super) fn scan_zonal_scene_stack(
                 return Err(EpochScanError::Cancelled);
             }
             for proj in &projected {
-                if !rects_intersect(proj.bounds, plan.rect) {
+                if !proj.bounds.intersects(plan.rect) {
                     continue;
                 }
                 let poly_idx = proj.polygon_index;
@@ -536,20 +532,6 @@ pub(super) fn scan_zonal_epoch(
         meta.timestamp_utc,
         None,
     ))
-}
-
-#[inline]
-fn rects_intersect(a: PixelRect, b: PixelRect) -> bool {
-    a.x0 < b.x1() && b.x0 < a.x1() && a.y0 < b.y1() && b.y0 < a.y1()
-}
-
-#[inline]
-fn intersect_rects(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
-    let x0 = a.x0.max(b.x0);
-    let y0 = a.y0.max(b.y0);
-    let x1 = a.x1().min(b.x1());
-    let y1 = a.y1().min(b.y1());
-    (x0 < x1 && y0 < y1).then(|| PixelRect::from_bounds(x0, y0, x1, y1))
 }
 
 #[inline]
@@ -971,7 +953,7 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
             let mut active_rects = Vec::new();
             for plan in &plans[range.clone()] {
                 for proj in &projected {
-                    if let Some(inter) = intersect_rects(plan.rect, proj.bounds) {
+                    if let Some(inter) = plan.rect.intersect(proj.bounds) {
                         active_rects.push(inter);
                     }
                 }
@@ -995,7 +977,7 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
                     return Err("cancelled".to_owned());
                 }
                 for proj in &projected {
-                    if !rects_intersect(proj.bounds, plan.rect) {
+                    if !proj.bounds.intersects(plan.rect) {
                         continue;
                     }
                     let poly_idx = proj.polygon_index;

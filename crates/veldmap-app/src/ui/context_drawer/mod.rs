@@ -398,48 +398,44 @@ fn show_missing_starter_actions(
     });
 }
 
-fn show_choropleth_strip(
+pub(super) struct ChoroplethChoice<'a> {
+    pub(super) metric: ChoroplethMetric,
+    pub(super) label: &'a str,
+    pub(super) enabled: bool,
+    pub(super) default_colormap: Option<ColormapId>,
+}
+
+pub(super) fn show_choropleth_strip(
     ui: &mut egui::Ui,
-    has_multi_epoch: bool,
+    combo_id_salt: &str,
+    choices: &[ChoroplethChoice<'_>],
+    colormaps: &[ColormapId],
     state: &mut ContextDrawerState,
     actions: &mut Vec<ContextDrawerAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Globe Fill:").small().strong());
         let prev_metric = state.choropleth_metric;
-        for metric in [
-            ChoroplethMetric::Off,
-            ChoroplethMetric::Mean,
-            ChoroplethMetric::DeltaVsRef,
-        ] {
-            let enabled = metric != ChoroplethMetric::DeltaVsRef || has_multi_epoch;
-            let active = state.choropleth_metric == metric;
+        for choice in choices {
+            let active = state.choropleth_metric == choice.metric;
             let resp = ui.add_enabled(
-                enabled,
-                egui::Button::selectable(active, egui::RichText::new(metric.label()).small()),
+                choice.enabled,
+                egui::Button::selectable(active, egui::RichText::new(choice.label).small()),
             );
-            if enabled && resp.clicked() && !active {
-                state.choropleth_metric = metric;
-                if metric == ChoroplethMetric::DeltaVsRef {
-                    state.choropleth_colormap = ColormapId::RdBu;
-                } else if metric == ChoroplethMetric::Mean {
-                    state.choropleth_colormap = ColormapId::RdYlGn;
+            if choice.enabled && resp.clicked() && !active {
+                state.choropleth_metric = choice.metric;
+                if let Some(cmap) = choice.default_colormap {
+                    state.choropleth_colormap = cmap;
                 }
             }
         }
         if state.choropleth_metric != ChoroplethMetric::Off {
             let prev_cmap = state.choropleth_colormap;
-            egui::ComboBox::from_id_salt("drawer_choropleth_cmap")
+            egui::ComboBox::from_id_salt(combo_id_salt)
                 .selected_text(egui::RichText::new(state.choropleth_colormap.label()).small())
                 .width(88.0)
                 .show_ui(ui, |ui| {
-                    for id in [
-                        ColormapId::RdYlGn,
-                        ColormapId::RdBu,
-                        ColormapId::Viridis,
-                        ColormapId::BrBG,
-                        ColormapId::Inferno,
-                    ] {
+                    for &id in colormaps {
                         ui.selectable_value(&mut state.choropleth_colormap, id, id.label());
                     }
                 });
@@ -451,6 +447,83 @@ fn show_choropleth_strip(
             actions.push(ContextDrawerAction::ChoroplethChanged);
         }
     });
+}
+
+pub(super) fn show_default_choropleth_strip(
+    ui: &mut egui::Ui,
+    has_multi_epoch: bool,
+    state: &mut ContextDrawerState,
+    actions: &mut Vec<ContextDrawerAction>,
+) {
+    let choices = [
+        ChoroplethChoice {
+            metric: ChoroplethMetric::Off,
+            label: ChoroplethMetric::Off.label(),
+            enabled: true,
+            default_colormap: None,
+        },
+        ChoroplethChoice {
+            metric: ChoroplethMetric::Mean,
+            label: ChoroplethMetric::Mean.label(),
+            enabled: true,
+            default_colormap: Some(ColormapId::RdYlGn),
+        },
+        ChoroplethChoice {
+            metric: ChoroplethMetric::DeltaVsRef,
+            label: ChoroplethMetric::DeltaVsRef.label(),
+            enabled: has_multi_epoch,
+            default_colormap: Some(ColormapId::RdBu),
+        },
+    ];
+    show_choropleth_strip(
+        ui,
+        "drawer_choropleth_cmap",
+        &choices,
+        &[
+            ColormapId::RdYlGn,
+            ColormapId::RdBu,
+            ColormapId::Viridis,
+            ColormapId::BrBG,
+            ColormapId::Inferno,
+        ],
+        state,
+        actions,
+    );
+}
+
+/// Shared 1D Pixel time-series body rendered by both Agronomy and Forestry
+/// sections when `AnalyticsMode::PixelSeries` is active.
+pub(super) fn show_pixel_series_body(
+    ui: &mut egui::Ui,
+    inputs: &ContextDrawerInputs<'_>,
+    analytics_actions: &mut Vec<AnalyticsUiAction>,
+    actions: &mut Vec<ContextDrawerAction>,
+) {
+    ui.separator();
+    show_analytics_progress_and_error(ui, inputs.running, inputs.progress, inputs.last_error);
+    match inputs.result {
+        Some(result @ AnalyticsResult::Pixel(_)) => {
+            show_analytics_result_vertical(
+                ui,
+                result,
+                inputs.selected_polygon,
+                inputs.hovered_polygon,
+                analytics_actions,
+            );
+        }
+        _ => {
+            show_analytics_empty_hint(
+                ui,
+                AnalyticsMode::PixelSeries,
+                inputs.picked_point,
+                !inputs.layers.is_empty(),
+                !inputs.aois.is_empty(),
+            );
+        }
+    }
+    for act in analytics_actions.drain(..) {
+        actions.push(ContextDrawerAction::Analytics(act));
+    }
 }
 
 /// Render the collapsible **`320–400 pt` Right Context Drawer** when
@@ -581,7 +654,7 @@ fn show_general_analytics_section(
     );
 
     if let Some(AnalyticsResult::Zonal(zonal)) = inputs.result {
-        show_choropleth_strip(ui, zonal.epochs.len() >= 2, state, actions);
+        show_default_choropleth_strip(ui, zonal.epochs.len() >= 2, state, actions);
     }
 
     ui.separator();
@@ -677,10 +750,7 @@ pub(super) fn show_polygon_name_cell(
         });
     let resp = ui
         .horizontal(|ui| {
-            let (swatch_rect, _) =
-                ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(swatch_rect, 1.5, series_color(polygon_index));
+            super::widgets::paint_color_swatch(ui, 7.0, 1.5, series_color(polygon_index));
             let lbl = ui.selectable_label(is_sel, egui::RichText::new(label).small());
             if let Some(tip) = hover_text {
                 lbl.on_hover_text(tip)

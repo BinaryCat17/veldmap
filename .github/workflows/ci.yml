@@ -211,7 +211,7 @@ jobs:
 
           layers_forbidden = re.compile(
               r"\b(egui|eframe|rfd)\b|"
-              r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|analytics|measure|format|omnibar)\b"
+              r"\bcrate::(stac|app|ui|scene|storage|basemap|vectors|export|analytics|measure|omnibar)\b"
           )
           for rs_path in sorted(pathlib.Path("crates/veldmap-app/src/layers").rglob("*.rs")):
               stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))

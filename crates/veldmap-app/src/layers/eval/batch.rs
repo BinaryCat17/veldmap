@@ -401,11 +401,6 @@ pub(crate) fn partition_ref_batches(
     out
 }
 
-#[inline]
-fn rect_contains(r: PixelRect, px: u32, py: u32) -> bool {
-    px >= r.x0 && px < r.x1() && py >= r.y0 && py < r.y1()
-}
-
 /// Reusable chunk-window decoder and sliding cache keyed by `chunk_index` with
 /// zero-hash `last_slot` fast-path and O(1) pitch-indexed pixel lookup.
 ///
@@ -709,7 +704,7 @@ impl BandWindowReader {
         if self
             .chunks
             .get(last)
-            .is_some_and(|c| rect_contains(c.rect, px, py))
+            .is_some_and(|c| c.rect.contains(px, py))
         {
             return self.chunks.get(last);
         }
@@ -728,16 +723,13 @@ impl BandWindowReader {
                 && self
                     .chunks
                     .get(slot)
-                    .is_some_and(|c| rect_contains(c.rect, px, py))
+                    .is_some_and(|c| c.rect.contains(px, py))
             {
                 self.last_slot = slot;
                 return self.chunks.get(slot);
             }
         }
-        let slot = self
-            .chunks
-            .iter()
-            .position(|c| rect_contains(c.rect, px, py))?;
+        let slot = self.chunks.iter().position(|c| c.rect.contains(px, py))?;
         self.last_slot = slot;
         self.chunks.get(slot)
     }

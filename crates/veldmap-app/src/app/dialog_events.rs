@@ -158,18 +158,7 @@ impl VeldmapApp {
             .vectors()
             .layer_name(layer_id)
             .unwrap_or("boundaries");
-        let sanitized: String = raw_stem
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let stem = sanitized.trim_matches('_');
-        let stem = if stem.is_empty() { "boundaries" } else { stem };
+        let stem = crate::format::sanitize_filename_stem(raw_stem, "boundaries", false, None);
         let default_name = match format {
             crate::vectors::VectorFormatKind::GeoPackage => format!("{stem}.gpkg"),
             _ => format!("{stem}.geojson"),
@@ -230,7 +219,7 @@ impl VeldmapApp {
                     Ok(()) => {
                         self.set_status_notice(format!(
                             "Exported CSV {}",
-                            crate::display_name_from_path(&path)
+                            crate::format::display_name_from_path(&path)
                         ));
                     }
                     Err(err) => {
@@ -244,7 +233,7 @@ impl VeldmapApp {
                 } => match result {
                     Ok(()) => {
                         let _ = self.storage.mutate_session(|s| s.record_recent_file(&path));
-                        let name = crate::display_name_from_path(&path);
+                        let name = crate::format::display_name_from_path(&path);
                         let notice = if has_unsaved_vectors {
                             format!(
                                 "Saved project {name} (warning: unsaved drawn/edited vector layers were not included until saved to disk)"
@@ -324,7 +313,7 @@ impl VeldmapApp {
                             self.close_guard.clear_resume_after_save();
                             self.set_status_notice(format!(
                                 "Saved {}",
-                                crate::display_name_from_path(&path)
+                                crate::format::display_name_from_path(&path)
                             ));
                             continue;
                         };
@@ -342,14 +331,14 @@ impl VeldmapApp {
                         if still_matches_current {
                             self.set_status_notice(format!(
                                 "Saved {}",
-                                crate::display_name_from_path(&path)
+                                crate::format::display_name_from_path(&path)
                             ));
                             self.maybe_resume_guarded_action_after_save(ctx);
                         } else {
                             self.close_guard.clear_resume_after_save();
                             self.set_status_notice(format!(
                                 "Saved {}, but newer unsaved edits remain.",
-                                crate::display_name_from_path(&path)
+                                crate::format::display_name_from_path(&path)
                             ));
                         }
                     }

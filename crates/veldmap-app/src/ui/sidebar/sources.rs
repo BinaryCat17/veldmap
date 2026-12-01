@@ -5,7 +5,7 @@
 use eframe::egui;
 use veldmap_core::tile::BandKey;
 
-use crate::basemap::{XyzOverlayEdit, XyzOverlaySummary};
+use crate::basemap::XyzOverlaySummary;
 use crate::format;
 use crate::layers::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, DemMosaicEdit, LayerBandOption, LayerId,
@@ -25,8 +25,8 @@ use crate::ui::layers::style_controls::{
 };
 use crate::ui::layers::timeline_card::show_timeline_controls;
 use crate::ui::layers::vector_card::show_style_and_label_controls;
-use crate::ui::layers::{EditPersist, LayerUiAction};
-use crate::ui::widgets::show_opacity_slider;
+use crate::ui::layers::{LayerUiAction, show_add_xyz_menu, show_xyz_overlay_card};
+use crate::ui::widgets::{paint_color_swatch, show_opacity_slider};
 use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 use crate::vectors::{VectorEdit, VectorFormatKind, VectorLayerSummary};
 
@@ -474,89 +474,6 @@ fn show_satellite_or_composite_source(
     });
 }
 
-fn show_xyz_overlay_source(
-    ui: &mut egui::Ui,
-    ov: &XyzOverlaySummary,
-    idx: usize,
-    total: usize,
-    layer_actions: &mut Vec<LayerUiAction>,
-) {
-    ui.push_id(("src_xyz", ov.id.0), |ui| {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut visible = ov.visible;
-                if ui.checkbox(&mut visible, "").changed() {
-                    layer_actions.push(LayerUiAction::EditXyzOverlay {
-                        id: ov.id,
-                        edit: XyzOverlayEdit::SetVisible(visible),
-                        persist: EditPersist::OnChange,
-                    });
-                }
-                ui.add(egui::Label::new(egui::RichText::new(&ov.name).strong()).truncate());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").clicked() {
-                        layer_actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::Remove,
-                            persist: EditPersist::OnChange,
-                        });
-                    }
-                    if ui
-                        .add_enabled(idx > 0, egui::Button::new("↓").small())
-                        .clicked()
-                    {
-                        layer_actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::MoveDown,
-                            persist: EditPersist::OnChange,
-                        });
-                    }
-                    if ui
-                        .add_enabled(idx + 1 < total, egui::Button::new("↑").small())
-                        .clicked()
-                    {
-                        layer_actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::MoveUp,
-                            persist: EditPersist::OnChange,
-                        });
-                    }
-                });
-            });
-
-            if let Some((opacity, commit)) =
-                show_opacity_slider(ui, ("src_xyz_op", ov.id.0), ov.opacity)
-            {
-                layer_actions.push(LayerUiAction::EditXyzOverlay {
-                    id: ov.id,
-                    edit: XyzOverlayEdit::SetOpacity(opacity),
-                    persist: EditPersist::OnCommit(commit),
-                });
-            }
-
-            if ov.offline_mode {
-                ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new("Offline").small());
-            } else if ov.streaming_paused {
-                ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new("Paused").small())
-                    .on_hover_text(
-                        "Background auto-streaming paused (Metered); serving warm cached tiles",
-                    );
-            } else if ov.status.offline || ov.status.failed_count > 0 {
-                ui.horizontal(|ui| {
-                    ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new("Tile error").small());
-                    if ui.small_button("Retry").clicked() {
-                        layer_actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::Retry,
-                            persist: EditPersist::OnCommit(false),
-                        });
-                    }
-                });
-            }
-        });
-    });
-}
-
 fn show_vector_source(
     ui: &mut egui::Ui,
     vec_layer: &VectorLayerSummary,
@@ -577,8 +494,7 @@ fn show_vector_source(
                     vec_layer.color_rgb[1],
                     vec_layer.color_rgb[2],
                 );
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 2.0, swatch);
+                paint_color_swatch(ui, 9.0, 2.0, swatch);
                 let tip = if vec_layer.format == VectorFormatKind::DrawnAoi {
                     "Drawn AOI".to_owned()
                 } else {
@@ -678,30 +594,7 @@ pub(super) fn show_sources_section(
             {
                 layer_actions.push(LayerUiAction::DrawPolygonAoi);
             }
-            if xyz_profile_names.is_empty() {
-                if ui
-                    .small_button("+ XYZ…")
-                    .on_hover_text("Configure a named BYOK XYZ/TMS profile in Settings")
-                    .clicked()
-                {
-                    layer_actions.push(LayerUiAction::OpenXyzOverlaySettings);
-                }
-            } else {
-                ui.menu_button("+ XYZ", |ui| {
-                    for name in xyz_profile_names {
-                        if ui.button(name).clicked() {
-                            layer_actions
-                                .push(LayerUiAction::AddXyzOverlayFromProfile(name.clone()));
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Manage BYOK Profiles…").clicked() {
-                        layer_actions.push(LayerUiAction::OpenXyzOverlaySettings);
-                        ui.close();
-                    }
-                });
-            }
+            show_add_xyz_menu(ui, "+ XYZ…", "+ XYZ", xyz_profile_names, layer_actions);
             if ui
                 .small_button("Open…")
                 .on_hover_text("Open local GeoTIFF, PNG/JPEG, GeoJSON, GeoPackage, or Shapefile")
@@ -749,7 +642,7 @@ pub(super) fn show_sources_section(
         ui.weak(egui::RichText::new("Transparent Map Overlays (XYZ)").small());
         let total = xyz_overlays.len();
         for (idx, ov) in xyz_overlays.iter().enumerate().rev() {
-            show_xyz_overlay_source(ui, ov, idx, total, layer_actions);
+            show_xyz_overlay_card(ui, "src_xyz", ov, idx, total, layer_actions);
         }
     }
 

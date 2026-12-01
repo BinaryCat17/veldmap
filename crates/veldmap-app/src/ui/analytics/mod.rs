@@ -487,12 +487,9 @@ pub(in crate::ui) fn show_analytics_result_vertical(
                                 let is_sel = selected_polygon == Some(row.polygon_index);
                                 let resp = ui
                                     .horizontal(|ui| {
-                                        let (swatch_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(8.0, 8.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            swatch_rect,
+                                        super::widgets::paint_color_swatch(
+                                            ui,
+                                            8.0,
                                             2.0,
                                             charts::series_color(row.polygon_index),
                                         );

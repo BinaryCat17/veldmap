@@ -5,16 +5,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use veldmap_net::{CatalogTickPage, EarthSearchCatalogConfig, YearMonth};
-
-/// Current wall-clock UTC timestamp in seconds since `1970-01-01T00:00:00Z`.
-pub(super) fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs().min(i64::MAX as u64) as i64)
-}
 
 /// Compute the remaining monotonic TTL for a Tier-1 `(mgrs_tile, month)` page.
 ///

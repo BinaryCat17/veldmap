@@ -13,10 +13,11 @@ use veldmap_core::geo::{CullFrustum, FootprintBounds, Frame};
 use veldmap_core::tile::{BandKey, PixelFormat, SourceId, StreamKey, TileStreamSpec};
 use veldmap_raster::{PyramidMeta, RasterSource, stream_spec_for_band};
 
+use crate::clamp_opacity;
 use crate::colormap::CategoricalPaletteId;
+use crate::format::display_name_from_path;
 use crate::render::ScratchDemand;
 use crate::terrain::{ReliefBlendMode, ReliefMode};
-use crate::{clamp_opacity, display_name_from_path};
 
 use super::asset::{GeoBinding, LayerOrigin, LayerStream, RasterAsset, RemoteAssetMeta};
 use super::band_math::{BandMathBand, BandMathLayerData, BandMathOperand, BandMathStyle};

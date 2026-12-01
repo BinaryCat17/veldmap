@@ -13,7 +13,7 @@ use crate::analytics::{
     build_forestry_stand_table,
 };
 use crate::basemap::XyzOverlayOpenSpec;
-use crate::display_name_from_path;
+use crate::format::display_name_from_path;
 use crate::layers::{CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerSummaryKind, OverlayEdit};
 use crate::scene::OpenLayerOutcome;
 use crate::stac::{AuthTrust, sanitize_imported_auth_mode};

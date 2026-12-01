@@ -86,7 +86,7 @@ impl Default for StacUiState {
         Self {
             preset: StacCatalogPreset::AwsSentinel2L2a,
             collection_override: String::new(),
-            datetime_input: rolling_days_utc_interval(std::time::SystemTime::now(), 90),
+            datetime_input: rolling_days_utc_interval(90),
             filter_clouds: true,
             max_cloud_cover: 20.0,
             sort_by: StacSortOption::Newest,

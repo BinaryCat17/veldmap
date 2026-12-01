@@ -11,13 +11,11 @@ use veldmap_net::{
     same_xyz_template_origin,
 };
 
+use super::{ProfileCollection, SettingsProfile};
+
 /// Allowed slider range for Custom XYZ / TMS maximum zoom levels.
 pub(crate) const CUSTOM_MAX_LEVEL_RANGE: RangeInclusive<u8> =
     CUSTOM_MAX_LEVEL_MIN..=CUSTOM_MAX_LEVEL_MAX;
-
-/// Maximum number of named BYOK Custom XYZ / TMS profiles persisted in
-/// `settings.json`.
-const MAX_XYZ_PROFILES: usize = 16;
 
 /// Default explicit UTC date (`YYYY-MM-DD`) for NASA GIBS daily reflectance
 /// layers.
@@ -172,93 +170,36 @@ impl fmt::Debug for XyzProfile {
     }
 }
 
-/// Persisted named BYOK Custom XYZ / TMS profiles mirroring
-/// [`super::StacSettings`].
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct XyzSettings {
-    pub(crate) profiles: Vec<XyzProfile>,
-    pub(crate) active_profile: usize,
+impl SettingsProfile for XyzProfile {
+    const DEFAULT_NAME_PREFIX: &'static str = "Custom XYZ";
+    const COLLECTION_DEBUG_NAME: &'static str = "XyzSettings";
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+
+    fn normalize(&mut self, fallback_index: usize) {
+        XyzProfile::normalize(self, fallback_index);
+    }
+
+    fn is_configured(&self) -> bool {
+        XyzProfile::is_configured(self)
+    }
+
+    fn validation_error(&self) -> Option<String> {
+        XyzProfile::validation_error(self)
+    }
 }
 
+/// Persisted named BYOK Custom XYZ / TMS profiles mirroring
+/// [`super::StacSettings`].
+pub(crate) type XyzSettings = ProfileCollection<XyzProfile>;
+
 impl XyzSettings {
-    #[cfg(test)]
-    pub(crate) fn from_single_profile(mut profile: XyzProfile) -> Self {
-        profile.normalize(0);
-        Self {
-            profiles: vec![profile],
-            active_profile: 0,
-        }
-    }
-
-    fn clamp_active_profile(&mut self) {
-        if self.profiles.is_empty() {
-            self.active_profile = 0;
-        } else if self.active_profile >= self.profiles.len() {
-            self.active_profile = self.profiles.len() - 1;
-        }
-    }
-
-    /// Cap `profiles`, normalize each entry, and clamp `active_profile`.
-    pub(crate) fn normalize(&mut self) {
-        self.profiles.truncate(MAX_XYZ_PROFILES);
-        for (idx, profile) in self.profiles.iter_mut().enumerate() {
-            profile.normalize(idx);
-        }
-        self.clamp_active_profile();
-    }
-
-    /// Borrow the active Custom XYZ profile (used for Pass-1 `CustomXyz`
-    /// basemaps and highlighted in the Settings modal).
-    pub(crate) fn active_profile(&self) -> Option<&XyzProfile> {
-        self.profiles
-            .get(self.active_profile)
-            .or_else(|| self.profiles.first())
-    }
-
-    /// Ensure at least one editable profile exists and return a mutable
-    /// reference to the active profile.
-    pub(crate) fn ensure_active_profile_mut(&mut self) -> &mut XyzProfile {
-        if self.profiles.is_empty() {
-            self.profiles.push(XyzProfile::default());
-        }
-        self.clamp_active_profile();
-        &mut self.profiles[self.active_profile]
-    }
-
-    /// Add a new empty named BYOK XYZ profile (up to `MAX_XYZ_PROFILES`) and
-    /// select it.
-    pub(crate) fn add_profile(&mut self) -> bool {
-        if self.profiles.len() >= MAX_XYZ_PROFILES {
-            return false;
-        }
-        let mut next_num = 1usize;
-        while self
-            .profiles
-            .iter()
-            .any(|p| p.name.trim() == format!("Custom XYZ {next_num}"))
-        {
-            next_num += 1;
-        }
-        self.profiles.push(XyzProfile {
-            name: format!("Custom XYZ {next_num}"),
-            ..XyzProfile::default()
-        });
-        self.active_profile = self.profiles.len() - 1;
-        true
-    }
-
-    /// Remove the currently selected profile, keeping `active_profile` valid.
-    pub(crate) fn remove_active_profile(&mut self) -> bool {
-        if self.profiles.is_empty() {
-            return false;
-        }
-        let idx = self.active_profile.min(self.profiles.len() - 1);
-        self.profiles.remove(idx);
-        self.clamp_active_profile();
-        true
-    }
-
     /// Find a configured profile by exact trimmed name.
     pub(crate) fn profile_by_name(&self, name: &str) -> Option<&XyzProfile> {
         let trimmed = name.trim();
@@ -271,15 +212,7 @@ impl XyzSettings {
     /// Find the first configured profile whose template origin covers every
     /// host reachable by `url_template` (checking `active_profile` first).
     pub(crate) fn profile_matching_origin(&self, url_template: &str) -> Option<&XyzProfile> {
-        if let Some(active) = self.active_profile()
-            && active.is_configured()
-            && same_xyz_template_origin(url_template, &active.url_template)
-        {
-            return Some(active);
-        }
-        self.profiles
-            .iter()
-            .find(|p| p.is_configured() && same_xyz_template_origin(url_template, &p.url_template))
+        self.find_matching_configured(|p| same_xyz_template_origin(url_template, &p.url_template))
     }
 
     /// Return names of all configured profiles with valid URL templates (for
@@ -290,20 +223,6 @@ impl XyzSettings {
             .filter(|p| p.is_configured() && p.validation_error().is_none())
             .map(|p| p.name.clone())
             .collect()
-    }
-
-    /// Return the first validation error across all configured profiles.
-    pub(crate) fn validation_error(&self) -> Option<String> {
-        self.profiles.iter().find_map(XyzProfile::validation_error)
-    }
-}
-
-impl fmt::Debug for XyzSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("XyzSettings")
-            .field("active_profile", &self.active_profile)
-            .field("profiles", &self.profiles)
-            .finish()
     }
 }
 

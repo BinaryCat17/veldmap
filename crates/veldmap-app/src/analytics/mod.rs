@@ -481,11 +481,24 @@ impl AnalyticsController {
             AnalyticsResult::Pixel(px) => {
                 format!(
                     "{}_pixel_timeseries.csv",
-                    sanitize_filename_stem(&px.layer_name)
+                    crate::format::sanitize_filename_stem(
+                        &px.layer_name,
+                        "veldmap_analytics",
+                        false,
+                        Some(48),
+                    )
                 )
             }
             AnalyticsResult::Zonal(z) => {
-                format!("{}_zonal_stats.csv", sanitize_filename_stem(&z.layer_name))
+                format!(
+                    "{}_zonal_stats.csv",
+                    crate::format::sanitize_filename_stem(
+                        &z.layer_name,
+                        "veldmap_analytics",
+                        false,
+                        Some(48),
+                    )
+                )
             }
         };
         Some((default_name, export_analytics_csv(res)))
@@ -562,25 +575,6 @@ impl AnalyticsController {
     /// before `NetContext` (`tokio::Runtime`) and SQLite teardown.
     pub(crate) fn join(&mut self) {
         self.jobs.join();
-    }
-}
-
-fn sanitize_filename_stem(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('_');
-    if trimmed.is_empty() {
-        "veldmap_analytics".to_owned()
-    } else {
-        trimmed.chars().take(48).collect()
     }
 }
 

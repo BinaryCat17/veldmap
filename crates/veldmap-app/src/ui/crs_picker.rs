@@ -303,7 +303,7 @@ pub(crate) fn show_crs_picker_window(
     let title = match &state.target {
         Some(CrsPickerTarget::Layer { name, .. }) => format!("CRS Override — {name}"),
         Some(CrsPickerTarget::PendingPath(p)) => {
-            let fname = crate::display_name_from_path(p);
+            let fname = crate::format::display_name_from_path(p);
             format!("Assign CRS — {fname}")
         }
         None => "CRS Picker".to_owned(),

@@ -8,6 +8,7 @@ use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::Frame;
 use veldmap_core::tile::{PixelFormat, SourceId};
 
+use crate::band_math::BandMathMode;
 use crate::colormap::{CategoricalPaletteId, ColormapId};
 use crate::gpu_tiles::GpuTile;
 use crate::terrain::{ReliefBlendMode, ReliefMode};
@@ -381,6 +382,20 @@ impl DrawBandMathMode {
     #[must_use]
     pub fn scalar(expr: CompiledBandExpr) -> Self {
         Self::Scalar(Box::new(expr))
+    }
+
+    /// Convert a [`BandMathMode`] into the GPU [`DrawBandMathMode`] (falling
+    /// back to `b0` passthrough only if an AST somehow failed validation).
+    pub(crate) fn from_band_math_mode(mode: &BandMathMode) -> Self {
+        match mode {
+            BandMathMode::Scalar { expr, .. } => {
+                let compiled = expr
+                    .compile()
+                    .unwrap_or_else(|_| CompiledBandExpr::single_band());
+                Self::Scalar(Box::new(compiled))
+            }
+            BandMathMode::Rgb => Self::Rgb,
+        }
     }
 
     pub const fn required_bands(&self) -> usize {

@@ -768,11 +768,7 @@ pub(super) fn sample_local_terrain_3x3(
     if is_lossless_in_chunk_cache(input) {
         return sample_terrain_3x3_via_sample_band(rt, input, px, py, width, height, cancel);
     }
-    let x0 = px.saturating_sub(1);
-    let y0 = py.saturating_sub(1);
-    let x1 = px.saturating_add(1).min(width.saturating_sub(1));
-    let y1 = py.saturating_add(1).min(height.saturating_sub(1));
-    let rect = PixelRect::from_bounds(x0, y0, x1.saturating_add(1), y1.saturating_add(1));
+    let rect = PixelRect::neighborhood_3x3(px, py, width, height);
     let plans = match input.source.plan_region_chunks(input.spec, rect) {
         Ok(plans) => plans,
         Err(err) if err.is_cancelled() => return ProbeStep::Cancelled,

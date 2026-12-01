@@ -116,11 +116,7 @@ fn eval_pixel_slope_on_band(
     };
     let w = input.width();
     let h = input.height();
-    let x0 = px.saturating_sub(1);
-    let y0 = py.saturating_sub(1);
-    let x1 = px.saturating_add(1).min(w.saturating_sub(1));
-    let y1 = py.saturating_add(1).min(h.saturating_sub(1));
-    let rect = PixelRect::from_bounds(x0, y0, x1.saturating_add(1), y1.saturating_add(1));
+    let rect = PixelRect::neighborhood_3x3(px, py, w, h);
     let mut refreshed_once = false;
     let mut win = BandWindowReader::decode_rect(
         &target.ctx,

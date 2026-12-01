@@ -266,7 +266,7 @@ impl VeldmapApp {
                             "Exported {} × {} px Float32 GeoTIFF{prj_note}: {}",
                             ok.width,
                             ok.height,
-                            crate::display_name_from_path(&ok.path)
+                            crate::format::display_name_from_path(&ok.path)
                         ));
                     }
                     Err(err) => {

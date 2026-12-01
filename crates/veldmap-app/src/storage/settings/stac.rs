@@ -9,9 +9,7 @@ use veldmap_net::{
 };
 
 use super::super::wire::deserialize_lossy_str_default;
-
-/// Maximum number of named Custom STAC profiles persisted in `settings.json`.
-const MAX_STAC_PROFILES: usize = 16;
+use super::{ProfileCollection, SettingsProfile};
 
 /// Authentication mechanism for custom STAC API catalogs and their COG assets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -157,127 +155,48 @@ impl fmt::Debug for StacProfile {
     }
 }
 
-/// Persisted Custom STAC API profiles and optional authentication settings.
-/// Secrets and URL credentials/query parameters are redacted in `Debug`.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct StacSettings {
-    pub(crate) profiles: Vec<StacProfile>,
-    pub(crate) active_profile: usize,
+impl SettingsProfile for StacProfile {
+    const DEFAULT_NAME_PREFIX: &'static str = "Custom STAC";
+    const COLLECTION_DEBUG_NAME: &'static str = "StacSettings";
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+
+    fn normalize(&mut self, fallback_index: usize) {
+        StacProfile::normalize(self, fallback_index);
+    }
+
+    fn is_configured(&self) -> bool {
+        StacProfile::is_configured(self)
+    }
+
+    fn validation_error(&self) -> Option<String> {
+        StacProfile::validation_error(self)
+    }
 }
 
+/// Persisted Custom STAC API profiles and optional authentication settings.
+/// Secrets and URL credentials/query parameters are redacted in `Debug`.
+pub(crate) type StacSettings = ProfileCollection<StacProfile>;
+
 impl StacSettings {
-    #[cfg(test)]
-    pub(crate) fn from_single_profile(mut profile: StacProfile) -> Self {
-        profile.normalize(0);
-        Self {
-            profiles: vec![profile],
-            active_profile: 0,
-        }
-    }
-
-    fn clamp_active_profile(&mut self) {
-        if self.profiles.is_empty() {
-            self.active_profile = 0;
-        } else if self.active_profile >= self.profiles.len() {
-            self.active_profile = self.profiles.len() - 1;
-        }
-    }
-
-    /// Cap `profiles`, trim whitespace, scrub unused secret material, and clamp
-    /// `active_profile`.
-    pub(crate) fn normalize(&mut self) {
-        self.profiles.truncate(MAX_STAC_PROFILES);
-        for (idx, profile) in self.profiles.iter_mut().enumerate() {
-            profile.normalize(idx);
-        }
-        self.clamp_active_profile();
-    }
-
-    pub(crate) fn active_profile(&self) -> Option<&StacProfile> {
-        self.profiles
-            .get(self.active_profile)
-            .or_else(|| self.profiles.first())
-    }
-
     pub(crate) fn profile(&self, index: usize) -> Option<&StacProfile> {
         self.profiles.get(index)
-    }
-
-    /// Ensure at least one editable profile exists (used by the Settings UI)
-    /// and return a mutable reference to the active profile.
-    pub(crate) fn ensure_active_profile_mut(&mut self) -> &mut StacProfile {
-        if self.profiles.is_empty() {
-            self.profiles.push(StacProfile::default());
-        }
-        self.clamp_active_profile();
-        &mut self.profiles[self.active_profile]
-    }
-
-    /// Add a new empty custom STAC profile (up to `MAX_STAC_PROFILES`) and
-    /// select it.
-    pub(crate) fn add_profile(&mut self) -> bool {
-        if self.profiles.len() >= MAX_STAC_PROFILES {
-            return false;
-        }
-        let mut next_num = 1usize;
-        while self
-            .profiles
-            .iter()
-            .any(|p| p.name.trim() == format!("Custom STAC {next_num}"))
-        {
-            next_num += 1;
-        }
-        self.profiles.push(StacProfile {
-            name: format!("Custom STAC {next_num}"),
-            ..StacProfile::default()
-        });
-        self.active_profile = self.profiles.len() - 1;
-        true
-    }
-
-    /// Remove the currently selected profile, keeping `active_profile` valid.
-    pub(crate) fn remove_active_profile(&mut self) -> bool {
-        if self.profiles.is_empty() {
-            return false;
-        }
-        let idx = self.active_profile.min(self.profiles.len() - 1);
-        self.profiles.remove(idx);
-        self.clamp_active_profile();
-        true
     }
 
     /// Find the first configured profile whose endpoint shares the exact HTTP
     /// origin with `url` (checking `active_profile` first).
     pub(crate) fn profile_matching_origin(&self, url: &str) -> Option<&StacProfile> {
-        if let Some(active) = self.active_profile()
-            && active.is_configured()
-            && veldmap_net::same_http_origin(&active.endpoint, url)
-        {
-            return Some(active);
-        }
-        self.profiles
-            .iter()
-            .find(|p| p.is_configured() && veldmap_net::same_http_origin(&p.endpoint, url))
-    }
-
-    /// Return a human-readable validation error if any configured Custom STAC
-    /// profile has an invalid endpoint URL or API-key header name.
-    pub(crate) fn validation_error(&self) -> Option<String> {
-        self.profiles.iter().find_map(StacProfile::validation_error)
+        self.find_matching_configured(|p| veldmap_net::same_http_origin(&p.endpoint, url))
     }
 
     pub(crate) fn to_stac_auth(&self) -> StacAuth {
         self.active_profile()
             .map_or(StacAuth::None, StacProfile::to_stac_auth)
-    }
-}
-
-impl fmt::Debug for StacSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StacSettings")
-            .field("active_profile", &self.active_profile)
-            .field("profiles", &self.profiles)
-            .finish()
     }
 }

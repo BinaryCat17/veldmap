@@ -862,7 +862,7 @@ impl VectorEditSession {
         if self.target_layer_id == Some(layer_id) {
             self.saved_state_rev = clear_dirty.then_some(self.current_state_rev);
             self.refresh_save_policy(vectors);
-            let display = crate::display_name_from_path(&path);
+            let display = crate::format::display_name_from_path(&path);
             self.notice = Some(if clear_dirty {
                 format!("Saved {display} ({})", format.label())
             } else {

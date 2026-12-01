@@ -223,13 +223,7 @@ pub(crate) fn show_inspect_popover(
                                     if hit.planar_area.and_then(|p| p.warning)
                                         == Some(PlanarAreaWarning::WebMercatorDistortion)
                                     {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(240, 185, 70),
-                                            egui::RichText::new(
-                                                "EPSG:3857 planar area is distorted; prefer Geodesic",
-                                            )
-                                            .small(),
-                                        );
+                                        super::widgets::show_web_mercator_area_warning(ui);
                                     }
                                 }
                                 if hit.properties.is_empty() {

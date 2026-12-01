@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate};
+use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate, current_unix_secs};
 use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::{Camera, CullFrustum};
 use veldmap_core::sync::CancelToken;
@@ -28,7 +28,7 @@ use super::super::slot_cache::AsyncSlotCache;
 use super::super::style::normalize_stretch_range;
 use super::super::summary::build_band_math_summary;
 use super::super::timeline::TimelineDiffStyle;
-use super::discover_cache::{DiscoverCache, current_unix_secs};
+use super::discover_cache::DiscoverCache;
 use super::planner::{
     CatalogCascadeDecision, CatalogMosaicLens, CatalogSceneOpenSpec, CatalogStreamKind,
     DEFAULT_MOSAIC_MAX_CLOUD_COVER, MAX_CONCURRENT_VISUAL_OPENS, MOSAIC_SETTLE_DEBOUNCE,

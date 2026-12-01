@@ -403,7 +403,9 @@ impl BandMathStyle {
     pub(super) fn draw_mode(&self) -> DrawBandMathMode {
         match (&self.mode, self.compiled_expr) {
             (BandMathMode::Scalar { .. }, Some(c)) => DrawBandMathMode::scalar(c),
-            (BandMathMode::Scalar { .. }, None) => self.mode.to_draw_mode(),
+            (BandMathMode::Scalar { .. }, None) => {
+                DrawBandMathMode::from_band_math_mode(&self.mode)
+            }
             (BandMathMode::Rgb, _) => DrawBandMathMode::Rgb,
         }
     }

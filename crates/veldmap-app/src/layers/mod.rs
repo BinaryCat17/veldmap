@@ -29,6 +29,8 @@ mod slot_cache;
 mod stack;
 mod style;
 mod summary;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod timeline;
 
 use std::path::{Path, PathBuf};

@@ -363,14 +363,53 @@ pub(in crate::ui) fn show_unavailable_session_banner(
     ui.separator();
 }
 
-fn show_xyz_overlay_card(
+/// Render the `+ XYZ` / `+ XYZ Overlay` button or dropdown menu for adding a
+/// named BYOK Pass-2 XYZ tile overlay (shared by `ui/layers` and
+/// `ui/sidebar/sources.rs`).
+pub(in crate::ui) fn show_add_xyz_menu(
     ui: &mut egui::Ui,
+    empty_label: &str,
+    menu_label: &str,
+    xyz_profile_names: &[String],
+    actions: &mut Vec<LayerUiAction>,
+) {
+    if xyz_profile_names.is_empty() {
+        if ui
+            .small_button(empty_label)
+            .on_hover_text("Configure a named BYOK XYZ/TMS profile in Settings")
+            .clicked()
+        {
+            actions.push(LayerUiAction::OpenXyzOverlaySettings);
+        }
+    } else {
+        ui.menu_button(menu_label, |ui| {
+            for name in xyz_profile_names {
+                if ui.button(name).clicked() {
+                    actions.push(LayerUiAction::AddXyzOverlayFromProfile(name.clone()));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Manage BYOK Profiles…").clicked() {
+                actions.push(LayerUiAction::OpenXyzOverlaySettings);
+                ui.close();
+            }
+        });
+    }
+}
+
+/// Render a Pass-2 transparent XYZ tile overlay card with visibility, reorder,
+/// remove, opacity, and streaming/paused/offline status controls (shared by
+/// `ui/layers` and `ui/sidebar/sources.rs`).
+pub(in crate::ui) fn show_xyz_overlay_card(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
     ov: &XyzOverlaySummary,
     idx: usize,
     total: usize,
     actions: &mut Vec<LayerUiAction>,
 ) {
-    ui.push_id(("xyz_overlay_card", ov.id.0), |ui| {
+    ui.push_id((id_prefix, ov.id.0), |ui| {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let mut visible = ov.visible;
@@ -420,7 +459,7 @@ fn show_xyz_overlay_card(
             });
 
             if let Some((opacity, commit)) =
-                show_opacity_slider(ui, ("xyz_overlay", ov.id.0), ov.opacity)
+                show_opacity_slider(ui, (id_prefix, "op", ov.id.0), ov.opacity)
             {
                 actions.push(LayerUiAction::EditXyzOverlay {
                     id: ov.id,
@@ -507,29 +546,13 @@ pub(super) fn show_layers_tab_contents(
     show_panel_header(ui, total, can_build_band_math, state, &mut actions);
 
     ui.horizontal(|ui| {
-        if xyz_profile_names.is_empty() {
-            if ui
-                .small_button("+ XYZ Overlay…")
-                .on_hover_text("Configure a named BYOK XYZ/TMS profile in Settings")
-                .clicked()
-            {
-                actions.push(LayerUiAction::OpenXyzOverlaySettings);
-            }
-        } else {
-            ui.menu_button("+ XYZ Overlay", |ui| {
-                for name in xyz_profile_names {
-                    if ui.button(name).clicked() {
-                        actions.push(LayerUiAction::AddXyzOverlayFromProfile(name.clone()));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if ui.button("Manage BYOK Profiles…").clicked() {
-                    actions.push(LayerUiAction::OpenXyzOverlaySettings);
-                    ui.close();
-                }
-            });
-        }
+        show_add_xyz_menu(
+            ui,
+            "+ XYZ Overlay…",
+            "+ XYZ Overlay",
+            xyz_profile_names,
+            &mut actions,
+        );
     });
 
     if state.open_prompt_visible {
@@ -588,7 +611,7 @@ pub(super) fn show_layers_tab_contents(
                 ui.add_space(2.0);
                 let ov_len = xyz_overlays.len();
                 for (idx, ov) in xyz_overlays.iter().enumerate().rev() {
-                    show_xyz_overlay_card(ui, ov, idx, ov_len, &mut actions);
+                    show_xyz_overlay_card(ui, "xyz_overlay_card", ov, idx, ov_len, &mut actions);
                 }
                 if !layers.is_empty() {
                     ui.separator();

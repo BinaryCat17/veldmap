@@ -35,29 +35,6 @@ use super::png_export;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
 use super::viewport_input::{ViewportInputCtx, ViewportToolMode};
 
-fn sanitize_export_filename(layer_name: &str) -> String {
-    let stem: String = layer_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = stem.trim_matches(|c| c == '_' || c == '.');
-    if trimmed.is_empty() {
-        "veldmap_export.tif".to_owned()
-    } else if trimmed.to_ascii_lowercase().ends_with(".tif")
-        || trimmed.to_ascii_lowercase().ends_with(".tiff")
-    {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}.tif")
-    }
-}
-
 impl VeldmapApp {
     pub(super) fn show_toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
         let query = self.panels.toolbar.omnibar.query().to_owned();
@@ -302,7 +279,20 @@ impl VeldmapApp {
                 let default_name = preview
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
-                    .map(|p| sanitize_export_filename(&p.layer_name))
+                    .map(|p| {
+                        let stem = crate::format::sanitize_filename_stem(
+                            &p.layer_name,
+                            "veldmap_export",
+                            true,
+                            None,
+                        );
+                        let lower = stem.to_ascii_lowercase();
+                        if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+                            stem
+                        } else {
+                            format!("{stem}.tif")
+                        }
+                    })
                     .unwrap_or_else(|| "veldmap_export.tif".to_owned());
                 let request = super::dialogs::PendingGeoTiffExport {
                     layer_id,

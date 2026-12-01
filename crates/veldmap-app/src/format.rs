@@ -1,9 +1,54 @@
 //! Pure-Rust GIS display formatters for coordinates, metric distances,
-//! ground resolutions, source pixel sizes, geodesic areas, and 1–2–5 scale bar
-//! geometry.
+//! ground resolutions, source pixel sizes, geodesic areas, byte sizes,
+//! portable filename stems, path display names, and 1–2–5 scale bar geometry.
 //!
-//! Kept at crate root as a pure leaf (depending only on `veldmap-core`) so
-//! `ui/`, `export`, and `app/` can share identical formatting without cycles.
+//! Kept at crate root as a pure leaf (depending only on `std` and
+//! `veldmap-core`) so `ui/`, `layers/`, `export/`, `analytics/`, and `app/`
+//! can share identical formatting without cycles.
+
+use std::path::Path;
+
+/// Extract a human-readable display name from `path` (falling back to its full
+/// display string when no valid UTF-8 filename component is present).
+pub(crate) fn display_name_from_path(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| path.display().to_string(), str::to_owned)
+}
+
+/// Sanitize an arbitrary label into a portable ASCII filename stem, replacing
+/// disallowed characters with `'_'`, trimming leading/trailing `'_'` (and `'.'`
+/// when `allow_dots` is `true`), optionally truncating to `max_chars`, and
+/// falling back to `fallback` when the trimmed stem is empty.
+pub(crate) fn sanitize_filename_stem(
+    raw: &str,
+    fallback: &str,
+    allow_dots: bool,
+    max_chars: Option<usize>,
+) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || (allow_dots && c == '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = if allow_dots {
+        cleaned.trim_matches(|c| c == '_' || c == '.')
+    } else {
+        cleaned.trim_matches('_')
+    };
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else if let Some(limit) = max_chars {
+        trimmed.chars().take(limit).collect()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 /// Format a latitude/longitude pair as human-readable decimal degrees with
 /// hemisphere indicators.
@@ -136,22 +181,32 @@ pub(crate) fn format_scalar(v: f64) -> String {
     }
 }
 
-/// Format a byte count cleanly in `B`, `KB`, `MB`, or `GB` for session network
-/// transfer indicators.
-pub(crate) fn format_bytes(bytes: u64) -> String {
+fn format_bytes_with_units(bytes: u64, kib: &str, mib: &str, gib: &str) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= GIB {
-        format!("{:.2} GB", b / GIB)
+        format!("{:.2} {gib}", b / GIB)
     } else if b >= MIB {
-        format!("{:.1} MB", b / MIB)
+        format!("{:.1} {mib}", b / MIB)
     } else if b >= KIB {
-        format!("{:.1} KB", b / KIB)
+        format!("{:.1} {kib}", b / KIB)
     } else {
         format!("{bytes} B")
     }
+}
+
+/// Format a byte count cleanly in `B`, `KB`, `MB`, or `GB` (base-1024) for
+/// session network transfer indicators.
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    format_bytes_with_units(bytes, "KB", "MB", "GB")
+}
+
+/// Format a byte count cleanly in IEC binary units (`B`, `KiB`, `MiB`, `GiB`)
+/// for uncompressed raster size estimates.
+pub(crate) fn format_bytes_iec(bytes: u64) -> String {
+    format_bytes_with_units(bytes, "KiB", "MiB", "GiB")
 }
 
 /// Format area cleanly in `m²`, `ha`, or `km²`.
@@ -242,6 +297,30 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024 + 512 * 1024), "2.5 MB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+        assert_eq!(format_bytes_iec(0), "0 B");
+        assert_eq!(format_bytes_iec(1536), "1.5 KiB");
+        assert_eq!(format_bytes_iec(2 * 1024 * 1024 + 512 * 1024), "2.5 MiB");
+        assert_eq!(format_bytes_iec(2 * 1024 * 1024 * 1024), "2.00 GiB");
+        assert_eq!(
+            display_name_from_path(Path::new("/tmp/scenes/demo.tif")),
+            "demo.tif"
+        );
+        assert_eq!(
+            sanitize_filename_stem("  Field #1 / North  ", "fallback", false, Some(48)),
+            "Field__1___North"
+        );
+        assert_eq!(
+            sanitize_filename_stem("___", "boundaries", false, None),
+            "boundaries"
+        );
+        assert_eq!(
+            sanitize_filename_stem("..scene.v2.tif..", "veldmap_export", true, None),
+            "scene.v2.tif"
+        );
+        assert_eq!(
+            sanitize_filename_stem(&"a".repeat(60), "fallback", false, Some(48)).len(),
+            48
+        );
         assert_eq!(format_scalar(0.0), "0.000");
         assert_eq!(format_scalar(1.5e-6), "1.50e-6");
         assert_eq!(format_scalar(42.125), "42.125");

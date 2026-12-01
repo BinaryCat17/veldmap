@@ -64,8 +64,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
-
 mod analytics;
 mod app;
 mod band_math;
@@ -119,14 +117,6 @@ pub(crate) fn clamp_unit_ratio(ratio: f32) -> f32 {
     } else {
         0.5
     }
-}
-
-/// Extract a human-readable display name from `path` (falling back to its full
-/// display string when no valid UTF-8 filename component is present).
-pub(crate) fn display_name_from_path(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map_or_else(|| path.display().to_string(), str::to_owned)
 }
 
 #[cfg(test)]

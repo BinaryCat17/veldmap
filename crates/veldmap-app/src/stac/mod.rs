@@ -19,7 +19,7 @@ mod views;
 
 use std::fmt;
 
-use veldmap_core::clock::{SECONDS_PER_DAY, civil_from_days};
+use veldmap_core::clock::{SECONDS_PER_DAY, civil_from_days, current_unix_secs};
 use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
 use veldmap_net::sanitize_url_for_display;
@@ -228,16 +228,19 @@ pub(crate) struct StacViewSnapshot<'a> {
 }
 
 /// Build a rolling last-`window_days` UTC ISO-8601 STAC datetime interval from
-/// `now` (clamping `window_days` to at least `1` day).
-pub(crate) fn rolling_days_utc_interval(now: std::time::SystemTime, window_days: i64) -> String {
-    let end_days = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / (SECONDS_PER_DAY as u64)) as i64)
-        .unwrap_or(20_000);
+/// a Unix UTC timestamp in seconds (clamping `window_days` to at least `1` day).
+pub(crate) fn rolling_days_utc_interval_at(now_unix_secs: i64, window_days: i64) -> String {
+    let end_days = now_unix_secs.div_euclid(SECONDS_PER_DAY);
     let start_days = end_days.saturating_sub(window_days.max(1));
     let (sy, sm, sd) = civil_from_days(start_days);
     let (ey, em, ed) = civil_from_days(end_days);
     format!("{sy:04}-{sm:02}-{sd:02}T00:00:00Z/{ey:04}-{em:02}-{ed:02}T23:59:59Z")
+}
+
+/// Build a rolling last-`window_days` UTC ISO-8601 STAC datetime interval from
+/// the current wall-clock UTC time (clamping `window_days` to at least `1` day).
+pub(crate) fn rolling_days_utc_interval(window_days: i64) -> String {
+    rolling_days_utc_interval_at(current_unix_secs(), window_days)
 }
 
 #[cfg(test)]

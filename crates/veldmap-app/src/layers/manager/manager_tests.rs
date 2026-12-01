@@ -2,19 +2,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::Camera;
-use veldmap_core::sync::CancelToken;
+use veldmap_core::test_support::TestTempDir;
 use veldmap_net::test_support::{MockHttpResponse, MockHttpServer, serve_byte_range};
 use veldmap_raster::test_support::write_tiled_geotiff_cog;
-use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
-use veldmap_storage::TileDiskCache;
-use veldmap_storage::test_support::TestTempDir;
 
-use crate::gpu_tiles::{GpuTileCache, PendingUploads};
+use crate::gpu_tiles::GpuTileCache;
+use crate::layers::test_support::OverlayTestHarness;
 use crate::layers::{
     CursorReadout, CursorReadoutValue, OpenOverlayRequest, OverlayFrameCtx, OverlayIoEvent,
-    OverlayManager, OverlayManagerDeps, RemoteCogRequest, RemoteCogSourceSpec,
+    OverlayManager, RemoteCogRequest, RemoteCogSourceSpec,
 };
 
 fn wait_for_io_event(mgr: &mut OverlayManager) -> OverlayIoEvent {
@@ -46,37 +43,17 @@ fn wait_for_cursor_readout(mgr: &OverlayManager, lat_deg: f64, lon_deg: f64) -> 
 #[test]
 fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_async_open_reload_and_cursor()
  {
-    let dir = TestTempDir::new("cog-lifecycle");
-    let tif_path = dir.path().join("scene_2048.tif");
+    let mut h = OverlayTestHarness::with_disk_cache("cog-lifecycle", false, 32 * 1024 * 1024);
+    let tif_path = h.path("scene_2048.tif");
     write_tiled_geotiff_cog(&tif_path, 2048, 2048, [42, 128, 210]).expect("write geotiff");
 
-    let disk_cache = Arc::new(
-        TileDiskCache::open(dir.path().join("tiles.sqlite"), 32 * 1024 * 1024).expect("disk cache"),
-    );
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeups = Arc::new(AtomicUsize::new(0));
-    let wakeup_count = Arc::clone(&wakeups);
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(move || {
-        wakeup_count.fetch_add(1, Ordering::Relaxed);
-    });
-
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: Some(Arc::clone(&disk_cache)),
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let disk_cache = Arc::clone(h.disk_cache());
+    let budget = h.budget;
+    let OverlayTestHarness {
+        overlays: ref mut mgr,
+        ref pending,
+        ..
+    } = h;
 
     // 1. Non-blocking open completes off the UI thread.
     mgr.begin_open_file(OpenOverlayRequest {
@@ -90,7 +67,7 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
         restore_id: None,
     })
     .expect("queue open");
-    let (layer_id, bounds) = match wait_for_io_event(&mut mgr) {
+    let (layer_id, bounds) = match wait_for_io_event(mgr) {
         OverlayIoEvent::Opened {
             id, bounds, fly_to, ..
         } => {
@@ -113,7 +90,7 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
         width_px: 1024,
         height_px: 1024,
         gpu_cache: &mut gpu_cache,
-        pending: &pending,
+        pending,
         total_appetite_weight: total_weight,
         carrier_keys: &mut carriers,
     });
@@ -151,7 +128,7 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
     );
 
     // 3. Zoom-invariant CPU cursor readout resolves exact RGB [42, 128, 210, 255].
-    let readout = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let readout = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     assert_eq!(readout.value, CursorReadoutValue::Rgba([42, 128, 210, 255]));
     assert!(mgr.topmost_visible_source_pixel_size_m().is_some());
 
@@ -168,7 +145,7 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
         "reloading layer must not leak old source pixel size into HUD"
     );
 
-    match wait_for_io_event(&mut mgr) {
+    match wait_for_io_event(mgr) {
         OverlayIoEvent::Reloaded { id } => assert_eq!(id, layer_id),
         other => panic!("expected Reloaded event, got {other:?}"),
     }
@@ -181,7 +158,7 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
     );
 
     // Cursor readout after reload sees the updated pixel value [200, 50, 10, 255].
-    let readout2 = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let readout2 = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     assert_eq!(readout2.value, CursorReadoutValue::Rgba([200, 50, 10, 255]));
 
     // 5. Failed reload (after deleting file) leaves the existing layer intact.
@@ -189,26 +166,20 @@ fn multi_level_pointwise_cog_populates_all_ladder_rungs_in_wanted_and_supports_a
     let _ = mgr
         .begin_reload_bypass_cache(layer_id)
         .expect("queue failing reload");
-    match wait_for_io_event(&mut mgr) {
+    match wait_for_io_event(mgr) {
         OverlayIoEvent::ReloadFailed { .. } => {}
         other => panic!("expected ReloadFailed event, got {other:?}"),
     }
     assert_eq!(mgr.layer_summaries().len(), 1);
     assert!(!mgr.layer_summaries()[0].is_reloading());
 
-    // 6. Clean 3-phase shutdown joins background threads without hanging.
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
+    // 6. Clean 3-phase shutdown joins background threads without hanging on Drop.
+    drop(h);
 }
 
 #[test]
 fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
-    use veldmap_net::{NetConfig, NetContext};
-
-    let dir = TestTempDir::new("remote-cog-lifecycle");
+    let dir = TestTempDir::new("remote-cog-src");
     let tif_path = dir.path().join("remote_scene.tif");
     write_tiled_geotiff_cog(&tif_path, 512, 512, [90, 160, 230]).expect("write geotiff");
     let payload = Arc::new(std::fs::read(&tif_path).expect("read geotiff"));
@@ -222,30 +193,14 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     });
     let addr = srv.addr();
 
-    let disk_cache = Arc::new(
-        TileDiskCache::open(dir.path().join("tiles.sqlite"), 32 * 1024 * 1024).expect("disk cache"),
-    );
-    let budget = MemoryBudget::default();
-    let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net ctx"));
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: Some(Arc::clone(&disk_cache)),
-        net: Some(Arc::clone(&net)),
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mut h = OverlayTestHarness::with_disk_cache("remote-cog-lifecycle", true, 32 * 1024 * 1024);
+    let disk_cache = Arc::clone(h.disk_cache());
+    let budget = h.budget;
+    let OverlayTestHarness {
+        overlays: ref mut mgr,
+        ref pending,
+        ..
+    } = h;
 
     let url = format!("http://{addr}/scene.tif?token=secret-query");
     mgr.begin_open_remote_cog(RemoteCogRequest {
@@ -269,7 +224,7 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     })
     .expect("queue remote open");
 
-    let (layer_id, bounds) = match wait_for_io_event(&mut mgr) {
+    let (layer_id, bounds) = match wait_for_io_event(mgr) {
         OverlayIoEvent::RemoteOpened {
             id,
             title,
@@ -305,7 +260,7 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
     assert!(mgr.begin_reload_bypass_cache(layer_id).is_err());
 
     // Cache-only remote cursor probe resolves `Unavailable` before level-0 tiles stream.
-    let pre_readout = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let pre_readout = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     assert_eq!(pre_readout.value, CursorReadoutValue::Unavailable);
 
     let mut gpu_cache = GpuTileCache::new(budget.gpu_tile_cache_bytes);
@@ -317,7 +272,7 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
         width_px: 1024,
         height_px: 1024,
         gpu_cache: &mut gpu_cache,
-        pending: &pending,
+        pending,
         total_appetite_weight: total_weight,
         carrier_keys: &mut carriers,
     });
@@ -343,7 +298,7 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
         ..Default::default()
     };
     mgr.record_upload_report(&upload_report);
-    let post_readout = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let post_readout = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     assert_eq!(
         post_readout.value,
         CursorReadoutValue::Rgba([90, 160, 230, 255])
@@ -357,13 +312,7 @@ fn remote_cog_streams_via_http_range_prefetch_and_excludes_local_session() {
         "remote COG decoded tile should persist into QOI disk cache"
     );
 
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    net.signal_shutdown();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
-    net.shutdown();
+    drop(h);
     drop(srv);
 }
 
@@ -374,42 +323,16 @@ fn tile_write_worker_honors_source_purge_and_backoff_wakes_idle_ui() {
     };
     use veldmap_storage::DiskTileKey;
 
-    let dir = TestTempDir::new("tile-write-purge");
-    let paths = veldmap_storage::StoragePaths::with_root(dir.path());
-    let disk_cache = Arc::new(
-        TileDiskCache::open(paths.tile_cache_db_path(), 32 * 1024 * 1024).expect("disk cache"),
-    );
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let wake_count = Arc::new(AtomicUsize::new(0));
-    let wake_clone = Arc::clone(&wake_count);
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(move || {
-        wake_clone.fetch_add(1, Ordering::Relaxed);
-    });
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: Some(Arc::clone(&disk_cache)),
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let h = OverlayTestHarness::with_disk_cache("tile-write-purge", false, 32 * 1024 * 1024);
+    let disk_cache = Arc::clone(h.disk_cache());
 
     // `note_submit_backoff` must wake an idle UI once when entering backoff.
-    let before = wake_count.load(Ordering::Relaxed);
-    mgr.runtime.note_submit_backoff();
-    assert_eq!(wake_count.load(Ordering::Relaxed), before + 1);
-    mgr.runtime.note_submit_backoff();
+    let before = h.wakeup_count();
+    h.overlays.runtime.note_submit_backoff();
+    assert_eq!(h.wakeup_count(), before + 1);
+    h.overlays.runtime.note_submit_backoff();
     assert_eq!(
-        wake_count.load(Ordering::Relaxed),
+        h.wakeup_count(),
         before + 1,
         "repeated backoff within active window must not spam wakeups"
     );
@@ -417,7 +340,7 @@ fn tile_write_worker_honors_source_purge_and_backoff_wakes_idle_ui() {
     // Enqueue a tile under a source write token, then immediately purge the
     // source before the 50 ms coalescing window elapses: SQLite must stay empty.
     let src = SourceId::new(999);
-    let (write_gen, source_cancel) = mgr.runtime.write_token_for_source(src);
+    let (write_gen, source_cancel) = h.overlays.runtime.write_token_for_source(src);
     let tk = TileKey::from_stream(
         src,
         TileStreamSpec::DISPLAY,
@@ -429,12 +352,13 @@ fn tile_write_worker_honors_source_purge_and_backoff_wakes_idle_ui() {
     let disk_key = DiskTileKey::from_tile_key("deadbeef".to_owned(), &tk);
     let tile = DecodedTile::try_new(4, 4, PixelFormat::Rgba8UnormSrgb, vec![255u8; 4 * 4 * 4])
         .expect("tile");
-    mgr.runtime
+    h.overlays
+        .runtime
         .tile_writer
         .as_ref()
         .expect("writer")
         .enqueue_mip0_tile(src, disk_key, tile, write_gen, source_cancel);
-    mgr.runtime.purge_source_runtime(src);
+    h.overlays.runtime.purge_source_runtime(src);
 
     std::thread::sleep(Duration::from_millis(80));
     assert_eq!(
@@ -442,12 +366,6 @@ fn tile_write_worker_honors_source_purge_and_backoff_wakes_idle_ui() {
         0,
         "purged pre-reload tile must not flush into SQLite"
     );
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
@@ -463,40 +381,22 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         BandMathEdit, LayerId, LocalBandMathInput, LocalBandMathSpec, OverlayEdit, SingleRasterEdit,
     };
 
-    let dir = TestTempDir::new("band-math-cursor-refcount");
+    let mut h = OverlayTestHarness::offline("band-math-cursor-refcount");
 
     // 1. Write a 4-band U16 RGB+NIR GeoTIFF (64x64, EPSG:32637, 10 m/px):
     //    GDAL_METADATA sets SCALE=0.0001 across all bands.
     //    Red (band 0) = 0 DN (valid 0.0 reflectance!), Green = 1000, Blue = 500,
     //    NIR (band 3) = 5000 DN (0.5 reflectance) -> exact NDVI = (0.5 - 0.0) / (0.5 + 0.0) = 1.0!
-    let rgbnir_path = dir.path().join("rgbnir.tif");
+    let rgbnir_path = h.path("rgbnir.tif");
     write_rgbnir_u16_geotiff(&rgbnir_path, 64, 64, [0, 1000, 500, 5000], 0.0001)
         .expect("write rgbnir");
 
     // 2. Write a co-registered U8 SCL GeoTIFF (64x64, class 9 = Cloud High Prob on left half,
     //    class 4 = Vegetation on right half).
-    let scl_path = dir.path().join("scl.tif");
+    let scl_path = h.path("scl.tif");
     write_scl_u8_geotiff(&scl_path, 64, 64, 9, 4).expect("write scl");
 
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mgr = &mut h.overlays;
 
     // Open both local rasters.
     mgr.begin_open_file(OpenOverlayRequest {
@@ -510,7 +410,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         restore_id: None,
     })
     .expect("open rgbnir");
-    let (rgbnir_id, _bounds) = match wait_for_io_event(&mut mgr) {
+    let (rgbnir_id, _bounds) = match wait_for_io_event(mgr) {
         OverlayIoEvent::Opened { id, bounds, .. } => (id, bounds.expect("bounds")),
         other => panic!("expected Opened for rgbnir, got {other:?}"),
     };
@@ -526,7 +426,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         restore_id: None,
     })
     .expect("open scl");
-    let (scl_id, _) = match wait_for_io_event(&mut mgr) {
+    let (scl_id, _) = match wait_for_io_event(mgr) {
         OverlayIoEvent::Opened { id, bounds, .. } => (id, bounds.expect("bounds")),
         other => panic!("expected Opened for scl, got {other:?}"),
     };
@@ -572,7 +472,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         _ => panic!("expected BandMath layer"),
     };
     let (lat_left, lon_left) = frame.geodetic(0.25, 0.5);
-    let readout_left = wait_for_cursor_readout(&mgr, lat_left, lon_left);
+    let readout_left = wait_for_cursor_readout(mgr, lat_left, lon_left);
     match readout_left.value {
         CursorReadoutValue::BandMath(ref bm) => {
             let val = bm.computed.expect("NDVI must be valid even when Red=0.0");
@@ -589,7 +489,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
     }
 
     let (lat_right, lon_right) = frame.geodetic(0.75, 0.5);
-    let readout_right = wait_for_cursor_readout(&mgr, lat_right, lon_right);
+    let readout_right = wait_for_cursor_readout(mgr, lat_right, lon_right);
     match readout_right.value {
         CursorReadoutValue::BandMath(ref bm) => {
             assert!((bm.computed.expect("NDVI") - 1.0).abs() < 1e-9);
@@ -662,7 +562,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
             CategoricalPaletteId::DistinctClasses,
         )),
     );
-    let r_distinct = wait_for_cursor_readout(&mgr, lat_left, lon_left);
+    let r_distinct = wait_for_cursor_readout(mgr, lat_left, lon_left);
     assert_eq!(
         r_distinct.value,
         CursorReadoutValue::Categorical {
@@ -676,7 +576,7 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
             CategoricalPaletteId::Sentinel2Scl,
         )),
     );
-    let r_scl = wait_for_cursor_readout(&mgr, lat_left, lon_left);
+    let r_scl = wait_for_cursor_readout(mgr, lat_left, lon_left);
     assert_eq!(
         r_scl.value,
         CursorReadoutValue::Categorical {
@@ -712,18 +612,12 @@ fn band_math_multi_asset_refcounting_scl_r8uint_and_zoom_invariant_cursor_readou
         scl_layer.style().categorical_palette(),
         CategoricalPaletteId::Sentinel2Scl
     );
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
 fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
     use veldmap_core::tile::BandKey;
-    use veldmap_net::{NetConfig, NetContext, StacAuth};
+    use veldmap_net::StacAuth;
 
     use crate::layers::{
         BandMathAssetOpenSpec, RemoteBandMathRequest, RemoteLayerKind, StacCogAuthMode,
@@ -771,26 +665,8 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
     });
     let addr = srv.addr();
 
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net"));
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: Some(Arc::clone(&net)),
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mut h = OverlayTestHarness::with_net("stac-403-harness");
+    let mgr = &mut h.overlays;
 
     let item_href = format!("http://{addr}/stac/items/S2_ITEM_1");
     let policy = StacItemRefreshPolicy {
@@ -839,7 +715,7 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
     })
     .expect("queue band math restore");
 
-    match wait_for_io_event(&mut mgr) {
+    match wait_for_io_event(mgr) {
         OverlayIoEvent::RemoteOpened {
             kind: RemoteLayerKind::BandMath,
             restore_id: Some(77),
@@ -853,13 +729,7 @@ fn restore_403_refreshes_stac_item_href_once_via_singleflight_across_bands() {
         "concurrent band 403 refreshes on the same stac_item_href must coalesce via singleflight"
     );
 
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    net.signal_shutdown();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
-    net.shutdown();
+    drop(h);
     drop(srv);
 }
 
@@ -873,33 +743,19 @@ fn timeline_opens_active_and_adjacent_prefetch_protects_wanted_and_switches_to_d
         TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
     };
 
-    let tmp = TestTempDir::new("veldmap-timeline-mgr");
-    let tif_a = tmp.path().join("scene_2024-05-01.tif");
-    let tif_b = tmp.path().join("scene_2024-06-01.tif");
-    let tif_c = tmp.path().join("scene_2024-07-01.tif");
+    let mut h = OverlayTestHarness::offline("veldmap-timeline-mgr");
+    let tif_a = h.path("scene_2024-05-01.tif");
+    let tif_b = h.path("scene_2024-06-01.tif");
+    let tif_c = h.path("scene_2024-07-01.tif");
     write_tiled_geotiff_cog(&tif_a, 256, 256, [100, 120, 140]).expect("write tif_a");
     write_tiled_geotiff_cog(&tif_b, 256, 256, [150, 170, 190]).expect("write tif_b");
     write_tiled_geotiff_cog(&tif_c, 256, 256, [200, 210, 220]).expect("write tif_c");
 
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let OverlayTestHarness {
+        overlays: ref mut mgr,
+        ref pending,
+        ..
+    } = h;
 
     let mk_ep = |date: &str, path: PathBuf| TimelineEpochSpec {
         label: date.to_owned(),
@@ -969,7 +825,7 @@ fn timeline_opens_active_and_adjacent_prefetch_protects_wanted_and_switches_to_d
         width_px: 512,
         height_px: 512,
         gpu_cache: &mut gpu_cache,
-        pending: &pending,
+        pending,
         total_appetite_weight: total_weight,
         carrier_keys: &mut carrier_keys,
     });
@@ -1006,18 +862,10 @@ fn timeline_opens_active_and_adjacent_prefetch_protects_wanted_and_switches_to_d
     let step_mut = mgr.edit_layer(id, OverlayEdit::Timeline(TimelineEdit::StepEpoch(-1)));
     assert!(step_mut.changed && step_mut.topology_changed);
     assert!(step_mut.purge_sources.is_empty());
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
 fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_only() {
-    use veldmap_net::{NetConfig, NetContext};
-
     let dir = TestTempDir::new("click-inspect-remote-f32");
     let tif_path = dir.path().join("sci_remote.tif");
     veldmap_raster::test_support::write_tiled_f32_geotiff(
@@ -1042,27 +890,8 @@ fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_o
     });
     let addr = srv.addr();
 
-    let budget = MemoryBudget::default();
-    let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net ctx"));
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: Some(Arc::clone(&net)),
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mut h = OverlayTestHarness::with_net("click-inspect-remote-harness");
+    let mgr = &mut h.overlays;
 
     mgr.begin_open_remote_cog(RemoteCogRequest {
         remote: RemoteCogSourceSpec {
@@ -1085,13 +914,13 @@ fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_o
     })
     .expect("queue remote open");
 
-    let bounds = match wait_for_io_event(&mut mgr) {
+    let bounds = match wait_for_io_event(mgr) {
         OverlayIoEvent::RemoteOpened { bounds, .. } => bounds.expect("valid footprint"),
         other => panic!("expected RemoteOpened, got {other:?}"),
     };
 
     // 1. Hover probe remains strictly cache-only (`Unavailable` before streaming tiles).
-    let hover = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let hover = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     assert_eq!(hover.value, CursorReadoutValue::Unavailable);
 
     // 2. Click-to-Inspect fetches the single covering chunk via `veldmap-remote-io`
@@ -1122,15 +951,8 @@ fn click_inspect_probes_uncached_remote_scientific_cog_while_hover_stays_cache_o
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
+    drop(h);
     drop(srv);
-    if let Ok(n) = Arc::try_unwrap(net) {
-        n.shutdown();
-    }
 }
 
 #[test]
@@ -1139,29 +961,10 @@ fn shared_source_nodata_override_commit_hide_and_remove_prune_orphaned_revisions
 
     use crate::layers::{OverlayEdit, SingleRasterEdit};
 
-    let dir = TestTempDir::new("shared-nodata-prune");
-    let tif_path = dir.path().join("sci_shared.tif");
+    let mut h = OverlayTestHarness::offline("shared-nodata-prune");
+    let tif_path = h.path("sci_shared.tif");
     write_tiled_geotiff_cog(&tif_path, 32, 32, [40, 80, 120]).expect("write shared cog");
-
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mgr = &mut h.overlays;
 
     // Open the same file twice so both layers share one `SourceId`.
     let mut ids = Vec::new();
@@ -1178,7 +981,7 @@ fn shared_source_nodata_override_commit_hide_and_remove_prune_orphaned_revisions
             restore_id: None,
         })
         .expect("queue local open");
-        match wait_for_io_event(&mut mgr) {
+        match wait_for_io_event(mgr) {
             OverlayIoEvent::Opened { id, bounds, .. } => {
                 ids.push(id);
                 center = bounds;
@@ -1232,12 +1035,6 @@ fn shared_source_nodata_override_commit_hide_and_remove_prune_orphaned_revisions
     assert!(remove_b.purge_sources.is_empty());
     assert_eq!(remove_b.prune_streams.len(), 1);
     assert_ne!(remove_b.prune_streams[0].1.decode_rev, 0);
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
@@ -1250,16 +1047,16 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
 
     use crate::layers::{LayerSummaryKind, OverlayEdit, SingleRasterEdit, TrackKind};
 
-    let dir = TestTempDir::new("local-dem-relief-cursor");
-    let tif_path = dir.path().join("ramp_dem.tif");
-    let (w, h) = (32u32, 32u32);
+    let mut h = OverlayTestHarness::offline("local-dem-relief-cursor");
+    let tif_path = h.path("ramp_dem.tif");
+    let (w, h_px) = (32u32, 32u32);
     // East-rising 45 deg linear ramp on UTM 37N (100 m GSD -> +100 m per +1 px East).
     let file = std::fs::File::create(&tif_path).expect("create dem tif");
     let mut writer = Float32GeoTiffWriter::new(
         file,
         Float32GeoTiffSpec {
             width: w,
-            height: h,
+            height: h_px,
             crs: ExportCrs::ProjectedEpsg {
                 code: 32637,
                 label: "WGS 84 / UTM zone 37N".to_owned(),
@@ -1276,9 +1073,9 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
     )
     .expect("writer");
     let mut strip = Vec::with_capacity((w * 8) as usize);
-    for sy in (0..h).step_by(8) {
+    for sy in (0..h_px).step_by(8) {
         strip.clear();
-        for _y in sy..(sy + 8).min(h) {
+        for _y in sy..(sy + 8).min(h_px) {
             for x in 0..w {
                 strip.push(500.0 + (x as f32) * 100.0);
             }
@@ -1287,25 +1084,7 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
     }
     writer.finish().expect("finish dem tif");
 
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mgr = &mut h.overlays;
 
     mgr.begin_open_file(OpenOverlayRequest {
         path: &tif_path,
@@ -1318,7 +1097,7 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
         restore_id: None,
     })
     .expect("queue dem open");
-    let (layer_id, bounds) = match wait_for_io_event(&mut mgr) {
+    let (layer_id, bounds) = match wait_for_io_event(mgr) {
         OverlayIoEvent::Opened { id, bounds, .. } => (id, bounds.expect("valid dem footprint")),
         other => panic!("expected Opened, got {other:?}"),
     };
@@ -1355,7 +1134,7 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
     );
 
     // 1) Hover cursor readout at center returns Elevation + ~45 deg Slope + ~270 deg (West) Aspect.
-    let readout = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let readout = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     let center_elev = match &readout.value {
         CursorReadoutValue::Terrain {
             elevation,
@@ -1386,7 +1165,7 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
             center_elev + 100.0,
         ))),
     );
-    let one_sided = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let one_sided = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     match &one_sided.value {
         CursorReadoutValue::Terrain {
             elevation,
@@ -1433,7 +1212,7 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
             center_elev,
         ))),
     );
-    let masked = wait_for_cursor_readout(&mgr, bounds.lat, bounds.lon);
+    let masked = wait_for_cursor_readout(mgr, bounds.lat, bounds.lon);
     assert_eq!(masked.value, CursorReadoutValue::Nodata);
 
     // Resetting back to NodataOverride::Source must restore canonical track decode_rev (not 0).
@@ -1450,18 +1229,10 @@ fn local_float32_dem_relief_cursor_and_click_inspect_honor_nodata_override() {
             .decode_rev,
         relief_spec.decode_rev
     );
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
 fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_purges_all_sources() {
-    use veldmap_net::{NetConfig, NetContext};
-
     use super::super::layer::LayerKind;
     use super::super::{
         DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord, LayerSummaryKind, OverlayEdit,
@@ -1502,27 +1273,13 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
     });
     let base_url = srv.base_url();
 
-    let budget = MemoryBudget::default();
-    let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: Some(Arc::clone(&net)),
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mut h = OverlayTestHarness::with_net("dem-mosaic-stream");
+    let budget = h.budget;
+    let OverlayTestHarness {
+        overlays: ref mut mgr,
+        ref pending,
+        ..
+    } = h;
 
     let mut req = DemMosaicOpenRequest::cop_dem_glo30();
     req.custom_base_url = Some(base_url.clone());
@@ -1548,7 +1305,7 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
             width_px: 1024,
             height_px: 1024,
             gpu_cache: &mut gpu_cache,
-            pending: &pending,
+            pending,
             total_appetite_weight: total_w,
             carrier_keys: &mut carriers,
         });
@@ -1605,7 +1362,7 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
         width_px: 1024,
         height_px: 1024,
         gpu_cache: &mut gpu_cache,
-        pending: &pending,
+        pending,
         total_appetite_weight: total_w,
         carrier_keys: &mut carriers,
     });
@@ -1641,11 +1398,7 @@ fn dem_mosaic_streams_geocells_caches_404_releases_head_pin_caps_appetite_and_pu
     let remove_mut = mgr.edit_layer(layer_id, OverlayEdit::Remove);
     assert!(remove_mut.purge_sources.len() >= 2);
 
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
+    drop(h);
     drop(srv);
 }
 
@@ -1654,30 +1407,16 @@ fn layer_summaries_caches_idle_frames_and_invalidates_on_overlay_and_flight_revs
     use crate::layers::OverlayEdit;
     use veldmap_raster::{LevelPlan, PyramidMeta, ServeMode};
 
-    let dir = TestTempDir::new("summary-cache");
-    let tif_path = dir.path().join("scene.tif");
+    let mut h = OverlayTestHarness::offline("summary-cache");
+    let tif_path = h.path("scene.tif");
     write_tiled_geotiff_cog(&tif_path, 512, 512, [10, 20, 30]).expect("write geotiff");
 
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let budget = h.budget;
+    let OverlayTestHarness {
+        overlays: ref mut mgr,
+        ref pending,
+        ..
+    } = h;
 
     mgr.begin_open_file(OpenOverlayRequest {
         path: &tif_path,
@@ -1690,7 +1429,7 @@ fn layer_summaries_caches_idle_frames_and_invalidates_on_overlay_and_flight_revs
         restore_id: None,
     })
     .expect("queue open");
-    let layer_id = match wait_for_io_event(&mut mgr) {
+    let layer_id = match wait_for_io_event(mgr) {
         OverlayIoEvent::Opened { id, .. } => id,
         other => panic!("expected Opened event, got {other:?}"),
     };
@@ -1735,7 +1474,7 @@ fn layer_summaries_caches_idle_frames_and_invalidates_on_overlay_and_flight_revs
     let t0 = pw_meta.tile_key(0, 0, 0);
     let (admitted, _) = mgr
         .runtime
-        .admit_pointwise_rung(&pw_meta, 0, &[t0], &gpu_cache, &pending);
+        .admit_pointwise_rung(&pw_meta, 0, &[t0], &gpu_cache, pending);
     assert_eq!(admitted.len(), 1);
 
     let s5 = mgr.layer_summaries_arc();
@@ -1772,7 +1511,7 @@ fn layer_summaries_caches_idle_frames_and_invalidates_on_overlay_and_flight_revs
     let p1 = pass_meta.tile_key(0, 1, 0);
     let (pass_admitted, active) =
         mgr.runtime
-            .admit_pass_rung(&pass_meta, 0, 0, &[p0, p1], &gpu_cache, &pending);
+            .admit_pass_rung(&pass_meta, 0, 0, &[p0, p1], &gpu_cache, pending);
     assert!(active);
     let pass = pass_admitted.expect("admitted pass");
 
@@ -1801,12 +1540,6 @@ fn layer_summaries_caches_idle_frames_and_invalidates_on_overlay_and_flight_revs
     );
     assert!(!s10[0].pass_active);
     assert_eq!(s10[0].in_flight, 0);
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
@@ -1814,7 +1547,6 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
     use std::path::PathBuf;
     use veldmap_core::io::testing::MemoryByteSource;
     use veldmap_core::tile::{BandKey, SourceFingerprint};
-    use veldmap_net::{NetConfig, NetContext};
     use veldmap_raster::{
         RasterSource, TiffSource, frame_from_description, relief_stream_spec_for_band,
         test_support::build_tiled_f32_epsg4326_point_cog_bytes,
@@ -1827,27 +1559,14 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
     };
     use super::super::layer::LayerKind;
 
-    let budget = MemoryBudget::default();
-    let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: Some(Arc::clone(&net)),
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mut h = OverlayTestHarness::with_net("dem-mosaic-pan-cache");
+    let budget = h.budget;
+    let OverlayTestHarness {
+        overlays: ref mut mgr,
+        ref pending,
+        ref shutdown,
+        ..
+    } = h;
 
     let (_layer_id, _) = mgr
         .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
@@ -1870,7 +1589,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
             byte_src,
             SourceFingerprint::from_digest([0x60; 32]),
             &budget,
-            &shutdown,
+            shutdown,
         )
         .expect("open 60N tiff"),
     );
@@ -1901,7 +1620,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
     {
         let mut seq = 1u64;
         dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_open]));
-        let loads = dm.take_geocells_to_load(&shutdown, || {
+        let loads = dm.take_geocells_to_load(shutdown, || {
             let s = seq;
             seq += 1;
             s
@@ -1917,7 +1636,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
         );
 
         dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_ocean]));
-        let loads = dm.take_geocells_to_load(&shutdown, || {
+        let loads = dm.take_geocells_to_load(shutdown, || {
             let s = seq;
             seq += 1;
             s
@@ -1933,7 +1652,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
         );
 
         dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![g_fail]));
-        let loads = dm.take_geocells_to_load(&shutdown, || {
+        let loads = dm.take_geocells_to_load(shutdown, || {
             let s = seq;
             seq += 1;
             s
@@ -1967,14 +1686,14 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
             width_px: 1024,
             height_px: 1024,
             gpu_cache,
-            pending: &pending,
+            pending,
             total_appetite_weight: total_w,
             carrier_keys: carriers,
         });
     };
 
     // 1. Frame at [g_fail] (len=1): failed_geocells == 1, last_error is Some.
-    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 10.5, 10.5);
+    run_frame(mgr, &mut gpu_cache, &mut carriers, 10.5, 10.5);
     let s_fail_1 = mgr.layer_summaries_arc();
     match &s_fail_1[0].kind {
         LayerSummaryKind::DemMosaic(dm) => {
@@ -1987,7 +1706,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
 
     // 2. Idle frame at [g_fail]: zero false-positive overlay_rev bump & cache hit.
     let rev_fail = mgr.overlay_rev;
-    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 10.5, 10.5);
+    run_frame(mgr, &mut gpu_cache, &mut carriers, 10.5, 10.5);
     assert_eq!(
         mgr.overlay_rev, rev_fail,
         "idle DemMosaic frame must not bump overlay_rev"
@@ -2000,7 +1719,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
 
     // 3. Same-length pan [g_fail] -> [g_ocean] (len=1 -> len=1, zero spawn/deactivated streams):
     //    `failed_geocells` is pruned and `last_error` clears, so cache MUST invalidate.
-    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 20.5, 10.5);
+    run_frame(mgr, &mut gpu_cache, &mut carriers, 20.5, 10.5);
     assert!(
         mgr.overlay_rev > rev_fail,
         "same-length visible_geocells pan must bump overlay_rev"
@@ -2022,7 +1741,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
 
     // 4. Idle frame at [g_ocean] hits cache without bumping overlay_rev.
     let rev_ocean = mgr.overlay_rev;
-    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 20.5, 10.5);
+    run_frame(mgr, &mut gpu_cache, &mut carriers, 20.5, 10.5);
     assert_eq!(mgr.overlay_rev, rev_ocean);
     let s_ocean_2 = mgr.layer_summaries_arc();
     assert!(Arc::ptr_eq(&s_ocean_1, &s_ocean_2));
@@ -2030,7 +1749,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
     // 5. Same-length pan [g_ocean] -> [g_open] (len=1 -> len=1, zero spawn/deactivated streams):
     //    `source_pixel_size_m` and `active_stream_count` change, so overlay_rev MUST bump and
     //    `layer_summaries_arc()` MUST invalidate.
-    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 60.5, 10.5);
+    run_frame(mgr, &mut gpu_cache, &mut carriers, 60.5, 10.5);
     assert!(
         mgr.overlay_rev > rev_ocean,
         "same-length pan to open geocell must bump overlay_rev"
@@ -2052,7 +1771,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
         std::thread::sleep(Duration::from_millis(5));
     }
     let rev_open = mgr.overlay_rev;
-    run_frame(&mut mgr, &mut gpu_cache, &mut carriers, 60.5, 10.5);
+    run_frame(mgr, &mut gpu_cache, &mut carriers, 60.5, 10.5);
     assert_eq!(
         mgr.overlay_rev, rev_open,
         "idle DemMosaic frame with open geocell must not bump overlay_rev"
@@ -2060,12 +1779,6 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
     let s_open_idle_1 = mgr.layer_summaries_arc();
     let s_open_idle_2 = mgr.layer_summaries_arc();
     assert!(Arc::ptr_eq(&s_open_idle_1, &s_open_idle_2));
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
@@ -2079,40 +1792,21 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
     use veldmap_core::geo::{Frame, GeoPoint, Projection};
     use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
 
-    let dir = TestTempDir::new("catalog-mosaic-provenance");
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mut h = OverlayTestHarness::offline("catalog-mosaic-provenance");
 
     // Write 16x16 UTM 37N GeoTIFFs (10 m spacing, matching write_tiled_f32_geotiff's origin):
     // - Scene 1 (underneath, Epoch B fallback): NIR=0.75, Red=0.25 -> NDVI = +0.5, clear.
     // - Scene 2 (topmost, Epoch B primary): NIR=0.25, Red=0.75 -> NDVI = -0.5,
     //   SCL=9 (Cloud High) on left half (x < 8), SCL=4 (Vegetation) on right half (x >= 8).
     // - Scene A (Epoch A for intra-layer swipe): NIR=0.90, Red=0.10 -> NDVI = +0.8, clear.
-    let s1_nir = dir.path().join("s1_nir.tif");
-    let s1_red = dir.path().join("s1_red.tif");
-    let s2_nir = dir.path().join("s2_nir.tif");
-    let s2_red = dir.path().join("s2_red.tif");
-    let s2_scl = dir.path().join("s2_scl.tif");
-    let sa_nir = dir.path().join("sa_nir.tif");
-    let sa_red = dir.path().join("sa_red.tif");
+    let s1_nir = h.path("s1_nir.tif");
+    let s1_red = h.path("s1_red.tif");
+    let s2_nir = h.path("s2_nir.tif");
+    let s2_red = h.path("s2_red.tif");
+    let s2_scl = h.path("s2_scl.tif");
+    let sa_nir = h.path("sa_nir.tif");
+    let sa_red = h.path("sa_red.tif");
+    let mgr = &mut h.overlays;
 
     write_tiled_f32_geotiff(&s1_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("s1_nir");
     write_tiled_f32_geotiff(&s1_red, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("s1_red");
@@ -2216,7 +1910,7 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
     };
 
     // 1. Right half (clear on Scene 2): Scene 2 wins with NDVI = -0.5 and exact provenance.
-    let r_right = poll_cursor(&mgr, right_lat, right_lon, None);
+    let r_right = poll_cursor(mgr, right_lat, right_lon, None);
     match &r_right.value {
         CursorReadoutValue::BandMath(bm) => {
             assert!(!bm.qa_masked);
@@ -2232,7 +1926,7 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
     );
 
     // 2. Left half (SCL=9 cloud on Scene 2): falls through to Scene 1 (+0.5) with Scene 1 provenance!
-    let r_left = poll_cursor(&mgr, left_lat, left_lon, None);
+    let r_left = poll_cursor(mgr, left_lat, left_lon, None);
     match &r_left.value {
         CursorReadoutValue::BandMath(bm) => {
             assert!(!bm.qa_masked);
@@ -2250,7 +1944,7 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
     // 3. Per-side intra-layer swipe probing on the exact same coordinate:
     //    EpochA filter returns Scene A (+0.8), EpochB filter returns Scene 2 (-0.5).
     let r_swipe_a = poll_cursor(
-        &mgr,
+        mgr,
         right_lat,
         right_lon,
         Some(CursorSwipeFilter::IntraLayerEpoch {
@@ -2290,12 +1984,6 @@ fn catalog_mosaic_cursor_and_click_inspect_resolve_cloud_hole_fallback_provenanc
         assert!(Instant::now() < deadline, "click inspect timed out");
         std::thread::sleep(Duration::from_millis(5));
     }
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }
 
 #[test]
@@ -2311,36 +1999,18 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
         TimelineEpochSourceSpec, TimelineEpochSpec, TimelineOpenRequest,
     };
 
-    let dir = TestTempDir::new("exit-epoch-swipe-guard");
-    let rgb_a = dir.path().join("rgb_a.tif");
-    let rgb_b = dir.path().join("rgb_b.tif");
+    let mut h = OverlayTestHarness::offline("exit-epoch-swipe-guard");
+    let rgb_a = h.path("rgb_a.tif");
+    let rgb_b = h.path("rgb_b.tif");
     write_tiled_geotiff_cog(&rgb_a, 64, 64, [20, 40, 60]).expect("write rgb_a");
     write_tiled_geotiff_cog(&rgb_b, 64, 64, [80, 100, 120]).expect("write rgb_b");
 
-    let f32_a = dir.path().join("f32_a.tif");
-    let f32_b = dir.path().join("f32_b.tif");
+    let f32_a = h.path("f32_a.tif");
+    let f32_b = h.path("f32_b.tif");
     write_tiled_f32_geotiff(&f32_a, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("f32_a");
     write_tiled_f32_geotiff(&f32_b, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("f32_b");
 
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mgr = &mut h.overlays;
 
     let mk_ep = |date: &str, path: PathBuf| TimelineEpochSpec {
         label: date.to_owned(),
@@ -2376,8 +2046,8 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
         id
     };
 
-    let tl_rgb = open_tl(&mut mgr, "RGB Timeline", rgb_a, rgb_b);
-    let tl_f32 = open_tl(&mut mgr, "Scalar Timeline", f32_a, f32_b);
+    let tl_rgb = open_tl(mgr, "RGB Timeline", rgb_a, rgb_b);
+    let tl_f32 = open_tl(mgr, "Scalar Timeline", f32_a, f32_b);
 
     // Wait for both timelines' epochs to become Ready so CrossFade / ScalarDiff
     // capability checks resolve cleanly.
@@ -2419,7 +2089,7 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
     assert!(m.changed);
     let exit_rgb = mgr.exit_epoch_swipe_if_active(tl_rgb);
     assert!(exit_rgb.changed && exit_rgb.topology_changed);
-    assert_eq!(tl_compare(&mgr, tl_rgb), TimelineCompareMode::Single);
+    assert_eq!(tl_compare(mgr, tl_rgb), TimelineCompareMode::Single);
     assert!(!mgr.exit_epoch_swipe_if_active(tl_rgb).changed);
 
     // 2. Timeline: CrossFade and ScalarDiff MUST stay untouched.
@@ -2435,7 +2105,7 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
         .changed
     );
     assert!(!mgr.exit_epoch_swipe_if_active(tl_rgb).changed);
-    assert_eq!(tl_compare(&mgr, tl_rgb), cf_mode);
+    assert_eq!(tl_compare(mgr, tl_rgb), cf_mode);
 
     let diff_mode = TimelineCompareMode::ScalarDiff { ref_idx: 0 };
     assert!(
@@ -2446,7 +2116,7 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
         .changed
     );
     assert!(!mgr.exit_epoch_swipe_if_active(tl_f32).changed);
-    assert_eq!(tl_compare(&mgr, tl_f32), diff_mode);
+    assert_eq!(tl_compare(mgr, tl_f32), diff_mode);
 
     // 3. CatalogMosaic: EpochSwipe -> Single, while ScalarDiff and CrossFade stay untouched.
     let date_a = UtcDate::new(2025, 6, 15).expect("date_a");
@@ -2497,7 +2167,7 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
     );
     let exit_cm = mgr.exit_epoch_swipe_if_active(cm_ndvi);
     assert!(exit_cm.changed && exit_cm.topology_changed);
-    assert_eq!(cm_compare(&mgr, cm_ndvi), CatalogMosaicCompareMode::Single);
+    assert_eq!(cm_compare(mgr, cm_ndvi), CatalogMosaicCompareMode::Single);
     assert!(!mgr.exit_epoch_swipe_if_active(cm_ndvi).changed);
 
     assert!(
@@ -2511,7 +2181,7 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
     );
     assert!(!mgr.exit_epoch_swipe_if_active(cm_ndvi).changed);
     assert_eq!(
-        cm_compare(&mgr, cm_ndvi),
+        cm_compare(mgr, cm_ndvi),
         CatalogMosaicCompareMode::ScalarDiff
     );
 
@@ -2524,13 +2194,7 @@ fn exit_epoch_swipe_if_active_resets_only_epoch_swipe_and_preserves_diff_and_cro
         .changed
     );
     assert!(!mgr.exit_epoch_swipe_if_active(cm_rgb).changed);
-    assert_eq!(cm_compare(&mgr, cm_rgb), cm_cf);
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
+    assert_eq!(cm_compare(mgr, cm_rgb), cm_cf);
 }
 
 #[test]
@@ -2541,25 +2205,8 @@ fn overlay_manager_timeline_date_bounds_includes_catalog_mosaic_discovered_ticks
     use super::super::layer::LayerKind;
     use super::super::{CatalogMosaicLens, CatalogMosaicOpenRequest, CatalogStreamKind};
 
-    let budget = MemoryBudget::default();
-    let shutdown = CancelToken::new();
-    let pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        shutdown.clone(),
-    );
-    let mut pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let done_tx = pending.sender().expect("upload sender");
-    let wakeup: veldmap_core::sync::Wakeup = Arc::new(|| {});
-    let mut mgr = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: pool.fast_handle(),
-        bulk_pool: pool.bulk_handle(),
-        done_tx,
-        wakeup,
-        shutdown: shutdown.clone(),
-    });
+    let mut h = OverlayTestHarness::offline("catalog-mosaic-date-bounds");
+    let mgr = &mut h.overlays;
 
     assert_eq!(mgr.timeline_date_bounds(), None);
 
@@ -2621,10 +2268,4 @@ fn overlay_manager_timeline_date_bounds_includes_catalog_mosaic_discovered_ticks
             UtcDate::new(2025, 7, 28).expect("hi"),
         ))
     );
-
-    mgr.begin_shutdown();
-    shutdown.cancel();
-    pending.close();
-    pool.shutdown();
-    mgr.finish_shutdown();
 }

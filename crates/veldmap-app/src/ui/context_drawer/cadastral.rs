@@ -177,13 +177,7 @@ pub(super) fn show_cadastral_section(
         ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(warn_msg).small());
     }
     if summary.is_web_mercator {
-        ui.colored_label(
-            WARN_TEXT_COLOR,
-            egui::RichText::new(
-                "Source CRS is EPSG:3857 (Web Mercator): planar areas are distorted; prefer WGS84 Geodesic.",
-            )
-            .small(),
-        );
+        super::super::widgets::show_web_mercator_area_warning(ui);
     }
 
     // Collapsible `▸ Style & Labels` reusing vector_card's controls directly.
@@ -335,9 +329,7 @@ pub(super) fn show_cadastral_section(
                                     WARN_TEXT_COLOR,
                                     egui::RichText::new(txt).monospace().small(),
                                 )
-                                .on_hover_text(
-                                    "EPSG:3857 planar area is distorted; prefer Geodesic",
-                                );
+                                .on_hover_text(super::super::widgets::WEB_MERCATOR_AREA_WARNING);
                             } else {
                                 ui.monospace(egui::RichText::new(txt).small());
                             }

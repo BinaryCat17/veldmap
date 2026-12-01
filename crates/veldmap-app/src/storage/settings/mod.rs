@@ -12,6 +12,7 @@ mod basemap;
 mod geocoder;
 mod stac;
 
+use std::fmt;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,148 @@ pub(crate) use basemap::{
 };
 pub(crate) use geocoder::GeocoderSettings;
 pub(crate) use stac::{StacAuthKind, StacProfile, StacSettings};
+
+/// Maximum number of named profiles persisted inside a [`ProfileCollection`].
+const MAX_SETTINGS_PROFILES: usize = 16;
+
+/// Contract implemented by named settings profiles (`XyzProfile`, `StacProfile`)
+/// stored inside a normalized [`ProfileCollection`].
+pub(crate) trait SettingsProfile: Default {
+    /// Prefix used when synthesizing default names (`"<prefix> 1"`, `"<prefix> 2"`, …).
+    const DEFAULT_NAME_PREFIX: &'static str;
+    /// Struct name emitted by the redacting [`fmt::Debug`] impl of [`ProfileCollection`].
+    const COLLECTION_DEBUG_NAME: &'static str;
+
+    fn name(&self) -> &str;
+    fn set_name(&mut self, name: String);
+    fn normalize(&mut self, fallback_index: usize);
+    fn is_configured(&self) -> bool;
+    fn validation_error(&self) -> Option<String>;
+}
+
+/// Normalized collection of named settings profiles sharing the exact
+/// `settings.json` wire shape (`profiles`, `active_profile`) and redacting
+/// `Debug` output across [`XyzSettings`] and [`StacSettings`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ProfileCollection<P> {
+    pub(crate) profiles: Vec<P>,
+    pub(crate) active_profile: usize,
+}
+
+impl<P> Default for ProfileCollection<P> {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            active_profile: 0,
+        }
+    }
+}
+
+impl<P: SettingsProfile> ProfileCollection<P> {
+    #[cfg(test)]
+    pub(crate) fn from_single_profile(mut profile: P) -> Self {
+        profile.normalize(0);
+        Self {
+            profiles: vec![profile],
+            active_profile: 0,
+        }
+    }
+
+    fn clamp_active_profile(&mut self) {
+        if self.profiles.is_empty() {
+            self.active_profile = 0;
+        } else if self.active_profile >= self.profiles.len() {
+            self.active_profile = self.profiles.len() - 1;
+        }
+    }
+
+    /// Cap `profiles`, normalize each entry, and clamp `active_profile`.
+    pub(crate) fn normalize(&mut self) {
+        self.profiles.truncate(MAX_SETTINGS_PROFILES);
+        for (idx, profile) in self.profiles.iter_mut().enumerate() {
+            profile.normalize(idx);
+        }
+        self.clamp_active_profile();
+    }
+
+    /// Borrow the active profile (falling back to the first profile when
+    /// `active_profile` is out of bounds).
+    pub(crate) fn active_profile(&self) -> Option<&P> {
+        self.profiles
+            .get(self.active_profile)
+            .or_else(|| self.profiles.first())
+    }
+
+    /// Ensure at least one editable profile exists and return a mutable
+    /// reference to the active profile.
+    pub(crate) fn ensure_active_profile_mut(&mut self) -> &mut P {
+        if self.profiles.is_empty() {
+            self.profiles.push(P::default());
+        }
+        self.clamp_active_profile();
+        &mut self.profiles[self.active_profile]
+    }
+
+    /// Add a new empty named profile (up to `MAX_SETTINGS_PROFILES`) and select it.
+    pub(crate) fn add_profile(&mut self) -> bool {
+        if self.profiles.len() >= MAX_SETTINGS_PROFILES {
+            return false;
+        }
+        let mut next_num = 1usize;
+        while self
+            .profiles
+            .iter()
+            .any(|p| p.name().trim() == format!("{} {next_num}", P::DEFAULT_NAME_PREFIX))
+        {
+            next_num += 1;
+        }
+        let mut profile = P::default();
+        profile.set_name(format!("{} {next_num}", P::DEFAULT_NAME_PREFIX));
+        self.profiles.push(profile);
+        self.active_profile = self.profiles.len() - 1;
+        true
+    }
+
+    /// Remove the currently selected profile, keeping `active_profile` valid.
+    pub(crate) fn remove_active_profile(&mut self) -> bool {
+        if self.profiles.is_empty() {
+            return false;
+        }
+        let idx = self.active_profile.min(self.profiles.len() - 1);
+        self.profiles.remove(idx);
+        self.clamp_active_profile();
+        true
+    }
+
+    /// Find the first configured profile matching `predicate`, checking
+    /// `active_profile` first.
+    pub(super) fn find_matching_configured(&self, predicate: impl Fn(&P) -> bool) -> Option<&P> {
+        if let Some(active) = self.active_profile()
+            && active.is_configured()
+            && predicate(active)
+        {
+            return Some(active);
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.is_configured() && predicate(p))
+    }
+
+    /// Return the first validation error across all configured profiles.
+    pub(crate) fn validation_error(&self) -> Option<String> {
+        self.profiles.iter().find_map(P::validation_error)
+    }
+}
+
+impl<P: SettingsProfile + fmt::Debug> fmt::Debug for ProfileCollection<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(P::COLLECTION_DEBUG_NAME)
+            .field("active_profile", &self.active_profile)
+            .field("profiles", &self.profiles)
+            .finish()
+    }
+}
 
 /// Default disk cache cap in mebibytes (`512 MiB`).
 const DEFAULT_DISK_CACHE_MAX_MB: u64 = 512;

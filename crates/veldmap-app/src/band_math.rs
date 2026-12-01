@@ -8,7 +8,6 @@
 use veldmap_core::expr::{BandExpr, CompiledBandExpr, DiffSign, MAX_EXPR_BANDS_SINGLE};
 
 use crate::colormap::ColormapId;
-use crate::render::DrawBandMathMode;
 
 /// Minimum supported RGB composite display gamma.
 const MIN_RGB_GAMMA: f32 = 0.2;
@@ -99,20 +98,6 @@ impl BandMathMode {
         match self {
             Self::Scalar { expr, .. } => expr.compile().ok(),
             Self::Rgb => None,
-        }
-    }
-
-    /// Convert to the GPU [`DrawBandMathMode`] (falls back to `b0` passthrough
-    /// only if an AST somehow failed validation).
-    pub(crate) fn to_draw_mode(&self) -> DrawBandMathMode {
-        match self {
-            Self::Scalar { expr, .. } => {
-                let compiled = expr
-                    .compile()
-                    .unwrap_or_else(|_| CompiledBandExpr::single_band());
-                DrawBandMathMode::Scalar(Box::new(compiled))
-            }
-            Self::Rgb => DrawBandMathMode::Rgb,
         }
     }
 

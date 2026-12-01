@@ -119,8 +119,7 @@ pub(super) fn show_search_form(
             ui.label(egui::RichText::new("Dates:").small());
             for (label, days) in [("30d", 30), ("90d", 90), ("1y", 365)] {
                 if ui.small_button(label).clicked() {
-                    state.datetime_input =
-                        rolling_days_utc_interval(std::time::SystemTime::now(), days);
+                    state.datetime_input = rolling_days_utc_interval(days);
                 }
             }
             if ui

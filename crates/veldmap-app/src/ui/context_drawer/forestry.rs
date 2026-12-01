@@ -24,12 +24,12 @@ use crate::terrain::ReliefMode;
 use super::super::analytics::charts::fmt_opt_4;
 use super::super::analytics::{
     AnalyticsUiAction, paint_interactive_zonal_chart, show_analytics_controls,
-    show_analytics_empty_hint, show_analytics_progress_and_error, show_analytics_result_vertical,
-    status_color,
+    show_analytics_empty_hint, show_analytics_progress_and_error, status_color,
 };
 use super::super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 use super::{
-    ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, show_missing_starter_actions,
+    ChoroplethChoice, ContextDrawerAction, ContextDrawerInputs, ContextDrawerState,
+    show_choropleth_strip, show_missing_starter_actions, show_pixel_series_body,
     show_polygon_name_cell, sort_header_button,
 };
 
@@ -42,63 +42,6 @@ fn severity_color(sev: BurnSeverityClass) -> egui::Color32 {
         BurnSeverityClass::ModerateHigh => egui::Color32::from_rgb(240, 140, 75),
         BurnSeverityClass::High => ERROR_TEXT_COLOR,
     }
-}
-
-fn show_forestry_choropleth_strip(
-    ui: &mut egui::Ui,
-    primary_label: &str,
-    has_slope: bool,
-    state: &mut ContextDrawerState,
-    actions: &mut Vec<ContextDrawerAction>,
-) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Globe Fill:").small().strong());
-        let prev_metric = state.choropleth_metric;
-        let choices = [
-            (ChoroplethMetric::Off, "Off"),
-            (ChoroplethMetric::Mean, primary_label),
-            (ChoroplethMetric::SlopeDeg, "Slope (°)"),
-        ];
-        for (metric, label) in choices {
-            let enabled = metric != ChoroplethMetric::SlopeDeg || has_slope;
-            let active = state.choropleth_metric == metric;
-            let resp = ui.add_enabled(
-                enabled,
-                egui::Button::selectable(active, egui::RichText::new(label).small()),
-            );
-            if enabled && resp.clicked() && !active {
-                state.choropleth_metric = metric;
-                if metric == ChoroplethMetric::SlopeDeg {
-                    state.choropleth_colormap = ColormapId::Inferno;
-                } else if metric == ChoroplethMetric::Mean {
-                    state.choropleth_colormap = ColormapId::RdBu;
-                }
-            }
-        }
-        if state.choropleth_metric != ChoroplethMetric::Off {
-            let prev_cmap = state.choropleth_colormap;
-            egui::ComboBox::from_id_salt("forestry_choropleth_cmap")
-                .selected_text(egui::RichText::new(state.choropleth_colormap.label()).small())
-                .width(88.0)
-                .show_ui(ui, |ui| {
-                    for id in [
-                        ColormapId::RdBu,
-                        ColormapId::Inferno,
-                        ColormapId::RdYlGn,
-                        ColormapId::Viridis,
-                        ColormapId::BrBG,
-                    ] {
-                        ui.selectable_value(&mut state.choropleth_colormap, id, id.label());
-                    }
-                });
-            if state.choropleth_colormap != prev_cmap {
-                actions.push(ContextDrawerAction::ChoroplethChanged);
-            }
-        }
-        if state.choropleth_metric != prev_metric {
-            actions.push(ContextDrawerAction::ChoroplethChanged);
-        }
-    });
 }
 
 fn find_loaded_dem_layer(inputs: &ContextDrawerInputs<'_>) -> Option<(LayerId, String)> {
@@ -184,31 +127,7 @@ pub(super) fn show_forestry_section(
             &mut state.analytics,
             &mut analytics_actions,
         );
-        ui.separator();
-        show_analytics_progress_and_error(ui, inputs.running, inputs.progress, inputs.last_error);
-        match inputs.result {
-            Some(result @ AnalyticsResult::Pixel(_)) => {
-                show_analytics_result_vertical(
-                    ui,
-                    result,
-                    inputs.selected_polygon,
-                    inputs.hovered_polygon,
-                    &mut analytics_actions,
-                );
-            }
-            _ => {
-                show_analytics_empty_hint(
-                    ui,
-                    AnalyticsMode::PixelSeries,
-                    inputs.picked_point,
-                    !inputs.layers.is_empty(),
-                    !inputs.aois.is_empty(),
-                );
-            }
-        }
-        for act in analytics_actions {
-            actions.push(ContextDrawerAction::Analytics(act));
-        }
+        show_pixel_series_body(ui, inputs, &mut analytics_actions, actions);
         return;
     }
 
@@ -373,7 +292,40 @@ pub(super) fn show_forestry_section(
                 .iter()
                 .any(|r| r.status == EpochRowStatus::Ok && r.stats.mean.is_some())
         });
-        show_forestry_choropleth_strip(ui, &zonal.formula_or_band, has_slope, state, actions);
+        let choices = [
+            ChoroplethChoice {
+                metric: ChoroplethMetric::Off,
+                label: "Off",
+                enabled: true,
+                default_colormap: None,
+            },
+            ChoroplethChoice {
+                metric: ChoroplethMetric::Mean,
+                label: &zonal.formula_or_band,
+                enabled: true,
+                default_colormap: Some(ColormapId::RdBu),
+            },
+            ChoroplethChoice {
+                metric: ChoroplethMetric::SlopeDeg,
+                label: "Slope (°)",
+                enabled: has_slope,
+                default_colormap: Some(ColormapId::Inferno),
+            },
+        ];
+        show_choropleth_strip(
+            ui,
+            "forestry_choropleth_cmap",
+            &choices,
+            &[
+                ColormapId::RdBu,
+                ColormapId::Inferno,
+                ColormapId::RdYlGn,
+                ColormapId::Viridis,
+                ColormapId::BrBG,
+            ],
+            state,
+            actions,
+        );
     }
 
     ui.separator();

@@ -1,6 +1,6 @@
 //! Reusable `egui` widgets and interaction helpers shared across HUD and side
-//! panels (colormap ramps, loading shimmer, drag-commit tracking, and opacity
-//! sliders).
+//! panels (colormap ramps, color swatches, Web Mercator area warning, loading
+//! shimmer, drag-commit tracking, and opacity sliders).
 
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -9,6 +9,30 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::colormap::{ColormapId, sample_colormap_srgb};
+
+/// Canonical warning copy surfaced whenever a vector layer's planar area is
+/// computed in `EPSG:3857` (Web Mercator).
+pub(super) const WEB_MERCATOR_AREA_WARNING: &str =
+    "EPSG:3857 planar area is distorted; prefer WGS84 Geodesic.";
+
+/// Render the canonical `EPSG:3857` planar area distortion warning label.
+pub(super) fn show_web_mercator_area_warning(ui: &mut egui::Ui) {
+    ui.colored_label(
+        super::WARN_TEXT_COLOR,
+        egui::RichText::new(WEB_MERCATOR_AREA_WARNING).small(),
+    );
+}
+
+/// Paint a small rounded square color swatch inline in a horizontal row.
+pub(super) fn paint_color_swatch(
+    ui: &mut egui::Ui,
+    size: f32,
+    rounding: f32,
+    color: egui::Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter().rect_filled(rect, rounding, color);
+}
 
 /// Return `true` when a single-line `egui::TextEdit` was submitted by pressing
 /// `Enter`.

@@ -121,22 +121,6 @@ pub(crate) struct ExportGeoTiffInputs<'a> {
     pub(crate) last_outcome: Option<&'a Result<GeoTiffExportOutcome, String>>,
 }
 
-fn format_bytes_human(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 /// Render the floating Export Float32 GeoTIFF modal window.
 pub(crate) fn show_export_geotiff_modal(
     ctx: &egui::Context,
@@ -306,7 +290,7 @@ pub(crate) fn show_export_geotiff_modal(
                                     "{} × {} px (~{} Float32)",
                                     preview.output_width,
                                     preview.output_height,
-                                    format_bytes_human(preview.estimated_uncompressed_bytes)
+                                    crate::format::format_bytes_iec(preview.estimated_uncompressed_bytes)
                                 ));
                             } else if preview.deferred_dimensions {
                                 ui.weak("Determined on stream");

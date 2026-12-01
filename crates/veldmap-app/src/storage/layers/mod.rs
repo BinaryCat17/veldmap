@@ -150,7 +150,7 @@ impl SavedLayerEntry {
 
     pub(crate) fn display_name(&self) -> String {
         match self {
-            Self::LocalRaster(e) => crate::display_name_from_path(&e.path),
+            Self::LocalRaster(e) => crate::format::display_name_from_path(&e.path),
             Self::RemoteCog(e) => e.title.clone(),
             Self::BandMath(e) => e.title.clone(),
             Self::Timeline(e) => e.title.clone(),

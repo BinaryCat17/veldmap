@@ -11,7 +11,7 @@
 //! - `DenseTieGrid` curvilinear swath explicit rejection.
 //! - Cancellation leaves zero partial `.tif` or temp files on disk.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,129 +22,39 @@ use veldmap_core::geo::{
     GeoJsonGeometry, GeoPoint, Polygon, Projection, Ring, Tie, TieGrid,
 };
 use veldmap_core::io::testing::MemoryByteSource;
-use veldmap_core::sync::{CancelToken, Wakeup};
+use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, SourceFingerprint};
 use veldmap_net::test_support::{MockHttpResponse, MockHttpServer, serve_byte_range};
-use veldmap_net::{NetConfig, NetContext};
 use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
 use veldmap_raster::{
     ChunkCachePolicy, DecodeContext, Float32GeoTiffSpec, Float32GeoTiffWriter, GeoTiffCompression,
     GeoTiffRasterType, PixelRect, RasterSource, RegionChunkValues, SharedChunkCache, TiffSource,
-    TwoLaneDecodePool, TwoLaneDecodePoolConfig, frame_from_description, stream_spec_for_band,
+    frame_from_description, stream_spec_for_band,
 };
 
 use crate::band_math::BandMathMode;
-use crate::gpu_tiles::PendingUploads;
+use crate::layers::test_support::OverlayTestHarness;
 use crate::layers::{
     BandMathAssetOpenSpec, BandMathEdit, LayerId, LocalBandMathInput, LocalBandMathSpec,
-    OpenOverlayRequest, OverlayEdit, OverlayIoEvent, OverlayManager, OverlayManagerDeps,
-    SingleRasterEdit, TimelineCompareMode, TimelineEdit, TimelineEpochSourceSpec,
+    OverlayEdit, SingleRasterEdit, TimelineCompareMode, TimelineEdit, TimelineEpochSourceSpec,
     TimelineEpochSpec, TimelineOpenRequest,
 };
 use crate::vectors::VectorLayerId;
 
 use super::*;
 
-struct ExportHarness {
-    overlays: OverlayManager,
-    decode_pool: Option<TwoLaneDecodePool>,
-    net: Arc<NetContext>,
-    shutdown: CancelToken,
-    tmp_dir: PathBuf,
-}
-
-impl ExportHarness {
-    fn new(tag: &str) -> Self {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("veldmap_5b2c_export_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-
-        let budget = MemoryBudget::default();
-        let net =
-            Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("init NetContext"));
-        let shutdown = CancelToken::new();
-        let decode_pool = TwoLaneDecodePool::spawn(
-            TwoLaneDecodePoolConfig::from_budget(&budget),
-            shutdown.clone(),
+fn wait_timeline_ready(h: &mut OverlayTestHarness, id: LayerId) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = h.overlays.poll_io_events();
+        if h.overlays.snapshot_layer_for_geotiff_export(id).is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for timeline ready"
         );
-        let pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-        let done_tx = pending.sender().expect("upload sender");
-        let wakeup: Wakeup = Arc::new(|| {});
-        let overlays = OverlayManager::new(OverlayManagerDeps {
-            budget,
-            disk_cache: None,
-            net: Some(Arc::clone(&net)),
-            fast_pool: decode_pool.fast_handle(),
-            bulk_pool: decode_pool.bulk_handle(),
-            done_tx,
-            wakeup,
-            shutdown: shutdown.clone(),
-        });
-        Self {
-            overlays,
-            decode_pool: Some(decode_pool),
-            net,
-            shutdown,
-            tmp_dir,
-        }
-    }
-
-    fn open_local_sync(&mut self, path: &Path) -> LayerId {
-        self.overlays
-            .begin_open_file(OpenOverlayRequest {
-                path,
-                fly_to: false,
-                visible: true,
-                opacity: 1.0,
-                crs_override: None,
-                style: None,
-                local_lens: None,
-                restore_id: None,
-            })
-            .expect("queue local open");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let (events, _) = self.overlays.poll_io_events();
-            for ev in events {
-                if let OverlayIoEvent::Opened { id, .. } = ev {
-                    return id;
-                }
-                if let OverlayIoEvent::Failed { error, .. } = ev {
-                    panic!("open_local_sync failed: {error}");
-                }
-            }
-            assert!(Instant::now() < deadline, "timed out opening {path:?}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn wait_timeline_ready(&mut self, id: LayerId) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let _ = self.overlays.poll_io_events();
-            if self.overlays.snapshot_layer_for_geotiff_export(id).is_ok() {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for timeline ready"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-impl Drop for ExportHarness {
-    fn drop(&mut self) {
-        self.overlays.begin_shutdown();
-        self.shutdown.cancel();
-        self.net.signal_shutdown();
-        if let Some(pool) = self.decode_pool.take() {
-            pool.shutdown();
-        }
-        self.overlays.finish_shutdown();
-        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -223,10 +133,10 @@ fn write_f32_epsg4326(path: &Path, w: u32, h: u32, affine: [f64; 6], value: f32)
 
 #[test]
 fn single_raster_export_honors_nodata_override_and_aoi_hole_clipping() {
-    let mut h = ExportHarness::new("single_aoi");
+    let mut h = OverlayTestHarness::with_net("single_aoi");
     let w = 16u32;
     let h_px = 16u32;
-    let tif_path = h.tmp_dir.join("src_utm.tif");
+    let tif_path = h.path("src_utm.tif");
     // Anchored at (500_000, 5_250_000), 10 m/px, EPSG:32637.
     write_tiled_f32_geotiff(&tif_path, w, h_px, 16, 10.0, None, None, |x, y| {
         if x == 2 && y == 2 {
@@ -280,7 +190,7 @@ fn single_raster_export_honors_nodata_override_and_aoi_hole_clipping() {
         )],
     });
 
-    let out_path = h.tmp_dir.join("clipped.tif");
+    let out_path = h.path("clipped.tif");
     let cancel = CancelToken::new();
     let outcome = run_geotiff_export_job(
         &target,
@@ -318,14 +228,14 @@ fn single_raster_export_honors_nodata_override_and_aoi_hole_clipping() {
 
 #[test]
 fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
-    let mut h = ExportHarness::new("ndvi_diff");
+    let mut h = OverlayTestHarness::with_net("ndvi_diff");
     let w = 16u32;
     let h_px = 16u32;
 
     // Epoch B: UTM 37N, 16x16 at 10 m/px -> [500_000..500_160] x [5_250_000..5_249_840].
-    let nir_b_path = h.tmp_dir.join("nir_b.tif");
-    let red_b_path = h.tmp_dir.join("red_b.tif");
-    let scl_b_path = h.tmp_dir.join("scl_b.tif");
+    let nir_b_path = h.path("nir_b.tif");
+    let red_b_path = h.path("red_b.tif");
+    let scl_b_path = h.path("scl_b.tif");
     write_tiled_f32_geotiff(&nir_b_path, w, h_px, 16, 10.0, None, None, |_, _| 0.8).expect("nir_b");
     write_tiled_f32_geotiff(&red_b_path, w, h_px, 16, 10.0, None, None, |_, _| 0.2).expect("red_b");
     write_tiled_scl_u8_geotiff(&scl_b_path, w, h_px, 16, 10.0, |x, y| {
@@ -374,7 +284,7 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
         .overlays
         .snapshot_layer_for_geotiff_export(bm_id)
         .expect("bm snapshot");
-    let ndvi_out = h.tmp_dir.join("ndvi.tif");
+    let ndvi_out = h.path("ndvi.tif");
     let cancel = CancelToken::new();
     run_geotiff_export_job(
         &bm_target,
@@ -411,9 +321,9 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
     let dlat = (lat0 - (lat_nw.min(lat_se) - 0.002)) / 32.0;
     let geo_affine = [dlon, 0.0, lon0, 0.0, -dlat, lat0];
 
-    let nir_a_path = h.tmp_dir.join("nir_a_4326.tif");
-    let red_a_path = h.tmp_dir.join("red_a_4326.tif");
-    let scl_a_path = h.tmp_dir.join("scl_a.tif");
+    let nir_a_path = h.path("nir_a_4326.tif");
+    let red_a_path = h.path("red_a_4326.tif");
+    let scl_a_path = h.path("scl_a.tif");
     write_f32_epsg4326(&nir_a_path, 32, 32, geo_affine, 0.6);
     write_f32_epsg4326(&red_a_path, 32, 32, geo_affine, 0.4);
     write_tiled_scl_u8_geotiff(&scl_a_path, w, h_px, 16, 10.0, |x, y| {
@@ -503,13 +413,13 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
         tl_id,
         OverlayEdit::Timeline(TimelineEdit::BandMath(BandMathEdit::SetQaMaskEnabled(true))),
     );
-    h.wait_timeline_ready(tl_id);
+    wait_timeline_ready(&mut h, tl_id);
 
     let diff_target = h
         .overlays
         .snapshot_layer_for_geotiff_export(tl_id)
         .expect("diff snapshot");
-    let diff_out = h.tmp_dir.join("diff_b_minus_a.tif");
+    let diff_out = h.path("diff_b_minus_a.tif");
     run_geotiff_export_job(
         &diff_target,
         &diff_out,
@@ -538,7 +448,7 @@ fn band_math_ndvi_with_scl_mask_and_cross_crs_timeline_diff_export() {
 
 #[test]
 fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
-    let mut h = ExportHarness::new("msk61_cancel");
+    let mut h = OverlayTestHarness::with_net("msk61_cancel");
     let w = 12u32;
     let h_px = 12u32;
     let crs_spec = CrsSpec::from_epsg(6_336_101).expect("MSK-61 Zone 1");
@@ -551,7 +461,7 @@ fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
         panic!("expected Affine");
     };
 
-    let src_path = h.tmp_dir.join("msk61_in.tif");
+    let src_path = h.path("msk61_in.tif");
     {
         let f = std::fs::File::create(&src_path).expect("create input");
         let mut writer = Float32GeoTiffWriter::new(
@@ -583,7 +493,7 @@ fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
         .snapshot_layer_for_geotiff_export(id)
         .expect("snapshot");
 
-    let out_path = h.tmp_dir.join("msk61_out.tif");
+    let out_path = h.path("msk61_out.tif");
     let cancel = CancelToken::new();
     let outcome = run_geotiff_export_job(
         &target,
@@ -603,7 +513,7 @@ fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
 
     // Mid-export cancellation on a multi-strip (>64-row) raster must abort
     // inside `write_file_atomic_durable` and leave zero partial/temp files.
-    let multi_path = h.tmp_dir.join("multi_strip_src.tif");
+    let multi_path = h.path("multi_strip_src.tif");
     write_tiled_f32_geotiff(&multi_path, 32, 140, 32, 10.0, None, None, |x, y| {
         (x + y) as f32 * 0.5
     })
@@ -616,7 +526,7 @@ fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
 
     // Verify full multi-strip (>64-row, 3 strips) export round-trips pixel-exact
     // through `SlidingBandCache`.
-    let multi_out = h.tmp_dir.join("multi_strip_out.tif");
+    let multi_out = h.path("multi_strip_out.tif");
     let multi_outcome = run_geotiff_export_job(
         &multi_target,
         &multi_out,
@@ -644,7 +554,7 @@ fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
 
     // Now cancel mid-export on strip 1 (after strip 0 has already been written
     // to the sibling temp file) and verify zero temp files or `.tif` remain.
-    let cancel_dir = h.tmp_dir.join("cancel_check");
+    let cancel_dir = h.path("cancel_check");
     std::fs::create_dir_all(&cancel_dir).expect("mkdir");
     let cancelled_out = cancel_dir.join("cancelled.tif");
     let cancel_mid = CancelToken::new();
@@ -675,8 +585,8 @@ fn msk61_export_writes_companion_prj_and_cancellation_cleans_temp_files() {
 
 #[test]
 fn antipodal_viewport_returns_none_and_preview_reports_zero_size() {
-    let mut h = ExportHarness::new("antipodal_vp");
-    let tif_path = h.tmp_dir.join("utm37.tif");
+    let mut h = OverlayTestHarness::with_net("antipodal_vp");
+    let tif_path = h.path("utm37.tif");
     write_tiled_f32_geotiff(&tif_path, 16, 16, 16, 10.0, None, None, |x, y| {
         (x + y) as f32
     })
@@ -714,7 +624,7 @@ fn antipodal_viewport_returns_none_and_preview_reports_zero_size() {
 
     // Geographic raster at lon [170, 180] with opposite-hemisphere viewport [-15, +5]
     // must also return None rather than Full Extent.
-    let geo_path = h.tmp_dir.join("east_pacific.tif");
+    let geo_path = h.path("east_pacific.tif");
     write_f32_epsg4326(&geo_path, 10, 10, [1.0, 0.0, 170.0, 0.0, -1.0, 20.0], 1.0);
     let geo_id = h.open_local_sync(&geo_path);
     let geo_target = h
@@ -760,7 +670,7 @@ fn dense_tie_grid_is_explicitly_rejected_with_guidance() {
 fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     use crate::layers::{DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord};
 
-    let mut h = ExportHarness::new("dem_mosaic_export");
+    let mut h = OverlayTestHarness::with_net("dem_mosaic_export");
     let coord = GeocellCoord::new(47, 10).expect("N47E010");
     let tif_bytes = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
         coord.lat_deg,
@@ -863,7 +773,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     );
     assert!(single_prev.deferred_dimensions);
 
-    let out_tif = h.tmp_dir.join("single_geocell_dem.tif");
+    let out_tif = h.path("single_geocell_dem.tif");
     let outcome = run_geotiff_export_job(
         &target,
         &out_tif,
@@ -914,7 +824,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     assert!(!degen_lon.can_export());
     let ocean_err = run_geotiff_export_job(
         &target,
-        &h.tmp_dir.join("ocean_404.tif"),
+        &h.path("ocean_404.tif"),
         GeoTiffExportBounds::CurrentViewport,
         GeoTiffCompressionChoice::DeflatePredictor3,
         None,
@@ -934,9 +844,9 @@ fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_o
     use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance};
     use veldmap_core::clock::{SceneClock, UtcDate};
 
-    let mut h = ExportHarness::new("catalog_mosaic_export");
-    let s1_nir = h.tmp_dir.join("exp_s1_nir.tif");
-    let s1_red = h.tmp_dir.join("exp_s1_red.tif");
+    let mut h = OverlayTestHarness::with_net("catalog_mosaic_export");
+    let s1_nir = h.path("exp_s1_nir.tif");
+    let s1_red = h.path("exp_s1_red.tif");
     write_tiled_f32_geotiff(&s1_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("nir");
     write_tiled_f32_geotiff(&s1_red, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("red");
 
@@ -1024,7 +934,7 @@ fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_o
         "export description must preserve winning scene provenance: {}",
         prev.description
     );
-    let out_tif = h.tmp_dir.join("s2_single_scene_ndvi.tif");
+    let out_tif = h.path("s2_single_scene_ndvi.tif");
     let outcome = run_geotiff_export_job(
         &target_single,
         &out_tif,

@@ -385,19 +385,6 @@ fn reconcile_settings_offline_mode(
 }
 
 impl VeldmapApp {
-    pub fn new_with_startup_files(
-        cc: &eframe::CreationContext<'_>,
-        startup_files: Vec<PathBuf>,
-    ) -> Result<Self, AppError> {
-        Self::new_with_startup_options(
-            cc,
-            StartupOptions {
-                startup_files,
-                offline_locked: false,
-            },
-        )
-    }
-
     pub fn new_with_startup_options(
         cc: &eframe::CreationContext<'_>,
         startup: StartupOptions,
@@ -703,7 +690,7 @@ impl eframe::App for VeldmapApp {
             match done.result {
                 Ok(()) => self.set_status_notice(format!(
                     "Saved PNG {}",
-                    crate::display_name_from_path(&done.path)
+                    crate::format::display_name_from_path(&done.path)
                 )),
                 Err(err) => self.set_status_notice(format!("PNG export failed: {err}")),
             }

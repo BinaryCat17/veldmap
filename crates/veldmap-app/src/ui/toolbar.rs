@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::basemap::BasemapStatusSnapshot;
-use crate::display_name_from_path;
 use crate::format;
+use crate::format::display_name_from_path;
 use crate::storage::session::{CameraBookmark, MAX_BOOKMARKS};
 use crate::storage::settings::BasemapSelection;
 

@@ -621,7 +621,10 @@ impl VeldmapApp {
         match res {
             Ok(path) => {
                 self.persist_session_snapshot(false, std::slice::from_ref(&path));
-                self.set_status_notice(format!("Saved {}", crate::display_name_from_path(&path)));
+                self.set_status_notice(format!(
+                    "Saved {}",
+                    crate::format::display_name_from_path(&path)
+                ));
                 self.maybe_resume_guarded_action_after_save(ctx);
             }
             Err(err) => {

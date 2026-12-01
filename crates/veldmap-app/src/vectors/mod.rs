@@ -22,9 +22,10 @@ use veldmap_core::geo::{
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 
+use crate::clamp_opacity;
+use crate::format::display_name_from_path;
 use crate::render::{DrawVectorId, DrawVectorLayer};
 use crate::worker::SingleThreadWorker;
-use crate::{clamp_opacity, display_name_from_path};
 
 pub(crate) use edit::{
     EDIT_HANDLE_HIT_RADIUS_PT, EditHandleKind, EditSavePolicy, ProjectedEditHandle,

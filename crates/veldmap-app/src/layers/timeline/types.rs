@@ -190,11 +190,11 @@ impl TimelineOpenRequest {
     }
 
     pub(crate) fn from_scanned_folder(dir: &Path, files: Vec<ScannedTimelineFile>) -> Self {
-        let title = format!("Timeline — {}", crate::display_name_from_path(dir));
+        let title = format!("Timeline — {}", crate::format::display_name_from_path(dir));
         let epochs = files
             .into_iter()
             .map(|f| TimelineEpochSpec {
-                label: crate::display_name_from_path(&f.path),
+                label: crate::format::display_name_from_path(&f.path),
                 date_label: f.date_label,
                 sort_key: f.sort_key,
                 cloud_cover: None,

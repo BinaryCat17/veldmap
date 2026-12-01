@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::display_name_from_path;
+use crate::format::display_name_from_path;
 use crate::layers::LayerId;
 use crate::stac::AuthTrust;
 use crate::storage::session::{SavedLayerEntry, SavedSwipeMode, SavedSwipeState, SavedVectorEntry};

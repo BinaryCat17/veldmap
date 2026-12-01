@@ -11,31 +11,27 @@
 //! - `AnalyticsController` background worker lifecycle, linked highlight, and
 //!   deterministic shutdown join.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::{
     FeatureTable, Frame, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint,
     Polygon, Projection, Ring,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
+use veldmap_net::StacAuth;
 use veldmap_net::test_support::{
     MockHttpResponse, MockHttpServer, ParsedByteRange, parse_byte_range, serve_byte_range,
 };
-use veldmap_net::{NetConfig, NetContext, StacAuth};
 use veldmap_raster::test_support::{write_tiled_f32_geotiff, write_tiled_scl_u8_geotiff};
-use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 
 use crate::band_math::BandMathMode;
-use crate::gpu_tiles::PendingUploads;
+use crate::layers::test_support::OverlayTestHarness;
 use crate::layers::{
-    DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord, LayerId, LocalBandMathInput,
-    LocalBandMathSpec, OpenOverlayRequest, OverlayManager, OverlayManagerDeps, RemoteCogSourceSpec,
-    StacCogAuthMode, StacItemRefreshPolicy, TimelineEpochSourceSpec, TimelineEpochSpec,
-    TimelineOpenRequest,
+    DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord, LocalBandMathInput, LocalBandMathSpec,
+    RemoteCogSourceSpec, StacCogAuthMode, StacItemRefreshPolicy, TimelineEpochSourceSpec,
+    TimelineEpochSpec, TimelineOpenRequest,
 };
 use veldmap_core::expr::{BandExpr, DiffSign};
 use veldmap_core::tile::BandKey;
@@ -47,102 +43,6 @@ use super::{
 
 fn aoi_table(features: Vec<GeoJsonFeature>) -> FeatureTable {
     FeatureTable::from_geojson(&GeoJsonFeatureCollection { features })
-}
-
-struct TestHarness {
-    overlays: OverlayManager,
-    decode_pool: Option<TwoLaneDecodePool>,
-    net: Arc<NetContext>,
-    shutdown: CancelToken,
-    tmp_dir: PathBuf,
-}
-
-impl TestHarness {
-    fn new(tag: &str, remote_prefetch_bytes: usize) -> Self {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("veldmap_5b2b_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).expect("create test temp dir");
-
-        let budget = MemoryBudget {
-            remote_prefetch_bytes,
-            ..MemoryBudget::default()
-        };
-        let net =
-            Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("init NetContext"));
-        let shutdown = CancelToken::new();
-        let decode_pool = TwoLaneDecodePool::spawn(
-            TwoLaneDecodePoolConfig::from_budget(&budget),
-            shutdown.clone(),
-        );
-        let pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-        let done_tx = pending.sender().expect("upload sender");
-        let wakeup: Wakeup = Arc::new(|| {});
-        let overlays = OverlayManager::new(OverlayManagerDeps {
-            budget,
-            disk_cache: None,
-            net: Some(Arc::clone(&net)),
-            fast_pool: decode_pool.fast_handle(),
-            bulk_pool: decode_pool.bulk_handle(),
-            done_tx,
-            wakeup,
-            shutdown: shutdown.clone(),
-        });
-        Self {
-            overlays,
-            decode_pool: Some(decode_pool),
-            net,
-            shutdown,
-            tmp_dir,
-        }
-    }
-
-    fn open_local_sync(&mut self, path: &std::path::Path) -> LayerId {
-        self.overlays
-            .begin_open_file(OpenOverlayRequest {
-                path,
-                fly_to: false,
-                visible: true,
-                opacity: 1.0,
-                crs_override: None,
-                style: None,
-                local_lens: None,
-                restore_id: None,
-            })
-            .expect("queue local open");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let (events, _) = self.overlays.poll_io_events();
-            for ev in events {
-                if let crate::layers::OverlayIoEvent::Opened { id, .. } = ev {
-                    return id;
-                }
-                if let crate::layers::OverlayIoEvent::Failed { error, .. } = ev {
-                    panic!("local open failed: {error}");
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out opening {}",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        self.overlays.begin_shutdown();
-        self.shutdown.cancel();
-        self.net.signal_shutdown();
-        if let Some(pool) = self.decode_pool.take() {
-            pool.shutdown();
-        }
-        self.overlays.finish_shutdown();
-        self.net.shutdown();
-        let _ = std::fs::remove_dir_all(&self.tmp_dir);
-    }
 }
 
 fn utm37_frame(width: u32, height: u32, scale_m: f64) -> Frame {
@@ -168,10 +68,10 @@ fn rect_ring_on_frame(frame: &Frame, w: u32, h: u32, x0: f64, y0: f64, x1: f64, 
 
 #[test]
 fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
-    let mut h = TestHarness::new("mixed_gsd_zonal", 2 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("mixed_gsd_zonal", 2 * 1024 * 1024);
 
     // 10 m NIR (32x32) = 0.8 everywhere except pixel (1,1) = nodata (-9999).
-    let nir_path = h.tmp_dir.join("nir_10m.tif");
+    let nir_path = h.path("nir_10m.tif");
     write_tiled_f32_geotiff(&nir_path, 32, 32, 16, 10.0, Some(-9999.0), None, |x, y| {
         if x == 1 && y == 1 { -9999.0 } else { 0.8 }
     })
@@ -179,7 +79,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
 
     // 20 m Red (16x16, covering exact same 320x320 m extent) = 0.2 everywhere.
     // NDVI = (0.8 - 0.2) / (0.8 + 0.2) = 0.6.
-    let red_path = h.tmp_dir.join("red_20m.tif");
+    let red_path = h.path("red_20m.tif");
     write_tiled_f32_geotiff(&red_path, 16, 16, 16, 20.0, None, None, |_, _| 0.2)
         .expect("write Red");
 
@@ -187,7 +87,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
     // - column sx == 0 (10 m px in 0..2) -> class 0 (ESA No Data, masked by bit 0)
     // - column sx == 1 (10 m px in 2..4) -> class 9 (Cloud High Prob, masked by bit 9)
     // - all other columns -> class 4 (Vegetation, unmasked)
-    let scl_path = h.tmp_dir.join("scl_20m.tif");
+    let scl_path = h.path("scl_20m.tif");
     write_tiled_scl_u8_geotiff(&scl_path, 16, 16, 16, 20.0, |sx, _| match sx {
         0 => 0,
         1 => 9,
@@ -286,7 +186,7 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
     assert_eq!(r2.stats.mean, None);
 
     // Latitude-varying raster verifies CosLat actually differs from Unweighted.
-    let grad_path = h.tmp_dir.join("lat_gradient.tif");
+    let grad_path = h.path("lat_gradient.tif");
     write_tiled_f32_geotiff(&grad_path, 16, 16, 16, 10_000.0, None, None, |_x, y| {
         (y as f32) * 10.0
     })
@@ -342,11 +242,11 @@ fn mixed_gsd_band_math_with_scl_mask_and_holes_zonal_stats_and_csv() {
 
 #[test]
 fn timeline_streams_unopened_epochs_handles_partial_failure_and_cancellation() {
-    let mut h = TestHarness::new("timeline_partial", 2 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("timeline_partial", 2 * 1024 * 1024);
 
-    let ep0_path = h.tmp_dir.join("2025-05-01.tif");
-    let ep1_missing = h.tmp_dir.join("2025-06-01_missing.tif");
-    let ep2_path = h.tmp_dir.join("2025-07-01.tif");
+    let ep0_path = h.path("2025-05-01.tif");
+    let ep1_missing = h.path("2025-06-01_missing.tif");
+    let ep2_path = h.path("2025-07-01.tif");
 
     write_tiled_f32_geotiff(
         &ep0_path,
@@ -575,12 +475,12 @@ fn spawn_mock_range_and_stac_server(
 #[test]
 fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
     // Tight 128 KiB PrefetchBudget -> batch cap = 64 KiB (1 block per batch!).
-    let mut h = TestHarness::new("remote_batched_cog", 128 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("remote_batched_cog", 128 * 1024);
 
     // Build a 384x256 tiled F32 COG with 128x128 tiles (6 tiles = 384 KiB >
     // 256 KiB head probe + > 128 KiB PrefetchBudget!) so tiles past 256 KiB
     // require mid-scan range GETs that trigger `midscan_expired` 401 refresh!
-    let cog_path = h.tmp_dir.join("multi_tile.tif");
+    let cog_path = h.path("multi_tile.tif");
     write_tiled_f32_geotiff(&cog_path, 384, 256, 128, 10.0, None, None, |x, _| {
         if x < 128 {
             1.0
@@ -689,8 +589,9 @@ fn remote_cog_batched_prefetch_within_tight_budget_and_401_stac_refresh() {
 
 #[test]
 fn analytics_controller_clears_highlight_and_invalidates_removed_layers() {
-    let mut h = TestHarness::new("controller_invalidation", 2 * 1024 * 1024);
-    let tif_path = h.tmp_dir.join("simple.tif");
+    let mut h =
+        OverlayTestHarness::with_remote_prefetch("controller_invalidation", 2 * 1024 * 1024);
+    let tif_path = h.path("simple.tif");
     write_tiled_f32_geotiff(&tif_path, 16, 16, 16, 10.0, None, None, |_, _| 42.0)
         .expect("write simple tif");
     let layer_id = h.open_local_sync(&tif_path);
@@ -802,12 +703,12 @@ fn spawn_mock_cop_dem_server(cells: Vec<(String, Vec<u8>)>) -> MockHttpServer {
 #[test]
 fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_geocell_without_double_count()
  {
-    let mut h = TestHarness::new("slope_and_dem_mosaic", 2 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("slope_and_dem_mosaic", 2 * 1024 * 1024);
 
     // Part A: Synthetic planar UTM 37N DEM (10 m spacing) with vertical units
     // declared in feet ("ft"): dz/dx = (10.0 / 0.3048) ft per 10 m pixel
     // => true physical slope is exact 45.0° (unnormalized would be ~73.0°).
-    let ft_dem_path = h.tmp_dir.join("planar_feet_dem.tif");
+    let ft_dem_path = h.path("planar_feet_dem.tif");
     write_tiled_f32_geotiff(
         &ft_dem_path,
         16,
@@ -995,13 +896,13 @@ fn zonal_slope_normalizes_non_metre_vertical_units_and_dem_mosaic_scans_multi_ge
 
 #[test]
 fn multi_tile_zonal_slope_cross_chunk_halo_and_coslat_latitude_band_area_weighting() {
-    let mut h = TestHarness::new("slope_halo_and_latband", 4 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("slope_halo_and_latband", 4 * 1024 * 1024);
     let cancel = CancelToken::new();
 
     // Part A: 32×32 DEM with 16×16 tiles (4 tiles -> every tile's 1-px halo
     // crosses tile boundaries), planar 10 m/px rise in both X and Y (slope =
     // atan(sqrt(2)) ~= 54.7356°).
-    let multi_tile_path = h.tmp_dir.join("multi_tile_dem.tif");
+    let multi_tile_path = h.path("multi_tile_dem.tif");
     write_tiled_f32_geotiff(
         &multi_tile_path,
         32,
@@ -1125,18 +1026,19 @@ fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_s
     use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest, SceneProvenance};
     use veldmap_core::clock::{SceneClock, UtcDate};
 
-    let mut h = TestHarness::new("catalog_mosaic_analytics", 2 * 1024 * 1024);
+    let mut h =
+        OverlayTestHarness::with_remote_prefetch("catalog_mosaic_analytics", 2 * 1024 * 1024);
 
     // Scene 1 (underneath): clear, NDVI = +0.5 everywhere.
-    let s1_nir = h.tmp_dir.join("cm_s1_nir.tif");
-    let s1_red = h.tmp_dir.join("cm_s1_red.tif");
+    let s1_nir = h.path("cm_s1_nir.tif");
+    let s1_red = h.path("cm_s1_red.tif");
     write_tiled_f32_geotiff(&s1_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("s1_nir");
     write_tiled_f32_geotiff(&s1_red, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("s1_red");
 
     // Scene 2 (on top): left half (x < 8) SCL=9 cloud, right half (x >= 8) SCL=4 clear, NDVI = -0.5.
-    let s2_nir = h.tmp_dir.join("cm_s2_nir.tif");
-    let s2_red = h.tmp_dir.join("cm_s2_red.tif");
-    let s2_scl = h.tmp_dir.join("cm_s2_scl.tif");
+    let s2_nir = h.path("cm_s2_nir.tif");
+    let s2_red = h.path("cm_s2_red.tif");
+    let s2_scl = h.path("cm_s2_scl.tif");
     write_tiled_f32_geotiff(&s2_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.25).expect("s2_nir");
     write_tiled_f32_geotiff(&s2_red, 16, 16, 16, 10.0, None, None, |_, _| 0.75).expect("s2_red");
     write_tiled_scl_u8_geotiff(&s2_scl, 16, 16, 16, 10.0, |x, _| if x < 8 { 9 } else { 4 })
@@ -1254,13 +1156,13 @@ fn catalog_mosaic_eval_target_pixel_and_zonal_preserve_cloud_hole_fallback_and_s
 fn finest_gsd_canonical_grid_and_chm_vertical_unit_normalization_in_eval_and_zonal() {
     use crate::layers::LayerSummaryKind;
 
-    let mut h = TestHarness::new("chm_finest_gsd_units", 2 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("chm_finest_gsd_units", 2 * 1024 * 1024);
 
     // 1. Coarser 20 m b0 (16x16, 320x320 m) paired with finer 10 m b1 (32x32, 320x320 m):
     //    Canonical output grid MUST select the finest-GSD band (10 m, 32x32), NOT band 0!
     //    Also test vertical-unit normalization: b0 = DSM in International Feet (100.0 ft = 30.48 m),
     //    b1 = DEM in metres (20.0 m) -> CHM = b0 - b1 = 10.48 m!
-    let dsm_ft_path = h.tmp_dir.join("dsm_20m_ft.tif");
+    let dsm_ft_path = h.path("dsm_20m_ft.tif");
     write_tiled_f32_geotiff(
         &dsm_ft_path,
         16,
@@ -1272,7 +1174,7 @@ fn finest_gsd_canonical_grid_and_chm_vertical_unit_normalization_in_eval_and_zon
         |_, _| 100.0,
     )
     .expect("write DSM ft");
-    let dem_m_path = h.tmp_dir.join("dem_10m_m.tif");
+    let dem_m_path = h.path("dem_10m_m.tif");
     write_tiled_f32_geotiff(
         &dem_m_path,
         32,
@@ -1438,8 +1340,8 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
     let table = b.finish();
     assert_eq!(table.len(), 5);
 
-    let mut h = TestHarness::new("agronomy_mixed_rows", 1024 * 1024);
-    let tif = h.tmp_dir.join("ndvi_single.tif");
+    let mut h = OverlayTestHarness::with_remote_prefetch("agronomy_mixed_rows", 1024 * 1024);
+    let tif = h.path("ndvi_single.tif");
     write_tiled_f32_geotiff(&tif, 16, 16, 16, 10.0, None, None, |x, _| {
         if x < 8 { 0.20 } else { 0.85 }
     })
@@ -1743,13 +1645,13 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
 
     // 2. End-to-end live mock CatalogProvider + MockHttpServer with 3 seasonal dates
     //    even when interactive `scenes_b` is initially empty!
-    let mut h = TestHarness::new("catalog_series_live", 2 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("catalog_series_live", 2 * 1024 * 1024);
     let frame = utm37_frame(128, 128, 10.0);
     let (lat_c, lon_c) = frame.geodetic(0.5, 0.5);
     let expected_mgrs = veldmap_core::geo::wgs84_to_mgrs_tile(lat_c, lon_c).expect("mgrs tile");
 
     let mk_tif_bytes = |name: &str, val: f32| -> Vec<u8> {
-        let p = h.tmp_dir.join(name);
+        let p = h.path(name);
         write_tiled_f32_geotiff(&p, 128, 128, 128, 10.0, None, None, |_, _| val)
             .expect("write mock tif");
         std::fs::read(&p).expect("read tif")
@@ -2015,24 +1917,9 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
 
     // 3. Offline / no-Tokio fallback test: with net = None and empty scenes_b,
     //    returns an actionable offline error rather than panicking.
-    let budget = MemoryBudget::default();
-    let off_shutdown = CancelToken::new();
-    let off_pool = TwoLaneDecodePool::spawn(
-        TwoLaneDecodePoolConfig::from_budget(&budget),
-        off_shutdown.clone(),
-    );
-    let off_pending = PendingUploads::with_max_queued_bytes(budget.queued_upload_bytes);
-    let mut off_overlays = OverlayManager::new(OverlayManagerDeps {
-        budget,
-        disk_cache: None,
-        net: None,
-        fast_pool: off_pool.fast_handle(),
-        bulk_pool: off_pool.bulk_handle(),
-        done_tx: off_pending.sender().expect("sender"),
-        wakeup: Arc::new(|| {}),
-        shutdown: off_shutdown.clone(),
-    });
-    let (off_cm_id, _) = off_overlays
+    let mut off_h = OverlayTestHarness::offline("catalog_series_offline");
+    let (off_cm_id, _) = off_h
+        .overlays
         .open_catalog_mosaic(
             CatalogMosaicOpenRequest {
                 title: "Offline S2".into(),
@@ -2043,7 +1930,8 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
             clock,
         )
         .expect("open offline mosaic");
-    let off_target = off_overlays
+    let off_target = off_h
+        .overlays
         .snapshot_analytics_target(off_cm_id)
         .expect("offline snapshot");
     let off_err = run_zonal_series_job(
@@ -2060,10 +1948,6 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
         off_err.contains("offline"),
         "expected actionable offline fallback message, got: {off_err}"
     );
-    off_shutdown.cancel();
-    off_overlays.begin_shutdown();
-    off_pool.shutdown();
-    off_overlays.finish_shutdown();
 }
 
 #[test]
@@ -2074,15 +1958,15 @@ fn catalog_mosaic_pixelwise_covalid_dnbr_zonal_diff_honors_valid_intersection_an
     };
     use veldmap_core::clock::{SceneClock, SceneEpochComparison, UtcDate};
 
-    let mut h = TestHarness::new("catalog_covalid_dnbr", 2 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("catalog_covalid_dnbr", 2 * 1024 * 1024);
 
     // Pre-fire Epoch A (2024-07-01):
     //   x in 0..4:   SCL=9 (cloud in Pre)
     //   x in 4..12:  NIR=0.80, SWIR=0.20 => NBR_pre = +0.60, clear (SCL=4)
     //   x in 12..16: NaN nodata in Pre
-    let pre_nir = h.tmp_dir.join("dnbr_pre_nir.tif");
-    let pre_swir = h.tmp_dir.join("dnbr_pre_swir.tif");
-    let pre_scl = h.tmp_dir.join("dnbr_pre_scl.tif");
+    let pre_nir = h.path("dnbr_pre_nir.tif");
+    let pre_swir = h.path("dnbr_pre_swir.tif");
+    let pre_scl = h.path("dnbr_pre_scl.tif");
     write_tiled_f32_geotiff(&pre_nir, 16, 16, 16, 10.0, None, None, |x, _| {
         if x >= 12 { f32::NAN } else { 0.80 }
     })
@@ -2099,9 +1983,9 @@ fn catalog_mosaic_pixelwise_covalid_dnbr_zonal_diff_honors_valid_intersection_an
     //   x in 8..12:  SCL=9 (cloud in Post)
     //   x in 12..16: NIR=0.40, SWIR=0.60 => NBR_post = -0.20, clear (SCL=4)
     // Co-valid valid(A) ∩ valid(B) is strictly x in 4..8 where dNBR = Pre - Post = 0.60 - (-0.20) = +0.80!
-    let post_nir = h.tmp_dir.join("dnbr_post_nir.tif");
-    let post_swir = h.tmp_dir.join("dnbr_post_swir.tif");
-    let post_scl = h.tmp_dir.join("dnbr_post_scl.tif");
+    let post_nir = h.path("dnbr_post_nir.tif");
+    let post_swir = h.path("dnbr_post_swir.tif");
+    let post_scl = h.path("dnbr_post_scl.tif");
     write_tiled_f32_geotiff(&post_nir, 16, 16, 16, 10.0, None, None, |_, _| 0.40)
         .expect("post_nir");
     write_tiled_f32_geotiff(&post_swir, 16, 16, 16, 10.0, None, None, |_, _| 0.60)
@@ -2273,7 +2157,7 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
         build_forestry_stand_table, run_zonal_join_job, sort_forestry_stand_table,
     };
 
-    let mut h = TestHarness::new("forestry_2layer_join", 2 * 1024 * 1024);
+    let mut h = OverlayTestHarness::with_remote_prefetch("forestry_2layer_join", 2 * 1024 * 1024);
     // Use 2000 m/px UTM 37N optical rasters (32 km × 32 km) so both stands span
     // multiple pixel centers of the 17×17 (~6.9 km) synthetic EPSG:4326 DEM geocell.
     let pixel_m = 2_000.0;
@@ -2320,10 +2204,10 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     // 2. Optical CatalogTemporalMosaic dNBR (UTM 37N, Unweighted):
     //    Left half (S-01): Pre NBR=+0.60, Post NBR=-0.20 => dNBR=+0.80 (High severity).
     //    Right half (S-02): Pre NBR=+0.50, Post NBR=+0.48 => dNBR=+0.02 (Unburned).
-    let pre_nir = h.tmp_dir.join("for_pre_nir.tif");
-    let pre_swir = h.tmp_dir.join("for_pre_swir.tif");
-    let post_nir = h.tmp_dir.join("for_post_nir.tif");
-    let post_swir = h.tmp_dir.join("for_post_swir.tif");
+    let pre_nir = h.path("for_pre_nir.tif");
+    let pre_swir = h.path("for_pre_swir.tif");
+    let post_nir = h.path("for_post_nir.tif");
+    let post_swir = h.path("for_post_swir.tif");
     write_tiled_f32_geotiff(&pre_nir, 16, 16, 16, pixel_m, None, None, |x, _| {
         if x < 8 { 0.80 } else { 0.75 }
     })

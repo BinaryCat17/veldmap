@@ -256,9 +256,7 @@ pub(super) fn show_vector_card(
                     layer.color_rgb[1],
                     layer.color_rgb[2],
                 );
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 2.0, swatch);
+                crate::ui::widgets::paint_color_swatch(ui, 10.0, 2.0, swatch);
                 let hover_tip = if layer.format == VectorFormatKind::DrawnAoi {
                     "Drawn AOI (session only; export to GeoJSON to keep across restarts)".to_owned()
                 } else {
@@ -295,7 +293,7 @@ pub(super) fn show_vector_card(
 
             if layer.truncated.any() {
                 ui.colored_label(
-                    egui::Color32::from_rgb(240, 185, 70),
+                    crate::ui::WARN_TEXT_COLOR,
                     egui::RichText::new("Large dataset truncated at GPU mesh cap").small(),
                 );
             }

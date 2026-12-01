@@ -15,13 +15,13 @@ use crate::analytics::{
 use super::super::analytics::charts::fmt_opt_4;
 use super::super::analytics::{
     AnalyticsUiAction, paint_interactive_zonal_chart, show_analytics_controls,
-    show_analytics_empty_hint, show_analytics_progress_and_error, show_analytics_result_vertical,
-    status_color,
+    show_analytics_empty_hint, show_analytics_progress_and_error, status_color,
 };
 use super::super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 use super::{
-    ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, show_choropleth_strip,
-    show_missing_starter_actions, show_polygon_name_cell, sort_header_button,
+    ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, show_default_choropleth_strip,
+    show_missing_starter_actions, show_pixel_series_body, show_polygon_name_cell,
+    sort_header_button,
 };
 
 pub(super) fn show_agronomy_section(
@@ -44,38 +44,14 @@ pub(super) fn show_agronomy_section(
     );
 
     if state.analytics.mode == AnalyticsMode::PixelSeries {
-        ui.separator();
-        show_analytics_progress_and_error(ui, inputs.running, inputs.progress, inputs.last_error);
-        match inputs.result {
-            Some(result @ AnalyticsResult::Pixel(_)) => {
-                show_analytics_result_vertical(
-                    ui,
-                    result,
-                    inputs.selected_polygon,
-                    inputs.hovered_polygon,
-                    &mut analytics_actions,
-                );
-            }
-            _ => {
-                show_analytics_empty_hint(
-                    ui,
-                    AnalyticsMode::PixelSeries,
-                    inputs.picked_point,
-                    !inputs.layers.is_empty(),
-                    !inputs.aois.is_empty(),
-                );
-            }
-        }
-        for act in analytics_actions {
-            actions.push(ContextDrawerAction::Analytics(act));
-        }
+        show_pixel_series_body(ui, inputs, &mut analytics_actions, actions);
         return;
     }
 
     // Agronomy Zonal Leaderboard controls: Choropleth binding + Alert threshold + Ref epoch.
     if let Some(AnalyticsResult::Zonal(zonal)) = inputs.result {
         let has_multi_epoch = zonal.epochs.len() >= 2;
-        show_choropleth_strip(ui, has_multi_epoch, state, actions);
+        show_default_choropleth_strip(ui, has_multi_epoch, state, actions);
 
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Alert Δ ≤").small());

@@ -335,13 +335,7 @@ pub(crate) fn show_vector_editor_window(
                     );
                     if m.planar_warning == Some(PlanarAreaWarning::WebMercatorDistortion) {
                         ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(line).monospace());
-                        ui.colored_label(
-                            WARN_TEXT_COLOR,
-                            egui::RichText::new(
-                                "EPSG:3857 planar area is distorted; prefer WGS84 Geodesic.",
-                            )
-                            .small(),
-                        );
+                        super::widgets::show_web_mercator_area_warning(ui);
                     } else {
                         ui.monospace(line);
                     }
