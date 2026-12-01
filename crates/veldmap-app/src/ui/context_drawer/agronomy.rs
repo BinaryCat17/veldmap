@@ -11,50 +11,18 @@ use crate::analytics::{
     AnalyticsMode, AnalyticsResult, FieldAlertStatus, LeaderboardSortColumn,
     build_field_leaderboard, sort_field_leaderboard,
 };
-use crate::vectors::FeatureRef;
 
-use super::super::analytics::charts::{fmt_opt_4, paint_zonal_chart, series_color};
+use super::super::analytics::charts::fmt_opt_4;
 use super::super::analytics::{
-    AnalyticsUiAction, show_analytics_controls, show_analytics_empty_hint,
-    show_analytics_progress_and_error, show_analytics_result_vertical, status_color,
+    AnalyticsUiAction, paint_interactive_zonal_chart, show_analytics_controls,
+    show_analytics_empty_hint, show_analytics_progress_and_error, show_analytics_result_vertical,
+    status_color,
 };
 use super::super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 use super::{
     ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, show_choropleth_strip,
-    show_missing_starter_actions,
+    show_missing_starter_actions, show_polygon_name_cell, sort_header_button,
 };
-
-fn sort_header_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    col: LeaderboardSortColumn,
-    state: &mut ContextDrawerState,
-) {
-    let active = state.leaderboard_sort_col == col;
-    let text = if active {
-        if state.leaderboard_sort_asc {
-            format!("{label} ▲")
-        } else {
-            format!("{label} ▼")
-        }
-    } else {
-        label.to_owned()
-    };
-    if ui
-        .add(
-            egui::Button::selectable(active, egui::RichText::new(text).small().strong())
-                .frame(false),
-        )
-        .clicked()
-    {
-        if active {
-            state.leaderboard_sort_asc = !state.leaderboard_sort_asc;
-        } else {
-            state.leaderboard_sort_col = col;
-            state.leaderboard_sort_asc = matches!(col, LeaderboardSortColumn::Field);
-        }
-    }
-}
 
 pub(super) fn show_agronomy_section(
     ui: &mut egui::Ui,
@@ -189,26 +157,15 @@ pub(super) fn show_agronomy_section(
         .strong(),
     );
 
-    let mut next_hover: Option<usize> = None;
-    let interaction = paint_zonal_chart(
+    let mut next_hover = paint_interactive_zonal_chart(
         ui,
         zonal,
         inputs.selected_polygon,
         inputs.hovered_polygon,
         chart_w,
         chart_h,
+        &mut analytics_actions,
     );
-    if interaction.hovered_polygon.is_some() {
-        next_hover = interaction.hovered_polygon;
-    }
-    if let Some(clicked) = interaction.clicked_polygon {
-        let toggled = if inputs.selected_polygon == Some(clicked) {
-            None
-        } else {
-            Some(clicked)
-        };
-        analytics_actions.push(AnalyticsUiAction::SelectPolygon(toggled));
-    }
 
     let mut rows = build_field_leaderboard(zonal, state.ref_epoch_pos, state.alert_config);
     sort_field_leaderboard(
@@ -226,50 +183,69 @@ pub(super) fn show_agronomy_section(
                 .striped(true)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    sort_header_button(ui, "Field", LeaderboardSortColumn::Field, state);
-                    sort_header_button(ui, "Area ha", LeaderboardSortColumn::AreaHa, state);
-                    sort_header_button(ui, "Mean", LeaderboardSortColumn::Mean, state);
-                    sort_header_button(ui, "Δ vs Ref", LeaderboardSortColumn::DeltaVsRef, state);
-                    sort_header_button(ui, "QA/Cloud%", LeaderboardSortColumn::QaPct, state);
-                    sort_header_button(ui, "Alert", LeaderboardSortColumn::Alert, state);
+                    let sort_col = &mut state.leaderboard_sort_col;
+                    let sort_asc = &mut state.leaderboard_sort_asc;
+                    sort_header_button(
+                        ui,
+                        "Field",
+                        LeaderboardSortColumn::Field,
+                        true,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "Area ha",
+                        LeaderboardSortColumn::AreaHa,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "Mean",
+                        LeaderboardSortColumn::Mean,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "Δ vs Ref",
+                        LeaderboardSortColumn::DeltaVsRef,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "QA/Cloud%",
+                        LeaderboardSortColumn::QaPct,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "Alert",
+                        LeaderboardSortColumn::Alert,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
                     ui.end_row();
 
                     for row in &rows {
-                        let is_sel = inputs.selected_polygon == Some(row.polygon_index)
-                            || inputs.result_vector_id.is_some_and(|lid| {
-                                inputs.selected_feature
-                                    == Some(FeatureRef {
-                                        layer_id: lid,
-                                        row_index: row.feature_row_index,
-                                    })
-                            });
-                        let resp = ui
-                            .horizontal(|ui| {
-                                let (swatch_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(7.0, 7.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(
-                                    swatch_rect,
-                                    1.5,
-                                    series_color(row.polygon_index),
-                                );
-                                ui.selectable_label(
-                                    is_sel,
-                                    egui::RichText::new(&row.field_name).small(),
-                                )
-                            })
-                            .inner;
-                        if resp.hovered() {
+                        if show_polygon_name_cell(
+                            ui,
+                            inputs,
+                            row.polygon_index,
+                            row.feature_row_index,
+                            &row.field_name,
+                            None,
+                            &mut analytics_actions,
+                        ) {
                             next_hover = Some(row.polygon_index);
-                        }
-                        if resp.clicked() {
-                            let toggled = if is_sel {
-                                None
-                            } else {
-                                Some(row.polygon_index)
-                            };
-                            analytics_actions.push(AnalyticsUiAction::SelectPolygon(toggled));
                         }
 
                         ui.monospace(egui::RichText::new(format!("{:.1}", row.area_ha)).small());

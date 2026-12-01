@@ -1,8 +1,9 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    AttributeType, AttributeValue, Camera, CrsSpec, GeoJsonGeometry, GeoPoint, PlanarAreaWarning,
-    parse_geojson,
+    AttributeType, AttributeValue, Camera, ColumnSchema, CrsSpec, FeatureTable, GeoJsonGeometry,
+    GeoPoint, PlanarAreaWarning, Polygon, Ring, parse_geojson,
 };
 use veldmap_core::sync::CancelToken;
 use veldmap_storage::test_support::TestTempDir;

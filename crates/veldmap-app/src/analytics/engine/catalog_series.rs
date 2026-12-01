@@ -498,42 +498,8 @@ pub(super) fn run_catalog_mosaic_pixel_series(
                 current_label: ep.date_label.clone(),
             });
 
-            let mut epoch_scenes = Vec::with_capacity(ep.items.len());
-            let mut first_err: Option<String> = None;
-            for tick in &ep.items {
-                if let Some(open) = find_already_open_scene(eval, &tick.id) {
-                    epoch_scenes.push(open);
-                    continue;
-                }
-                let Some(item) = hydrated.get(&tick.id) else {
-                    first_err.get_or_insert_with(|| {
-                        format!("Scene '{}' metadata could not be hydrated", tick.id)
-                    });
-                    continue;
-                };
-                match open_catalog_item_for_eval(
-                    &target.ctx,
-                    item,
-                    &series.recipe_id,
-                    &series.band_math_style,
-                    &series.formula_label,
-                    true,
-                    ctx.cancel,
-                ) {
-                    Ok(spec) => {
-                        epoch_scenes.push(CatalogMosaicEvalScene {
-                            provenance: SceneProvenance::from_tick(tick),
-                            spec,
-                        });
-                    }
-                    Err(err) if ctx.cancel.is_cancelled() || err == "cancelled" => {
-                        return Err("cancelled".to_owned());
-                    }
-                    Err(err) => {
-                        first_err.get_or_insert(err);
-                    }
-                }
-            }
+            let (epoch_scenes, first_err) =
+                open_epoch_scenes(target, eval, series, &ep.items, &hydrated, true, ctx.cancel)?;
 
             if epoch_scenes.is_empty() {
                 let first_tick = ep.items.first();
@@ -682,16 +648,19 @@ fn diff_formula_label(formula_label: &str, diff_sign: DiffSign) -> String {
 }
 
 /// Open single-pass catalog scenes for one target date from hydrated STAC items
-/// (reusing already-open `eval` scenes whenever present).
-fn open_diff_epoch_scenes(
+/// (reusing already-open `eval` scenes whenever present), returning the opened
+/// scenes alongside the first non-cancellation open error if any.
+fn open_epoch_scenes(
     target: &EvalLayerTarget<AnalyticsTargetKind>,
     eval: &CatalogMosaicEvalTarget,
     series: &CatalogMosaicSeriesPlan,
     ticks: &[CatalogTickItem],
     hydrated: &HashMap<String, StacItem>,
+    open_optional_qa: bool,
     cancel: &CancelToken,
-) -> Result<Vec<CatalogMosaicEvalScene>, String> {
+) -> Result<(Vec<CatalogMosaicEvalScene>, Option<String>), String> {
     let mut scenes = Vec::with_capacity(ticks.len());
+    let mut first_err: Option<String> = None;
     for tick in ticks {
         if cancel.is_cancelled() {
             return Err("cancelled".to_owned());
@@ -701,6 +670,9 @@ fn open_diff_epoch_scenes(
             continue;
         }
         let Some(item) = hydrated.get(&tick.id) else {
+            first_err.get_or_insert_with(|| {
+                format!("Scene '{}' metadata could not be hydrated", tick.id)
+            });
             continue;
         };
         match open_catalog_item_for_eval(
@@ -709,7 +681,7 @@ fn open_diff_epoch_scenes(
             &series.recipe_id,
             &series.band_math_style,
             &series.formula_label,
-            false,
+            open_optional_qa,
             cancel,
         ) {
             Ok(spec) => {
@@ -722,11 +694,12 @@ fn open_diff_epoch_scenes(
                 return Err("cancelled".to_owned());
             }
             Err(err) => {
-                tracing::debug!(scene_id = %tick.id, error = %err, "Failed to open catalog diff scene");
+                tracing::debug!(scene_id = %tick.id, error = %err, "Failed to open catalog series scene");
+                first_err.get_or_insert(err);
             }
         }
     }
-    Ok(scenes)
+    Ok((scenes, first_err))
 }
 
 /// Select the closest single-pass acquisition on or before `target_date` (or
@@ -784,12 +757,13 @@ fn run_catalog_mosaic_zonal_diff(
                 && let Some(ep_a) = pick_nearest_epoch_for_date(&epochs, ref_date)
             {
                 label_a = ep_a.date_label.clone();
-                owned_a = open_diff_epoch_scenes(
+                (owned_a, _) = open_epoch_scenes(
                     target,
                     eval,
                     series,
                     &ep_a.items,
                     &hydrated,
+                    false,
                     ctx.cancel,
                 )?;
             }
@@ -797,12 +771,13 @@ fn run_catalog_mosaic_zonal_diff(
                 && let Some(ep_b) = pick_nearest_epoch_for_date(&epochs, series.anchor_date)
             {
                 label_b = ep_b.date_label.clone();
-                owned_b = open_diff_epoch_scenes(
+                (owned_b, _) = open_epoch_scenes(
                     target,
                     eval,
                     series,
                     &ep_b.items,
                     &hydrated,
+                    false,
                     ctx.cancel,
                 )?;
             }
@@ -939,42 +914,9 @@ pub(super) fn run_catalog_mosaic_zonal_series(
                 current_label: ep.date_label.clone(),
             });
 
-            let mut epoch_scenes = Vec::with_capacity(ep.items.len());
-            let mut first_err: Option<String> = None;
-            for tick in &ep.items {
-                if let Some(open) = find_already_open_scene(eval, &tick.id) {
-                    epoch_scenes.push(open);
-                    continue;
-                }
-                let Some(item) = hydrated.get(&tick.id) else {
-                    first_err.get_or_insert_with(|| {
-                        format!("Scene '{}' metadata could not be hydrated", tick.id)
-                    });
-                    continue;
-                };
-                match open_catalog_item_for_eval(
-                    &target.ctx,
-                    item,
-                    &series.recipe_id,
-                    &series.band_math_style,
-                    &series.formula_label,
-                    false,
-                    ctx.cancel,
-                ) {
-                    Ok(spec) => {
-                        epoch_scenes.push(CatalogMosaicEvalScene {
-                            provenance: SceneProvenance::from_tick(tick),
-                            spec,
-                        });
-                    }
-                    Err(err) if ctx.cancel.is_cancelled() || err == "cancelled" => {
-                        return Err("cancelled".to_owned());
-                    }
-                    Err(err) => {
-                        first_err.get_or_insert(err);
-                    }
-                }
-            }
+            let (epoch_scenes, first_err) = open_epoch_scenes(
+                target, eval, series, &ep.items, &hydrated, false, ctx.cancel,
+            )?;
 
             if epoch_scenes.is_empty() {
                 let ts = normalize_iso8601_utc(&ep.date_label, &ep.date_label);

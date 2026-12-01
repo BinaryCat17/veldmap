@@ -35,7 +35,6 @@ use crate::layers::eval::{
 };
 
 use super::csv::normalize_iso8601_utc;
-use super::stats::ZonalAccumulator;
 use super::types::{
     AnalyticsMetric, AnalyticsProgress, AoiPolygonInfo, EpochRowStatus, PixelEpochPoint,
     PixelSeriesResult, SecondaryMetricPolygonRow, SecondaryZonalMetric, WeightMode, ZonalEpochInfo,
@@ -44,8 +43,9 @@ use super::types::{
 
 use catalog_series::{run_catalog_mosaic_pixel_series, run_catalog_mosaic_zonal_series};
 use zonal::{
-    EpochScanError, EpochScanMeta, failed_zonal_rows, finalize_zonal_rows, pixel_angular_area_deg2,
-    pixel_owned_by_geocell, scan_zonal_epoch, scan_zonal_scene_stack, scan_zonal_slope_into,
+    EpochScanError, EpochScanMeta, failed_zonal_rows, finalize_zonal_rows, init_zonal_accumulators,
+    pixel_angular_area_deg2, pixel_owned_by_geocell, scan_zonal_epoch, scan_zonal_scene_stack,
+    scan_zonal_slope_into,
 };
 
 /// Upper guardrail on summed clipped AOI bounding-box pixels per epoch so
@@ -625,13 +625,7 @@ pub(crate) fn run_zonal_series_job(
                 )
             })?;
 
-            let mut accumulators: Vec<ZonalAccumulator> = polygons
-                .iter()
-                .map(|p| {
-                    let seed = (1u64 << 32) ^ (p.polygon_index as u64 + 1);
-                    ZonalAccumulator::new(p.area_m2, seed)
-                })
-                .collect();
+            let mut accumulators = init_zonal_accumulators(&polygons, 0);
             let mut cumulative_bbox_px = 0u64;
             let active_geocells: Vec<GeocellCoord> = geocells
                 .into_iter()

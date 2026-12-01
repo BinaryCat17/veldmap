@@ -438,6 +438,42 @@ pub(super) fn pixel_owned_by_geocell(
     owner.owns_point_half_open(lat, lon)
 }
 
+/// Construct per-polygon [`ZonalAccumulator`]s with deterministic reservoir
+/// sampling seeds derived from `(epoch_index, polygon_index)`.
+pub(super) fn init_zonal_accumulators(
+    polygons: &[AoiPolygonInfo],
+    epoch_index: usize,
+) -> Vec<ZonalAccumulator> {
+    polygons
+        .iter()
+        .map(|p| {
+            let seed = ((epoch_index as u64).wrapping_add(1) << 32) ^ (p.polygon_index as u64 + 1);
+            ZonalAccumulator::new(p.area_m2, seed)
+        })
+        .collect()
+}
+
+/// Record a winning scene's ID and normalized acquisition date into per-polygon
+/// and epoch-level provenance lists in insertion order without duplicates.
+#[inline]
+fn record_scene_provenance(
+    prov: &crate::layers::SceneProvenance,
+    seen_ids: &mut Vec<String>,
+    contributing_dates: &mut Vec<(String, String)>,
+) {
+    if !seen_ids.contains(&prov.scene_id) {
+        seen_ids.push(prov.scene_id.clone());
+    }
+    let acq = prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
+    let pair = (
+        prov.date_label.clone(),
+        normalize_iso8601_utc(acq, &prov.date_label),
+    );
+    if !contributing_dates.contains(&pair) {
+        contributing_dates.push(pair);
+    }
+}
+
 /// Evaluate all AOI polygons across one opened [`ScalarEvalSpec`].
 #[expect(
     clippy::too_many_arguments,
@@ -453,14 +489,7 @@ pub(super) fn scan_zonal_epoch(
     ctx: &DecodeContext<'_>,
     on_progress: &mut impl FnMut(AnalyticsProgress),
 ) -> Result<Vec<PolygonEpochRow>, EpochScanError> {
-    let mut accumulators: Vec<ZonalAccumulator> = polygons
-        .iter()
-        .map(|p| {
-            let seed =
-                ((meta.epoch_index as u64).wrapping_add(1) << 32) ^ (p.polygon_index as u64 + 1);
-            ZonalAccumulator::new(p.area_m2, seed)
-        })
-        .collect();
+    let mut accumulators = init_zonal_accumulators(polygons, meta.epoch_index);
     let mut cumulative_bbox_px = 0u64;
 
     if metric == AnalyticsMetric::SlopeDeg {
@@ -699,13 +728,7 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
     let groups = build_catalog_grid_groups(scenes);
     let present_mgrs: HashSet<&str> = groups.iter().filter_map(|g| g.mgrs_tile).collect();
 
-    let mut accumulators: Vec<ZonalAccumulator> = polygons
-        .iter()
-        .map(|p| {
-            let seed = ((epoch_index as u64).wrapping_add(1) << 32) ^ (p.polygon_index as u64 + 1);
-            ZonalAccumulator::new(p.area_m2, seed)
-        })
-        .collect();
+    let mut accumulators = init_zonal_accumulators(polygons, epoch_index);
     let mut poly_scene_ids: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
     let mut contributing_dates: Vec<(String, String)> = Vec::new();
     let mut cumulative_bbox_px = 0u64;
@@ -736,19 +759,11 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
                 pixel_owned_by_catalog_group(&groups, group_idx, &present_mgrs, (px, py))
             },
             |poly_idx, scene_idx| {
-                let prov = &group.scenes[scene_idx].provenance;
-                let seen_ids = &mut poly_scene_ids[poly_idx];
-                if !seen_ids.contains(&prov.scene_id) {
-                    seen_ids.push(prov.scene_id.clone());
-                }
-                let acq = prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
-                let pair = (
-                    prov.date_label.clone(),
-                    normalize_iso8601_utc(acq, &prov.date_label),
+                record_scene_provenance(
+                    &group.scenes[scene_idx].provenance,
+                    &mut poly_scene_ids[poly_idx],
+                    &mut contributing_dates,
                 );
-                if !contributing_dates.contains(&pair) {
-                    contributing_dates.push(pair);
-                }
             },
             on_progress,
         )
@@ -838,13 +853,7 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
     let groups_b = build_catalog_grid_groups(scenes_b);
     let present_mgrs_b: HashSet<&str> = groups_b.iter().filter_map(|g| g.mgrs_tile).collect();
 
-    let mut accumulators: Vec<ZonalAccumulator> = polygons
-        .iter()
-        .map(|p| {
-            let seed = (1u64 << 32) ^ (p.polygon_index as u64 + 1);
-            ZonalAccumulator::new(p.area_m2, seed)
-        })
-        .collect();
+    let mut accumulators = init_zonal_accumulators(polygons, 0);
     let mut poly_scenes_a: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
     let mut poly_scenes_b: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
     let mut contributing_dates_a: Vec<(String, String)> = Vec::new();
@@ -1010,36 +1019,18 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
                                     pixel_weight(weighting, &ref_frame, ref_w, ref_h, px, py, 1.0);
                                 acc.push_valid(d, w);
                                 if let Some(idx_a) = win_a {
-                                    let prov = &covering_a[idx_a].provenance;
-                                    let ids = &mut poly_scenes_a[poly_idx];
-                                    if !ids.contains(&prov.scene_id) {
-                                        ids.push(prov.scene_id.clone());
-                                    }
-                                    let acq =
-                                        prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
-                                    let pair = (
-                                        prov.date_label.clone(),
-                                        normalize_iso8601_utc(acq, &prov.date_label),
+                                    record_scene_provenance(
+                                        &covering_a[idx_a].provenance,
+                                        &mut poly_scenes_a[poly_idx],
+                                        &mut contributing_dates_a,
                                     );
-                                    if !contributing_dates_a.contains(&pair) {
-                                        contributing_dates_a.push(pair);
-                                    }
                                 }
                                 if let Some(idx_b) = win_b {
-                                    let prov = &group_b.scenes[idx_b].provenance;
-                                    let ids = &mut poly_scenes_b[poly_idx];
-                                    if !ids.contains(&prov.scene_id) {
-                                        ids.push(prov.scene_id.clone());
-                                    }
-                                    let acq =
-                                        prov.acquisition_utc.as_deref().unwrap_or(&prov.date_label);
-                                    let pair = (
-                                        prov.date_label.clone(),
-                                        normalize_iso8601_utc(acq, &prov.date_label),
+                                    record_scene_provenance(
+                                        &group_b.scenes[idx_b].provenance,
+                                        &mut poly_scenes_b[poly_idx],
+                                        &mut contributing_dates_b,
                                     );
-                                    if !contributing_dates_b.contains(&pair) {
-                                        contributing_dates_b.push(pair);
-                                    }
                                 }
                             }
                             EvalPixelOutcome::QaMasked(_) => {

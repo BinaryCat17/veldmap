@@ -2,11 +2,9 @@
 //! `srs_id` rows to [`veldmap_core::geo::CrsSpec`].
 
 use rusqlite::{Connection, OptionalExtension, params};
-use veldmap_core::geo::CrsSpec;
+use veldmap_core::geo::{CrsSpec, WGS84_GEOG_WKT1};
 
 use super::GpkgError;
-
-const WGS84_WKT1: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]]"#;
 
 /// Resolve a GeoPackage `srs_id` via `gpkg_spatial_ref_sys` into a
 /// [`CrsSpec`].
@@ -102,7 +100,7 @@ pub(super) fn ensure_gpkg_srs_row(conn: &Connection, crs: &CrsSpec) -> Result<i3
             4326i32,
             "EPSG",
             4326i32,
-            WGS84_WKT1,
+            WGS84_GEOG_WKT1,
             "longitude/latitude coordinates in decimal degrees on the WGS 84 spheroid",
         ),
     ];
@@ -120,22 +118,7 @@ pub(super) fn ensure_gpkg_srs_row(conn: &Connection, crs: &CrsSpec) -> Result<i3
         if srs_id == 4326 && crs.is_geographic() {
             return Ok(4326);
         }
-        let def = crs
-            .to_wkt1()
-            .filter(|w| !w.trim().is_empty() && !w.trim().eq_ignore_ascii_case("undefined"))
-            .ok_or_else(|| GpkgError::UnsupportedCrs {
-                srs_id,
-                detail: format!(
-                    "CRS '{}' lacks an OGC WKT1 definition required by GeoPackage 1.2+ Requirement 11",
-                    crs.label()
-                ),
-            })?;
-        conn.execute(
-            "INSERT OR IGNORE INTO gpkg_spatial_ref_sys \
-             (srs_name, srs_id, organization, organization_coordsys_id, definition, description) \
-             VALUES (?1, ?2, 'EPSG', ?3, ?4, '')",
-            params![crs.label(), srs_id, srs_id, def],
-        )?;
+        insert_gpkg_srs_row(conn, crs, srs_id, "EPSG")?;
         return Ok(srs_id);
     }
 
@@ -147,6 +130,18 @@ pub(super) fn ensure_gpkg_srs_row(conn: &Connection, crs: &CrsSpec) -> Result<i3
             |r| r.get(0),
         )
         .unwrap_or(100_000);
+    insert_gpkg_srs_row(conn, crs, srs_id, "NONE")?;
+    Ok(srs_id)
+}
+
+/// Validate OGC GeoPackage 1.2+ Requirement 11 WKT1 for `crs` and insert its
+/// `gpkg_spatial_ref_sys` row if not already present.
+fn insert_gpkg_srs_row(
+    conn: &Connection,
+    crs: &CrsSpec,
+    srs_id: i32,
+    organization: &str,
+) -> Result<(), GpkgError> {
     let def = crs
         .to_wkt1()
         .filter(|w| !w.trim().is_empty() && !w.trim().eq_ignore_ascii_case("undefined"))
@@ -160,10 +155,10 @@ pub(super) fn ensure_gpkg_srs_row(conn: &Connection, crs: &CrsSpec) -> Result<i3
     conn.execute(
         "INSERT OR IGNORE INTO gpkg_spatial_ref_sys \
          (srs_name, srs_id, organization, organization_coordsys_id, definition, description) \
-         VALUES (?1, ?2, 'NONE', ?3, ?4, '')",
-        params![crs.label(), srs_id, srs_id, def],
+         VALUES (?1, ?2, ?3, ?4, ?5, '')",
+        params![crs.label(), srs_id, organization, srs_id, def],
     )?;
-    Ok(srs_id)
+    Ok(())
 }
 
 pub(super) fn table_has_column(

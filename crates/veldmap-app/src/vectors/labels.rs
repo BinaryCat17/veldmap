@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use veldmap_core::geo::{Camera, FeatureTable, GeoJsonGeometry, GeoPoint, Polygon, WGS84};
-use veldmap_core::glam::{DVec3, DVec4};
+use veldmap_core::glam::{DMat4, DVec3, DVec4};
 
 use super::style::{LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorLabelStyle};
 
@@ -333,6 +333,44 @@ struct CandidateLabel {
     screen_pos: [f32; 2],
 }
 
+/// Project an ECEF surface point and outward normal onto
+/// `viewport_rect = [left, top, width, height]` (logical points) using the same
+/// horizon facing test (`normal · (-rel) <= 0.0`) as `vector.wgsl::fs_vector`.
+///
+/// `ndc_limit` bounds accepted `|ndc_x|` and `|ndc_y|` (`1.0` for labels;
+/// `1.05` for slightly overscanned interactive edit handles).
+pub(super) fn project_ecef_to_screen(
+    ecef_m: DVec3,
+    normal: DVec3,
+    vp: &DMat4,
+    eye: DVec3,
+    viewport_rect: [f32; 4],
+    ndc_limit: f64,
+) -> Option<[f32; 2]> {
+    let rel = ecef_m - eye;
+    if normal.dot(-rel) <= 0.0 {
+        return None;
+    }
+    let clip = *vp * DVec4::new(rel.x, rel.y, rel.z, 1.0);
+    if !clip.w.is_finite() || clip.w <= 1e-4 {
+        return None;
+    }
+    let inv_w = 1.0 / clip.w;
+    let ndc_x = clip.x * inv_w;
+    let ndc_y = clip.y * inv_w;
+    let ndc_z = clip.z * inv_w;
+    if !(-ndc_limit..=ndc_limit).contains(&ndc_x)
+        || !(-ndc_limit..=ndc_limit).contains(&ndc_y)
+        || !(0.0..=1.0).contains(&ndc_z)
+    {
+        return None;
+    }
+    let [rect_left, rect_top, rect_w, rect_h] = viewport_rect;
+    let x_pt = rect_left + ((ndc_x + 1.0) * 0.5) as f32 * rect_w;
+    let y_pt = rect_top + ((1.0 - ndc_y) * 0.5) as f32 * rect_h;
+    (x_pt.is_finite() && y_pt.is_finite()).then_some([x_pt, y_pt])
+}
+
 /// Project visible vector layer labels onto `viewport_rect = [left, top, width, height]`
 /// (in logical points) with horizon clipping and greedy spatial-grid
 /// bounding-box de-collision.
@@ -377,32 +415,16 @@ pub(super) fn project_and_decollide_labels(
             let Some(anchor) = anchor else {
                 continue;
             };
-            // Horizon visibility test matching `vector.wgsl::fs_vector`.
-            let rel = anchor.ecef_m - eye;
-            if anchor.normal.dot(-rel) <= 0.0 {
+            let Some(screen_pos) =
+                project_ecef_to_screen(anchor.ecef_m, anchor.normal, &vp, eye, viewport_rect, 1.0)
+            else {
                 continue;
-            }
-            let clip = vp * DVec4::new(rel.x, rel.y, rel.z, 1.0);
-            if !clip.w.is_finite() || clip.w <= 1e-4 {
-                continue;
-            }
-            let inv_w = 1.0 / clip.w;
-            let ndc_x = clip.x * inv_w;
-            let ndc_y = clip.y * inv_w;
-            let ndc_z = clip.z * inv_w;
-            if !(-1.0..=1.0).contains(&ndc_x)
-                || !(-1.0..=1.0).contains(&ndc_y)
-                || !(0.0..=1.0).contains(&ndc_z)
-            {
-                continue;
-            }
-            let x_pt = rect_left + ((ndc_x + 1.0) * 0.5) as f32 * rect_w;
-            let y_pt = rect_top + ((1.0 - ndc_y) * 0.5) as f32 * rect_h;
+            };
             candidates.push(CandidateLabel {
                 layer_order,
                 priority: anchor.priority,
                 row,
-                screen_pos: [x_pt, y_pt],
+                screen_pos,
             });
         }
     }

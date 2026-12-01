@@ -4,156 +4,42 @@
 //! [`FeatureTable`]/[`VectorMesh`]/`rstar`/labels only on drag release),
 //! midpoint insertion, vertex deletion, bounded Undo/Redo, simple attribute
 //! editing, live Karney + planar area/perimeter, and `.gpkg`/`.geojson`
-//! persistence honoring [`GpkgOverwriteSafety`] and read-only `.shp` routing.
+//! persistence honoring `GpkgOverwriteSafety` and read-only `.shp` routing.
 //!
 //! Strictly excluded from `crate::ui`, `crate::analytics`, and `crate::export`
 //! (CI-enforced); `crate::ui` consumes only the plain presentation DTOs
 //! ([`VectorEditorSummary`], [`ProjectedEditHandle`], etc.).
 
+mod geometry;
+mod persistence;
+mod types;
+
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use veldmap_core::geo::{
     AttributeType, AttributeValue, Camera, ColumnSchema, CrsSpec, DEFAULT_VECTOR_MAX_CHORD_DEG,
-    FeatureTable, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint,
-    PlanarAreaWarning, Polygon, Ring, VectorMesh, WGS84, export_geojson_feature_collection,
-    geodesic_geometry_area_m2, planar_geometry_area_m2, planar_polyline_length_m,
-    polyline_length_m, ring_perimeter_and_area,
-};
-use veldmap_core::glam::DVec4;
-use veldmap_storage::{
-    GpkgOverwriteSafety, GpkgWriteOptions, inspect_gpkg_overwrite_safety, write_atomic_durable,
-    write_gpkg,
+    FeatureTable, GeoJsonFeature, GeoJsonFeatureCollection, GeoJsonGeometry, GeoPoint, Polygon,
+    Ring, VectorMesh, planar_polyline_length_m, polyline_length_m,
 };
 
 use crate::render::{DrawVectorId, DrawVectorLayer};
 
 use super::{FeatureRef, VectorFormatKind, VectorLayerId, VectorManager};
 
-/// Maximum number of Undo/Redo snapshots retained per editing session.
-pub(crate) const MAX_EDIT_UNDO_DEPTH: usize = 64;
+use self::geometry::{
+    compute_geometry_metrics, dedup_draft_points, delete_geometry_primary_vertex,
+    geometry_primary_points, insert_geometry_primary_midpoint, midpoint_geo, project_geo_to_screen,
+    set_geometry_primary_vertex,
+};
+use self::persistence::evaluate_save_policy;
 
-/// Hit-test radius in logical screen points for interactive vertex/midpoint
-/// handles during `ViewportToolMode::EditVector`.
-pub(crate) const EDIT_HANDLE_HIT_RADIUS_PT: f32 = 10.0;
-
-/// Active sub-tool inside the Boundary Editor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum VectorEditTool {
-    /// Select a feature in the target layer, drag vertices, click midpoints to
-    /// insert vertices, or select/delete vertices.
-    #[default]
-    SelectAndEdit,
-    /// Click vertices on the globe to draw a new polygon feature.
-    DrawPolygon,
-    /// Click vertices on the globe to draw a new polyline feature.
-    DrawLine,
-    /// Click on the globe to place a new point feature.
-    DrawPoint,
-}
-
-impl VectorEditTool {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::SelectAndEdit => "Select / Vertices",
-            Self::DrawPolygon => "Draw Polygon",
-            Self::DrawLine => "Draw Line",
-            Self::DrawPoint => "Draw Point",
-        }
-    }
-}
-
-/// Save policy for the currently edited vector layer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum EditSavePolicy {
-    /// Safe to overwrite the existing single-table `.gpkg` or `.geojson` in place.
-    InPlaceAllowed {
-        path: PathBuf,
-        format: VectorFormatKind,
-    },
-    /// Must use `"Save As .gpkg / .geojson"` (unsaved new layer, built-in
-    /// starter AOI, read-only `.shp`, or multi-table / QGIS-project `.gpkg`).
-    RequireSaveAs { reason: String },
-}
-
-impl Default for EditSavePolicy {
-    fn default() -> Self {
-        Self::RequireSaveAs {
-            reason: "New unsaved layer — save as .gpkg or .geojson.".to_owned(),
-        }
-    }
-}
-
-/// Live WGS84 Karney + source-CRS planar metrics for the active draft or
-/// selected feature (recomputed during drag without mutating [`FeatureTable`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct EditGeometryMetrics {
-    pub(crate) geometry_kind: &'static str,
-    pub(crate) vertex_count: usize,
-    pub(crate) geodesic_length_m: Option<f64>,
-    pub(crate) planar_length_m: Option<f64>,
-    pub(crate) geodesic_perimeter_m: Option<f64>,
-    pub(crate) geodesic_area_m2: Option<f64>,
-    pub(crate) planar_perimeter_m: Option<f64>,
-    pub(crate) planar_area_m2: Option<f64>,
-    pub(crate) planar_warning: Option<PlanarAreaWarning>,
-    pub(crate) point_coords: Option<GeoPoint>,
-}
-
-/// Plain presentation DTO for one editable attribute column of the selected
-/// feature.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct EditAttributeField {
-    pub(crate) name: String,
-    pub(crate) data_type: AttributeType,
-    pub(crate) value: AttributeValue,
-}
-
-/// Kind of interactive screen-space handle projected over the globe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EditHandleKind {
-    Vertex { vertex_index: usize },
-    Midpoint { insert_after: usize },
-}
-
-/// Projected screen-space vertex or midpoint handle painted by presentation-only
-/// `ui::hud` and hit-tested by `ViewportInteraction` for handle-scoped drag
-/// capture.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ProjectedEditHandle {
-    pub(crate) kind: EditHandleKind,
-    pub(crate) screen_pos: [f32; 2],
-    pub(crate) selected: bool,
-    pub(crate) dragging: bool,
-}
-
-/// Plain presentation-only summary consumed by `crate::ui::vector_editor`.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VectorEditorSummary {
-    pub(crate) active: bool,
-    pub(crate) target_layer_id: Option<VectorLayerId>,
-    pub(crate) target_layer_name: String,
-    pub(crate) source_crs_label: String,
-    pub(crate) is_dirty: bool,
-    pub(crate) tool: VectorEditTool,
-    pub(crate) save_policy: EditSavePolicy,
-    pub(crate) feature_count: usize,
-    pub(crate) has_polygons: bool,
-    pub(crate) selected_row: Option<usize>,
-    pub(crate) selected_feature_id: Option<String>,
-    pub(crate) selected_feature_name: String,
-    pub(crate) selected_attributes: Vec<EditAttributeField>,
-    pub(crate) selected_vertex_count: usize,
-    pub(crate) selected_vertex_index: Option<usize>,
-    pub(crate) can_delete_selected_vertex: bool,
-    pub(crate) draft_vertex_count: usize,
-    pub(crate) can_finish_draft: bool,
-    pub(crate) can_undo: bool,
-    pub(crate) can_redo: bool,
-    pub(crate) live_metrics: Option<EditGeometryMetrics>,
-    pub(crate) notice: Option<String>,
-}
+pub(crate) use self::persistence::write_table_to_path;
+pub(crate) use self::types::{
+    EDIT_HANDLE_HIT_RADIUS_PT, EditAttributeField, EditGeometryMetrics, EditHandleKind,
+    EditSavePolicy, MAX_EDIT_UNDO_DEPTH, ProjectedEditHandle, VectorEditTool, VectorEditorSummary,
+};
 
 #[derive(Clone, Debug)]
 struct ActiveVertexDrag {
@@ -893,64 +779,44 @@ impl VectorEditSession {
             self.rebuild_overlay(vectors);
             return true;
         }
-        let Some(layer_id) = self.target_layer_id else {
-            return false;
-        };
-        let Some(prev) = self.undo_stack.pop_back() else {
-            return false;
-        };
-        let Some(current_table) = vectors.table(layer_id) else {
-            return false;
-        };
-        if self.redo_stack.len() >= MAX_EDIT_UNDO_DEPTH {
-            self.redo_stack.pop_front();
-        }
-        self.redo_stack.push_back(EditUndoEntry {
-            table: current_table,
-            selected_row: self.selected_row,
-            state_rev: self.current_state_rev,
-        });
-
-        self.current_state_rev = prev.state_rev;
-        let is_dirty = self.saved_state_rev != Some(self.current_state_rev);
-        self.selected_row = prev.selected_row;
-        self.selected_vertex_index = None;
-        self.active_drag = None;
-        let _ = vectors.replace_layer_table(layer_id, (*prev.table).clone(), is_dirty);
-        let _ = vectors.select_feature(self.selected_row.map(|row_index| FeatureRef {
-            layer_id,
-            row_index,
-        }));
-        self.rebuild_overlay(vectors);
-        true
+        self.step_history(true, vectors)
     }
 
     /// Redo a previously undone mutation.
     pub(crate) fn redo(&mut self, vectors: &mut VectorManager) -> bool {
+        self.step_history(false, vectors)
+    }
+
+    fn step_history(&mut self, is_undo: bool, vectors: &mut VectorManager) -> bool {
         let Some(layer_id) = self.target_layer_id else {
             return false;
         };
-        let Some(next) = self.redo_stack.pop_back() else {
+        let (src, dst) = if is_undo {
+            (&mut self.undo_stack, &mut self.redo_stack)
+        } else {
+            (&mut self.redo_stack, &mut self.undo_stack)
+        };
+        let Some(entry) = src.pop_back() else {
             return false;
         };
         let Some(current_table) = vectors.table(layer_id) else {
             return false;
         };
-        if self.undo_stack.len() >= MAX_EDIT_UNDO_DEPTH {
-            self.undo_stack.pop_front();
+        if dst.len() >= MAX_EDIT_UNDO_DEPTH {
+            dst.pop_front();
         }
-        self.undo_stack.push_back(EditUndoEntry {
+        dst.push_back(EditUndoEntry {
             table: current_table,
             selected_row: self.selected_row,
             state_rev: self.current_state_rev,
         });
 
-        self.current_state_rev = next.state_rev;
+        self.current_state_rev = entry.state_rev;
         let is_dirty = self.saved_state_rev != Some(self.current_state_rev);
-        self.selected_row = next.selected_row;
+        self.selected_row = entry.selected_row;
         self.selected_vertex_index = None;
         self.active_drag = None;
-        let _ = vectors.replace_layer_table(layer_id, (*next.table).clone(), is_dirty);
+        let _ = vectors.replace_layer_table(layer_id, (*entry.table).clone(), is_dirty);
         let _ = vectors.select_feature(self.selected_row.map(|row_index| FeatureRef {
             layer_id,
             row_index,
@@ -1330,190 +1196,6 @@ impl VectorEditSession {
     }
 }
 
-/// Evaluate whether a vector layer backed by `(path, format, builtin_aoi_id)`
-/// may safely overwrite in place or must route to `"Save As .gpkg / .geojson"`.
-pub(crate) fn evaluate_save_policy(
-    path: &Path,
-    format: VectorFormatKind,
-    builtin_aoi_id: Option<&str>,
-    target_layer_name: &str,
-) -> EditSavePolicy {
-    if builtin_aoi_id.is_some() || path.as_os_str().is_empty() {
-        return EditSavePolicy::RequireSaveAs {
-            reason: "Unsaved or built-in layer — use Save As (.gpkg or .geojson).".to_owned(),
-        };
-    }
-    match format {
-        VectorFormatKind::Shapefile => EditSavePolicy::RequireSaveAs {
-            reason: "ESRI Shapefiles (.shp) are read-only — use Save As .gpkg or .geojson."
-                .to_owned(),
-        },
-        VectorFormatKind::DrawnAoi => EditSavePolicy::RequireSaveAs {
-            reason: "Drawn layer has no file on disk — use Save As .gpkg or .geojson.".to_owned(),
-        },
-        VectorFormatKind::GeoJson => EditSavePolicy::InPlaceAllowed {
-            path: path.to_path_buf(),
-            format: VectorFormatKind::GeoJson,
-        },
-        VectorFormatKind::GeoPackage => {
-            match inspect_gpkg_overwrite_safety(path, target_layer_name) {
-                Ok(GpkgOverwriteSafety::SafeNewFile | GpkgOverwriteSafety::SafeSingleTable) => {
-                    EditSavePolicy::InPlaceAllowed {
-                        path: path.to_path_buf(),
-                        format: VectorFormatKind::GeoPackage,
-                    }
-                }
-                Ok(GpkgOverwriteSafety::UnsafeRequireSaveAs { reason, .. }) => {
-                    EditSavePolicy::RequireSaveAs { reason }
-                }
-                Err(err) => EditSavePolicy::RequireSaveAs {
-                    reason: format!("Cannot verify GeoPackage safety ({err}); use Save As…"),
-                },
-            }
-        }
-    }
-}
-
-/// Write `table` durably to `path` as either OGC GeoPackage (`.gpkg`, enforcing
-/// `sqlite_master` overwrite safety and OGC WKT1 Req 11) or RFC 7946 GeoJSON
-/// (`.geojson`).
-pub(crate) fn write_table_to_path(
-    path: &Path,
-    format: VectorFormatKind,
-    table: &FeatureTable,
-) -> Result<(), String> {
-    match format {
-        VectorFormatKind::GeoPackage => {
-            let opts = GpkgWriteOptions {
-                layer_name: table.layer_name().map(str::to_owned),
-                description: "Authored with VeldMap".to_owned(),
-                create_rtree: true,
-            };
-            write_gpkg(path, table, &opts)
-                .map_err(|e| format!("failed to write GeoPackage '{}': {e}", path.display()))
-        }
-        VectorFormatKind::GeoJson | VectorFormatKind::DrawnAoi => {
-            let fc = table.to_geojson();
-            let payload = export_geojson_feature_collection(&fc);
-            write_atomic_durable(path, payload.as_bytes())
-                .map_err(|e| format!("failed to write GeoJSON '{}': {e}", path.display()))
-        }
-        VectorFormatKind::Shapefile => Err(
-            "ESRI Shapefiles (.shp) are read-only; save as GeoPackage (.gpkg) or GeoJSON (.geojson)."
-                .to_owned(),
-        ),
-    }
-}
-
-/// Compute WGS84 Karney + source-CRS planar metrics for any [`GeoJsonGeometry`].
-pub(crate) fn compute_geometry_metrics(
-    geom: &GeoJsonGeometry,
-    crs: &CrsSpec,
-) -> EditGeometryMetrics {
-    match geom {
-        GeoJsonGeometry::Point(p) => EditGeometryMetrics {
-            geometry_kind: "Point",
-            vertex_count: 1,
-            geodesic_length_m: None,
-            planar_length_m: None,
-            geodesic_perimeter_m: None,
-            geodesic_area_m2: None,
-            planar_perimeter_m: None,
-            planar_area_m2: None,
-            planar_warning: None,
-            point_coords: Some(*p),
-        },
-        GeoJsonGeometry::MultiPoint(pts) => EditGeometryMetrics {
-            geometry_kind: "MultiPoint",
-            vertex_count: pts.len(),
-            geodesic_length_m: None,
-            planar_length_m: None,
-            geodesic_perimeter_m: None,
-            geodesic_area_m2: None,
-            planar_perimeter_m: None,
-            planar_area_m2: None,
-            planar_warning: None,
-            point_coords: pts.first().copied(),
-        },
-        GeoJsonGeometry::LineString(pts) => EditGeometryMetrics {
-            geometry_kind: "LineString",
-            vertex_count: pts.len(),
-            geodesic_length_m: Some(polyline_length_m(pts)),
-            planar_length_m: planar_polyline_length_m(pts, crs),
-            geodesic_perimeter_m: None,
-            geodesic_area_m2: None,
-            planar_perimeter_m: None,
-            planar_area_m2: None,
-            planar_warning: None,
-            point_coords: None,
-        },
-        GeoJsonGeometry::MultiLineString(lines) => {
-            let vtx: usize = lines.iter().map(Vec::len).sum();
-            let geo_len: f64 = lines.iter().map(|l| polyline_length_m(l)).sum();
-            let planar_len = if crs.linear_unit_to_metres().is_some() {
-                lines.iter().try_fold(0.0_f64, |acc, l| {
-                    Some(acc + planar_polyline_length_m(l, crs)?)
-                })
-            } else {
-                None
-            };
-            EditGeometryMetrics {
-                geometry_kind: "MultiLineString",
-                vertex_count: vtx,
-                geodesic_length_m: Some(geo_len),
-                planar_length_m: planar_len,
-                geodesic_perimeter_m: None,
-                geodesic_area_m2: None,
-                planar_perimeter_m: None,
-                planar_area_m2: None,
-                planar_warning: None,
-                point_coords: None,
-            }
-        }
-        GeoJsonGeometry::Polygon(poly) => {
-            let ext = ring_perimeter_and_area(&poly.exterior.points);
-            let geo_area = geodesic_geometry_area_m2(geom).unwrap_or(ext.area_m2);
-            let planar = planar_geometry_area_m2(geom, crs);
-            EditGeometryMetrics {
-                geometry_kind: "Polygon",
-                vertex_count: strip_closing_dup(&poly.exterior.points).len(),
-                geodesic_length_m: None,
-                planar_length_m: None,
-                geodesic_perimeter_m: Some(ext.perimeter_m),
-                geodesic_area_m2: Some(geo_area),
-                planar_perimeter_m: planar.map(|p| p.perimeter_m),
-                planar_area_m2: planar.map(|p| p.area_m2),
-                planar_warning: planar.and_then(|p| p.warning),
-                point_coords: None,
-            }
-        }
-        GeoJsonGeometry::MultiPolygon(polys) => {
-            let vtx: usize = polys
-                .iter()
-                .map(|p| strip_closing_dup(&p.exterior.points).len())
-                .sum();
-            let geo_perim: f64 = polys
-                .iter()
-                .map(|p| ring_perimeter_and_area(&p.exterior.points).perimeter_m)
-                .sum();
-            let geo_area = geodesic_geometry_area_m2(geom).unwrap_or(0.0);
-            let planar = planar_geometry_area_m2(geom, crs);
-            EditGeometryMetrics {
-                geometry_kind: "MultiPolygon",
-                vertex_count: vtx,
-                geodesic_length_m: None,
-                planar_length_m: None,
-                geodesic_perimeter_m: Some(geo_perim),
-                geodesic_area_m2: Some(geo_area),
-                planar_perimeter_m: planar.map(|p| p.perimeter_m),
-                planar_area_m2: planar.map(|p| p.area_m2),
-                planar_warning: planar.and_then(|p| p.warning),
-                point_coords: None,
-            }
-        }
-    }
-}
-
 fn find_text_name_column(table: &FeatureTable) -> Option<String> {
     if let Some(col) = table
         .schema()
@@ -1529,203 +1211,6 @@ fn find_text_name_column(table: &FeatureTable) -> Option<String> {
         .map(|c| c.name.clone())
 }
 
-#[inline]
-fn same_geo_point(a: GeoPoint, b: GeoPoint) -> bool {
-    (a.lat - b.lat).abs() < 1e-12 && (a.lon - b.lon).abs() < 1e-12
-}
-
-/// Strip redundant trailing closing vertex/vertices from a closed polygon ring
-/// (as stored by RFC 7946 GeoJSON and Starter Site rectangles) so handles,
-/// vertex counts, and mutators agree 1:1.
-fn strip_closing_dup(mut pts: &[GeoPoint]) -> &[GeoPoint] {
-    while pts.len() >= 2 && same_geo_point(pts[0], pts[pts.len() - 1]) {
-        pts = &pts[..pts.len() - 1];
-    }
-    pts
-}
-
-fn pop_closing_dup(pts: &mut Vec<GeoPoint>) {
-    while pts.len() >= 2 && same_geo_point(pts[0], pts[pts.len() - 1]) {
-        pts.pop();
-    }
-}
-
-fn dedup_draft_points(points: &[GeoPoint], closed_ring: bool) -> Vec<GeoPoint> {
-    let mut out = Vec::with_capacity(points.len());
-    for &pt in points {
-        if !pt.is_finite() {
-            continue;
-        }
-        if out.last().is_some_and(|&prev| same_geo_point(prev, pt)) {
-            continue;
-        }
-        out.push(pt);
-    }
-    if closed_ring {
-        pop_closing_dup(&mut out);
-    }
-    out
-}
-
-fn geometry_primary_points(geom: &GeoJsonGeometry) -> Option<(&[GeoPoint], bool)> {
-    match geom {
-        GeoJsonGeometry::Point(p) => Some((std::slice::from_ref(p), false)),
-        GeoJsonGeometry::MultiPoint(pts) => Some((pts.as_slice(), false)),
-        GeoJsonGeometry::LineString(pts) => Some((pts.as_slice(), false)),
-        GeoJsonGeometry::MultiLineString(lines) => lines.first().map(|l| (l.as_slice(), false)),
-        GeoJsonGeometry::Polygon(poly) => Some((strip_closing_dup(&poly.exterior.points), true)),
-        GeoJsonGeometry::MultiPolygon(polys) => polys
-            .first()
-            .map(|p| (strip_closing_dup(&p.exterior.points), true)),
-    }
-}
-
-fn geometry_primary_points_mut(geom: &mut GeoJsonGeometry) -> Option<(&mut Vec<GeoPoint>, bool)> {
-    match geom {
-        GeoJsonGeometry::MultiPoint(pts) => Some((pts, false)),
-        GeoJsonGeometry::LineString(pts) => Some((pts, false)),
-        GeoJsonGeometry::MultiLineString(lines) => lines.first_mut().map(|l| (l, false)),
-        GeoJsonGeometry::Polygon(poly) => Some((&mut poly.exterior.points, true)),
-        GeoJsonGeometry::MultiPolygon(polys) => {
-            polys.first_mut().map(|p| (&mut p.exterior.points, true))
-        }
-        GeoJsonGeometry::Point(_) => None,
-    }
-}
-
-fn set_geometry_primary_vertex(
-    geom: &mut GeoJsonGeometry,
-    vertex_index: usize,
-    new_point: GeoPoint,
-) -> bool {
-    if let GeoJsonGeometry::Point(p) = geom {
-        if vertex_index == 0 {
-            *p = new_point;
-            return true;
-        }
-        return false;
-    }
-    let Some((pts, is_closed)) = geometry_primary_points_mut(geom) else {
-        return false;
-    };
-    if vertex_index >= pts.len() {
-        return false;
-    }
-    let was_closed_dup = is_closed && pts.len() >= 2 && same_geo_point(pts[0], pts[pts.len() - 1]);
-    pts[vertex_index] = new_point;
-    if was_closed_dup {
-        let last = pts.len() - 1;
-        if vertex_index == 0 {
-            pts[last] = new_point;
-        } else if vertex_index == last {
-            pts[0] = new_point;
-        }
-    }
-    true
-}
-
-fn insert_geometry_primary_midpoint(
-    geom: &mut GeoJsonGeometry,
-    insert_after: usize,
-) -> Option<usize> {
-    let (pts, is_closed) = geometry_primary_points_mut(geom)?;
-    if pts.len() < 2 {
-        return None;
-    }
-    // Strip duplicate closing vertex on polygons before inserting so rings
-    // stay normalized.
-    if is_closed {
-        pop_closing_dup(pts);
-    }
-    let seg_count = if is_closed { pts.len() } else { pts.len() - 1 };
-    if insert_after >= seg_count {
-        return None;
-    }
-    let a = pts[insert_after];
-    let b = pts[(insert_after + 1) % pts.len()];
-    let mid = midpoint_geo(a, b);
-    let new_idx = insert_after + 1;
-    pts.insert(new_idx, mid);
-    Some(new_idx)
-}
-
-fn delete_geometry_primary_vertex(
-    geom: &mut GeoJsonGeometry,
-    vertex_index: usize,
-) -> Result<usize, String> {
-    if matches!(geom, GeoJsonGeometry::Point(_)) {
-        return Err(
-            "Cannot delete the sole vertex of a Point; delete the feature instead.".to_owned(),
-        );
-    }
-    let Some((pts, is_closed)) = geometry_primary_points_mut(geom) else {
-        return Err("Selected geometry has no editable vertices.".to_owned());
-    };
-    if is_closed {
-        pop_closing_dup(pts);
-    }
-    let min_allowed = if is_closed { 3 } else { 2 };
-    if pts.len() <= min_allowed {
-        return Err(if is_closed {
-            "A polygon ring must keep at least 3 vertices.".to_owned()
-        } else {
-            "A polyline must keep at least 2 vertices.".to_owned()
-        });
-    }
-    if vertex_index >= pts.len() {
-        return Err("Selected vertex index is out of range.".to_owned());
-    }
-    pts.remove(vertex_index);
-    Ok(pts.len())
-}
-
-fn midpoint_geo(a: GeoPoint, b: GeoPoint) -> GeoPoint {
-    // Antimeridian-safe midpoint in geographic degrees.
-    let mut dlon = b.lon - a.lon;
-    if dlon > 180.0 {
-        dlon -= 360.0;
-    } else if dlon < -180.0 {
-        dlon += 360.0;
-    }
-    let lon = ((a.lon + dlon * 0.5 + 180.0).rem_euclid(360.0)) - 180.0;
-    let lat = ((a.lat + b.lat) * 0.5).clamp(-90.0, 90.0);
-    GeoPoint::new(lat, lon)
-}
-
-fn project_geo_to_screen(
-    pt: GeoPoint,
-    vp: &veldmap_core::glam::DMat4,
-    eye: veldmap_core::glam::DVec3,
-    viewport_rect: [f32; 4],
-) -> Option<[f32; 2]> {
-    if !pt.is_finite() {
-        return None;
-    }
-    let (ecef_m, normal) = WGS84.surface_ecef_and_normal(pt.lat, pt.lon);
-    let rel = ecef_m - eye;
-    if normal.dot(-rel) <= 0.0 {
-        return None;
-    }
-    let clip = *vp * DVec4::new(rel.x, rel.y, rel.z, 1.0);
-    if !clip.w.is_finite() || clip.w <= 1e-4 {
-        return None;
-    }
-    let inv_w = 1.0 / clip.w;
-    let ndc_x = clip.x * inv_w;
-    let ndc_y = clip.y * inv_w;
-    let ndc_z = clip.z * inv_w;
-    if !(-1.05..=1.05).contains(&ndc_x)
-        || !(-1.05..=1.05).contains(&ndc_y)
-        || !(0.0..=1.0).contains(&ndc_z)
-    {
-        return None;
-    }
-    let [rect_left, rect_top, rect_w, rect_h] = viewport_rect;
-    let x_pt = rect_left + ((ndc_x + 1.0) * 0.5) as f32 * rect_w;
-    let y_pt = rect_top + ((1.0 - ndc_y) * 0.5) as f32 * rect_h;
-    (x_pt.is_finite() && y_pt.is_finite()).then_some([x_pt, y_pt])
-}
-
 #[cfg(test)]
-#[path = "edit_tests.rs"]
+#[path = "../edit_tests.rs"]
 mod tests;

@@ -37,6 +37,7 @@ use crate::vectors::{
     FeatureRef, ParcelTableSnapshot, PolygonAoiOption, VectorLayerId, VectorLayerSummary,
 };
 
+use super::analytics::charts::series_color;
 use super::analytics::{
     AnalyticsPanelState, AnalyticsUiAction, show_analytics_controls, show_analytics_empty_hint,
     show_analytics_progress_and_error, show_analytics_result_vertical,
@@ -617,6 +618,82 @@ fn show_general_analytics_section(
     for act in analytics_actions {
         actions.push(ContextDrawerAction::Analytics(act));
     }
+}
+
+/// Shared sortable grid header button for Agronomy and Forestry drawer tables.
+pub(super) fn sort_header_button<C: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    col: C,
+    default_asc: bool,
+    current_col: &mut C,
+    sort_asc: &mut bool,
+) {
+    let active = *current_col == col;
+    let text = if active {
+        if *sort_asc {
+            format!("{label} ▲")
+        } else {
+            format!("{label} ▼")
+        }
+    } else {
+        label.to_owned()
+    };
+    if ui
+        .add(
+            egui::Button::selectable(active, egui::RichText::new(text).small().strong())
+                .frame(false),
+        )
+        .clicked()
+    {
+        if active {
+            *sort_asc = !*sort_asc;
+        } else {
+            *current_col = col;
+            *sort_asc = default_asc;
+        }
+    }
+}
+
+/// Render a polygon/stand name cell with series color swatch, unified
+/// [`FeatureRef`] selection sync, optional hover tooltip, and click-to-toggle
+/// [`AnalyticsUiAction::SelectPolygon`]. Returns `true` while hovered.
+pub(super) fn show_polygon_name_cell(
+    ui: &mut egui::Ui,
+    inputs: &ContextDrawerInputs<'_>,
+    polygon_index: usize,
+    feature_row_index: usize,
+    label: &str,
+    hover_text: Option<&str>,
+    analytics_actions: &mut Vec<AnalyticsUiAction>,
+) -> bool {
+    let is_sel = inputs.selected_polygon == Some(polygon_index)
+        || inputs.result_vector_id.is_some_and(|lid| {
+            inputs.selected_feature
+                == Some(FeatureRef {
+                    layer_id: lid,
+                    row_index: feature_row_index,
+                })
+        });
+    let resp = ui
+        .horizontal(|ui| {
+            let (swatch_rect, _) =
+                ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(swatch_rect, 1.5, series_color(polygon_index));
+            let lbl = ui.selectable_label(is_sel, egui::RichText::new(label).small());
+            if let Some(tip) = hover_text {
+                lbl.on_hover_text(tip)
+            } else {
+                lbl
+            }
+        })
+        .inner;
+    if resp.clicked() {
+        let toggled = if is_sel { None } else { Some(polygon_index) };
+        analytics_actions.push(AnalyticsUiAction::SelectPolygon(toggled));
+    }
+    resp.hovered()
 }
 
 #[cfg(test)]

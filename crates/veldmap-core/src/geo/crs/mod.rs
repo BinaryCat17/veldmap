@@ -17,7 +17,7 @@ pub use self::error::CrsError;
 pub use self::presets::{CrsPreset, builtin_crs_presets, search_crs_presets};
 pub use self::proj4::{Proj4Projection, trim_crs_text};
 pub use self::projection::{Projection, System, WEB_MERCATOR_LIMIT_DEG, web_mercator_lat_deg};
-pub use self::spec::{CrsSpec, CrsTextKind, CustomTmParams, DatumPreset};
+pub use self::spec::{CrsSpec, CrsTextKind, CustomTmParams, DatumPreset, WGS84_GEOG_WKT1};
 
 #[cfg(test)]
 use self::spec::looks_like_wkt;

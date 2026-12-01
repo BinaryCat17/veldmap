@@ -320,24 +320,7 @@ pub(crate) fn build_analytics_choropleth_colors(
 
     let (lo, hi) = match metric {
         ChoroplethMetric::Off | ChoroplethMetric::SlopeDeg => return None,
-        ChoroplethMetric::Mean => {
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for &(_, v) in &values {
-                if let Some(x) = v {
-                    min_v = min_v.min(x);
-                    max_v = max_v.max(x);
-                }
-            }
-            if !min_v.is_finite() || !max_v.is_finite() {
-                return None;
-            }
-            if (max_v - min_v).abs() < 1e-9 {
-                (min_v - 0.5, max_v + 0.5)
-            } else {
-                (min_v, max_v)
-            }
-        }
+        ChoroplethMetric::Mean => finite_min_max_range(&values)?,
         ChoroplethMetric::DeltaVsRef => {
             let max_abs = values
                 .iter()
@@ -357,28 +340,14 @@ pub(crate) fn build_analytics_choropleth_colors(
         }
     };
 
-    let alpha = (fill_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let nodata_rgba = [148, 160, 174, (alpha / 2).max(24)];
-    // Non-polygon rows stay transparent; polygon rows receive either their mapped
-    // color or the neutral nodata fill.
-    let mut table_colors = vec![[0, 0, 0, 0]; table_row_count];
-    let span = (hi - lo).max(1e-9);
-
-    for (row_idx, val_opt) in values {
-        if row_idx >= table_row_count {
-            continue;
-        }
-        table_colors[row_idx] = match val_opt {
-            Some(v) => {
-                let t = ((v - lo) / span).clamp(0.0, 1.0) as f32;
-                let rgb = sample_colormap_srgb(colormap, t, false);
-                [rgb[0], rgb[1], rgb[2], alpha]
-            }
-            None => nodata_rgba,
-        };
-    }
-
-    Some(table_colors)
+    Some(map_values_to_choropleth_rgba(
+        &values,
+        table_row_count,
+        lo,
+        hi,
+        colormap,
+        fill_alpha,
+    ))
 }
 
 /// Standard USGS/EFFIS burn-severity class derived from `dNBR = Pre − Post`.
@@ -618,33 +587,55 @@ pub(crate) fn build_forestry_choropleth_colors(
             }
             (0.0, max_s.max(30.0))
         }
-        ChoroplethMetric::Mean => {
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for &(_, v) in &values {
-                if let Some(x) = v {
-                    min_v = min_v.min(x);
-                    max_v = max_v.max(x);
-                }
-            }
-            if !min_v.is_finite() || !max_v.is_finite() {
-                return None;
-            }
-            if (max_v - min_v).abs() < 1e-9 {
-                (min_v - 0.5, max_v + 0.5)
-            } else {
-                (min_v, max_v)
-            }
-        }
+        ChoroplethMetric::Mean => finite_min_max_range(&values)?,
         ChoroplethMetric::Off | ChoroplethMetric::DeltaVsRef => return None,
     };
 
+    Some(map_values_to_choropleth_rgba(
+        &values,
+        table_row_count,
+        lo,
+        hi,
+        colormap,
+        fill_alpha,
+    ))
+}
+
+fn finite_min_max_range(values: &[(usize, Option<f64>)]) -> Option<(f64, f64)> {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &(_, v) in values {
+        if let Some(x) = v {
+            min_v = min_v.min(x);
+            max_v = max_v.max(x);
+        }
+    }
+    if !min_v.is_finite() || !max_v.is_finite() {
+        return None;
+    }
+    if (max_v - min_v).abs() < 1e-9 {
+        Some((min_v - 0.5, max_v + 0.5))
+    } else {
+        Some((min_v, max_v))
+    }
+}
+
+fn map_values_to_choropleth_rgba(
+    values: &[(usize, Option<f64>)],
+    table_row_count: usize,
+    lo: f64,
+    hi: f64,
+    colormap: ColormapId,
+    fill_alpha: f32,
+) -> Vec<[u8; 4]> {
     let alpha = (fill_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     let nodata_rgba = [148, 160, 174, (alpha / 2).max(24)];
+    // Non-polygon rows stay transparent; polygon rows receive either their mapped
+    // color or the neutral nodata fill.
     let mut table_colors = vec![[0, 0, 0, 0]; table_row_count];
     let span = (hi - lo).max(1e-9);
 
-    for (row_idx, val_opt) in values {
+    for &(row_idx, val_opt) in values {
         if row_idx >= table_row_count {
             continue;
         }
@@ -658,5 +649,5 @@ pub(crate) fn build_forestry_choropleth_colors(
         };
     }
 
-    Some(table_colors)
+    table_colors
 }

@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::analytics::{
     AnalyticsMetric, AnalyticsMode, AnalyticsProgress, AnalyticsResult, EpochRowStatus, WeightMode,
+    ZonalSeriesResult,
 };
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry};
@@ -454,26 +455,15 @@ pub(in crate::ui) fn show_analytics_result_vertical(
                 .strong(),
             );
 
-            let mut next_hover: Option<usize> = None;
-            let interaction = charts::paint_zonal_chart(
+            let mut next_hover = paint_interactive_zonal_chart(
                 ui,
                 zonal,
                 selected_polygon,
                 hovered_polygon,
                 chart_w,
                 chart_h,
+                actions,
             );
-            if interaction.hovered_polygon.is_some() {
-                next_hover = interaction.hovered_polygon;
-            }
-            if let Some(clicked) = interaction.clicked_polygon {
-                let toggled = if selected_polygon == Some(clicked) {
-                    None
-                } else {
-                    Some(clicked)
-                };
-                actions.push(AnalyticsUiAction::SelectPolygon(toggled));
-            }
 
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
@@ -547,6 +537,37 @@ pub(in crate::ui) fn show_analytics_result_vertical(
             }
         }
     }
+}
+
+/// Paint the zonal chart and translate click interactions into a toggled
+/// [`AnalyticsUiAction::SelectPolygon`], returning the currently hovered
+/// polygon index (if any).
+pub(in crate::ui) fn paint_interactive_zonal_chart(
+    ui: &mut egui::Ui,
+    zonal: &ZonalSeriesResult,
+    selected_polygon: Option<usize>,
+    hovered_polygon: Option<usize>,
+    chart_w: f32,
+    chart_h: f32,
+    actions: &mut Vec<AnalyticsUiAction>,
+) -> Option<usize> {
+    let interaction = charts::paint_zonal_chart(
+        ui,
+        zonal,
+        selected_polygon,
+        hovered_polygon,
+        chart_w,
+        chart_h,
+    );
+    if let Some(clicked) = interaction.clicked_polygon {
+        let toggled = if selected_polygon == Some(clicked) {
+            None
+        } else {
+            Some(clicked)
+        };
+        actions.push(AnalyticsUiAction::SelectPolygon(toggled));
+    }
+    interaction.hovered_polygon
 }
 
 pub(in crate::ui) fn status_color(status: EpochRowStatus) -> egui::Color32 {

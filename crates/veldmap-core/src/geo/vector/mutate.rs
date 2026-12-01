@@ -8,80 +8,24 @@ use crate::geo::geojson::GeoJsonGeometry;
 
 use super::spatial::FeatureSpatialIndex;
 use super::table::{
-    AttributeColumn, AttributeValue, ColumnSchema, FeatureTable, FeatureTableError,
+    AttributeColumn, AttributeValue, ColumnSchema, FeatureTable, FeatureTableError, coerce_bool,
+    coerce_float, coerce_int, coerce_string,
 };
 
 impl AttributeColumn {
-    /// Overwrite row `row` with `value`, coercing compatible types identically
-    /// to [`Self::push`]. Returns `false` if `row` is out of bounds.
+    /// Overwrite row `row` with `value`, coercing compatible types (and
+    /// additionally parsing `AttributeValue::Text` into `Bool`/`Int`/`Float`
+    /// for interactive cell editing). Returns `false` if `row` is out of bounds.
     pub fn set(&mut self, row: usize, value: AttributeValue) -> bool {
         if row >= self.len() {
             return false;
         }
         match self {
-            Self::Bool(col) => {
-                col[row] = match value {
-                    AttributeValue::Bool(b) => Some(b),
-                    AttributeValue::Int(i) => Some(i != 0),
-                    AttributeValue::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" | "yes" | "t" => Some(true),
-                        "false" | "0" | "no" | "f" => Some(false),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-            }
-            Self::Int(col) => {
-                col[row] = match value {
-                    AttributeValue::Int(i) => Some(i),
-                    AttributeValue::Bool(b) => Some(i64::from(b)),
-                    AttributeValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
-                        if f >= i64::MIN as f64 && f < i64::MAX as f64 {
-                            Some(f as i64)
-                        } else {
-                            None
-                        }
-                    }
-                    AttributeValue::Text(s) => s.trim().parse::<i64>().ok(),
-                    _ => None,
-                };
-            }
-            Self::Float(col) => {
-                col[row] = match value {
-                    AttributeValue::Float(f) => f.is_finite().then_some(f),
-                    AttributeValue::Int(i) => Some(i as f64),
-                    AttributeValue::Text(s) => {
-                        s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
-                    }
-                    _ => None,
-                };
-            }
-            Self::Text(col) => {
-                col[row] = match value {
-                    AttributeValue::Null => None,
-                    AttributeValue::Text(s)
-                    | AttributeValue::Date(s)
-                    | AttributeValue::DateTime(s) => Some(s),
-                    other => Some(other.format_display()),
-                };
-            }
-            Self::Date(col) => {
-                col[row] = match value {
-                    AttributeValue::Null => None,
-                    AttributeValue::Date(s)
-                    | AttributeValue::Text(s)
-                    | AttributeValue::DateTime(s) => Some(s),
-                    other => Some(other.format_display()),
-                };
-            }
-            Self::DateTime(col) => {
-                col[row] = match value {
-                    AttributeValue::Null => None,
-                    AttributeValue::DateTime(s)
-                    | AttributeValue::Text(s)
-                    | AttributeValue::Date(s) => Some(s),
-                    other => Some(other.format_display()),
-                };
+            Self::Bool(col) => col[row] = coerce_bool(value, true),
+            Self::Int(col) => col[row] = coerce_int(value, true),
+            Self::Float(col) => col[row] = coerce_float(value, true),
+            Self::Text(col) | Self::Date(col) | Self::DateTime(col) => {
+                col[row] = coerce_string(value);
             }
         }
         true

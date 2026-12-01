@@ -20,49 +20,18 @@ use crate::analytics::{
 use crate::colormap::ColormapId;
 use crate::layers::{LayerId, LayerSummaryKind};
 use crate::terrain::ReliefMode;
-use crate::vectors::FeatureRef;
 
-use super::super::analytics::charts::{fmt_opt_4, paint_zonal_chart, series_color};
+use super::super::analytics::charts::fmt_opt_4;
 use super::super::analytics::{
-    AnalyticsUiAction, show_analytics_controls, show_analytics_empty_hint,
-    show_analytics_progress_and_error, show_analytics_result_vertical, status_color,
+    AnalyticsUiAction, paint_interactive_zonal_chart, show_analytics_controls,
+    show_analytics_empty_hint, show_analytics_progress_and_error, show_analytics_result_vertical,
+    status_color,
 };
 use super::super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 use super::{
     ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, show_missing_starter_actions,
+    show_polygon_name_cell, sort_header_button,
 };
-
-fn forestry_sort_header_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    col: ForestrySortColumn,
-    state: &mut ContextDrawerState,
-) {
-    let active = state.forestry_sort_col == col;
-    let text = if active {
-        if state.forestry_sort_asc {
-            format!("{label} ▲")
-        } else {
-            format!("{label} ▼")
-        }
-    } else {
-        label.to_owned()
-    };
-    if ui
-        .add(
-            egui::Button::selectable(active, egui::RichText::new(text).small().strong())
-                .frame(false),
-        )
-        .clicked()
-    {
-        if active {
-            state.forestry_sort_asc = !state.forestry_sort_asc;
-        } else {
-            state.forestry_sort_col = col;
-            state.forestry_sort_asc = matches!(col, ForestrySortColumn::Stand);
-        }
-    }
-}
 
 fn severity_color(sev: BurnSeverityClass) -> egui::Color32 {
     match sev {
@@ -492,26 +461,15 @@ pub(super) fn show_forestry_section(
     // Vertically stacked chart above the Multi-Metric Stand Table.
     let chart_w = ui.available_width().max(200.0);
     let chart_h = 155.0;
-    let mut next_hover: Option<usize> = None;
-    let interaction = paint_zonal_chart(
+    let mut next_hover = paint_interactive_zonal_chart(
         ui,
         zonal,
         inputs.selected_polygon,
         inputs.hovered_polygon,
         chart_w,
         chart_h,
+        &mut analytics_actions,
     );
-    if interaction.hovered_polygon.is_some() {
-        next_hover = interaction.hovered_polygon;
-    }
-    if let Some(clicked) = interaction.clicked_polygon {
-        let toggled = if inputs.selected_polygon == Some(clicked) {
-            None
-        } else {
-            Some(clicked)
-        };
-        analytics_actions.push(AnalyticsUiAction::SelectPolygon(toggled));
-    }
 
     let mut rows = build_forestry_stand_table(zonal);
     sort_forestry_stand_table(&mut rows, state.forestry_sort_col, state.forestry_sort_asc);
@@ -527,67 +485,75 @@ pub(super) fn show_forestry_section(
                 .striped(true)
                 .spacing([6.0, 3.0])
                 .show(ui, |ui| {
-                    forestry_sort_header_button(ui, "Stand", ForestrySortColumn::Stand, state);
-                    forestry_sort_header_button(ui, "Area ha", ForestrySortColumn::AreaHa, state);
-                    forestry_sort_header_button(
+                    let sort_col = &mut state.forestry_sort_col;
+                    let sort_asc = &mut state.forestry_sort_asc;
+                    sort_header_button(
+                        ui,
+                        "Stand",
+                        ForestrySortColumn::Stand,
+                        true,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "Area ha",
+                        ForestrySortColumn::AreaHa,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
                         ui,
                         primary_col_label,
                         ForestrySortColumn::Primary,
-                        state,
+                        false,
+                        sort_col,
+                        sort_asc,
                     );
-                    forestry_sort_header_button(ui, "Slope °", ForestrySortColumn::SlopeDeg, state);
-                    forestry_sort_header_button(ui, "QA%", ForestrySortColumn::QaPct, state);
+                    sort_header_button(
+                        ui,
+                        "Slope °",
+                        ForestrySortColumn::SlopeDeg,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
+                    sort_header_button(
+                        ui,
+                        "QA%",
+                        ForestrySortColumn::QaPct,
+                        false,
+                        sort_col,
+                        sort_asc,
+                    );
                     if show_severity {
-                        forestry_sort_header_button(
+                        sort_header_button(
                             ui,
                             "Severity",
                             ForestrySortColumn::Severity,
-                            state,
+                            false,
+                            sort_col,
+                            sort_asc,
                         );
                     }
                     ui.end_row();
 
                     for row in &rows {
-                        let is_sel = inputs.selected_polygon == Some(row.polygon_index)
-                            || inputs.result_vector_id.is_some_and(|lid| {
-                                inputs.selected_feature
-                                    == Some(FeatureRef {
-                                        layer_id: lid,
-                                        row_index: row.feature_row_index,
-                                    })
-                            });
                         let provenance_tip = match &row.scene_id {
                             Some(sid) => format!("Date: {}\nScenes: {sid}", row.date_label),
                             None => format!("Date: {}", row.date_label),
                         };
-                        let resp = ui
-                            .horizontal(|ui| {
-                                let (swatch_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(7.0, 7.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(
-                                    swatch_rect,
-                                    1.5,
-                                    series_color(row.polygon_index),
-                                );
-                                ui.selectable_label(
-                                    is_sel,
-                                    egui::RichText::new(&row.stand_name).small(),
-                                )
-                                .on_hover_text(provenance_tip)
-                            })
-                            .inner;
-                        if resp.hovered() {
+                        if show_polygon_name_cell(
+                            ui,
+                            inputs,
+                            row.polygon_index,
+                            row.feature_row_index,
+                            &row.stand_name,
+                            Some(&provenance_tip),
+                            &mut analytics_actions,
+                        ) {
                             next_hover = Some(row.polygon_index);
-                        }
-                        if resp.clicked() {
-                            let toggled = if is_sel {
-                                None
-                            } else {
-                                Some(row.polygon_index)
-                            };
-                            analytics_actions.push(AnalyticsUiAction::SelectPolygon(toggled));
                         }
 
                         ui.monospace(egui::RichText::new(format!("{:.1}", row.area_ha)).small());

@@ -271,69 +271,16 @@ impl AttributeColumn {
     }
 
     /// Append one [`AttributeValue`], coercing compatible types cleanly (e.g.
-    /// `Int` → `Float`, any non-null scalar → `Text`).
+    /// `Int` → `Float`, any non-null scalar → `Text`). Unlike
+    /// [`Self::set`], bulk ingestion does not parse arbitrary `Text` strings
+    /// into `Bool`/`Int`/`Float`.
     pub fn push(&mut self, value: AttributeValue) {
         match self {
-            Self::Bool(col) => {
-                let parsed = match value {
-                    AttributeValue::Bool(b) => Some(b),
-                    AttributeValue::Int(i) => Some(i != 0),
-                    _ => None,
-                };
-                col.push(parsed);
-            }
-            Self::Int(col) => {
-                let parsed = match value {
-                    AttributeValue::Int(i) => Some(i),
-                    AttributeValue::Bool(b) => Some(i64::from(b)),
-                    AttributeValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
-                        if f >= i64::MIN as f64 && f < i64::MAX as f64 {
-                            Some(f as i64)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                col.push(parsed);
-            }
-            Self::Float(col) => {
-                let parsed = match value {
-                    AttributeValue::Float(f) => f.is_finite().then_some(f),
-                    AttributeValue::Int(i) => Some(i as f64),
-                    _ => None,
-                };
-                col.push(parsed);
-            }
-            Self::Text(col) => {
-                let parsed = match value {
-                    AttributeValue::Null => None,
-                    AttributeValue::Text(s)
-                    | AttributeValue::Date(s)
-                    | AttributeValue::DateTime(s) => Some(s),
-                    other => Some(other.format_display()),
-                };
-                col.push(parsed);
-            }
-            Self::Date(col) => {
-                let parsed = match value {
-                    AttributeValue::Null => None,
-                    AttributeValue::Date(s)
-                    | AttributeValue::Text(s)
-                    | AttributeValue::DateTime(s) => Some(s),
-                    other => Some(other.format_display()),
-                };
-                col.push(parsed);
-            }
-            Self::DateTime(col) => {
-                let parsed = match value {
-                    AttributeValue::Null => None,
-                    AttributeValue::DateTime(s)
-                    | AttributeValue::Text(s)
-                    | AttributeValue::Date(s) => Some(s),
-                    other => Some(other.format_display()),
-                };
-                col.push(parsed);
+            Self::Bool(col) => col.push(coerce_bool(value, false)),
+            Self::Int(col) => col.push(coerce_int(value, false)),
+            Self::Float(col) => col.push(coerce_float(value, false)),
+            Self::Text(col) | Self::Date(col) | Self::DateTime(col) => {
+                col.push(coerce_string(value));
             }
         }
     }
@@ -362,6 +309,63 @@ impl AttributeColumn {
             _ => return None,
         }
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+}
+
+/// Coerce an [`AttributeValue`] into an optional `bool`. When `parse_text` is
+/// `true` (used by interactive cell editing), common boolean tokens are parsed
+/// case-insensitively.
+pub(super) fn coerce_bool(value: AttributeValue, parse_text: bool) -> Option<bool> {
+    match value {
+        AttributeValue::Bool(b) => Some(b),
+        AttributeValue::Int(i) => Some(i != 0),
+        AttributeValue::Text(s) if parse_text => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "t" => Some(true),
+            "false" | "0" | "no" | "f" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Coerce an [`AttributeValue`] into an optional `i64` without saturating
+/// overflow (`f64` values outside `[i64::MIN, 2^63)` or with a fractional part
+/// map to `None`).
+pub(super) fn coerce_int(value: AttributeValue, parse_text: bool) -> Option<i64> {
+    match value {
+        AttributeValue::Int(i) => Some(i),
+        AttributeValue::Bool(b) => Some(i64::from(b)),
+        AttributeValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+            if f >= i64::MIN as f64 && f < i64::MAX as f64 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+        AttributeValue::Text(s) if parse_text => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Coerce an [`AttributeValue`] into an optional finite `f64`.
+pub(super) fn coerce_float(value: AttributeValue, parse_text: bool) -> Option<f64> {
+    match value {
+        AttributeValue::Float(f) => f.is_finite().then_some(f),
+        AttributeValue::Int(i) => Some(i as f64),
+        AttributeValue::Text(s) if parse_text => {
+            s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
+        }
+        _ => None,
+    }
+}
+
+/// Coerce an [`AttributeValue`] into an optional `String` for `Text`, `Date`,
+/// and `DateTime` columns.
+pub(super) fn coerce_string(value: AttributeValue) -> Option<String> {
+    match value {
+        AttributeValue::Null => None,
+        AttributeValue::Text(s) | AttributeValue::Date(s) | AttributeValue::DateTime(s) => Some(s),
+        other => Some(other.format_display()),
     }
 }
 

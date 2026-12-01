@@ -254,15 +254,7 @@ impl VeldmapApp {
                 true
             }
             ViewportEvent::EditVectorClick { point, screen_pos } => {
-                let ppp = super::super::clamped_ppp(ctx);
-                let vp_h_pt = self
-                    .viewport
-                    .viewport_rect()
-                    .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
-                        f64::from(r.height())
-                    })
-                    .max(1.0);
-                let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
+                let tol_m = self.click_hit_tolerance_m(ctx);
                 let changed = self.scene.mutate_vector_edit(|ed, vecs| {
                     ed.handle_map_click(
                         point,
@@ -312,15 +304,7 @@ impl VeldmapApp {
                 // automatically with Right Context Drawer rows) and opens
                 // Click-to-Inspect with pixel + attribute + acquisition-date
                 // provenance and a gated "Plot 1D Time-Series" button.
-                let ppp = super::super::clamped_ppp(ctx);
-                let vp_h_pt = self
-                    .viewport
-                    .viewport_rect()
-                    .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
-                        f64::from(r.height())
-                    })
-                    .max(1.0);
-                let tol_m = (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0);
+                let tol_m = self.click_hit_tolerance_m(ctx);
                 let swipe_filter = self.swipe_cursor_filter_at(ctx, screen_pos);
                 self.scene
                     .start_click_inspect(clicked_pt, tol_m, swipe_filter);
@@ -487,24 +471,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 VectorEditorAction::SaveInPlace => {
-                    let res = self
-                        .scene
-                        .mutate_vector_edit(|ed, vecs| ed.save_in_place(vecs));
-                    match res {
-                        Ok(path) => {
-                            self.persist_session_snapshot(false, std::slice::from_ref(&path));
-                            self.set_status_notice(format!(
-                                "Saved {}",
-                                crate::display_name_from_path(&path)
-                            ));
-                            self.maybe_resume_guarded_action_after_save(ctx);
-                        }
-                        Err(err) => {
-                            self.scene
-                                .mutate_vector_edit(|ed, _| ed.set_notice(err.clone()));
-                            self.set_status_notice(err);
-                        }
-                    }
+                    self.save_active_vector_in_place(ctx);
                     needs_repaint = true;
                 }
                 VectorEditorAction::SaveAsGeoPackage => {
@@ -580,25 +547,7 @@ impl VeldmapApp {
                 self.start_editing_vector_layer(id, VectorEditTool::SelectAndEdit);
                 let summary = self.scene.vector_editor_summary();
                 if matches!(summary.save_policy, EditSavePolicy::InPlaceAllowed { .. }) {
-                    let res = self
-                        .scene
-                        .mutate_vector_edit(|ed, vecs| ed.save_in_place(vecs));
-                    match res {
-                        Ok(path) => {
-                            self.persist_session_snapshot(false, std::slice::from_ref(&path));
-                            self.set_status_notice(format!(
-                                "Saved {}",
-                                crate::display_name_from_path(&path)
-                            ));
-                            self.maybe_resume_guarded_action_after_save(ctx);
-                        }
-                        Err(err) => {
-                            self.close_guard.clear_resume_after_save();
-                            self.scene
-                                .mutate_vector_edit(|ed, _| ed.set_notice(err.clone()));
-                            self.set_status_notice(err);
-                        }
-                    }
+                    self.save_active_vector_in_place(ctx);
                 } else {
                     self.trigger_save_vector_layer_dialog(id, VectorFormatKind::GeoPackage, frame);
                 }
@@ -644,6 +593,42 @@ impl VeldmapApp {
                 if changed && is_persisted {
                     self.persist_session_snapshot(false, &[]);
                 }
+            }
+        }
+    }
+
+    /// Compute the ground hit-test tolerance in metres (~8 logical px at the
+    /// active viewport height, clamped to `[1 m, 50 km]`) shared by Click-to-Inspect
+    /// and Boundary Editor clicks.
+    fn click_hit_tolerance_m(&self, ctx: &egui::Context) -> f64 {
+        let ppp = super::super::clamped_ppp(ctx);
+        let vp_h_pt = self
+            .viewport
+            .viewport_rect()
+            .map_or(self.viewport.viewport_height_px() / f64::from(ppp), |r| {
+                f64::from(r.height())
+            })
+            .max(1.0);
+        (self.camera.metres_per_pixel(vp_h_pt) * 8.0).clamp(1.0, 50_000.0)
+    }
+
+    /// Persist the active Boundary Editor layer in place, updating session
+    /// state and resuming (or clearing on error) any guarded close/switch flow.
+    fn save_active_vector_in_place(&mut self, ctx: &egui::Context) {
+        let res = self
+            .scene
+            .mutate_vector_edit(|ed, vecs| ed.save_in_place(vecs));
+        match res {
+            Ok(path) => {
+                self.persist_session_snapshot(false, std::slice::from_ref(&path));
+                self.set_status_notice(format!("Saved {}", crate::display_name_from_path(&path)));
+                self.maybe_resume_guarded_action_after_save(ctx);
+            }
+            Err(err) => {
+                self.close_guard.clear_resume_after_save();
+                self.scene
+                    .mutate_vector_edit(|ed, _| ed.set_notice(err.clone()));
+                self.set_status_notice(err);
             }
         }
     }
