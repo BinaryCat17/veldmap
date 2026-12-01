@@ -1517,3 +1517,42 @@ fn v1_remote_cog_local_lens_and_inactive_role_overrides_round_trip() {
         other => panic!("expected LocalRaster, got {other:?}"),
     }
 }
+
+#[test]
+fn v1_local_raster_persists_reversible_local_lens() {
+    use veldmap_core::tile::BandKey;
+
+    use crate::layers::{LocalBandRoleOverride, LocalLensSpec, OverlayPersistEntry};
+
+    let tmp = TestTempDir::new("veldmap-local-lens-v1");
+    let paths = StoragePaths::with_root(tmp.path());
+    let mut session = AppSession::default();
+    session.open_layers.push(SavedLayerEntry::from_persist(
+        OverlayPersistEntry::LocalRaster {
+            path: PathBuf::from("/tmp/drone_5band.tif"),
+            visible: true,
+            opacity: 0.9,
+            crs_override: None,
+            style: None,
+            local_lens: Some(Box::new(LocalLensSpec {
+                recipe_id: "ndre".to_owned(),
+                role_overrides: vec![LocalBandRoleOverride {
+                    role: "rededge1".to_owned(),
+                    band: BandKey::Index(2),
+                    band_name: None,
+                }],
+                style: None,
+            })),
+        },
+    ));
+    session.save(&paths).expect("save session with local_lens");
+    let loaded = AppSession::load_or_default(&paths);
+    let SavedLayerEntry::LocalRaster(entry) = &loaded.open_layers[0] else {
+        panic!("expected LocalRaster");
+    };
+    let lens = entry.local_lens().expect("local_lens must round-trip");
+    assert_eq!(lens.recipe_id, "ndre");
+    assert_eq!(lens.role_overrides.len(), 1);
+    assert_eq!(lens.role_overrides[0].role, "rededge1");
+    assert_eq!(lens.role_overrides[0].band, BandKey::Index(2));
+}

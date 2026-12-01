@@ -196,7 +196,7 @@ impl SavedSite {
 
     /// Export this Site as a portable `.veldmap.json` [`ProjectFile`] (reusing
     /// `ProjectFile` path relativization and URL sanitization without nesting
-    /// `saved_sites`).
+    /// `sites.json` entries).
     #[cfg(test)]
     pub(crate) fn to_project_file(&self) -> ProjectFile {
         ProjectFile::from_workspace(self.workspace.clone())

@@ -216,6 +216,22 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
     assert_eq!(reloaded_sites.sites.len(), 1);
     assert_eq!(reloaded_sites.sites[0].id, "farm_north");
 
+    // Mutating session.json when sites.json ALREADY exists must NOT rewrite sites.json.
+    let sentinel_sites =
+        b"{\n  \"version\": 1,\n  \"sites\": [{ \"id\": \"farm_north\", \"name\": \"North Farm\", \"workspace\": {} }]\n}\n";
+    std::fs::write(&sites_path, sentinel_sites).expect("write custom-formatted sites.json");
+    let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+    assert!(storage.mutate_session(|s| {
+        s.record_recent_file(std::path::Path::new("/tmp/second_session.tif"));
+    }));
+    storage.begin_shutdown();
+    storage.finish_shutdown();
+    assert_eq!(
+        std::fs::read(&sites_path).expect("read existing sites.json"),
+        sentinel_sites,
+        "saving session.json must not rewrite an existing sites.json"
+    );
+
     // Corrupt session.json on disk; reopening backs up session.json.corrupt
     // while keeping sites.json intact.
     std::fs::write(&session_path, b"{not valid session").expect("corrupt session");
@@ -236,7 +252,7 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
     std::fs::create_dir_all(&blocked_sites).expect("create blocking dir at sites.json");
     std::fs::write(blocked_sites.join("blocker"), b"x").expect("populate blocker");
 
-    let mut faulty = AppStorage::open(wakeup, Some(fault_paths));
+    let mut faulty = AppStorage::open(wakeup, Some(fault_paths.clone()));
     assert!(faulty.persistence_fault_summary().is_none());
     assert!(faulty.mutate_sites(|f| {
         assert!(f.upsert_site(SavedSite::new(
@@ -253,6 +269,41 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
         .persistence_fault_summary()
         .expect("sites save error surfaced");
     assert!(summary.contains("sites"), "summary={summary}");
+
+    // A successful session.json save must NOT clear an active sites.json fault.
+    assert!(faulty.mutate_session(|s| {
+        s.record_recent_file(std::path::Path::new("/tmp/independent_session.tif"));
+    }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fault_paths.session_path().exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fault_paths.session_path().exists());
+    let still_faulted = faulty
+        .persistence_fault_summary()
+        .expect("successful session save must keep sites fault active");
+    assert!(still_faulted.contains("sites"), "summary={still_faulted}");
+
+    // Dismissing clears the sites fault; another failed sites save re-surfaces it.
+    faulty.dismiss_persistence_fault();
+    assert!(faulty.persistence_fault_summary().is_none());
+    assert!(faulty.mutate_sites(|f| {
+        assert!(f.upsert_site(SavedSite::new(
+            "site_a2",
+            "Site A2",
+            WorkspaceSnapshot::default(),
+        )));
+    }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while faulty.persistence_fault_summary().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        faulty
+            .persistence_fault_summary()
+            .as_deref()
+            .is_some_and(|s| s.contains("sites"))
+    );
 
     std::fs::remove_dir_all(&blocked_sites).expect("remove blocking dir");
     assert!(faulty.mutate_sites(|f| {
@@ -273,4 +324,29 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
 
     faulty.begin_shutdown();
     faulty.finish_shutdown();
+
+    // Direct 3-slot PersistenceFaults summary formatting & independent slot clearing.
+    let faults = PersistenceFaults::default();
+    assert!(faults.set_settings_result(Some("disk full".to_owned())));
+    assert_eq!(
+        faults.summary().as_deref(),
+        Some("Failed to save settings (disk full)")
+    );
+    assert!(faults.set_sites_result(Some("denied".to_owned())));
+    assert_eq!(
+        faults.summary().as_deref(),
+        Some("Failed to save settings (disk full) and sites (denied)")
+    );
+    assert!(faults.set_session_result(Some("locked".to_owned())));
+    assert_eq!(
+        faults.summary().as_deref(),
+        Some("Failed to save settings (disk full), session (locked), and sites (denied)")
+    );
+    assert!(faults.set_settings_result(None));
+    assert_eq!(
+        faults.summary().as_deref(),
+        Some("Failed to save session (locked) and sites (denied)")
+    );
+    faults.dismiss();
+    assert!(faults.summary().is_none());
 }
