@@ -1,5 +1,5 @@
-//! Shared headless `egui::Context::run_ui` 2-frame test harness for
-//! presentation-only `ui/` tests across Milestone v0.9 (`6B-1a-1`–`6B-2b`).
+//! Shared headless `egui::Context::run_ui` 2-frame test harness and fixture
+//! builders for presentation-only `ui/` tests.
 //!
 //! Strictly `ui_forbidden`-compliant (zero `wgpu`, `SceneState`, `VeldmapApp`,
 //! or OS I/O references) and keeps `mod ui` private. Supports desktop
@@ -7,7 +7,19 @@
 //! assertions, and 2-pass synthetic pointer/click dispatch by coordinate or
 //! rendered button text.
 
+use std::path::PathBuf;
+
 use eframe::egui;
+use veldmap_core::geo::VectorMeshTruncation;
+use veldmap_core::tile::{NodataOverride, TileStreamSpec};
+
+use crate::colormap::ColormapId;
+use crate::layers::{
+    DemMosaicPreset, DemMosaicSummary, LayerId, LayerSummary, LayerSummaryKind, LocalLensSummary,
+    ReliefSummary, SingleRasterSummary, TrackKind,
+};
+use crate::terrain::{ReliefBlendMode, ReliefMode};
+use crate::vectors::{VectorFormatKind, VectorLayerId, VectorLayerSummary, VectorStyle};
 
 /// Standard desktop viewport size (`1440×900` logical points).
 pub(super) const VIEWPORT_DESKTOP: egui::Vec2 = egui::vec2(1440.0, 900.0);
@@ -248,6 +260,131 @@ fn find_text_rect_in_shape(shape: &egui::Shape, needle: &str, exact: bool) -> Op
 /// Return `true` if any painted text galley in `shapes` contains `needle`.
 pub(super) fn output_contains_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
     find_text_rect(shapes, needle).is_some()
+}
+
+/// Base [`LayerSummary`] fixture with sensible defaults for headless `ui/` tests.
+pub(super) fn base_layer_summary(id: LayerId, name: &str, kind: LayerSummaryKind) -> LayerSummary {
+    LayerSummary {
+        id,
+        name: name.to_owned(),
+        is_remote: false,
+        remote_url: None,
+        visible: true,
+        opacity: 1.0,
+        source_pixel_size_m: None,
+        footprint: None,
+        in_flight: 0,
+        pass_active: false,
+        crs_label: "EPSG:4326".to_owned(),
+        datum_warning: None,
+        sample_info: String::new(),
+        detail_limit_level: 0,
+        last_error: None,
+        can_move_up: false,
+        can_move_down: false,
+        kind,
+    }
+}
+
+/// Base [`SingleRasterSummary`] fixture with empty optional overlays/lenses.
+pub(super) fn base_single_raster_summary(
+    path: &str,
+    active_spec: TileStreamSpec,
+    active_track: TrackKind,
+) -> SingleRasterSummary {
+    SingleRasterSummary {
+        path: PathBuf::from(path),
+        width: 512,
+        height: 512,
+        reloading: false,
+        can_override_crs: true,
+        has_crs_override: false,
+        active_spec,
+        active_track,
+        nodata_override: NodataOverride::Source,
+        source_nodata: None,
+        band_options: Vec::new(),
+        scientific: None,
+        categorical: None,
+        relief: None,
+        vertical_geokey_label: None,
+        local_lens: Box::new(LocalLensSummary {
+            active_recipe_id: None,
+            active_recipe_label: None,
+            resolved_roles: Vec::new(),
+            role_overrides: Vec::new(),
+            available_recipe_ids: Vec::new(),
+            style: None,
+        }),
+    }
+}
+
+/// Reusable COP-DEM GLO-30 [`LayerSummary`] fixture for terrain-drape and
+/// cross-layer builder/stand-table UI tests.
+pub(super) fn sample_cop_dem_layer(id: LayerId) -> LayerSummary {
+    LayerSummary {
+        is_remote: true,
+        opacity: 0.45,
+        source_pixel_size_m: Some((30.0, 30.0)),
+        sample_info: "COP-DEM 30 m".to_owned(),
+        ..base_layer_summary(
+            id,
+            "COP-DEM GLO-30",
+            LayerSummaryKind::DemMosaic(Box::new(DemMosaicSummary {
+                preset: DemMosaicPreset::CopDemGlo30,
+                terrain_drape: true,
+                open_geocells: 1,
+                max_open_geocells: 16,
+                visible_geocells: 1,
+                loading_geocells: 0,
+                ocean_geocells_cached: 0,
+                failed_geocells: 0,
+                last_error: None,
+                too_coarse: false,
+                relief: ReliefSummary {
+                    mode: ReliefMode::Hillshade,
+                    blend_mode: ReliefBlendMode::Multiply,
+                    sun_azimuth_deg: 315.0,
+                    sun_altitude_deg: 45.0,
+                    z_factor: 1.0,
+                    slope_max_deg: 45.0,
+                    colormap: ColormapId::Inferno,
+                    invert_colormap: false,
+                    scale: 1.0,
+                    offset: 0.0,
+                    vertical_label: Some("m".to_owned()),
+                    gutter_fallback: false,
+                },
+            })),
+        )
+    }
+}
+
+/// Base [`VectorLayerSummary`] fixture with sensible defaults for headless `ui/` tests.
+pub(super) fn base_vector_summary(id: VectorLayerId, name: &str) -> VectorLayerSummary {
+    VectorLayerSummary {
+        id,
+        name: name.to_owned(),
+        path: PathBuf::new(),
+        format: VectorFormatKind::GeoJson,
+        source_crs_label: Some("EPSG:4326".to_owned()),
+        datum_warning: None,
+        is_web_mercator: false,
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle::default(),
+        columns: Vec::new(),
+        feature_count: 2,
+        triangle_count: 4,
+        line_segment_count: 8,
+        point_count: 0,
+        truncated: VectorMeshTruncation::default(),
+        footprint: None,
+        has_polygons: true,
+        is_dirty: false,
+        color_rgb: [72, 198, 255],
+    }
 }
 
 #[cfg(test)]

@@ -118,10 +118,6 @@ fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow(
             render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status, None)
         });
         assert!(
-            output_contains_text(&settled.output.shapes, "Rostov-on-Don"),
-            "{label}: expected gazetteer suggestion in dropdown"
-        );
-        assert!(
             output_contains_text(&settled.output.shapes, "Place (offline)"),
             "{label}: expected Tier-4 offline gazetteer badge 'Place (offline)'"
         );

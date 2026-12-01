@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
 use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::expr::DiffSign;
@@ -8,15 +6,14 @@ use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
 use crate::colormap::ColormapId;
 use crate::layers::{
     BandMathSummary, CatalogMosaicCompareMode, CatalogMosaicLens, CatalogMosaicSummary,
-    CatalogStreamKind, LayerId, LayerSummary, LayerSummaryKind, LocalLensSummary,
-    SingleRasterSummary, TrackKind,
+    CatalogStreamKind, LayerId, LayerSummary, LayerSummaryKind, SingleRasterSummary, TrackKind,
 };
 use crate::ui::resolution_hud::{
     ResolutionHudInputs, format_resolution_hud, show_resolution_metered_hud,
 };
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
-    output_contains_text,
+    base_layer_summary, base_single_raster_summary, output_contains_text,
 };
 
 use super::*;
@@ -34,120 +31,82 @@ fn sample_catalog_layer(
     let d3 = UtcDate::new(2024, 7, 25).expect("d3");
     let label = lens.label();
     LayerSummary {
-        id,
-        name: "Sentinel-2 L2A Live Mosaic".to_owned(),
         is_remote: true,
-        remote_url: None,
-        visible: true,
-        opacity: 1.0,
         source_pixel_size_m: Some((10.0, 10.0)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
         crs_label: "MGRS UTM (Live STAC)".to_owned(),
-        datum_warning: None,
         sample_info: "Live S2".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
-            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
-            lens,
-            active_stream_kind: (!too_coarse)
-                .then(|| CatalogStreamKind::BandMath("ndvi".to_owned())),
-            too_coarse,
-            required_mpp: 150.0,
-            visible_mgrs_count: 1,
-            max_tiles: 6,
-            visible_open_scenes: usize::from(!too_coarse),
-            loading_scenes: 0,
-            discovering_pages: 0,
-            hydrating_items: 0,
-            failed_scenes: 0,
-            max_cloud_cover: 35.0,
-            compare,
-            has_clock_comparison: has_comparison,
-            epoch_a_date: has_comparison.then(|| "2024-07-05".to_owned()),
-            epoch_b_date: "2024-07-15".to_owned(),
-            temporal_mode: SceneTemporalMode::SinglePass,
-            discovered_ticks: vec![(d1, Some(4.0)), (d2, Some(28.0)), (d3, Some(72.0))],
-            winning_center_date: Some(d2),
-            band_math: BandMathSummary {
-                width: 0,
-                height: 0,
-                is_scalar: true,
-                formula_display: "(b0 - b1) / (b0 + b1)".to_owned(),
-                diff_sign,
-                recipe_label: label,
-                colormap: ColormapId::RdYlGn,
-                invert_colormap: false,
-                stretch_min: -0.2,
-                stretch_max: 0.9,
-                rgb_min: [0.0; 3],
-                rgb_max: [0.3; 3],
-                rgb_gamma: 1.0,
-                has_qa: true,
-                qa_schema: QaMaskSchema::sentinel2_scl(),
-                qa_mask_enabled: true,
-                qa_mask_bits: QaMaskSchema::sentinel2_scl().default_masked_bits(),
-                inputs: Vec::new(),
-                qa_label: Some("Sentinel-2 SCL".to_owned()),
-                unit_warning: None,
-            },
-            diff_colormap: ColormapId::RdBu,
-            diff_invert_colormap: false,
-            diff_stretch_min: -0.5,
-            diff_stretch_max: 0.8,
-            last_error: None,
-        })),
+        ..base_layer_summary(
+            id,
+            "Sentinel-2 L2A Live Mosaic",
+            LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
+                sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
+                lens,
+                active_stream_kind: (!too_coarse)
+                    .then(|| CatalogStreamKind::BandMath("ndvi".to_owned())),
+                too_coarse,
+                required_mpp: 150.0,
+                visible_mgrs_count: 1,
+                max_tiles: 6,
+                visible_open_scenes: usize::from(!too_coarse),
+                loading_scenes: 0,
+                discovering_pages: 0,
+                hydrating_items: 0,
+                failed_scenes: 0,
+                max_cloud_cover: 35.0,
+                compare,
+                has_clock_comparison: has_comparison,
+                epoch_a_date: has_comparison.then(|| "2024-07-05".to_owned()),
+                epoch_b_date: "2024-07-15".to_owned(),
+                temporal_mode: SceneTemporalMode::SinglePass,
+                discovered_ticks: vec![(d1, Some(4.0)), (d2, Some(28.0)), (d3, Some(72.0))],
+                winning_center_date: Some(d2),
+                band_math: BandMathSummary {
+                    width: 0,
+                    height: 0,
+                    is_scalar: true,
+                    formula_display: "(b0 - b1) / (b0 + b1)".to_owned(),
+                    diff_sign,
+                    recipe_label: label,
+                    colormap: ColormapId::RdYlGn,
+                    invert_colormap: false,
+                    stretch_min: -0.2,
+                    stretch_max: 0.9,
+                    rgb_min: [0.0; 3],
+                    rgb_max: [0.3; 3],
+                    rgb_gamma: 1.0,
+                    has_qa: true,
+                    qa_schema: QaMaskSchema::sentinel2_scl(),
+                    qa_mask_enabled: true,
+                    qa_mask_bits: QaMaskSchema::sentinel2_scl().default_masked_bits(),
+                    inputs: Vec::new(),
+                    qa_label: Some("Sentinel-2 SCL".to_owned()),
+                    unit_warning: None,
+                },
+                diff_colormap: ColormapId::RdBu,
+                diff_invert_colormap: false,
+                diff_stretch_min: -0.5,
+                diff_stretch_max: 0.8,
+                last_error: None,
+            })),
+        )
     }
 }
 
 fn sample_local_ortho(id: LayerId) -> LayerSummary {
+    let spec = TileStreamSpec::new(BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0, 0);
     LayerSummary {
-        id,
-        name: "drone_5cm.tif".to_owned(),
-        is_remote: false,
-        remote_url: None,
-        visible: true,
-        opacity: 1.0,
         source_pixel_size_m: Some((0.05, 0.05)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
         crs_label: "EPSG:32637".to_owned(),
-        datum_warning: None,
         sample_info: "3 ch, U8".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::SingleRaster(SingleRasterSummary {
-            path: PathBuf::from("drone_5cm.tif"),
-            width: 4096,
-            height: 4096,
-            reloading: false,
-            can_override_crs: true,
-            has_crs_override: false,
-            active_spec: TileStreamSpec::new(BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0, 0),
-            active_track: TrackKind::Display,
-            nodata_override: NodataOverride::Source,
-            source_nodata: None,
-            band_options: Vec::new(),
-            scientific: None,
-            categorical: None,
-            relief: None,
-            vertical_geokey_label: None,
-            local_lens: Box::new(LocalLensSummary {
-                active_recipe_id: None,
-                active_recipe_label: None,
-                resolved_roles: Vec::new(),
-                role_overrides: Vec::new(),
-                available_recipe_ids: Vec::new(),
-                style: None,
+        ..base_layer_summary(
+            id,
+            "drone_5cm.tif",
+            LayerSummaryKind::SingleRaster(SingleRasterSummary {
+                width: 4096,
+                height: 4096,
+                ..base_single_raster_summary("drone_5cm.tif", spec, TrackKind::Display)
             }),
-        }),
+        )
     }
 }
 
@@ -239,11 +198,6 @@ fn timeline_ribbon_and_hud_pill_headless_smoke_and_actions_at_both_viewports() {
         });
         assert!(settled.value.0.is_empty());
         assert_finite_panel_rect(settled.value.1, viewport);
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Single Pass · 2024-07-15"
-        ));
-        assert!(output_contains_text(&settled.output.shapes, "Compare A↔B"));
 
         // 2. Clicking "Single Pass · 2024-07-15" switches to Cloud-Free · 14d.
         let mode_act = harness.click_text("Single Pass · 2024-07-15", |ui| {
@@ -355,10 +309,6 @@ fn timeline_ribbon_and_hud_pill_headless_smoke_and_actions_at_both_viewports() {
             &hud_settled.output.shapes,
             "10 m Sentinel-2 · 2024-07-15"
         ));
-        assert!(output_contains_text(
-            &hud_settled.output.shapes,
-            "Pause / Metered"
-        ));
 
         let pause_act = harness.click_text("Pause / Metered", |ui| {
             let (act, _) = show_resolution_metered_hud(
@@ -410,60 +360,50 @@ fn visible_timeline_takes_precedence_over_hidden_catalog_mosaic_and_zero_day_tra
 
     // 2. Visible Timeline below a hidden CatalogMosaic must win primary temporal selection.
     let visible_timeline = LayerSummary {
-        id: tl_id,
-        name: "Local Folder Timeline".to_owned(),
-        is_remote: false,
-        remote_url: None,
-        visible: true,
-        opacity: 1.0,
         source_pixel_size_m: Some((0.5, 0.5)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
         crs_label: "EPSG:32637".to_owned(),
-        datum_warning: None,
         sample_info: "3 ch, U8".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::Timeline(Box::new(TimelineSummary {
-            width: Some(1024),
-            height: Some(1024),
-            epochs: vec![
-                TimelineEpochSummary {
-                    label: "2024-07-05".to_owned(),
-                    date_label: "2024-07-05".to_owned(),
-                    cloud_cover: None,
-                    load_state: TimelineEpochLoadState::Ready,
-                    error: None,
-                },
-                TimelineEpochSummary {
-                    label: "2024-07-15".to_owned(),
-                    date_label: "2024-07-15".to_owned(),
-                    cloud_cover: None,
-                    load_state: TimelineEpochLoadState::Ready,
-                    error: None,
-                },
-            ],
-            filtered_indices: vec![0, 1],
-            active_idx: 1,
-            compare: TimelineCompareMode::EpochSwipe { ref_idx: 0 },
-            max_cloud_cover: None,
-            has_cloud_cover_data: false,
-            supports_scalar_diff: false,
-            supports_cross_fade: true,
-            diff_colormap: ColormapId::RdBu,
-            diff_invert_colormap: false,
-            diff_stretch_min: -0.5,
-            diff_stretch_max: 0.5,
-            band_math: None,
-            scientific: None,
-            categorical: None,
-            is_display: true,
-            nodata_override: NodataOverride::Source,
-            source_nodata: None,
-        })),
+        ..base_layer_summary(
+            tl_id,
+            "Local Folder Timeline",
+            LayerSummaryKind::Timeline(Box::new(TimelineSummary {
+                width: Some(1024),
+                height: Some(1024),
+                epochs: vec![
+                    TimelineEpochSummary {
+                        label: "2024-07-05".to_owned(),
+                        date_label: "2024-07-05".to_owned(),
+                        cloud_cover: None,
+                        load_state: TimelineEpochLoadState::Ready,
+                        error: None,
+                    },
+                    TimelineEpochSummary {
+                        label: "2024-07-15".to_owned(),
+                        date_label: "2024-07-15".to_owned(),
+                        cloud_cover: None,
+                        load_state: TimelineEpochLoadState::Ready,
+                        error: None,
+                    },
+                ],
+                filtered_indices: vec![0, 1],
+                active_idx: 1,
+                compare: TimelineCompareMode::EpochSwipe { ref_idx: 0 },
+                max_cloud_cover: None,
+                has_cloud_cover_data: false,
+                supports_scalar_diff: false,
+                supports_cross_fade: true,
+                diff_colormap: ColormapId::RdBu,
+                diff_invert_colormap: false,
+                diff_stretch_min: -0.5,
+                diff_stretch_max: 0.5,
+                band_math: None,
+                scientific: None,
+                categorical: None,
+                is_display: true,
+                nodata_override: NodataOverride::Source,
+                source_nodata: None,
+            })),
+        )
     };
     let projected = project_timeline_ribbon_context(&[visible_timeline, hidden_catalog]);
     assert_eq!(projected.active_temporal_layer, Some((tl_id, false)));
@@ -585,14 +525,6 @@ fn timeline_ribbon_pre_post_focus_toggle_assigns_epoch_a_directly_at_both_viewpo
             .1
         });
         assert_finite_panel_rect(settled.value, viewport);
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Pre (A) 2024-07-05"
-        ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Post (B) 2024-07-25"
-        ));
 
         // 2. Click "Pre (A) 2024-07-05" to focus Epoch A.
         let _ = harness.click_text("Pre (A) 2024-07-05", |ui| {

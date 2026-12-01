@@ -1,4 +1,4 @@
-//! Comprehensive end-to-end unit & integration tests for Slice 5B-2b:
+//! End-to-end unit & integration tests for zonal analytics and 1D time-series:
 //! - Mixed-GSD `BandMath` (10 m NIR + 20 m Red) + 20 m `SCL` (`GDAL_NODATA = 0`
 //!   & cloud class `9`) multi-polygon AOI zonal statistics with interior holes,
 //!   comparing `Unweighted` vs `CosLat` weighting.

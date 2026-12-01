@@ -304,7 +304,7 @@ pub(in crate::ui) fn show_analytics_progress_and_error(
     }
 }
 
-/// Updated empty-state hint reflecting `6B-1a-1`'s unified non-hijacking
+/// Empty-state hint guiding users through unified non-hijacking
 /// Click-to-Inspect routing (`Inspect Point` → `"Plot 1D Time-Series"`).
 pub(in crate::ui) fn show_analytics_empty_hint(
     ui: &mut egui::Ui,

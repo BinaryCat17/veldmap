@@ -84,6 +84,7 @@ impl VeldmapApp {
             }
         }
     }
+
     fn apply_settings_draft(
         &mut self,
         draft: &crate::storage::settings::AppSettingsDraft,

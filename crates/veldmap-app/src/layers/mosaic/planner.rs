@@ -555,7 +555,7 @@ pub(crate) type ResolvedStacRecipeAssets<'a> =
     (Vec<(String, &'a StacAsset)>, Option<&'a StacAsset>);
 
 /// Canonical profile-driven STAC item resolver shared by both
-/// `DynamicSceneMosaic` and `stac/views.rs` (eliminating band-alias & recipe
+/// `CatalogTemporalMosaic` and `stac/views.rs` (eliminating band-alias & recipe
 /// drift while keeping `layers/` free of `crate::stac`).
 ///
 /// Returns `(ordered_role_assets, optional_qa_asset)` when every role required

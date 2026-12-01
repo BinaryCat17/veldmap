@@ -3,7 +3,6 @@
 //! offline disk-cache fallback, MGRS `grid:code` queries, pagination, batched
 //! `ids` hydration, and dedicated STAC discovery concurrency permits.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,80 +11,13 @@ use serde_json::Value;
 use veldmap_core::sync::CancelToken;
 use veldmap_net::test_support::{MockHttpServer, write_http_response};
 use veldmap_net::{
-    CatalogCacheEntry, CatalogCacheError, CatalogCacheStore, CatalogCell, CatalogPageKey,
-    CatalogProvider, DEFAULT_ACTIVE_WINDOW_TTL_SECS, DEFAULT_HISTORICAL_TTL_SECS,
-    EarthSearchCatalogConfig, EarthSearchCatalogProvider, NetConfig, NetContext, StacAuth,
-    StacCatalogConfig, StacClient, StacError, TIER1_EXCLUDED_FIELDS, TIER2_EXCLUDED_FIELDS,
-    YearMonth,
+    CatalogCacheStore, CatalogCell, CatalogPageKey, CatalogProvider,
+    DEFAULT_ACTIVE_WINDOW_TTL_SECS, DEFAULT_HISTORICAL_TTL_SECS, EarthSearchCatalogConfig,
+    EarthSearchCatalogProvider, NetConfig, NetContext, StacAuth, StacCatalogConfig, StacClient,
+    StacError, TIER1_EXCLUDED_FIELDS, TIER2_EXCLUDED_FIELDS, YearMonth,
 };
 
-#[derive(Default)]
-struct InMemoryCatalogStore {
-    entries: Mutex<HashMap<String, CatalogCacheEntry>>,
-    puts: AtomicUsize,
-    gets: AtomicUsize,
-}
-
-impl InMemoryCatalogStore {
-    fn get_raw(&self, key: &str) -> Option<CatalogCacheEntry> {
-        self.entries.lock().expect("lock").get(key).cloned()
-    }
-
-    fn seed_raw(&self, key: &str, payload: &[u8], fetched_at_unix_secs: i64, ttl_secs: u64) {
-        self.entries.lock().expect("lock").insert(
-            key.to_owned(),
-            CatalogCacheEntry {
-                payload: payload.to_vec(),
-                fetched_at_unix_secs,
-                ttl_secs,
-            },
-        );
-    }
-}
-
-impl CatalogCacheStore for InMemoryCatalogStore {
-    fn get(
-        &self,
-        key: &str,
-        now_unix_secs: i64,
-    ) -> Result<Option<CatalogCacheEntry>, CatalogCacheError> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
-        let guard = self.entries.lock().expect("lock");
-        let Some(entry) = guard.get(key) else {
-            return Ok(None);
-        };
-        let expires_at = entry
-            .fetched_at_unix_secs
-            .saturating_add(entry.ttl_secs as i64);
-        if expires_at <= now_unix_secs {
-            return Ok(None);
-        }
-        Ok(Some(entry.clone()))
-    }
-
-    fn put(
-        &self,
-        key: &str,
-        payload: &[u8],
-        fetched_at_unix_secs: i64,
-        ttl_secs: u64,
-        cancel: &CancelToken,
-    ) -> Result<(), CatalogCacheError> {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        self.puts.fetch_add(1, Ordering::SeqCst);
-        self.entries.lock().expect("lock").insert(
-            key.to_owned(),
-            CatalogCacheEntry {
-                payload: payload.to_vec(),
-                fetched_at_unix_secs,
-                ttl_secs,
-            },
-        );
-        Ok(())
-    }
-}
+use crate::common::InMemoryCatalogStore;
 
 fn tier1_feature_collection(id: &str, datetime: &str, cloud: f64) -> String {
     serde_json::json!({
@@ -202,7 +134,7 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
         .expect("tier1 historical");
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, "S2A_32TLS_20250712_0_L2A");
-    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    assert_eq!(store.puts(), 1);
 
     let recorded = bodies.lock().expect("lock").clone();
     assert_eq!(recorded.len(), 1);
@@ -388,7 +320,7 @@ fn corrupt_disk_cache_payload_falls_back_to_network_and_overwrites_entry() {
         .expect("recovered from corrupt cache");
     assert_eq!(page.items[0].id, "S2A_FRESH");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    assert_eq!(store.puts(), 1);
 }
 
 #[test]

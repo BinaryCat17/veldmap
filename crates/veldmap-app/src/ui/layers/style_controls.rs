@@ -274,8 +274,8 @@ pub(in crate::ui) fn show_relief_controls(
 }
 
 /// Reusable terrain relief (`Hillshade`, `Slope`, `Aspect`) controls emitting
-/// [`ReliefEdit`]s wrapped through `wrap_edit` (ready for Slice 5B-1b
-/// `DemMosaic` reuse).
+/// [`ReliefEdit`]s wrapped through `wrap_edit` (shared by single-raster and
+/// `DemMosaic` layers).
 pub(in crate::ui) fn show_relief_controls_with(
     ui: &mut egui::Ui,
     layer_id: LayerId,

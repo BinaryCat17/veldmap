@@ -1,69 +1,14 @@
 //! Library surface of `veldmap-app` exposing [`VeldmapApp`], [`AppError`],
-//! and [`clamp_to_primary_backends`] for the binary entry point, plus a
+//! [`StartupOptions`], [`CliOutcome`], [`parse_cli_args`], and
+//! [`clamp_to_primary_backends`] for the binary entry point, plus a
 //! `test-support`-gated headless rendering/upload harness for GPU smoke tests
 //! and `naga` shader validation.
 //!
-//! ## Internal Modules
-//! - `analytics` — Off-UI-thread multi-polygon AOI zonal statistics (including
-//!   pixelwise co-valid `dNBR` diff, Forestry 2-layer native-grid joins, and
-//!   bounded live `CatalogMosaicSeriesPlan` multi-epoch series), Agronomy
-//!   Leaderboard / Forestry Stand KPIs & `< 1 ms` choropleths, 1D pixel
-//!   time-series, bounded-memory quantiles, and RFC 4180 CSV export.
-//! - `app` — Top-level `eframe::App` shell (`VeldmapApp` with `App::logic`
-//!   `CloseGuard`), input/tool state, non-blocking `rfd` dialogs, PNG export
-//!   coordinator & printable template DTO assembly, split-screen swipe,
-//!   `egui_wgpu::CallbackResources` bridge, and `v1` session/Site restoration.
-//! - `band_math` — Dependency-free `BandMathMode` (`BandExpr` + `DiffSign` /
-//!   RGB) contract and shared RGB gamma bounds.
-//! - `basemap` — `TileStreamManager` managing Pass-1 bundled/live basemaps and
-//!   multi-source Pass-2 transparent XYZ overlays with BYOK profiles.
-//! - `colormap` — Linear-light scientific colormaps & categorical palettes.
-//! - `export` — Off-UI-thread cartographic PNG compositor (quick viewport
-//!   overlay & printable framed map templates via `skrifa` + bundled DejaVu
-//!   Sans / Sans Mono) and streaming Float32 GeoTIFF export engine.
-//! - `fonts` — Pure leaf building bundled DejaVu Sans / Sans Mono
-//!   `egui::FontDefinitions` (primary and sole UI fonts; zero default fonts).
-//! - `format` — Pure-Rust GIS display formatters (coordinates, MGRS, metric
-//!   distances, GSD, areas, and 1–2–5 scale bar geometry).
-//! - `gpu_tiles` — Bounded `GpuTileCache` and enqueue-bounded `PendingUploads`.
-//! - `layers` — `OverlayManager`, `LayerStack`, unified `RemotePrefetcher`,
-//!   reversible `LocalLens`, composition-only `AsyncSlotCache` / asset-only
-//!   `SceneContent`, multi-asset `BandMath` (including `DemMosaic` operands),
-//!   multi-temporal `Timeline`, live `DynamicSceneMosaic` (`CatalogTemporalMosaic`
-//!   and `DemMosaic`), shared `eval/` seam, background I/O/decode/tile-write
-//!   orchestration, and CPU cursor probing / Click-to-Inspect.
-//! - `measure` — Interactive Karney WGS84 distance/area measurement session.
-//! - `omnibar` — 5-Tier Local-First Omnibar orchestrator and opt-in Enter-only
-//!   online Nominatim geocoder controller.
-//! - `render` — Offscreen two-pass `wgpu` `GlobeRenderer` (Pass 1 body +
-//!   segmented depth-less Pass 2 overlays, `BandExpr` VM & boolean-`R8Uint`
-//!   `QaMaskSchema` scratch pool, `scratch_present.wgsl`, analytical `Relief`
-//!   & Terrain Drape, skirt-free Pass-2 XYZ overlays, `BetweenLayers` +
-//!   zero-VRAM `IntraLayerEpochs` swipe scissors, per-vertex `Unorm8x4` styled
-//!   vectors, and procedural graticule).
-//! - `scene` — `SceneState` mediator coordinating `SceneClock`, camera
-//!   snapshots, caches, VRAM budgeting, two-layer `Offline Mode`, and
-//!   deterministic shutdown.
-//! - `stac` — Cloud/STAC search session, `SqliteCatalogCacheStore` bridge
-//!   (`catalog.sqlite3`), named profiles & `401`/`403` refresh, MGRS-tile
-//!   timeline grouping, AOI state, and read-only UI DTOs.
-//! - `storage` — `0600` `settings.json`, `sites.json`, unified `v1` `WorkspaceSnapshot`
-//!   (`session.json`, portable `.veldmap.json` projects, `SavedSite` & curated
-//!   starter Sites), tagged layer schemas, and `DiskCacheWorker`.
-//! - `terrain` — Dependency-free analytical terrain relief domain types
-//!   (`ReliefMode`, `ReliefBlendMode`) and parameter clamping helpers.
-//! - `tile_writer` — Unified batched SQLite tile persistence worker
-//!   (`TileWriteWorker` / `TileWriteHandle`) shared by pointwise overlays and
-//!   live basemap / Pass-2 XYZ tile streams.
-//! - `ui` — Presentation-only `egui` views emitting typed actions (zero
-//!   `veldmap-net`/`veldmap-raster`/`veldmap-storage` imports) and shared
-//!   headless `egui::Context::run_ui` test harness.
-//! - `vectors` — Multi-format vector overlay subsystem (`.geojson`/`.gpkg`/
-//!   `.shp`), `FeatureTable` + `rstar` hit-testing, `< 1 ms` per-feature GPU
-//!   restyling, de-collided projected labels, Cadastral Parcel Table views,
-//!   and lightweight non-topological boundary authoring (`VectorEditSession`).
-//! - `worker` — Lightweight single-thread background worker (`SingleThreadWorker`)
-//!   and `JobController` primitive.
+//! `veldmap-app` owns the desktop `eframe`/`egui` shell, offscreen two-pass
+//! `wgpu` globe renderer, multi-layer raster/vector/STAC orchestration,
+//! background analytics and PNG/GeoTIFF export workers, and canonical `v1`
+//! workspace persistence. See `docs/README.md` for the full architecture
+//! overview and module map.
 
 #![forbid(unsafe_code)]
 

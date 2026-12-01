@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
-use veldmap_core::geo::{AttributeType, AttributeValue, PlanarAreaWarning, VectorMeshTruncation};
+use veldmap_core::geo::{AttributeType, AttributeValue, PlanarAreaWarning};
 
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
-    output_contains_text,
+    base_vector_summary, output_contains_text,
 };
 use crate::vectors::{
     EditAttributeField, EditGeometryMetrics, EditSavePolicy, VectorEditTool, VectorEditorSummary,
-    VectorFormatKind, VectorLayerId, VectorLayerSummary, VectorStyle,
+    VectorFormatKind, VectorLayerId, VectorLayerSummary,
 };
 
 use super::*;
@@ -68,27 +68,11 @@ fn sample_editor_summary(save_policy: EditSavePolicy, tool: VectorEditTool) -> V
 
 fn sample_vector_layers() -> Vec<VectorLayerSummary> {
     vec![VectorLayerSummary {
-        id: VectorLayerId::from_raw_for_test(3),
-        name: "Cadastral Parcels".to_owned(),
         path: PathBuf::from("parcels.shp"),
         format: VectorFormatKind::Shapefile,
         source_crs_label: Some("EPSG:32632".to_owned()),
-        datum_warning: None,
-        is_web_mercator: false,
-        visible: true,
-        opacity: 1.0,
-        outline_only: false,
-        style: VectorStyle::default(),
-        columns: Vec::new(),
-        feature_count: 2,
-        triangle_count: 4,
-        line_segment_count: 8,
-        point_count: 0,
-        truncated: VectorMeshTruncation::default(),
-        footprint: None,
-        has_polygons: true,
         is_dirty: true,
-        color_rgb: [72, 198, 255],
+        ..base_vector_summary(VectorLayerId::from_raw_for_test(3), "Cadastral Parcels")
     }]
 }
 

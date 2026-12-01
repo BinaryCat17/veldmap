@@ -3,68 +3,17 @@
 //! explicit `User-Agent`, `CatalogCacheStore` `"geocode:v1:<hash>"` persistence,
 //! and minimum-interval pacing).
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::CancelToken;
 use veldmap_net::test_support::{MockHttpServer, write_http_response};
 use veldmap_net::{
-    CatalogCacheEntry, CatalogCacheError, CatalogCacheStore, GEOCODE_CACHE_KEY_PREFIX,
-    GeocodeConfig, GeocodeError, GeocoderClient, NetConfig, NetContext, geocode_cache_key,
+    CatalogCacheStore, GEOCODE_CACHE_KEY_PREFIX, GeocodeConfig, GeocodeError, GeocoderClient,
+    NetConfig, NetContext, geocode_cache_key,
 };
 
-#[derive(Default)]
-struct InMemoryGeocodeCache {
-    entries: Mutex<HashMap<String, CatalogCacheEntry>>,
-    gets: AtomicUsize,
-    puts: AtomicUsize,
-}
-
-impl CatalogCacheStore for InMemoryGeocodeCache {
-    fn get(
-        &self,
-        key: &str,
-        now_unix_secs: i64,
-    ) -> Result<Option<CatalogCacheEntry>, CatalogCacheError> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
-        let guard = self.entries.lock().expect("lock");
-        let Some(entry) = guard.get(key) else {
-            return Ok(None);
-        };
-        let expires_at = entry
-            .fetched_at_unix_secs
-            .saturating_add(entry.ttl_secs as i64);
-        if expires_at <= now_unix_secs {
-            return Ok(None);
-        }
-        Ok(Some(entry.clone()))
-    }
-
-    fn put(
-        &self,
-        key: &str,
-        payload: &[u8],
-        fetched_at_unix_secs: i64,
-        ttl_secs: u64,
-        cancel: &CancelToken,
-    ) -> Result<(), CatalogCacheError> {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        self.puts.fetch_add(1, Ordering::SeqCst);
-        self.entries.lock().expect("lock").insert(
-            key.to_owned(),
-            CatalogCacheEntry {
-                payload: payload.to_vec(),
-                fetched_at_unix_secs,
-                ttl_secs,
-            },
-        );
-        Ok(())
-    }
-}
+use crate::common::InMemoryCatalogStore;
 
 #[test]
 fn nominatim_jsonv2_sends_user_agent_caches_in_catalog_store_and_hard_blocks_offline() {
@@ -105,7 +54,7 @@ fn nominatim_jsonv2_sends_user_agent_caches_in_catalog_store_and_hard_blocks_off
     });
 
     let net = Arc::new(NetContext::new(NetConfig::default()).expect("net"));
-    let store = Arc::new(InMemoryGeocodeCache::default());
+    let store = Arc::new(InMemoryCatalogStore::default());
     let client = GeocoderClient::new(&net, Some(Arc::clone(&store) as Arc<dyn CatalogCacheStore>));
     let cancel = CancelToken::new();
 
@@ -159,14 +108,8 @@ fn nominatim_jsonv2_sends_user_agent_caches_in_catalog_store_and_hard_blocks_off
     let expected_key = geocode_cache_key(&cfg.base_url, "reykjavik", 5);
     assert!(expected_key.starts_with(GEOCODE_CACHE_KEY_PREFIX));
     assert!(expected_key.len() <= 512);
-    assert!(
-        store
-            .entries
-            .lock()
-            .expect("lock")
-            .contains_key(&expected_key)
-    );
-    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    assert!(store.contains_key(&expected_key));
+    assert_eq!(store.puts(), 1);
 
     // 3. Second lookup hits CatalogCacheStore with zero HTTP traffic (even with 10 s pacer).
     cfg.min_interval = Duration::from_secs(10);

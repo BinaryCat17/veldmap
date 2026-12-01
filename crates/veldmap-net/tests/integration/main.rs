@@ -9,6 +9,7 @@
 )]
 
 mod catalog;
+mod common;
 mod fetcher;
 mod geocode;
 mod offline;

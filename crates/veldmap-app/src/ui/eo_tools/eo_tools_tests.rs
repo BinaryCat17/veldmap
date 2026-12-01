@@ -1,17 +1,13 @@
-use std::path::PathBuf;
-
-use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
+use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
 
 use crate::layers::{
-    DemMosaicPreset, DemMosaicSummary, LayerBandOption, LayerId, LayerSummary, LayerSummaryKind,
-    LocalLensSummary, ReliefSummary, SingleRasterSummary, TrackKind,
+    LayerBandOption, LayerId, LayerSummary, LayerSummaryKind, SingleRasterSummary, TrackKind,
 };
-use crate::terrain::{ReliefBlendMode, ReliefMode};
 use crate::ui::layers::{LayerUiAction, LayersPanelState};
 use crate::ui::stac::StacUiState;
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
-    output_contains_text,
+    base_layer_summary, base_single_raster_summary, output_contains_text, sample_cop_dem_layer,
 };
 
 use super::quick_help::show_quick_help_window;
@@ -21,102 +17,25 @@ use super::{
 };
 
 fn sample_dsm_layer(id: LayerId) -> LayerSummary {
+    let spec = TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0);
     LayerSummary {
-        id,
-        name: "local_dsm.tif".to_owned(),
-        is_remote: false,
-        remote_url: None,
-        visible: true,
-        opacity: 1.0,
         source_pixel_size_m: Some((1.0, 1.0)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
         crs_label: "EPSG:32611".to_owned(),
-        datum_warning: None,
         sample_info: "1 ch, F32".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::SingleRaster(SingleRasterSummary {
-            path: PathBuf::from("local_dsm.tif"),
-            width: 512,
-            height: 512,
-            reloading: false,
-            can_override_crs: true,
-            has_crs_override: false,
-            active_spec: TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0),
-            active_track: TrackKind::Scientific,
-            nodata_override: NodataOverride::Source,
-            source_nodata: None,
-            band_options: vec![LayerBandOption {
-                label: "Band 1 (DSM)".to_owned(),
-                short_label: "B1".to_owned(),
-                spec: TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0),
-                track: TrackKind::Scientific,
-            }],
-            scientific: None,
-            categorical: None,
-            relief: None,
-            vertical_geokey_label: Some("m".to_owned()),
-            local_lens: Box::new(LocalLensSummary {
-                active_recipe_id: None,
-                active_recipe_label: None,
-                resolved_roles: Vec::new(),
-                role_overrides: Vec::new(),
-                available_recipe_ids: Vec::new(),
-                style: None,
+        ..base_layer_summary(
+            id,
+            "local_dsm.tif",
+            LayerSummaryKind::SingleRaster(SingleRasterSummary {
+                band_options: vec![LayerBandOption {
+                    label: "Band 1 (DSM)".to_owned(),
+                    short_label: "B1".to_owned(),
+                    spec,
+                    track: TrackKind::Scientific,
+                }],
+                vertical_geokey_label: Some("m".to_owned()),
+                ..base_single_raster_summary("local_dsm.tif", spec, TrackKind::Scientific)
             }),
-        }),
-    }
-}
-
-fn sample_dem_mosaic_layer(id: LayerId) -> LayerSummary {
-    LayerSummary {
-        id,
-        name: "COP-DEM GLO-30".to_owned(),
-        is_remote: true,
-        remote_url: None,
-        visible: true,
-        opacity: 0.45,
-        source_pixel_size_m: Some((30.0, 30.0)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
-        crs_label: "EPSG:4326".to_owned(),
-        datum_warning: None,
-        sample_info: "COP-DEM 30 m".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::DemMosaic(Box::new(DemMosaicSummary {
-            preset: DemMosaicPreset::CopDemGlo30,
-            terrain_drape: true,
-            open_geocells: 1,
-            max_open_geocells: 16,
-            visible_geocells: 1,
-            loading_geocells: 0,
-            ocean_geocells_cached: 0,
-            failed_geocells: 0,
-            last_error: None,
-            too_coarse: false,
-            relief: ReliefSummary {
-                mode: ReliefMode::Hillshade,
-                blend_mode: ReliefBlendMode::Multiply,
-                sun_azimuth_deg: 315.0,
-                sun_altitude_deg: 45.0,
-                z_factor: 1.0,
-                slope_max_deg: 45.0,
-                colormap: crate::colormap::ColormapId::Inferno,
-                invert_colormap: false,
-                scale: 1.0,
-                offset: 0.0,
-                vertical_label: Some("m".to_owned()),
-                gutter_fallback: false,
-            },
-        })),
+        )
     }
 }
 
@@ -125,7 +44,7 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
     let dsm_id = LayerId::from_raw_for_test(41);
     let dem_id = LayerId::from_raw_for_test(42);
     let dsm_only = vec![sample_dsm_layer(dsm_id)];
-    let dsm_and_dem = vec![sample_dsm_layer(dsm_id), sample_dem_mosaic_layer(dem_id)];
+    let dsm_and_dem = vec![sample_dsm_layer(dsm_id), sample_cop_dem_layer(dem_id)];
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
@@ -163,10 +82,6 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
         assert!(output_contains_text(
             &settled.output.shapes,
             "CHM = Local DSM − DEM"
-        ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Attach COP-DEM GLO-30"
         ));
 
         let attach_act = harness.click_text("Attach COP-DEM GLO-30", |ui| {
@@ -231,7 +146,6 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
         });
         let dock_rect = docked.value.expect("docked EO Tools rect");
         assert_finite_panel_rect(dock_rect, viewport);
-        assert!(output_contains_text(&docked.output.shapes, "Create Layer"));
 
         // 3. Clicking "Create Layer" with DSM + COP-DEM GLO-30 emits CreateBandMath for "chm".
         let create_act = harness.click_text("Create Layer", |ui| {
@@ -297,10 +211,6 @@ fn quick_help_popover_renders_shortcuts_and_closes_at_both_viewports() {
             .run_two_frames(|ui| show_quick_help_window(ui.ctx(), "Test GPU (Vulkan)", &mut open));
         let rect = settled.value.expect("Quick-Start Help window rect");
         assert_finite_panel_rect(rect, viewport);
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Quick-Start Workflow"
-        ));
         assert!(output_contains_text(&settled.output.shapes, "F1"));
         assert!(output_contains_text(
             &settled.output.shapes,

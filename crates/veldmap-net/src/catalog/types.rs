@@ -294,7 +294,7 @@ pub trait CatalogCacheStore: Send + Sync {
 }
 
 /// Object-safe async catalog discovery and batch-hydration port consumed by
-/// `DynamicSceneMosaic` and future mission providers (e.g. CDSE).
+/// live catalog mosaics and future mission providers (e.g. CDSE).
 pub trait CatalogProvider: Send + Sync {
     /// Stable provider identifier used in cache keys (e.g. `"earth-search-v1"`).
     fn provider_id(&self) -> &str;

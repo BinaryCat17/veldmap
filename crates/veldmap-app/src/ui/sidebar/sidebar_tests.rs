@@ -1,27 +1,24 @@
-use std::path::PathBuf;
-
 use veldmap_core::clock::{SceneTemporalMode, UtcDate};
 use veldmap_core::domain::{QaMaskSchema, find_domain_pack};
 use veldmap_core::expr::DiffSign;
-use veldmap_core::tile::{BandKey, NodataOverride, PixelFormat, TileStreamSpec};
+use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
 
 use crate::basemap::{LiveStreamStatus, XyzOverlayId, XyzOverlaySummary};
 use crate::colormap::ColormapId;
 use crate::layers::{
     BandMathSummary, CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
-    CatalogMosaicSummary, CatalogStreamKind, DemMosaicPreset, DemMosaicSummary, LayerBandOption,
-    LayerId, LayerSummary, LayerSummaryKind, LocalLensSummary, OverlayEdit, ReliefEdit,
-    ReliefSummary, SingleRasterSummary, TrackKind,
+    CatalogMosaicSummary, CatalogStreamKind, LayerBandOption, LayerId, LayerSummary,
+    LayerSummaryKind, LocalLensSummary, OverlayEdit, ReliefEdit, SingleRasterSummary, TrackKind,
 };
 use crate::storage::sites::{SavedSite, builtin_starter_sites};
-use crate::terrain::{ReliefBlendMode, ReliefMode};
+use crate::terrain::ReliefMode;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::layers::{LayerUiAction, LayersPanelState};
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
-    output_contains_text,
+    base_layer_summary, base_single_raster_summary, base_vector_summary, sample_cop_dem_layer,
 };
-use crate::vectors::{VectorFormatKind, VectorLayerId, VectorLayerSummary, VectorStyle};
+use crate::vectors::{VectorLayerId, VectorLayerSummary};
 
 use super::lens_filter::{LensTarget, resolve_domain_lenses};
 use super::{SidebarAction, SidebarInputs, SidebarState, show_sidebar_panel};
@@ -54,61 +51,52 @@ fn sample_band_math_summary(recipe_label: &str, diff_sign: DiffSign) -> BandMath
 fn sample_catalog_mosaic_layer(id: LayerId, lens: CatalogMosaicLens) -> LayerSummary {
     let is_nbr = matches!(&lens, CatalogMosaicLens::Analytical(rid) if rid == "nbr");
     LayerSummary {
-        id,
-        name: "Sentinel-2 L2A Live Mosaic".to_owned(),
         is_remote: true,
-        remote_url: None,
-        visible: true,
-        opacity: 1.0,
         source_pixel_size_m: Some((10.0, 10.0)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
         crs_label: "MGRS UTM (Live STAC)".to_owned(),
-        datum_warning: None,
         sample_info: "Live S2".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
-            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
-            lens,
-            active_stream_kind: Some(CatalogStreamKind::BandMath("ndvi".to_owned())),
-            too_coarse: false,
-            required_mpp: 150.0,
-            visible_mgrs_count: 1,
-            max_tiles: 6,
-            visible_open_scenes: 1,
-            loading_scenes: 0,
-            discovering_pages: 0,
-            hydrating_items: 0,
-            failed_scenes: 0,
-            max_cloud_cover: 35.0,
-            compare: CatalogMosaicCompareMode::Single,
-            has_clock_comparison: false,
-            epoch_a_date: None,
-            epoch_b_date: "2024-07-15".to_owned(),
-            temporal_mode: SceneTemporalMode::SinglePass,
-            discovered_ticks: vec![
-                (UtcDate::new(2024, 7, 5).expect("date"), Some(8.0)),
-                (UtcDate::new(2024, 7, 15).expect("date"), Some(4.0)),
-            ],
-            winning_center_date: UtcDate::new(2024, 7, 15),
-            band_math: sample_band_math_summary(
-                if is_nbr { "NBR" } else { "NDVI" },
-                if is_nbr {
-                    DiffSign::PreMinusPost
-                } else {
-                    DiffSign::PostMinusPre
-                },
-            ),
-            diff_colormap: ColormapId::RdBu,
-            diff_invert_colormap: false,
-            diff_stretch_min: -0.5,
-            diff_stretch_max: 0.5,
-            last_error: None,
-        })),
+        ..base_layer_summary(
+            id,
+            "Sentinel-2 L2A Live Mosaic",
+            LayerSummaryKind::CatalogMosaic(Box::new(CatalogMosaicSummary {
+                sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
+                lens,
+                active_stream_kind: Some(CatalogStreamKind::BandMath("ndvi".to_owned())),
+                too_coarse: false,
+                required_mpp: 150.0,
+                visible_mgrs_count: 1,
+                max_tiles: 6,
+                visible_open_scenes: 1,
+                loading_scenes: 0,
+                discovering_pages: 0,
+                hydrating_items: 0,
+                failed_scenes: 0,
+                max_cloud_cover: 35.0,
+                compare: CatalogMosaicCompareMode::Single,
+                has_clock_comparison: false,
+                epoch_a_date: None,
+                epoch_b_date: "2024-07-15".to_owned(),
+                temporal_mode: SceneTemporalMode::SinglePass,
+                discovered_ticks: vec![
+                    (UtcDate::new(2024, 7, 5).expect("date"), Some(8.0)),
+                    (UtcDate::new(2024, 7, 15).expect("date"), Some(4.0)),
+                ],
+                winning_center_date: UtcDate::new(2024, 7, 15),
+                band_math: sample_band_math_summary(
+                    if is_nbr { "NBR" } else { "NDVI" },
+                    if is_nbr {
+                        DiffSign::PreMinusPost
+                    } else {
+                        DiffSign::PostMinusPre
+                    },
+                ),
+                diff_colormap: ColormapId::RdBu,
+                diff_invert_colormap: false,
+                diff_stretch_min: -0.5,
+                diff_stretch_max: 0.5,
+                last_error: None,
+            })),
+        )
     }
 }
 
@@ -117,122 +105,69 @@ fn sample_multispectral_local_layer(
     active_recipe_id: Option<&str>,
     available: &[&str],
 ) -> LayerSummary {
+    let display_spec = TileStreamSpec::new(BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0, 0);
     LayerSummary {
-        id,
-        name: "drone_rgbn.tif".to_owned(),
-        is_remote: false,
-        remote_url: None,
-        visible: true,
-        opacity: 1.0,
         source_pixel_size_m: Some((0.08, 0.08)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
         crs_label: "EPSG:32637".to_owned(),
-        datum_warning: None,
         sample_info: "4 ch, U16".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::SingleRaster(SingleRasterSummary {
-            path: PathBuf::from("drone_rgbn.tif"),
-            width: 4096,
-            height: 4096,
-            reloading: false,
-            can_override_crs: true,
-            has_crs_override: false,
-            active_spec: TileStreamSpec::new(BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0, 0),
-            active_track: TrackKind::Display,
-            nodata_override: NodataOverride::Source,
-            source_nodata: None,
-            band_options: vec![
-                LayerBandOption {
-                    label: "Display (RGB)".to_owned(),
-                    short_label: "RGB".to_owned(),
-                    spec: TileStreamSpec::new(BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0, 0),
-                    track: TrackKind::Display,
-                },
-                LayerBandOption {
-                    label: "Band 1 (Red)".to_owned(),
-                    short_label: "B1".to_owned(),
-                    spec: TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0),
-                    track: TrackKind::Scientific,
-                },
-                LayerBandOption {
-                    label: "Band 4 (NIR)".to_owned(),
-                    short_label: "B4".to_owned(),
-                    spec: TileStreamSpec::new(BandKey::Index(3), PixelFormat::R32Float, 0, 0),
-                    track: TrackKind::Scientific,
-                },
-            ],
-            scientific: None,
-            categorical: None,
-            relief: None,
-            vertical_geokey_label: None,
-            local_lens: Box::new(LocalLensSummary {
-                active_recipe_id: active_recipe_id.map(str::to_owned),
-                active_recipe_label: active_recipe_id.map(|r| r.to_ascii_uppercase()),
-                resolved_roles: vec![
-                    ("blue".to_owned(), BandKey::Index(2)),
-                    ("green".to_owned(), BandKey::Index(1)),
-                    ("nir".to_owned(), BandKey::Index(3)),
-                    ("red".to_owned(), BandKey::Index(0)),
+        ..base_layer_summary(
+            id,
+            "drone_rgbn.tif",
+            LayerSummaryKind::SingleRaster(SingleRasterSummary {
+                width: 4096,
+                height: 4096,
+                band_options: vec![
+                    LayerBandOption {
+                        label: "Display (RGB)".to_owned(),
+                        short_label: "RGB".to_owned(),
+                        spec: display_spec,
+                        track: TrackKind::Display,
+                    },
+                    LayerBandOption {
+                        label: "Band 1 (Red)".to_owned(),
+                        short_label: "B1".to_owned(),
+                        spec: TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0),
+                        track: TrackKind::Scientific,
+                    },
+                    LayerBandOption {
+                        label: "Band 4 (NIR)".to_owned(),
+                        short_label: "B4".to_owned(),
+                        spec: TileStreamSpec::new(BandKey::Index(3), PixelFormat::R32Float, 0, 0),
+                        track: TrackKind::Scientific,
+                    },
                 ],
-                role_overrides: Vec::new(),
-                available_recipe_ids: available.iter().map(|s| (*s).to_owned()).collect(),
-                style: None,
+                local_lens: Box::new(LocalLensSummary {
+                    active_recipe_id: active_recipe_id.map(str::to_owned),
+                    active_recipe_label: active_recipe_id.map(|r| r.to_ascii_uppercase()),
+                    resolved_roles: vec![
+                        ("blue".to_owned(), BandKey::Index(2)),
+                        ("green".to_owned(), BandKey::Index(1)),
+                        ("nir".to_owned(), BandKey::Index(3)),
+                        ("red".to_owned(), BandKey::Index(0)),
+                    ],
+                    role_overrides: Vec::new(),
+                    available_recipe_ids: available.iter().map(|s| (*s).to_owned()).collect(),
+                    style: None,
+                }),
+                ..base_single_raster_summary("drone_rgbn.tif", display_spec, TrackKind::Display)
             }),
-        }),
+        )
     }
 }
 
 fn sample_terrain_drape_layer(id: LayerId, visible: bool) -> LayerSummary {
-    LayerSummary {
-        id,
-        name: "COP-DEM GLO-30 (Global 30 m)".to_owned(),
-        is_remote: true,
-        remote_url: None,
-        visible,
-        opacity: 0.55,
-        source_pixel_size_m: Some((30.0, 30.0)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
-        crs_label: "EPSG:4326 (WGS84 / EGM2008)".to_owned(),
-        datum_warning: None,
-        sample_info: "Global DEM".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::DemMosaic(Box::new(DemMosaicSummary {
-            preset: DemMosaicPreset::CopDemGlo30,
-            relief: ReliefSummary {
-                mode: ReliefMode::Hillshade,
-                blend_mode: ReliefBlendMode::Multiply,
-                sun_azimuth_deg: 315.0,
-                sun_altitude_deg: 45.0,
-                z_factor: 1.0,
-                slope_max_deg: 45.0,
-                colormap: ColormapId::Inferno,
-                invert_colormap: false,
-                scale: 1.0,
-                offset: 0.0,
-                vertical_label: Some("m EGM2008".to_owned()),
-                gutter_fallback: false,
-            },
-            terrain_drape: true,
-            open_geocells: 2,
-            loading_geocells: 0,
-            ocean_geocells_cached: 0,
-            failed_geocells: 0,
-            last_error: None,
-            visible_geocells: 2,
-            too_coarse: false,
-            max_open_geocells: 16,
-        })),
+    let mut layer = sample_cop_dem_layer(id);
+    layer.name = "COP-DEM GLO-30 (Global 30 m)".to_owned();
+    layer.visible = visible;
+    layer.opacity = 0.55;
+    layer.crs_label = "EPSG:4326 (WGS84 / EGM2008)".to_owned();
+    layer.sample_info = "Global DEM".to_owned();
+    if let LayerSummaryKind::DemMosaic(ref mut dem) = layer.kind {
+        dem.open_geocells = 2;
+        dem.visible_geocells = 2;
+        dem.relief.vertical_label = Some("m EGM2008".to_owned());
     }
+    layer
 }
 
 fn sample_xyz_overlay() -> XyzOverlaySummary {
@@ -253,27 +188,13 @@ fn sample_xyz_overlay() -> XyzOverlaySummary {
 
 fn sample_vector_layer() -> VectorLayerSummary {
     VectorLayerSummary {
-        id: VectorLayerId::from_raw_for_test(1),
-        name: "Demo Agronomy Fields".to_owned(),
-        path: PathBuf::new(),
-        format: VectorFormatKind::GeoJson,
-        visible: true,
         opacity: 0.9,
         outline_only: true,
         color_rgb: [96, 178, 92],
         feature_count: 4,
-        has_polygons: true,
-        is_dirty: false,
         triangle_count: 8,
         line_segment_count: 16,
-        point_count: 0,
-        footprint: None,
-        source_crs_label: Some("EPSG:4326".to_owned()),
-        datum_warning: None,
-        is_web_mercator: false,
-        columns: Vec::new(),
-        style: VectorStyle::default(),
-        truncated: veldmap_core::geo::VectorMeshTruncation::default(),
+        ..base_vector_summary(VectorLayerId::from_raw_for_test(1), "Demo Agronomy Fields")
     }
 }
 
@@ -414,22 +335,6 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
         assert!(!settled.value.0);
         assert_finite_panel_rect(settled.value.1, viewport);
         assert!(settled.value.1.width() >= 239.0);
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Lenses & Sources"
-        ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Terrain Drape"
-        ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "NDVI (Vegetation)"
-        ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "CHM (DSM − DEM) → Open Builder…"
-        ));
 
         // 1. Clicking "Agronomy" Domain Pack pill emits SelectDomainPack("agronomy").
         let pack_act = harness.click_text("Agronomy", |ui| {

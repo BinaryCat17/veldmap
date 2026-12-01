@@ -24,7 +24,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 image.workspace = true
-tiff.workspace = true
 veldmap-core = { path = "../veldmap-core", features = ["test-support"] }
 veldmap-raster = { path = ".", features = ["test-support"] }
 

@@ -1,89 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
+use veldmap_core::sync::Wakeup;
 use veldmap_core::tile::{DecodedTile, PixelFormat, PlanetaryScheme, QuadTileId, TileKey};
 use veldmap_net::{
-    BlobLease, BlobStoreError, CustomBasemapConfig, DecodeFailure, DecodeRequest, FetcherConfig,
-    LiveBasemapSpec, LiveTilePipeline, NetConfig, NetContext, TileBlobStore, TileDecodeExecutor,
+    CustomBasemapConfig, DecodeFailure, DecodeRequest, FetcherConfig, LiveBasemapSpec,
+    LiveTilePipeline, NetConfig, NetContext, TileBlobStore, TileDecodeExecutor,
 };
 
 use veldmap_net::test_support::{MockHttpServer, write_http_response};
 
-type BlobMapKey = (String, PlanetaryScheme, u8, u32, u32);
+use crate::common::InMemoryBlobStore;
 
 const TEST_TILE_MAGIC: &[u8] = b"VELDMAP_TEST_TILE_8X8";
-
-#[derive(Default)]
-struct MemBlobStore {
-    map: Mutex<HashMap<BlobMapKey, (u64, Vec<u8>)>>,
-    next_rev: AtomicUsize,
-}
-
-impl MemBlobStore {
-    fn has_entry(&self, source_key: &str, id: QuadTileId) -> bool {
-        lock_unpoisoned(&self.map).contains_key(&(
-            source_key.to_owned(),
-            id.scheme,
-            id.level,
-            id.x,
-            id.y,
-        ))
-    }
-
-    fn seed(&self, source_key: &str, id: QuadTileId, payload: &[u8]) {
-        self.put(source_key, id, payload, &CancelToken::new())
-            .expect("seed blob");
-    }
-}
-
-impl TileBlobStore for MemBlobStore {
-    fn get(
-        &self,
-        source_key: &str,
-        id: QuadTileId,
-    ) -> Result<Option<(Vec<u8>, BlobLease)>, BlobStoreError> {
-        let key = (source_key.to_owned(), id.scheme, id.level, id.x, id.y);
-        let map = lock_unpoisoned(&self.map);
-        Ok(map
-            .get(&key)
-            .map(|(rev, bytes)| (bytes.clone(), BlobLease::new((key, *rev)))))
-    }
-
-    fn touch(&self, _lease: BlobLease) {}
-
-    fn put(
-        &self,
-        source_key: &str,
-        id: QuadTileId,
-        payload: &[u8],
-        cancel: &CancelToken,
-    ) -> Result<(), BlobStoreError> {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        let rev = self.next_rev.fetch_add(1, Ordering::AcqRel) as u64 + 1;
-        let mut map = lock_unpoisoned(&self.map);
-        map.insert(
-            (source_key.to_owned(), id.scheme, id.level, id.x, id.y),
-            (rev, payload.to_vec()),
-        );
-        Ok(())
-    }
-
-    fn delete(&self, lease: BlobLease) -> Result<(), BlobStoreError> {
-        let Some((key, expected_rev)) = lease.downcast::<(BlobMapKey, u64)>() else {
-            return Ok(());
-        };
-        let mut map = lock_unpoisoned(&self.map);
-        if map.get(&key).is_some_and(|(rev, _)| *rev == expected_rev) {
-            map.remove(&key);
-        }
-        Ok(())
-    }
-}
 
 /// Lightweight test [`TileDecodeExecutor`] keeping `veldmap-net` integration
 /// tests completely independent of `veldmap-raster` and `image`.
@@ -229,7 +160,7 @@ struct TestPipelineHarness {
     net: Option<Arc<NetContext>>,
     server: Option<MockServer>,
     spec: LiveBasemapSpec,
-    store: Option<Arc<MemBlobStore>>,
+    store: Option<Arc<InMemoryBlobStore>>,
     done_rx: mpsc::Receiver<(TileKey, DecodedTile)>,
     wakes: Arc<AtomicUsize>,
 }
@@ -269,7 +200,7 @@ impl TestPipelineHarness {
     {
         let server = spawn_mock_server(handler);
         let spec = custom_spec(server.server.addr(), max_level);
-        let store = with_disk_cache.then(|| Arc::new(MemBlobStore::default()));
+        let store = with_disk_cache.then(|| Arc::new(InMemoryBlobStore::default()));
         let disk_cache = store
             .as_ref()
             .map(|s| Arc::clone(s) as Arc<dyn TileBlobStore>);
@@ -315,7 +246,7 @@ impl TestPipelineHarness {
         self.server.as_ref().expect("server active")
     }
 
-    fn store(&self) -> &Arc<MemBlobStore> {
+    fn store(&self) -> &Arc<InMemoryBlobStore> {
         self.store.as_ref().expect("disk cache enabled")
     }
 

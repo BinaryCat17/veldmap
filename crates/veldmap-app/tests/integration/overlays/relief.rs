@@ -12,71 +12,19 @@ use veldmap_app::render::{
     DrawOverlayTrack, DrawScaledPatchSet, OverlayMeshKey, OverlayVertexLayout, ReliefBlendMode,
     ReliefMode, ReliefTrackParams, RenderParams, SwipeRenderState, WarpPatchSet,
 };
-use veldmap_core::geo::{Camera, CrsSpec, Frame, Projection};
+use veldmap_core::geo::{Camera, CrsSpec, Frame};
 use veldmap_core::tile::{
-    BandKey, CarrierLayout, DecodedTile, MIN_WARP_SEGMENTS, PixelFormat, QuadtreeConfig, SourceId,
-    TileKey, TileScheme, cell_image_rect, cell_uv_rect,
+    BandKey, CarrierLayout, MIN_WARP_SEGMENTS, QuadtreeConfig, SourceId, cell_image_rect,
+    cell_uv_rect,
 };
 
-use super::upload_overlay_tile;
+use super::{
+    R32fTileSpec, SinglePatchSpec, build_single_patch_layer, upload_overlay_tile,
+    upload_r32f_tile_with, utm37_frame,
+};
 use crate::common::{
     TestGlobe, build_empty_snapshot, pixel_at, render_srgb, shared_headless_device,
 };
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Concise headless GPU helper for uploading 1-mip R32Float relief tiles."
-)]
-fn upload_r32f_tile(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    cache: &mut GpuTileCache,
-    source: SourceId,
-    max_level: u8,
-    level: u8,
-    tx: u32,
-    ty: u32,
-    valid_w: u32,
-    valid_h: u32,
-    gutter: u8,
-    mut val_fn: impl FnMut(i32, i32) -> f32,
-) -> (TileKey, Arc<GpuTile>) {
-    let key = TileKey {
-        source,
-        band: BandKey::Index(0),
-        scheme: TileScheme::RasterPyramid { max_level },
-        format: PixelFormat::R32Float,
-        gutter,
-        decode_rev: 1,
-        level,
-        x: tx,
-        y: ty,
-    };
-    let g = u32::from(gutter);
-    let w = valid_w + 2 * g;
-    let h = valid_h + 2 * g;
-    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
-    for dy in 0..h {
-        for dx in 0..w {
-            let v = val_fn(dx as i32 - g as i32, dy as i32 - g as i32);
-            bytes.extend_from_slice(&v.to_ne_bytes());
-        }
-    }
-    let decoded = DecodedTile::try_with_valid_region(
-        w,
-        h,
-        valid_w,
-        valid_h,
-        gutter,
-        PixelFormat::R32Float,
-        bytes,
-    )
-    .expect("decoded R32Float tile");
-    let (gpu_tile, _) = cache
-        .upload_and_insert(device, queue, key, &decoded)
-        .expect("upload R32Float tile");
-    (key, gpu_tile)
-}
 
 fn relief_track(mode: ReliefMode, blend_mode: ReliefBlendMode, azimuth: f32) -> DrawOverlayTrack {
     DrawOverlayTrack::Relief(ReliefTrackParams {
@@ -93,49 +41,18 @@ fn relief_track(mode: ReliefMode, blend_mode: ReliefBlendMode, azimuth: f32) -> 
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Compact single-patch overlay builder shared across relief smoke assertions."
-)]
-fn single_patch_layer(
-    layer_id: u64,
-    opacity: f32,
-    track: DrawOverlayTrack,
-    frame: &Arc<Frame>,
-    img_dims: (u32, u32),
-    source: SourceId,
-    relaid: u64,
-    layout: OverlayVertexLayout,
-    uv_rect: [f32; 4],
-    carrier_level: u8,
-    texture: Arc<GpuTile>,
-) -> DrawOverlayLayer {
-    DrawOverlayLayer {
-        layer_id,
-        opacity,
-        content: DrawOverlayContent::Direct {
-            track,
-            warp: WarpPatchSet {
-                frame: Arc::clone(frame),
-                image_width: img_dims.0,
-                image_height: img_dims.1,
-                segments: MIN_WARP_SEGMENTS,
-                patches: vec![DrawOverlayPatch {
-                    mesh_key: OverlayMeshKey {
-                        source,
-                        relaid,
-                        level: 0,
-                        x: 0,
-                        y: 0,
-                        layout,
-                    },
-                    cell_rect: [0.0, 0.0, f64::from(img_dims.0), f64::from(img_dims.1)],
-                    uv_rect,
-                    carrier_level,
-                    texture,
-                }],
-            },
-        },
+fn relief_tile_spec(source: SourceId, dims: (u32, u32), gutter: u8) -> R32fTileSpec {
+    R32fTileSpec {
+        source,
+        band: BandKey::Index(0),
+        max_level: 0,
+        level: 0,
+        x: 0,
+        y: 0,
+        valid_w: dims.0,
+        valid_h: dims.1,
+        gutter,
+        generate_mips: false,
     }
 }
 
@@ -147,16 +64,7 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
 
     let mut globe = TestGlobe::new_srgb(device);
     let mut cache = GpuTileCache::new(32 * 1024 * 1024);
-    let utm37 = Projection::from_epsg(32637).expect("UTM 37N");
-    let frame = Arc::new(
-        Frame::from_pixel_affine(
-            utm37.clone(),
-            [100.0, 0.0, 500_000.0, 0.0, -100.0, 5_250_000.0],
-            64,
-            64,
-        )
-        .expect("64x64 UTM 37N frame"),
-    );
+    let frame = utm37_frame(100.0, 64, 64);
     let (center_lat, center_lon) = frame.geodetic(0.5, 0.5);
     let cam = Camera::at(center_lat, center_lon, 4_000.0);
     let (width, height) = (128u32, 128u32);
@@ -170,18 +78,11 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
 
     // 1) East-rising 45 deg ramp (100 m GSD -> +100 m/px East, faces West 270 deg).
     let src_dem = SourceId::from_stable_key("relief-ramp-dem");
-    let (_, tex_ramp) = upload_r32f_tile(
+    let (_, tex_ramp) = upload_r32f_tile_with(
         device,
         queue,
         &mut cache,
-        src_dem,
-        0,
-        0,
-        0,
-        0,
-        64,
-        64,
-        1,
+        relief_tile_spec(src_dem, (64, 64), 1),
         |x, y| {
             if !(0..64).contains(&x) || !(0..64).contains(&y) {
                 f32::NAN
@@ -192,19 +93,20 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
     );
     let uv_ramp = [1.0 / 66.0, 1.0 / 66.0, 64.0 / 66.0, 64.0 / 66.0];
     let ramp_layer = |track: DrawOverlayTrack, opacity: f32| {
-        single_patch_layer(
-            42,
+        build_single_patch_layer(SinglePatchSpec {
+            layer_id: 42,
             opacity,
+            frame: &frame,
+            img_dims: (64, 64),
+            segments: MIN_WARP_SEGMENTS,
+            source: src_dem,
+            relaid: 1,
+            layout: OverlayVertexLayout::Relief,
+            uv_rect: uv_ramp,
+            carrier_level: 0,
             track,
-            &frame,
-            (64, 64),
-            src_dem,
-            1,
-            OverlayVertexLayout::Relief,
-            uv_ramp,
-            0,
-            Arc::clone(&tex_ramp),
-        )
+            texture: Arc::clone(&tex_ramp),
+        })
     };
 
     let lit_px = render_layers(
@@ -240,19 +142,20 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
         [220, 110, 40, 255]
     });
     let ortho_layer = || {
-        single_patch_layer(
-            2,
-            1.0,
-            DrawOverlayTrack::Display,
-            &frame,
-            (64, 64),
-            src_ortho,
-            2,
-            OverlayVertexLayout::Standard,
-            [0.0, 0.0, 1.0, 1.0],
-            0,
-            Arc::clone(&tex_ortho),
-        )
+        build_single_patch_layer(SinglePatchSpec {
+            layer_id: 2,
+            opacity: 1.0,
+            frame: &frame,
+            img_dims: (64, 64),
+            segments: MIN_WARP_SEGMENTS,
+            source: src_ortho,
+            relaid: 2,
+            layout: OverlayVertexLayout::Standard,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            carrier_level: 0,
+            track: DrawOverlayTrack::Display,
+            texture: Arc::clone(&tex_ortho),
+        })
     };
     let mul_full = render_layers(
         &mut globe,
@@ -289,18 +192,11 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
     );
 
     let src_nan = SourceId::from_stable_key("relief-nan-dem");
-    let (_, tex_nan) = upload_r32f_tile(
+    let (_, tex_nan) = upload_r32f_tile_with(
         device,
         queue,
         &mut cache,
-        src_nan,
-        0,
-        0,
-        0,
-        0,
-        64,
-        64,
-        1,
+        relief_tile_spec(src_nan, (64, 64), 1),
         |_, _| f32::NAN,
     );
     let mul_nan = render_layers(
@@ -308,19 +204,20 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
         cam,
         vec![
             ortho_layer(),
-            single_patch_layer(
-                44,
-                1.0,
-                relief_track(ReliefMode::Hillshade, ReliefBlendMode::Multiply, 90.0),
-                &frame,
-                (64, 64),
-                src_nan,
-                1,
-                OverlayVertexLayout::Relief,
-                uv_ramp,
-                0,
-                tex_nan,
-            ),
+            build_single_patch_layer(SinglePatchSpec {
+                layer_id: 44,
+                opacity: 1.0,
+                frame: &frame,
+                img_dims: (64, 64),
+                segments: MIN_WARP_SEGMENTS,
+                source: src_nan,
+                relaid: 1,
+                layout: OverlayVertexLayout::Relief,
+                uv_rect: uv_ramp,
+                carrier_level: 0,
+                track: relief_track(ReliefMode::Hillshade, ReliefBlendMode::Multiply, 90.0),
+                texture: tex_nan,
+            }),
         ],
     );
     let nan_c = pixel_at(&mul_nan, width, width / 2, height / 2);
@@ -363,10 +260,18 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
     let sci_px = render_layers(
         &mut globe,
         cam,
-        vec![single_patch_layer(
-            45,
-            1.0,
-            DrawOverlayTrack::Scientific {
+        vec![build_single_patch_layer(SinglePatchSpec {
+            layer_id: 45,
+            opacity: 1.0,
+            frame: &frame,
+            img_dims: (64, 64),
+            segments: MIN_WARP_SEGMENTS,
+            source: src_dem,
+            relaid: 1,
+            layout: OverlayVertexLayout::Standard,
+            uv_rect: uv_ramp,
+            carrier_level: 0,
+            track: DrawOverlayTrack::Scientific {
                 scale: 1.0,
                 offset: 0.0,
                 stretch_min: 500.0,
@@ -375,15 +280,8 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
                 colormap: ColormapId::Viridis,
                 invert_colormap: false,
             },
-            &frame,
-            (64, 64),
-            src_dem,
-            1,
-            OverlayVertexLayout::Standard,
-            uv_ramp,
-            0,
-            Arc::clone(&tex_ramp),
-        )],
+            texture: Arc::clone(&tex_ramp),
+        })],
     );
     let sci_c = pixel_at(&sci_px, width, width / 2, height / 2);
     assert!(
@@ -392,15 +290,7 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
     );
 
     // 4) Two-tile `gutter = 1` seam continuity + `gutter = 0` fallback border slope accuracy.
-    let frame_2t = Arc::new(
-        Frame::from_pixel_affine(
-            utm37,
-            [50.0, 0.0, 500_000.0, 0.0, -50.0, 5_250_000.0],
-            1024,
-            512,
-        )
-        .expect("2-tile UTM frame"),
-    );
+    let frame_2t = utm37_frame(50.0, 1024, 512);
     let (seam_lat, seam_lon) = frame_2t.geodetic(0.5, 0.5);
     let cam_seam = Camera::at(seam_lat, seam_lon, 8_000.0);
     let ramp = |gx: i32, gy: i32| -> f32 {
@@ -419,21 +309,25 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
         } else {
             "relief-seam-g0"
         });
-        let (k0, t0) = upload_r32f_tile(
-            device, queue, &mut cache, src_seam, 1, 0, 0, 0, 512, 512, gutter, &ramp,
-        );
-        let (k1, t1) = upload_r32f_tile(
+        let (k0, t0) = upload_r32f_tile_with(
             device,
             queue,
             &mut cache,
-            src_seam,
-            1,
-            0,
-            1,
-            0,
-            512,
-            512,
-            gutter,
+            R32fTileSpec {
+                max_level: 1,
+                ..relief_tile_spec(src_seam, (512, 512), gutter)
+            },
+            &ramp,
+        );
+        let (k1, t1) = upload_r32f_tile_with(
+            device,
+            queue,
+            &mut cache,
+            R32fTileSpec {
+                max_level: 1,
+                x: 1,
+                ..relief_tile_spec(src_seam, (512, 512), gutter)
+            },
             |lx, ly| ramp(512 + lx, ly),
         );
         let side = 512 + 2 * u32::from(gutter);
@@ -503,18 +397,15 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
 
     // 5) `carrier_level > 0` scaling invariance (`exp2(-carrier_level)` cancels 2x elevation step).
     let src_dem_l1 = SourceId::from_stable_key("relief-ramp-dem-l1");
-    let (_, tex_ramp_l1) = upload_r32f_tile(
+    let (_, tex_ramp_l1) = upload_r32f_tile_with(
         device,
         queue,
         &mut cache,
-        src_dem_l1,
-        1,
-        1,
-        0,
-        0,
-        32,
-        32,
-        1,
+        R32fTileSpec {
+            max_level: 1,
+            level: 1,
+            ..relief_tile_spec(src_dem_l1, (32, 32), 1)
+        },
         |x, y| {
             if !(0..32).contains(&x) || !(0..32).contains(&y) {
                 f32::NAN
@@ -526,19 +417,20 @@ fn headless_relief_hillshade_multiply_slope_aspect_and_gutter_continuity() {
     let l1_px = render_layers(
         &mut globe,
         cam,
-        vec![single_patch_layer(
-            43,
-            1.0,
-            relief_track(ReliefMode::Hillshade, ReliefBlendMode::Normal, 270.0),
-            &frame,
-            (64, 64),
-            src_dem_l1,
-            1,
-            OverlayVertexLayout::Relief,
-            [1.0 / 34.0, 1.0 / 34.0, 32.0 / 34.0, 32.0 / 34.0],
-            1,
-            tex_ramp_l1,
-        )],
+        vec![build_single_patch_layer(SinglePatchSpec {
+            layer_id: 43,
+            opacity: 1.0,
+            frame: &frame,
+            img_dims: (64, 64),
+            segments: MIN_WARP_SEGMENTS,
+            source: src_dem_l1,
+            relaid: 1,
+            layout: OverlayVertexLayout::Relief,
+            uv_rect: [1.0 / 34.0, 1.0 / 34.0, 32.0 / 34.0, 32.0 / 34.0],
+            carrier_level: 1,
+            track: relief_track(ReliefMode::Hillshade, ReliefBlendMode::Normal, 270.0),
+            texture: tex_ramp_l1,
+        })],
     );
     let l1_c = pixel_at(&l1_px, width, width / 2, height / 2);
     assert!(
@@ -600,18 +492,11 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
     };
 
     let src_s = SourceId::from_stable_key("dem-mosaic-n49-e007");
-    let (_, tex_s) = upload_r32f_tile(
+    let (_, tex_s) = upload_r32f_tile_with(
         device,
         queue,
         &mut cache,
-        src_s,
-        0,
-        0,
-        0,
-        0,
-        south_w,
-        south_h,
-        1,
+        relief_tile_spec(src_s, (south_w, south_h), 1),
         |x, y| {
             if !(0..south_w as i32).contains(&x) || !(0..south_h as i32).contains(&y) {
                 f32::NAN
@@ -624,18 +509,11 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
     );
 
     let src_n = SourceId::from_stable_key("dem-mosaic-n50-e007");
-    let (_, tex_n) = upload_r32f_tile(
+    let (_, tex_n) = upload_r32f_tile_with(
         device,
         queue,
         &mut cache,
-        src_n,
-        0,
-        0,
-        0,
-        0,
-        north_w,
-        north_h,
-        1,
+        relief_tile_spec(src_n, (north_w, north_h), 1),
         |x, y| {
             if !(0..north_w as i32).contains(&x) || !(0..north_h as i32).contains(&y) {
                 f32::NAN
@@ -661,19 +539,20 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
     let (_, tex_bg) = upload_overlay_tile(device, queue, &mut cache, src_bg, 8, 8, |_, _| {
         [220, 140, 80, 255]
     });
-    let bg_layer = single_patch_layer(
-        1,
-        1.0,
-        DrawOverlayTrack::Display,
-        &frame_bg,
-        (64, 64),
-        src_bg,
-        1,
-        OverlayVertexLayout::Standard,
-        [0.0, 0.0, 1.0, 1.0],
-        0,
-        tex_bg,
-    );
+    let bg_layer = build_single_patch_layer(SinglePatchSpec {
+        layer_id: 1,
+        opacity: 1.0,
+        frame: &frame_bg,
+        img_dims: (64, 64),
+        segments: MIN_WARP_SEGMENTS,
+        source: src_bg,
+        relaid: 1,
+        layout: OverlayVertexLayout::Standard,
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        carrier_level: 0,
+        track: DrawOverlayTrack::Display,
+        texture: tex_bg,
+    });
 
     let make_geocell = |frame: &Arc<Frame>,
                         w: u32,
@@ -815,35 +694,25 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
     );
     let tw_s = (south_w + 2) as f32;
     let th_s = (south_h + 2) as f32;
-    let direct_south_half = single_patch_layer(
-        78,
-        0.5,
-        DrawOverlayTrack::Relief(ReliefTrackParams {
-            scale: 1.0,
-            offset: 0.0,
-            mode: ReliefMode::Hillshade,
-            blend_mode: ReliefBlendMode::Multiply,
-            sun_azimuth_deg: 45.0,
-            sun_altitude_deg: 45.0,
-            z_factor: 1.0,
-            slope_max_deg: 45.0,
-            colormap: ColormapId::Inferno,
-            invert_colormap: false,
-        }),
-        &frame_south,
-        (south_w, south_h),
-        src_s,
-        1,
-        OverlayVertexLayout::Relief,
-        [
+    let direct_south_half = build_single_patch_layer(SinglePatchSpec {
+        layer_id: 78,
+        opacity: 0.5,
+        frame: &frame_south,
+        img_dims: (south_w, south_h),
+        segments: MIN_WARP_SEGMENTS,
+        source: src_s,
+        relaid: 1,
+        layout: OverlayVertexLayout::Relief,
+        uv_rect: [
             1.0 / tw_s,
             1.0 / th_s,
             (south_w as f32) / tw_s,
             (south_h as f32) / th_s,
         ],
-        0,
-        Arc::clone(&tex_s),
-    );
+        carrier_level: 0,
+        track: relief_track(ReliefMode::Hillshade, ReliefBlendMode::Multiply, 45.0),
+        texture: Arc::clone(&tex_s),
+    });
     let mut snap_direct_half = build_empty_snapshot(cam, width, height, &config);
     snap_direct_half.overlays = vec![bg_layer.clone(), direct_south_half];
     let direct_half_px = render_srgb(
@@ -876,18 +745,11 @@ fn headless_dem_mosaic_border_non_double_multiply_zero_crack_and_scratch_vram() 
     //    Rgba0Multiply must discard cleanly and leave the underlying orthophoto
     //    untouched (never darkening transparent scratch to black).
     let src_nan = SourceId::from_stable_key("dem-mosaic-n50-e007-nan");
-    let (_, tex_nan) = upload_r32f_tile(
+    let (_, tex_nan) = upload_r32f_tile_with(
         device,
         queue,
         &mut cache,
-        src_nan,
-        0,
-        0,
-        0,
-        0,
-        north_w,
-        north_h,
-        1,
+        relief_tile_spec(src_nan, (north_w, north_h), 1),
         |_, _| f32::NAN,
     );
     let mut snap_nan_hole = build_empty_snapshot(cam, width, height, &config);

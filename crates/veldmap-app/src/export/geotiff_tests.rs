@@ -1,4 +1,4 @@
-//! End-to-end tests for Slice 5B-2c Float32 GeoTIFF export:
+//! End-to-end tests for Float32 GeoTIFF export:
 //! - SingleRaster scientific export honoring decode-time `NodataOverride`.
 //! - BandMath NDVI export with active `SCL` cloud masking.
 //! - Timeline dual-epoch cross-CRS temporal diff (`B - A`, Epoch B in UTM 37N,

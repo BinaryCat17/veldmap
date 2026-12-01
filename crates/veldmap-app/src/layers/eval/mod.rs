@@ -2,9 +2,9 @@
 //! `QaMaskSchema` masking, batched chunk-window reading, polygon-mask
 //! rasterization, and multi-temporal evaluation seam (`veldmap-app::layers::eval`).
 //!
-//! Shared across [`super::cursor::CursorProber`], `crate::analytics` (Slice
-//! 5B-2b multi-polygon AOI zonal statistics & 1D time-series), Click-to-Inspect,
-//! and Float32 GeoTIFF export (Slice 5B-2c) so `BandExpr` math, `DiffSign`,
+//! Shared across [`super::cursor::CursorProber`], `crate::analytics`
+//! (multi-polygon AOI zonal statistics & 1D time-series), Click-to-Inspect,
+//! and Float32 GeoTIFF export so `BandExpr` math, `DiffSign`,
 //! `QaMaskSchema` masking, finest-GSD canonical reference grids, `DemMosaic`
 //! operands (e.g. `CHM = DSM - COP-DEM`), batched prefetch safety, polygon
 //! masks, and off-UI-thread `Timeline` epoch streaming never diverge or couple

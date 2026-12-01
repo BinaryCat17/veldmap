@@ -2,7 +2,6 @@ use veldmap_core::geo::Camera;
 
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect, find_text_rect,
-    output_contains_text,
 };
 
 use super::*;
@@ -124,10 +123,6 @@ fn status_bar_offline_pill_smoke_and_toggle_at_desktop_and_narrow_viewports() {
                 },
             )
         });
-        assert!(output_contains_text(
-            &locked_settled.output.shapes,
-            "Offline (locked)"
-        ));
         let pill_rect = find_text_rect(&locked_settled.output.shapes, "Offline (locked)")
             .expect("locked pill rect");
         assert_finite_panel_rect(pill_rect, viewport);

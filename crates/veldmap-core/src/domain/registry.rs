@@ -3,8 +3,8 @@
 //!
 //! Keeps all canonical sensor band aliases, QA schemas, spectral/terrain
 //! recipes, and domain packs in pure `veldmap-core` so STAC discovery,
-//! `DynamicSceneMosaic`, Band Math, and future Domain Workspaces share one
-//! drift-free source of truth.
+//! `CatalogMosaic`, Band Math, and Domain Workspaces share one drift-free
+//! source of truth.
 
 use std::sync::OnceLock;
 

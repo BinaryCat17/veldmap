@@ -2,7 +2,7 @@
 //! (`LiveTilePipeline` warm-cache preservation, `HttpRangeSource` cache/offline
 //! split, and `StacClient` offline rejection).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,10 +15,12 @@ use veldmap_net::test_support::{
     write_http_response, write_mock_response,
 };
 use veldmap_net::{
-    BlobLease, BlobStoreError, CustomBasemapConfig, DecodeRequest, FetcherConfig, HttpRangeConfig,
-    HttpRangeSource, LiveBasemapSpec, LiveTilePipeline, NetConfig, NetContext, RangeOpenError,
-    StacCatalogConfig, StacClient, StacError, StacSearchQuery, TileBlobStore, TileDecodeExecutor,
+    CustomBasemapConfig, DecodeRequest, FetcherConfig, HttpRangeConfig, HttpRangeSource,
+    LiveBasemapSpec, LiveTilePipeline, NetConfig, NetContext, RangeOpenError, StacCatalogConfig,
+    StacClient, StacError, StacSearchQuery, TileDecodeExecutor,
 };
+
+use crate::common::InMemoryBlobStore;
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
@@ -29,54 +31,6 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     pred()
-}
-
-type BlobKey = (String, PlanetaryScheme, u8, u32, u32);
-
-#[derive(Default)]
-struct MemDiskStore {
-    blobs: Mutex<HashMap<BlobKey, Vec<u8>>>,
-}
-
-impl MemDiskStore {
-    fn seed(&self, source_key: &str, id: QuadTileId, bytes: Vec<u8>) {
-        lock_unpoisoned(&self.blobs).insert(
-            (source_key.to_owned(), id.scheme, id.level, id.x, id.y),
-            bytes,
-        );
-    }
-}
-
-impl TileBlobStore for MemDiskStore {
-    fn get(
-        &self,
-        source_key: &str,
-        id: QuadTileId,
-    ) -> Result<Option<(Vec<u8>, BlobLease)>, BlobStoreError> {
-        let key = (source_key.to_owned(), id.scheme, id.level, id.x, id.y);
-        let map = lock_unpoisoned(&self.blobs);
-        Ok(map.get(&key).map(|b| (b.clone(), BlobLease::new(key))))
-    }
-
-    fn touch(&self, _lease: BlobLease) {}
-
-    fn put(
-        &self,
-        source_key: &str,
-        id: QuadTileId,
-        payload: &[u8],
-        _cancel: &CancelToken,
-    ) -> Result<(), BlobStoreError> {
-        self.seed(source_key, id, payload.to_vec());
-        Ok(())
-    }
-
-    fn delete(&self, lease: BlobLease) -> Result<(), BlobStoreError> {
-        if let Some(key) = lease.downcast::<BlobKey>() {
-            lock_unpoisoned(&self.blobs).remove(&key);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -120,7 +74,7 @@ fn runtime_offline_gate_preserves_warm_caches_and_blocks_http_across_subsystems(
 
     let base = format!("http://{}", server.addr());
     let net = Arc::new(NetContext::new(NetConfig::default()).expect("net context"));
-    let disk_store = Arc::new(MemDiskStore::default());
+    let disk_store = Arc::new(InMemoryBlobStore::default());
     let decoder = Arc::new(RecordingDecoder::default());
     let wakeup: Wakeup = Arc::new(|| {});
 
@@ -148,7 +102,7 @@ fn runtime_offline_gate_preserves_warm_caches_and_blocks_http_across_subsystems(
     };
     let cached_key = spec.tile_key(cached_id);
     let uncached_key = spec.tile_key(uncached_id);
-    disk_store.seed(spec.cache_key(), cached_id, b"WARM_DISK_BYTES".to_vec());
+    disk_store.seed(spec.cache_key(), cached_id, b"WARM_DISK_BYTES");
 
     let pipeline = LiveTilePipeline::spawn_with_context(
         Arc::clone(&net),

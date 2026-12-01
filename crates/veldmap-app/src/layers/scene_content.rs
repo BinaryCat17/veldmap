@@ -1,5 +1,5 @@
 //! Asset-only leaf scene content (`SceneContent`) shared across multi-temporal
-//! `Timeline`, `DemMosaic`, and `DynamicSceneMosaic` slot caches.
+//! `Timeline`, `DemMosaic`, and `CatalogMosaic` slot caches.
 //!
 //! Styling (`LayerStyle`, `BandMathStyle`, `ReliefStyle`) lives once on the
 //! owning parent layer rather than being duplicated per scene/epoch.

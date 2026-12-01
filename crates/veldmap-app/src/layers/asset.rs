@@ -1,7 +1,7 @@
 //! Cohesive single-asset raster binding (`RasterAsset`), georeferencing/culling
 //! (`GeoBinding`), stream wanted-set tracking (`LayerStream`), and origin
-//! descriptors shared by `LayerKind::SingleRaster`, `LayerKind::BandMath`, and
-//! `LayerKind::Timeline` (and extensible to Slice 5B DEM mosaics).
+//! descriptors shared by `LayerKind::SingleRaster`, `LayerKind::BandMath`,
+//! `LayerKind::Timeline`, `LayerKind::DemMosaic`, and `LayerKind::CatalogMosaic`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

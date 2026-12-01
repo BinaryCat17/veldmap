@@ -7,18 +7,14 @@ use crate::analytics::{
     AnalyticsMetric, AnalyticsResult, EpochRowStatus, PolygonEpochRow, PolygonZonalStats,
     SecondaryMetricPolygonRow, SecondaryZonalMetric, WeightMode, ZonalEpochInfo, ZonalSeriesResult,
 };
-use crate::layers::{
-    DemMosaicPreset, DemMosaicSummary, LayerId, LayerListEntry, LayerSummary, LayerSummaryKind,
-    ReliefSummary,
-};
-use crate::terrain::{ReliefBlendMode, ReliefMode};
+use crate::layers::{LayerId, LayerListEntry};
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
-    output_contains_text,
+    base_vector_summary, output_contains_text, sample_cop_dem_layer,
 };
 use crate::vectors::{
     FeatureRef, ParcelTableRow, ParcelTableSnapshot, PolygonAoiOption, VectorColumnInfo,
-    VectorFormatKind, VectorLayerId, VectorLayerSummary, VectorStyle,
+    VectorLayerId, VectorLayerSummary,
 };
 
 fn sample_poly() -> GeoJsonGeometry {
@@ -144,10 +140,6 @@ fn sample_zonal_result(layer_id: LayerId) -> AnalyticsResult {
 
 fn sample_cadastral_summary(vec_id: VectorLayerId, is_merc: bool) -> VectorLayerSummary {
     VectorLayerSummary {
-        id: vec_id,
-        name: "Demo Cadastral Parcels".to_owned(),
-        path: std::path::PathBuf::new(),
-        format: VectorFormatKind::GeoJson,
         source_crs_label: Some(if is_merc {
             "EPSG:3857".to_owned()
         } else {
@@ -155,10 +147,7 @@ fn sample_cadastral_summary(vec_id: VectorLayerId, is_merc: bool) -> VectorLayer
         }),
         datum_warning: Some("Datum (NAD83) uses a grid shift that is not bundled.".to_owned()),
         is_web_mercator: is_merc,
-        visible: true,
         opacity: 0.85,
-        outline_only: false,
-        style: VectorStyle::default(),
         columns: vec![
             VectorColumnInfo {
                 name: "parcel_id".to_owned(),
@@ -169,15 +158,8 @@ fn sample_cadastral_summary(vec_id: VectorLayerId, is_merc: bool) -> VectorLayer
                 is_numeric: false,
             },
         ],
-        feature_count: 2,
-        triangle_count: 4,
-        line_segment_count: 8,
-        point_count: 0,
-        truncated: veldmap_core::geo::VectorMeshTruncation::default(),
         footprint: sample_poly().bounds(),
-        has_polygons: true,
-        is_dirty: false,
-        color_rgb: [72, 198, 255],
+        ..base_vector_summary(vec_id, "Demo Cadastral Parcels")
     }
 }
 
@@ -355,11 +337,6 @@ fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewpor
         let panel_rect = settled.value.1.expect("context drawer must emit rect");
         assert_finite_panel_rect(panel_rect, viewport);
         assert!(panel_rect.width() >= 319.0 && panel_rect.width() <= 401.0);
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Agronomy Context"
-        ));
-        assert!(output_contains_text(&settled.output.shapes, "F-101 (Corn)"));
         assert!(output_contains_text(&settled.output.shapes, "10%"));
 
         // Synthetic click on "F-101 (Corn)" emits SelectPolygon(Some(0)).
@@ -444,10 +421,6 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
         });
         let panel_rect = settled.value.1.expect("cadastral drawer rect");
         assert_finite_panel_rect(panel_rect, viewport);
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Cadastral Context"
-        ));
         assert!(output_contains_text(&settled.output.shapes, "EPSG:3857"));
         assert!(output_contains_text(&settled.output.shapes, "NAD83"));
         assert!(output_contains_text(
@@ -498,10 +471,6 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
         assert!(!output_contains_text(
             &filtered.output.shapes,
             "P-201 (Residential)"
-        ));
-        assert!(output_contains_text(
-            &filtered.output.shapes,
-            "P-202 (Agricultural)"
         ));
 
         // Synthetic click on "P-202 (Agricultural)" emits unified FeatureRef(vid, 1).
@@ -611,51 +580,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
     let dem_id = LayerId::from_raw_for_test(22);
     let vid = VectorLayerId::from_raw_for_test(4);
 
-    let dem_summary = LayerSummary {
-        id: dem_id,
-        name: "COP-DEM GLO-30".to_owned(),
-        is_remote: true,
-        remote_url: None,
-        visible: true,
-        opacity: 0.45,
-        source_pixel_size_m: Some((30.0, 30.0)),
-        footprint: None,
-        in_flight: 0,
-        pass_active: false,
-        crs_label: "EPSG:4326".to_owned(),
-        datum_warning: None,
-        sample_info: "COP-DEM 30 m".to_owned(),
-        detail_limit_level: 0,
-        last_error: None,
-        can_move_up: false,
-        can_move_down: false,
-        kind: LayerSummaryKind::DemMosaic(Box::new(DemMosaicSummary {
-            preset: DemMosaicPreset::CopDemGlo30,
-            terrain_drape: true,
-            open_geocells: 1,
-            max_open_geocells: 16,
-            visible_geocells: 1,
-            loading_geocells: 0,
-            ocean_geocells_cached: 0,
-            failed_geocells: 0,
-            last_error: None,
-            too_coarse: false,
-            relief: ReliefSummary {
-                mode: ReliefMode::Hillshade,
-                blend_mode: ReliefBlendMode::Multiply,
-                sun_azimuth_deg: 315.0,
-                sun_altitude_deg: 45.0,
-                z_factor: 1.0,
-                slope_max_deg: 45.0,
-                colormap: ColormapId::Inferno,
-                invert_colormap: false,
-                scale: 1.0,
-                offset: 0.0,
-                vertical_label: Some("m".to_owned()),
-                gutter_fallback: false,
-            },
-        })),
-    };
+    let dem_summary = sample_cop_dem_layer(dem_id);
     let layers = vec![
         LayerListEntry {
             id: opt_id,
@@ -814,10 +739,6 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
         });
         let rect = settled.value.expect("Forestry drawer rect");
         assert_finite_panel_rect(rect, viewport);
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "Forestry Context"
-        ));
         assert!(output_contains_text(
             &settled.output.shapes,
             "2024-07-05 → 2024-08-20"

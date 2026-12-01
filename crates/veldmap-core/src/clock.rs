@@ -340,7 +340,7 @@ impl SceneEpochComparison {
 }
 
 /// Global temporal clock synchronizing dated basemaps (`NASA GIBS {time}`),
-/// dated local/STAC timelines, and live `DynamicSceneMosaic` streams.
+/// dated local/STAC timelines, and live `CatalogMosaic` streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SceneClock {
     active_unix_secs: i64,
