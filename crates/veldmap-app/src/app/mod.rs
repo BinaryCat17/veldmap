@@ -36,6 +36,7 @@ use veldmap_storage::detect_memory_budget;
 use crate::export::{GeoTiffExportBounds, GeoTiffExportPreview};
 use crate::gpu_tiles::UploadChannelClosed;
 use crate::layers::LayerId;
+use crate::omnibar::OmnibarController;
 use crate::scene::{OfflinePolicy, SceneRepaintHint, SceneState};
 use crate::stac::AuthTrust;
 use crate::storage::AppStorage;
@@ -173,6 +174,7 @@ pub struct VeldmapApp {
     storage: AppStorage,
     dialogs: DialogHost,
     panels: UiPanels,
+    omnibar: OmnibarController,
     viewport: ViewportInteraction,
     restore_tracker: SessionRestoreTracker,
     deferred_startup_session: Option<WorkspaceSnapshot>,
@@ -398,6 +400,7 @@ impl VeldmapApp {
             storage,
             dialogs,
             panels,
+            omnibar: OmnibarController::new(),
             viewport: ViewportInteraction::default(),
             restore_tracker: SessionRestoreTracker::default(),
             deferred_startup_session: None,

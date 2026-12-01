@@ -352,6 +352,7 @@ const VECTOR_PALETTE: [([f32; 4], [f32; 4], [u8; 3]); 6] = [
 struct VectorLayerStack {
     next_id: u64,
     next_drawn_aoi_num: u64,
+    content_rev: u64,
     layers: Vec<VectorLayer>,
 }
 
@@ -360,6 +361,7 @@ impl Default for VectorLayerStack {
         Self {
             next_id: 1,
             next_drawn_aoi_num: 1,
+            content_rev: 1,
             layers: Vec::new(),
         }
     }
@@ -420,6 +422,7 @@ impl VectorLayerStack {
             label_anchors: data.label_anchors,
             mesh: data.mesh,
         });
+        self.content_rev = self.content_rev.wrapping_add(1);
         (id, bounds)
     }
 
@@ -484,12 +487,16 @@ impl VectorLayerStack {
             return false;
         };
         self.layers.remove(idx);
+        self.content_rev = self.content_rev.wrapping_add(1);
         true
     }
 
     fn clear(&mut self) -> bool {
         let had = !self.layers.is_empty();
         self.layers.clear();
+        if had {
+            self.content_rev = self.content_rev.wrapping_add(1);
+        }
         had
     }
 
@@ -684,6 +691,7 @@ impl VectorLayerStack {
             label_anchors,
             mesh,
         });
+        self.content_rev = self.content_rev.wrapping_add(1);
         (id, bounds)
     }
 
@@ -750,7 +758,61 @@ impl VectorLayerStack {
             label_anchors,
             mesh,
         });
+        self.content_rev = self.content_rev.wrapping_add(1);
         (id, bounds)
+    }
+
+    fn search_features(&self, query: &str, limit: usize) -> Vec<VectorFeatureSearchHit> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let needle = trimmed.to_lowercase();
+        let mut hits = Vec::with_capacity(limit.min(16));
+        for layer in self.layers.iter().rev() {
+            let remaining = limit.saturating_sub(hits.len());
+            if remaining == 0 {
+                break;
+            }
+            for row in layer.table.search_text(trimmed, remaining) {
+                let feature_id = layer
+                    .table
+                    .feature_id(row)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("feature_{row}"));
+                let feature_name = layer.table.feature_name(row).map(str::to_owned);
+                let id_or_name_matched = feature_id.to_lowercase().contains(&needle)
+                    || feature_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_lowercase().contains(&needle));
+                let matched_detail = if id_or_name_matched {
+                    None
+                } else {
+                    layer
+                        .table
+                        .formatted_row_attributes(row)
+                        .into_iter()
+                        .find(|(_, v)| v.to_lowercase().contains(&needle))
+                        .map(|(k, v)| format!("{k}: {v}"))
+                };
+                let bounds = layer.table.geometry(row).and_then(GeoJsonGeometry::bounds);
+                hits.push(VectorFeatureSearchHit {
+                    feature_ref: FeatureRef {
+                        layer_id: layer.id,
+                        row_index: row,
+                    },
+                    layer_name: layer.name.clone(),
+                    feature_id,
+                    feature_name,
+                    matched_detail,
+                    bounds,
+                });
+                if hits.len() >= limit {
+                    return hits;
+                }
+            }
+        }
+        hits
     }
 
     fn inspect_at(
@@ -839,6 +901,18 @@ pub(crate) struct InspectedVectorHit {
     pub(crate) truncated_property_count: usize,
 }
 
+/// Instant text-search match across loaded [`FeatureTable`]s (Tier 3 of the
+/// Local-First Omnibar).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VectorFeatureSearchHit {
+    pub(crate) feature_ref: FeatureRef,
+    pub(crate) layer_name: String,
+    pub(crate) feature_id: String,
+    pub(crate) feature_name: Option<String>,
+    pub(crate) matched_detail: Option<String>,
+    pub(crate) bounds: Option<FootprintBounds>,
+}
+
 const MAX_INSPECT_VECTOR_HITS: usize = 16;
 const MAX_INSPECT_PROPERTIES_PER_FEATURE: usize = 64;
 
@@ -925,6 +999,18 @@ impl VectorManager {
 
     pub(crate) fn len(&self) -> usize {
         self.stack.len()
+    }
+
+    /// Monotonic revision bumped whenever vector layers are added, removed, or
+    /// cleared (used to memoize Omnibar Tier 3 feature lookups).
+    pub(crate) const fn content_rev(&self) -> u64 {
+        self.stack.content_rev
+    }
+
+    /// Instant case-insensitive search across all loaded [`FeatureTable`] IDs,
+    /// names, and attribute columns (Tier 3 of the Local-First Omnibar).
+    pub(crate) fn search_features(&self, query: &str, limit: usize) -> Vec<VectorFeatureSearchHit> {
+        self.stack.search_features(query, limit)
     }
 
     pub(crate) fn summaries(&self) -> Vec<VectorLayerSummary> {

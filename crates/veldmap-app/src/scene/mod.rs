@@ -42,6 +42,7 @@ use crate::layers::{
     RemoteCogRequest,
 };
 use crate::measure::MeasureSession;
+use crate::omnibar::GeocoderController;
 use crate::stac::{SqliteCatalogCacheStore, StacSession};
 use crate::storage::settings::{BasemapConfigView, XyzSettings};
 use crate::vectors::{
@@ -148,6 +149,7 @@ pub(crate) struct SceneState {
     vectors: VectorManager,
     measure: MeasureSession,
     stac: StacSession,
+    geocoder: GeocoderController,
     analytics: AnalyticsController,
     geotiff_export: GeoTiffExportController,
     inspect_vectors: Vec<crate::vectors::InspectedVectorHit>,
@@ -224,12 +226,18 @@ impl SceneState {
             fast_pool: decode_pool.fast_handle(),
             bulk_pool: decode_pool.bulk_handle(),
             done_tx,
-            wakeup,
+            wakeup: Arc::clone(&wakeup),
             shutdown: decode_shutdown.clone(),
         });
 
         let catalog_cache_store: Option<Arc<dyn CatalogCacheStore>> = catalog_cache
             .map(|c| Arc::new(SqliteCatalogCacheStore::new(c)) as Arc<dyn CatalogCacheStore>);
+        let geocoder = GeocoderController::new(
+            net.clone(),
+            catalog_cache_store.clone(),
+            wakeup,
+            decode_shutdown.clone(),
+        );
         // Always construct `EarthSearchCatalogProvider` (with `client: None`
         // when offline at startup) so warm `catalog.sqlite3` pages remain
         // readable offline without constructing `NetContext`.
@@ -264,6 +272,7 @@ impl SceneState {
             vectors,
             measure: MeasureSession::default(),
             stac,
+            geocoder,
             analytics,
             geotiff_export,
             inspect_vectors: Vec::new(),
@@ -342,6 +351,7 @@ impl SceneState {
             }
             self.basemap.set_offline_mode(true);
             self.stac.cancel();
+            self.geocoder.cancel();
             self.overlays.on_offline_mode_changed(true);
             self.mark_dirty();
             return Ok(true);
@@ -363,6 +373,7 @@ impl SceneState {
             basemap_outcome = Some(self.basemap.attach_net(Arc::clone(&net)));
             self.overlays.attach_net(Arc::clone(&net));
             self.overlays.attach_catalog_provider(provider);
+            self.geocoder.attach_net(Arc::clone(&net));
             self.stac.attach_net(net);
         } else if let Some(net) = &self.net {
             net.set_offline(false);
@@ -1217,6 +1228,7 @@ impl SceneState {
         if self.stac.rev() != stac_rev_before {
             self.mark_dirty();
         }
+        let geocode_changed = self.geocoder.poll_results();
 
         let analytics_rev_before = self.analytics.highlight_rev();
         let analytics_had_before = self.analytics.draw_highlight_layer().is_some();
@@ -1237,7 +1249,31 @@ impl SceneState {
         if let Some(outcome) = geotiff_done {
             events.push(SceneIoEvent::GeoTiffExported(outcome));
         }
-        (events, stac_changed || analytics_changed || geotiff_changed)
+        (
+            events,
+            stac_changed || geocode_changed || analytics_changed || geotiff_changed,
+        )
+    }
+
+    /// Borrow the Enter-only online geocoder controller.
+    pub(crate) fn geocoder(&self) -> &GeocoderController {
+        &self.geocoder
+    }
+
+    /// Submit an explicit Enter-only online Nominatim geocode lookup (hard-
+    /// blocked when Offline Mode is active or `config.enabled` is false).
+    pub(crate) fn submit_online_geocode(
+        &mut self,
+        query: &str,
+        config: veldmap_net::GeocodeConfig,
+    ) -> bool {
+        self.geocoder
+            .submit(query, config, self.is_network_halted())
+    }
+
+    /// Cancel any in-flight online geocode lookup and clear Tier 5 results.
+    pub(crate) fn clear_online_geocode(&mut self) {
+        self.geocoder.clear();
     }
 
     pub(crate) fn set_overlay_stream(
@@ -1294,6 +1330,7 @@ impl SceneState {
         self.geotiff_export.begin_shutdown();
         self.basemap.begin_shutdown();
         self.stac.cancel();
+        self.geocoder.cancel();
         self.decode_shutdown.cancel();
         if let Some(net) = &self.net {
             net.signal_shutdown();

@@ -20,6 +20,7 @@ shapefile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 veldmap-core = { path = "../veldmap-core" }
+zstd.workspace = true
 
 [dev-dependencies]
 veldmap-core = { path = "../veldmap-core", features = ["test-support"] }

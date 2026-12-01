@@ -12,6 +12,7 @@ use veldmap_core::sync::{CancelGuard, CancelToken, lock_unpoisoned};
 
 use crate::NetError;
 use crate::catalog::{CatalogCell, CatalogProvider, CatalogTickPage, YearMonth};
+use crate::geocode::{GeocodeConfig, GeocodeError, GeocodeResult, GeocoderClient};
 use crate::http::{HttpClientConfig, build_http_client, default_user_agent, link_cancel_token};
 use crate::limiter::HostLimiters;
 use crate::range::{PrefetchBudget, RangeBlockPool};
@@ -366,6 +367,25 @@ impl NetContext {
         let (linked, _guard) = link_cancel_token(&self.shutdown, cancel);
         self.handle
             .block_on(provider.hydrate_items(item_ids, &linked))
+    }
+
+    /// Spawn a single opt-in Enter-only online geocode lookup on this context's
+    /// Tokio runtime, delivering the result to `on_done` without retaining
+    /// `Arc<NetContext>` inside the spawned task.
+    pub fn spawn_geocode(
+        &self,
+        client: GeocoderClient,
+        config: GeocodeConfig,
+        query: String,
+        cancel: CancelToken,
+        on_done: impl FnOnce(Result<Vec<GeocodeResult>, GeocodeError>) + Send + 'static,
+    ) {
+        let shutdown = self.shutdown.clone();
+        self.handle.spawn(async move {
+            let (linked, _guard) = link_cancel_token(&shutdown, &cancel);
+            let result = client.search(&config, &query, &linked).await;
+            on_done(result);
+        });
     }
 
     /// Borrow the root shutdown [`CancelToken`] for all network subsystems.

@@ -411,3 +411,40 @@ fn byok_xyz_profile_origin_fencing_blocks_cross_origin_key_exfiltration() {
     );
     assert_eq!(trusted_name.as_deref(), Some("Cadastral"));
 }
+
+#[test]
+fn geocoder_settings_defaults_disabled_and_round_trips() {
+    let dir = TestTempDir::new("settings-geocoder");
+    let paths = StoragePaths::with_root(dir.path());
+
+    let mut settings = AppSettings::default();
+    assert!(!settings.geocoder.enabled);
+    assert_eq!(
+        settings.geocoder.base_url,
+        veldmap_net::DEFAULT_NOMINATIM_BASE_URL
+    );
+
+    let mut draft = AppSettingsDraft::from_settings(&settings);
+    draft.geocoder.enabled = true;
+    draft.geocoder.base_url = "https://nominatim.example.org/".to_owned();
+    draft.geocoder.user_agent = "MyVeldMap/1.0".to_owned();
+    assert!(draft.geocoder.validation_error().is_none());
+    draft.apply_into(&mut settings);
+
+    settings.save(&paths).expect("save geocoder settings");
+    let loaded = AppSettings::load_or_default(&paths);
+    assert!(loaded.geocoder.enabled);
+    assert_eq!(loaded.geocoder.base_url, "https://nominatim.example.org");
+    assert_eq!(loaded.geocoder.user_agent, "MyVeldMap/1.0");
+    let net_cfg = loaded.geocoder.to_net_config();
+    assert!(net_cfg.enabled);
+    assert_eq!(net_cfg.user_agent, "MyVeldMap/1.0");
+
+    // Invalid draft base_url does not overwrite saved valid settings.
+    let mut bad_draft = AppSettingsDraft::from_settings(&loaded);
+    bad_draft.geocoder.base_url = "ftp://bad.example".to_owned();
+    assert!(bad_draft.geocoder.validation_error().is_some());
+    let mut preserved = loaded.clone();
+    bad_draft.apply_into(&mut preserved);
+    assert_eq!(preserved.geocoder, loaded.geocoder);
+}

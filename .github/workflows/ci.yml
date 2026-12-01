@@ -196,6 +196,7 @@ jobs:
               r"AppStorage|DiskCacheWorker|LayerStack|OverlayRuntime|RemoteOpenTracker|"
               r"CursorProber|TileWriteWorker|SingleThreadWorker|VeldmapApp|SwipeState|"
               r"PngExportController|AnalyticsController|GeoTiffExportController|"
+              r"GeocoderController|OmnibarController|GeocoderClient|"
               r"SessionRestoreTracker|DialogHost|GlobePaintCallback|"
               r"NetContext|TileDiskCache|CatalogDiskCache|SqliteCatalogCacheStore|"
               r"CatalogProvider|CatalogCacheStore|EarthSearchCatalogProvider|"

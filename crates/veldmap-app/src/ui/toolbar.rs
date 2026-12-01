@@ -10,7 +10,6 @@
 use std::path::PathBuf;
 
 use eframe::egui;
-use veldmap_core::geo::{ParsedLocation, parse_location};
 
 use crate::basemap::BasemapStatusSnapshot;
 use crate::display_name_from_path;
@@ -18,9 +17,10 @@ use crate::format;
 use crate::storage::session::{CameraBookmark, MAX_BOOKMARKS};
 use crate::storage::settings::BasemapSelection;
 
+use super::WARN_TEXT_COLOR;
 use super::basemap::{BasemapUiAction, show_toolbar_controls};
+use super::omnibar::{OmnibarAction, OmnibarInputs, OmnibarUiState, show_omnibar};
 use super::widgets::submitted_with_enter;
-use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
 /// User intent emitted by the top workstation toolbar and applied by
 /// `VeldmapApp`.
@@ -42,7 +42,7 @@ pub(crate) enum ToolbarAction {
     SaveBookmark(String),
     GoToBookmark(CameraBookmark),
     DeleteBookmark(usize),
-    FocusLocation(ParsedLocation),
+    Omnibar(OmnibarAction),
     Basemap(BasemapUiAction),
     SetGraticule(bool),
 }
@@ -64,30 +64,14 @@ pub(crate) struct ToolbarInputs<'a> {
     pub(crate) analytics_open: bool,
     pub(crate) recent_files: &'a [PathBuf],
     pub(crate) bookmarks: &'a [CameraBookmark],
+    pub(crate) omnibar: OmnibarInputs<'a>,
 }
 
-/// Transient UI state for the toolbar Go-To coordinate input and bookmark name
-/// input.
+/// Transient UI state for the toolbar Omnibar and bookmark name input.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ToolbarState {
-    input: String,
-    error: Option<String>,
+    pub(crate) omnibar: OmnibarUiState,
     bookmark_name: String,
-}
-
-impl ToolbarState {
-    fn trigger_goto(&mut self) -> Option<ParsedLocation> {
-        match parse_location(&self.input) {
-            Ok(loc) => {
-                self.error = None;
-                Some(loc)
-            }
-            Err(err) => {
-                self.error = Some(err.to_string());
-                None
-            }
-        }
-    }
 }
 
 fn show_recent_menu(ui: &mut egui::Ui, recent_files: &[PathBuf], actions: &mut Vec<ToolbarAction>) {
@@ -178,25 +162,15 @@ fn show_bookmarks_menu(
     });
 }
 
-fn show_goto_controls(
+fn show_omnibar_controls(
     ui: &mut egui::Ui,
+    inputs: OmnibarInputs<'_>,
     state: &mut ToolbarState,
     actions: &mut Vec<ToolbarAction>,
 ) {
-    ui.label("Go to:");
-    let text_edit = egui::TextEdit::singleline(&mut state.input)
-        .desired_width(160.0)
-        .hint_text("DD, DMS, or MGRS (e.g. 47.23, 39.70 / 37UDQ)");
-    let edit_resp = ui.add(text_edit);
-    if edit_resp.changed() {
-        state.error = None;
-    }
-    let enter_pressed = submitted_with_enter(ui, &edit_resp);
-    if (ui.button("Fly").clicked() || enter_pressed)
-        && let Some(loc) = state.trigger_goto()
-    {
-        actions.push(ToolbarAction::FocusLocation(loc));
-    }
+    let mut omnibar_actions = Vec::new();
+    let _ = show_omnibar(ui, inputs, &mut state.omnibar, &mut omnibar_actions);
+    actions.extend(omnibar_actions.into_iter().map(ToolbarAction::Omnibar));
 }
 
 /// Render the top toolbar and return user actions to apply in `VeldmapApp`.
@@ -329,7 +303,7 @@ pub(crate) fn show_top_toolbar(
             show_bookmarks_menu(ui, inputs.bookmarks, state, &mut actions);
 
             ui.separator();
-            show_goto_controls(ui, state, &mut actions);
+            show_omnibar_controls(ui, inputs.omnibar, state, &mut actions);
 
             ui.separator();
             actions.extend(
@@ -347,15 +321,6 @@ pub(crate) fn show_top_toolbar(
             let mut show_graticule = inputs.show_graticule;
             if ui.checkbox(&mut show_graticule, "Graticule").changed() {
                 actions.push(ToolbarAction::SetGraticule(show_graticule));
-            }
-
-            if let Some(err) = &state.error {
-                ui.separator();
-                ui.add(
-                    egui::Label::new(egui::RichText::new(err).color(ERROR_TEXT_COLOR).small())
-                        .truncate(),
-                )
-                .on_hover_text(err);
             }
         });
     });

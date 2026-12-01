@@ -9,6 +9,7 @@
 //! `veldmap-net`'s canonical constants and validators.
 
 mod basemap;
+mod geocoder;
 mod stac;
 
 use std::ops::RangeInclusive;
@@ -25,6 +26,7 @@ pub(crate) use basemap::{
     BasemapConfigView, BasemapSelection, CUSTOM_MAX_LEVEL_RANGE, XyzProfile, XyzSettings,
     resolve_xyz_overlay_api_key, sanitize_imported_xyz_overlay_profile, validate_gibs_date,
 };
+pub(crate) use geocoder::GeocoderSettings;
 pub(crate) use stac::{StacAuthKind, StacProfile, StacSettings};
 
 /// Default disk cache cap in mebibytes (`512 MiB`).
@@ -72,6 +74,7 @@ pub(crate) struct AppSettingsDraft {
     pub(crate) gpu_tile_cache_max_mb: Option<u64>,
     pub(crate) offline_mode: bool,
     pub(crate) stac: StacSettings,
+    pub(crate) geocoder: GeocoderSettings,
 }
 
 impl AppSettingsDraft {
@@ -84,6 +87,7 @@ impl AppSettingsDraft {
             gpu_tile_cache_max_mb: settings.gpu_tile_cache_max_mb,
             offline_mode: settings.offline_mode,
             stac: settings.stac.clone(),
+            geocoder: settings.geocoder.clone(),
         }
     }
 
@@ -111,6 +115,11 @@ impl AppSettingsDraft {
             stac.normalize();
             target.stac = stac;
         }
+        if self.geocoder.validation_error().is_none() {
+            let mut geocoder = self.geocoder.clone();
+            geocoder.normalize();
+            target.geocoder = geocoder;
+        }
     }
 }
 
@@ -131,6 +140,7 @@ pub(crate) struct AppSettings {
     /// outgoing HTTP while continuing to serve warm SQLite caches).
     pub(crate) offline_mode: bool,
     pub(crate) stac: StacSettings,
+    pub(crate) geocoder: GeocoderSettings,
 }
 
 impl Default for AppSettings {
@@ -145,6 +155,7 @@ impl Default for AppSettings {
             show_graticule: true,
             offline_mode: false,
             stac: StacSettings::default(),
+            geocoder: GeocoderSettings::default(),
         }
     }
 }
@@ -176,6 +187,7 @@ impl AppSettings {
             self.gibs_date = trimmed.to_owned();
         }
         self.stac.normalize();
+        self.geocoder.normalize();
     }
 
     /// Optional user GPU tile cache cap override in bytes (`None` = auto

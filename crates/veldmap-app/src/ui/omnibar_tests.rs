@@ -1,0 +1,254 @@
+//! Headless `egui::Context::run_ui` smoke & action tests for the 5-Tier
+//! Local-First Omnibar, top toolbar, and Settings Online Geocoder controls at
+//! both desktop (`1440×900`) and narrow (`900×700`) viewports.
+//!
+//! Strictly `ui_forbidden`-compliant: consumes only presentation-only DTOs.
+
+use eframe::egui;
+use veldmap_core::geo::{LocationKind, ParsedLocation};
+
+use crate::basemap::BasemapStatusSnapshot;
+use crate::omnibar::types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus};
+use crate::storage::DiskCacheStatus;
+use crate::storage::settings::{AppSettings, BasemapSelection};
+use crate::ui::settings::{SettingsTab, SettingsWindowState, show_settings_window};
+use crate::ui::test_harness::{
+    HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect, find_text_rect,
+    output_contains_text,
+};
+use crate::ui::toolbar::{ToolbarAction, ToolbarInputs, ToolbarState, show_top_toolbar};
+
+use super::{OmnibarAction, OmnibarInputs, OmnibarUiState};
+
+fn sample_suggestions() -> Vec<OmnibarSuggestion> {
+    vec![
+        OmnibarSuggestion {
+            tier: OmnibarTier::Coordinates,
+            title: "47.2357° N, 39.7015° E".to_owned(),
+            subtitle: "Decimal Degrees (WGS84)".to_owned(),
+            target: OmnibarTarget::Location(ParsedLocation {
+                lat_deg: 47.2357,
+                lon_deg: 39.7015,
+                radius_deg: 0.05,
+                kind: LocationKind::DecimalDegrees,
+            }),
+        },
+        OmnibarSuggestion {
+            tier: OmnibarTier::Site,
+            title: "Agronomy Starter".to_owned(),
+            subtitle: "Starter · Field NDVI".to_owned(),
+            target: OmnibarTarget::StarterSite {
+                id: "starter_agronomy".to_owned(),
+            },
+        },
+        OmnibarSuggestion {
+            tier: OmnibarTier::OfflineGazetteer,
+            title: "Rostov-on-Don".to_owned(),
+            subtitle: "RU · City · 47.2357° N, 39.7015° E".to_owned(),
+            target: OmnibarTarget::Coordinates {
+                lat_deg: 47.2357,
+                lon_deg: 39.7015,
+                radius_deg: 0.18,
+                label: "Rostov-on-Don".to_owned(),
+            },
+        },
+    ]
+}
+
+fn render_toolbar_with_omnibar(
+    ui: &mut egui::Ui,
+    state: &mut ToolbarState,
+    suggestions: &[OmnibarSuggestion],
+    online_enabled: bool,
+    offline_mode: bool,
+    online_status: &OnlineGeocodeStatus,
+) -> Vec<ToolbarAction> {
+    let basemap_status = BasemapStatusSnapshot::default();
+    show_top_toolbar(
+        ui,
+        ToolbarInputs {
+            active_basemap: BasemapSelection::BundledBlueMarble,
+            custom_xyz_configured: false,
+            show_graticule: true,
+            basemap_status: &basemap_status,
+            adapter_label: "Test GPU",
+            layer_count: 1,
+            raster_layer_count: 1,
+            unavailable_layer_count: 0,
+            sidebar_open: true,
+            measure_active: false,
+            swipe_active: false,
+            analytics_open: false,
+            recent_files: &[],
+            bookmarks: &[],
+            omnibar: OmnibarInputs {
+                suggestions,
+                online_enabled,
+                offline_mode,
+                online_status,
+            },
+        },
+        state,
+    )
+}
+
+#[test]
+fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow() {
+    let suggestions = sample_suggestions();
+    let status = OnlineGeocodeStatus::Idle;
+
+    for (label, viewport) in [("desktop", VIEWPORT_DESKTOP), ("narrow", VIEWPORT_NARROW)] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut state = ToolbarState::default();
+        state.omnibar = OmnibarUiState {
+            query: "Rostov".to_owned(),
+            popup_open: true,
+            selected_index: 0,
+            local_notice: None,
+        };
+
+        let settled = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status)
+        });
+        assert!(
+            output_contains_text(&settled.output.shapes, "Rostov-on-Don"),
+            "{label}: expected gazetteer suggestion in dropdown"
+        );
+        let row_rect =
+            find_text_rect(&settled.output.shapes, "Rostov-on-Don").expect("Rostov-on-Don rect");
+        assert_finite_panel_rect(row_rect, viewport);
+
+        // Synthetic click on the dropdown suggestion emits SelectSuggestion and closes popup.
+        let (press, release) = harness.click_at(row_rect.center(), |ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status)
+        });
+        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                ToolbarAction::Omnibar(OmnibarAction::SelectSuggestion(
+                    OmnibarTarget::Coordinates { label, .. }
+                )) if label == "Rostov-on-Don"
+            )),
+            "{label}: expected SelectSuggestion for Rostov-on-Don, got {emitted:?}"
+        );
+        assert!(
+            !state.omnibar.popup_open,
+            "{label}: selecting a suggestion must close the dropdown"
+        );
+    }
+}
+
+#[test]
+fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths() {
+    let empty: [OmnibarSuggestion; 0] = [];
+    let status = OnlineGeocodeStatus::Idle;
+
+    // 1. Online disabled: clicking "Go" with no local match NEVER emits SubmitOnlineSearch,
+    //    and offers "Enable Online Geocoder…".
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Reykjavik".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status)
+        });
+        let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
+        let (press, release) = harness.click_at(go_rect.center(), |ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status)
+        });
+        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
+        assert!(
+            !emitted.iter().any(|a| matches!(
+                a,
+                ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
+            )),
+            "disabled geocoder must never emit SubmitOnlineSearch"
+        );
+
+        let enable_action = harness.click_text("Enable Online Geocoder…", |ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status)
+                .into_iter()
+                .find(|a| {
+                    matches!(
+                        a,
+                        ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings)
+                    )
+                })
+        });
+        assert!(matches!(
+            enable_action,
+            Some(ToolbarAction::Omnibar(OmnibarAction::OpenGeocoderSettings))
+        ));
+    }
+
+    // 2. Online enabled + Offline Mode: hard-blocked, never emits SubmitOnlineSearch.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Reykjavik".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status)
+        });
+        let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
+        let (press, release) = harness.click_at(go_rect.center(), |ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, true, &status)
+        });
+        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
+        assert!(
+            !emitted.iter().any(|a| matches!(
+                a,
+                ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
+            )),
+            "Offline Mode must never emit SubmitOnlineSearch"
+        );
+    }
+
+    // 3. Online enabled + Online: clicking "Go" with no local match emits SubmitOnlineSearch.
+    {
+        let mut harness = HeadlessUiHarness::narrow();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Reykjavik".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status)
+        });
+        let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
+        let (press, release) = harness.click_at(go_rect.center(), |ui| {
+            render_toolbar_with_omnibar(ui, &mut state, &empty, true, false, &status)
+        });
+        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(q)) if q == "Reykjavik"
+            )),
+            "expected SubmitOnlineSearch for Reykjavik, got {emitted:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_stac_tab_renders_opt_in_online_geocoder_controls_at_both_viewports() {
+    let settings = AppSettings::default();
+    let disk_status = DiskCacheStatus::default();
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut win_state = SettingsWindowState::new(&settings);
+        win_state.open_tab(&settings, SettingsTab::StacCloud);
+
+        let settled = harness.run_two_frames(|ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut win_state)
+        });
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Online Geocoder (Opt-In)"
+        ));
+    }
+}

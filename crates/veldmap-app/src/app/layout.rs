@@ -15,6 +15,7 @@ use crate::ui::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
 use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
 use crate::ui::hud;
 use crate::ui::measure::show_measure_window;
+use crate::ui::omnibar::OmnibarInputs;
 use crate::ui::settings::show_settings_window;
 use crate::ui::sidebar::{SidebarInputs, SidebarView, show_sidebar_panel};
 use crate::ui::timeline_ribbon::{
@@ -52,6 +53,17 @@ fn sanitize_export_filename(layer_name: &str) -> String {
 
 impl VeldmapApp {
     pub(super) fn show_toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
+        let query = self.panels.toolbar.omnibar.query().to_owned();
+        let _ = self.omnibar.update_local(
+            &query,
+            &self.storage.session().saved_sites,
+            &self.storage.session().bookmarks,
+            self.scene.vectors(),
+        );
+        let online_results = self.scene.geocoder().results_for_query(&query);
+        let omnibar_suggestions = self.omnibar.merged_suggestions(online_results);
+        let online_status = self.scene.geocoder().status_for_query(&query);
+
         let settings = self.storage.settings();
         let basemap_status = self.scene.basemap().status_snapshot();
         let toolbar_actions = toolbar::show_top_toolbar(
@@ -74,6 +86,12 @@ impl VeldmapApp {
                 analytics_open: self.panels.analytics.open,
                 recent_files: &self.storage.session().recent_files,
                 bookmarks: &self.storage.session().bookmarks,
+                omnibar: OmnibarInputs {
+                    suggestions: &omnibar_suggestions,
+                    online_enabled: settings.geocoder.enabled,
+                    offline_mode: self.scene.is_network_halted(),
+                    online_status: &online_status,
+                },
             },
             &mut self.panels.toolbar,
         );

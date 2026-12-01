@@ -17,6 +17,8 @@
 //! - `context` — Shared `NetContext` owning the `tokio` runtime, split HTTP
 //!   clients, host limiters, `RangeBlockPool`, and `PrefetchBudget`.
 //! - `fetcher` — Two-stage disk/HTTP live basemap scheduler and worker pool.
+//! - `geocode` — Strictly opt-in Enter-only Nominatim `format=jsonv2` online
+//!   geocoder with `1 req/s` pacing and `CatalogCacheStore` persistence.
 //! - `http` — Custom header validation and redirect/transport safety policies.
 //! - `limiter` — Per-host concurrency permits and rate-limit cooldown tracking.
 //! - `range` — 1-RTT HTTP Range `ByteSource`, 64 KiB O(1) LRU block pool /
@@ -37,6 +39,7 @@ mod basemap;
 mod catalog;
 mod context;
 mod fetcher;
+mod geocode;
 mod http;
 mod limiter;
 mod range;
@@ -62,6 +65,12 @@ pub mod test_support;
 pub use fetcher::{
     BlobLease, BlobStoreError, DecodeCompletion, DecodeFailure, DecodeRequest, FetcherConfig,
     LiveTilePipeline, NetworkStatus, TileBlobStore, TileDecodeExecutor,
+};
+pub use geocode::{
+    DEFAULT_GEOCODE_CACHE_TTL_SECS, DEFAULT_GEOCODE_LIMIT, DEFAULT_GEOCODE_MIN_INTERVAL,
+    DEFAULT_NOMINATIM_BASE_URL, GEOCODE_CACHE_KEY_PREFIX, GeocodeConfig, GeocodeError,
+    GeocodeResult, GeocoderClient, MAX_GEOCODE_LIMIT, geocode_cache_key, is_valid_user_agent,
+    parse_nominatim_jsonv2,
 };
 pub use http::is_valid_custom_header_name;
 pub use range::{HttpRangeConfig, HttpRangeSource, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError};

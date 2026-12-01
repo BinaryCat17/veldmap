@@ -21,6 +21,8 @@
 //!   multi-temporal `Timeline`, background I/O/decode/tile-write orchestration,
 //!   and CPU cursor probing.
 //! - `measure` — Interactive Karney WGS84 distance/area measurement session.
+//! - `omnibar` — 5-Tier Local-First Omnibar orchestrator and opt-in Enter-only
+//!   online Nominatim geocoder controller.
 //! - `render` — Offscreen two-pass `wgpu` `GlobeRenderer` (Pass 1
 //!   body + segmented depth-less Pass 2 overlays, `BandMath` / `TemporalDiff` /
 //!   `TemporalCrossFade` scratch pool, split-screen swipe scissors, vectors,
@@ -55,6 +57,7 @@ mod gpu_tiles;
 pub mod gpu_tiles;
 mod layers;
 mod measure;
+mod omnibar;
 #[cfg(not(any(test, feature = "test-support")))]
 mod render;
 #[cfg(any(test, feature = "test-support"))]

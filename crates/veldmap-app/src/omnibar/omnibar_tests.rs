@@ -1,0 +1,297 @@
+//! Unit and mock-HTTP integration tests for the 5-Tier Local-First Omnibar
+//! (`OmnibarController` + `GeocoderController`), verifying 5-tier ranking,
+//! `< 1 ms` zero-HTTP local autocomplete, Offline Mode hard-blocking, and
+//! `CatalogDiskCache` (`catalog.sqlite3`) caching via `SqliteCatalogCacheStore`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use veldmap_core::geo::{
+    AttributeType, AttributeValue, ColumnSchema, CrsSpec, FeatureTableBuilder, GeoJsonGeometry,
+    GeoPoint, Polygon, Ring,
+};
+use veldmap_core::sync::CancelToken;
+use veldmap_net::test_support::{MockHttpResponse, MockHttpServer};
+use veldmap_net::{CatalogCacheStore, GeocodeConfig, NetConfig, NetContext, geocode_cache_key};
+use veldmap_storage::{CatalogDiskCache, DEFAULT_CATALOG_CACHE_MAX_BYTES};
+
+use crate::stac::SqliteCatalogCacheStore;
+use crate::storage::session::{CameraBookmark, SavedCameraPose, WorkspaceSnapshot};
+use crate::storage::settings::GeocoderSettings;
+use crate::storage::sites::SavedSite;
+use crate::vectors::{BuiltinAoiRequest, VectorManager, VectorStyle};
+
+use super::{
+    GeocoderController, OmnibarController, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus,
+};
+
+fn build_test_vector_manager() -> VectorManager {
+    let mut vm = VectorManager::new(Arc::new(|| {}), CancelToken::new());
+    let schema = vec![
+        ColumnSchema::new("crop", AttributeType::Text),
+        ColumnSchema::new("parcel_code", AttributeType::Text),
+    ];
+    let mut builder = FeatureTableBuilder::new(CrsSpec::wgs84(), schema).expect("builder");
+    let ring = Ring {
+        points: vec![
+            GeoPoint::new(47.20, 39.65),
+            GeoPoint::new(47.20, 39.75),
+            GeoPoint::new(47.28, 39.75),
+            GeoPoint::new(47.28, 39.65),
+            GeoPoint::new(47.20, 39.65),
+        ],
+    };
+    builder
+        .push_row(
+            Some("PARCEL-402".to_owned()),
+            Some("Rostov North Field".to_owned()),
+            Some(GeoJsonGeometry::Polygon(Polygon::new(ring))),
+            vec![
+                AttributeValue::Text("Winter Wheat".to_owned()),
+                AttributeValue::Text("CAD-61-402".to_owned()),
+            ],
+        )
+        .expect("push row");
+    let table = builder.finish();
+    let _ = vm.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: "test_parcels".to_owned(),
+        name: "Farm Parcels".to_owned(),
+        table,
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle::default(),
+    });
+    vm
+}
+
+#[test]
+fn five_tier_local_ranking_covers_coords_sites_bookmarks_parcels_and_gazetteer() {
+    let mut controller = OmnibarController::new();
+    let mut vectors = build_test_vector_manager();
+    let saved_sites = vec![SavedSite::new(
+        "rostov_farm",
+        "Rostov Test Farm",
+        WorkspaceSnapshot::default(),
+    )];
+    let bookmarks = vec![CameraBookmark {
+        name: "Rostov River Bend".to_owned(),
+        pose: SavedCameraPose {
+            lat_deg: 47.22,
+            lon_deg: 39.71,
+            height_m: 15_000.0,
+            heading_deg: 0.0,
+        },
+    }];
+
+    // Tier 1: Coordinates & MGRS.
+    let dd = controller.update_local("47.2357, 39.7015", &saved_sites, &bookmarks, &vectors);
+    assert!(!dd.is_empty());
+    assert_eq!(dd[0].tier, OmnibarTier::Coordinates);
+    assert!(matches!(dd[0].target, OmnibarTarget::Location(_)));
+
+    let mgrs = controller.update_local("37UDQ", &saved_sites, &bookmarks, &vectors);
+    assert!(!mgrs.is_empty());
+    assert_eq!(mgrs[0].tier, OmnibarTier::Coordinates);
+
+    // Tiers 2 + 3 + 4 all match "Rostov" in strict tier order: Site -> Bookmark -> Parcel -> Place.
+    let t0 = Instant::now();
+    let rostov = controller.update_local("Rostov", &saved_sites, &bookmarks, &vectors);
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "local autocomplete should be sub-millisecond in release and well under 50ms in debug"
+    );
+    let tiers: Vec<OmnibarTier> = rostov.iter().map(|s| s.tier).collect();
+    assert!(tiers.contains(&OmnibarTier::Site));
+    assert!(tiers.contains(&OmnibarTier::Bookmark));
+    assert!(tiers.contains(&OmnibarTier::VectorFeature));
+    assert!(tiers.contains(&OmnibarTier::OfflineGazetteer));
+    for pair in tiers.windows(2) {
+        assert!(
+            pair[0] <= pair[1],
+            "suggestions must be monotonically ordered by tier: {tiers:?}"
+        );
+    }
+
+    // Tier 3 attribute & parcel ID lookup (`CAD-61-402` / `Winter Wheat`).
+    let parcel_id_hits = controller.update_local("PARCEL-402", &saved_sites, &bookmarks, &vectors);
+    assert_eq!(parcel_id_hits.len(), 1);
+    assert_eq!(parcel_id_hits[0].tier, OmnibarTier::VectorFeature);
+    assert!(matches!(
+        parcel_id_hits[0].target,
+        OmnibarTarget::VectorFeature {
+            bounds: Some(_),
+            ..
+        }
+    ));
+
+    let attr_hits = controller.update_local("Winter Wheat", &saved_sites, &bookmarks, &vectors);
+    assert_eq!(attr_hits.len(), 1);
+    assert_eq!(attr_hits[0].tier, OmnibarTier::VectorFeature);
+    assert!(attr_hits[0].subtitle.contains("crop: Winter Wheat"));
+
+    // Tier 4 Unicode & Cyrillic gazetteer match (using `\u{...}` escapes).
+    let cyr = controller.update_local(
+        "\u{0420}\u{043e}\u{0441}\u{0442}\u{043e}\u{0432}",
+        &saved_sites,
+        &bookmarks,
+        &vectors,
+    );
+    assert!(
+        cyr.iter()
+            .any(|s| s.tier == OmnibarTier::OfflineGazetteer && s.title == "Rostov-on-Don")
+    );
+
+    // Curated Starter Site match under Tier 2.
+    let starter = controller.update_local("Agronomy", &saved_sites, &bookmarks, &vectors);
+    assert!(
+        starter
+            .iter()
+            .any(|s| matches!(s.target, OmnibarTarget::StarterSite { .. }))
+    );
+
+    vectors.begin_shutdown();
+    vectors.finish_shutdown();
+}
+
+#[test]
+fn geocoder_controller_enforces_opt_in_offline_block_and_sqlite_catalog_cache() {
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let server = MockHttpServer::start_sync(move |_req, _stop| {
+        hit_srv.fetch_add(1, Ordering::SeqCst);
+        Some(MockHttpResponse {
+            status: 200,
+            reason: "OK".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: br#"[
+                {
+                    "place_id": 99,
+                    "lat": "64.1466",
+                    "lon": "-21.9426",
+                    "display_name": "Reykjavik, Capital Region, Iceland",
+                    "category": "place",
+                    "type": "city",
+                    "boundingbox": ["64.05", "64.25", "-22.10", "-21.75"]
+                }
+            ]"#
+            .to_vec(),
+        })
+    });
+
+    let disk = Arc::new(
+        CatalogDiskCache::open_in_memory(DEFAULT_CATALOG_CACHE_MAX_BYTES).expect("mem catalog db"),
+    );
+    let store: Arc<dyn CatalogCacheStore> =
+        Arc::new(SqliteCatalogCacheStore::new(Arc::clone(&disk)));
+    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net"));
+    let shutdown = CancelToken::new();
+
+    let mut geocoder = GeocoderController::new(
+        Some(Arc::clone(&net)),
+        Some(Arc::clone(&store)),
+        Arc::new(|| {}),
+        shutdown.clone(),
+    );
+
+    // 1. Disabled by default: zero HTTP traffic.
+    let disabled_cfg = GeocodeConfig {
+        base_url: server.base_url(),
+        ..GeocodeConfig::default()
+    };
+    assert!(!disabled_cfg.enabled);
+    assert!(geocoder.submit("Reykjavik", disabled_cfg, false));
+    assert!(matches!(
+        geocoder.status_for_query("Reykjavik"),
+        OnlineGeocodeStatus::Error(_)
+    ));
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+
+    // 2. Enabled, but Offline Mode active: hard-blocked with zero HTTP traffic.
+    let enabled_cfg = GeocodeConfig {
+        enabled: true,
+        base_url: server.base_url(),
+        min_interval: Duration::from_millis(10),
+        ..GeocodeConfig::default()
+    };
+    assert!(geocoder.submit("Reykjavik", enabled_cfg.clone(), true));
+    assert!(matches!(
+        geocoder.status_for_query("Reykjavik"),
+        OnlineGeocodeStatus::Error(ref msg) if msg.contains("Offline Mode")
+    ));
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+
+    // 3. Enabled & Online: issues 1 HTTP request and writes `"geocode:v1:<hash>"` into SQLite.
+    let rev_before = geocoder.rev();
+    assert!(geocoder.submit("Reykjavik", enabled_cfg.clone(), false));
+    assert!(geocoder.rev() != rev_before);
+    assert!(matches!(
+        geocoder.status_for_query("Reykjavik"),
+        OnlineGeocodeStatus::Searching { .. }
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(
+        geocoder.status_for_query("Reykjavik"),
+        OnlineGeocodeStatus::Searching { .. }
+    ) {
+        assert!(Instant::now() < deadline, "timed out waiting for geocode");
+        let _ = geocoder.poll_results();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+    let results = geocoder.results_for_query("Reykjavik");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tier, OmnibarTier::OnlineGeocode);
+    assert_eq!(results[0].title, "Reykjavik");
+    // Query mismatch must NOT bleed stale Tier 5 results.
+    assert!(geocoder.results_for_query("Oslo").is_empty());
+
+    // Verify SQLite persistence in `catalog.sqlite3` under `"geocode:v1:<hash>"`.
+    let key = geocode_cache_key(&enabled_cfg.base_url, "Reykjavik", enabled_cfg.limit);
+    let cached = disk
+        .get(&key, 0)
+        .expect("sqlite get")
+        .expect("expected persisted geocode entry in catalog.sqlite3");
+    assert!(!cached.payload.is_empty());
+
+    // 4. Fresh GeocoderController backed by the same SQLite DB hits cache with 0 HTTP.
+    let mut geocoder2 = GeocoderController::new(
+        Some(Arc::clone(&net)),
+        Some(store),
+        Arc::new(|| {}),
+        shutdown.clone(),
+    );
+    assert!(geocoder2.submit("reykjavik", enabled_cfg, false));
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while matches!(
+        geocoder2.status_for_query("reykjavik"),
+        OnlineGeocodeStatus::Searching { .. }
+    ) {
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for cached geocode"
+        );
+        let _ = geocoder2.poll_results();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+    assert_eq!(geocoder2.results_for_query("reykjavik").len(), 1);
+
+    // 5. GeocoderSettings defaults and validation sanity.
+    let mut settings = GeocoderSettings::default();
+    assert!(!settings.enabled);
+    assert!(settings.validation_error().is_none());
+    settings.enabled = true;
+    settings.base_url = "ftp://invalid.example".to_owned();
+    assert!(settings.validation_error().is_some());
+    settings.base_url = "https://nominatim.openstreetmap.org/".to_owned();
+    settings.normalize();
+    assert_eq!(settings.base_url, "https://nominatim.openstreetmap.org");
+    assert!(settings.validation_error().is_none());
+
+    shutdown.cancel();
+    net.shutdown();
+}

@@ -12,6 +12,7 @@ use crate::layers::{
     TimelineEdit,
 };
 use crate::measure::{MeasureMode, MeasureSession};
+use crate::omnibar::OmnibarTarget;
 use crate::stac::{AuthTrust, StacSession};
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
@@ -22,6 +23,7 @@ use crate::ui::crs_picker::CrsPickerAction;
 use crate::ui::hud::SwipeHudAction;
 use crate::ui::layers::{EditPersist, LayerUiAction};
 use crate::ui::measure::MeasureAction;
+use crate::ui::omnibar::OmnibarAction;
 use crate::ui::settings::{SettingsAction, SettingsTab};
 use crate::ui::sidebar::{SidebarAction, SidebarView};
 use crate::ui::stac::StacUiAction;
@@ -652,16 +654,8 @@ impl VeldmapApp {
                     let _ = self.storage.mutate_session(|s| s.remove_bookmark(idx));
                     needs_repaint = true;
                 }
-                ToolbarAction::FocusLocation(loc) => {
-                    tracing::info!(
-                        lat = loc.lat_deg,
-                        lon = loc.lon_deg,
-                        radius_deg = loc.radius_deg,
-                        kind = ?loc.kind,
-                        "Flying camera to parsed location"
-                    );
-                    self.camera.focus(loc.lat_deg, loc.lon_deg, loc.radius_deg);
-                    needs_repaint = true;
+                ToolbarAction::Omnibar(omnibar_action) => {
+                    needs_repaint |= self.apply_omnibar_action(omnibar_action);
                 }
                 ToolbarAction::SetGraticule(show_graticule) => {
                     needs_repaint |= self
@@ -674,6 +668,99 @@ impl VeldmapApp {
             }
         }
         needs_repaint
+    }
+
+    fn apply_omnibar_action(&mut self, action: OmnibarAction) -> bool {
+        match action {
+            OmnibarAction::QueryChanged(query) => {
+                // Local Tiers 1-4 recompute strictly synchronously (< 1 ms, 0 HTTP).
+                // Never issue online requests during autocomplete typing.
+                let _ = self.omnibar.update_local(
+                    &query,
+                    &self.storage.session().saved_sites,
+                    &self.storage.session().bookmarks,
+                    self.scene.vectors(),
+                );
+                true
+            }
+            OmnibarAction::SelectSuggestion(target) => {
+                self.scene.clear_online_geocode();
+                match target {
+                    OmnibarTarget::Location(loc) => {
+                        tracing::info!(
+                            lat = loc.lat_deg,
+                            lon = loc.lon_deg,
+                            radius_deg = loc.radius_deg,
+                            kind = ?loc.kind,
+                            "Flying camera to Omnibar parsed coordinate"
+                        );
+                        self.camera.focus(loc.lat_deg, loc.lon_deg, loc.radius_deg);
+                    }
+                    OmnibarTarget::StarterSite { id } => {
+                        if let Some(site) = find_starter_site(&id) {
+                            self.apply_site(&site, AuthTrust::LocalSession);
+                        }
+                    }
+                    OmnibarTarget::SavedSite { id } => {
+                        let found = self
+                            .storage
+                            .session()
+                            .saved_sites
+                            .iter()
+                            .find(|s| s.id == id)
+                            .cloned();
+                        if let Some(site) = found {
+                            self.apply_site(&site, AuthTrust::LocalSession);
+                        }
+                    }
+                    OmnibarTarget::Bookmark(bm) => {
+                        self.camera.fly_to_pose(
+                            bm.pose.lat_deg,
+                            bm.pose.lon_deg,
+                            bm.pose.height_m,
+                            bm.pose.heading_deg,
+                        );
+                    }
+                    OmnibarTarget::VectorFeature {
+                        feature_ref,
+                        bounds,
+                    } => {
+                        let _ = self.scene.select_feature(Some(feature_ref));
+                        if let Some(b) = bounds {
+                            self.focus_footprint(b);
+                        }
+                    }
+                    OmnibarTarget::Coordinates {
+                        lat_deg,
+                        lon_deg,
+                        radius_deg,
+                        label,
+                    } => {
+                        tracing::info!(
+                            lat = lat_deg,
+                            lon = lon_deg,
+                            radius_deg,
+                            label = %label,
+                            "Flying camera to Omnibar place"
+                        );
+                        self.camera.focus(lat_deg, lon_deg, radius_deg);
+                    }
+                }
+                true
+            }
+            OmnibarAction::SubmitOnlineSearch(query) => {
+                let cfg = self.storage.settings().geocoder.to_net_config();
+                self.scene.submit_online_geocode(&query, cfg)
+            }
+            OmnibarAction::Clear => {
+                self.scene.clear_online_geocode();
+                true
+            }
+            OmnibarAction::OpenGeocoderSettings => {
+                self.open_settings_tab(SettingsTab::StacCloud);
+                true
+            }
+        }
     }
 
     pub(super) fn apply_status_bar_action(&mut self, action: StatusBarAction) -> bool {

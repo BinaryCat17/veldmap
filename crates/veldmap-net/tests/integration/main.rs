@@ -10,6 +10,7 @@
 
 mod catalog;
 mod fetcher;
+mod geocode;
 mod offline;
 mod range;
 mod stac;

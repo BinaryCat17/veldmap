@@ -14,6 +14,8 @@
 //!   cache (`catalog.sqlite3`).
 //! - `file_source` — Safe positioned local `ByteSource` (`pread`/`seek_read`).
 //! - `fingerprint` — Sampled BLAKE3 fingerprinting and bounded stat cache.
+//! - `gazetteer` — Offline `.bin.zst` gazetteer schema, bounded `zstd`
+//!   decompressor, `OnceLock` loader, and Unicode-aware prefix ranker.
 //! - `gpkg` — Pure-Rust OGC GeoPackage (`.gpkg`) vector reader/writer with
 //!   QGIS-compatible R-Tree trigger functions and `?immutable=1` URI fallback.
 //! - `host` — Cross-OS physical RAM detection (`detect_memory_budget`).
@@ -36,6 +38,7 @@ mod atomic;
 mod catalog_cache;
 mod file_source;
 mod fingerprint;
+pub mod gazetteer;
 pub mod gpkg;
 mod host;
 mod paths;
@@ -55,6 +58,11 @@ pub use file_source::{LocalFileSource, read_regular_file_utf8_limited};
 pub use fingerprint::LocalFingerprintCache;
 #[cfg(any(test, feature = "test-support"))]
 pub use fingerprint::fingerprint_byte_source;
+pub use gazetteer::{
+    GAZETTEER_MAGIC, GAZETTEER_VERSION, GazetteerEntry, GazetteerError, GazetteerIndex,
+    GazetteerKind, GazetteerMatch, MAX_GAZETTEER_COMPRESSED_BYTES, MAX_GAZETTEER_ENTRIES,
+    MAX_GAZETTEER_NAME_BYTES, MAX_GAZETTEER_UNCOMPRESSED_BYTES,
+};
 pub use gpkg::{
     GpkgError, GpkgLayerInfo, GpkgReadOptions, GpkgWriteOptions, MAX_GPKG_FEATURES,
     MAX_GPKG_FILE_BYTES, MAX_GPKG_GEOMETRY_BYTES, list_gpkg_layers, open_gpkg_readwrite, read_gpkg,

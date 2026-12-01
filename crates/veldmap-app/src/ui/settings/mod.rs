@@ -223,7 +223,8 @@ pub(crate) fn show_settings_window(
                         v.date_valid,
                         v.custom_valid,
                         v.active_custom_configured,
-                        state.draft.stac.validation_error().is_none(),
+                        state.draft.stac.validation_error().is_none()
+                            && state.draft.geocoder.validation_error().is_none(),
                     )
                 }
                 SettingsTab::CacheGpu => {
@@ -238,11 +239,13 @@ pub(crate) fn show_settings_window(
                         validate_gibs_date(&state.draft.gibs_date),
                         state.custom_validation().is_ok(),
                         false,
-                        state.draft.stac.validation_error().is_none(),
+                        state.draft.stac.validation_error().is_none()
+                            && state.draft.geocoder.validation_error().is_none(),
                     )
                 }
                 SettingsTab::StacCloud => {
-                    let stac_valid = show_stac_tab(ui, &mut state.draft.stac);
+                    let stac_valid =
+                        show_stac_tab(ui, &mut state.draft.stac, &mut state.draft.geocoder);
                     (
                         validate_gibs_date(&state.draft.gibs_date),
                         state.custom_validation().is_ok(),
