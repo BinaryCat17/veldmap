@@ -440,6 +440,11 @@ fn show_xyz_overlay_card(
                         .on_hover_text(err);
                 } else if ov.offline_mode {
                     ui.small(egui::RichText::new("Offline").color(WARN_TEXT_COLOR));
+                } else if ov.streaming_paused {
+                    ui.small(egui::RichText::new("Paused").color(WARN_TEXT_COLOR))
+                        .on_hover_text(
+                            "Background auto-streaming paused (Metered); serving warm cached tiles",
+                        );
                 } else if ov.status.offline {
                     let hover = ov
                         .status

@@ -23,7 +23,8 @@ struct DispatchBatch {
 
 fn plan_dispatch_batch(ctx: &PipelineContext, now: Instant) -> DispatchBatch {
     let online_token = ctx.shared.network_gate.snapshot_online_token();
-    let offline = online_token.is_none();
+    let pause_token = ctx.shared.snapshot_http_pause_token();
+    let http_halted = online_token.is_none() || pause_token.is_none();
     let http_cancel = online_token.as_ref().unwrap_or(&ctx.shared.shutdown);
     let planned = {
         let mut st = lock_unpoisoned(&ctx.shared.state);
@@ -31,7 +32,7 @@ fn plan_dispatch_batch(ctx: &PipelineContext, now: Instant) -> DispatchBatch {
             MAX_CONCURRENT_DISK_LOOKUPS,
             &ctx.shared.shutdown,
             http_cancel,
-            offline,
+            http_halted,
             now,
             |host| ctx.shared.host_limiters.try_acquire_permit(host, now),
         )
@@ -58,11 +59,16 @@ fn plan_dispatch_batch(ctx: &PipelineContext, now: Instant) -> DispatchBatch {
         .into_iter()
         .map(|task| {
             let key = task.target.key;
+            let cancel_for_pause = task.target.cancel.clone();
+            let pause_guard = pause_token
+                .as_ref()
+                .map(|pt| pt.on_cancel_guarded(move || cancel_for_pause.cancel()));
             HttpTask {
                 target: task.target,
                 host: task.host,
                 guard: InFlightGuard::new(Arc::clone(&ctx.shared), key, task.generation),
                 permit_guard: PermitGuard::new(task.permit, Arc::clone(&ctx.shared)),
+                _pause_guard: pause_guard,
             }
         })
         .collect();

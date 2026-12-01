@@ -177,6 +177,19 @@ impl TimelineLayerData {
         self.slots.cancel_all_loading();
     }
 
+    /// Cancel only in-flight remote epoch opens (`Pause / Metered`), leaving
+    /// local file epoch opens completely untouched.
+    pub(in crate::layers) fn cancel_remote_loading(&mut self) {
+        let local_indices: HashSet<usize> = self
+            .epochs
+            .iter()
+            .enumerate()
+            .filter(|(_, ep)| !ep.source.is_remote())
+            .map(|(idx, _)| idx)
+            .collect();
+        self.slots.cancel_loading_except(&local_indices);
+    }
+
     /// Cancel in-flight opens for epochs no longer in `needed_epoch_indices()`
     /// and evict oldest non-needed ready epochs above [`super::MAX_OPEN_TIMELINE_EPOCHS`],
     /// returning the `StreamKey`s of unneeded ready epochs so the manager can

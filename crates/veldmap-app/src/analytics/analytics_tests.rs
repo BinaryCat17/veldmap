@@ -1799,6 +1799,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
             &'a self,
             cell: CatalogCell,
             month: YearMonth,
+            _allow_network: bool,
             _cancel: &'a CancelToken,
         ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>> {
             let mgrs = self.mgrs.clone();

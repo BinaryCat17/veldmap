@@ -272,10 +272,12 @@ fn discover_and_hydrate_series(
             if cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
-            match net
-                .handle()
-                .block_on(provider.discover_month_ticks(cell.clone(), month, cancel))
-            {
+            match net.handle().block_on(provider.discover_month_ticks(
+                cell.clone(),
+                month,
+                true,
+                cancel,
+            )) {
                 Ok(page) => tile_ticks.extend(page.items.iter().cloned()),
                 Err(_) if cancel.is_cancelled() => return Err("cancelled".to_owned()),
                 Err(err) => {

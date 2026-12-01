@@ -65,6 +65,9 @@ fn show_live_status_badge(
         };
         ui.label(egui::RichText::new(badge).color(ERROR_TEXT_COLOR).small())
             .on_hover_text(cfg_err);
+    } else if status.streaming_paused {
+        ui.label(egui::RichText::new("Paused").color(WARN_TEXT_COLOR).small())
+            .on_hover_text("Background auto-streaming paused (Metered); serving warm cached tiles");
     } else if net.offline {
         let hover = net
             .last_error

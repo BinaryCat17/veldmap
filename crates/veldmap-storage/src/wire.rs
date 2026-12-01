@@ -408,6 +408,11 @@ impl From<SceneEpochComparisonWire> for SceneEpochComparison {
 }
 
 /// Canonical wire DTO for [`SceneClock`].
+///
+/// Ephemeral session controls such as `auto_stream_paused` (`Pause / Metered`)
+/// are intentionally omitted from the wire representation so restarts and
+/// project imports always resume live streaming unless `Offline Mode` is
+/// enabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneClockWire {
@@ -424,7 +429,6 @@ pub struct SceneClockWire {
         deserialize_with = "deserialize_lossy_opt"
     )]
     pub comparison: Option<SceneEpochComparisonWire>,
-    pub auto_stream_paused: bool,
 }
 
 impl From<&SceneClock> for SceneClockWire {
@@ -434,7 +438,6 @@ impl From<&SceneClock> for SceneClockWire {
             active_date: Some(clock.active_date_iso()),
             mode: SceneTemporalModeWire::from(clock.mode()),
             comparison: clock.comparison().map(SceneEpochComparisonWire::from),
-            auto_stream_paused: clock.auto_stream_paused(),
         }
     }
 }
@@ -451,7 +454,6 @@ impl From<&SceneClockWire> for SceneClock {
         if let Some(comp) = wire.comparison {
             clock.pin_comparison(SceneEpochComparison::from(comp));
         }
-        clock.set_auto_stream_paused(wire.auto_stream_paused);
         clock
     }
 }

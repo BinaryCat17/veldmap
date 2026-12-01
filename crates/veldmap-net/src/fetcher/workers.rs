@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use veldmap_core::sync::CancelToken;
+use veldmap_core::sync::{CancelGuard, CancelToken};
 use veldmap_core::tile::{QuadTileId, TileKey};
 
 use crate::basemap::LiveBasemapSpec;
@@ -32,6 +32,7 @@ pub(super) struct HttpTask {
     pub(super) host: String,
     pub(super) guard: InFlightGuard,
     pub(super) permit_guard: PermitGuard,
+    pub(super) _pause_guard: Option<CancelGuard>,
 }
 
 /// Short silent cooldown before re-attempting a tile whose decode submission
@@ -283,6 +284,7 @@ pub(super) async fn run_http_fetch(ctx: Arc<PipelineContext>, task: HttpTask) {
         host,
         guard,
         permit_guard,
+        _pause_guard,
     } = task;
 
     if cancel.is_cancelled() {

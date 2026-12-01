@@ -298,7 +298,7 @@ impl BandStatsTracker {
         };
         let id = layer.id();
         let source = Arc::clone(asset.source());
-        if source.is_remote() && runtime.is_offline() {
+        if source.is_remote() && runtime.is_auto_streaming_halted() {
             return false;
         }
         let source_id = asset.source_id();
@@ -308,7 +308,11 @@ impl BandStatsTracker {
 
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.saturating_add(1);
-        let cancel = runtime.shutdown.child_token();
+        let cancel = if source.is_remote() {
+            runtime.auto_stream_cancel_token().child_token()
+        } else {
+            runtime.shutdown.child_token()
+        };
         layer.begin_stats_job(job_id, cancel.clone());
 
         // Load-bearing against `try_submit_guarded` queue-full rejection: if

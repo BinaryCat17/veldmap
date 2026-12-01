@@ -910,6 +910,7 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         UtcDate::new(2024, 7, 15).expect("date a"),
         UtcDate::new(2025, 7, 15).expect("date b"),
     ));
+    clock.set_auto_stream_paused(true);
 
     let chm_entry = SavedLayerEntry::from_persist(OverlayPersistEntry::BandMath {
         title: "Canopy Height".to_owned(),
@@ -1009,12 +1010,21 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         "BandKey::Named must never persist FNV-1a numeric hash in JSON"
     );
 
+    assert!(
+        !raw_v1_json.contains("auto_stream_paused"),
+        "ephemeral auto_stream_paused must not be persisted into workspace JSON: {raw_v1_json}"
+    );
+
     let loaded_proj = ProjectFile::load_from(&proj_path).expect("load v1 project");
     assert_eq!(loaded_proj.open_layers.len(), 2);
     let restored_clock = SceneClock::from(loaded_proj.scene_clock.as_ref().expect("scene_clock"));
     assert_eq!(restored_clock.active_date(), clock.active_date());
     assert_eq!(restored_clock.mode(), clock.mode());
     assert_eq!(restored_clock.comparison(), clock.comparison());
+    assert!(
+        !restored_clock.auto_stream_paused(),
+        "restored SceneClock must always start unpaused"
+    );
 
     let SavedLayerEntry::BandMath(loaded_chm) = &loaded_proj.open_layers[0] else {
         panic!("expected BandMath CHM");

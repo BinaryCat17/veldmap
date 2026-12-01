@@ -84,6 +84,7 @@ struct LivePipelineFactory {
 pub(crate) struct TileStreamManager {
     active_basemap: BasemapSelection,
     pub(super) offline_mode: bool,
+    pub(super) streaming_paused: bool,
     pub(super) bundled_provider: BundledBasemapProvider,
     pub(super) live_pipeline: Option<LiveTilePipeline>,
     live_pipeline_factory: Option<LivePipelineFactory>,
@@ -173,6 +174,7 @@ impl TileStreamManager {
         let mut manager = Self {
             active_basemap: config.active_basemap,
             offline_mode,
+            streaming_paused: false,
             bundled_provider,
             live_pipeline,
             live_pipeline_factory,
@@ -279,6 +281,11 @@ impl TileStreamManager {
                 factory.decode_executor,
                 factory.wakeup,
             );
+            // Apply any engaged Pause / Metered state BEFORE registering active
+            // specs so RuntimeOffline -> Online never leaks background HTTP tiles.
+            if self.streaming_paused {
+                pipeline.set_streaming_paused(true);
+            }
             self.live_pipeline_error = None;
             let spec = self.pending_live_spec.clone();
             let next_id = spec.as_ref().map(LiveBasemapSpec::source_id);
@@ -310,6 +317,15 @@ impl TileStreamManager {
         self.offline_mode = offline;
         if let Some(pipeline) = &self.live_pipeline {
             pipeline.on_network_mode_changed();
+        }
+    }
+
+    /// Pause or resume background HTTP tile streaming (`Pause / Metered`)
+    /// without altering hard `Offline Mode` or blocking warm SQLite disk hits.
+    pub(crate) fn set_streaming_paused(&mut self, paused: bool) {
+        self.streaming_paused = paused;
+        if let Some(pipeline) = &self.live_pipeline {
+            pipeline.set_streaming_paused(paused);
         }
     }
 
@@ -487,6 +503,7 @@ impl TileStreamManager {
             live_pipeline_error: self.live_pipeline_error.clone(),
             config_error: self.config_error.clone(),
             offline_mode: self.offline_mode,
+            streaming_paused: self.streaming_paused,
         }
     }
 

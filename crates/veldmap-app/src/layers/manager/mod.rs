@@ -246,59 +246,109 @@ impl OverlayManager {
         self.runtime.attach_net(net);
     }
 
-    /// Notify overlay scheduling when runtime Offline Mode changes (`offline = false`
-    /// clears offline-deferred tile states, retries deferred `DemMosaic`
-    /// geocells, remote `Timeline` epochs, and band-stats scans, and triggers
-    /// an immediate reschedule).
-    pub(crate) fn on_offline_mode_changed(&mut self, offline: bool) {
-        if !offline {
-            self.runtime.clear_offline_deferred();
-            let mut dem_ids = Vec::new();
-            let mut catalog_ids = Vec::new();
-            let mut timeline_ids = Vec::new();
-            let mut stats_ids = Vec::new();
-            let mut any_retried = false;
-            for layer in self.stack.layers_mut() {
-                let id = layer.id();
-                match layer.kind_mut() {
-                    LayerKind::DynamicMosaic(mosaic) => match mosaic.as_mut() {
-                        super::mosaic::DynamicSceneMosaic::StaticGrid(dm) => {
+    fn resume_auto_streaming(&mut self) {
+        self.runtime.clear_offline_deferred();
+        let mut dem_ids = Vec::new();
+        let mut catalog_ids = Vec::new();
+        let mut timeline_ids = Vec::new();
+        let mut stats_ids = Vec::new();
+        let mut any_retried = false;
+        for layer in self.stack.layers_mut() {
+            let id = layer.id();
+            match layer.kind_mut() {
+                LayerKind::DynamicMosaic(mosaic) => match mosaic.as_mut() {
+                    super::mosaic::DynamicSceneMosaic::StaticGrid(dm) => {
+                        any_retried |= dm.retry_failed();
+                        dem_ids.push(id);
+                    }
+                    super::mosaic::DynamicSceneMosaic::CatalogTemporal(cm) => {
+                        let (retried, _) =
+                            cm.apply_edit(super::mosaic::CatalogMosaicEdit::RetryFailed);
+                        any_retried |= retried;
+                        catalog_ids.push(id);
+                    }
+                },
+                LayerKind::BandMath(bm) if bm.has_dem_mosaic_operand() => {
+                    for band in &mut bm.bands {
+                        if let Some(dm) = band.as_dem_mosaic_mut() {
                             any_retried |= dm.retry_failed();
-                            dem_ids.push(id);
                         }
-                        super::mosaic::DynamicSceneMosaic::CatalogTemporal(cm) => {
-                            let (retried, _) =
-                                cm.apply_edit(super::mosaic::CatalogMosaicEdit::RetryFailed);
-                            any_retried |= retried;
-                            catalog_ids.push(id);
+                    }
+                    dem_ids.push(id);
+                }
+                LayerKind::Timeline(tl) if tl.is_remote() => {
+                    any_retried |= tl.retry_all_failed();
+                    timeline_ids.push(id);
+                }
+                _ => {}
+            }
+            if layer.needs_band_stats().is_some() {
+                stats_ids.push(id);
+            }
+        }
+        if any_retried {
+            self.bump_overlay_rev();
+        }
+        for id in dem_ids {
+            self.sync_dem_mosaic_geocells(id);
+        }
+        for id in catalog_ids {
+            self.sync_catalog_mosaic(id, true);
+        }
+        for id in timeline_ids {
+            self.sync_timeline_epochs(id);
+        }
+        for id in stats_ids {
+            self.request_band_stats_if_needed(id);
+        }
+        self.runtime.request_reschedule();
+    }
+
+    /// Notify overlay scheduling when runtime Offline Mode changes (`offline = false`
+    /// resumes deferred background streaming unless `Pause / Metered` is still
+    /// engaged).
+    pub(crate) fn on_offline_mode_changed(&mut self, offline: bool) {
+        if !offline && !self.runtime.is_auto_streaming_halted() {
+            self.resume_auto_streaming();
+        }
+    }
+
+    /// Toggle ephemeral `Pause / Metered` background auto-streaming without
+    /// modifying hard `Offline Mode` or blocking explicit user-initiated
+    /// remote actions (`Click-to-Inspect`, `Analytics`, `GeoTIFF Export`,
+    /// `Open Remote URL`).
+    pub(crate) fn set_auto_stream_paused(&mut self, paused: bool) {
+        if !self.runtime.set_auto_stream_paused(paused) {
+            return;
+        }
+        if paused {
+            let mut any_cancelled = false;
+            for layer in self.stack.layers_mut() {
+                match layer.kind_mut() {
+                    LayerKind::DynamicMosaic(mosaic) => {
+                        mosaic.cancel_all_loading();
+                        any_cancelled = true;
+                    }
+                    LayerKind::BandMath(bm) => {
+                        for band in &mut bm.bands {
+                            if let Some(dm) = band.as_dem_mosaic_mut() {
+                                dm.cancel_all_loading();
+                                any_cancelled = true;
+                            }
                         }
-                    },
+                    }
                     LayerKind::Timeline(tl) if tl.is_remote() => {
-                        any_retried |= tl.retry_all_failed();
-                        timeline_ids.push(id);
+                        tl.cancel_remote_loading();
+                        any_cancelled = true;
                     }
                     _ => {}
                 }
-                if layer.needs_band_stats().is_some() {
-                    stats_ids.push(id);
-                }
             }
-            if any_retried {
+            if any_cancelled {
                 self.bump_overlay_rev();
             }
-            for id in dem_ids {
-                self.sync_dem_mosaic_geocells(id);
-            }
-            for id in catalog_ids {
-                self.sync_catalog_mosaic(id, true);
-            }
-            for id in timeline_ids {
-                self.sync_timeline_epochs(id);
-            }
-            for id in stats_ids {
-                self.request_band_stats_if_needed(id);
-            }
-            self.runtime.request_reschedule();
+        } else if !self.runtime.is_auto_streaming_halted() {
+            self.resume_auto_streaming();
         }
     }
 

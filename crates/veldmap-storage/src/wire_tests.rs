@@ -42,12 +42,22 @@ fn scene_clock_and_nodata_wire_roundtrip() {
         UtcDate::new(2025, 6, 1).unwrap(),
         UtcDate::new(2025, 8, 15).unwrap(),
     ));
+    // `auto_stream_paused` is strictly ephemeral and must never be serialized
+    // into `SceneClockWire` or survive round-tripping across restarts.
     clock.set_auto_stream_paused(true);
 
     let w = SceneClockWire::from(&clock);
     let j = serde_json::to_string(&w).unwrap();
+    assert!(
+        !j.contains("auto_stream_paused"),
+        "ephemeral auto_stream_paused must not appear in serialized SceneClockWire JSON: {j}"
+    );
     let b: SceneClockWire = serde_json::from_str(&j).unwrap();
-    assert_eq!(SceneClock::from(&b), clock);
+    let restored = SceneClock::from(&b);
+    assert!(!restored.auto_stream_paused());
+    assert_eq!(restored.active_unix_secs(), clock.active_unix_secs());
+    assert_eq!(restored.mode(), clock.mode());
+    assert_eq!(restored.comparison(), clock.comparison());
 
     let nd = NodataOverrideWire::from_domain(NodataOverride::Value(-9999.0));
     let j = serde_json::to_string(&nd).unwrap();

@@ -534,7 +534,14 @@ fn show_xyz_overlay_source(
                 });
             }
 
-            if ov.status.offline || ov.status.failed_count > 0 {
+            if ov.offline_mode {
+                ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new("Offline").small());
+            } else if ov.streaming_paused {
+                ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new("Paused").small())
+                    .on_hover_text(
+                        "Background auto-streaming paused (Metered); serving warm cached tiles",
+                    );
+            } else if ov.status.offline || ov.status.failed_count > 0 {
                 ui.horizontal(|ui| {
                     ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new("Tile error").small());
                     if ui.small_button("Retry").clicked() {

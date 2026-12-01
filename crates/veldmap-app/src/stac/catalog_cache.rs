@@ -103,7 +103,7 @@ mod tests {
 
         let first = net
             .handle()
-            .block_on(provider.discover_month_ticks_at(cell.clone(), july, now, &cancel))
+            .block_on(provider.discover_month_ticks_at(cell.clone(), july, now, true, &cancel))
             .expect("first fetch");
         assert_eq!(first.items.len(), 1);
         assert_eq!(first.items[0].id, "S2A_BRIDGE_1");
@@ -114,7 +114,7 @@ mod tests {
         provider.clear_memory_cache();
         let second = net
             .handle()
-            .block_on(provider.discover_month_ticks_at(cell, july, now + 60, &cancel))
+            .block_on(provider.discover_month_ticks_at(cell, july, now + 60, false, &cancel))
             .expect("sqlite hit");
         assert_eq!(second.items.len(), 1);
         assert_eq!(second.items[0].id, "S2A_BRIDGE_1");

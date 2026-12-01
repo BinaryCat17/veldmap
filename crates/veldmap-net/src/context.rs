@@ -313,13 +313,16 @@ impl NetContext {
         provider: Arc<dyn CatalogProvider>,
         cell: CatalogCell,
         month: YearMonth,
+        allow_network: bool,
         cancel: CancelToken,
         on_done: impl FnOnce(Result<Arc<CatalogTickPage>, StacError>) + Send + 'static,
     ) {
         let shutdown = self.shutdown.clone();
         self.handle.spawn(async move {
             let (linked, _guard) = link_cancel_token(&shutdown, &cancel);
-            let result = provider.discover_month_ticks(cell, month, &linked).await;
+            let result = provider
+                .discover_month_ticks(cell, month, allow_network, &linked)
+                .await;
             on_done(result);
         });
     }

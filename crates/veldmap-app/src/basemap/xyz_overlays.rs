@@ -160,6 +160,7 @@ impl TileStreamManager {
                     status,
                     config_error: ov.config_error.clone(),
                     offline_mode: self.offline_mode,
+                    streaming_paused: self.streaming_paused,
                 }
             })
             .collect()

@@ -83,6 +83,7 @@ pub(crate) struct BasemapStatusSnapshot {
     pub(crate) live_pipeline_error: Option<String>,
     pub(crate) config_error: Option<String>,
     pub(crate) offline_mode: bool,
+    pub(crate) streaming_paused: bool,
 }
 
 /// Plain read-only Pass-2 transparent XYZ overlay summary passed to `ui::layers`
@@ -99,6 +100,7 @@ pub(crate) struct XyzOverlaySummary {
     pub(crate) status: LiveStreamStatus,
     pub(crate) config_error: Option<String>,
     pub(crate) offline_mode: bool,
+    pub(crate) streaming_paused: bool,
 }
 
 /// Explicit outcome returned by [`TileStreamManager::sync_settings`] so the

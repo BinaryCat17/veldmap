@@ -185,6 +185,7 @@ pub(crate) struct CatalogMosaicSummary {
 pub(in crate::layers) struct PendingCatalogDiscover {
     pub(in crate::layers) mgrs_tile: String,
     pub(in crate::layers) month: YearMonth,
+    pub(in crate::layers) allow_network: bool,
     pub(in crate::layers) cancel: CancelToken,
 }
 
@@ -862,6 +863,7 @@ impl CatalogTemporalMosaic {
             work.discovers.push(PendingCatalogDiscover {
                 mgrs_tile: tile,
                 month,
+                allow_network,
                 cancel,
             });
         }

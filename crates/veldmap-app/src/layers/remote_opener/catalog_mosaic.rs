@@ -70,16 +70,23 @@ impl RemoteOpenTracker {
         let wakeup = Arc::clone(&runtime.wakeup);
         let mgrs_tile = req.mgrs_tile;
         let month = req.month;
-        net.spawn_catalog_discover(provider, cell, month, req.cancel, move |outcome| {
-            let _ = tx.send(RemoteOpenResult::CatalogDiscover(CatalogDiscoverPayload {
-                epoch: workspace_epoch,
-                layer_id,
-                mgrs_tile,
-                month,
-                outcome,
-            }));
-            (wakeup)();
-        });
+        net.spawn_catalog_discover(
+            provider,
+            cell,
+            month,
+            req.allow_network,
+            req.cancel,
+            move |outcome| {
+                let _ = tx.send(RemoteOpenResult::CatalogDiscover(CatalogDiscoverPayload {
+                    epoch: workspace_epoch,
+                    layer_id,
+                    mgrs_tile,
+                    month,
+                    outcome,
+                }));
+                (wakeup)();
+            },
+        );
         Ok(())
     }
 

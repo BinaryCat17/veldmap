@@ -139,7 +139,7 @@ impl OverlayManager {
         let workspace_epoch = self.workspace_epoch;
         let workspace_cancel = self.workspace_cancel.clone();
 
-        let offline = self.runtime.is_offline();
+        let halted = self.runtime.is_auto_streaming_halted();
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
                 layer.cancel_async_loading();
@@ -148,7 +148,7 @@ impl OverlayManager {
             }
             if let LayerKind::Timeline(tl) = layer.kind_mut() {
                 let (pending, cancelled) =
-                    tl.take_epochs_to_load(offline, &workspace_cancel, || {
+                    tl.take_epochs_to_load(halted, &workspace_cancel, || {
                         alloc_seq(&mut self.next_async_open_seq)
                     });
                 cancelled_streams = cancelled;

@@ -642,3 +642,96 @@ fn dropped_or_evicted_decode_request_requeues_instead_of_orphaning() {
     assert_eq!(got_key, k0);
     assert_eq!(h.pipeline().status().failed_count, 0);
 }
+
+#[test]
+fn streaming_paused_cancels_inflight_http_serves_disk_cache_and_resumes_cleanly() {
+    let payload = make_valid_tile_bytes(6);
+    let payload_c = payload.clone();
+    let slow_hits = Arc::new(AtomicUsize::new(0));
+    let slow_hits_srv = Arc::clone(&slow_hits);
+    let h = TestPipelineHarness::spawn(2, FetcherConfig::default(), true, 2, move |path, _| {
+        if path.contains("/2/0/0") {
+            let hit = slow_hits_srv.fetch_add(1, Ordering::AcqRel);
+            let delay = if hit == 0 {
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            };
+            MockResponse::ok_tile(payload_c.clone(), delay)
+        } else {
+            MockResponse::ok_tile(payload_c.clone(), Duration::ZERO)
+        }
+    });
+
+    let k_slow = h.wm_key(2, 0, 0);
+    let k_cached = h.wm_key(2, 1, 0);
+    let k_cold = h.wm_key(2, 2, 0);
+
+    h.store().seed(
+        h.spec.cache_key(),
+        k_cached.quad_id().expect("quad"),
+        &payload,
+    );
+
+    // 1. Start slow HTTP fetch for `k_slow`.
+    h.pipeline()
+        .reconcile_wanted(&HashSet::from([k_slow]), |_| false);
+    let hit_deadline = Instant::now() + Duration::from_secs(2);
+    while slow_hits.load(Ordering::Acquire) < 1 && Instant::now() < hit_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(slow_hits.load(Ordering::Acquire), 1);
+
+    // 2. Engage Pause / Metered (`set_streaming_paused(true)`) while NetContext
+    //    stays online: in-flight HTTP must cancel promptly without marking
+    //    `status().offline == true` or incrementing `failed_count`.
+    h.pipeline().set_streaming_paused(true);
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while h.pipeline().status().in_flight > 0 && Instant::now() < cancel_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let paused_status = h.pipeline().status();
+    assert_eq!(
+        paused_status.in_flight, 0,
+        "pausing must abort in-flight HTTP immediately"
+    );
+    assert!(
+        !paused_status.offline,
+        "Pause / Metered must not mark NetworkStatus::offline = true"
+    );
+    assert_eq!(paused_status.failed_count, 0);
+
+    // 3. While paused, warm disk-cache hits (`k_cached`) must still serve while
+    //    cold keys (`k_cold`, `k_slow`) issue ZERO new HTTP requests.
+    let hits_while_paused = h.server().hits.load(Ordering::Acquire);
+    h.pipeline()
+        .reconcile_wanted(&HashSet::from([k_slow, k_cached, k_cold]), |_| false);
+    let (got_cached, _) = h
+        .done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("warm disk cache must still serve while paused");
+    assert_eq!(got_cached, k_cached);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        h.server().hits.load(Ordering::Acquire),
+        hits_while_paused,
+        "paused pipeline must issue 0 HTTP requests for cold/re-queued tiles"
+    );
+    assert!(
+        h.done_rx.try_recv().is_err(),
+        "only the disk-cached tile should complete while paused"
+    );
+
+    // 4. Resuming (`set_streaming_paused(false)`) must immediately drain both
+    //    re-queued `k_slow` and queued `k_cold` from HTTP.
+    h.pipeline().set_streaming_paused(false);
+    let mut resumed = HashSet::new();
+    let resume_deadline = Instant::now() + Duration::from_secs(3);
+    while resumed.len() < 2 && Instant::now() < resume_deadline {
+        if let Ok((k, _)) = h.done_rx.recv_timeout(Duration::from_millis(100)) {
+            resumed.insert(k);
+        }
+    }
+    assert!(resumed.contains(&k_slow), "re-queued k_slow must resume");
+    assert!(resumed.contains(&k_cold), "queued k_cold must resume");
+}

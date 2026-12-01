@@ -310,11 +310,17 @@ impl EarthSearchCatalogProvider {
     /// Discover Tier-1 ticks using an explicit `now_unix_secs` clock (used by
     /// unit/integration tests to verify historical vs. active TTL math
     /// deterministically).
+    ///
+    /// When `allow_network` is `false` (`Pause / Metered`), checks in-memory
+    /// and persistent `CatalogCacheStore` pages only and returns
+    /// [`StacError::Offline`] on miss without entering singleflight or issuing
+    /// live STAC HTTP requests.
     pub async fn discover_month_ticks_at(
         &self,
         cell: CatalogCell,
         month: YearMonth,
         now_unix_secs: i64,
+        allow_network: bool,
         cancel: &CancelToken,
     ) -> Result<Arc<CatalogTickPage>, StacError> {
         let page_key = CatalogPageKey {
@@ -324,6 +330,30 @@ impl EarthSearchCatalogProvider {
             month,
         };
         let cache_key = page_key.cache_key();
+        if !allow_network {
+            if cancel.is_cancelled() {
+                return Err(StacError::Cancelled);
+            }
+            if let Some(cached) = self.flight_cache.get_cached(&page_key) {
+                return Ok(cached);
+            }
+            if let Some((cached_page, remaining_ttl)) =
+                self.load_disk_page(cache_key, now_unix_secs).await
+            {
+                if cancel.is_cancelled() {
+                    return Err(StacError::Cancelled);
+                }
+                let page = Arc::new(cached_page);
+                self.flight_cache
+                    .insert_cached(page_key, Arc::clone(&page), remaining_ttl);
+                return Ok(page);
+            }
+            return Err(if cancel.is_cancelled() {
+                StacError::Cancelled
+            } else {
+                StacError::Offline
+            });
+        }
         match self
             .flight_cache
             .get_or_fetch_with_ttl(page_key, cancel, || async move {
@@ -437,11 +467,13 @@ impl CatalogProvider for EarthSearchCatalogProvider {
         &'a self,
         cell: CatalogCell,
         month: YearMonth,
+        allow_network: bool,
         cancel: &'a CancelToken,
     ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>> {
         Box::pin(async move {
             let now = current_unix_secs();
-            self.discover_month_ticks_at(cell, month, now, cancel).await
+            self.discover_month_ticks_at(cell, month, now, allow_network, cancel)
+                .await
         })
     }
 

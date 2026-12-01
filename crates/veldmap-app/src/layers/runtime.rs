@@ -84,6 +84,8 @@ pub(super) struct OverlayRuntime {
     pub(super) done_tx: UploadSender,
     pub(super) wakeup: Wakeup,
     pub(super) shutdown: CancelToken,
+    auto_stream_paused: AtomicBool,
+    auto_stream_cancel: Mutex<CancelToken>,
     reschedule_needed: AtomicBool,
     submit_backoff_until: Mutex<Option<Instant>>,
     remote_prefetch_in_flight: AtomicUsize,
@@ -104,6 +106,7 @@ impl OverlayRuntime {
             wakeup,
             shutdown,
         } = deps;
+        let auto_stream_cancel = shutdown.child_token();
         Self {
             budget,
             chunk_cache: Arc::new(SharedChunkCache::new(budget.decoded_chunk_cache_bytes)),
@@ -123,6 +126,8 @@ impl OverlayRuntime {
             done_tx,
             wakeup,
             shutdown,
+            auto_stream_paused: AtomicBool::new(false),
+            auto_stream_cancel: Mutex::new(auto_stream_cancel),
             reschedule_needed: AtomicBool::new(false),
             submit_backoff_until: Mutex::new(None),
             remote_prefetch_in_flight: AtomicUsize::new(0),
@@ -160,8 +165,57 @@ impl OverlayRuntime {
         self.net().is_none_or(|net| net.is_offline())
     }
 
+    /// Return `true` when ephemeral `Pause / Metered` background auto-streaming
+    /// is engaged.
+    pub(super) fn is_auto_stream_paused(&self) -> bool {
+        self.auto_stream_paused.load(Ordering::Acquire)
+    }
+
+    /// Return `true` when background remote auto-streaming (camera-driven tile
+    /// prefetch, mosaics, remote timeline epochs, and background band stats)
+    /// must be halted due to either hard Offline Mode or ephemeral
+    /// `Pause / Metered`.
+    pub(super) fn is_auto_streaming_halted(&self) -> bool {
+        self.is_offline() || self.is_auto_stream_paused()
+    }
+
+    /// Toggle ephemeral `Pause / Metered` background auto-streaming, cancelling
+    /// the current background auto-stream token immediately when pausing or
+    /// swapping in a fresh child of `shutdown` when resuming. Returns `true` if
+    /// the paused state changed.
+    pub(super) fn set_auto_stream_paused(&self, paused: bool) -> bool {
+        let to_cancel = {
+            let mut tok_guard = lock_unpoisoned(&self.auto_stream_cancel);
+            let prev = self.auto_stream_paused.swap(paused, Ordering::AcqRel);
+            if prev == paused {
+                return false;
+            }
+            if paused {
+                Some(tok_guard.clone())
+            } else {
+                *tok_guard = self.shutdown.child_token();
+                None
+            }
+        };
+        if let Some(tok) = to_cancel {
+            tok.cancel();
+        }
+        true
+    }
+
+    /// Snapshot the active background auto-streaming [`CancelToken`]. When
+    /// `auto_stream_paused` is already engaged, the returned token is already
+    /// cancelled so remote background tasks abort without TOCTOU races.
+    pub(super) fn auto_stream_cancel_token(&self) -> CancelToken {
+        lock_unpoisoned(&self.auto_stream_cancel).clone()
+    }
+
     /// Return the current online [`NetContext`], or a descriptive user-facing
     /// error when offline mode is active or networking is unavailable.
+    ///
+    /// Strictly Offline-Mode-only (never checks `auto_stream_paused`) so
+    /// explicit user actions (Click-to-Inspect, STAC Search, Analytics, GeoTIFF
+    /// Export, Open Remote URL) remain unblocked on metered connections.
     pub(super) fn online_net(&self) -> Result<Arc<NetContext>, String> {
         let Some(net) = self.net() else {
             return Err("Offline Mode is enabled".to_owned());
@@ -460,13 +514,13 @@ impl OverlayRuntime {
 
     pub(super) fn on_pointwise_offline(&self, key: &TileKey, job_id: u64) -> bool {
         let mut sched = lock_unpoisoned(&self.scheduler);
-        let changed = if self.is_offline() {
+        let changed = if self.is_auto_streaming_halted() {
             sched.on_pointwise_offline(key, job_id)
         } else {
-            // Linearize against rapid Online -> Offline -> Online toggles: if
-            // the scene is already back online (so `clear_offline_deferred()`
-            // may have already run), drop in-flight without poisoning
-            // `OfflineDeferred` so scheduling retries immediately.
+            // Linearize against rapid Online -> Offline/Paused -> Online toggles:
+            // if auto-streaming is already active again (so
+            // `clear_offline_deferred()` may have already run), drop in-flight
+            // without poisoning `OfflineDeferred` so scheduling retries immediately.
             sched.cancel_in_flight(key, job_id)
         };
         if changed {
@@ -503,14 +557,14 @@ impl OverlayRuntime {
     pub(super) fn finish_pass_offline(&self, stream_key: StreamKey, pass_id: u64) -> bool {
         let cancelled_tok = {
             let mut sched = lock_unpoisoned(&self.scheduler);
-            if self.is_offline() {
+            if self.is_auto_streaming_halted() {
                 let finished = sched.finish_pass_offline(stream_key, pass_id);
                 if finished {
                     self.bump_flight_rev();
                 }
                 return finished;
             }
-            // Already back online after a rapid Online -> Offline -> Online
+            // Already resumed after a rapid Online -> Offline/Paused -> Online
             // toggle: abort without marking tiles `OfflineDeferred`.
             let aborted = sched.abort_pass(stream_key, pass_id);
             if aborted.is_some() {
@@ -774,6 +828,47 @@ mod tests {
         assert!(
             pass_re_admitted.is_some(),
             "late finish_pass_offline after returning online must not poison OfflineDeferred"
+        );
+
+        // 4. Pause / Metered while NetContext stays ONLINE: `on_pointwise_offline`
+        //    and `finish_pass_offline` MUST still mark `OfflineDeferred` (gating on
+        //    `is_auto_streaming_halted()`), preventing a 100% CPU re-admission spin
+        //    loop while paused, then re-admit cleanly after unpausing.
+        assert!(!runtime.is_offline());
+        assert!(runtime.set_auto_stream_paused(true));
+        assert!(runtime.is_auto_streaming_halted());
+        assert!(
+            runtime.online_net().is_ok(),
+            "online_net() must remain strictly Offline-Mode-only while paused"
+        );
+        let pause_tile = pointwise_meta.tile_key(0, 1, 0);
+        let (p_admitted, _) =
+            runtime.admit_pointwise_rung(&pointwise_meta, 0, &[pause_tile], &gpu_cache, &pending);
+        assert_eq!(p_admitted.len(), 1);
+        assert!(runtime.on_pointwise_offline(&pause_tile, p_admitted[0].job_id));
+        let (spin_check, _) =
+            runtime.admit_pointwise_rung(&pointwise_meta, 0, &[pause_tile], &gpu_cache, &pending);
+        assert!(
+            spin_check.is_empty(),
+            "paused pointwise tile must stay OfflineDeferred (zero re-admission spin loop)"
+        );
+        let pass_re = pass_re_admitted.expect("pass re-admitted");
+        assert!(runtime.finish_pass_offline(pass_re.key, pass_re.pass_id));
+        let (pass_spin_check, _) =
+            runtime.admit_pass_rung(&pass_meta, 0, 0, &[pass_tile], &gpu_cache, &pending);
+        assert!(
+            pass_spin_check.is_none(),
+            "paused sequential pass must stay OfflineDeferred (zero re-admission spin loop)"
+        );
+
+        assert!(runtime.set_auto_stream_paused(false));
+        assert!(runtime.clear_offline_deferred());
+        let (after_unpause, _) =
+            runtime.admit_pointwise_rung(&pointwise_meta, 0, &[pause_tile], &gpu_cache, &pending);
+        assert_eq!(
+            after_unpause.len(),
+            1,
+            "unpausing + clear_offline_deferred must re-admit deferred tiles"
         );
 
         shutdown.cancel();

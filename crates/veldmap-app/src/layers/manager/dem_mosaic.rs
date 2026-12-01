@@ -116,7 +116,7 @@ impl OverlayManager {
         let workspace_epoch = self.workspace_epoch;
         let workspace_cancel = self.workspace_cancel.clone();
 
-        let offline = self.runtime.is_offline();
+        let halted = self.runtime.is_auto_streaming_halted();
         let mut state_changed = false;
         if let Some(layer) = self.stack.get_mut(id) {
             if !layer.is_visible() {
@@ -129,7 +129,7 @@ impl OverlayManager {
                     if let Some(dm) = mosaic.as_static_grid_mut() {
                         let prev_snapshot = dm.sync_snapshot();
                         deactivated_streams = dm.take_deactivated_streams();
-                        if !offline {
+                        if !halted {
                             to_spawn = dm.take_geocells_to_load(&workspace_cancel, || {
                                 alloc_seq(&mut self.next_async_open_seq)
                             });
@@ -142,7 +142,7 @@ impl OverlayManager {
                         if let Some(dm) = band.as_dem_mosaic_mut() {
                             let prev_snapshot = dm.sync_snapshot();
                             deactivated_streams.extend(dm.take_deactivated_streams());
-                            if !offline {
+                            if !halted {
                                 to_spawn.extend(
                                     dm.take_geocells_to_load(&workspace_cancel, || {
                                         alloc_seq(&mut self.next_async_open_seq)

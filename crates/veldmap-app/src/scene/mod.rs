@@ -317,12 +317,6 @@ impl SceneState {
         self.net.as_ref().map_or(0, |net| net.received_bytes())
     }
 
-    /// Return `true` when outgoing network traffic is currently halted by
-    /// either persistent/air-gap Offline Mode or ephemeral `Pause / Metered`.
-    pub(crate) const fn is_network_halted(&self) -> bool {
-        self.offline_mode || self.scene_clock.auto_stream_paused()
-    }
-
     /// Apply Pass-1, Pass-2, and polar-rim GPU/upload cache evictions reported
     /// by a [`crate::basemap::BasemapSyncOutcome`], returning `outcome.changed`.
     fn apply_basemap_evictions(&mut self, outcome: crate::basemap::BasemapSyncOutcome) -> bool {
@@ -338,16 +332,34 @@ impl SceneState {
         outcome.changed
     }
 
-    /// Synchronize the live network gate and downstream managers whenever the
-    /// effective halted state (`offline_mode || scene_clock.auto_stream_paused()`)
-    /// changes.
-    fn apply_network_gate(&mut self, was_halted: bool) -> Result<bool, String> {
-        let now_halted = self.is_network_halted();
-        if was_halted == now_halted {
+    /// Toggle runtime Offline Mode.
+    ///
+    /// - Under [`OfflinePolicy::AirGapped`], switching online returns `Err`.
+    /// - Switching Online → Offline calls [`NetContext::set_offline`] with `true`,
+    ///   cancelling ALL outgoing HTTP jobs (background and explicit) while
+    ///   continuing to serve warm SQLite caches.
+    /// - Switching Offline → Online lazily constructs [`NetContext`] and calls
+    ///   `attach_net(Arc<NetContext>)` on `TileStreamManager`, `OverlayManager`,
+    ///   `GeocoderController`, and `StacSession` (even when `Pause / Metered`
+    ///   is engaged, applying `streaming_paused` before registering specs so
+    ///   zero background tiles leak while explicit user actions become
+    ///   immediately available).
+    pub(crate) fn set_offline_mode(&mut self, offline: bool) -> Result<bool, String> {
+        if self.offline_locked {
+            if offline {
+                return Ok(false);
+            }
+            return Err(
+                "Offline Mode is locked by --offline / VELDMAP_OFFLINE for this session."
+                    .to_owned(),
+            );
+        }
+        if self.offline_mode == offline {
             return Ok(false);
         }
 
-        if now_halted {
+        if offline {
+            self.offline_mode = true;
             if let Some(net) = &self.net {
                 net.set_offline(true);
             }
@@ -359,12 +371,13 @@ impl SceneState {
             return Ok(true);
         }
 
-        // Switching Halted -> Online.
+        // Switching Offline -> Online.
         let mut basemap_outcome = None;
         if self.net.is_none() {
             let ctx = NetContext::new(NetConfig::from_budget(&self.budget))
                 .map_err(|err| format!("Failed to initialize network context: {err}"))?;
             let net = Arc::new(ctx);
+            self.offline_mode = false;
             self.net = Some(Arc::clone(&net));
             let provider: Arc<dyn CatalogProvider> = Arc::new(EarthSearchCatalogProvider::new(
                 Some(StacClient::new(Arc::clone(&net))),
@@ -378,6 +391,7 @@ impl SceneState {
             self.geocoder.attach_net(Arc::clone(&net));
             self.stac.attach_net(net);
         } else if let Some(net) = &self.net {
+            self.offline_mode = false;
             net.set_offline(false);
         }
 
@@ -397,54 +411,29 @@ impl SceneState {
         Ok(true)
     }
 
-    /// Toggle runtime Offline Mode.
+    /// Toggle ephemeral `Pause / Metered` background auto-streaming on
+    /// [`SceneClock`] without flipping [`NetContext::set_offline`] or modifying
+    /// persistent `settings.offline_mode`.
     ///
-    /// - Under [`OfflinePolicy::AirGapped`], switching online returns `Err`.
-    /// - Switching Online → Offline calls [`NetContext::set_offline`] with `true`,
-    ///   cancelling in-flight HTTP jobs while continuing to serve warm SQLite
-    ///   caches.
-    /// - Switching Offline → Online lazily constructs [`NetContext`] and calls
-    ///   `attach_net(Arc<NetContext>)` on `TileStreamManager`, `OverlayManager`,
-    ///   and `StacSession` if it was deferred at startup, or flips the gate
-    ///   back online if already constructed (provided `Pause / Metered` is not
-    ///   also active).
-    pub(crate) fn set_offline_mode(&mut self, offline: bool) -> Result<bool, String> {
-        if self.offline_locked {
-            if offline {
-                return Ok(false);
-            }
-            return Err(
-                "Offline Mode is locked by --offline / VELDMAP_OFFLINE for this session."
-                    .to_owned(),
-            );
-        }
-        if self.offline_mode == offline {
-            return Ok(false);
-        }
-        let was_halted = self.is_network_halted();
-        self.offline_mode = offline;
-        if let Err(err) = self.apply_network_gate(was_halted) {
-            self.offline_mode = !offline;
-            return Err(err);
-        }
-        Ok(true)
-    }
-
-    /// Toggle ephemeral `Pause / Metered` streaming on [`SceneClock`] without
-    /// modifying persistent `settings.offline_mode`.
+    /// While paused (and online), background basemap/XYZ tiles, `CatalogMosaic`
+    /// discovery/opens, `DemMosaic` geocells, remote `Timeline` epochs, remote
+    /// COG tile prefetches, and background `BandStats` are halted (serving warm
+    /// caches only), whereas explicit user actions (STAC Search, Enter-only
+    /// Geocode, Click-to-Inspect, Analytics, GeoTIFF Export, Open Remote URL)
+    /// remain unblocked.
     pub(crate) fn set_scene_clock_paused(&mut self, paused: bool) -> Result<bool, String> {
         if self.offline_locked {
             return Ok(false);
         }
-        let was_halted = self.is_network_halted();
         if !self.scene_clock.set_auto_stream_paused(paused) {
             return Ok(false);
         }
-        if let Err(err) = self.apply_network_gate(was_halted) {
-            self.scene_clock.set_auto_stream_paused(!paused);
-            return Err(err);
-        }
+        self.basemap.set_streaming_paused(paused);
+        self.overlays.set_auto_stream_paused(paused);
         self.mark_dirty();
+        if !paused {
+            self.reconcile_providers();
+        }
         Ok(true)
     }
 
@@ -504,9 +493,9 @@ impl SceneState {
         changed || mosaics_changed
     }
 
-    /// Restore a persisted [`SceneClock`] snapshot (date, provenance mode,
-    /// pinned comparison, and non-locked `auto_stream_paused`), synchronizing
-    /// dated basemaps, timelines, mosaics, and the network gate.
+    /// Restore a persisted [`SceneClock`] snapshot (date, provenance mode, and
+    /// pinned comparison), synchronizing dated basemaps, timelines, and mosaics
+    /// while leaving ephemeral `Pause / Metered` state untouched.
     pub(crate) fn restore_scene_clock(&mut self, clock: SceneClock) {
         let _ = self.set_scene_clock_date(clock.active_date());
         let _ = self.set_scene_clock_mode(clock.mode());
@@ -514,9 +503,6 @@ impl SceneState {
             let _ = self.pin_scene_clock_comparison(cmp.epoch_a_date(), cmp.epoch_b_date());
         } else {
             let _ = self.clear_scene_clock_comparison();
-        }
-        if !self.offline_locked {
-            let _ = self.set_scene_clock_paused(clock.auto_stream_paused());
         }
     }
 
@@ -1439,14 +1425,14 @@ impl SceneState {
     }
 
     /// Submit an explicit Enter-only online Nominatim geocode lookup (hard-
-    /// blocked when Offline Mode is active or `config.enabled` is false).
+    /// blocked when Offline Mode is active or `config.enabled` is false;
+    /// intentionally unblocked under ephemeral `Pause / Metered`).
     pub(crate) fn submit_online_geocode(
         &mut self,
         query: &str,
         config: veldmap_net::GeocodeConfig,
     ) -> bool {
-        self.geocoder
-            .submit(query, config, self.is_network_halted())
+        self.geocoder.submit(query, config, self.is_offline())
     }
 
     /// Cancel any in-flight online geocode lookup and clear Tier 5 results.

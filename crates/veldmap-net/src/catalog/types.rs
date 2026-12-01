@@ -305,10 +305,15 @@ pub trait CatalogProvider: Send + Sync {
     /// Discover Tier-1 lightweight acquisition ticks for one spatial `cell` and
     /// calendar `month`, coalesced via singleflight and backed by persistent
     /// cache storage when configured.
+    ///
+    /// When `allow_network` is `false` (e.g. `Pause / Metered`), warm in-memory
+    /// and persistent `CatalogCacheStore` pages are still served while cache
+    /// misses return [`StacError::Offline`] without issuing live STAC HTTP.
     fn discover_month_ticks<'a>(
         &'a self,
         cell: CatalogCell,
         month: YearMonth,
+        allow_network: bool,
         cancel: &'a CancelToken,
     ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>>;
 

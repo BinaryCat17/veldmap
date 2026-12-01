@@ -145,7 +145,7 @@ impl OverlayManager {
     pub(super) fn sync_catalog_mosaic(&mut self, id: LayerId, settled: bool) {
         let workspace_epoch = self.workspace_epoch;
         let workspace_cancel = self.workspace_cancel.clone();
-        let offline = self.runtime.is_offline();
+        let halted = self.runtime.is_auto_streaming_halted();
         let has_net = self.runtime.net().is_some();
 
         let mut pending = CatalogMosaicPendingWork::default();
@@ -164,11 +164,11 @@ impl OverlayManager {
                 let prev_snapshot = cm.frame_snapshot();
                 deactivated_streams = cm.take_deactivated_streams();
                 if has_net {
-                    // While runtime Offline Mode / Pause is active, pass
-                    // `allow_network = false` so Tier-1 discovery still serves
-                    // warm `catalog.sqlite3` pages cleanly without mutating
-                    // `in_flight_hydrate*` or transitioning slots to `Loading`.
-                    pending = cm.take_pending_work(settled, !offline, &workspace_cancel, || {
+                    // While runtime Offline Mode or Pause / Metered is active,
+                    // pass `allow_network = false` so Tier-1 discovery still
+                    // serves warm `catalog.sqlite3` pages cleanly without live
+                    // STAC HTTP, Tier-2 hydration, or remote COG opens.
+                    pending = cm.take_pending_work(settled, !halted, &workspace_cancel, || {
                         alloc_seq(&mut self.next_async_open_seq)
                     });
                 }

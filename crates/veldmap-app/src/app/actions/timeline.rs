@@ -256,12 +256,11 @@ impl VeldmapApp {
                         Ok(changed) => {
                             if changed {
                                 self.set_status_notice(if paused {
-                                    "Live streaming paused (Metered; serving warm caches)."
+                                    "Background auto-streaming paused (Metered; warm caches and explicit actions remain active)."
                                         .to_owned()
                                 } else {
-                                    "Live streaming resumed.".to_owned()
+                                    "Background auto-streaming resumed.".to_owned()
                                 });
-                                session_dirty = true;
                                 needs_repaint = true;
                             }
                         }

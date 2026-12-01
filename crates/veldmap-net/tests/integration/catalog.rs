@@ -192,7 +192,13 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
 
     let page = net
         .handle()
-        .block_on(provider.discover_month_ticks_at(cell.clone(), july, historical_now, &cancel))
+        .block_on(provider.discover_month_ticks_at(
+            cell.clone(),
+            july,
+            historical_now,
+            true,
+            &cancel,
+        ))
         .expect("tier1 historical");
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, "S2A_32TLS_20250712_0_L2A");
@@ -224,7 +230,7 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
     let active_now = aug.end_unix_secs() - 3 * 86_400;
     let _ = net
         .handle()
-        .block_on(provider.discover_month_ticks_at(cell.clone(), aug, active_now, &cancel))
+        .block_on(provider.discover_month_ticks_at(cell.clone(), aug, active_now, true, &cancel))
         .expect("tier1 active");
     let aug_key = CatalogPageKey {
         provider_id: cfg.provider_id.clone(),
@@ -238,6 +244,34 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
         DEFAULT_ACTIVE_WINDOW_TTL_SECS
     );
 
+    // Pause / Metered (`allow_network = false` while NetContext remains online):
+    // warm disk cache serves July with zero HTTP, while cold Sep returns
+    // StacError::Offline without issuing any live STAC HTTP.
+    provider.clear_memory_cache();
+    let sep = YearMonth::new(2025, 9).expect("2025-09");
+    let paused_warm = net
+        .handle()
+        .block_on(provider.discover_month_ticks_at(
+            cell.clone(),
+            july,
+            historical_now + 50,
+            false,
+            &cancel,
+        ))
+        .expect("paused warm disk cache hit");
+    assert_eq!(paused_warm.items.len(), 1);
+    assert_eq!(bodies.lock().expect("lock").len(), 2);
+    let paused_miss = net
+        .handle()
+        .block_on(provider.discover_month_ticks_at(cell.clone(), sep, active_now, false, &cancel))
+        .expect_err("paused cold miss must not hit network");
+    assert!(matches!(paused_miss, StacError::Offline));
+    assert_eq!(
+        bodies.lock().expect("lock").len(),
+        2,
+        "allow_network=false must issue zero STAC HTTP requests"
+    );
+
     // Clear memory cache AND flip NetContext offline: warm disk cache must serve
     // July with zero HTTP calls, while cold Sep returns StacError::Offline
     // without poisoning subsequent online retries.
@@ -249,16 +283,16 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
             cell.clone(),
             july,
             historical_now + 100,
+            true,
             &cancel,
         ))
         .expect("offline disk cache hit");
     assert_eq!(offline_page.items.len(), 1);
     assert_eq!(bodies.lock().expect("lock").len(), 2);
 
-    let sep = YearMonth::new(2025, 9).expect("2025-09");
     let miss_err = net
         .handle()
-        .block_on(provider.discover_month_ticks_at(cell.clone(), sep, active_now, &cancel))
+        .block_on(provider.discover_month_ticks_at(cell.clone(), sep, active_now, true, &cancel))
         .expect_err("offline miss");
     assert!(matches!(miss_err, StacError::Offline));
 
@@ -275,6 +309,7 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
             cell.clone(),
             july,
             historical_now + 200,
+            true,
             &cancel,
         ))
         .expect("cache-only hit");
@@ -284,6 +319,7 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
             cell.clone(),
             sep,
             active_now,
+            true,
             &cancel
         )),
         Err(StacError::Offline)
@@ -293,7 +329,7 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
     net.set_offline(false);
     let sep_ok = net
         .handle()
-        .block_on(provider.discover_month_ticks_at(cell, sep, active_now, &cancel))
+        .block_on(provider.discover_month_ticks_at(cell, sep, active_now, true, &cancel))
         .expect("sep online retry");
     assert_eq!(sep_ok.items.len(), 1);
 }
@@ -348,7 +384,7 @@ fn corrupt_disk_cache_payload_falls_back_to_network_and_overwrites_entry() {
     let cancel = CancelToken::new();
     let page = net
         .handle()
-        .block_on(provider.discover_month_ticks_at(cell, july, now, &cancel))
+        .block_on(provider.discover_month_ticks_at(cell, july, now, true, &cancel))
         .expect("recovered from corrupt cache");
     assert_eq!(page.items[0].id, "S2A_FRESH");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -427,7 +463,7 @@ fn mgrs_cell_sends_grid_code_filter_and_tier1_follows_bounded_pagination() {
     let cancel = CancelToken::new();
     let page = net
         .handle()
-        .block_on(provider.discover_month_ticks(cell, july, &cancel))
+        .block_on(provider.discover_month_ticks(cell, july, true, &cancel))
         .expect("mgrs discover");
 
     // Must stop at MAX_TIER1_PAGES (5) and deduplicate repeated "S2A_P1".
@@ -604,7 +640,7 @@ fn stac_discovery_semaphore_caps_concurrent_in_flight_requests() {
             handles.push(tokio::spawn(async move {
                 let cancel = CancelToken::new();
                 let cell = CatalogCell::geo_1deg(46, lon).expect("cell");
-                prov.discover_month_ticks(cell, july, &cancel).await
+                prov.discover_month_ticks(cell, july, true, &cancel).await
             }));
         }
         for h in handles {

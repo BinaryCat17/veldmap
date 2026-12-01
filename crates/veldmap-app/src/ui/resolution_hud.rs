@@ -291,9 +291,9 @@ pub(crate) fn show_resolution_metered_hud(
                             .on_hover_text(if inputs.offline_locked {
                                 "Networking disabled by --offline / VELDMAP_OFFLINE"
                             } else if paused {
-                                "Live streaming paused for metered connections (serving warm local caches; click to resume)"
+                                "Background auto-streaming paused (Metered); serving warm local caches while explicit STAC search, geocode, and Click-to-Inspect remain available. Click to resume."
                             } else {
-                                "Pause background live streaming for metered connections while keeping warm caches active"
+                                "Pause background live streaming for metered connections while keeping warm caches and explicit user actions active"
                             });
                         if btn.clicked() {
                             action = Some(TimelineRibbonAction::SetAutoStreamPaused(!paused));

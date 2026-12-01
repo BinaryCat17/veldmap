@@ -246,6 +246,7 @@ fn sample_xyz_overlay() -> XyzOverlaySummary {
         status: LiveStreamStatus::default(),
         config_error: None,
         offline_mode: false,
+        streaming_paused: false,
     }
 }
 

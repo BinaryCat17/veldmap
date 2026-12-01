@@ -101,7 +101,7 @@ impl VeldmapApp {
                 omnibar: OmnibarInputs {
                     suggestions: &omnibar_suggestions,
                     online_enabled: settings.geocoder.enabled,
-                    offline_mode: self.scene.is_network_halted(),
+                    offline_mode: self.scene.is_offline(),
                     online_status: &online_status,
                     geocoder_attribution,
                 },

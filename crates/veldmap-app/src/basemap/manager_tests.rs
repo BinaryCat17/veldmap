@@ -205,6 +205,7 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
         live_pipeline_factory: None,
         live_pipeline_error: Some("simulated TLS init failure".to_owned()),
         offline_mode: false,
+        streaming_paused: false,
         active_live_spec: None,
         pending_live_spec: None,
         config_error: None,
@@ -793,4 +794,126 @@ fn pass2_premultiplied_decode_skips_polar_rim_and_preserves_decode_rev_partition
 
     shutdown.cancel();
     pool.shutdown();
+}
+
+#[test]
+fn attach_net_while_streaming_paused_applies_pause_before_sync_and_reports_paused_status() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use veldmap_net::test_support::{MockHttpResponse, MockHttpServer};
+
+    let png_bytes =
+        Arc::new(veldmap_raster::encode_png_rgba8(2, 2, &[255; 16]).expect("encode 2x2 png"));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let png_srv = Arc::clone(&png_bytes);
+    let hits_srv = Arc::clone(&hits);
+    let server = MockHttpServer::start_sync(move |_req, _stop| {
+        hits_srv.fetch_add(1, Ordering::AcqRel);
+        Some(MockHttpResponse {
+            status: 200,
+            reason: "OK".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "image/png".to_owned())],
+            body: (*png_srv).clone(),
+        })
+    });
+
+    let mut settings = settings_with_basemap(BasemapSelection::CustomXyz);
+    let base_url = format!("{}/base/{{z}}/{{x}}/{{y}}.png", server.base_url());
+    let ov_url = format!("{}/overlay/{{z}}/{{x}}/{{y}}.png", server.base_url());
+    settings.xyz = XyzSettings::from_single_profile(XyzProfile {
+        name: "Local Mock".to_owned(),
+        url_template: base_url,
+        max_level: 4,
+        api_key: String::new(),
+        attribution: "Mock".to_owned(),
+        tms_flip_y: false,
+    });
+
+    let mut pending = PendingUploads::new();
+    let tx = pending.sender().expect("sender");
+    let decode_shutdown = CancelToken::new();
+    let decode_pool = TwoLaneDecodePool::spawn(
+        TwoLaneDecodePoolConfig::from_budget(&MemoryBudget::default()),
+        decode_shutdown.clone(),
+    );
+    let mut manager = TileStreamManager::new(TileStreamManagerDeps {
+        config: settings.basemap_config(),
+        disk_cache: None,
+        net: None,
+        net_init_error: None,
+        offline_mode: true,
+        done_tx: tx,
+        wakeup: Arc::new(|| {}),
+        decode_handle: decode_pool.fast_handle(),
+        decode_shutdown: decode_shutdown.clone(),
+    });
+    let _ov_id = manager.add_xyz_overlay(
+        XyzOverlayOpenSpec {
+            profile_name: None,
+            name: "Pass2 Mock".to_owned(),
+            url_template: ov_url,
+            tms_flip_y: false,
+            max_level: 4,
+            attribution: "Mock".to_owned(),
+            visible: true,
+            opacity: 0.7,
+        },
+        &settings.xyz,
+    );
+
+    // Engage Pause / Metered BEFORE lazily attaching NetContext (simulating
+    // RuntimeOffline -> Online while Pause / Metered is active).
+    manager.set_streaming_paused(true);
+    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net context"));
+    let outcome = manager.attach_net(Arc::clone(&net));
+    assert!(outcome.changed);
+    manager.set_offline_mode(false);
+
+    let snap = manager.status_snapshot();
+    assert!(!snap.offline_mode);
+    assert!(snap.streaming_paused);
+    let ovs = manager.xyz_overlay_summaries();
+    assert_eq!(ovs.len(), 1);
+    assert!(!ovs[0].offline_mode);
+    assert!(ovs[0].streaming_paused);
+
+    // Schedule visible tiles while paused: zero HTTP hits must leak!
+    let gpu_cache = GpuTileCache::new(64 * 1024 * 1024);
+    let qcfg = manager.quadtree_config();
+    let visible = traverse(&Camera::at(0.0, 0.0, 4_000_000.0), 800, 600, &qcfg);
+    let weight = manager.appetite_weight_bytes();
+    let appetite = gpu_cache.proportional_pyramid_byte_cap(weight, weight);
+    manager.schedule_for_tiles(
+        visible.iter().map(|v| v.tex_id),
+        &gpu_cache,
+        &pending,
+        appetite,
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        hits.load(Ordering::Acquire),
+        0,
+        "attach_net while streaming_paused must leak 0 background HTTP tile fetches"
+    );
+
+    // Unpausing must immediately resume streaming and clear `streaming_paused`.
+    manager.set_streaming_paused(false);
+    manager.reconcile_providers(&gpu_cache, &pending);
+    assert!(!manager.status_snapshot().streaming_paused);
+    assert!(!manager.xyz_overlay_summaries()[0].streaming_paused);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while hits.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        hits.load(Ordering::Acquire) > 0,
+        "unpausing must resume HTTP tile streaming"
+    );
+
+    manager.begin_shutdown();
+    net.signal_shutdown();
+    decode_shutdown.cancel();
+    pending.close();
+    decode_pool.shutdown();
+    manager.finish_shutdown();
+    net.shutdown();
 }

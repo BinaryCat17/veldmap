@@ -151,10 +151,13 @@ fn drain_pass_cache_hits(spec: &PassJobSpec) -> CacheDrainOutcome {
 /// Execute the source's sequential `produce_pass`, batch-writing newly
 /// produced tiles (`Qoi` or `Lz4Raw`) to disk cache and uploading wanted/apex
 /// tiles live.
-fn run_source_pass(spec: &PassJobSpec, already_hit: &HashSet<TileKey>) -> Result<(), RasterError> {
+fn run_source_pass(
+    spec: &PassJobSpec,
+    already_hit: &HashSet<TileKey>,
+    pass_cancel: &CancelToken,
+) -> Result<(), RasterError> {
     let stream_key = spec.admitted.key;
     let pass_id = spec.admitted.pass_id;
-    let pass_cancel = &spec.admitted.cancel;
     let initial_missing: HashSet<TileKey> = spec
         .admitted
         .tiles
@@ -232,9 +235,35 @@ fn run_pass_job(spec: PassJobSpec, guard: PassFlightGuard) {
         CacheDrainOutcome::NeedsPass(hits) => hits,
     };
 
-    match run_source_pass(&spec, &already_hit) {
+    let mut _pause_guard = None;
+    let mut pause_tok = None;
+    let linked_cancel;
+    let active_cancel = if spec.source.is_remote() {
+        let tok = spec.runtime.auto_stream_cancel_token();
+        if spec.runtime.is_auto_streaming_halted() || tok.is_cancelled() {
+            guard.finish_offline();
+            return;
+        }
+        linked_cancel = spec.admitted.cancel.child_token();
+        let cancel_on_pause = linked_cancel.clone();
+        _pause_guard = Some(tok.on_cancel_guarded(move || cancel_on_pause.cancel()));
+        pause_tok = Some(tok);
+        &linked_cancel
+    } else {
+        &spec.admitted.cancel
+    };
+
+    match run_source_pass(&spec, &already_hit, active_cancel) {
         Ok(()) => guard.finish(true),
-        Err(err) if err.is_cancelled() => guard.abort(),
+        Err(err) if err.is_cancelled() => {
+            if !spec.admitted.cancel.is_cancelled()
+                && pause_tok.as_ref().is_some_and(CancelToken::is_cancelled)
+            {
+                guard.finish_offline();
+            } else {
+                guard.abort();
+            }
+        }
         Err(RasterError::Io(ref io_err)) if io_err.is_offline() => guard.finish_offline(),
         Err(err) => {
             tracing::warn!(

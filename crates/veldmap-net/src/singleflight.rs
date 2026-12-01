@@ -336,6 +336,59 @@ impl<K, V, E> SingleflightTtlCache<K, V, E> {
         self.prune_completed(|_| false);
     }
 
+    /// Return a non-expired completed entry for `key`, bumping its LRU
+    /// recency, without starting or joining an in-flight network request.
+    pub fn get_cached(&self, key: &K) -> Option<Arc<V>>
+    where
+        K: Eq + Hash + Clone,
+    {
+        let now = Instant::now();
+        let mut inner = lock_unpoisoned(&self.inner);
+        let is_live = matches!(
+            inner.entries.get(key),
+            Some(EntryState::Done { expires_at, .. }) if *expires_at > now
+        );
+        if !is_live {
+            return None;
+        }
+        let next_seq = inner.next_seq();
+        if let Some(EntryState::Done { value, lru_seq, .. }) = inner.entries.get_mut(key) {
+            *lru_seq = next_seq;
+            return Some(Arc::clone(value));
+        }
+        None
+    }
+
+    /// Insert a completed entry into the cache with `ttl` unless an in-flight
+    /// leader is already active for `key`.
+    pub fn insert_cached(&self, key: K, value: Arc<V>, ttl: Duration)
+    where
+        K: Eq + Hash + Clone,
+    {
+        if ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return;
+        };
+        let mut inner = lock_unpoisoned(&self.inner);
+        if matches!(inner.entries.get(&key), Some(EntryState::InFlight(_))) {
+            return;
+        }
+        inner.entries.remove(&key);
+        inner.evict_completed_if_full(self.max_entries, now);
+        let lru_seq = inner.next_seq();
+        inner.entries.insert(
+            key,
+            EntryState::Done {
+                value,
+                expires_at,
+                lru_seq,
+            },
+        );
+    }
+
     /// Return the current number of entries (completed + in-flight).
     pub fn len(&self) -> usize {
         lock_unpoisoned(&self.inner).entries.len()
