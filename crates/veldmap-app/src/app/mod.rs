@@ -324,17 +324,20 @@ pub(super) fn effective_basemap_selection(
 }
 
 /// Apply an [`AppSettingsDraft`] to persisted `storage`, clearing the ephemeral
-/// `workspace_basemap_override` strictly when the draft changed persisted
+/// `workspace_basemap_override` when `force_clear_override` is set (explicit
+/// `"Use Custom XYZ"` button) or when the draft changed persisted
 /// `active_basemap` (keeping the workspace override intact when saving
 /// unrelated Settings tabs).
 pub(super) fn apply_settings_draft_with_override(
     storage: &mut AppStorage,
     workspace_basemap_override: &mut Option<BasemapSelection>,
     draft: &AppSettingsDraft,
+    force_clear_override: bool,
 ) -> bool {
     let prev_settings_basemap = storage.settings().active_basemap;
     let mut changed = storage.mutate_settings(|s| draft.apply_into(s));
-    if draft.active_basemap != prev_settings_basemap && workspace_basemap_override.take().is_some()
+    if (force_clear_override || draft.active_basemap != prev_settings_basemap)
+        && workspace_basemap_override.take().is_some()
     {
         changed = true;
     }
@@ -1021,6 +1024,7 @@ mod cli_tests {
             &mut storage,
             &mut workspace_override,
             &unrelated_draft,
+            false,
         ));
         assert_eq!(
             workspace_override,
@@ -1072,12 +1076,53 @@ mod cli_tests {
             &mut storage,
             &mut workspace_override,
             &basemap_draft,
+            false,
         ));
         assert_eq!(workspace_override, None);
         assert_eq!(
             storage.settings().active_basemap,
             BasemapSelection::EllipsoidOnly
         );
+
+        // 6b. Explicit `"Use Custom XYZ"` (`force_clear_override = true`) clears
+        //     an active workspace override even when persisted `settings.active_basemap`
+        //     was ALREADY `CustomXyz` (`draft.active_basemap == prev_settings_basemap`).
+        let mut custom_draft = AppSettingsDraft::from_settings(storage.settings());
+        custom_draft.xyz.add_profile();
+        custom_draft.xyz.ensure_active_profile_mut().url_template =
+            "https://tiles.example.org/{z}/{x}/{y}.png".to_owned();
+        custom_draft.active_basemap = BasemapSelection::CustomXyz;
+        assert!(apply_settings_draft_with_override(
+            &mut storage,
+            &mut workspace_override,
+            &custom_draft,
+            true,
+        ));
+        assert_eq!(
+            storage.settings().active_basemap,
+            BasemapSelection::CustomXyz
+        );
+        workspace_override = Some(BasemapSelection::NasaGibsBlueMarble);
+        let same_custom_draft = AppSettingsDraft::from_settings(storage.settings());
+        assert!(apply_settings_draft_with_override(
+            &mut storage,
+            &mut workspace_override,
+            &same_custom_draft,
+            true,
+        ));
+        assert_eq!(
+            workspace_override, None,
+            "explicit Use Custom XYZ must clear workspace basemap override even when persisted basemap is already CustomXyz"
+        );
+        // Restore EllipsoidOnly as persisted preference before shutdown persistence check.
+        let mut restore_ellipsoid = AppSettingsDraft::from_settings(storage.settings());
+        restore_ellipsoid.active_basemap = BasemapSelection::EllipsoidOnly;
+        assert!(apply_settings_draft_with_override(
+            &mut storage,
+            &mut workspace_override,
+            &restore_ellipsoid,
+            false,
+        ));
 
         // 7. Apply another override (`NasaGibsViirs`) and shut down: persisted
         //    `settings.json` on disk must still hold `EllipsoidOnly`, never the

@@ -84,6 +84,9 @@ pub(crate) enum SettingsTab {
 pub(crate) enum SettingsAction {
     /// Commit edited basemap, cache/GPU, and STAC settings from the Settings window.
     ApplyDraft(Box<AppSettingsDraft>),
+    /// Save the current draft and explicitly switch the active Pass-1 basemap
+    /// to Custom XYZ (clearing any ephemeral workspace basemap override).
+    UseCustomXyz(Box<AppSettingsDraft>),
     /// Save the current draft and add the active BYOK XYZ profile as a Pass-2
     /// transparent XYZ tile overlay.
     AddActiveXyzAsOverlay(Box<AppSettingsDraft>),
@@ -278,7 +281,7 @@ pub(crate) fn show_settings_window(
                 {
                     let mut next = state.draft.clone();
                     next.active_basemap = BasemapSelection::CustomXyz;
-                    actions.push(SettingsAction::ApplyDraft(Box::new(next)));
+                    actions.push(SettingsAction::UseCustomXyz(Box::new(next)));
                 }
                 if state.active_tab == SettingsTab::Basemap
                     && state.draft.xyz.active_profile().is_some()
@@ -330,5 +333,34 @@ mod tests {
         state.draft.xyz.ensure_active_profile_mut().url_template =
             "https://tiles.example.org/{z}/{x}/{y}.png".to_owned();
         assert!(state.custom_validation().is_ok());
+    }
+
+    #[test]
+    fn use_custom_xyz_button_emits_explicit_use_custom_xyz_action() {
+        use crate::ui::test_harness::HeadlessUiHarness;
+
+        let mut settings = AppSettings::default();
+        settings.active_basemap = BasemapSelection::CustomXyz;
+        settings.xyz.add_profile();
+        settings.xyz.ensure_active_profile_mut().url_template =
+            "https://tiles.example.org/{z}/{x}/{y}.png".to_owned();
+        let disk_status = DiskCacheStatus::default();
+        let mut state = SettingsWindowState::new(&settings);
+        state.open_tab(&settings, SettingsTab::Basemap);
+
+        let mut harness = HeadlessUiHarness::desktop();
+        let emitted = harness.click_text("Use Custom XYZ", |ui| {
+            show_settings_window(ui.ctx(), &settings, &disk_status, false, &mut state)
+                .into_iter()
+                .find(|a| matches!(a, SettingsAction::UseCustomXyz(_)))
+        });
+        assert!(
+            matches!(
+                emitted,
+                Some(SettingsAction::UseCustomXyz(draft))
+                    if draft.active_basemap == BasemapSelection::CustomXyz
+            ),
+            "clicking 'Use Custom XYZ' must emit SettingsAction::UseCustomXyz"
+        );
     }
 }
