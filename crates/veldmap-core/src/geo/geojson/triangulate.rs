@@ -220,7 +220,7 @@ fn refine_longest_edges(
 ) -> RefinedTriangles {
     let mut midpoint_cache: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work: Vec<(u32, u32, u32, u8)> = Vec::with_capacity(tri_idx.len() / 3);
-    for tri in tri_idx.chunks_exact(3) {
+    for tri in tri_idx.as_chunks::<3>().0 {
         work.push((tri[0] as u32, tri[1] as u32, tri[2] as u32, 0));
     }
 

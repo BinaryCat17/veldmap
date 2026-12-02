@@ -309,7 +309,9 @@ fn decodes_4band_rgbn_with_unspecified_extra_samples_and_gdal_scale_offset() {
         .expect("decode NIR R32Float");
     let nir_vals: Vec<f32> = nir_tile
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     assert_eq!(nir_vals, vec![0.0, 5000.0, 8000.0, 10000.0]);

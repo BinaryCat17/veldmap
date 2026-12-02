@@ -107,7 +107,7 @@ pub(crate) fn average_srgb_rgba8_block(
 pub(crate) fn premultiply_srgb_rgba8_in_place(data: &mut [u8]) {
     let to_lin = srgb_to_linear_lut();
     let to_srgb = linear_to_srgb_lut();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let a_u8 = px[3];
         if a_u8 == 0 {
             px[0] = 0;

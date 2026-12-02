@@ -139,7 +139,7 @@ pub(super) fn bleed_alpha(rgba: &mut [u8], width: u32, height: u32) {
 
     let mut has_opaque = false;
     let mut has_transparent = false;
-    for px in rgba[..byte_len].chunks_exact(4) {
+    for px in rgba[..byte_len].as_chunks::<4>().0 {
         if px[3] != 0 {
             has_opaque = true;
         } else {
@@ -154,7 +154,9 @@ pub(super) fn bleed_alpha(rgba: &mut [u8], width: u32, height: u32) {
     }
 
     let mut known: Vec<bool> = rgba[..byte_len]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|px| px[3] != 0)
         .collect();
     let mut next = known.clone();

@@ -1532,7 +1532,7 @@ pub(crate) fn composite_cartographic_export(
             }
 
             let mut out_rgba = vec![0u8; out_bytes];
-            for px in out_rgba.chunks_exact_mut(4) {
+            for px in out_rgba.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&SHEET_BG);
             }
 

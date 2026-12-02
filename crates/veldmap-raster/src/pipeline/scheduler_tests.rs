@@ -346,8 +346,8 @@ fn terminal_failures_versioned_job_ids_and_non_penalizing_cancellations() {
 fn ladder_unfitting_levels_and_pass_only_recovery_respect_budget_fits() {
     let mut meta = sample_meta(SourceId::new(33), 2, 5);
     let root_cancel = CancelToken::new();
-    for lvl in 2..5 {
-        meta.levels[lvl].serve = ServeMode::Pass { from: 0 };
+    for level in &mut meta.levels[2..5] {
+        level.serve = ServeMode::Pass { from: 0 };
     }
     assert_eq!(meta.ladder(0), vec![4, 1, 0]);
     assert_eq!(meta.ladder(3), vec![3]);

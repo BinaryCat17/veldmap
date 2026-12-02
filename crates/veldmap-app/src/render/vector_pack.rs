@@ -283,7 +283,7 @@ pub(super) fn pack_layer_buffers(
         let fill_end = all_fill_indices.len() as u32;
 
         let line_start = all_line_segments.len() as u32;
-        for pair in cluster.line_vertices.chunks_exact(2) {
+        for pair in cluster.line_vertices.as_chunks::<2>().0 {
             all_line_segments.push(GpuRibbonSegment {
                 p0: pair[0].rel_pos,
                 n0: pair[0].normal,

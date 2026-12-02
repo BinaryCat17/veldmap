@@ -333,9 +333,7 @@ impl SceneEpochComparison {
 
     /// Swap Epoch A and Epoch B in place.
     pub const fn swap(&mut self) {
-        let tmp = self.epoch_a_unix_secs;
-        self.epoch_a_unix_secs = self.epoch_b_unix_secs;
-        self.epoch_b_unix_secs = tmp;
+        std::mem::swap(&mut self.epoch_a_unix_secs, &mut self.epoch_b_unix_secs);
     }
 }
 

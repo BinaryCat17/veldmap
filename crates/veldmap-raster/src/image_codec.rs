@@ -180,7 +180,7 @@ fn push_rgb_or_rgba<const WITH_ALPHA: bool>(out: &mut Vec<u8>, rgb: [u8; 3]) {
 fn cmyk_to_packed<const WITH_ALPHA: bool>(cmyk: &[u8], pixel_count: usize) -> Vec<u8> {
     let bpp = if WITH_ALPHA { 4 } else { 3 };
     let mut out = Vec::with_capacity(pixel_count.saturating_mul(bpp));
-    for px in cmyk.chunks_exact(4).take(pixel_count) {
+    for px in cmyk.as_chunks::<4>().0.iter().take(pixel_count) {
         push_rgb_or_rgba::<WITH_ALPHA>(&mut out, cmyk_pixel_to_rgb(px));
     }
     out
@@ -201,7 +201,7 @@ fn l16_to_packed<const WITH_ALPHA: bool>(pixels: &[u8], pixel_count: usize) -> V
     let scale = l16_normalization_scale(pixels, pixel_count);
     let count = pixel_count.min(pixels.len() / 2);
     let mut out = Vec::with_capacity(count.saturating_mul(bpp));
-    for p in pixels.chunks_exact(2).take(count) {
+    for p in pixels.as_chunks::<2>().0.iter().take(count) {
         let v = f64::from(u16::from_ne_bytes([p[0], p[1]]));
         let byte = (v * scale).round().clamp(0.0, 255.0) as u8;
         push_rgb_or_rgba::<WITH_ALPHA>(&mut out, [byte, byte, byte]);
@@ -213,7 +213,7 @@ fn l16_to_packed<const WITH_ALPHA: bool>(pixels: &[u8], pixel_count: usize) -> V
 pub(crate) fn rgb_to_rgba8(pixels: &[u8], pixel_count: usize) -> Vec<u8> {
     let count = pixel_count.min(pixels.len() / 3);
     let mut out = Vec::with_capacity(count.saturating_mul(4));
-    for px in pixels.chunks_exact(3).take(count) {
+    for px in pixels.as_chunks::<3>().0.iter().take(count) {
         out.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
     out
@@ -223,7 +223,7 @@ pub(crate) fn rgb_to_rgba8(pixels: &[u8], pixel_count: usize) -> Vec<u8> {
 pub(crate) fn rgba_to_rgb8(pixels: &[u8], pixel_count: usize) -> Vec<u8> {
     let count = pixel_count.min(pixels.len() / 4);
     let mut out = Vec::with_capacity(count.saturating_mul(3));
-    for px in pixels.chunks_exact(4).take(count) {
+    for px in pixels.as_chunks::<4>().0.iter().take(count) {
         out.extend_from_slice(&px[..3]);
     }
     out
@@ -243,7 +243,7 @@ fn png_u8_to_packed<const WITH_ALPHA: bool>(
         png::ColorType::GrayscaleAlpha => {
             let bpp = if WITH_ALPHA { 4 } else { 3 };
             let mut out = Vec::with_capacity(pixel_count.saturating_mul(bpp));
-            for px in buf.chunks_exact(2).take(pixel_count) {
+            for px in buf.as_chunks::<2>().0.iter().take(pixel_count) {
                 if WITH_ALPHA {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 } else {
@@ -284,7 +284,9 @@ fn l16_normalization_scale(pixels: &[u8], pixel_count: usize) -> f64 {
     // Lossless JPEG L16 stores unshifted 9..=16-bit samples; scan native-endian
     // pairs without allocating an intermediate `Vec<u16>` buffer.
     let max_val = pixels
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take(pixel_count)
         .map(|p| u16::from_ne_bytes([p[0], p[1]]))
         .max()

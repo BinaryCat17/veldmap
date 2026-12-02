@@ -1,0 +1,4 @@
+# Use the LLVM lld linker bundled with the Rust toolchain on Windows MSVC
+# instead of MSVC link.exe to accelerate debug linking and PDB emission.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=lld-link"]

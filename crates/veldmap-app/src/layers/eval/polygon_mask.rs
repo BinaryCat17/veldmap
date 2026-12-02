@@ -231,12 +231,16 @@ impl ProjectedPolygonMask {
                 ext_xs.sort_unstable_by(f64::total_cmp);
 
                 if part.holes.is_empty() {
-                    for pair in ext_xs.chunks_exact(2) {
+                    for pair in ext_xs.as_chunks::<2>().0 {
                         push_pixel_span(pair[0], pair[1], x0, x1, &mut spans);
                     }
                 } else {
-                    let mut intervals: Vec<(f64, f64)> =
-                        ext_xs.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                    let mut intervals: Vec<(f64, f64)> = ext_xs
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| (p[0], p[1]))
+                        .collect();
                     for hole in &part.holes {
                         if intervals.is_empty() {
                             break;
@@ -247,7 +251,7 @@ impl ProjectedPolygonMask {
                             continue;
                         }
                         hole_xs.sort_unstable_by(f64::total_cmp);
-                        for hpair in hole_xs.chunks_exact(2) {
+                        for hpair in hole_xs.as_chunks::<2>().0 {
                             subtract_interval(&mut intervals, hpair[0], hpair[1]);
                         }
                     }

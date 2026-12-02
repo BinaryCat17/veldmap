@@ -71,7 +71,7 @@ pub(super) fn expand_palette_to_rgba(
 ) -> Vec<u8> {
     let mut rgba = vec![0u8; pixels * 4];
     let chunky_spp = ifd.samples_in_chunk();
-    for (px, dst) in rgba.chunks_exact_mut(4).enumerate() {
+    for (px, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let Some(raw_val) = read_native_sample_f64(data, ifd.sample_type, px * chunky_spp) else {
             continue;
         };
@@ -207,13 +207,15 @@ pub(super) fn convert_categorical_chunk(
     if let Some(params) = ifd.ycbcr_band_params(band) {
         return Ok(match format {
             CategoricalFormat::U8 => data
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .take(pixels)
                 .map(|px| params.convert_u8_pixel_to_rgb(px[0], px[1], px[2])[band])
                 .collect(),
             CategoricalFormat::U16 => {
                 let mut out = Vec::with_capacity(pixels * 2);
-                for px in data.chunks_exact(3).take(pixels) {
+                for px in data.as_chunks::<3>().0.iter().take(pixels) {
                     let v = u16::from(params.convert_u8_pixel_to_rgb(px[0], px[1], px[2])[band]);
                     out.extend_from_slice(&v.to_ne_bytes());
                 }
@@ -272,7 +274,9 @@ pub(super) fn convert_categorical_chunk_to_u16(
 ) -> Result<Vec<u16>, RasterError> {
     if let Some(params) = ifd.ycbcr_band_params(band) {
         let mut out: Vec<u16> = data
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .take(pixels)
             .map(|px| u16::from(params.convert_u8_pixel_to_rgb(px[0], px[1], px[2])[band]))
             .collect();

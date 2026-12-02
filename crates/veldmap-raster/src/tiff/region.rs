@@ -115,7 +115,7 @@ fn unpack_cached_r32f_to_physical_f64(
     offset: f64,
 ) -> Vec<f64> {
     let mut out = Vec::with_capacity(pixels);
-    for chunk in bytes.chunks_exact(4).take(pixels) {
+    for chunk in bytes.as_chunks::<4>().0.iter().take(pixels) {
         let raw = f64::from(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         if raw.is_finite() {
             let phys = raw.mul_add(scale, offset);
@@ -137,7 +137,9 @@ fn unpack_cached_categorical_to_u16(bytes: &[u8], format: PixelFormat, pixels: u
         }
         PixelFormat::R16Uint => {
             let mut out: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .take(pixels)
                 .map(|c| u16::from_ne_bytes([c[0], c[1]]))
                 .collect();

@@ -46,17 +46,17 @@ fn for_each_unsigned_value(
             }
         }
         TIFF_TYPE_SHORT => {
-            for chunk in bytes.chunks_exact(2).take(count) {
+            for chunk in bytes.as_chunks::<2>().0.iter().take(count) {
                 visit(u64::from(order.read_u16(chunk)))?;
             }
         }
         TIFF_TYPE_LONG | TIFF_TYPE_IFD => {
-            for chunk in bytes.chunks_exact(4).take(count) {
+            for chunk in bytes.as_chunks::<4>().0.iter().take(count) {
                 visit(u64::from(order.read_u32(chunk)))?;
             }
         }
         TIFF_TYPE_LONG8 | TIFF_TYPE_IFD8 => {
-            for chunk in bytes.chunks_exact(8).take(count) {
+            for chunk in bytes.as_chunks::<8>().0.iter().take(count) {
                 visit(order.read_u64(chunk))?;
             }
         }
@@ -236,24 +236,30 @@ impl IfdDirectory {
             TIFF_TYPE_SBYTE => out.extend(bytes.iter().take(count).map(|&b| f64::from(b as i8))),
             TIFF_TYPE_SSHORT => out.extend(
                 bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .take(count)
                     .map(|c| f64::from(order.read_i16(c))),
             ),
             TIFF_TYPE_SLONG => out.extend(
                 bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .take(count)
                     .map(|c| f64::from(order.read_i32(c))),
             ),
             TIFF_TYPE_SLONG8 => out.extend(
                 bytes
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .take(count)
                     .map(|c| order.read_i64(c) as f64),
             ),
             TIFF_TYPE_RATIONAL => {
-                for c in bytes.chunks_exact(8).take(count) {
+                for c in bytes.as_chunks::<8>().0.iter().take(count) {
                     let n = order.read_u32(&c[0..4]);
                     let d = order.read_u32(&c[4..8]);
                     if d == 0 {
@@ -263,7 +269,7 @@ impl IfdDirectory {
                 }
             }
             TIFF_TYPE_SRATIONAL => {
-                for c in bytes.chunks_exact(8).take(count) {
+                for c in bytes.as_chunks::<8>().0.iter().take(count) {
                     let n = order.read_i32(&c[0..4]);
                     let d = order.read_i32(&c[4..8]);
                     if d == 0 {
@@ -274,13 +280,20 @@ impl IfdDirectory {
             }
             TIFF_TYPE_FLOAT => out.extend(
                 bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .take(count)
                     .map(|c| f64::from(order.read_f32(c))),
             ),
-            TIFF_TYPE_DOUBLE => {
-                out.extend(bytes.chunks_exact(8).take(count).map(|c| order.read_f64(c)))
-            }
+            TIFF_TYPE_DOUBLE => out.extend(
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .take(count)
+                    .map(|c| order.read_f64(c)),
+            ),
             _ => return None,
         }
         Some(out)

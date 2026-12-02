@@ -4,7 +4,7 @@ Thank you for contributing to VeldMap. See [docs/decisions.md](docs/decisions.md
 
 ## Toolchain & Verification
 
-The workspace uses Rust 2024 with MSRV `1.95` pinned in `rust-toolchain.toml`. Before opening a pull request, run the full build, lint, and test commands listed in [docs/building.md](docs/building.md) (plus `cargo deny check` and offline `lychee` checks when installed locally).
+The workspace uses Rust 2024 with MSRV `1.100` pinned in `rust-toolchain.toml`. Before opening a pull request, run the full build, lint, and test commands listed in [docs/building.md](docs/building.md) (plus `cargo deny check` and offline `lychee` checks when installed locally).
 
 ## Code Hygiene Rules
 

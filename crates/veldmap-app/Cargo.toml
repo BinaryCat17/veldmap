@@ -34,6 +34,9 @@ veldmap-raster = { path = "../veldmap-raster" }
 veldmap-storage = { path = "../veldmap-storage" }
 wgpu.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+egui-wgpu = { workspace = true, features = ["macos-window-resize-jitter-fix"] }
+
 [dev-dependencies]
 naga.workspace = true
 veldmap-app = { path = ".", features = ["test-support"] }

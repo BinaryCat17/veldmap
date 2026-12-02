@@ -175,7 +175,7 @@ pub(super) fn parse_geokeys(
 
     let num_keys = usize::from(num_keys_raw);
 
-    for entry in entries.chunks_exact(4).take(num_keys) {
+    for entry in entries.as_chunks::<4>().0.iter().take(num_keys) {
         let id = entry[0];
         let location = entry[1];
         let count = usize::from(entry[2]);

@@ -421,7 +421,9 @@ fn per_band_embedded_scale_offset_precedence_and_nodata_propagation() {
         .expect("decode b1 tile");
     let floats1: Vec<f32> = tile1
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     assert_eq!(floats1[0], 0.0, "band 1 x=0 valid 0.0 must not be NaN");

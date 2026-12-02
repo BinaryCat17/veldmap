@@ -82,7 +82,7 @@ fn decodes_deflate_with_horizontal_predictor2_u16() {
 
     let src_u16: [u16; 8] = [100, 150, 225, 400, 1000, 900, 850, 1200];
     let mut diff_u16 = Vec::with_capacity(16);
-    for row in src_u16.chunks_exact(4) {
+    for row in src_u16.as_chunks::<4>().0 {
         let mut prev = 0u16;
         for &v in row {
             let d = v.wrapping_sub(prev);
@@ -123,7 +123,9 @@ fn decodes_deflate_with_horizontal_predictor2_u16() {
         .expect("decode Deflate+Predictor2");
     let decoded_f32: Vec<f32> = def_tile
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let expected_f32: Vec<f32> = src_u16.iter().map(|&v| f32::from(v)).collect();
@@ -265,7 +267,9 @@ fn decodes_big_endian_f32_pass_preserving_nan() {
     assert_eq!((emitted[0].width, emitted[0].height), (2, 2));
     let pass_vals: Vec<f32> = emitted[0]
         .bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     assert!(pass_vals[0].is_nan(), "nodata -9999 must become NaN");

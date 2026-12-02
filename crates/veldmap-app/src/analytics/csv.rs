@@ -49,7 +49,7 @@ pub(crate) fn normalize_iso8601_utc(sort_key: &str, date_label: &str) -> String 
             }
             if tail.is_empty() {
                 s.push('Z');
-            } else if tail == [b'z'] {
+            } else if tail == *b"z" {
                 s.pop();
                 s.push('Z');
             }

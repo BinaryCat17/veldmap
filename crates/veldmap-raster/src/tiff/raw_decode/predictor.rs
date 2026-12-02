@@ -75,13 +75,13 @@ fn undo_floating_point_predictor_row(
     let count = scratch.len() / sample_bytes;
     match sample_bytes {
         2 => {
-            for (i, dst) in row.chunks_exact_mut(2).enumerate() {
+            for (i, dst) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let val = u16::from_be_bytes([scratch[i], scratch[count + i]]);
                 dst.copy_from_slice(&val.to_ne_bytes());
             }
         }
         4 => {
-            for (i, dst) in row.chunks_exact_mut(4).enumerate() {
+            for (i, dst) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let val = u32::from_be_bytes([
                     scratch[i],
                     scratch[count + i],
@@ -92,7 +92,7 @@ fn undo_floating_point_predictor_row(
             }
         }
         8 => {
-            for (i, dst) in row.chunks_exact_mut(8).enumerate() {
+            for (i, dst) in row.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let val = u64::from_be_bytes([
                     scratch[i],
                     scratch[count + i],
@@ -188,8 +188,8 @@ mod tests {
         let mut scratch = Vec::with_capacity(buf.len());
         undo_floating_point_predictor_row(&mut buf, &mut scratch, 1, 4);
 
-        for (idx, (&orig, chunk)) in src.iter().zip(buf.chunks_exact(4)).enumerate() {
-            let decoded = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (idx, (&orig, chunk)) in src.iter().zip(buf.as_chunks::<4>().0.iter()).enumerate() {
+            let decoded = f32::from_ne_bytes(*chunk);
             assert_eq!(
                 decoded.to_bits(),
                 orig.to_bits(),

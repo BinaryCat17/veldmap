@@ -149,7 +149,7 @@ fn rgba8_npot_5x3_folds_trailing_column_and_row_into_2x1_mip() {
     // - (0, 2) on the trailing row `y = 2` is pure green
     // - (4, 0) on the trailing column `x = 4` is pure red
     let mut data = vec![0u8; 5 * 3 * 4];
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let green_off = (2 * 5) * 4;

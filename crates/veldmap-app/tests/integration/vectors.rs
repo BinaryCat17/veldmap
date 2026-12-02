@@ -390,7 +390,9 @@ fn draped_stac_highlight_renders_hidpi_ribbon_outline_and_diagonal_hatch_fill() 
     // Count dominant-blue ribbon outline pixels at ppp=2.0 vs ppp=1.0 to verify
     // both outline rendering and HiDPI width scaling.
     let count_blue = |buf: &[u8]| -> usize {
-        buf.chunks_exact(4)
+        buf.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[2] > 180 && px[0] < 80)
             .count()
     };

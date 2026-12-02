@@ -91,10 +91,7 @@ pub(super) fn compute_patch_sets_scissor_rect<'a>(
             }
         }
         // Wide angular cells (>4 deg) can curve outside a 3x3 sample AABB.
-        if (lat_hi - lat_lo) > 4.0 || (lon_hi - lon_lo) > 4.0 {
-            return false;
-        }
-        true
+        !((lat_hi - lat_lo) > 4.0 || (lon_hi - lon_lo) > 4.0)
     };
 
     for set in patch_sets {

@@ -30,7 +30,7 @@ VeldMap is built in vertical slices tracked in [plan.md](plan.md):
 
 ## Quick Start
 
-Requires Rust `1.95` or newer (pinned via `rust-toolchain.toml`) and a Vulkan, DX12, or Metal GPU driver. See [docs/building.md](docs/building.md) for platform prerequisites, verification commands, and environment overrides (`VELDMAP_OFFLINE`, `WGPU_BACKEND`, `WGPU_POWER_PREF`, `RUST_LOG`).
+Requires Rust `1.100` or newer (pinned via `rust-toolchain.toml`) and a Vulkan, DX12, or Metal GPU driver. See [docs/building.md](docs/building.md) for platform prerequisites, verification commands, and environment overrides (`VELDMAP_OFFLINE`, `WGPU_BACKEND`, `WGPU_POWER_PREF`, `RUST_LOG`).
 
 ```bash
 cargo run -p veldmap-app

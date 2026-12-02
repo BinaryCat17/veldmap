@@ -372,7 +372,9 @@ fn geo_ties(
 
     if points.len() > 6 {
         let ties: Vec<GeoTie> = points
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|tie| GeoTie {
                 px: tie[0] + half,
                 py: tie[1] + half,

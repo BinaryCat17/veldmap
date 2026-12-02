@@ -165,7 +165,7 @@ pub(crate) fn apply_rgba8_collar_nodata(
     let Some(v) = nodata_override.resolve_u8_collar() else {
         return;
     };
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         if px[0] == v && px[1] == v && px[2] == v {
             px[3] = 0;
         }
@@ -294,7 +294,7 @@ pub(crate) fn raw_bytes_to_rgba(
     let sz = sample_type.byte_size();
     let count = pixels.min(raw.len() / (pixel.channels * sz).max(1));
     let mut rgba = vec![0u8; count * 4];
-    for (px, dst) in rgba.chunks_exact_mut(4).enumerate() {
+    for (px, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let base = px * pixel.channels;
         let mut void = true;
         let mut broken = false;

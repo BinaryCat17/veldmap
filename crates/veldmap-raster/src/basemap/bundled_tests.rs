@@ -16,7 +16,7 @@ fn basemap_from_rgba(
         return Err(RasterError::InvalidDimensions { width, height });
     }
     let mut rgb = Vec::with_capacity(px_count * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[0..3]);
     }
     Ok(BundledBasemap::from_rgb_box(

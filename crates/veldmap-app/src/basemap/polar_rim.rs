@@ -100,7 +100,8 @@ impl PolarRimSide {
         let span_f = (end_f - start_f).max(1e-9);
 
         let mut updated = false;
-        for bin in start_bin..end_bin {
+        for (offset, slot) in self.bins[start_bin..end_bin].iter_mut().enumerate() {
+            let bin = start_bin + offset;
             let bin_center = (bin as f64) + 0.5;
             // Strictly require the bin center to fall within this tile's
             // longitudinal span so high-zoom sub-bin tiles (`z >= 12`) never
@@ -108,7 +109,7 @@ impl PolarRimSide {
             if bin_center < start_f || bin_center >= end_f {
                 continue;
             }
-            let (prev_rgb, prev_tag) = self.bins[bin];
+            let (prev_rgb, prev_tag) = *slot;
             if is_sub_bin {
                 // Sub-bin fragments (`z >= 12`) only fill empty or coarser
                 // (`z <= 10`) bins; never overwrite full `z = 11` bins or
@@ -146,7 +147,7 @@ impl PolarRimSide {
                 .max((new_rgb[1] - prev_rgb[1]).abs())
                 .max((new_rgb[2] - prev_rgb[2]).abs());
             if level_tag > prev_tag || diff > EQUAL_LEVEL_DIFF_EPS {
-                self.bins[bin] = (new_rgb, level_tag);
+                *slot = (new_rgb, level_tag);
                 updated = true;
             }
         }

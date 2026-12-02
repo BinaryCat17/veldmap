@@ -527,12 +527,16 @@ fn gutter1_float32_dem_preserves_continuity_chunk_sharing_floor_overview_and_pas
         // Matching interior & halo values (NaNs at matching positions).
         let a: Vec<f32> = direct_tile
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let b: Vec<f32> = pass_tile
             .bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(a.len(), b.len());

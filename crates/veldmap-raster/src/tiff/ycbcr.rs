@@ -116,7 +116,7 @@ impl YCbCrParams {
     ) -> Vec<u8> {
         let count = pixels.min(ycbcr.len() / 3);
         let mut rgba = Vec::with_capacity(count * 4);
-        for px in ycbcr.chunks_exact(3).take(count) {
+        for px in ycbcr.as_chunks::<3>().0.iter().take(count) {
             let [r, g, b] = self.convert_u8_pixel_to_rgb(px[0], px[1], px[2]);
             let void = nodata.is_some()
                 && !is_data_f64(f64::from(r), nodata)

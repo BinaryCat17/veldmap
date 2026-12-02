@@ -94,8 +94,8 @@ fn sample_legend() -> ExportLegend {
 
 fn solid_rgba(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    for px in rgba.chunks_exact_mut(4) {
-        px.copy_from_slice(&color);
+    for px in rgba.as_chunks_mut::<4>().0 {
+        *px = color;
     }
     rgba
 }
@@ -125,8 +125,10 @@ fn cartographic_compositor_renders_dejavu_unicode_overlays_and_encodes_valid_png
     composite_cartographic_overlays(width, height, &mut rgba, &spec);
 
     let modified_pixels = rgba
-        .chunks_exact(4)
-        .filter(|px| *px != [20, 40, 60, 255])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| **px != [20, 40, 60, 255])
         .count();
     assert!(
         modified_pixels > 4_000,

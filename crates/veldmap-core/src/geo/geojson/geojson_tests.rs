@@ -110,7 +110,7 @@ fn tessellates_holed_concave_and_continental_polygons_with_subdivision_and_rtc_c
     assert!(mesh.line_segment_count() > 10);
 
     for cluster in &mesh.clusters {
-        for tri in cluster.fill_indices.chunks_exact(3) {
+        for tri in cluster.fill_indices.as_chunks::<3>().0 {
             let v0 = cluster.fill_vertices[tri[0] as usize];
             let v1 = cluster.fill_vertices[tri[1] as usize];
             let v2 = cluster.fill_vertices[tri[2] as usize];
@@ -583,7 +583,7 @@ fn adjacent_polygons_isolate_fill_vertices_by_feature_idx_and_deduplicate_shared
     );
 
     // Every triangle's 3 vertices must belong to the exact same feature.
-    for tri in cluster.fill_indices.chunks_exact(3) {
+    for tri in cluster.fill_indices.as_chunks::<3>().0 {
         let f0 = cluster.vertex_feature_ids[tri[0] as usize];
         let f1 = cluster.vertex_feature_ids[tri[1] as usize];
         let f2 = cluster.vertex_feature_ids[tri[2] as usize];

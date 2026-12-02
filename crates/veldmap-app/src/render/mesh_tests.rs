@@ -57,7 +57,8 @@ fn all_planetary_and_polar_surface_triangles_have_outward_ccw_winding() {
 
         // Every surface triangle must face outward (dot with vertex normal > 0).
         for tri in shared.indices[shared.surface.start as usize..shared.surface.end as usize]
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
         {
             let v0 = verts[tri[0] as usize];
             let v1 = verts[tri[1] as usize];
@@ -78,8 +79,9 @@ fn all_planetary_and_polar_surface_triangles_have_outward_ccw_winding() {
 
         // Every skirt triangle must face laterally outward away from the
         // tile's local RTC origin (dot with tangential edge offset > 0).
-        for tri in
-            shared.indices[shared.surface.end as usize..shared.full.end as usize].chunks_exact(3)
+        for tri in shared.indices[shared.surface.end as usize..shared.full.end as usize]
+            .as_chunks::<3>()
+            .0
         {
             let p0 = Vec3::from(verts[tri[0] as usize].rel_pos);
             let p1 = Vec3::from(verts[tri[1] as usize].rel_pos);

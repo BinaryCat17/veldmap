@@ -296,8 +296,8 @@ impl Compiler {
             return Err(BandExprError::NonFiniteConstant);
         }
         let bits = value.to_bits();
-        for i in 0..self.const_len {
-            if self.consts_f64[i].to_bits() == bits {
+        for (i, c) in self.consts_f64[..self.const_len].iter().enumerate() {
+            if c.to_bits() == bits {
                 return Ok(i as u32);
             }
         }

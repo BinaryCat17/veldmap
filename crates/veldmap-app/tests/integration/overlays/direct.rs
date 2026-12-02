@@ -112,8 +112,10 @@ fn overlay_warp_mesh_drapes_with_south_up_winding_graticule_on_top_and_zero_idle
         let snap_grid = Arc::new(snap_grid);
         let pixels_grid = render_srgb(&mut renderer, device, queue, width, height, &snap_grid);
         let changed_by_graticule = pixels
-            .chunks_exact(4)
-            .zip(pixels_grid.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels_grid.as_chunks::<4>().0.iter())
             .filter(|(a, b)| a[1].abs_diff(b[1]) > 15)
             .count();
         assert!(
@@ -177,7 +179,9 @@ fn overlay_horizon_facing_has_zero_holes_at_2m_coarse_sag_and_zero_silhouette_le
         &Arc::new(snap_2m),
     );
     let non_magenta_2m = pixels_2m
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| !(px[0] > 235 && px[1] < 20 && px[2] > 235))
         .count();
     assert_eq!(
@@ -222,7 +226,12 @@ fn overlay_horizon_facing_has_zero_holes_at_2m_coarse_sag_and_zero_silhouette_le
 
     let mut front_magenta = 0usize;
     let mut space_leaks = 0usize;
-    for (base_px, limb_px) in baseline.chunks_exact(4).zip(limb_pixels.chunks_exact(4)) {
+    for (base_px, limb_px) in baseline
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(limb_pixels.as_chunks::<4>().0.iter())
+    {
         let is_magenta = limb_px[0] > 200 && limb_px[1] < 40 && limb_px[2] > 200;
         if is_clear_background([base_px[0], base_px[1], base_px[2], base_px[3]]) {
             if is_magenta {
