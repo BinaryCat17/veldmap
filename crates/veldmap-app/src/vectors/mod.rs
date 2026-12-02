@@ -561,6 +561,7 @@ impl VectorLayerStack {
         had
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.layers.len()
     }
@@ -1007,6 +1008,7 @@ impl VectorManager {
         self.stack.clear() || cleared_sel
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.stack.len()
     }

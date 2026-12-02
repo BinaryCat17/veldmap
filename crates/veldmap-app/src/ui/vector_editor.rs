@@ -1,6 +1,7 @@
-//! Presentation-only floating Boundary Editor window and Unsaved Changes
-//! confirmation modal driven strictly by plain DTOs ([`VectorEditorSummary`]
-//! and [`UnsavedChangesPrompt`]).
+//! Presentation-only anchored right-side **Feature Properties** card (`280 pt`,
+//! `Order::Middle`, paired with the Draw / Edit Mode Pill in `ui/shell.rs`) and
+//! blocking **`egui::Modal` Unsaved Changes confirmation** (`Order::Foreground`
+//! with dimmed backdrop).
 //!
 //! Strictly action-only: zero references to `VectorEditSession`,
 //! `VectorManager`, `veldmap_storage`, or OS I/O.
@@ -9,11 +10,13 @@ use eframe::egui;
 use veldmap_core::geo::{AttributeType, AttributeValue, PlanarAreaWarning};
 
 use crate::format;
-use crate::vectors::{
-    EditSavePolicy, VectorEditTool, VectorEditorSummary, VectorLayerId, VectorLayerSummary,
-};
+use crate::vectors::{EditSavePolicy, VectorEditTool, VectorEditorSummary, VectorLayerId};
 
+use super::theme;
+use super::widgets::primary_button;
 use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
+
+const FEATURE_PROPERTIES_WIDTH_PT: f32 = 280.0;
 
 /// Plain presentation DTO for the unsaved-changes confirmation modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +26,7 @@ pub(crate) struct UnsavedChangesPrompt {
     pub(crate) dirty_layer_names: Vec<String>,
 }
 
-/// User action emitted by the floating Boundary Editor window.
+/// User action emitted by the Draw / Edit Mode Pill and Feature Properties card.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum VectorEditorAction {
     Workspace(WorkspaceCommand),
@@ -59,10 +62,12 @@ pub(crate) enum UnsavedPromptAction {
     Cancel,
 }
 
-/// Transient text-edit buffer state for the Boundary Editor UI (kept strictly
-/// presentation-side so typing never pushes per-keystroke Undo snapshots).
+/// Transient text-edit buffer state for the Feature Properties card (kept
+/// strictly presentation-side so typing never pushes per-keystroke Undo
+/// snapshots).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VectorEditorUiState {
+    pub(crate) attributes_open: bool,
     synced_key: Option<(VectorLayerId, Option<usize>)>,
     name_draft: String,
     attr_drafts: Vec<(String, String)>,
@@ -144,153 +149,75 @@ const fn attr_type_label(ty: AttributeType) -> &'static str {
     }
 }
 
-/// Render the floating Boundary Editor window when `summary.active` is `true`,
-/// returning emitted actions and the window rect (if painted).
-pub(crate) fn show_vector_editor_window(
+/// Render the compact anchored right-side **Feature Properties** card (`280 pt`,
+/// `Order::Middle`, clamped inside `safe_rect`) when `summary.active` and
+/// `state.attributes_open` are both `true`.
+pub(crate) fn show_feature_properties_card(
     ctx: &egui::Context,
+    safe_rect: egui::Rect,
     summary: &VectorEditorSummary,
-    vector_layers: &[VectorLayerSummary],
     state: &mut VectorEditorUiState,
 ) -> (Vec<VectorEditorAction>, Option<egui::Rect>) {
-    if !summary.active {
+    if !summary.active || !state.attributes_open {
         return (Vec::new(), None);
     }
     state.sync_if_needed(summary);
 
+    let safe = if safe_rect.is_positive() {
+        safe_rect
+    } else {
+        ctx.content_rect()
+    };
+    let card_w = FEATURE_PROPERTIES_WIDTH_PT.min((safe.width() - 16.0).max(220.0));
+    let card_pos = egui::pos2(
+        (safe.right() - card_w - 8.0).max(safe.left() + 8.0),
+        safe.top() + 48.0,
+    );
+
     let mut actions = Vec::new();
     let mut open = true;
     let title = if summary.is_dirty {
-        "Boundary Editor (Unsaved ●)"
+        "Feature Properties (Unsaved ●)"
     } else {
-        "Boundary Editor"
+        "Feature Properties"
     };
 
     let resp = egui::Window::new(title)
-        .id(egui::Id::unique("vector_boundary_editor_window"))
+        .id(egui::Id::unique("vector_feature_properties_card"))
+        .order(egui::Order::Middle)
         .open(&mut open)
-        .resizable(true)
-        .default_width(340.0)
-        .max_width(420.0)
+        .collapsible(false)
+        .resizable(false)
+        .default_pos(card_pos)
+        .constrain_to(safe)
+        .fixed_size(egui::vec2(card_w, (safe.height() - 68.0).clamp(200.0, 440.0)))
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::POPUP_MENU_BG)
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::same(10)),
+        )
         .show(ctx, |ui| {
-            // 1. Target layer picker + New Layer button.
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Layer:").small());
-                let selected_text = if summary.target_layer_name.is_empty() {
-                    "(none)".to_owned()
-                } else if summary.is_dirty {
-                    format!("{} ●", summary.target_layer_name)
-                } else {
-                    summary.target_layer_name.clone()
-                };
-                egui::ComboBox::from_id_salt("vec_editor_target_layer")
-                    .selected_text(selected_text)
-                    .width(175.0)
-                    .show_ui(ui, |ui| {
-                        for layer in vector_layers.iter().rev() {
-                            let is_cur = summary.target_layer_id == Some(layer.id);
-                            let lbl = if layer.is_dirty {
-                                format!("{} ● ({})", layer.name, layer.feature_count)
-                            } else {
-                                format!("{} ({})", layer.name, layer.feature_count)
-                            };
-                            if ui.selectable_label(is_cur, lbl).clicked() && !is_cur {
-                                actions.push(VectorEditorAction::StartEditingLayer(layer.id));
-                            }
-                        }
-                    });
-                if ui
-                    .small_button("+ New")
-                    .on_hover_text("Create a new empty editable boundary layer (WGS 84)")
-                    .clicked()
-                {
-                    actions.push(VectorEditorAction::StartNewLayer);
-                }
-            });
-
-            ui.weak(
+            ui.label(
                 egui::RichText::new(format!(
-                    "CRS: {} · {} features",
-                    summary.source_crs_label, summary.feature_count
+                    "{} · {} · {} features",
+                    summary.target_layer_name, summary.source_crs_label, summary.feature_count
                 ))
-                .small(),
+                .small()
+                .color(theme::TEXT_MUTED),
             );
-            ui.separator();
 
-            // 2. Geometry authoring sub-tools.
-            ui.horizontal_wrapped(|ui| {
-                for tool in [
-                    VectorEditTool::SelectAndEdit,
-                    VectorEditTool::DrawPolygon,
-                    VectorEditTool::DrawLine,
-                    VectorEditTool::DrawPoint,
-                ] {
-                    if ui
-                        .selectable_label(summary.tool == tool, tool.label())
-                        .clicked()
-                        && summary.tool != tool
-                    {
-                        actions.push(VectorEditorAction::SetTool(tool));
-                    }
-                }
-            });
-
-            let hint = match summary.tool {
-                VectorEditTool::SelectAndEdit => {
-                    "Click a feature to select; drag vertices, click + midpoints to insert, off-handle drags orbit globe."
-                }
-                VectorEditTool::DrawPolygon => {
-                    "Click globe to place polygon vertices, then click Finish (or press Enter)."
-                }
-                VectorEditTool::DrawLine => {
-                    "Click globe to place polyline vertices, then click Finish (or press Enter)."
-                }
-                VectorEditTool::DrawPoint => "Click globe to place a point feature.",
-            };
-            ui.weak(egui::RichText::new(hint).small());
-
-            // Draft actions (DrawPolygon / DrawLine).
-            if matches!(
-                summary.tool,
-                VectorEditTool::DrawPolygon | VectorEditTool::DrawLine
-            ) {
-                ui.horizontal(|ui| {
-                    ui.monospace(format!("Draft vertices: {}", summary.draft_vertex_count));
-                    if ui
-                        .add_enabled(summary.can_finish_draft, egui::Button::new("Finish"))
-                        .clicked()
-                    {
-                        actions.push(VectorEditorAction::FinishDraft);
-                    }
-                    if ui
-                        .add_enabled(summary.draft_vertex_count > 0, egui::Button::new("Cancel"))
-                        .clicked()
-                    {
-                        actions.push(VectorEditorAction::CancelDraft);
-                    }
-                });
-            }
-
-            // 3. Undo / Redo / Vertex & Feature Delete bar.
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(summary.can_undo, egui::Button::new("Undo").small())
-                    .clicked()
-                {
-                    actions.push(VectorEditorAction::Undo);
-                }
-                if ui
-                    .add_enabled(summary.can_redo, egui::Button::new("Redo").small())
-                    .clicked()
-                {
-                    actions.push(VectorEditorAction::Redo);
-                }
-                if summary.tool == VectorEditTool::SelectAndEdit {
+            // Geometry editing actions for selected feature/vertex.
+            if summary.tool == VectorEditTool::SelectAndEdit {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             summary.can_delete_selected_vertex,
                             egui::Button::new("Delete Vertex").small(),
                         )
-                        .on_hover_text("Delete the selected vertex (or press Delete/Backspace)")
+                        .on_hover_text("Delete the selected vertex (Delete / Backspace)")
                         .clicked()
                     {
                         actions.push(VectorEditorAction::DeleteSelectedVertex);
@@ -304,10 +231,10 @@ pub(crate) fn show_vector_editor_window(
                     {
                         actions.push(VectorEditorAction::DeleteSelectedFeature);
                     }
-                }
-            });
+                });
+            }
 
-            // 4. Live Karney + Planar metrics.
+            // Live Karney + Planar metrics.
             if let Some(m) = summary.live_metrics {
                 ui.separator();
                 ui.label(
@@ -320,68 +247,82 @@ pub(crate) fn show_vector_editor_window(
                 );
                 if let (Some(area_m2), Some(perim_m)) = (m.geodesic_area_m2, m.geodesic_perimeter_m)
                 {
-                    ui.monospace(format!(
-                        "Geodesic: {} · Perim {}",
-                        format::format_area_m2(area_m2),
-                        format::format_distance_m(perim_m)
-                    ));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Geodesic: {} · Perim {}",
+                            format::format_area_m2(area_m2),
+                            format::format_distance_m(perim_m)
+                        ))
+                        .small()
+                        .monospace(),
+                    );
                 }
                 if let (Some(p_area), Some(p_perim)) = (m.planar_area_m2, m.planar_perimeter_m) {
                     let line = format!(
-                        "Planar:   {} · Perim {}",
+                        "Planar: {} · Perim {}",
                         format::format_area_m2(p_area),
                         format::format_distance_m(p_perim)
                     );
                     if m.planar_warning == Some(PlanarAreaWarning::WebMercatorDistortion) {
-                        ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(line).monospace());
+                        ui.colored_label(
+                            WARN_TEXT_COLOR,
+                            egui::RichText::new(line).small().monospace(),
+                        );
                         super::widgets::show_web_mercator_area_warning(ui);
                     } else {
-                        ui.monospace(line);
+                        ui.label(egui::RichText::new(line).small().monospace());
                     }
                 }
                 if let Some(len_m) = m.geodesic_length_m {
-                    ui.monospace(format!("Geodesic Length: {}", format::format_distance_m(len_m)));
-                }
-                if let Some(p_len_m) = m.planar_length_m {
-                    ui.monospace(format!("Planar Length:   {}", format::format_distance_m(p_len_m)));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Length: {}",
+                            format::format_distance_m(len_m)
+                        ))
+                        .small()
+                        .monospace(),
+                    );
                 }
                 if let Some(pt) = m.point_coords {
-                    ui.monospace(format!(
-                        "WGS84: {}",
-                        format::format_lat_lon(pt.lat, pt.lon)
-                    ));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "WGS84: {}",
+                            format::format_lat_lon(pt.lat, pt.lon)
+                        ))
+                        .small()
+                        .monospace(),
+                    );
                 }
             }
 
-            // 5. Simple Attribute Editor for the selected feature.
+            // Attribute Editor for the selected feature.
+            ui.separator();
             if let Some(row) = summary.selected_row {
-                ui.separator();
                 ui.horizontal(|ui| {
-                    let id_lbl = summary
-                        .selected_feature_id
-                        .as_deref()
-                        .unwrap_or("feature");
+                    let id_lbl = summary.selected_feature_id.as_deref().unwrap_or("feature");
                     ui.label(
                         egui::RichText::new(format!("Attributes · #{row} ({id_lbl})"))
                             .small()
                             .strong(),
                     );
-                    if ui.small_button("+ Field").clicked() {
-                        state.show_add_col = !state.show_add_col;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("+ Field").clicked() {
+                            state.show_add_col = !state.show_add_col;
+                        }
+                    });
                 });
 
                 if state.show_add_col {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut state.new_col_name)
-                                .desired_width(110.0)
+                                .desired_width(96.0)
                                 .hint_text("field_name"),
                         );
                         let chosen = state.new_col_type.get_or_insert(AttributeType::Text);
-                        egui::ComboBox::from_id_salt("vec_editor_new_col_ty")
+                        egui::ComboBox::from_id_salt("vec_props_new_col_ty")
                             .selected_text(attr_type_label(*chosen))
-                            .width(76.0)
+                            .width(68.0)
                             .show_ui(ui, |ui| {
                                 for ty in [
                                     AttributeType::Text,
@@ -423,8 +364,8 @@ pub(crate) fn show_vector_editor_window(
                 });
 
                 egui::ScrollArea::vertical()
-                    .id_salt("vec_editor_attrs_scroll")
-                    .max_height(130.0)
+                    .id_salt("vec_props_attrs_scroll")
+                    .max_height(140.0)
                     .show(ui, |ui| {
                         for (idx, field) in summary.selected_attributes.iter().enumerate() {
                             if let Some((_, draft)) = state.attr_drafts.get_mut(idx) {
@@ -445,7 +386,7 @@ pub(crate) fn show_vector_editor_window(
                                         }
                                     } else {
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(draft).desired_width(150.0),
+                                            egui::TextEdit::singleline(draft).desired_width(136.0),
                                         );
                                         let commit = resp.lost_focus()
                                             || (resp.has_focus()
@@ -464,69 +405,19 @@ pub(crate) fn show_vector_editor_window(
                             }
                         }
                     });
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Click a feature on the globe in Select mode to inspect or edit its attributes.",
+                    )
+                    .small()
+                    .color(theme::TEXT_MUTED),
+                );
             }
 
-            // 6. Save (.gpkg / .geojson) + Promotion to Zonal Analytics / STAC AOI.
-            ui.separator();
-            match &summary.save_policy {
-                EditSavePolicy::InPlaceAllowed { format, .. } => {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                summary.is_dirty,
-                                egui::Button::new(format!("Save ({})", format.label())),
-                            )
-                            .clicked()
-                        {
-                            actions.push(VectorEditorAction::SaveInPlace);
-                        }
-                        if ui.button("Save As .gpkg…").clicked() {
-                            actions.push(VectorEditorAction::SaveAsGeoPackage);
-                        }
-                        if ui.button("Save As .geojson…").clicked() {
-                            actions.push(VectorEditorAction::SaveAsGeoJson);
-                        }
-                    });
-                }
-                EditSavePolicy::RequireSaveAs { reason } => {
-                    ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(reason).small());
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Save As .gpkg…").clicked() {
-                            actions.push(VectorEditorAction::SaveAsGeoPackage);
-                        }
-                        if ui.button("Save As .geojson…").clicked() {
-                            actions.push(VectorEditorAction::SaveAsGeoJson);
-                        }
-                    });
-                }
-            }
-
-            if summary.has_polygons
-                && let Some(target_id) = summary.target_layer_id
-            {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .small_button("Use in Zonal Analytics")
-                        .on_hover_text(
-                            "Promote this editable polygon layer directly into Right Context Drawer Zonal Analytics",
-                        )
-                        .clicked()
-                    {
-                        actions.push(VectorEditorAction::Workspace(
-                            WorkspaceCommand::AnalyzeVectorAoi(target_id),
-                        ));
-                    }
-                    if ui
-                        .small_button("Use as STAC AOI")
-                        .on_hover_text("Use this polygon layer as the Cloud / STAC search AOI")
-                        .clicked()
-                    {
-                        actions.push(VectorEditorAction::Workspace(
-                            WorkspaceCommand::UseVectorAsStacAoi(target_id),
-                        ));
-                    }
-                });
+            if let EditSavePolicy::RequireSaveAs { reason } = &summary.save_policy {
+                ui.separator();
+                ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(reason).small());
             }
 
             if let Some(note) = &summary.notice {
@@ -544,44 +435,62 @@ pub(crate) fn show_vector_editor_window(
         });
 
     if !open {
-        actions.push(VectorEditorAction::StopEditing);
+        state.attributes_open = false;
     }
     (actions, resp.map(|r| r.response.rect))
 }
 
-/// Render the Unsaved Changes confirmation modal when `CloseGuard` intercepts
-/// window close, Site switching, project loading, or dirty vector removal.
+/// Render the blocking Unsaved Changes confirmation modal (`egui::Modal` on
+/// `Order::Foreground` with dimmed backdrop) when `CloseGuard` intercepts
+/// window close, project loading, or dirty vector removal.
 pub(crate) fn show_unsaved_changes_modal(
     ctx: &egui::Context,
     prompt: &UnsavedChangesPrompt,
 ) -> (Option<UnsavedPromptAction>, Option<egui::Rect>) {
     let mut action = None;
-    let resp = egui::Window::new(&prompt.title)
-        .id(egui::Id::unique("unsaved_boundary_changes_modal"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(360.0)
-        .show(ctx, |ui| {
-            ui.label("The following vector boundary layers have unsaved edits:");
-            ui.add_space(4.0);
-            for name in &prompt.dirty_layer_names {
-                ui.strong(format!("• {name}"));
+    let modal = egui::Modal::new(egui::Id::unique("unsaved_boundary_changes_modal"))
+        .backdrop_color(egui::Color32::from_black_alpha(155))
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::POPUP_MENU_BG)
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::same(14)),
+        );
+    let resp = modal.show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.label(
+            egui::RichText::new(&prompt.title)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("The following vector boundary layers have unsaved edits:")
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+        for name in &prompt.dirty_layer_names {
+            ui.strong(format!("• {name}"));
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if primary_button(ui, "Save…").clicked() {
+                action = Some(UnsavedPromptAction::Save);
             }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save…").clicked() {
-                    action = Some(UnsavedPromptAction::Save);
-                }
-                if ui.button(&prompt.action_label).clicked() {
-                    action = Some(UnsavedPromptAction::Discard);
-                }
-                if ui.button("Cancel").clicked() {
-                    action = Some(UnsavedPromptAction::Cancel);
-                }
-            });
+            if ui.button(&prompt.action_label).clicked() {
+                action = Some(UnsavedPromptAction::Discard);
+            }
+            if ui.button("Cancel").clicked() {
+                action = Some(UnsavedPromptAction::Cancel);
+            }
         });
-    (action, resp.map(|r| r.response.rect))
+    });
+    if resp.should_close() && action.is_none() {
+        action = Some(UnsavedPromptAction::Cancel);
+    }
+    (action, Some(resp.response.rect))
 }
 
 #[cfg(test)]

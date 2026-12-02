@@ -1,5 +1,5 @@
-//! Presentation-only 5-Tier Local-First Omnibar widget rendered inside the top
-//! toolbar.
+//! Presentation-only 5-Tier Local-First Omnibar widget rendered inside the
+//! floating Top Bar.
 //!
 //! Strictly action-only and `ui_forbidden`-compliant: receives pre-ranked
 //! [`OmnibarSuggestion`] DTOs computed outside `ui/` and emits typed
@@ -10,11 +10,10 @@ use eframe::egui;
 
 use crate::omnibar::types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus};
 
-use super::settings::SettingsTab;
+use super::icons::{IconKind, paint_icon};
+use super::theme;
 use super::widgets::submitted_with_enter;
-use super::{
-    BADGE_CLOUD_COLOR, ERROR_TEXT_COLOR, SELECTION_ACCENT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
-};
+use super::{BADGE_CLOUD_COLOR, ERROR_TEXT_COLOR, SELECTION_ACCENT_COLOR, WARN_TEXT_COLOR};
 
 /// User intent emitted by the Omnibar widget and handled by `VeldmapApp`.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,10 +25,11 @@ pub(crate) enum OmnibarAction {
     SelectSuggestion(OmnibarTarget),
     /// Explicit Enter-only or button-triggered Tier 5 Nominatim lookup.
     SubmitOnlineSearch(String),
+    /// 1-click opt-in: persist `geocoder.enabled = true` AND immediately submit
+    /// the pending query to the online geocoder.
+    EnableOnlineSearchAndSubmit(String),
     /// User cleared the Omnibar query (cancels any in-flight online search).
     Clear,
-    /// Shared cross-panel workspace command (e.g. open Settings -> STAC / Cloud).
-    Workspace(WorkspaceCommand),
 }
 
 /// Read-only inputs rendered by the Omnibar widget.
@@ -55,13 +55,14 @@ fn format_place_count(n: usize) -> String {
     out
 }
 
-/// Transient UI state for the toolbar Omnibar input and dropdown popup.
+/// Transient UI state for the Top Bar Omnibar input and dropdown popup.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OmnibarUiState {
     pub(crate) query: String,
     pub(crate) popup_open: bool,
     pub(crate) selected_index: usize,
     pub(crate) local_notice: Option<String>,
+    pub(crate) request_focus: bool,
     pending_submit: bool,
 }
 
@@ -96,29 +97,84 @@ fn tier_badge_color(tier: OmnibarTier) -> egui::Color32 {
     }
 }
 
-/// Render the inline Omnibar search input and floating suggestion dropdown,
-/// pushing emitted [`OmnibarAction`]s into `actions`.
+/// Render the inline Omnibar search well (magnifying glass icon + singleline
+/// input + clear `×`, NO `"Go"` button — Enter submits) and floating
+/// suggestion dropdown (`Order::Foreground`), pushing emitted
+/// [`OmnibarAction`]s into `actions`.
 pub(crate) fn show_omnibar(
     ui: &mut egui::Ui,
     inputs: OmnibarInputs<'_>,
+    desired_width: f32,
     state: &mut OmnibarUiState,
     actions: &mut Vec<OmnibarAction>,
 ) -> egui::Rect {
-    let viewport_width = ui.ctx().content_rect().width();
-    let input_width = if viewport_width < 1020.0 {
-        165.0
-    } else {
-        220.0
-    };
-
+    let total_width = desired_width.clamp(140.0, 360.0);
     let mut action_emitted_from_popup = false;
 
-    let edit_resp = ui.add(
-        egui::TextEdit::singleline(&mut state.query)
-            .id_salt("omnibar_search_input")
-            .desired_width(input_width)
-            .hint_text("Search coords, MGRS, bookmark, parcel, or place…"),
-    );
+    let mut edit_resp_opt: Option<egui::Response> = None;
+    let mut clear_clicked = false;
+    let well_resp = egui::Frame::NONE
+        .fill(theme::INPUT_WELL_BG)
+        .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+        .corner_radius(theme::RADIUS_CONTROL)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_width((total_width - 12.0).max(120.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                paint_icon(ui.painter(), icon_rect, IconKind::Search, theme::TEXT_MUTED);
+
+                let clear_reserve = if state.query.is_empty() { 0.0 } else { 18.0 };
+                let text_w = (ui.available_width() - clear_reserve).max(80.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .id_salt("omnibar_search_input")
+                        .frame(egui::Frame::NONE)
+                        .desired_width(text_w)
+                        .hint_text("Search coords, MGRS, bookmark, parcel, or place… (/)"),
+                );
+                if std::mem::take(&mut state.request_focus) {
+                    resp.request_focus();
+                }
+                edit_resp_opt = Some(resp);
+
+                if !state.query.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("×").small().color(theme::TEXT_MUTED),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Clear search")
+                        .clicked()
+                {
+                    clear_clicked = true;
+                }
+            });
+        })
+        .response;
+
+    let Some(edit_resp) = edit_resp_opt else {
+        return well_resp.rect;
+    };
+
+    if edit_resp.has_focus() {
+        ui.painter().rect_stroke(
+            well_resp.rect,
+            theme::RADIUS_CONTROL,
+            egui::Stroke::new(1.0, theme::ACTIVE_BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    if clear_clicked {
+        state.clear();
+        actions.push(OmnibarAction::Clear);
+        return well_resp.rect;
+    }
 
     let query_changed = edit_resp.changed();
     if query_changed {
@@ -167,25 +223,15 @@ pub(crate) fn show_omnibar(
 
     let enter_pressed = submitted_with_enter(ui, &edit_resp);
 
-    if !state.query.is_empty() && ui.small_button("×").on_hover_text("Clear search").clicked() {
-        state.clear();
-        actions.push(OmnibarAction::Clear);
-    }
-
-    let go_resp = ui.button("Go").on_hover_text(
-        "Jump to selected local match, or submit Enter-only online geocoder search when enabled",
-    );
-    let go_clicked = go_resp.clicked();
-
-    // If the text changed on the same frame as Enter/Go (e.g. paste + Enter),
+    // If the text changed on the same frame as Enter (e.g. paste + Enter),
     // `inputs.suggestions` still reflects the previous query; defer by one
     // repaint frame so submission executes against the freshly ranked list.
     if query_changed {
-        if (enter_pressed || go_clicked) && !state.query.trim().is_empty() {
+        if enter_pressed && !state.query.trim().is_empty() {
             state.pending_submit = true;
             ui.ctx().request_repaint();
         }
-    } else if enter_pressed || go_clicked || std::mem::take(&mut state.pending_submit) {
+    } else if enter_pressed || std::mem::take(&mut state.pending_submit) {
         let trimmed = state.query.trim().to_owned();
         if !trimmed.is_empty() {
             if let Some(chosen) = inputs
@@ -203,14 +249,14 @@ pub(crate) fn show_omnibar(
                 } else if inputs.offline_mode {
                     state.local_notice = Some(format!(
                         "No local match · Offline gazetteer covers {} world places \
-                         (try coordinates/MGRS or loaded parcels; Online Geocoder blocked in \
+                         (try coordinates/MGRS or loaded parcels; Online Search blocked in \
                          Offline Mode).",
                         format_place_count(inputs.gazetteer_count),
                     ));
                 } else {
                     state.local_notice = Some(format!(
                         "No local match · Offline gazetteer covers {} world places. \
-                         Try coordinates/MGRS or enable Online Geocoder in Settings.",
+                         Try coordinates/MGRS or enable Online Search below.",
                         format_place_count(inputs.gazetteer_count),
                     ));
                 }
@@ -223,197 +269,206 @@ pub(crate) fn show_omnibar(
 
     if state.popup_open && !trimmed_query.is_empty() {
         let content_rect = ui.ctx().content_rect();
-        let popup_width = 360.0_f32.min((content_rect.width() - 16.0).max(200.0));
+        let popup_width = total_width
+            .max(340.0)
+            .min((content_rect.width() - 16.0).max(200.0));
         let max_left = (content_rect.right() - popup_width - 8.0).max(content_rect.left() + 8.0);
-        let popup_left = edit_resp
+        let popup_left = well_resp
             .rect
             .left()
             .clamp(content_rect.left() + 8.0, max_left);
-        let popup_top = edit_resp.rect.bottom() + 2.0;
+        let popup_top = well_resp.rect.bottom() + 4.0;
 
         let area_resp = egui::Area::new(egui::Id::unique("omnibar_dropdown_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(popup_left, popup_top))
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(popup_width);
-                    ui.set_max_width(popup_width);
+                egui::Frame::NONE
+                    .fill(theme::POPUP_MENU_BG)
+                    .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+                    .corner_radius(theme::RADIUS_CARD)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(popup_width - 16.0);
+                        ui.set_max_width(popup_width - 16.0);
 
-                    if !inputs.suggestions.is_empty() {
-                        let max_list_h =
-                            (content_rect.bottom() - popup_top - 110.0).clamp(120.0, 420.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("omnibar_suggestions_scroll")
-                            .max_height(max_list_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for (idx, suggestion) in inputs.suggestions.iter().enumerate() {
-                                    let is_selected = idx == state.selected_index;
-                                    let row_clicked =
-                                        show_suggestion_row(ui, idx, suggestion, is_selected);
-                                    if row_clicked {
-                                        actions.push(OmnibarAction::SelectSuggestion(
-                                            suggestion.target.clone(),
-                                        ));
-                                        state.close_popup();
-                                        action_emitted_from_popup = true;
-                                        break;
+                        if !inputs.suggestions.is_empty() {
+                            let max_list_h =
+                                (content_rect.bottom() - popup_top - 110.0).clamp(120.0, 420.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("omnibar_suggestions_scroll")
+                                .max_height(max_list_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (idx, suggestion) in inputs.suggestions.iter().enumerate() {
+                                        let is_selected = idx == state.selected_index;
+                                        let row_clicked =
+                                            show_suggestion_row(ui, idx, suggestion, is_selected);
+                                        if row_clicked {
+                                            actions.push(OmnibarAction::SelectSuggestion(
+                                                suggestion.target.clone(),
+                                            ));
+                                            state.close_popup();
+                                            action_emitted_from_popup = true;
+                                            break;
+                                        }
                                     }
-                                }
-                            });
-                    }
+                                });
+                        }
 
-                    let has_online_results = inputs
-                        .suggestions
-                        .iter()
-                        .any(|s| s.tier == OmnibarTier::OnlineGeocode);
-                    let online_attribution = if has_online_results {
-                        inputs
-                            .geocoder_attribution
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    };
+                        let has_online_results = inputs
+                            .suggestions
+                            .iter()
+                            .any(|s| s.tier == OmnibarTier::OnlineGeocode);
+                        let online_attribution = if has_online_results {
+                            inputs
+                                .geocoder_attribution
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        };
 
-                    // Status, mandatory Tier-5 attribution & explicit Enter-only online geocoder footer.
-                    let has_status = !matches!(inputs.online_status, OnlineGeocodeStatus::Idle)
-                        || state.local_notice.is_some()
-                        || online_attribution.is_some();
-                    if !inputs.suggestions.is_empty() && (has_status || inputs.online_enabled) {
-                        ui.separator();
-                    }
+                        let has_status = !matches!(inputs.online_status, OnlineGeocodeStatus::Idle)
+                            || state.local_notice.is_some()
+                            || online_attribution.is_some();
+                        if !inputs.suggestions.is_empty() && (has_status || inputs.online_enabled) {
+                            ui.separator();
+                        }
 
-                    if let Some(attr) = online_attribution {
-                        ui.label(egui::RichText::new(attr).small().weak());
-                    }
+                        if let Some(attr) = online_attribution {
+                            ui.label(egui::RichText::new(attr).small().color(theme::TEXT_MUTED));
+                        }
 
-                    match inputs.online_status {
-                        OnlineGeocodeStatus::Idle => {}
-                        OnlineGeocodeStatus::Searching { query } => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    egui::RichText::new(format!("Searching online for '{query}'…"))
+                        match inputs.online_status {
+                            OnlineGeocodeStatus::Idle => {}
+                            OnlineGeocodeStatus::Searching { query } => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Searching online for '{query}'…"
+                                        ))
                                         .small()
-                                        .weak(),
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                });
+                            }
+                            OnlineGeocodeStatus::NoResults { query } => {
+                                ui.label(
+                                    egui::RichText::new(format!("No online results for '{query}'."))
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
                                 );
-                            });
+                            }
+                            OnlineGeocodeStatus::Error(err) => {
+                                ui.label(egui::RichText::new(err).small().color(ERROR_TEXT_COLOR));
+                            }
                         }
-                        OnlineGeocodeStatus::NoResults { query } => {
-                            ui.label(
-                                egui::RichText::new(format!("No online results for '{query}'."))
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                        OnlineGeocodeStatus::Error(err) => {
-                            ui.label(egui::RichText::new(err).small().color(ERROR_TEXT_COLOR));
-                        }
-                    }
 
-                    if let Some(notice) = &state.local_notice {
-                        ui.label(egui::RichText::new(notice).small().color(WARN_TEXT_COLOR));
-                    }
-
-                    if inputs.online_enabled
-                        && !inputs.offline_mode
-                        && !matches!(inputs.online_status, OnlineGeocodeStatus::Searching { .. })
-                    {
-                        if inputs.suggestions.is_empty()
-                            && matches!(inputs.online_status, OnlineGeocodeStatus::Idle)
-                            && state.local_notice.is_none()
-                        {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "No local match · Offline gazetteer covers {} world \
-                                     places. Try coordinates/MGRS or search online:",
-                                    format_place_count(inputs.gazetteer_count),
-                                ))
-                                .small()
-                                .weak(),
-                            );
+                        if let Some(notice) = &state.local_notice {
+                            ui.label(egui::RichText::new(notice).small().color(WARN_TEXT_COLOR));
                         }
-                        let online_btn_label = format!("Search online: \"{trimmed_query}\"");
-                        if ui
-                            .small_button(online_btn_label)
-                            .on_hover_text(
-                                "Explicit one-shot Nominatim lookup (1 req/s, cached locally)",
+
+                        if inputs.online_enabled
+                            && !inputs.offline_mode
+                            && !matches!(
+                                inputs.online_status,
+                                OnlineGeocodeStatus::Searching { .. }
                             )
-                            .clicked()
                         {
-                            state.local_notice = None;
-                            actions.push(OmnibarAction::SubmitOnlineSearch(trimmed_query.clone()));
-                            action_emitted_from_popup = true;
-                        }
-                    } else if inputs.suggestions.is_empty() {
-                        if inputs.offline_mode {
-                            if state.local_notice.is_none() {
+                            if inputs.suggestions.is_empty()
+                                && matches!(inputs.online_status, OnlineGeocodeStatus::Idle)
+                                && state.local_notice.is_none()
+                            {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "No local match · Offline gazetteer covers {} \
-                                         world places (try coordinates/MGRS or loaded parcels; \
-                                         Online Geocoder blocked in Offline Mode).",
+                                        "No local match · Offline gazetteer covers {} world \
+                                         places. Try coordinates/MGRS or search online:",
                                         format_place_count(inputs.gazetteer_count),
                                     ))
                                     .small()
-                                    .weak(),
+                                    .color(theme::TEXT_MUTED),
                                 );
                             }
-                        } else if !inputs.online_enabled {
-                            if state.local_notice.is_none() {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "No local match · Offline gazetteer covers {} \
-                                         world places. Try coordinates/MGRS, loaded parcels, or \
-                                         opt-in Online Geocoder:",
-                                        format_place_count(inputs.gazetteer_count),
-                                    ))
-                                    .small()
-                                    .weak(),
-                                );
-                            }
+                            let online_btn_label = format!("Search online: \"{trimmed_query}\"");
                             if ui
-                                .small_button("Enable Online Geocoder…")
+                                .small_button(online_btn_label)
                                 .on_hover_text(
-                                    "Configure opt-in Enter-only Nominatim lookup in Settings",
+                                    "Explicit one-shot Nominatim lookup (1 req/s, cached locally)",
                                 )
                                 .clicked()
                             {
-                                actions.push(OmnibarAction::Workspace(
-                                    WorkspaceCommand::OpenSettings(SettingsTab::StacCloud),
+                                state.local_notice = None;
+                                actions.push(OmnibarAction::SubmitOnlineSearch(
+                                    trimmed_query.clone(),
                                 ));
-                                state.close_popup();
                                 action_emitted_from_popup = true;
                             }
+                        } else if inputs.suggestions.is_empty() {
+                            if inputs.offline_mode {
+                                if state.local_notice.is_none() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "No local match · Offline gazetteer covers {} \
+                                             world places (try coordinates/MGRS or loaded parcels; \
+                                             Online Search blocked in Offline Mode).",
+                                            format_place_count(inputs.gazetteer_count),
+                                        ))
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            } else if !inputs.online_enabled {
+                                if state.local_notice.is_none() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "No local match · Offline gazetteer covers {} \
+                                             world places. Try coordinates/MGRS, loaded parcels, or:",
+                                            format_place_count(inputs.gazetteer_count),
+                                        ))
+                                        .small()
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                                if ui
+                                    .small_button("Enable Online Search (OSM)")
+                                    .on_hover_text(
+                                        "Enable Enter-only Nominatim geocoding (© OpenStreetMap contributors ODbL) and search immediately",
+                                    )
+                                    .clicked()
+                                {
+                                    state.local_notice = None;
+                                    actions.push(OmnibarAction::EnableOnlineSearchAndSubmit(
+                                        trimmed_query.clone(),
+                                    ));
+                                    action_emitted_from_popup = true;
+                                }
+                            }
                         }
-                    }
-                });
+                    });
             });
         popup_rect = Some(area_resp.response.rect);
     }
 
-    // Close dropdown when clicking outside the input, Go button, and popup.
+    // Close dropdown when clicking outside the input well and popup.
     if state.popup_open
         && !action_emitted_from_popup
-        && !go_clicked
         && !enter_pressed
         && let Some(p_rect) = popup_rect
     {
         let clicked_outside = ui.input(|i| {
             i.pointer.primary_clicked()
-                && i.pointer.interact_pos().is_some_and(|pos| {
-                    !edit_resp.rect.contains(pos)
-                        && !go_resp.rect.contains(pos)
-                        && !p_rect.contains(pos)
-                })
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| !well_resp.rect.contains(pos) && !p_rect.contains(pos))
         });
         if clicked_outside {
             state.close_popup();
         }
     }
 
-    edit_resp.rect
+    well_resp.rect
 }
 
 fn show_suggestion_row(
@@ -424,14 +479,14 @@ fn show_suggestion_row(
 ) -> bool {
     let badge_color = tier_badge_color(suggestion.tier);
     let bg = if selected {
-        ui.visuals().selection.bg_fill
+        theme::ACCENT_FILL_SUBTLE
     } else {
         egui::Color32::TRANSPARENT
     };
 
     let row_resp = egui::Frame::NONE
         .fill(bg)
-        .corner_radius(3.0)
+        .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -451,7 +506,9 @@ fn show_suggestion_row(
                     if !suggestion.subtitle.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&suggestion.subtitle).small().weak(),
+                                egui::RichText::new(&suggestion.subtitle)
+                                    .small()
+                                    .color(theme::TEXT_MUTED),
                             )
                             .truncate()
                             .selectable(false),

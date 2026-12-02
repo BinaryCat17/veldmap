@@ -119,10 +119,16 @@ fn protocol_roundtrips_every_command_and_redacts_token_in_debug() {
         logical_height: 800.0,
         pixels_per_point: 1.5,
         globe_rect: Some(LogicalRectSnapshot {
-            min_x: 280.0,
-            min_y: 32.0,
-            width: 1000.0,
-            height: 744.0,
+            min_x: 0.0,
+            min_y: 0.0,
+            width: 1280.0,
+            height: 776.0,
+        }),
+        safe_globe_rect: Some(LogicalRectSnapshot {
+            min_x: 294.0,
+            min_y: 54.0,
+            width: 928.0,
+            height: 722.0,
         }),
         camera: CameraSnapshot {
             lat: 42.0,

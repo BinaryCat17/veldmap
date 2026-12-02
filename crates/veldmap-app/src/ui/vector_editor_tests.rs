@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use veldmap_core::geo::{AttributeType, AttributeValue, PlanarAreaWarning};
 
+use crate::ui::shell::{ActiveModePill, ModePillAction, show_mode_pill};
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
     base_vector_summary, output_contains_text,
@@ -77,7 +78,7 @@ fn sample_vector_layers() -> Vec<VectorLayerSummary> {
 }
 
 #[test]
-fn vector_editor_window_renders_and_emits_actions_at_desktop_and_narrow_viewports() {
+fn draw_edit_mode_pill_and_feature_properties_card_render_and_emit_actions() {
     let layers = sample_vector_layers();
     let shp_policy = EditSavePolicy::RequireSaveAs {
         reason: "ESRI Shapefiles (.shp) are read-only — use Save As .gpkg or .geojson.".to_owned(),
@@ -87,56 +88,72 @@ fn vector_editor_window_renders_and_emits_actions_at_desktop_and_narrow_viewport
         (HeadlessUiHarness::desktop(), VIEWPORT_DESKTOP),
         (HeadlessUiHarness::narrow(), VIEWPORT_NARROW),
     ] {
-        let mut ui_state = VectorEditorUiState::default();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
+        let safe = egui::Rect::from_min_max(
+            egui::pos2(10.0, 54.0),
+            egui::pos2(viewport.x - 58.0, viewport.y - 24.0),
+        );
+        let mut ui_state = VectorEditorUiState {
+            attributes_open: true,
+            ..VectorEditorUiState::default()
+        };
         let summary = sample_editor_summary(shp_policy.clone(), VectorEditTool::SelectAndEdit);
 
+        // 1. Anchored Feature Properties card renders Geodesic + Planar metrics and read-only note.
         let settled = harness.run_two_frames(|ui| {
-            show_vector_editor_window(ui.ctx(), &summary, &layers, &mut ui_state)
+            show_feature_properties_card(ui.ctx(), safe, &summary, &mut ui_state)
         });
-        let (_, win_rect) = settled.value;
-        let rect = win_rect.expect("Boundary Editor window must render");
+        let (_, card_rect) = settled.value;
+        let rect = card_rect.expect("Feature Properties card must render when attributes_open");
         assert_finite_panel_rect(rect, viewport);
+        assert!(rect.width() <= 290.0);
         assert!(output_contains_text(
             &settled.output.shapes,
-            "Boundary Editor (Unsaved"
+            "Feature Properties (Unsaved"
         ));
         assert!(output_contains_text(&settled.output.shapes, "Geodesic:"));
         assert!(output_contains_text(&settled.output.shapes, "Planar:"));
         assert!(output_contains_text(&settled.output.shapes, "read-only"));
 
-        let draw_act = harness.click_text("Draw Polygon", |ui| {
-            let (acts, _) = show_vector_editor_window(ui.ctx(), &summary, &layers, &mut ui_state);
+        // 2. Unified Draw/Edit Mode Pill switches to Polygon tool and emits FinishDraft.
+        let draw_act = harness.click_text("Polygon", |ui| {
+            let (acts, _) = show_mode_pill(
+                ui.ctx(),
+                vp,
+                safe,
+                ActiveModePill::EditVector {
+                    summary: &summary,
+                    vector_layers: &layers,
+                    attributes_open: true,
+                },
+            );
             acts.into_iter().next()
         });
-        assert_eq!(
+        assert!(matches!(
             draw_act,
-            Some(VectorEditorAction::SetTool(VectorEditTool::DrawPolygon))
-        );
-
-        let save_gpkg_act = harness.click_text("Save As .gpkg…", |ui| {
-            let (acts, _) = show_vector_editor_window(ui.ctx(), &summary, &layers, &mut ui_state);
-            acts.into_iter().next()
-        });
-        assert_eq!(save_gpkg_act, Some(VectorEditorAction::SaveAsGeoPackage));
-
-        let zonal_act = harness.click_text("Use in Zonal Analytics", |ui| {
-            let (acts, _) = show_vector_editor_window(ui.ctx(), &summary, &layers, &mut ui_state);
-            acts.into_iter().next()
-        });
-        assert_eq!(
-            zonal_act,
-            Some(VectorEditorAction::Workspace(
-                WorkspaceCommand::AnalyzeVectorAoi(VectorLayerId::from_raw_for_test(3))
-            ))
-        );
+            Some(ModePillAction::Edit(VectorEditorAction::SetTool(
+                VectorEditTool::DrawPolygon
+            )))
+        ));
 
         let draft_summary = sample_editor_summary(shp_policy.clone(), VectorEditTool::DrawPolygon);
         let finish_act = harness.click_text("Finish", |ui| {
-            let (acts, _) =
-                show_vector_editor_window(ui.ctx(), &draft_summary, &layers, &mut ui_state);
+            let (acts, _) = show_mode_pill(
+                ui.ctx(),
+                vp,
+                safe,
+                ActiveModePill::EditVector {
+                    summary: &draft_summary,
+                    vector_layers: &layers,
+                    attributes_open: true,
+                },
+            );
             acts.into_iter().next()
         });
-        assert_eq!(finish_act, Some(VectorEditorAction::FinishDraft));
+        assert!(matches!(
+            finish_act,
+            Some(ModePillAction::Edit(VectorEditorAction::FinishDraft))
+        ));
     }
 }
 

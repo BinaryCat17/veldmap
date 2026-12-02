@@ -124,11 +124,6 @@ impl TileStreamManager {
             .any(|ov| ov.visible && ov.active_spec.is_some())
     }
 
-    /// Number of configured Pass-2 transparent XYZ overlay layers.
-    pub(crate) fn xyz_overlay_count(&self) -> usize {
-        self.xyz_overlays.len()
-    }
-
     /// Build presentation-only UI summaries for all Pass-2 transparent XYZ
     /// overlays in bottom-to-top stacking order, each with its own isolated
     /// per-source streaming status.

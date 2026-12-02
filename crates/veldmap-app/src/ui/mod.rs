@@ -1,31 +1,28 @@
-//! `egui` workstation UI chrome: top toolbar, left Lenses & Sources sidebar
-//! (with 1-click Lenses, Terrain Drape modifier, Sources checklist, and
-//! secondary Advanced / EO Tools), viewport-docked Timeline Ribbon &
-//! Resolution/Metered HUD pill, 3-tab Settings modal, Export PNG/GeoTIFF
-//! modals, CRS picker, geodesic measurement panel, single-line status bar with
-//! quiet Offline Mode pill, and floating GIS HUD widgets.
+//! `egui` workstation UI chrome: dark-glass visual design system (`theme`,
+//! `icons`, `widgets`), floating shell (`shell`, `top_bar`, `omnibar`,
+//! `timeline`, `status_bar`, `hud`), dialogs, and floating panels.
 
 pub(crate) mod analytics;
-pub(crate) mod basemap;
 pub(crate) mod context_drawer;
 pub(crate) mod crs_picker;
 pub(crate) mod eo_tools;
 pub(crate) mod export_geotiff;
 pub(crate) mod export_png;
 pub(crate) mod hud;
+pub(crate) mod icons;
 pub(crate) mod inspect_popover;
 pub(crate) mod layers;
-pub(crate) mod measure;
 pub(crate) mod omnibar;
-pub(crate) mod resolution_hud;
 pub(crate) mod settings;
+pub(crate) mod shell;
 pub(crate) mod sidebar;
 pub(crate) mod stac;
 pub(crate) mod status_bar;
 #[cfg(test)]
 pub(super) mod test_harness;
-pub(crate) mod timeline_ribbon;
-pub(crate) mod toolbar;
+pub(crate) mod theme;
+pub(crate) mod timeline;
+pub(crate) mod top_bar;
 pub(crate) mod vector_editor;
 mod widgets;
 

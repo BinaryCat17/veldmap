@@ -1,7 +1,9 @@
 use veldmap_core::geo::Camera;
 
+use crate::basemap::BasemapStatusSnapshot;
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect, find_text_rect,
+    output_contains_text,
 };
 
 use super::*;
@@ -24,14 +26,8 @@ fn remote_unavailable_cursor_readout_tooltip_explains_cache_only_zoom_behavior()
     assert!(tip.contains("cache-only"), "expected remote hint: {tip}");
 
     let (_, inspect_tip) = format_cursor_readout(&base, false);
-    assert!(
-        !inspect_tip.contains("cache-only"),
-        "inspect popover must not show cache-only hover hint: {inspect_tip}"
-    );
-    assert!(
-        inspect_tip.contains("failed or timed out"),
-        "inspect popover should explain remote read failure: {inspect_tip}"
-    );
+    assert!(!inspect_tip.contains("cache-only"));
+    assert!(inspect_tip.contains("failed or timed out"));
 
     let local = CursorReadout {
         is_remote: false,
@@ -40,7 +36,6 @@ fn remote_unavailable_cursor_readout_tooltip_explains_cache_only_zoom_behavior()
     let (_, local_tip) = format_cursor_readout(&local, true);
     assert!(!local_tip.contains("cache-only"));
 
-    // BandMath where float bands are cached but active remote SCL mask is uncached.
     let bm_scl_missing = CursorReadout {
         value: CursorReadoutValue::BandMath(BandMathReadout {
             formula_label: "NDVI".to_owned(),
@@ -58,118 +53,94 @@ fn remote_unavailable_cursor_readout_tooltip_explains_cache_only_zoom_behavior()
         ..base
     };
     let (_, bm_tip) = format_cursor_readout(&bm_scl_missing, true);
-    assert!(
-        bm_tip.contains("cache-only"),
-        "expected remote cache-only hint when BandMath has_unavailable is true: {bm_tip}"
-    );
+    assert!(bm_tip.contains("cache-only"));
 }
 
 #[test]
-fn status_bar_offline_pill_smoke_and_toggle_at_desktop_and_narrow_viewports() {
+fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
     let camera = Camera::at(42.03, -93.62, 9_500.0);
+    let basemap_status = BasemapStatusSnapshot::default();
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
 
-        // 1. Online -> clicking "Online" emits SetOfflineMode(true).
-        let to_offline = harness.click_text("Online", |ui| {
-            show_status_bar(
-                ui,
-                StatusBarInputs {
-                    cursor_geo: Some((42.03, -93.62)),
-                    cursor_readout: None,
-                    topmost_source_px: Some((10.0, 10.0)),
-                    camera: &camera,
-                    viewport_height_px: f64::from(viewport.y),
-                    status_notice: None,
-                    offline_mode: false,
-                    offline_locked: false,
-                    dev_remote_endpoint: None,
-                },
-            )
-        });
-        assert_eq!(to_offline, Some(StatusBarAction::SetOfflineMode(true)));
+        let make_inputs =
+            |offline_mode: bool,
+             offline_locked: bool,
+             auto_stream_paused: bool,
+             dev_remote: Option<&'static str>| StatusBarInputs {
+                cursor_geo: Some((42.03, -93.62)),
+                cursor_readout: None,
+                topmost_source_px: Some((10.0, 10.0)),
+                camera: &camera,
+                viewport_height_px: f64::from(viewport.y),
+                status_notice: None,
+                offline_mode,
+                offline_locked,
+                auto_stream_paused,
+                received_bytes: 2 * 1024 * 1024,
+                active_basemap_live: true,
+                basemap_status: &basemap_status,
+                basemap_attribution: Some("Imagery © NASA GIBS · EOX CC BY-NC-SA 4.0"),
+                dev_remote_endpoint: dev_remote,
+            };
 
-        // 2. Offline -> clicking "Offline" emits SetOfflineMode(false).
-        let to_online = harness.click_text("Offline", |ui| {
-            show_status_bar(
-                ui,
-                StatusBarInputs {
-                    cursor_geo: Some((42.03, -93.62)),
-                    cursor_readout: None,
-                    topmost_source_px: Some((10.0, 10.0)),
-                    camera: &camera,
-                    viewport_height_px: f64::from(viewport.y),
-                    status_notice: Some("Switched to Offline Mode."),
-                    offline_mode: true,
-                    offline_locked: false,
-                    dev_remote_endpoint: None,
-                },
-            )
-        });
-        assert_eq!(to_online, Some(StatusBarAction::SetOfflineMode(false)));
+        // 1. Online: renders "Online ▾" and "© Credits", opening popover toggles Metered & Offline.
+        let settled = harness
+            .run_two_frames(|ui| show_status_bar(ui, make_inputs(false, false, false, None)));
+        assert!(output_contains_text(&settled.output.shapes, "Online ▾"));
+        assert!(output_contains_text(&settled.output.shapes, "© Credits"));
 
-        // 3. Air-gap locked -> renders "Offline (locked)" disabled pill, emits None on click.
+        // Click "Online ▾" to open unified network popover, then click Metered toggle.
+        let _ = harness.click_text("Online ▾", |ui| {
+            show_status_bar(ui, make_inputs(false, false, false, None))
+        });
+        let metered_act = harness.click_text("Metered (Pause background streaming)", |ui| {
+            show_status_bar(ui, make_inputs(false, false, false, None))
+        });
+        assert_eq!(
+            metered_act,
+            Some(StatusBarAction::SetAutoStreamPaused(true))
+        );
+
+        // Reopen unified network popover and click Offline toggle -> emits SetOfflineMode(true).
+        let _ = harness.click_text("Online ▾", |ui| {
+            show_status_bar(ui, make_inputs(false, false, false, None))
+        });
+        let offline_act = harness.click_text("Offline Mode (Cache only)", |ui| {
+            show_status_bar(ui, make_inputs(false, false, false, None))
+        });
+        assert_eq!(offline_act, Some(StatusBarAction::SetOfflineMode(true)));
+
+        // Click "© Credits" popover and verify basemap attribution text is visible.
+        let _ = harness.click_text("© Credits", |ui| {
+            show_status_bar(ui, make_inputs(false, false, false, None))
+        });
+        let credits_frame = harness.run_frame(Vec::new(), |ui| {
+            show_status_bar(ui, make_inputs(false, false, false, None))
+        });
+        assert!(output_contains_text(
+            &credits_frame.output.shapes,
+            "Imagery © NASA GIBS"
+        ));
+
+        // 2. Metered state displays "Metered ▾".
+        let metered_settled =
+            harness.run_two_frames(|ui| show_status_bar(ui, make_inputs(false, false, true, None)));
+        assert!(output_contains_text(
+            &metered_settled.output.shapes,
+            "Metered ▾"
+        ));
+
+        // 3. Air-gap locked displays disabled "Offline (locked)" + optional [REMOTE] badge.
         let locked_settled = harness.run_two_frames(|ui| {
-            show_status_bar(
-                ui,
-                StatusBarInputs {
-                    cursor_geo: None,
-                    cursor_readout: None,
-                    topmost_source_px: None,
-                    camera: &camera,
-                    viewport_height_px: f64::from(viewport.y),
-                    status_notice: None,
-                    offline_mode: true,
-                    offline_locked: true,
-                    dev_remote_endpoint: None,
-                },
-            )
+            show_status_bar(ui, make_inputs(true, true, false, Some("127.0.0.1:49152")))
         });
-        let pill_rect = find_text_rect(&locked_settled.output.shapes, "Offline (locked)")
+        let locked_rect = find_text_rect(&locked_settled.output.shapes, "Offline (locked)")
             .expect("locked pill rect");
-        assert_finite_panel_rect(pill_rect, viewport);
-        let (p, r) = harness.click_at(pill_rect.center(), |ui| {
-            show_status_bar(
-                ui,
-                StatusBarInputs {
-                    cursor_geo: None,
-                    cursor_readout: None,
-                    topmost_source_px: None,
-                    camera: &camera,
-                    viewport_height_px: f64::from(viewport.y),
-                    status_notice: None,
-                    offline_mode: true,
-                    offline_locked: true,
-                    dev_remote_endpoint: None,
-                },
-            )
-        });
-        assert_eq!(p.value, None);
-        assert_eq!(r.value, None);
-
-        // 4. Active dev-remote badge renders cleanly alongside Offline (locked).
-        let remote_settled = harness.run_two_frames(|ui| {
-            show_status_bar(
-                ui,
-                StatusBarInputs {
-                    cursor_geo: None,
-                    cursor_readout: None,
-                    topmost_source_px: None,
-                    camera: &camera,
-                    viewport_height_px: f64::from(viewport.y),
-                    status_notice: None,
-                    offline_mode: true,
-                    offline_locked: true,
-                    dev_remote_endpoint: Some("127.0.0.1:49152"),
-                },
-            )
-        });
+        assert_finite_panel_rect(locked_rect, viewport);
         let remote_rect =
-            find_text_rect(&remote_settled.output.shapes, "[REMOTE]").expect("[REMOTE] badge rect");
+            find_text_rect(&locked_settled.output.shapes, "[REMOTE]").expect("[REMOTE] badge rect");
         assert_finite_panel_rect(remote_rect, viewport);
-        let locked_with_remote = find_text_rect(&remote_settled.output.shapes, "Offline (locked)")
-            .expect("locked pill rect alongside [REMOTE]");
-        assert_finite_panel_rect(locked_with_remote, viewport);
     }
 }

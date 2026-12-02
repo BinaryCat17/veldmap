@@ -12,7 +12,7 @@ use crate::ui::context_drawer::ContextDrawerAction;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::hud::SwipeHudAction;
 use crate::ui::layers::LayerUiAction;
-use crate::ui::measure::MeasureAction;
+use crate::ui::shell::MeasureAction;
 use crate::ui::vector_editor::{UnsavedPromptAction, VectorEditorAction};
 use crate::vectors::{
     EditSavePolicy, ProjectedEditHandle, VectorEdit, VectorEditTool, VectorFormatKind,
@@ -224,6 +224,22 @@ impl VeldmapApp {
                 }
                 changed
             }
+            ViewportEvent::EditVectorFinishDraft => {
+                let res = self
+                    .scene
+                    .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs));
+                match res {
+                    Ok(Some(_)) => {
+                        self.panels.vector_editor.invalidate_drafts();
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        self.scene.mutate_vector_edit(|ed, _| ed.set_notice(err));
+                        true
+                    }
+                }
+            }
             ViewportEvent::EditVertexDrag {
                 vertex_index,
                 point,
@@ -261,6 +277,7 @@ impl VeldmapApp {
                 // provenance and a gated "Plot 1D Time-Series" button.
                 let tol_m = self.click_hit_tolerance_m(ctx);
                 let swipe_filter = self.swipe_cursor_filter_at(ctx, screen_pos);
+                self.click_inspect_anchor = Some(screen_pos);
                 self.scene
                     .start_click_inspect(clicked_pt, tol_m, swipe_filter);
                 if let Some(sel) = self.scene.selected_feature() {
@@ -313,6 +330,26 @@ impl VeldmapApp {
         match act {
             SwipeHudAction::SetLeft(id) => self.set_swipe_side(true, id),
             SwipeHudAction::SetRight(id) => self.set_swipe_side(false, id),
+            SwipeHudAction::SwitchToBetweenLayers => {
+                if let Some(layer_id) = self.swipe.intra_layer_id() {
+                    let _ = self.scene.exit_epoch_swipe_if_active(layer_id);
+                    let _ = self.scene.clear_scene_clock_comparison();
+                }
+                let entries = self.scene.overlays().layer_list_entries();
+                if !entries.is_empty() {
+                    self.restore_tracker.clear_pending_swipe();
+                    self.swipe.activate(&entries);
+                    self.persist_session_snapshot(false, &[]);
+                }
+                true
+            }
+            SwipeHudAction::SwitchToIntraLayerEpochs(layer_id) => {
+                let changed = self.activate_temporal_epoch_swipe(layer_id);
+                if changed {
+                    self.persist_session_snapshot(false, &[]);
+                }
+                changed
+            }
             SwipeHudAction::Swap => {
                 self.restore_tracker.clear_pending_swipe();
                 self.swipe.swap_sides();

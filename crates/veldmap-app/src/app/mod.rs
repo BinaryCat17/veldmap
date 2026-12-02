@@ -47,19 +47,19 @@ use crate::storage::AppStorage;
 use crate::storage::project::is_project_path;
 use crate::storage::session::{SavedCameraPose, WorkspaceSnapshot};
 use crate::storage::settings::{AppSettings, AppSettingsDraft, BasemapSelection};
-use crate::ui::context_drawer::{ContextDrawerState, ContextDrawerTab, PanelAutoCollapseState};
+use crate::ui::context_drawer::{ContextDrawerState, ContextDrawerTab};
 use crate::ui::crs_picker::CrsPickerState;
 use crate::ui::eo_tools::EoToolsState;
 use crate::ui::export_geotiff::ExportGeoTiffModalState;
-use crate::ui::hud;
 use crate::ui::layers::LayersPanelState;
-use crate::ui::measure::MeasureUiState;
 use crate::ui::settings::SettingsWindowState;
+use crate::ui::shell::{MeasureUiState, PanelAutoCollapseState};
 use crate::ui::sidebar::SidebarState;
 use crate::ui::stac::StacUiState;
 use crate::ui::status_bar::{self, StatusBarInputs};
-use crate::ui::timeline_ribbon::TimelineRibbonState;
-use crate::ui::toolbar::ToolbarState;
+use crate::ui::theme;
+use crate::ui::timeline::TimelineState;
+use crate::ui::top_bar::TopBarState;
 use crate::ui::vector_editor::VectorEditorUiState;
 
 use close_guard::{CloseDecision, CloseGuard};
@@ -132,11 +132,11 @@ struct UiPanels {
     quick_help_open: bool,
     context_drawer: ContextDrawerState,
     panel_collapse: PanelAutoCollapseState,
-    timeline_ribbon: TimelineRibbonState,
+    timeline: TimelineState,
     crs_picker: CrsPickerState,
     measure: MeasureUiState,
     vector_editor: VectorEditorUiState,
-    toolbar: ToolbarState,
+    top_bar: TopBarState,
     export_geotiff: ExportGeoTiffModalState,
 }
 
@@ -152,11 +152,11 @@ impl UiPanels {
             quick_help_open: false,
             context_drawer: ContextDrawerState::default(),
             panel_collapse: PanelAutoCollapseState::default(),
-            timeline_ribbon: TimelineRibbonState::default(),
+            timeline: TimelineState::default(),
             crs_picker: CrsPickerState::default(),
             measure: MeasureUiState::default(),
             vector_editor: VectorEditorUiState::default(),
-            toolbar: ToolbarState::default(),
+            top_bar: TopBarState::default(),
             export_geotiff: ExportGeoTiffModalState::default(),
         }
     }
@@ -194,6 +194,7 @@ pub struct VeldmapApp {
     png_export: PngExportController,
     geotiff_preview_cache: Option<(GeoTiffPreviewKey, Result<GeoTiffExportPreview, String>)>,
     context_menu_geo: Option<(f64, f64)>,
+    click_inspect_anchor: Option<egui::Pos2>,
     status_notice: StatusNotice,
     clock_anchor_date: UtcDate,
     close_guard: CloseGuard,
@@ -548,6 +549,7 @@ impl VeldmapApp {
         cc.egui_ctx.set_fonts(build_font_definitions_with_fallback(
             fallback_font_bytes.as_ref(),
         ));
+        theme::apply_veldmap_theme(&cc.egui_ctx);
 
         let offline_policy = OfflinePolicy::from_flags(offline_locked, settings.offline_mode);
         let scene = SceneState::new(
@@ -605,6 +607,7 @@ impl VeldmapApp {
             png_export,
             geotiff_preview_cache: None,
             context_menu_geo: None,
+            click_inspect_anchor: None,
             status_notice: StatusNotice::default(),
             clock_anchor_date,
             close_guard: CloseGuard::default(),
@@ -725,10 +728,84 @@ impl VeldmapApp {
             crs,
         )
     }
+}
+
+/// Compute a North-up `(lat, lon, height_m)` camera target that frames a circle
+/// of `radius_deg` around `(lat, lon)` cleanly centered inside `safe_rect`
+/// within `viewport_rect`, so tight AOIs never tuck underneath an open floating
+/// `Layers` or `Inspector` card.
+pub(super) fn compute_safe_focus_pose(
+    lat: f64,
+    lon: f64,
+    radius_deg: f64,
+    viewport_rect: Option<egui::Rect>,
+    safe_rect: Option<egui::Rect>,
+) -> Option<(f64, f64, f64)> {
+    let vp = viewport_rect.filter(|r| r.is_positive())?;
+    let safe = safe_rect.filter(|r| r.width() >= 120.0 && r.height() >= 120.0)?;
+    if !lat.is_finite() || !lon.is_finite() || !radius_deg.is_finite() || lat.abs() > 85.0 {
+        return None;
+    }
+    let scale_x = (f64::from(vp.width()) / f64::from(safe.width()).max(1.0)).clamp(1.0, 2.5);
+    let scale_y = (f64::from(vp.height()) / f64::from(safe.height()).max(1.0)).clamp(1.0, 2.5);
+    let eff_radius = radius_deg.max(0.000_2) * scale_x.max(scale_y);
+    if eff_radius > 35.0 {
+        return None;
+    }
+
+    let mut scratch = Camera::default();
+    scratch.focus(lat, lon, eff_radius);
+    scratch.advance(1.0);
+
+    let dx = f64::from(safe.center().x - vp.center().x) / f64::from(vp.height()).max(1.0);
+    let dy = f64::from(safe.center().y - vp.center().y) / f64::from(vp.height()).max(1.0);
+    if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+        scratch.orbit(dx, dy);
+    }
+    if scratch.heading_deg().abs() > 5.0 {
+        return None;
+    }
+    let (target_lat, target_lon) = scratch.center();
+    Some((target_lat, target_lon, scratch.height_m()))
+}
+
+impl VeldmapApp {
+    /// Reconcile `< 1180 pt` opposite-panel auto-collapse against the current
+    /// viewport width, closing the context drawer cleanly if collapsed.
+    pub(super) fn reconcile_narrow_panels(&mut self, ctx: &egui::Context) -> bool {
+        let screen_width = ctx.content_rect().width();
+        if self.panels.panel_collapse.reconcile(
+            screen_width,
+            &mut self.panels.sidebar_open,
+            &mut self.panels.context_drawer.open,
+        ) {
+            if !self.panels.context_drawer.open {
+                self.close_context_drawer();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn focus_in_safe_rect(&mut self, lat: f64, lon: f64, radius_deg: f64) {
+        let clamped_radius = radius_deg.max(0.000_2);
+        if let Some((target_lat, target_lon, height_m)) = compute_safe_focus_pose(
+            lat,
+            lon,
+            clamped_radius,
+            self.viewport.viewport_rect(),
+            self.viewport.safe_rect(),
+        ) {
+            self.camera
+                .fly_to_pose(target_lat, target_lon, height_m, 0.0);
+        } else {
+            self.camera.focus(lat, lon, clamped_radius);
+        }
+    }
 
     pub(super) fn focus_footprint(&mut self, bounds: FootprintBounds) {
-        self.camera
-            .focus(bounds.lat, bounds.lon, bounds.radius_deg.max(0.000_2));
+        self.focus_in_safe_rect(bounds.lat, bounds.lon, bounds.radius_deg.max(0.000_2));
     }
 
     pub(super) fn swipe_cursor_filter_at(
@@ -882,11 +959,7 @@ impl eframe::App for VeldmapApp {
         }
 
         needs_repaint |= self.handle_global_input_and_drops(&ctx);
-        needs_repaint |= self.show_toolbar(ui, frame);
         needs_repaint |= self.show_system_fault_banner(ui);
-        let eo_tools_floating_this_frame = self.panels.eo_tools.is_open()
-            && self.panels.eo_tools.placement == crate::ui::eo_tools::EoToolPlacement::Floating;
-        needs_repaint |= self.show_floating_windows(&ctx, frame);
 
         self.viewport.update_cursor_probe(&ctx, &self.camera);
         let cursor_geo = self.viewport.cursor_geo();
@@ -901,6 +974,8 @@ impl eframe::App for VeldmapApp {
         let camera_before = self.camera;
         let rect_before = self.viewport.viewport_rect();
         let status_notice = self.status_notice.active().map(str::to_owned);
+        let basemap_status = self.scene.basemap().status_snapshot();
+        let basemap_attribution = self.scene.basemap().attribution();
 
         #[cfg(any(debug_assertions, feature = "dev-remote"))]
         let dev_remote_endpoint = self
@@ -921,55 +996,48 @@ impl eframe::App for VeldmapApp {
                 status_notice: status_notice.as_deref(),
                 offline_mode: self.scene.is_offline(),
                 offline_locked: self.scene.is_offline_locked(),
+                auto_stream_paused: self.scene.scene_clock().auto_stream_paused(),
+                received_bytes: self.scene.received_bytes(),
+                active_basemap_live: self.effective_basemap().is_live(),
+                basemap_status: &basemap_status,
+                basemap_attribution: basemap_attribution.as_deref(),
                 dev_remote_endpoint: dev_remote_endpoint.as_deref(),
             },
         ) {
             needs_repaint |= self.apply_status_bar_action(status_action);
         }
 
-        // Pure `< 1000 pt` opposite-sidebar auto-collapse (triggers on open
+        // Pure `< 1180 pt` opposite-panel auto-collapse (triggers on open
         // transitions and width crossings, never clamping statelessly).
-        let screen_width = ctx.content_rect().width();
-        if self.panels.panel_collapse.reconcile(
-            screen_width,
-            &mut self.panels.sidebar_open,
-            &mut self.panels.context_drawer.open,
-        ) {
-            if !self.panels.context_drawer.open {
-                self.close_context_drawer();
-            }
-            needs_repaint = true;
+        needs_repaint |= self.reconcile_narrow_panels(&ctx);
+
+        // 100% Full-bleed 3D WGS84 globe `CentralPanel` (never resizes on panel toggles).
+        let globe_frame = self.show_globe_viewport(&ctx, ui, frame);
+        needs_repaint |= globe_frame.needs_repaint;
+
+        // ALL floating dark-glass shell chrome (`Order::Background` + `.interactable(true)`)
+        // registered strictly AFTER `CentralPanel`, anchored to `viewport_rect`.
+        if let Some(rect) = globe_frame.viewport_rect {
+            needs_repaint |= self.show_floating_shell_chrome(
+                &ctx,
+                rect,
+                frame,
+                &globe_frame.swipe_entries,
+                globe_frame.swipe_hud_mode.as_ref(),
+                globe_frame.m_per_pt,
+            );
         }
 
-        needs_repaint |= self.show_sidebar_if_open(ui, frame);
-        if !eo_tools_floating_this_frame {
-            needs_repaint |= self.show_eo_tools_docked_if_open(&ctx, ui, frame);
-        }
-        needs_repaint |= self.show_context_drawer_if_open(ui, frame);
         let analytics_gen = self.scene.analytics().result_gen();
         if analytics_gen != self.last_synced_analytics_gen {
             self.last_synced_analytics_gen = analytics_gen;
             needs_repaint |= self.sync_analytics_choropleth();
         }
-        self.panels.timeline_ribbon.compact = self.panels.context_drawer.open
-            && self.panels.context_drawer.tab == ContextDrawerTab::Analytics
-            && self.scene.analytics().result().is_some();
-        needs_repaint |= self.show_timeline_ribbon(ui);
 
-        let (viewport_rect, viewport_repaint) = self.show_globe_viewport(&ctx, ui, frame);
-        needs_repaint |= viewport_repaint;
+        // Floating `Order::Middle` dialogs & `Order::Foreground` blocking modals.
+        needs_repaint |= self.show_floating_windows(&ctx, frame);
+
         let scene_hint = self.scene.end_frame();
-
-        // Floating North compass in its own Background-ordered Area (above the
-        // globe, beneath floating windows; no pointer bleed).
-        if let Some(rect) = viewport_rect {
-            let (clicked, compass_rect) =
-                hud::show_north_compass(&ctx, rect, self.camera.heading_deg());
-            self.viewport.set_compass_rect(compass_rect);
-            if clicked {
-                self.camera.reset_north();
-            }
-        }
 
         #[cfg(any(debug_assertions, feature = "dev-remote"))]
         {
@@ -1315,5 +1383,69 @@ mod cli_tests {
         );
         reopened.begin_shutdown();
         reopened.finish_shutdown();
+    }
+
+    #[test]
+    fn compute_safe_focus_pose_centers_target_inside_unobstructed_safe_rect() {
+        use eframe::egui;
+        use veldmap_core::geo::Camera;
+
+        use super::compute_safe_focus_pose;
+
+        // 1280×776 full-bleed viewport with 276 pt left Layers panel open -> safe_rect shifted right.
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 776.0));
+        let safe = egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(1222.0, 776.0));
+        let target_lat = 46.52;
+        let target_lon = 7.98;
+        let (cam_lat, cam_lon, height_m) =
+            compute_safe_focus_pose(target_lat, target_lon, 0.05, Some(vp), Some(safe))
+                .expect("safe focus pose");
+        // Camera center must shift west of target_lon so target_lon sits right of viewport center (inside safe_rect!).
+        assert!(
+            cam_lon < target_lon,
+            "expected camera center lon ({cam_lon}) west of target ({target_lon}) when left Layers panel is open"
+        );
+        let cam = Camera::at(cam_lat, cam_lon, height_m);
+        let nx = f64::from(safe.center().x - vp.left()) / f64::from(vp.width());
+        let ny = f64::from(safe.center().y - vp.top()) / f64::from(vp.height());
+        let aspect = f64::from(vp.width()) / f64::from(vp.height());
+        let (probed_lat, probed_lon) = cam.probe(nx, ny, aspect).expect("probe safe center");
+        assert!(
+            (probed_lat - target_lat).abs() < 0.01 && (probed_lon - target_lon).abs() < 0.01,
+            "probed safe_rect center ({probed_lat:.4}, {probed_lon:.4}) must land on target ({target_lat:.4}, {target_lon:.4})"
+        );
+    }
+
+    #[test]
+    fn compute_safe_focus_pose_falls_back_cleanly_at_poles_and_wide_post_scale_radii() {
+        use eframe::egui;
+
+        use super::compute_safe_focus_pose;
+
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 776.0));
+        // Left Layers + narrow safe_rect -> scale_x ≈ 1.38.
+        let safe = egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(1222.0, 776.0));
+
+        // 1. High-latitude polar targets (`|lat| > 85°`) fall back to `None` (direct camera.focus).
+        assert_eq!(
+            compute_safe_focus_pose(89.5, 10.0, 0.2, Some(vp), Some(safe)),
+            None
+        );
+        assert_eq!(
+            compute_safe_focus_pose(-86.0, -45.0, 0.2, Some(vp), Some(safe)),
+            None
+        );
+
+        // 2. Post-scale effective radius exceeding 35° falls back even when raw radius <= 35°.
+        assert_eq!(
+            compute_safe_focus_pose(20.0, 10.0, 28.0, Some(vp), Some(safe)),
+            None
+        );
+
+        // 3. Large lateral orbit near the pole that induces > 5° heading drift falls back cleanly.
+        assert_eq!(
+            compute_safe_focus_pose(84.5, 0.0, 8.0, Some(vp), Some(safe)),
+            None
+        );
     }
 }

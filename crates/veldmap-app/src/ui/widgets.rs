@@ -10,6 +10,186 @@ use eframe::egui;
 
 use crate::colormap::{ColormapId, sample_colormap_srgb};
 
+use super::icons::{IconKind, paint_icon};
+use super::theme;
+
+/// Reusable translucent dark-glass frame for floating workstation cards & pills.
+pub(crate) fn floating_card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme::GLASS_PANEL_BG)
+        .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
+        .corner_radius(theme::RADIUS_CARD)
+        .inner_margin(egui::Margin::same(10))
+}
+
+/// Compact floating dark-glass pill frame (tighter padding for bars & mode pills).
+pub(crate) fn floating_pill_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme::GLASS_PANEL_BG)
+        .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
+        .corner_radius(theme::RADIUS_CARD)
+        .inner_margin(egui::Margin::symmetric(10, 5))
+}
+
+/// Nested elevated card frame for list rows and sub-panels inside floating cards.
+pub(crate) fn elevated_card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme::ELEVATED_CARD_BG)
+        .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(8))
+}
+
+/// Compact horizontal segmented control returning `Some(new_value)` on click.
+pub(crate) fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    current: T,
+    options: &[(T, &str)],
+) -> Option<T> {
+    let mut picked = None;
+    egui::Frame::NONE
+        .fill(theme::INPUT_WELL_BG)
+        .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
+        .corner_radius(theme::RADIUS_CONTROL)
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(value, label) in options {
+                    let active = value == current;
+                    let fill = if active {
+                        theme::ACCENT_FILL_SUBTLE
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let stroke = if active {
+                        egui::Stroke::new(1.0, theme::ACTIVE_BORDER)
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    let text_color = if active {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    let btn =
+                        egui::Button::new(egui::RichText::new(label).small().color(text_color))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(4.0);
+                    if ui.add(btn).clicked() && !active {
+                        picked = Some(value);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+/// High-emphasis accented CTA button (`#2B7FFF` / hover `#3D8BFF`).
+pub(crate) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .strong()
+            .color(egui::Color32::WHITE),
+    )
+    .fill(theme::ACCENT_PRIMARY)
+    .stroke(egui::Stroke::new(1.0, theme::ACCENT_HOVER))
+    .corner_radius(theme::RADIUS_CONTROL);
+    ui.add(btn)
+}
+
+/// Square dark-glass geometric icon button with hover/active states and tooltip.
+pub(crate) fn icon_button(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    icon_button_sized(ui, icon, 28.0, active, true, tooltip)
+}
+
+/// Square dark-glass geometric icon button with configurable size & enabled state.
+pub(crate) fn icon_button_sized(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    size: f32,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (fill, border, ink) = if !enabled {
+            (
+                egui::Color32::TRANSPARENT,
+                egui::Stroke::NONE,
+                theme::TEXT_MUTED.gamma_multiply(0.45),
+            )
+        } else if active {
+            (
+                theme::ACCENT_FILL_SUBTLE,
+                egui::Stroke::new(1.0, theme::ACTIVE_BORDER),
+                egui::Color32::WHITE,
+            )
+        } else if resp.is_pointer_button_down_on() {
+            (
+                theme::SURFACE_ACTIVE,
+                egui::Stroke::new(1.0, theme::ACTIVE_BORDER),
+                egui::Color32::WHITE,
+            )
+        } else if resp.hovered() {
+            (
+                theme::SURFACE_HOVER,
+                egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG),
+                theme::TEXT_PRIMARY,
+            )
+        } else {
+            (
+                egui::Color32::TRANSPARENT,
+                egui::Stroke::NONE,
+                theme::TEXT_PRIMARY.gamma_multiply(0.85),
+            )
+        };
+        if fill != egui::Color32::TRANSPARENT {
+            painter.rect_filled(rect, theme::RADIUS_CONTROL, fill);
+        }
+        if border != egui::Stroke::NONE {
+            painter.rect_stroke(
+                rect,
+                theme::RADIUS_CONTROL,
+                border,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0));
+        paint_icon(painter, icon_rect, icon, ink);
+    }
+    if !tooltip.is_empty() {
+        resp = resp.on_hover_text(tooltip);
+    }
+    resp
+}
+
+/// Compact section header label styled with muted hierarchy ink.
+pub(crate) fn section_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .small()
+            .strong()
+            .color(theme::TEXT_MUTED),
+    );
+}
+
 /// Canonical warning copy surfaced whenever a vector layer's planar area is
 /// computed in `EPSG:3857` (Web Mercator).
 pub(super) const WEB_MERCATOR_AREA_WARNING: &str =

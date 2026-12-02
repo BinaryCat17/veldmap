@@ -1532,6 +1532,7 @@ fn capture_app_state(app: &mut VeldmapApp, ctx: &egui::Context) -> AppStateSnaps
             .viewport
             .viewport_rect()
             .map(LogicalRectSnapshot::from_egui),
+        safe_globe_rect: app.viewport.safe_rect().map(LogicalRectSnapshot::from_egui),
         camera: CameraSnapshot {
             lat,
             lon,

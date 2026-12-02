@@ -36,82 +36,8 @@ use agronomy::show_agronomy_section;
 use cadastral::show_cadastral_section;
 use forestry::show_forestry_section;
 
-/// Viewport width threshold (logical points) below which opening one side
-/// panel or crossing narrow width auto-collapses the opposite side panel so
-/// the 3D globe retains usable horizontal space.
-pub(crate) const NARROW_VIEWPORT_COLLAPSE_WIDTH_PT: f32 = 1000.0;
-
-/// Which lateral drawer opened most recently (used as tie-breaker when
-/// crossing below [`NARROW_VIEWPORT_COLLAPSE_WIDTH_PT`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PanelSide {
-    #[default]
-    Left,
-    Right,
-}
-
-/// Pure, stateful narrow-viewport opposite-sidebar auto-collapse coordinator.
-///
-/// Triggers **only** on open transitions (`false -> true`) or viewport width
-/// crossings (`>= 1000 pt -> < 1000 pt`, or first narrow frame with both open)
-/// rather than clamping statelessly on every frame.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PanelAutoCollapseState {
-    last_viewport_width: Option<f32>,
-    last_left_open: bool,
-    last_right_open: bool,
-    most_recently_opened: PanelSide,
-}
-
-impl PanelAutoCollapseState {
-    /// Reconcile `left_open` and `right_open` for the current frame's logical
-    /// `viewport_width`. Returns `true` if either panel was auto-collapsed.
-    pub(crate) fn reconcile(
-        &mut self,
-        viewport_width: f32,
-        left_open: &mut bool,
-        right_open: &mut bool,
-    ) -> bool {
-        if !viewport_width.is_finite() || viewport_width <= 0.0 {
-            return false;
-        }
-        let left_just_opened = *left_open && !self.last_left_open;
-        let right_just_opened = *right_open && !self.last_right_open;
-        if right_just_opened {
-            self.most_recently_opened = PanelSide::Right;
-        } else if left_just_opened {
-            self.most_recently_opened = PanelSide::Left;
-        }
-
-        let is_narrow = viewport_width < NARROW_VIEWPORT_COLLAPSE_WIDTH_PT;
-        let crossed_narrow = match self.last_viewport_width {
-            Some(prev) => prev >= NARROW_VIEWPORT_COLLAPSE_WIDTH_PT && is_narrow,
-            None => is_narrow,
-        };
-
-        let mut collapsed = false;
-        if is_narrow && *left_open && *right_open {
-            if right_just_opened {
-                *left_open = false;
-                collapsed = true;
-            } else if left_just_opened {
-                *right_open = false;
-                collapsed = true;
-            } else if crossed_narrow {
-                match self.most_recently_opened {
-                    PanelSide::Right => *left_open = false,
-                    PanelSide::Left => *right_open = false,
-                }
-                collapsed = true;
-            }
-        }
-
-        self.last_viewport_width = Some(viewport_width);
-        self.last_left_open = *left_open;
-        self.last_right_open = *right_open;
-        collapsed
-    }
-}
+#[cfg(test)]
+pub(crate) use super::shell::PanelAutoCollapseState;
 
 /// Active primary view mode inside the collapsible Right Context Drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -417,11 +343,150 @@ pub(super) fn show_pixel_series_body(
     }
 }
 
-/// Render the collapsible **`320–400 pt` Right Context Drawer** when
-/// `state.open == true`, returning `(actions, panel_rect)`.
-///
-/// Must be registered **before** `show_timeline_ribbon` in `VeldmapApp::ui` so
-/// the bottom Timeline Ribbon stays docked beneath the central globe viewport.
+fn show_context_drawer_inner(
+    ui: &mut egui::Ui,
+    inputs: ContextDrawerInputs<'_>,
+    analytics_view: &mut AnalyticsViewConfig,
+    state: &mut ContextDrawerState,
+    actions: &mut Vec<ContextDrawerAction>,
+) {
+    ui.horizontal(|ui| {
+        ui.strong("Inspector");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("×")
+                .on_hover_text("Close Inspector (I)")
+                .clicked()
+            {
+                actions.push(ContextDrawerAction::Close);
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(
+                state.tab == ContextDrawerTab::Analytics,
+                egui::RichText::new("Analytics").small(),
+            )
+            .clicked()
+        {
+            state.tab = ContextDrawerTab::Analytics;
+        }
+        let parcel_label = if inputs.vector_summaries.is_empty() {
+            "Table".to_owned()
+        } else {
+            let total: usize = inputs
+                .vector_summaries
+                .iter()
+                .map(|v| v.feature_count)
+                .sum();
+            format!("Table ({total})")
+        };
+        if ui
+            .selectable_label(
+                state.tab == ContextDrawerTab::ParcelTable,
+                egui::RichText::new(parcel_label).small(),
+            )
+            .clicked()
+        {
+            state.tab = ContextDrawerTab::ParcelTable;
+        }
+    });
+    if state.tab == ContextDrawerTab::Analytics {
+        ui.horizontal(|ui| {
+            for (layout, label) in [
+                (AnalyticsDrawerLayout::Standard, "Standard"),
+                (AnalyticsDrawerLayout::Leaderboard, "Leaderboard"),
+                (AnalyticsDrawerLayout::TerrainJoin, "Terrain Join"),
+            ] {
+                if ui
+                    .selectable_label(
+                        state.analytics_layout == layout,
+                        egui::RichText::new(label).small(),
+                    )
+                    .clicked()
+                {
+                    state.analytics_layout = layout;
+                }
+            }
+        });
+    }
+    ui.separator();
+
+    show_blocked_and_status_cards(ui, &inputs);
+
+    match state.tab {
+        ContextDrawerTab::ParcelTable => {
+            show_cadastral_section(ui, &inputs, state, actions);
+        }
+        ContextDrawerTab::Analytics => match state.analytics_layout {
+            AnalyticsDrawerLayout::Leaderboard => {
+                show_agronomy_section(ui, &inputs, analytics_view, state, actions);
+            }
+            AnalyticsDrawerLayout::TerrainJoin => {
+                show_forestry_section(ui, &inputs, analytics_view, state, actions);
+            }
+            AnalyticsDrawerLayout::Standard => {
+                show_general_analytics_section(ui, &inputs, analytics_view, state, actions);
+            }
+        },
+    }
+}
+
+/// Render the floating dark-glass right Inspector card (`348 pt` default,
+/// `Order::Background` + `.interactable(true)`, anchored to `viewport_rect`)
+/// wrapping the context drawer until Stage 2C replaces it with the unified
+/// Inspector card.
+pub(crate) fn show_context_drawer_floating(
+    ctx: &egui::Context,
+    viewport_rect: egui::Rect,
+    inputs: ContextDrawerInputs<'_>,
+    analytics_view: &mut AnalyticsViewConfig,
+    state: &mut ContextDrawerState,
+) -> (Vec<ContextDrawerAction>, Option<egui::Rect>) {
+    if !state.open {
+        return (Vec::new(), None);
+    }
+    state.reconcile(inputs.layers, inputs.aois, inputs.vector_summaries);
+
+    let width = super::shell::floating_right_panel_width(
+        viewport_rect.width(),
+        super::shell::RIGHT_INSPECTOR_DEFAULT_WIDTH_PT,
+    );
+    let top_y = viewport_rect.top() + super::shell::TOP_CHROME_OFFSET_PT;
+    let height = (viewport_rect.bottom() - top_y - super::shell::SHELL_MARGIN_PT).max(160.0);
+    let pos = egui::pos2(
+        (viewport_rect.right() - super::shell::SHELL_MARGIN_PT - width)
+            .max(viewport_rect.left() + super::shell::SHELL_MARGIN_PT),
+        top_y,
+    );
+
+    let mut actions = Vec::new();
+    let area_resp = egui::Area::new(egui::Id::unique("floating_right_inspector_card"))
+        .order(egui::Order::Background)
+        .fixed_pos(pos)
+        .constrain_to(viewport_rect)
+        .interactable(true)
+        .show(ctx, |ui| {
+            super::widgets::floating_card_frame()
+                .show(ui, |ui| {
+                    let inner_w = (width - 20.0).max(240.0);
+                    let inner_h = (height - 20.0).max(140.0);
+                    ui.set_min_size(egui::vec2(inner_w, inner_h));
+                    ui.set_max_size(egui::vec2(inner_w, inner_h));
+                    show_context_drawer_inner(ui, inputs, analytics_view, state, &mut actions);
+                })
+                .response
+                .rect
+        });
+
+    (actions, Some(area_resp.inner))
+}
+
+/// Render the collapsible Right Context Drawer (retained for headless unit
+/// tests until Stage 2C).
+#[cfg(test)]
 pub(crate) fn show_context_drawer(
     ui: &mut egui::Ui,
     inputs: ContextDrawerInputs<'_>,
@@ -439,94 +504,7 @@ pub(crate) fn show_context_drawer(
         .default_size(360.0)
         .size_range(320.0..=400.0)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Analytics & Attributes");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Close Right Context Drawer")
-                        .clicked()
-                    {
-                        actions.push(ContextDrawerAction::Close);
-                    }
-                });
-            });
-
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(
-                        state.tab == ContextDrawerTab::Analytics,
-                        egui::RichText::new("Analytics").small(),
-                    )
-                    .clicked()
-                {
-                    state.tab = ContextDrawerTab::Analytics;
-                }
-                let parcel_label = if inputs.vector_summaries.is_empty() {
-                    "Attributes".to_owned()
-                } else {
-                    let total: usize = inputs
-                        .vector_summaries
-                        .iter()
-                        .map(|v| v.feature_count)
-                        .sum();
-                    format!("Attributes ({total})")
-                };
-                if ui
-                    .selectable_label(
-                        state.tab == ContextDrawerTab::ParcelTable,
-                        egui::RichText::new(parcel_label).small(),
-                    )
-                    .clicked()
-                {
-                    state.tab = ContextDrawerTab::ParcelTable;
-                }
-            });
-            if state.tab == ContextDrawerTab::Analytics {
-                ui.horizontal(|ui| {
-                    for (layout, label) in [
-                        (AnalyticsDrawerLayout::Standard, "Standard"),
-                        (AnalyticsDrawerLayout::Leaderboard, "Leaderboard"),
-                        (AnalyticsDrawerLayout::TerrainJoin, "Terrain Join"),
-                    ] {
-                        if ui
-                            .selectable_label(
-                                state.analytics_layout == layout,
-                                egui::RichText::new(label).small(),
-                            )
-                            .clicked()
-                        {
-                            state.analytics_layout = layout;
-                        }
-                    }
-                });
-            }
-            ui.separator();
-
-            show_blocked_and_status_cards(ui, &inputs);
-
-            match state.tab {
-                ContextDrawerTab::ParcelTable => {
-                    show_cadastral_section(ui, &inputs, state, &mut actions);
-                }
-                ContextDrawerTab::Analytics => match state.analytics_layout {
-                    AnalyticsDrawerLayout::Leaderboard => {
-                        show_agronomy_section(ui, &inputs, analytics_view, state, &mut actions);
-                    }
-                    AnalyticsDrawerLayout::TerrainJoin => {
-                        show_forestry_section(ui, &inputs, analytics_view, state, &mut actions);
-                    }
-                    AnalyticsDrawerLayout::Standard => {
-                        show_general_analytics_section(
-                            ui,
-                            &inputs,
-                            analytics_view,
-                            state,
-                            &mut actions,
-                        );
-                    }
-                },
-            }
+            show_context_drawer_inner(ui, inputs, analytics_view, state, &mut actions);
         });
 
     (actions, Some(resp.response.rect))

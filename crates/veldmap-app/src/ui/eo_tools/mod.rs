@@ -42,21 +42,10 @@ impl EoToolKind {
     }
 }
 
-/// Presentation placement for the optional EO Tools container.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum EoToolPlacement {
-    /// Resizable floating window (does not collapse Lenses & Sources).
-    #[default]
-    Floating,
-    /// Docked left panel alongside the globe viewport.
-    DockedLeft,
-}
-
-/// Transient presentation state for optional dockable EO Tools.
+/// Transient presentation state for optional floating EO Tools.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EoToolsState {
     pub(crate) active_tool: Option<EoToolKind>,
-    pub(crate) placement: EoToolPlacement,
 }
 
 impl EoToolsState {
@@ -85,8 +74,7 @@ pub(crate) enum EoToolsAction {
     AttachCopDemGlo30,
 }
 
-/// Combined frame output emitted by [`show_eo_tools_docked`] or
-/// [`show_eo_tools_floating`].
+/// Combined frame output emitted by [`show_eo_tools_floating`].
 pub(crate) struct EoToolsFrameOutput {
     pub(crate) close_requested: bool,
     pub(crate) eo_actions: Vec<EoToolsAction>,
@@ -202,21 +190,6 @@ fn show_eo_tools_body(
             {
                 out.close_requested = true;
             }
-            let (dock_lbl, next_placement, dock_tip) = match inputs.state.placement {
-                EoToolPlacement::Floating => (
-                    "Dock",
-                    EoToolPlacement::DockedLeft,
-                    "Dock EO Tools into the left workstation layout",
-                ),
-                EoToolPlacement::DockedLeft => (
-                    "Float",
-                    EoToolPlacement::Floating,
-                    "Pop EO Tools out into a floating resizable window",
-                ),
-            };
-            if ui.small_button(dock_lbl).on_hover_text(dock_tip).clicked() {
-                inputs.state.placement = next_placement;
-            }
         });
     });
     ui.separator();
@@ -265,44 +238,12 @@ fn show_eo_tools_body(
     }
 }
 
-/// Render optional EO Tools as a **docked left panel** when active and
-/// `placement == EoToolPlacement::DockedLeft`.
-pub(crate) fn show_eo_tools_docked(
-    ui: &mut egui::Ui,
-    mut inputs: EoToolsInputs<'_>,
-) -> Option<(EoToolsFrameOutput, egui::Rect)> {
-    if !inputs.state.is_open() || inputs.state.placement != EoToolPlacement::DockedLeft {
-        return None;
-    }
-    let mut out = EoToolsFrameOutput {
-        close_requested: false,
-        eo_actions: Vec::new(),
-        layer_actions: Vec::new(),
-        stac_actions: Vec::new(),
-    };
-    let resp = egui::Panel::left("eo_tools_dock")
-        .resizable(true)
-        .default_size(340.0)
-        .size_range(260.0..=440.0)
-        .show(ui, |ui| {
-            show_eo_tools_body(ui, &mut inputs, &mut out);
-        });
-    if out.close_requested {
-        inputs.state.close();
-    }
-    Some((out, resp.response.rect))
-}
-
-/// Render optional EO Tools as a **floating resizable window** when active and
-/// `placement == EoToolPlacement::Floating`.
+/// Render optional EO Tools as a **floating resizable window** when active.
 pub(crate) fn show_eo_tools_floating(
     ctx: &egui::Context,
     mut inputs: EoToolsInputs<'_>,
 ) -> Option<(EoToolsFrameOutput, egui::Rect)> {
     let tool = inputs.state.active_tool?;
-    if inputs.state.placement != EoToolPlacement::Floating {
-        return None;
-    }
     let mut out = EoToolsFrameOutput {
         close_requested: false,
         eo_actions: Vec::new(),

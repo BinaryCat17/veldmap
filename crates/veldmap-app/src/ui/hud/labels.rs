@@ -3,9 +3,8 @@
 
 use eframe::egui;
 
+use crate::ui::theme;
 use crate::vectors::{EditHandleKind, ProjectedEditHandle, ProjectedVectorLabel};
-
-use super::{HUD_INK_PRIMARY, HUD_PANEL_BG};
 
 const LABEL_PAD_X_PT: f32 = 5.0;
 const LABEL_PAD_Y_PT: f32 = 2.0;
@@ -23,7 +22,7 @@ pub(crate) fn paint_vector_labels(
     let clipped = painter.with_clip_rect(viewport_rect);
     for label in labels {
         let font_id = egui::FontId::proportional(label.font_size_pt);
-        let galley = clipped.layout_no_wrap(label.text.clone(), font_id, HUD_INK_PRIMARY);
+        let galley = clipped.layout_no_wrap(label.text.clone(), font_id, theme::TEXT_PRIMARY);
         let text_size = galley.size();
         let center = egui::pos2(label.screen_pos[0], label.screen_pos[1]);
         let pill_rect = egui::Rect::from_center_size(
@@ -39,7 +38,7 @@ pub(crate) fn paint_vector_labels(
             label.accent_rgb[2],
             150,
         );
-        clipped.rect_filled(pill_rect, 4.0, HUD_PANEL_BG);
+        clipped.rect_filled(pill_rect, 4.0, theme::GLASS_PANEL_BG);
         clipped.rect_stroke(
             pill_rect,
             4.0,
@@ -47,7 +46,7 @@ pub(crate) fn paint_vector_labels(
             egui::StrokeKind::Inside,
         );
         let text_pos = egui::pos2(center.x - text_size.x * 0.5, center.y - text_size.y * 0.5);
-        clipped.galley(text_pos, galley, HUD_INK_PRIMARY);
+        clipped.galley(text_pos, galley, theme::TEXT_PRIMARY);
     }
 }
 

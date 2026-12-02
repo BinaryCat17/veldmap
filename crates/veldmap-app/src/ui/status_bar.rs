@@ -1,18 +1,27 @@
-//! Bottom GIS status bar displaying cursor geodetic coordinates & compact
-//! MGRS, zoom-invariant native overlay pixel readouts, camera center, altitude,
-//! heading, viewport GSD, native source pixel size, and transient copy/export
-//! notices in a strictly single-line fixed-height layout.
+//! Slim `24 pt` bottom GIS status bar displaying cursor geodetic coordinates &
+//! compact MGRS, zoom-invariant native overlay pixel readouts, camera center,
+//! altitude, heading, viewport GSD, native source pixel size (with plain-English
+//! hover tooltips), compact clickable `© Credits` attribution popover, and ONE
+//! unified `[Online / Metered / Offline ▾]` Network pill housing streaming
+//! activity, session MB, Metered pause, and Offline mode.
 
 use eframe::egui;
 use veldmap_core::geo::Camera;
 
-use crate::format;
+use crate::basemap::BasemapStatusSnapshot;
+use crate::format::{self, format_bytes};
 use crate::layers::{BandChannelSample, BandMathReadout, CursorReadout, CursorReadoutValue};
 
-/// User intent emitted by the bottom GIS status bar (quiet `Offline Mode` pill).
+use super::theme;
+use super::widgets::section_header;
+use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+
+/// User intent emitted by the bottom GIS status bar (unified Network pill).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatusBarAction {
     SetOfflineMode(bool),
+    SetAutoStreamPaused(bool),
+    RetryLive,
 }
 
 /// Read-only inputs rendered by the bottom GIS status bar.
@@ -26,6 +35,11 @@ pub(crate) struct StatusBarInputs<'a> {
     pub(crate) status_notice: Option<&'a str>,
     pub(crate) offline_mode: bool,
     pub(crate) offline_locked: bool,
+    pub(crate) auto_stream_paused: bool,
+    pub(crate) received_bytes: u64,
+    pub(crate) active_basemap_live: bool,
+    pub(crate) basemap_status: &'a BasemapStatusSnapshot,
+    pub(crate) basemap_attribution: Option<&'a str>,
     /// Loopback endpoint label (e.g. `"127.0.0.1:54321"`) when the opt-in
     /// dev-remote bridge is active; `None` in normal production runs.
     pub(crate) dev_remote_endpoint: Option<&'a str>,
@@ -284,63 +298,249 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
             ),
             None => "Cursor: Off globe".to_owned(),
         };
-        ui.monospace(cursor_text).on_hover_text(
+        ui.label(
+            egui::RichText::new(cursor_text)
+                .small()
+                .monospace()
+                .color(theme::TEXT_PRIMARY),
+        )
+        .on_hover_text(
             "Right-click globe or press Ctrl/Cmd+Shift+C to copy coordinates (DD / DMS / MGRS)",
         );
 
         if let Some(readout) = cursor_readout {
             ui.separator();
             let (val_text, tip) = format_cursor_readout(readout, true);
-            ui.monospace(val_text).on_hover_text(tip);
+            ui.label(
+                egui::RichText::new(val_text)
+                    .small()
+                    .monospace()
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .on_hover_text(tip);
         }
 
         ui.separator();
         let (clat, clon) = camera.center();
-        ui.monospace(format!("Center: {}", format::format_lat_lon(clat, clon)));
+        ui.label(
+            egui::RichText::new(format!("Center: {}", format::format_lat_lon(clat, clon)))
+                .small()
+                .monospace()
+                .color(theme::TEXT_MUTED),
+        );
         ui.separator();
 
-        ui.monospace(format!(
-            "Alt: {}",
-            format::format_distance_m(camera.height_m())
-        ));
+        ui.label(
+            egui::RichText::new(format!(
+                "Alt: {}",
+                format::format_distance_m(camera.height_m())
+            ))
+            .small()
+            .monospace()
+            .color(theme::TEXT_MUTED),
+        );
 
         let heading = camera.heading_deg();
         if heading.abs() > 0.05 {
             ui.separator();
-            ui.monospace(format!("Hdg: {heading:+.1}°"));
+            ui.label(
+                egui::RichText::new(format!("Hdg: {heading:+.1}°"))
+                    .small()
+                    .monospace()
+                    .color(theme::TEXT_MUTED),
+            );
         }
 
         ui.separator();
         let mpp = camera.metres_per_pixel(viewport_height_px);
-        ui.monospace(format!("GSD: {}", format::format_resolution(mpp)));
+        ui.label(
+            egui::RichText::new(format!("GSD: {}", format::format_resolution(mpp)))
+                .small()
+                .monospace()
+                .color(theme::TEXT_MUTED),
+        )
+        .on_hover_text(
+            "Ground Sample Distance — ground width represented by one screen pixel at the current zoom level",
+        );
 
         let source_px = cursor_readout
             .and_then(|r| r.source_pixel_size_m)
             .or(topmost_source_px);
         if let Some((mx, my)) = source_px {
             ui.separator();
-            ui.monospace(format!("Src: {}", format::format_source_pixel_size(mx, my)));
+            ui.label(
+                egui::RichText::new(format!("Src: {}", format::format_source_pixel_size(mx, my)))
+                    .small()
+                    .monospace()
+                    .color(theme::TEXT_MUTED),
+            )
+            .on_hover_text("Native ground pixel size of the topmost visible raster layer");
         }
     });
 }
 
-/// Render the bottom GIS status bar in a strictly single-line layout (never
-/// wrapping or resizing the globe viewport), right-pinning transient notices
-/// and the single quiet `Offline Mode` pill so networking state stays visible
-/// without duplicating controls in the top toolbar.
+fn show_credits_popover(ui: &mut egui::Ui, attribution: Option<&str>) {
+    let text = attribution
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("VeldMap WGS84 Globe · Bundled NASA Blue Marble Next Generation");
+    ui.menu_button(
+        egui::RichText::new("© Credits")
+            .small()
+            .color(theme::TEXT_MUTED),
+        |ui| {
+            ui.set_max_width(340.0);
+            section_header(ui, "DATA & IMAGERY CREDITS");
+            ui.separator();
+            ui.label(egui::RichText::new(text).small().color(theme::TEXT_PRIMARY));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Natural Earth 1:10m offline gazetteer (Public Domain) · Copernicus Sentinel-2 L2A & COP-DEM GLO-30 when streamed.",
+                )
+                .small()
+                .color(theme::TEXT_MUTED),
+            );
+        },
+    );
+}
+
+fn show_unified_network_pill(
+    ui: &mut egui::Ui,
+    inputs: StatusBarInputs<'_>,
+) -> Option<StatusBarAction> {
+    let mut emitted = None;
+    let net = &inputs.basemap_status.stream;
+    let active_transfers = net.in_flight + net.queued;
+    let effective_offline = inputs.offline_mode || inputs.basemap_status.offline_mode;
+    let effective_paused = inputs.auto_stream_paused || inputs.basemap_status.streaming_paused;
+    let live_has_error = inputs.active_basemap_live
+        && (inputs.basemap_status.live_pipeline_error.is_some()
+            || inputs.basemap_status.config_error.is_some());
+
+    let (pill_label, pill_color) = if inputs.offline_locked {
+        ("Offline (locked)".to_owned(), WARN_TEXT_COLOR)
+    } else if effective_offline {
+        ("Offline ▾".to_owned(), WARN_TEXT_COLOR)
+    } else if effective_paused {
+        ("Metered ▾".to_owned(), WARN_TEXT_COLOR)
+    } else if live_has_error {
+        ("Net error ▾".to_owned(), ERROR_TEXT_COLOR)
+    } else if inputs.active_basemap_live && net.offline {
+        ("Offline (fallback) ▾".to_owned(), WARN_TEXT_COLOR)
+    } else if inputs.active_basemap_live && net.failed_count > 0 {
+        ("Tile error ▾".to_owned(), WARN_TEXT_COLOR)
+    } else if active_transfers > 0 {
+        (format!("Online ({active_transfers}) ▾"), BADGE_RECIPE_COLOR)
+    } else {
+        ("Online ▾".to_owned(), theme::TEXT_PRIMARY)
+    };
+
+    if inputs.offline_locked {
+        ui.add_enabled(
+            false,
+            egui::Button::selectable(true, egui::RichText::new(pill_label).small().color(pill_color))
+                .small(),
+        )
+        .on_disabled_hover_text(
+            "Launched in air-gap offline mode (--offline / VELDMAP_OFFLINE=1); networking is disabled.",
+        );
+        return None;
+    }
+
+    ui.menu_button(
+        egui::RichText::new(pill_label).small().color(pill_color),
+        |ui| {
+            ui.set_min_width(240.0);
+            ui.horizontal(|ui| {
+                section_header(ui, "NETWORK & STREAMING");
+                if active_transfers > 0 && !effective_offline {
+                    ui.spinner();
+                }
+            });
+            ui.separator();
+
+            // Telemetry line: session traffic + active transfers.
+            let rx_text = format!(
+                "Session data: {}  ·  Active transfers: {}",
+                format_bytes(inputs.received_bytes),
+                active_transfers
+            );
+            ui.label(
+                egui::RichText::new(rx_text)
+                    .small()
+                    .monospace()
+                    .color(theme::TEXT_MUTED),
+            );
+
+            // Live error / fallback notices + Retry button.
+            if let Some(err) = inputs
+                .basemap_status
+                .live_pipeline_error
+                .as_deref()
+                .or(inputs.basemap_status.config_error.as_deref())
+            {
+                ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
+            } else if net.offline || net.failed_count > 0 {
+                let err_msg = net
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("Network unreachable; showing warm cached tiles / fallback.");
+                ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(err_msg).small());
+                if ui.small_button("Retry Live Tiles").clicked() {
+                    emitted = Some(StatusBarAction::RetryLive);
+                    ui.close();
+                }
+            }
+
+            ui.separator();
+
+            // Metered Pause toggle.
+            let mut metered = inputs.auto_stream_paused;
+            if ui
+                .checkbox(&mut metered, "Metered (Pause background streaming)")
+                .on_hover_text(
+                    "Pause background live tile streaming while keeping warm caches and explicit STAC search, geocode, and Click-to-Inspect active",
+                )
+                .changed()
+            {
+                emitted = Some(StatusBarAction::SetAutoStreamPaused(metered));
+            }
+
+            // Offline Mode toggle.
+            let mut offline = inputs.offline_mode;
+            if ui
+                .checkbox(&mut offline, "Offline Mode (Cache only)")
+                .on_hover_text(
+                    "Block all outgoing HTTP fetches while serving warm SQLite caches and bundled imagery",
+                )
+                .changed()
+            {
+                emitted = Some(StatusBarAction::SetOfflineMode(offline));
+            }
+        },
+    );
+
+    emitted
+}
+
+/// Render the slim `24 pt` bottom GIS status bar in a strictly single-line
+/// layout (never wrapping or resizing the globe viewport), housing monospace
+/// coordinates/GSD/Src readouts, clickable `© Credits` popover, and ONE unified
+/// `[Online / Metered / Offline ▾]` Network pill.
 pub(crate) fn show_status_bar(
     ui: &mut egui::Ui,
     inputs: StatusBarInputs<'_>,
 ) -> Option<StatusBarAction> {
     let mut action = None;
-    let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 2));
+    let frame = egui::Frame::NONE
+        .fill(theme::STATUS_BAR_BG)
+        .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER))
+        .inner_margin(egui::Margin::symmetric(8, 2));
     egui::Panel::bottom("gis_status_bar")
         .frame(frame)
         .exact_size(24.0)
         .show(ui, |ui| {
-            // Strictly single-line clipped layout so hovering multi-band layers
-            // or showing MGRS never wraps, resizes the globe viewport, or
-            // reallocates GPU offscreen/scratch targets.
             ui.set_clip_rect(ui.max_rect());
             let (_, right_action) = egui::Sides::new()
                 .shrink_left()
@@ -353,61 +553,18 @@ pub(crate) fn show_status_bar(
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let mut emitted = None;
-                        if inputs.offline_locked {
-                            ui.add_enabled(
-                                false,
-                                egui::Button::selectable(
-                                    true,
-                                    egui::RichText::new("Offline (locked)")
-                                        .small()
-                                        .color(super::WARN_TEXT_COLOR),
-                                )
-                                .small(),
-                            )
-                            .on_disabled_hover_text(
-                                "Launched in air-gap offline mode (--offline / VELDMAP_OFFLINE=1); networking is disabled.",
-                            );
-                        } else if inputs.offline_mode {
-                            if ui
-                                .add(
-                                    egui::Button::selectable(
-                                        true,
-                                        egui::RichText::new("Offline")
-                                            .small()
-                                            .color(super::WARN_TEXT_COLOR),
-                                    )
-                                    .small(),
-                                )
-                                .on_hover_text(
-                                    "Offline Mode active (blocks outgoing HTTP fetches while serving warm SQLite caches). Click to go Online.",
-                                )
-                                .clicked()
-                            {
-                                emitted = Some(StatusBarAction::SetOfflineMode(false));
-                            }
-                        } else if ui
-                            .add(
-                                egui::Button::selectable(
-                                    false,
-                                    egui::RichText::new("Online").small().weak(),
-                                )
-                                .small(),
-                            )
-                            .on_hover_text(
-                                "Online — click to switch to Offline Mode (blocks outgoing HTTP fetches while serving warm SQLite caches)",
-                            )
-                            .clicked()
-                        {
-                            emitted = Some(StatusBarAction::SetOfflineMode(true));
-                        }
+                        let emitted = show_unified_network_pill(ui, inputs);
+
+                        ui.separator();
+                        show_credits_popover(ui, inputs.basemap_attribution);
 
                         if let Some(endpoint) = inputs.dev_remote_endpoint {
+                            ui.separator();
                             ui.label(
                                 egui::RichText::new("[REMOTE]")
                                     .small()
                                     .monospace()
-                                    .color(super::WARN_TEXT_COLOR),
+                                    .color(WARN_TEXT_COLOR),
                             )
                             .on_hover_text(format!(
                                 "Dev remote control active on {endpoint} (--dev-remote / VELDMAP_DEV_REMOTE=1)."
@@ -416,16 +573,19 @@ pub(crate) fn show_status_bar(
 
                         if let Some(notice) = inputs.status_notice {
                             ui.separator();
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(notice)
-                                        .color(super::BADGE_RECIPE_COLOR)
-                                        .monospace()
-                                        .small(),
+                            ui.scope(|ui| {
+                                ui.set_max_width(260.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(notice)
+                                            .color(BADGE_RECIPE_COLOR)
+                                            .monospace()
+                                            .small(),
+                                    )
+                                    .truncate(),
                                 )
-                                .truncate(),
-                            )
-                            .on_hover_text(notice);
+                                .on_hover_text(notice);
+                            });
                         }
                         emitted
                     },

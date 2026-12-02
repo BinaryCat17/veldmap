@@ -352,109 +352,153 @@ fn show_advanced_eo_tools_section(
     }
 }
 
-/// Render the collapsible left **Lenses & Sources Sidebar** and return
-/// action-only intents alongside its settled panel bounding rect.
-pub(crate) fn show_sidebar_panel(
-    ui: &mut egui::Ui,
-    inputs: SidebarInputs<'_>,
-) -> (SidebarFrameOutput, egui::Rect) {
+fn show_sidebar_inner(ui: &mut egui::Ui, inputs: SidebarInputs<'_>) -> SidebarFrameOutput {
     let mut close_requested = false;
     let mut sidebar_actions = Vec::new();
     let mut layer_actions = Vec::new();
 
+    ui.horizontal(|ui| {
+        ui.strong("Layers & Sources");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("×")
+                .on_hover_text("Hide Layers panel (L)")
+                .clicked()
+            {
+                close_requested = true;
+            }
+        });
+    });
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt("lenses_sources_sidebar_scroll")
+        .show(ui, |ui| {
+            show_lenses_section(
+                ui,
+                inputs.layer_summaries,
+                &mut layer_actions,
+                &mut sidebar_actions,
+            );
+            ui.separator();
+
+            show_terrain_drape_section(
+                ui,
+                inputs.layer_summaries,
+                &mut layer_actions,
+                &mut sidebar_actions,
+            );
+            ui.separator();
+
+            if let Some(err) = inputs.layers_state.error().map(str::to_owned) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ERROR_TEXT_COLOR, &err);
+                });
+                ui.horizontal(|ui| {
+                    if let Some(path) = inputs.layers_state.failed_unbound_path().cloned()
+                        && ui.small_button("Assign CRS…").clicked()
+                    {
+                        layer_actions.push(LayerUiAction::OpenCrsPickerForPendingPath(path));
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        inputs.layers_state.clear_error();
+                    }
+                });
+                ui.separator();
+            }
+
+            show_unavailable_session_banner(ui, inputs.unavailable_notices, &mut layer_actions);
+
+            sources::show_sources_section(
+                ui,
+                inputs.layer_summaries,
+                inputs.vector_summaries,
+                inputs.xyz_overlays,
+                inputs.xyz_profile_names,
+                &mut layer_actions,
+                &mut sidebar_actions,
+            );
+
+            ui.separator();
+            show_advanced_eo_tools_section(
+                ui,
+                inputs.active_eo_tool,
+                inputs.layers_state,
+                inputs.state,
+                &mut sidebar_actions,
+                &mut layer_actions,
+            );
+        });
+
+    SidebarFrameOutput {
+        close_requested,
+        sidebar_actions,
+        layer_actions,
+    }
+}
+
+/// Render the floating dark-glass left Layers card (`276 pt`, `Order::Background`,
+/// `.interactable(true)`, anchored to `viewport_rect`) wrapping the sidebar
+/// until Stage 2C replaces it with the unified Layers card.
+pub(crate) fn show_sidebar_floating(
+    ctx: &egui::Context,
+    viewport_rect: egui::Rect,
+    inputs: SidebarInputs<'_>,
+) -> (SidebarFrameOutput, egui::Rect) {
+    let width = super::shell::floating_left_panel_width(viewport_rect.width());
+    let top_y = viewport_rect.top() + super::shell::TOP_CHROME_OFFSET_PT;
+    let height = (viewport_rect.bottom() - top_y - super::shell::SHELL_MARGIN_PT).max(160.0);
+    let pos = egui::pos2(viewport_rect.left() + super::shell::SHELL_MARGIN_PT, top_y);
+
+    let area_resp = egui::Area::new(egui::Id::unique("floating_left_layers_card"))
+        .order(egui::Order::Background)
+        .fixed_pos(pos)
+        .constrain_to(viewport_rect)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let mut out_opt = None;
+            let frame_resp = super::widgets::floating_card_frame()
+                .show(ui, |ui| {
+                    let inner_w = (width - 20.0).max(200.0);
+                    let inner_h = (height - 20.0).max(140.0);
+                    ui.set_min_size(egui::vec2(inner_w, inner_h));
+                    ui.set_max_size(egui::vec2(inner_w, inner_h));
+                    out_opt = Some(show_sidebar_inner(ui, inputs));
+                })
+                .response;
+            let out = out_opt.unwrap_or(SidebarFrameOutput {
+                close_requested: false,
+                sidebar_actions: Vec::new(),
+                layer_actions: Vec::new(),
+            });
+            (out, frame_resp.rect)
+        });
+    area_resp.inner
+}
+
+/// Render the collapsible left **Lenses & Sources Sidebar** (retained for
+/// headless sidebar unit tests until Stage 2C).
+#[cfg(test)]
+pub(crate) fn show_sidebar_panel(
+    ui: &mut egui::Ui,
+    inputs: SidebarInputs<'_>,
+) -> (SidebarFrameOutput, egui::Rect) {
+    let mut out_opt = None;
     let panel_resp = egui::Panel::left("lenses_sources_sidebar")
         .resizable(true)
         .default_size(310.0)
         .min_size(240.0)
         .max_size(480.0)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Lenses & Sources");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Hide Lenses & Sources sidebar")
-                        .clicked()
-                    {
-                        close_requested = true;
-                    }
-                });
-            });
-            ui.separator();
-
-            egui::ScrollArea::vertical()
-                .id_salt("lenses_sources_sidebar_scroll")
-                .show(ui, |ui| {
-                    show_lenses_section(
-                        ui,
-                        inputs.layer_summaries,
-                        &mut layer_actions,
-                        &mut sidebar_actions,
-                    );
-                    ui.separator();
-
-                    show_terrain_drape_section(
-                        ui,
-                        inputs.layer_summaries,
-                        &mut layer_actions,
-                        &mut sidebar_actions,
-                    );
-                    ui.separator();
-
-                    if let Some(err) = inputs.layers_state.error().map(str::to_owned) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(ERROR_TEXT_COLOR, &err);
-                        });
-                        ui.horizontal(|ui| {
-                            if let Some(path) = inputs.layers_state.failed_unbound_path().cloned()
-                                && ui.small_button("Assign CRS…").clicked()
-                            {
-                                layer_actions
-                                    .push(LayerUiAction::OpenCrsPickerForPendingPath(path));
-                            }
-                            if ui.small_button("Dismiss").clicked() {
-                                inputs.layers_state.clear_error();
-                            }
-                        });
-                        ui.separator();
-                    }
-
-                    show_unavailable_session_banner(
-                        ui,
-                        inputs.unavailable_notices,
-                        &mut layer_actions,
-                    );
-
-                    sources::show_sources_section(
-                        ui,
-                        inputs.layer_summaries,
-                        inputs.vector_summaries,
-                        inputs.xyz_overlays,
-                        inputs.xyz_profile_names,
-                        &mut layer_actions,
-                        &mut sidebar_actions,
-                    );
-
-                    ui.separator();
-                    show_advanced_eo_tools_section(
-                        ui,
-                        inputs.active_eo_tool,
-                        inputs.layers_state,
-                        inputs.state,
-                        &mut sidebar_actions,
-                        &mut layer_actions,
-                    );
-                });
+            out_opt = Some(show_sidebar_inner(ui, inputs));
         });
 
-    (
-        SidebarFrameOutput {
-            close_requested,
-            sidebar_actions,
-            layer_actions,
-        },
-        panel_resp.response.rect,
-    )
+    let out = out_opt.unwrap_or(SidebarFrameOutput {
+        close_requested: false,
+        sidebar_actions: Vec::new(),
+        layer_actions: Vec::new(),
+    });
+    (out, panel_resp.response.rect)
 }
 
 #[cfg(test)]

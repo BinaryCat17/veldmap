@@ -1,102 +1,147 @@
-//! Baseline GIS HUD widgets: dynamic metric scale bar, North compass /
-//! Reset-North control, scientific colorbar legend, basemap attribution badge,
-//! globe coordinate context menu, and split-screen Swipe curtain & controls bar.
+//! Inset-aware GIS HUD widgets: dynamic metric scale bar, scientific colorbar
+//! legend, top-left analytical provenance pill, globe coordinate context menu,
+//! vector labels, edit handles, and split-screen Swipe curtain.
 
 mod labels;
-mod swipe;
+pub(crate) mod provenance;
+pub(crate) mod swipe;
 
 use eframe::egui;
 
 use crate::colormap::ColorbarInfo;
 use crate::format::{self, compute_scale_bar};
+use crate::ui::theme;
 use crate::ui::widgets::paint_colormap_ramp;
 
 pub(crate) use labels::{paint_edit_handles, paint_vector_labels};
-pub(crate) use swipe::{SwipeHudAction, SwipeHudMode, paint_swipe_curtain, show_swipe_controls};
+pub(crate) use provenance::show_provenance_pill;
+pub(crate) use swipe::{SwipeHudAction, SwipeHudMode, paint_swipe_curtain};
 
-pub(super) const HUD_PANEL_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(11, 19, 32, 196);
-pub(super) const HUD_PANEL_BG_HOVER: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(26, 40, 62, 224);
-const HUD_ATTRIBUTION_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(10, 16, 26, 175);
-const HUD_BORDER_SUBTLE: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(168, 185, 155, 110);
-pub(super) const HUD_BORDER_STRONG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(168, 185, 155, 140);
-pub(super) const HUD_INK_PRIMARY: egui::Color32 = egui::Color32::from_rgb(245, 242, 232);
-const HUD_ATTRIBUTION_TEXT: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(235, 240, 246, 235);
-const COMPASS_NEEDLE_NORTH: egui::Color32 = egui::Color32::from_rgb(220, 78, 66);
-const COMPASS_NEEDLE_SOUTH: egui::Color32 = egui::Color32::from_rgb(210, 215, 220);
-
-const SCALE_BAR_MARGIN_PT: f32 = 16.0;
+const SCALE_BAR_MARGIN_X_PT: f32 = 10.0;
+const SCALE_BAR_MARGIN_BOTTOM_PT: f32 = 10.0;
 const SCALE_BAR_PAD_X_PT: f32 = 10.0;
-const SCALE_BAR_GAP_PT: f32 = 16.0;
 const SCALE_BAR_MIN_WIDTH_PT: f32 = 48.0;
 const SCALE_BAR_MAX_WIDTH_PT: f32 = 160.0;
+const COLORBAR_MIN_WIDTH_PT: f32 = 176.0;
+const COLORBAR_MAX_WIDTH_PT: f32 = 250.0;
 
 fn scale_bar_max_width(available_width: f32) -> f32 {
-    (available_width * 0.35).clamp(SCALE_BAR_MIN_WIDTH_PT, SCALE_BAR_MAX_WIDTH_PT)
+    (available_width * 0.32).clamp(SCALE_BAR_MIN_WIDTH_PT, SCALE_BAR_MAX_WIDTH_PT)
+}
+
+fn colorbar_box_width(available_width: f32) -> f32 {
+    (available_width * 0.28).clamp(COLORBAR_MIN_WIDTH_PT, COLORBAR_MAX_WIDTH_PT)
 }
 
 pub(super) fn paint_hud_card(painter: &egui::Painter, rect: egui::Rect) {
-    painter.rect_filled(rect, 6.0, HUD_PANEL_BG);
-    painter.rect_stroke(
-        rect,
-        6.0,
-        egui::Stroke::new(1.0, HUD_BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
+    theme::paint_glass_card(painter, rect, 6.0);
 }
 
-/// Horizontal screen width in logical points reserved on the bottom-left for
-/// the metric scale bar plus spacing, so right-aligned viewport overlays (e.g.
-/// the basemap attribution pill) never collide with it.
-fn scale_bar_reserved_width(viewport_width_pt: f32) -> f32 {
-    let max_bar_w = scale_bar_max_width(viewport_width_pt);
-    SCALE_BAR_MARGIN_PT + max_bar_w + SCALE_BAR_PAD_X_PT * 2.0 + SCALE_BAR_GAP_PT
+/// Compute the bottom Y baseline for bottom-left HUD cards (Scale Bar and
+/// Colorbar) so that whenever they would horizontally encroach within `12 pt`
+/// of a visible floating bottom-center `timeline_rect`, both stack cleanly
+/// above `timeline_rect.top() - 8.0`.
+pub(crate) fn resolve_bottom_left_hud_baseline(
+    viewport_rect: egui::Rect,
+    safe_rect: egui::Rect,
+    timeline_rect: Option<egui::Rect>,
+    max_card_width: f32,
+) -> f32 {
+    let default_bottom = viewport_rect.bottom() - SCALE_BAR_MARGIN_BOTTOM_PT;
+    if let Some(tl) = timeline_rect {
+        let left_x = safe_rect.left() + SCALE_BAR_MARGIN_X_PT;
+        if left_x + max_card_width + 12.0 > tl.left() {
+            return (tl.top() - 8.0).min(default_bottom);
+        }
+    }
+    default_bottom
 }
 
-/// Remaining horizontal width in logical points available to right-aligned
-/// bottom-edge viewport overlays (e.g. attribution pill) without colliding
-/// with the bottom-left scale bar.
-fn available_right_overlay_width(viewport_width_pt: f32, pad_x: f32, margin: f32) -> f32 {
-    viewport_width_pt - scale_bar_reserved_width(viewport_width_pt) - (pad_x * 2.0 + margin)
-}
-
-/// Paint a crisp floating dynamic metric scale bar in the bottom-left corner
-/// of `viewport_rect`, returning its painted bounding rectangle if visible.
-pub(crate) fn paint_scale_bar(
+/// Paint the bottom-left dynamic metric scale bar and optional scientific
+/// colorbar stacked cleanly above it, automatically lifting above
+/// `timeline_rect.top() - 8` whenever the floating Timeline horizontally
+/// encroaches. Returns `(scale_rect, colorbar_rect)`.
+pub(crate) fn paint_bottom_left_huds(
     painter: &egui::Painter,
     viewport_rect: egui::Rect,
+    safe_rect: egui::Rect,
+    timeline_rect: Option<egui::Rect>,
     m_per_pt: f64,
-) -> Option<egui::Rect> {
+    colorbar: Option<&ColorbarInfo>,
+) -> (Option<egui::Rect>, Option<egui::Rect>) {
+    let scale_candidate = compute_scale_bar_dims(safe_rect, m_per_pt);
+    let cb_width = colorbar
+        .filter(|_| safe_rect.width() >= 210.0 && safe_rect.height() >= 120.0)
+        .map(|_| colorbar_box_width(safe_rect.width()).min((safe_rect.width() - 20.0).max(160.0)));
+
+    let max_card_w = scale_candidate
+        .as_ref()
+        .map_or(0.0_f32, |(_, _, box_w)| *box_w)
+        .max(cb_width.unwrap_or(0.0));
+
+    let bottom_y =
+        resolve_bottom_left_hud_baseline(viewport_rect, safe_rect, timeline_rect, max_card_w);
+
+    let scale_rect = scale_candidate.map(|(label, bar_w, box_w)| {
+        paint_scale_bar_at(
+            painter,
+            safe_rect.left() + SCALE_BAR_MARGIN_X_PT,
+            bottom_y,
+            &label,
+            bar_w,
+            box_w,
+        )
+    });
+
+    let colorbar_rect = if let (Some(info), Some(box_w)) = (colorbar, cb_width) {
+        let cb_bottom = scale_rect.map_or(bottom_y, |sr| sr.top() - 8.0);
+        paint_colorbar_at(
+            painter,
+            safe_rect.left() + SCALE_BAR_MARGIN_X_PT,
+            cb_bottom,
+            box_w,
+            info,
+        )
+    } else {
+        None
+    };
+
+    (scale_rect, colorbar_rect)
+}
+
+fn compute_scale_bar_dims(safe_rect: egui::Rect, m_per_pt: f64) -> Option<(String, f32, f32)> {
     if !m_per_pt.is_finite()
         || m_per_pt <= 0.0
-        || viewport_rect.width() < 120.0
-        || viewport_rect.height() < 80.0
+        || safe_rect.width() < 120.0
+        || safe_rect.height() < 80.0
     {
         return None;
     }
-    let max_width_pt = scale_bar_max_width(viewport_rect.width());
+    let max_width_pt = scale_bar_max_width(safe_rect.width());
     // Hide the tangent-plane scale bar at extreme orbital zoom where the bar
     // would exceed 10,000 km and no longer reflects curved planetary scale.
     if m_per_pt * f64::from(max_width_pt) > 10_000_000.0 {
         return None;
     }
     let (label, bar_w) = compute_scale_bar(m_per_pt, max_width_pt);
-    let margin = SCALE_BAR_MARGIN_PT;
+    let box_w = bar_w + SCALE_BAR_PAD_X_PT * 2.0;
+    Some((label, bar_w, box_w))
+}
+
+fn paint_scale_bar_at(
+    painter: &egui::Painter,
+    left_x: f32,
+    bottom_y: f32,
+    label: &str,
+    bar_w: f32,
+    box_w: f32,
+) -> egui::Rect {
     let pad_x = SCALE_BAR_PAD_X_PT;
     let pad_y = 6.0;
-    let box_w = bar_w + pad_x * 2.0;
     let box_h = 34.0;
 
     let box_rect = egui::Rect::from_min_size(
-        egui::pos2(
-            viewport_rect.left() + margin,
-            viewport_rect.bottom() - margin - box_h,
-        ),
+        egui::pos2(left_x, bottom_y - box_h),
         egui::vec2(box_w, box_h),
     );
 
@@ -105,7 +150,7 @@ pub(crate) fn paint_scale_bar(
     let y_bar = box_rect.bottom() - pad_y - 3.0;
     let x0 = box_rect.left() + pad_x;
     let x1 = x0 + bar_w;
-    let stroke = egui::Stroke::new(2.0, HUD_INK_PRIMARY);
+    let stroke = egui::Stroke::new(2.0, theme::TEXT_PRIMARY);
 
     painter.line_segment([egui::pos2(x0, y_bar), egui::pos2(x1, y_bar)], stroke);
     painter.line_segment(
@@ -122,135 +167,9 @@ pub(crate) fn paint_scale_bar(
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::monospace(12.0),
-        HUD_INK_PRIMARY,
+        theme::TEXT_PRIMARY,
     );
-    Some(box_rect)
-}
-
-/// Interactive floating North compass dial in the top-right corner of
-/// `viewport_rect`. Hosted in a `Background`-ordered `egui::Area` so it sits
-/// cleanly above the `CentralPanel` globe (capturing clicks/hovers) while
-/// staying strictly beneath floating `Order::Middle` windows.
-pub(crate) fn show_north_compass(
-    ctx: &egui::Context,
-    viewport_rect: egui::Rect,
-    heading_deg: f64,
-) -> (bool, egui::Rect) {
-    let size = 48.0;
-    let margin = 16.0;
-    let pos = egui::pos2(
-        viewport_rect.right() - margin - size,
-        viewport_rect.top() + margin,
-    );
-
-    let area_resp = egui::Area::new(egui::Id::unique("north_compass_overlay"))
-        .order(egui::Order::Background)
-        .fixed_pos(pos)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let (compass_rect, response) =
-                ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
-            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let painter = ui.painter();
-            let center = compass_rect.center();
-            let radius = size * 0.5;
-            let bg = if response.hovered() {
-                HUD_PANEL_BG_HOVER
-            } else {
-                HUD_PANEL_BG
-            };
-            painter.circle_filled(center, radius, bg);
-            painter.circle_stroke(center, radius, egui::Stroke::new(1.0, HUD_BORDER_STRONG));
-
-            // Needle points toward geographic North (rotated counter-clockwise by heading).
-            let angle = -(heading_deg as f32).to_radians();
-            let (sin_a, cos_a) = angle.sin_cos();
-            let rot = |dx: f32, dy: f32| {
-                egui::pos2(
-                    center.x + dx * cos_a - dy * sin_a,
-                    center.y + dx * sin_a + dy * cos_a,
-                )
-            };
-
-            let tip_n = rot(0.0, -radius * 0.48);
-            let tip_s = rot(0.0, radius * 0.52);
-            let left = rot(-4.0, 0.0);
-            let right = rot(4.0, 0.0);
-
-            painter.add(egui::Shape::convex_polygon(
-                vec![tip_n, right, left],
-                COMPASS_NEEDLE_NORTH,
-                egui::Stroke::NONE,
-            ));
-            painter.add(egui::Shape::convex_polygon(
-                vec![tip_s, left, right],
-                COMPASS_NEEDLE_SOUTH,
-                egui::Stroke::NONE,
-            ));
-            painter.text(
-                rot(0.0, -radius * 0.72),
-                egui::Align2::CENTER_CENTER,
-                "N",
-                egui::FontId::proportional(9.5),
-                egui::Color32::WHITE,
-            );
-
-            let clicked = response.clicked();
-            response.on_hover_text(format!(
-                "Heading: {heading_deg:.1}°\nClick or press N to reset North"
-            ));
-            (clicked, compass_rect)
-        });
-
-    area_resp.inner
-}
-
-/// Paint a compact, high-contrast attribution pill in the bottom-right corner
-/// of the globe viewport so NASA GIBS and EOX CC BY-NC-SA 4.0 credits remain visible
-/// without overlapping the bottom-left metric scale bar at narrow widths.
-/// Returns its painted bounding rectangle if visible.
-pub(crate) fn paint_attribution_badge(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    attribution: &str,
-) -> Option<egui::Rect> {
-    if attribution.is_empty() || rect.height() < 60.0 {
-        return None;
-    }
-
-    let pad_x = 8.0;
-    let pad_y = 4.0;
-    let margin = 10.0;
-    let avail = available_right_overlay_width(rect.width(), pad_x, margin);
-    if avail < 100.0 {
-        return None;
-    }
-
-    let font = egui::FontId::proportional(11.0);
-    let max_width = avail.min(560.0);
-    let galley = painter.layout(
-        attribution.to_owned(),
-        font,
-        HUD_ATTRIBUTION_TEXT,
-        max_width,
-    );
-
-    let size = galley.size() + egui::vec2(pad_x * 2.0, pad_y * 2.0);
-    let badge_rect = egui::Rect::from_min_size(
-        egui::pos2(
-            rect.right() - margin - size.x,
-            rect.bottom() - margin - size.y,
-        ),
-        size,
-    );
-
-    painter.rect_filled(badge_rect, 4.0, HUD_ATTRIBUTION_BG);
-    painter.galley(
-        badge_rect.min + egui::vec2(pad_x, pad_y),
-        galley,
-        egui::Color32::WHITE,
-    );
-    Some(badge_rect)
+    box_rect
 }
 
 fn clean_colorbar_source_name(src: &str) -> &str {
@@ -366,27 +285,16 @@ pub(crate) fn truncate_header_to_width(
     best.unwrap_or_else(|| "…".to_owned())
 }
 
-/// Paint a floating horizontal colorbar HUD above the bottom-left scale bar
-/// (or anchored directly to the bottom-left margin when the scale bar is hidden
-/// at extreme orbital zoom) whenever the topmost active overlay is on a
-/// scientific (`R32Float`) track.
-pub(crate) fn paint_colorbar(
+fn paint_colorbar_at(
     painter: &egui::Painter,
-    viewport_rect: egui::Rect,
-    scale_rect: Option<egui::Rect>,
+    left_x: f32,
+    bottom_y: f32,
+    box_w: f32,
     info: &ColorbarInfo,
 ) -> Option<egui::Rect> {
-    if viewport_rect.width() < 260.0 || viewport_rect.height() < 150.0 {
-        return None;
-    }
-    let box_w = (viewport_rect.width() * 0.28).clamp(180.0, 260.0);
     let box_h = 54.0;
-    let margin_x = SCALE_BAR_MARGIN_PT;
-    let bottom_y = scale_rect.map_or(viewport_rect.bottom() - SCALE_BAR_MARGIN_PT, |sr| {
-        sr.top() - 8.0
-    });
     let box_rect = egui::Rect::from_min_size(
-        egui::pos2(viewport_rect.left() + margin_x, bottom_y - box_h),
+        egui::pos2(left_x, bottom_y - box_h),
         egui::vec2(box_w, box_h),
     );
 
@@ -398,11 +306,15 @@ pub(crate) fn paint_colorbar(
     let formatted_header = format_colorbar_header(info);
     let header = truncate_header_to_width(&formatted_header, max_header_w, |candidate| {
         painter
-            .layout_no_wrap(candidate.to_owned(), header_font.clone(), HUD_INK_PRIMARY)
+            .layout_no_wrap(
+                candidate.to_owned(),
+                header_font.clone(),
+                theme::TEXT_PRIMARY,
+            )
             .size()
             .x
     });
-    let galley = painter.layout_no_wrap(header, header_font, HUD_INK_PRIMARY);
+    let galley = painter.layout_no_wrap(header, header_font, theme::TEXT_PRIMARY);
     painter.with_clip_rect(box_rect.shrink(4.0)).galley(
         egui::pos2(box_rect.left() + pad_x, box_rect.top() + 5.0),
         galley,
@@ -417,7 +329,7 @@ pub(crate) fn paint_colorbar(
     painter.rect_stroke(
         bar_rect,
         1.0,
-        egui::Stroke::new(0.8, HUD_BORDER_SUBTLE),
+        egui::Stroke::new(0.8, theme::HAIRLINE_BORDER_STRONG),
         egui::StrokeKind::Inside,
     );
 
@@ -429,21 +341,21 @@ pub(crate) fn paint_colorbar(
         egui::Align2::LEFT_CENTER,
         format::format_scalar(info.min),
         tick_font.clone(),
-        HUD_INK_PRIMARY,
+        theme::TEXT_PRIMARY,
     );
     painter.text(
         egui::pos2(bar_rect.center().x, tick_y),
         egui::Align2::CENTER_CENTER,
         format::format_scalar(mid),
         tick_font.clone(),
-        HUD_INK_PRIMARY,
+        theme::TEXT_PRIMARY,
     );
     painter.text(
         egui::pos2(bar_rect.right(), tick_y),
         egui::Align2::RIGHT_CENTER,
         format::format_scalar(info.max),
         tick_font,
-        HUD_INK_PRIMARY,
+        theme::TEXT_PRIMARY,
     );
 
     Some(box_rect)
@@ -520,7 +432,10 @@ mod colorbar_header_tests {
     use crate::colormap::{ColorbarInfo, ColormapId};
     use crate::ui::test_harness::{HeadlessUiHarness, VIEWPORT_NARROW, output_contains_text};
 
-    use super::{format_colorbar_header, paint_colorbar, truncate_header_to_width};
+    use super::{
+        format_colorbar_header, paint_bottom_left_huds, resolve_bottom_left_hud_baseline,
+        truncate_header_to_width,
+    };
 
     fn sample_colorbar(title: &str, units: Option<&str>, log10_db: bool) -> ColorbarInfo {
         ColorbarInfo {
@@ -584,11 +499,9 @@ mod colorbar_header_tests {
             "truncated header must end with ellipsis, got '{fitted}'"
         );
 
-        // Tight boundary just after `NDVI · ` trims the dangling separator before `…`.
         let tight = truncate_header_to_width("NDVI · Source", 42.0, measure);
         assert_eq!(tight, "NDVI…");
 
-        // Headless narrow paint_colorbar keeps `NDVI` fully intact and truncates long source with `…`.
         let mut harness = HeadlessUiHarness::new(VIEWPORT_NARROW);
         let info = sample_colorbar(
             "Extremely Long Sentinel-2 L2A Surface Reflectance Product Archive · NDVI",
@@ -597,8 +510,9 @@ mod colorbar_header_tests {
         );
         let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
         let frame = harness.run_frame(Vec::new(), |ui| {
-            egui::CentralPanel::default()
-                .show(ui, |ui| paint_colorbar(ui.painter(), vp_rect, None, &info))
+            egui::CentralPanel::default().show(ui, |ui| {
+                paint_bottom_left_huds(ui.painter(), vp_rect, vp_rect, None, 10.0, Some(&info))
+            })
         });
         assert!(
             output_contains_text(&frame.output.shapes, "NDVI · "),
@@ -607,6 +521,32 @@ mod colorbar_header_tests {
         assert!(
             output_contains_text(&frame.output.shapes, "…"),
             "long colorbar header must truncate with ellipsis inside narrow box_w"
+        );
+    }
+
+    #[test]
+    fn bottom_left_huds_lift_cleanly_above_encroaching_timeline() {
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 676.0));
+        let safe = egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(966.0, 676.0));
+        // Centered 520 pt timeline inside safe_rect -> left = 630 - 260 = 370.
+        // Scale/colorbar left = 294 + 10 = 304, width = 188 -> right = 492 > 370!
+        let timeline = egui::Rect::from_min_max(egui::pos2(370.0, 606.0), egui::pos2(890.0, 666.0));
+        let baseline = resolve_bottom_left_hud_baseline(vp, safe, Some(timeline), 188.0);
+        assert!(
+            baseline <= timeline.top() - 8.0,
+            "encroaching timeline must lift scale bar + colorbar above timeline.top() - 8, got {baseline}"
+        );
+
+        // Wide screen where timeline sits well to the right of bottom-left cards.
+        let wide_vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 876.0));
+        let wide_safe =
+            egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(1542.0, 876.0));
+        let wide_tl = egui::Rect::from_min_max(egui::pos2(608.0, 806.0), egui::pos2(1228.0, 866.0));
+        let wide_baseline =
+            resolve_bottom_left_hud_baseline(wide_vp, wide_safe, Some(wide_tl), 220.0);
+        assert!(
+            (wide_baseline - (wide_vp.bottom() - 10.0)).abs() < 1e-3,
+            "non-encroaching timeline must keep scale bar anchored at bottom-left, got {wide_baseline}"
         );
     }
 }

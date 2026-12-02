@@ -375,6 +375,8 @@ pub struct AppStateSnapshot {
     pub logical_height: f32,
     pub pixels_per_point: f32,
     pub globe_rect: Option<LogicalRectSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_globe_rect: Option<LogicalRectSnapshot>,
     pub camera: CameraSnapshot,
     pub active_basemap: String,
     pub offline_mode: bool,

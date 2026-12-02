@@ -1,6 +1,5 @@
-//! Workspace chrome action dispatch (unified Settings, Basemap selector,
-//! top Toolbar, 5-tier Omnibar, bottom Status Bar, and Lenses & Sources
-//! Sidebar) for [`VeldmapApp`].
+//! Workspace chrome action dispatch (unified Settings, floating Top Bar,
+//! 5-tier Omnibar, bottom Status Bar, and Sidebar) for [`VeldmapApp`].
 
 use crate::format;
 use crate::layers::{CatalogMosaicOpenRequest, DemMosaicEdit, DemMosaicOpenRequest, OverlayEdit};
@@ -8,13 +7,12 @@ use crate::omnibar::OmnibarTarget;
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
 use crate::ui::WorkspaceCommand;
-use crate::ui::basemap::BasemapUiAction;
 use crate::ui::eo_tools::{EoToolKind, EoToolsAction};
 use crate::ui::omnibar::OmnibarAction;
 use crate::ui::settings::{SettingsAction, SettingsTab};
 use crate::ui::sidebar::SidebarAction;
 use crate::ui::status_bar::StatusBarAction;
-use crate::ui::toolbar::ToolbarAction;
+use crate::ui::top_bar::TopBarAction;
 use crate::vectors::{VectorEditTool, VectorLayerId};
 
 use super::super::VeldmapApp;
@@ -213,99 +211,53 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    fn apply_basemap_action(&mut self, action: BasemapUiAction) -> bool {
-        let mut needs_repaint = false;
-        match action {
-            BasemapUiAction::SelectBasemap(selection) => {
-                needs_repaint |= self.apply_active_basemap(selection);
-            }
-            BasemapUiAction::ConfigureCustomXyz => {
-                self.open_settings_tab(SettingsTab::Basemap);
-                self.panels
-                    .settings
-                    .stage_basemap_selection(BasemapSelection::CustomXyz);
-                needs_repaint = true;
-            }
-            BasemapUiAction::ToggleSettings => {
-                self.toggle_settings();
-                needs_repaint = true;
-            }
-            BasemapUiAction::RetryLive => {
-                self.scene.retry_live_and_reconcile();
-                needs_repaint = true;
-            }
-        }
-        needs_repaint
-    }
-
-    pub(in crate::app) fn apply_toolbar_actions(
+    pub(in crate::app) fn apply_top_bar_actions(
         &mut self,
-        actions: Vec<ToolbarAction>,
+        actions: Vec<TopBarAction>,
         frame: &eframe::Frame,
     ) -> bool {
         let mut needs_repaint = false;
         for action in actions {
             match action {
-                ToolbarAction::Workspace(cmd) => {
+                TopBarAction::Workspace(cmd) => {
                     needs_repaint |= self.apply_workspace_command(cmd, frame);
                 }
-                ToolbarAction::OpenPathPrompt => {
+                TopBarAction::OpenTimelineFolderDialog => {
+                    self.trigger_open_timeline_folder_dialog(frame);
+                    needs_repaint = true;
+                }
+                TopBarAction::OpenPathPrompt => {
                     self.panels.sidebar.advanced_open = true;
                     self.open_sidebar();
                     self.panels.layers.show_open_prompt();
                     needs_repaint = true;
                 }
-                ToolbarAction::OpenRecentFile(path) => {
+                TopBarAction::OpenRecentFile(path) => {
                     self.open_user_paths(vec![path], None);
                     needs_repaint = true;
                 }
-                ToolbarAction::ClearRecentFiles => {
+                TopBarAction::ClearRecentFiles => {
                     let _ = self.storage.mutate_session(|s| s.recent_files.clear());
                     needs_repaint = true;
                 }
-                ToolbarAction::SaveProjectDialog => {
+                TopBarAction::SaveProjectDialog => {
                     self.trigger_save_project_dialog(frame);
                     needs_repaint = true;
                 }
-                ToolbarAction::OpenProjectDialog => {
+                TopBarAction::OpenProjectDialog => {
                     self.trigger_open_project_dialog(frame);
                     needs_repaint = true;
                 }
-                ToolbarAction::OpenExportPngModal => {
+                TopBarAction::OpenExportPngModal => {
                     let caption = self.default_export_caption();
                     self.png_export.open_modal(caption);
                     needs_repaint = true;
                 }
-                ToolbarAction::ToggleSidebar => {
+                TopBarAction::ToggleLayersPanel => {
                     self.toggle_sidebar();
                     needs_repaint = true;
                 }
-                ToolbarAction::OpenEoTool(tool) => {
-                    self.toggle_eo_tool(tool);
-                    needs_repaint = true;
-                }
-                ToolbarAction::ToggleQuickHelp => {
-                    self.panels.quick_help_open = !self.panels.quick_help_open;
-                    needs_repaint = true;
-                }
-                ToolbarAction::ShowUnavailableSessionLayers => {
-                    self.restore_tracker.unhide_notices();
-                    self.open_sidebar();
-                    needs_repaint = true;
-                }
-                ToolbarAction::ToggleMeasureTool => {
-                    self.toggle_measure_tool();
-                    needs_repaint = true;
-                }
-                ToolbarAction::ToggleVectorEditor => {
-                    self.toggle_vector_editor();
-                    needs_repaint = true;
-                }
-                ToolbarAction::ToggleSwipeTool => {
-                    self.toggle_swipe_tool();
-                    needs_repaint = true;
-                }
-                ToolbarAction::ToggleAnalyticsPanel => {
+                TopBarAction::ToggleInspectorPanel => {
                     if self.panels.context_drawer.open {
                         self.close_context_drawer();
                     } else {
@@ -313,7 +265,35 @@ impl VeldmapApp {
                     }
                     needs_repaint = true;
                 }
-                ToolbarAction::SaveBookmark(raw_name) => {
+                TopBarAction::ToggleSettings => {
+                    self.toggle_settings();
+                    needs_repaint = true;
+                }
+                TopBarAction::ToggleQuickHelp => {
+                    self.panels.quick_help_open = !self.panels.quick_help_open;
+                    needs_repaint = true;
+                }
+                TopBarAction::ShowUnavailableSessionLayers => {
+                    self.restore_tracker.unhide_notices();
+                    self.open_sidebar();
+                    needs_repaint = true;
+                }
+                TopBarAction::SelectBasemap(selection) => {
+                    needs_repaint |= self.apply_active_basemap(selection);
+                }
+                TopBarAction::ConfigureCustomXyz => {
+                    self.open_settings_tab(SettingsTab::Basemap);
+                    self.panels
+                        .settings
+                        .stage_basemap_selection(BasemapSelection::CustomXyz);
+                    needs_repaint = true;
+                }
+                TopBarAction::SetGraticule(show_graticule) => {
+                    needs_repaint |= self
+                        .storage
+                        .mutate_settings(|s| s.show_graticule = show_graticule);
+                }
+                TopBarAction::SaveBookmark(raw_name) => {
                     let pose = SavedCameraPose::from_camera(&self.camera);
                     let name = if raw_name.is_empty() {
                         format::format_lat_lon(pose.lat_deg, pose.lon_deg)
@@ -323,7 +303,7 @@ impl VeldmapApp {
                     let _ = self.storage.mutate_session(|s| s.add_bookmark(name, pose));
                     needs_repaint = true;
                 }
-                ToolbarAction::GoToBookmark(bm) => {
+                TopBarAction::GoToBookmark(bm) => {
                     self.camera.fly_to_pose(
                         bm.pose.lat_deg,
                         bm.pose.lon_deg,
@@ -332,27 +312,19 @@ impl VeldmapApp {
                     );
                     needs_repaint = true;
                 }
-                ToolbarAction::DeleteBookmark(idx) => {
+                TopBarAction::DeleteBookmark(idx) => {
                     let _ = self.storage.mutate_session(|s| s.remove_bookmark(idx));
                     needs_repaint = true;
                 }
-                ToolbarAction::Omnibar(omnibar_action) => {
-                    needs_repaint |= self.apply_omnibar_action(omnibar_action, frame);
-                }
-                ToolbarAction::SetGraticule(show_graticule) => {
-                    needs_repaint |= self
-                        .storage
-                        .mutate_settings(|s| s.show_graticule = show_graticule);
-                }
-                ToolbarAction::Basemap(basemap_action) => {
-                    needs_repaint |= self.apply_basemap_action(basemap_action);
+                TopBarAction::Omnibar(omnibar_action) => {
+                    needs_repaint |= self.apply_omnibar_action(omnibar_action);
                 }
             }
         }
         needs_repaint
     }
 
-    fn apply_omnibar_action(&mut self, action: OmnibarAction, frame: &eframe::Frame) -> bool {
+    fn apply_omnibar_action(&mut self, action: OmnibarAction) -> bool {
         match action {
             OmnibarAction::QueryChanged(query) => {
                 // Local Tiers 1-4 recompute strictly synchronously (< 1 ms, 0 HTTP).
@@ -375,7 +347,7 @@ impl VeldmapApp {
                             kind = ?loc.kind,
                             "Flying camera to Omnibar parsed coordinate"
                         );
-                        self.camera.focus(loc.lat_deg, loc.lon_deg, loc.radius_deg);
+                        self.focus_in_safe_rect(loc.lat_deg, loc.lon_deg, loc.radius_deg);
                     }
                     OmnibarTarget::Bookmark(bm) => {
                         self.camera.fly_to_pose(
@@ -408,7 +380,7 @@ impl VeldmapApp {
                             label = %label,
                             "Flying camera to Omnibar place"
                         );
-                        self.camera.focus(lat_deg, lon_deg, radius_deg);
+                        self.focus_in_safe_rect(lat_deg, lon_deg, radius_deg);
                     }
                 }
                 true
@@ -417,11 +389,22 @@ impl VeldmapApp {
                 let cfg = self.storage.settings().geocoder.to_net_config();
                 self.scene.submit_online_geocode(&query, cfg)
             }
+            OmnibarAction::EnableOnlineSearchAndSubmit(query) => {
+                let _ = self.storage.mutate_settings(|s| s.geocoder.enabled = true);
+                self.panels
+                    .settings
+                    .sync_from_settings(self.storage.settings());
+                let cfg = self.storage.settings().geocoder.to_net_config();
+                let _ = self.scene.submit_online_geocode(&query, cfg);
+                self.set_status_notice(
+                    "Enabled Online Search (OSM Nominatim) and submitted query.".to_owned(),
+                );
+                true
+            }
             OmnibarAction::Clear => {
                 self.scene.clear_online_geocode();
                 true
             }
-            OmnibarAction::Workspace(cmd) => self.apply_workspace_command(cmd, frame),
         }
     }
 
@@ -456,6 +439,31 @@ impl VeldmapApp {
                         true
                     }
                 }
+            }
+            StatusBarAction::SetAutoStreamPaused(paused) => {
+                match self.scene.set_scene_clock_paused(paused) {
+                    Ok(changed) => {
+                        if changed {
+                            self.set_status_notice(if paused {
+                                "Background auto-streaming paused (Metered; warm caches and explicit actions remain active)."
+                                    .to_owned()
+                            } else {
+                                "Background auto-streaming resumed.".to_owned()
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(err) => {
+                        self.set_status_notice(err);
+                        true
+                    }
+                }
+            }
+            StatusBarAction::RetryLive => {
+                self.scene.retry_live_and_reconcile();
+                true
             }
         }
     }

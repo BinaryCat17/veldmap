@@ -1,14 +1,12 @@
-//! Viewport-docked Timeline Ribbon & Resolution/Metered HUD action dispatch
-//! for [`VeldmapApp`].
+//! Contextual floating Timeline action dispatch for [`VeldmapApp`].
 
 use crate::layers::{
-    CatalogMosaicCompareMode, CatalogMosaicEdit, LayerSummary, LayerSummaryKind, OverlayEdit,
-    TimelineCompareMode, TimelineEdit, TimelineSummary, find_primary_temporal_layer,
+    CatalogMosaicCompareMode, CatalogMosaicEdit, LayerId, LayerSummary, LayerSummaryKind,
+    OverlayEdit, TimelineCompareMode, TimelineEdit, TimelineSummary, find_primary_temporal_layer,
 };
 use crate::scene::SceneState;
-use crate::ui::timeline_ribbon::{
-    RibbonCompareChoice, TimelineRibbonAction, collect_unique_acquisition_dates,
-    step_acquisition_date,
+use crate::ui::timeline::{
+    TimelineAction, TimelineCompareChoice, collect_unique_acquisition_dates, step_acquisition_date,
 };
 
 use super::super::VeldmapApp;
@@ -65,7 +63,55 @@ impl VeldmapApp {
         veldmap_core::clock::nearest_date_index(target, &dates)
     }
 
-    fn apply_ribbon_compare_choice(&mut self, choice: RibbonCompareChoice) -> bool {
+    /// Pin `scene_clock.comparison()` (if not already pinned) and activate
+    /// intra-layer `Dates A↔B` Epoch Swipe on `layer_id`.
+    pub(in crate::app) fn activate_temporal_epoch_swipe(&mut self, layer_id: LayerId) -> bool {
+        if self.scene.scene_clock().comparison().is_none()
+            && !try_pin_compare_on_scene(&mut self.scene)
+        {
+            return false;
+        }
+        let summaries = self.scene.overlays().layer_summaries_arc();
+        let Some(target) = summaries.iter().find(|s| s.id == layer_id) else {
+            return false;
+        };
+        match &target.kind {
+            LayerSummaryKind::CatalogMosaic(_) => {
+                let _ = self.scene.edit_overlay(
+                    layer_id,
+                    OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                        CatalogMosaicCompareMode::EpochSwipe,
+                    )),
+                );
+                self.activate_intra_layer_swipe(layer_id);
+                true
+            }
+            LayerSummaryKind::Timeline(tl) => {
+                let ref_idx = self
+                    .scene
+                    .scene_clock()
+                    .comparison()
+                    .and_then(|cmp| Self::nearest_timeline_epoch_idx(tl, cmp.epoch_a_date()))
+                    .or_else(|| tl.compare.ref_idx())
+                    .or_else(|| tl.active_idx.checked_sub(1))
+                    .or_else(|| (tl.epochs.len() > 1).then_some(0));
+                let Some(ref_idx) = ref_idx else {
+                    return false;
+                };
+                let _ = self.scene.edit_overlay(
+                    layer_id,
+                    OverlayEdit::Timeline(TimelineEdit::SetCompareMode(
+                        TimelineCompareMode::EpochSwipe { ref_idx },
+                    )),
+                );
+                self.activate_intra_layer_swipe(layer_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_timeline_compare_choice(&mut self, choice: TimelineCompareChoice) -> bool {
         let summaries = self.scene.overlays().layer_summaries_arc();
         let Some(primary) = find_primary_temporal_layer(&summaries) else {
             return false;
@@ -74,10 +120,10 @@ impl VeldmapApp {
         match &primary.kind {
             LayerSummaryKind::CatalogMosaic(_) => {
                 let mode = match choice {
-                    RibbonCompareChoice::Off => CatalogMosaicCompareMode::Single,
-                    RibbonCompareChoice::EpochSwipe => CatalogMosaicCompareMode::EpochSwipe,
-                    RibbonCompareChoice::ScalarDiff => CatalogMosaicCompareMode::ScalarDiff,
-                    RibbonCompareChoice::CrossFade => {
+                    TimelineCompareChoice::Off => CatalogMosaicCompareMode::Single,
+                    TimelineCompareChoice::EpochSwipe => CatalogMosaicCompareMode::EpochSwipe,
+                    TimelineCompareChoice::ScalarDiff => CatalogMosaicCompareMode::ScalarDiff,
+                    TimelineCompareChoice::CrossFade => {
                         CatalogMosaicCompareMode::CrossFade { blend_t: 0.5 }
                     }
                 };
@@ -85,7 +131,7 @@ impl VeldmapApp {
                     id,
                     OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(mode)),
                 );
-                if matches!(choice, RibbonCompareChoice::EpochSwipe) {
+                if matches!(choice, TimelineCompareChoice::EpochSwipe) {
                     self.activate_intra_layer_swipe(id);
                     return true;
                 } else if self.swipe.intra_layer_id() == Some(id) {
@@ -104,14 +150,14 @@ impl VeldmapApp {
                     .or_else(|| tl.active_idx.checked_sub(1))
                     .or_else(|| (tl.epochs.len() > 1).then_some(0));
                 let mode = match (choice, ref_idx) {
-                    (RibbonCompareChoice::Off, _) | (_, None) => TimelineCompareMode::Single,
-                    (RibbonCompareChoice::EpochSwipe, Some(r)) => {
+                    (TimelineCompareChoice::Off, _) | (_, None) => TimelineCompareMode::Single,
+                    (TimelineCompareChoice::EpochSwipe, Some(r)) => {
                         TimelineCompareMode::EpochSwipe { ref_idx: r }
                     }
-                    (RibbonCompareChoice::ScalarDiff, Some(r)) => {
+                    (TimelineCompareChoice::ScalarDiff, Some(r)) => {
                         TimelineCompareMode::ScalarDiff { ref_idx: r }
                     }
-                    (RibbonCompareChoice::CrossFade, Some(r)) => TimelineCompareMode::CrossFade {
+                    (TimelineCompareChoice::CrossFade, Some(r)) => TimelineCompareMode::CrossFade {
                         ref_idx: r,
                         blend_t: 0.5,
                     },
@@ -120,7 +166,7 @@ impl VeldmapApp {
                     id,
                     OverlayEdit::Timeline(TimelineEdit::SetCompareMode(mode)),
                 );
-                if matches!(choice, RibbonCompareChoice::EpochSwipe) && ref_idx.is_some() {
+                if matches!(choice, TimelineCompareChoice::EpochSwipe) && ref_idx.is_some() {
                     self.activate_intra_layer_swipe(id);
                     return true;
                 } else if self.swipe.intra_layer_id() == Some(id) {
@@ -188,49 +234,46 @@ impl VeldmapApp {
         true
     }
 
-    pub(in crate::app) fn apply_timeline_ribbon_actions(
-        &mut self,
-        actions: Vec<TimelineRibbonAction>,
-    ) -> bool {
+    pub(in crate::app) fn apply_timeline_actions(&mut self, actions: Vec<TimelineAction>) -> bool {
         let mut needs_repaint = false;
         let mut session_dirty = false;
         for action in actions {
             match action {
-                TimelineRibbonAction::SetDate(date) => {
+                TimelineAction::SetDate(date) => {
                     needs_repaint |= self.apply_ribbon_active_date(date);
                 }
-                TimelineRibbonAction::SetEpochA(date) => {
+                TimelineAction::SetEpochA(date) => {
                     if self.apply_ribbon_epoch_a(date) {
                         session_dirty = true;
                         needs_repaint = true;
                     }
                 }
-                TimelineRibbonAction::StepDays(delta) => {
+                TimelineAction::StepDays(delta) => {
                     let next = self.scene.scene_clock().active_date().add_days(delta);
                     needs_repaint |= self.apply_ribbon_active_date(next);
                 }
-                TimelineRibbonAction::StepAcquisition(direction) => {
+                TimelineAction::StepAcquisition(direction) => {
                     let summaries = self.scene.overlays().layer_summaries_arc();
                     let ticks = collect_unique_acquisition_dates(&summaries);
                     let current = self.scene.scene_clock().active_date();
                     let next = step_acquisition_date(current, &ticks, direction);
                     needs_repaint |= self.apply_ribbon_active_date(next);
                 }
-                TimelineRibbonAction::SetMode(mode) => {
+                TimelineAction::SetMode(mode) => {
                     if self.scene.set_scene_clock_mode(mode) {
                         session_dirty = true;
                         needs_repaint = true;
                     }
                 }
-                TimelineRibbonAction::ToggleCompare => {
+                TimelineAction::ToggleCompare => {
                     let mut changed = false;
                     if self.scene.scene_clock().comparison().is_some() {
-                        changed |= self.apply_ribbon_compare_choice(RibbonCompareChoice::Off);
+                        changed |= self.apply_timeline_compare_choice(TimelineCompareChoice::Off);
                         changed |= self.scene.clear_scene_clock_comparison();
                     } else if try_pin_compare_on_scene(&mut self.scene) {
                         changed = true;
                         changed |=
-                            self.apply_ribbon_compare_choice(RibbonCompareChoice::EpochSwipe);
+                            self.apply_timeline_compare_choice(TimelineCompareChoice::EpochSwipe);
                     } else {
                         self.set_status_notice(
                             "Load a temporal layer (Sentinel-2 Live Mosaic or dated folder) to compare epochs."
@@ -243,18 +286,18 @@ impl VeldmapApp {
                         needs_repaint = true;
                     }
                 }
-                TimelineRibbonAction::SetCompareChoice(choice) => {
-                    if matches!(choice, RibbonCompareChoice::Off) {
-                        let _ = self.apply_ribbon_compare_choice(RibbonCompareChoice::Off);
+                TimelineAction::SetCompareChoice(choice) => {
+                    if matches!(choice, TimelineCompareChoice::Off) {
+                        let _ = self.apply_timeline_compare_choice(TimelineCompareChoice::Off);
                         let _ = self.scene.clear_scene_clock_comparison();
                         session_dirty = true;
                         needs_repaint = true;
-                    } else if self.apply_ribbon_compare_choice(choice) {
+                    } else if self.apply_timeline_compare_choice(choice) {
                         session_dirty = true;
                         needs_repaint = true;
                     }
                 }
-                TimelineRibbonAction::StepEpochADays(delta) => {
+                TimelineAction::StepEpochADays(delta) => {
                     if let Some(cmp) = self.scene.scene_clock().comparison() {
                         let next_a = cmp.epoch_a_date().add_days(delta);
                         if self.apply_ribbon_epoch_a(next_a) {
@@ -263,7 +306,7 @@ impl VeldmapApp {
                         }
                     }
                 }
-                TimelineRibbonAction::StepEpochAAcquisition(direction) => {
+                TimelineAction::StepEpochAAcquisition(direction) => {
                     if let Some(cmp) = self.scene.scene_clock().comparison() {
                         let summaries = self.scene.overlays().layer_summaries_arc();
                         let ticks = collect_unique_acquisition_dates(&summaries);
@@ -274,7 +317,7 @@ impl VeldmapApp {
                         }
                     }
                 }
-                TimelineRibbonAction::SetMaxCloudCover {
+                TimelineAction::SetMaxCloudCover {
                     layer_id,
                     is_catalog,
                     max_cloud_cover,
@@ -291,25 +334,6 @@ impl VeldmapApp {
                     needs_repaint |= changed;
                     if commit {
                         session_dirty = true;
-                    }
-                }
-                TimelineRibbonAction::SetAutoStreamPaused(paused) => {
-                    match self.scene.set_scene_clock_paused(paused) {
-                        Ok(changed) => {
-                            if changed {
-                                self.set_status_notice(if paused {
-                                    "Background auto-streaming paused (Metered; warm caches and explicit actions remain active)."
-                                        .to_owned()
-                                } else {
-                                    "Background auto-streaming resumed.".to_owned()
-                                });
-                                needs_repaint = true;
-                            }
-                        }
-                        Err(err) => {
-                            self.set_status_notice(err);
-                            needs_repaint = true;
-                        }
                     }
                 }
             }
@@ -334,7 +358,7 @@ mod timeline_action_tests {
     use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest};
     use crate::scene::{OfflinePolicy, SceneState};
     use crate::storage::AppStorage;
-    use crate::ui::timeline_ribbon::step_acquisition_date;
+    use crate::ui::timeline::step_acquisition_date;
 
     use super::try_pin_compare_on_scene;
 

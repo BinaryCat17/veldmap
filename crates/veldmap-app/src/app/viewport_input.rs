@@ -64,6 +64,7 @@ pub(super) enum ViewportEvent {
         point: GeoPoint,
         screen_pos: egui::Pos2,
     },
+    EditVectorFinishDraft,
     EditVertexDrag {
         vertex_index: usize,
         point: GeoPoint,
@@ -99,40 +100,33 @@ pub(super) struct ViewportInputCtx<'a> {
 /// hover highlighting, resize cursor, and drag capture.
 const SWIPE_HIT_HALF_PT: f32 = 14.0;
 
-/// Hit-test bounding rectangles for floating HUD cards overlaid on the globe
-/// viewport so pointer clicks/hovers never bleed through onto the globe.
+/// Hit-test bounding rectangles for every floating dark-glass `Area` and
+/// painted HUD card overlaid on the full-bleed globe viewport so pointer
+/// clicks, drags, hovers, and scroll gestures never bleed through onto the globe.
 #[derive(Default)]
 struct HudBounds {
-    compass: Option<egui::Rect>,
-    scale_bar: Option<egui::Rect>,
-    attribution: Option<egui::Rect>,
-    colorbar: Option<egui::Rect>,
-    swipe_bar: Option<egui::Rect>,
-    resolution_hud: Option<egui::Rect>,
+    hud_rects: Vec<egui::Rect>,
 }
 
 impl HudBounds {
     fn clear(&mut self) {
-        *self = Self::default();
+        self.hud_rects.clear();
+    }
+
+    fn push(&mut self, rect: egui::Rect) {
+        if rect.is_positive() {
+            self.hud_rects.push(rect);
+        }
     }
 
     fn contains(&self, pos: egui::Pos2) -> bool {
-        [
-            self.compass,
-            self.scale_bar,
-            self.attribution,
-            self.colorbar,
-            self.swipe_bar,
-            self.resolution_hud,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|r| r.contains(pos))
+        self.hud_rects.iter().any(|r| r.contains(pos))
     }
 }
 
-/// Tracks globe viewport geometry, HUD overlay bounds, hovered geodetic
-/// cursor coordinates, and pointer/keyboard navigation gestures.
+/// Tracks globe viewport geometry, floating HUD/card bounds, safe unobstructed
+/// globe rect, hovered geodetic cursor coordinates, and pointer/keyboard
+/// navigation gestures.
 pub(super) struct ViewportInteraction {
     cursor_geo: Option<(f64, f64)>,
     cursor_screen_pos: Option<egui::Pos2>,
@@ -140,6 +134,7 @@ pub(super) struct ViewportInteraction {
     swipe_dragging: bool,
     edit_handle_dragging: Option<usize>,
     last_viewport_rect: Option<egui::Rect>,
+    last_safe_rect: Option<egui::Rect>,
     hud_bounds: HudBounds,
     last_viewport_height_px: f64,
     last_viewport_aspect: f64,
@@ -154,6 +149,7 @@ impl Default for ViewportInteraction {
             swipe_dragging: false,
             edit_handle_dragging: None,
             last_viewport_rect: None,
+            last_safe_rect: None,
             hud_bounds: HudBounds::default(),
             last_viewport_height_px: 800.0,
             last_viewport_aspect: 1.6,
@@ -170,6 +166,10 @@ impl ViewportInteraction {
         self.last_viewport_rect
     }
 
+    pub(super) fn safe_rect(&self) -> Option<egui::Rect> {
+        self.last_safe_rect
+    }
+
     pub(super) fn viewport_height_px(&self) -> f64 {
         self.last_viewport_height_px
     }
@@ -180,23 +180,24 @@ impl ViewportInteraction {
         self.last_viewport_aspect = aspect;
     }
 
+    pub(super) fn record_safe_rect(&mut self, rect: egui::Rect) {
+        self.last_safe_rect = Some(rect);
+    }
+
     pub(super) fn clear_viewport(&mut self) {
         self.last_viewport_rect = None;
+        self.last_safe_rect = None;
         self.hud_bounds.clear();
         self.swipe_dragging = false;
         self.edit_handle_dragging = None;
     }
 
-    pub(super) fn set_compass_rect(&mut self, rect: egui::Rect) {
-        self.hud_bounds.compass = Some(rect);
+    pub(super) fn clear_hud_rects(&mut self) {
+        self.hud_bounds.clear();
     }
 
-    pub(super) fn set_swipe_bar_rect(&mut self, rect: Option<egui::Rect>) {
-        self.hud_bounds.swipe_bar = rect;
-    }
-
-    pub(super) fn set_resolution_hud_rect(&mut self, rect: Option<egui::Rect>) {
-        self.hud_bounds.resolution_hud = rect;
+    pub(super) fn push_hud_rect(&mut self, rect: egui::Rect) {
+        self.hud_bounds.push(rect);
     }
 
     pub(super) fn is_swipe_dragging(&self) -> bool {
@@ -211,19 +212,15 @@ impl ViewportInteraction {
         self.edit_handle_dragging = None;
     }
 
-    pub(super) fn set_hud_rects(
-        &mut self,
-        scale_bar: Option<egui::Rect>,
-        attribution: Option<egui::Rect>,
-        colorbar: Option<egui::Rect>,
-    ) {
-        self.hud_bounds.scale_bar = scale_bar;
-        self.hud_bounds.attribution = attribution;
-        self.hud_bounds.colorbar = colorbar;
-    }
-
     pub(super) fn is_over_hud(&self, pos: egui::Pos2) -> bool {
         self.hud_bounds.contains(pos)
+    }
+
+    /// Return `true` only when `pos` is NOT inside any collected floating card
+    /// / painted HUD rect AND `egui`'s topmost hit-test layer at `pos` is
+    /// strictly the full-bleed globe `CentralPanel` (`LayerId::background()`).
+    pub(super) fn is_unobstructed_globe_pos(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
+        !self.is_over_hud(pos) && ctx.layer_id_at(pos) == Some(egui::LayerId::background())
     }
 
     pub(super) fn cursor_screen_pos(&self) -> Option<egui::Pos2> {
@@ -231,9 +228,10 @@ impl ViewportInteraction {
     }
 
     pub(super) fn is_hovering_swipe_divider(&self, response: &egui::Response, div_x: f32) -> bool {
-        response
-            .hover_pos()
-            .is_some_and(|p| !self.is_over_hud(p) && (p.x - div_x).abs() <= SWIPE_HIT_HALF_PT)
+        response.hover_pos().is_some_and(|p| {
+            self.is_unobstructed_globe_pos(&response.ctx, p)
+                && (p.x - div_x).abs() <= SWIPE_HIT_HALF_PT
+        })
     }
 
     pub(super) fn probe_screen_pos(
@@ -257,13 +255,7 @@ impl ViewportInteraction {
             let hover_pos = ctx.input(|i| i.pointer.hover_pos());
             let mut valid_pos = None;
             self.cursor_geo = hover_pos.and_then(|pos| {
-                // Skip probing whenever a floating window, menu, or compass
-                // `Area` sits above the globe `CentralPanel` (`LayerId::background`).
-                let covered_by_ui_layer = ctx
-                    .layer_id_at(pos)
-                    .is_some_and(|layer| layer != egui::LayerId::background());
-                let over_globe =
-                    rect.contains(pos) && !covered_by_ui_layer && !self.is_over_hud(pos);
+                let over_globe = rect.contains(pos) && self.is_unobstructed_globe_pos(ctx, pos);
                 if over_globe {
                     valid_pos = Some(pos);
                 }
@@ -381,7 +373,7 @@ impl ViewportInteraction {
                 .ctx
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| input.response.interact_pointer_pos())
-            && !self.is_over_hud(pos)
+            && self.is_unobstructed_globe_pos(input.ctx, pos)
             && (pos.x - div_x).abs() <= SWIPE_HIT_HALF_PT
         {
             self.swipe_dragging = true;
@@ -435,8 +427,11 @@ impl ViewportInteraction {
             input.ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         if input.response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(pos) = input.response.interact_pointer_pos()
-            && !self.is_over_hud(pos)
+            && let Some(pos) = input
+                .ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| input.response.interact_pointer_pos())
+            && self.is_unobstructed_globe_pos(input.ctx, pos)
         {
             self.aoi_drag_start = self.probe_screen_pos(camera, input.rect, pos);
         }
@@ -491,7 +486,7 @@ impl ViewportInteraction {
                 .ctx
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| input.response.interact_pointer_pos())
-            && !self.is_over_hud(origin)
+            && self.is_unobstructed_globe_pos(input.ctx, origin)
             && let Some(EditHandleKind::Vertex { vertex_index }) =
                 VectorEditSession::hit_test_handle(
                     input.edit_handles,
@@ -546,7 +541,17 @@ impl ViewportInteraction {
         height_pt: f64,
         rotating: bool,
     ) {
+        let drag_origin = input
+            .ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| input.response.interact_pointer_pos());
+        let drag_origin_unobstructed =
+            drag_origin.is_some_and(|pos| self.is_unobstructed_globe_pos(input.ctx, pos));
+
         if rotating {
+            if !drag_origin_unobstructed {
+                return;
+            }
             input
                 .ctx
                 .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -559,6 +564,9 @@ impl ViewportInteraction {
             && self.edit_handle_dragging.is_none()
         {
             if input.response.dragged_by(egui::PointerButton::Primary) {
+                if !drag_origin_unobstructed {
+                    return;
+                }
                 input.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 let delta = input.response.drag_delta();
                 if delta != egui::Vec2::ZERO {
@@ -567,21 +575,21 @@ impl ViewportInteraction {
                         f64::from(delta.y) / height_pt,
                     );
                 }
-            } else if input.response.hovered() {
+            } else if input.response.hovered()
+                && let Some(hover_pos) = input.response.hover_pos()
+                && self.is_unobstructed_globe_pos(input.ctx, hover_pos)
+            {
                 let over_swipe_handle = input.tool_mode == ViewportToolMode::Swipe
                     && input
                         .swipe_divider_x
                         .is_some_and(|div_x| self.is_hovering_swipe_divider(input.response, div_x));
                 let over_edit_handle = input.tool_mode == ViewportToolMode::EditVector
-                    && input.response.hover_pos().is_some_and(|p| {
-                        !self.is_over_hud(p)
-                            && VectorEditSession::hit_test_handle(
-                                input.edit_handles,
-                                [p.x, p.y],
-                                EDIT_HANDLE_HIT_RADIUS_PT,
-                            )
-                            .is_some()
-                    });
+                    && VectorEditSession::hit_test_handle(
+                        input.edit_handles,
+                        [hover_pos.x, hover_pos.y],
+                        EDIT_HANDLE_HIT_RADIUS_PT,
+                    )
+                    .is_some();
                 input.ctx.set_cursor_icon(if over_swipe_handle {
                     egui::CursorIcon::ResizeHorizontal
                 } else if over_edit_handle {
@@ -598,8 +606,18 @@ impl ViewportInteraction {
         }
     }
 
-    fn handle_scroll_zoom(camera: &mut Camera, input: ViewportInputCtx<'_>, height_pt: f64) {
+    fn handle_scroll_zoom(&self, camera: &mut Camera, input: ViewportInputCtx<'_>, height_pt: f64) {
         if !input.response.hovered() {
+            return;
+        }
+        let Some(pos) = input
+            .response
+            .hover_pos()
+            .or_else(|| input.ctx.input(|i| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        if !self.is_unobstructed_globe_pos(input.ctx, pos) {
             return;
         }
         let (scroll_y, zoom_delta) = input
@@ -607,13 +625,8 @@ impl ViewportInteraction {
             .input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         let steps = zoom_steps_from_input(scroll_y, zoom_delta);
         if steps.abs() > 0.0 {
-            let (hold_x, hold_y) = match input.response.hover_pos() {
-                Some(pos) => (
-                    f64::from(pos.x - input.rect.center().x) / height_pt,
-                    f64::from(pos.y - input.rect.center().y) / height_pt,
-                ),
-                None => (0.0, 0.0),
-            };
+            let hold_x = f64::from(pos.x - input.rect.center().x) / height_pt;
+            let hold_y = f64::from(pos.y - input.rect.center().y) / height_pt;
             camera.zoom_at(steps, hold_x, hold_y);
         }
     }
@@ -650,16 +663,29 @@ impl ViewportInteraction {
         let captured_event = edit_drag_ev.or(aoi_ev).or(swipe_ev);
 
         self.handle_camera_gestures(camera, input, height_pt, rotating);
-        Self::handle_scroll_zoom(camera, input, height_pt);
+        self.handle_scroll_zoom(camera, input, height_pt);
 
         if captured_event.is_some() {
             return captured_event;
         }
 
+        // Double-click finishes an in-progress polygon or line draft cleanly
+        // without duplicating the final vertex.
+        if input.tool_mode == ViewportToolMode::EditVector
+            && !shift_held
+            && input
+                .response
+                .double_clicked_by(egui::PointerButton::Primary)
+            && let Some(pos) = input.response.interact_pointer_pos()
+            && self.is_unobstructed_globe_pos(input.ctx, pos)
+        {
+            return Some(ViewportEvent::EditVectorFinishDraft);
+        }
+
         if input.response.clicked_by(egui::PointerButton::Primary)
             && !shift_held
             && let Some(pos) = input.response.interact_pointer_pos()
-            && !self.is_over_hud(pos)
+            && self.is_unobstructed_globe_pos(input.ctx, pos)
             && let Some((lat, lon)) = self.probe_screen_pos(camera, input.rect, pos)
         {
             match input.tool_mode {

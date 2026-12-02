@@ -29,17 +29,6 @@ pub(crate) enum VectorEditTool {
     DrawPoint,
 }
 
-impl VectorEditTool {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::SelectAndEdit => "Select / Vertices",
-            Self::DrawPolygon => "Draw Polygon",
-            Self::DrawLine => "Draw Line",
-            Self::DrawPoint => "Draw Point",
-        }
-    }
-}
-
 /// Save policy for the currently edited vector layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EditSavePolicy {

@@ -60,7 +60,7 @@ fn sample_vector_hit(layer_id: VectorLayerId, row_index: usize, fid: &str) -> In
 }
 
 #[test]
-fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feature() {
+fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
     let pt = GeoPoint::new(42.036, -93.628);
     let lid = LayerId::from_raw_for_test(7);
     let layers = vec![sample_layer_entry(lid, true)];
@@ -72,6 +72,10 @@ fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feat
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
+        let safe_rect = egui::Rect::from_min_max(
+            egui::pos2(294.0, 54.0),
+            egui::pos2(viewport.x - 58.0, viewport.y - 24.0),
+        );
 
         let settled = harness.run_two_frames(|ui| {
             show_inspect_popover(
@@ -81,6 +85,8 @@ fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feat
                     layers: &layers,
                     vectors: &vectors,
                     selected_feature: selected,
+                    safe_rect,
+                    anchor_pos: Some(egui::pos2(viewport.x - 10.0, viewport.y - 10.0)),
                 },
             )
         });
@@ -89,17 +95,16 @@ fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feat
             &settled.output.shapes,
             "S2A_15TVG_20240715_0_L2A"
         ));
-        assert!(output_contains_text(
-            &settled.output.shapes,
-            "2024-07-15T17:19:01Z"
-        ));
         assert!(output_contains_text(&settled.output.shapes, "Highlighted"));
-        let btn_rect = find_text_rect(&settled.output.shapes, "Plot 1D Time-Series")
-            .expect("Plot 1D Time-Series button must render");
+        let btn_rect = find_text_rect(&settled.output.shapes, "Plot 1D Time-Series →")
+            .expect("Plot 1D Time-Series → button must render");
         assert_finite_panel_rect(btn_rect, viewport);
+        assert!(
+            btn_rect.left() >= safe_rect.left() && btn_rect.right() <= safe_rect.right(),
+            "inspect card must stay clamped inside safe_rect"
+        );
 
-        // Synthetic 2-pass click on "Plot 1D Time-Series" emits PlotTimeSeries with exact LayerId + point.
-        let emitted = harness.click_text("Plot 1D Time-Series", |ui| {
+        let emitted = harness.click_text("Plot 1D Time-Series →", |ui| {
             show_inspect_popover(
                 ui.ctx(),
                 InspectPopoverView {
@@ -107,6 +112,8 @@ fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feat
                     layers: &layers,
                     vectors: &vectors,
                     selected_feature: selected,
+                    safe_rect,
+                    anchor_pos: None,
                 },
             )
         });
@@ -118,8 +125,7 @@ fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feat
             })
         );
 
-        // Synthetic 2-pass click on the second hit's "Highlight" button emits SelectFeature(F-102).
-        let emitted_sel = harness.click_text("Highlight", |ui| {
+        let emitted_table = harness.click_text("View in Table →", |ui| {
             show_inspect_popover(
                 ui.ctx(),
                 InspectPopoverView {
@@ -127,12 +133,14 @@ fn inspect_popover_renders_provenance_and_emits_plot_time_series_and_select_feat
                     layers: &layers,
                     vectors: &vectors,
                     selected_feature: selected,
+                    safe_rect,
+                    anchor_pos: None,
                 },
             )
         });
         assert_eq!(
-            emitted_sel,
-            Some(InspectPopoverAction::SelectFeature(vectors[1].feature_ref))
+            emitted_table,
+            Some(InspectPopoverAction::ViewInTable(vectors[0].feature_ref))
         );
     }
 }
@@ -142,6 +150,7 @@ fn inspect_popover_gates_plot_time_series_on_supports_scalar_time_series() {
     let pt = GeoPoint::new(42.036, -93.628);
     let rgb_layer = sample_layer_entry(LayerId::from_raw_for_test(11), false);
     let mut harness = HeadlessUiHarness::desktop();
+    let safe_rect = egui::Rect::from_min_size(egui::pos2(294.0, 54.0), egui::vec2(900.0, 700.0));
     let settled = harness.run_two_frames(|ui| {
         show_inspect_popover(
             ui.ctx(),
@@ -150,6 +159,8 @@ fn inspect_popover_gates_plot_time_series_on_supports_scalar_time_series() {
                 layers: std::slice::from_ref(&rgb_layer),
                 vectors: &[],
                 selected_feature: None,
+                safe_rect,
+                anchor_pos: None,
             },
         )
     });

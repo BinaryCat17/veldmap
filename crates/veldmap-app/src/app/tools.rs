@@ -150,7 +150,6 @@ fn teardown_exclusive_scene_tools_except(
         deactivate_swipe_scene_state(scene, swipe);
         restore_tracker.clear_pending_swipe();
         viewport.cancel_swipe_drag();
-        viewport.set_swipe_bar_rect(None);
         true
     } else {
         false
@@ -215,6 +214,12 @@ impl VeldmapApp {
             &mut self.restore_tracker,
             keep,
         );
+        if keep != ViewportToolMode::Navigate {
+            self.click_inspect_anchor = None;
+        }
+        if keep != ViewportToolMode::EditVector {
+            self.panels.vector_editor.attributes_open = false;
+        }
         if deactivated_swipe && persist_swipe_exit {
             self.persist_session_snapshot(false, &[]);
         }
@@ -283,7 +288,32 @@ impl VeldmapApp {
                 let entries = self.scene.overlays().layer_list_entries();
                 if !entries.is_empty() {
                     self.restore_tracker.clear_pending_swipe();
-                    self.swipe.activate(&entries);
+                    // When a single non-drape temporal raster is loaded,
+                    // default Tool Rail `Swipe` directly into `Dates A↔B`
+                    // Epoch Swipe (with 1-click switch to `Layers / vs Basemap`).
+                    let non_drape: Vec<_> =
+                        entries.iter().filter(|l| !l.is_terrain_drape).collect();
+                    let single_temporal_id = if non_drape.len() == 1 {
+                        let candidate = non_drape[0].id;
+                        let summaries = self.scene.overlays().layer_summaries_arc();
+                        summaries
+                            .iter()
+                            .find(|s| s.id == candidate)
+                            .and_then(|s| match &s.kind {
+                                LayerSummaryKind::CatalogMosaic(_) => Some(candidate),
+                                LayerSummaryKind::Timeline(tl) if tl.epochs.len() > 1 => {
+                                    Some(candidate)
+                                }
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(temporal_id) = single_temporal_id {
+                        let _ = self.activate_temporal_epoch_swipe(temporal_id);
+                    } else {
+                        self.swipe.activate(&entries);
+                    }
                     self.persist_session_snapshot(false, &[]);
                 }
             }
@@ -351,6 +381,22 @@ impl VeldmapApp {
     pub(super) fn close_context_drawer(&mut self) {
         self.panels.context_drawer.open = false;
         self.scene.mutate_analytics(|a| a.clear_highlight());
+    }
+
+    /// Open the Right Inspector in Table mode targeting `feature_ref` and
+    /// highlight that feature on the globe.
+    pub(super) fn open_inspector_table_for_feature(
+        &mut self,
+        feature_ref: crate::vectors::FeatureRef,
+    ) {
+        let prev_tab = self.panels.context_drawer.tab;
+        let _ = self.scene.select_feature(Some(feature_ref));
+        self.panels.context_drawer.open = true;
+        self.panels.context_drawer.tab = ContextDrawerTab::ParcelTable;
+        self.panels.context_drawer.cadastral_vector_id = Some(feature_ref.layer_id);
+        if prev_tab != ContextDrawerTab::ParcelTable {
+            let _ = self.sync_analytics_choropleth();
+        }
     }
 
     /// Open the Right Context Drawer in Zonal Analytics mode, optionally

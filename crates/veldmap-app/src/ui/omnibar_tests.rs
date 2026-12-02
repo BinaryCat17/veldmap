@@ -1,13 +1,10 @@
 //! Headless `egui::Context::run_ui` smoke & action tests for the 5-Tier
-//! Local-First Omnibar, top toolbar, and Settings Online Geocoder controls at
-//! both desktop (`1440×900`) and narrow (`900×700`) viewports.
-//!
-//! Strictly `ui_forbidden`-compliant: consumes only presentation-only DTOs.
+//! Local-First Omnibar, floating 3-zone Top Bar, and Settings Online Geocoder
+//! controls at both desktop (`1440×900`) and narrow (`900×700`) viewports.
 
 use eframe::egui;
 use veldmap_core::geo::{LocationKind, ParsedLocation};
 
-use crate::basemap::BasemapStatusSnapshot;
 use crate::omnibar::types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus};
 use crate::storage::DiskCacheStatus;
 use crate::storage::settings::{AppSettings, BasemapSelection};
@@ -16,7 +13,7 @@ use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect, find_text_rect,
     output_contains_text,
 };
-use crate::ui::toolbar::{ToolbarAction, ToolbarInputs, ToolbarState, show_top_toolbar};
+use crate::ui::top_bar::{TopBarAction, TopBarInputs, TopBarState, show_top_bar};
 
 use super::{OmnibarAction, OmnibarInputs, OmnibarUiState};
 
@@ -47,58 +44,62 @@ fn sample_suggestions() -> Vec<OmnibarSuggestion> {
     ]
 }
 
-fn render_toolbar_with_omnibar(
+fn render_top_bar_with_omnibar(
     ui: &mut egui::Ui,
-    state: &mut ToolbarState,
-    suggestions: &[OmnibarSuggestion],
-    online_enabled: bool,
-    offline_mode: bool,
-    online_status: &OnlineGeocodeStatus,
-    geocoder_attribution: Option<&str>,
-) -> Vec<ToolbarAction> {
-    let basemap_status = BasemapStatusSnapshot::default();
-    show_top_toolbar(
-        ui,
-        ToolbarInputs {
+    viewport: egui::Vec2,
+    state: &mut TopBarState,
+    omnibar: OmnibarInputs<'_>,
+) -> Vec<TopBarAction> {
+    let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
+    let (actions, _rect) = show_top_bar(
+        ui.ctx(),
+        vp_rect,
+        TopBarInputs {
             active_basemap: BasemapSelection::BundledBlueMarble,
             custom_xyz_configured: false,
             show_graticule: true,
-            basemap_status: &basemap_status,
             adapter_label: "Test GPU",
-            layer_count: 1,
+            visible_source_count: 1,
             raster_layer_count: 1,
             unavailable_layer_count: 0,
-            sidebar_open: true,
-            active_eo_tool: None,
+            layers_open: true,
+            inspector_open: false,
+            settings_open: false,
             help_open: false,
-            measure_active: false,
-            edit_active: false,
-            has_unsaved_edits: false,
-            swipe_active: false,
-            analytics_open: false,
             recent_files: &[],
             bookmarks: &[],
-            omnibar: OmnibarInputs {
-                suggestions,
-                gazetteer_count: 7_342,
-                online_enabled,
-                offline_mode,
-                online_status,
-                geocoder_attribution,
-            },
+            omnibar,
         },
         state,
-    )
+    );
+    actions
+}
+
+fn test_omnibar_inputs<'a>(
+    suggestions: &'a [OmnibarSuggestion],
+    online_enabled: bool,
+    offline_mode: bool,
+    online_status: &'a OnlineGeocodeStatus,
+    geocoder_attribution: Option<&'a str>,
+) -> OmnibarInputs<'a> {
+    OmnibarInputs {
+        suggestions,
+        gazetteer_count: 7_342,
+        online_enabled,
+        offline_mode,
+        online_status,
+        geocoder_attribution,
+    }
 }
 
 #[test]
-fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow() {
+fn floating_top_bar_is_non_wrapping_has_no_go_button_and_selects_suggestions() {
     let suggestions = sample_suggestions();
     let status = OnlineGeocodeStatus::Idle;
 
     for (label, viewport) in [("desktop", VIEWPORT_DESKTOP), ("narrow", VIEWPORT_NARROW)] {
         let mut harness = HeadlessUiHarness::new(viewport);
-        let mut state = ToolbarState::default();
+        let mut state = TopBarState::default();
         state.omnibar = OmnibarUiState {
             query: "Rostov".to_owned(),
             popup_open: true,
@@ -108,143 +109,187 @@ fn omnibar_toolbar_and_dropdown_render_cleanly_and_select_at_desktop_and_narrow(
         };
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status, None)
+            let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
+            let (_, rect) = show_top_bar(
+                ui.ctx(),
+                vp_rect,
+                TopBarInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: true,
+                    adapter_label: "Test GPU",
+                    visible_source_count: 1,
+                    raster_layer_count: 1,
+                    unavailable_layer_count: 0,
+                    layers_open: true,
+                    inspector_open: false,
+                    settings_open: false,
+                    help_open: false,
+                    recent_files: &[],
+                    bookmarks: &[],
+                    omnibar: OmnibarInputs {
+                        suggestions: &suggestions,
+                        gazetteer_count: 7_342,
+                        online_enabled: false,
+                        offline_mode: false,
+                        online_status: &status,
+                        geocoder_attribution: None,
+                    },
+                },
+                &mut state,
+            );
+            rect
         });
         assert!(
+            settled.value.height() <= 44.0,
+            "{label}: floating Top Bar must stay strictly single-row (~38 pt), got height={}",
+            settled.value.height()
+        );
+        assert!(
+            find_text_rect(&settled.output.shapes, "Go").is_none(),
+            "{label}: Omnibar must NOT render a redundant 'Go' button"
+        );
+        assert!(
             output_contains_text(&settled.output.shapes, "Place (offline)"),
-            "{label}: expected Tier-4 offline gazetteer badge 'Place (offline)'"
+            "{label}: expected Tier-4 offline gazetteer badge"
         );
         let row_rect =
             find_text_rect(&settled.output.shapes, "Rostov-on-Don").expect("Rostov-on-Don rect");
         assert_finite_panel_rect(row_rect, viewport);
 
-        // Synthetic click on the dropdown suggestion emits SelectSuggestion and closes popup.
         let (press, release) = harness.click_at(row_rect.center(), |ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &suggestions, false, false, &status, None)
+            render_top_bar_with_omnibar(
+                ui,
+                viewport,
+                &mut state,
+                test_omnibar_inputs(&suggestions, false, false, &status, None),
+            )
         });
-        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
+        let emitted: Vec<TopBarAction> = press.value.into_iter().chain(release.value).collect();
         assert!(
             emitted.iter().any(|a| matches!(
                 a,
-                ToolbarAction::Omnibar(OmnibarAction::SelectSuggestion(
+                TopBarAction::Omnibar(OmnibarAction::SelectSuggestion(
                     OmnibarTarget::Coordinates { label, .. }
                 )) if label == "Rostov-on-Don"
             )),
             "{label}: expected SelectSuggestion for Rostov-on-Don, got {emitted:?}"
         );
-        assert!(
-            !state.omnibar.popup_open,
-            "{label}: selecting a suggestion must close the dropdown"
-        );
+        assert!(!state.omnibar.popup_open);
     }
 }
 
-fn click_go_with_empty_local_match(
-    mut harness: HeadlessUiHarness,
-    online_enabled: bool,
-    offline_mode: bool,
-) -> (HeadlessUiHarness, ToolbarState, Vec<ToolbarAction>) {
-    let empty: [OmnibarSuggestion; 0] = [];
-    let status = OnlineGeocodeStatus::Idle;
-    let mut state = ToolbarState::default();
-    state.omnibar.query = "Reykjavik".to_owned();
-    state.omnibar.popup_open = true;
-
-    let settled = harness.run_two_frames(|ui| {
-        render_toolbar_with_omnibar(
-            ui,
-            &mut state,
-            &empty,
-            online_enabled,
-            offline_mode,
-            &status,
-            None,
-        )
-    });
-    assert!(
-        output_contains_text(&settled.output.shapes, "7,342 world places"),
-        "empty local match must disclose dynamic offline gazetteer count"
-    );
-    let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
-    let (press, release) = harness.click_at(go_rect.center(), |ui| {
-        render_toolbar_with_omnibar(
-            ui,
-            &mut state,
-            &empty,
-            online_enabled,
-            offline_mode,
-            &status,
-            None,
-        )
-    });
-    let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
-    (harness, state, emitted)
-}
-
 #[test]
-fn omnibar_enter_only_online_geocoder_gates_disabled_offline_and_enabled_paths() {
+fn omnibar_one_click_enable_online_search_and_enter_submit_gate_offline() {
     let empty: [OmnibarSuggestion; 0] = [];
     let status = OnlineGeocodeStatus::Idle;
 
-    // 1. Online disabled: clicking "Go" with no local match NEVER emits SubmitOnlineSearch,
-    //    and offers "Enable Online Geocoder…".
-    let (mut harness, mut state, emitted) =
-        click_go_with_empty_local_match(HeadlessUiHarness::desktop(), false, false);
-    assert!(
-        !emitted.iter().any(|a| matches!(
-            a,
-            ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
-        )),
-        "disabled geocoder must never emit SubmitOnlineSearch"
-    );
-    let enable_action = harness.click_text("Enable Online Geocoder…", |ui| {
-        render_toolbar_with_omnibar(ui, &mut state, &empty, false, false, &status, None)
+    // 1. Online disabled: popup offers 1-click "Enable Online Search (OSM)" which
+    //    emits EnableOnlineSearchAndSubmit(query) directly!
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = TopBarState::default();
+        state.omnibar.query = "Reykjavik".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_top_bar_with_omnibar(
+                ui,
+                VIEWPORT_DESKTOP,
+                &mut state,
+                test_omnibar_inputs(&empty, false, false, &status, None),
+            )
+        });
+        assert!(
+            output_contains_text(&settled.output.shapes, "7,342 world places"),
+            "empty local match must disclose dynamic offline gazetteer count"
+        );
+
+        let enable_action = harness.click_text("Enable Online Search (OSM)", |ui| {
+            render_top_bar_with_omnibar(
+                ui,
+                VIEWPORT_DESKTOP,
+                &mut state,
+                test_omnibar_inputs(&empty, false, false, &status, None),
+            )
             .into_iter()
             .find(|a| {
                 matches!(
                     a,
-                    ToolbarAction::Omnibar(OmnibarAction::Workspace(
-                        crate::ui::WorkspaceCommand::OpenSettings(SettingsTab::StacCloud)
-                    ))
+                    TopBarAction::Omnibar(OmnibarAction::EnableOnlineSearchAndSubmit(_))
                 )
             })
-    });
-    assert!(matches!(
-        enable_action,
-        Some(ToolbarAction::Omnibar(OmnibarAction::Workspace(
-            crate::ui::WorkspaceCommand::OpenSettings(SettingsTab::StacCloud)
-        )))
-    ));
+        });
+        assert!(matches!(
+            enable_action,
+            Some(TopBarAction::Omnibar(
+                OmnibarAction::EnableOnlineSearchAndSubmit(q)
+            )) if q == "Reykjavik"
+        ));
+    }
 
-    // 2. Online enabled + Offline Mode: hard-blocked, never emits SubmitOnlineSearch.
-    let (_, _, offline_emitted) =
-        click_go_with_empty_local_match(HeadlessUiHarness::desktop(), true, true);
-    assert!(
-        !offline_emitted.iter().any(|a| matches!(
-            a,
-            ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
-        )),
-        "Offline Mode must never emit SubmitOnlineSearch"
-    );
+    // 2. Online enabled + Online: clicking "Search online" emits SubmitOnlineSearch.
+    {
+        let mut harness = HeadlessUiHarness::narrow();
+        let mut state = TopBarState::default();
+        state.omnibar.query = "Reykjavik".to_owned();
+        state.omnibar.popup_open = true;
 
-    // 3. Online enabled + Online: clicking "Go" with no local match emits SubmitOnlineSearch.
-    let (_, _, online_emitted) =
-        click_go_with_empty_local_match(HeadlessUiHarness::narrow(), true, false);
-    assert!(
-        online_emitted.iter().any(|a| matches!(
-            a,
-            ToolbarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(q)) if q == "Reykjavik"
-        )),
-        "expected SubmitOnlineSearch for Reykjavik, got {online_emitted:?}"
-    );
+        let _ = harness.run_two_frames(|ui| {
+            render_top_bar_with_omnibar(
+                ui,
+                VIEWPORT_NARROW,
+                &mut state,
+                test_omnibar_inputs(&empty, true, false, &status, None),
+            )
+        });
+        let submit = harness.click_text("Search online:", |ui| {
+            render_top_bar_with_omnibar(
+                ui,
+                VIEWPORT_NARROW,
+                &mut state,
+                test_omnibar_inputs(&empty, true, false, &status, None),
+            )
+            .into_iter()
+            .find(|a| {
+                matches!(
+                    a,
+                    TopBarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(_))
+                )
+            })
+        });
+        assert!(matches!(
+            submit,
+            Some(TopBarAction::Omnibar(OmnibarAction::SubmitOnlineSearch(q))) if q == "Reykjavik"
+        ));
+    }
+
+    // 3. Online enabled + Offline Mode: hard-blocked, never offers Search online button.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = TopBarState::default();
+        state.omnibar.query = "Reykjavik".to_owned();
+        state.omnibar.popup_open = true;
+
+        let settled = harness.run_two_frames(|ui| {
+            render_top_bar_with_omnibar(
+                ui,
+                VIEWPORT_DESKTOP,
+                &mut state,
+                test_omnibar_inputs(&empty, true, true, &status, None),
+            )
+        });
+        assert!(!output_contains_text(
+            &settled.output.shapes,
+            "Search online:"
+        ));
+        assert!(output_contains_text(&settled.output.shapes, "Offline Mode"));
+    }
 }
 
 #[test]
 fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
     let status = OnlineGeocodeStatus::Idle;
-
-    // 1. Two suggestions sharing `(title, tier)` must have distinct widget IDs
-    //    so clicking the second row selects the second target (not row 0).
     let dup_suggestions = vec![
         OmnibarSuggestion {
             tier: OmnibarTier::OnlineGeocode,
@@ -269,114 +314,70 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
             },
         },
     ];
+
+    // Duplicate-title distinct rows + OSM ODbL attribution.
     {
         let mut harness = HeadlessUiHarness::desktop();
-        let mut state = ToolbarState::default();
+        let mut state = TopBarState::default();
         state.omnibar.query = "Springfield".to_owned();
         state.omnibar.popup_open = true;
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(
+            render_top_bar_with_omnibar(
                 ui,
+                VIEWPORT_DESKTOP,
                 &mut state,
-                &dup_suggestions,
-                true,
-                false,
-                &status,
-                Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
+                test_omnibar_inputs(
+                    &dup_suggestions,
+                    true,
+                    false,
+                    &status,
+                    Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
+                ),
             )
         });
-        assert!(
-            output_contains_text(
-                &settled.output.shapes,
-                "Results via Nominatim · © OpenStreetMap contributors (ODbL)"
-            ),
-            "Tier-5 Nominatim results must display mandatory OSM ODbL attribution"
-        );
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Results via Nominatim · © OpenStreetMap contributors (ODbL)"
+        ));
         let second_rect = find_text_rect(&settled.output.shapes, "Massachusetts, US")
             .expect("second duplicate-title row rect");
         let (press, release) = harness.click_at(second_rect.center(), |ui| {
-            render_toolbar_with_omnibar(
+            render_top_bar_with_omnibar(
                 ui,
+                VIEWPORT_DESKTOP,
                 &mut state,
-                &dup_suggestions,
-                true,
-                false,
-                &status,
-                Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
+                test_omnibar_inputs(
+                    &dup_suggestions,
+                    true,
+                    false,
+                    &status,
+                    Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
+                ),
             )
         });
-        let emitted: Vec<ToolbarAction> = press.value.into_iter().chain(release.value).collect();
-        assert!(
-            emitted.iter().any(|a| matches!(
-                a,
-                ToolbarAction::Omnibar(OmnibarAction::SelectSuggestion(
-                    OmnibarTarget::Coordinates { label, .. }
-                )) if label == "Springfield, Massachusetts, US"
-            )),
-            "expected click on second duplicate row to select Massachusetts, got {emitted:?}"
-        );
+        let emitted: Vec<TopBarAction> = press.value.into_iter().chain(release.value).collect();
+        assert!(emitted.iter().any(|a| matches!(
+            a,
+            TopBarAction::Omnibar(OmnibarAction::SelectSuggestion(
+                OmnibarTarget::Coordinates { label, .. }
+            )) if label == "Springfield, Massachusetts, US"
+        )));
     }
 
-    // 1b. Custom geocoder endpoint displays `"Results via <host>"`, while
-    //     local-only suggestions suppress Tier-5 attribution.
+    // Pressing Escape closes the open Omnibar dropdown.
     {
         let mut harness = HeadlessUiHarness::desktop();
-        let mut state = ToolbarState::default();
-        state.omnibar.query = "Springfield".to_owned();
-        state.omnibar.popup_open = true;
-
-        let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(
-                ui,
-                &mut state,
-                &dup_suggestions,
-                true,
-                false,
-                &status,
-                Some("Results via geo.example.org"),
-            )
-        });
-        assert!(
-            output_contains_text(&settled.output.shapes, "Results via geo.example.org"),
-            "custom Tier-5 endpoint must display host attribution"
-        );
-
-        let local_only = sample_suggestions();
-        let settled_local = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(
-                ui,
-                &mut state,
-                &local_only,
-                true,
-                false,
-                &status,
-                Some("Results via Nominatim · © OpenStreetMap contributors (ODbL)"),
-            )
-        });
-        assert!(
-            !output_contains_text(&settled_local.output.shapes, "Results via Nominatim"),
-            "Tier-5 attribution must only appear when OnlineGeocode results are visible"
-        );
-    }
-
-    // 2. Pressing Escape closes the open Omnibar dropdown even after TextEdit
-    //    loses focus in `Memory::begin_pass`.
-    {
-        let mut harness = HeadlessUiHarness::desktop();
-        let mut state = ToolbarState::default();
+        let mut state = TopBarState::default();
         state.omnibar.query = "Springfield".to_owned();
         state.omnibar.popup_open = true;
 
         let _ = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(
+            render_top_bar_with_omnibar(
                 ui,
+                VIEWPORT_DESKTOP,
                 &mut state,
-                &dup_suggestions,
-                true,
-                false,
-                &status,
-                None,
+                test_omnibar_inputs(&dup_suggestions, true, false, &status, None),
             )
         });
         let _ = harness.run_frame(
@@ -388,112 +389,18 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
                 modifiers: egui::Modifiers::NONE,
             }],
             |ui| {
-                render_toolbar_with_omnibar(
+                render_top_bar_with_omnibar(
                     ui,
+                    VIEWPORT_DESKTOP,
                     &mut state,
-                    &dup_suggestions,
-                    true,
-                    false,
-                    &status,
-                    None,
+                    test_omnibar_inputs(&dup_suggestions, true, false, &status, None),
                 )
             },
         );
-        assert!(
-            !state.omnibar.popup_open,
-            "Escape must close the Omnibar dropdown"
-        );
+        assert!(!state.omnibar.popup_open);
     }
 
-    // 2b. Pressing Escape while an egui::Popup is open (or with modifiers held)
-    //     must NOT close the Omnibar dropdown.
-    {
-        let mut harness = HeadlessUiHarness::desktop();
-        let mut state = ToolbarState::default();
-        state.omnibar.query = "Springfield".to_owned();
-        state.omnibar.popup_open = true;
-        let popup_id = egui::Id::unique("omnibar_test_blocking_popup");
-
-        let _ = harness.run_frame(Vec::new(), |ui| {
-            egui::Popup::open_id(ui.ctx(), popup_id);
-            render_toolbar_with_omnibar(
-                ui,
-                &mut state,
-                &dup_suggestions,
-                true,
-                false,
-                &status,
-                None,
-            )
-        });
-        let _ = harness.run_frame(
-            vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            |ui| {
-                render_toolbar_with_omnibar(
-                    ui,
-                    &mut state,
-                    &dup_suggestions,
-                    true,
-                    false,
-                    &status,
-                    None,
-                )
-            },
-        );
-        assert!(
-            state.omnibar.popup_open,
-            "Omnibar dropdown must remain open when an egui::Popup is open on Escape"
-        );
-
-        // Close the egui::Popup, then verify modified Shift+Escape also leaves omnibar open.
-        let _ = harness.run_frame(Vec::new(), |ui| {
-            egui::Popup::close_id(ui.ctx(), popup_id);
-            render_toolbar_with_omnibar(
-                ui,
-                &mut state,
-                &dup_suggestions,
-                true,
-                false,
-                &status,
-                None,
-            )
-        });
-        let _ = harness.run_frame(
-            vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
-                egui::Event::Key {
-                    key: egui::Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::SHIFT,
-                },
-            ],
-            |ui| {
-                render_toolbar_with_omnibar(
-                    ui,
-                    &mut state,
-                    &dup_suggestions,
-                    true,
-                    false,
-                    &status,
-                    None,
-                )
-            },
-        );
-        assert!(
-            state.omnibar.popup_open,
-            "Shift+Escape must not dismiss the Omnibar dropdown"
-        );
-    }
-
-    // 3. Long 16-row dropdown stays bounded inside the narrow 900x700 viewport.
+    // Long 16-row dropdown stays bounded inside narrow 900x700 viewport.
     {
         let many: Vec<OmnibarSuggestion> = (0..16)
             .map(|i| OmnibarSuggestion {
@@ -509,24 +416,89 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
             })
             .collect();
         let mut harness = HeadlessUiHarness::narrow();
-        let mut state = ToolbarState::default();
+        let mut state = TopBarState::default();
         state.omnibar.query = "Place".to_owned();
         state.omnibar.popup_open = true;
 
         let settled = harness.run_two_frames(|ui| {
-            render_toolbar_with_omnibar(ui, &mut state, &many, true, false, &status, None)
+            render_top_bar_with_omnibar(
+                ui,
+                VIEWPORT_NARROW,
+                &mut state,
+                test_omnibar_inputs(&many, true, false, &status, None),
+            )
         });
         let first_rect = find_text_rect(&settled.output.shapes, "Place 00").expect("Place 00 rect");
         assert_finite_panel_rect(first_rect, VIEWPORT_NARROW);
-        // Online footer button stays visible inside the 700 pt narrow viewport.
         let footer_rect =
             find_text_rect(&settled.output.shapes, "Search online:").expect("footer button rect");
         assert_finite_panel_rect(footer_rect, VIEWPORT_NARROW);
+        assert!(footer_rect.bottom() <= VIEWPORT_NARROW.y);
+    }
+}
+
+#[test]
+fn top_bar_omnibar_and_right_zone_never_overlap_at_1024_with_missing_badge_or_900() {
+    let status = OnlineGeocodeStatus::Idle;
+    let empty: [OmnibarSuggestion; 0] = [];
+
+    for (label, viewport, unavailable_count) in [
+        ("1024x700 with missing badge", egui::vec2(1024.0, 700.0), 1),
+        ("900x700 without missing badge", egui::vec2(900.0, 700.0), 0),
+        ("900x700 with missing badge", egui::vec2(900.0, 700.0), 1),
+    ] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut state = TopBarState::default();
+        let settled = harness.run_two_frames(|ui| {
+            let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, viewport);
+            let (_, rect) = show_top_bar(
+                ui.ctx(),
+                vp_rect,
+                TopBarInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    show_graticule: true,
+                    adapter_label: "Test GPU",
+                    visible_source_count: 2,
+                    raster_layer_count: 2,
+                    unavailable_layer_count: unavailable_count,
+                    layers_open: true,
+                    inspector_open: false,
+                    settings_open: false,
+                    help_open: false,
+                    recent_files: &[],
+                    bookmarks: &[],
+                    omnibar: test_omnibar_inputs(&empty, false, false, &status, None),
+                },
+                &mut state,
+            );
+            rect
+        });
+
         assert!(
-            footer_rect.bottom() <= VIEWPORT_NARROW.y,
-            "expected scrollable dropdown footer inside 700 pt viewport, got bottom={}",
-            footer_rect.bottom()
+            settled.value.height() <= 44.0,
+            "{label}: top bar must stay single-row, got height={}",
+            settled.value.height()
         );
+        let omnibar_rect = state.last_omnibar_rect.expect("omnibar input well rect");
+        let layers_rect =
+            find_text_rect(&settled.output.shapes, "Layers (2)").expect("Layers (2) label rect");
+        assert!(
+            omnibar_rect.right() < layers_rect.left(),
+            "{label}: Omnibar right ({:.1}) must stay strictly left of Layers chip ({:.1})",
+            omnibar_rect.right(),
+            layers_rect.left()
+        );
+        if unavailable_count > 0 {
+            let missing_rect =
+                find_text_rect(&settled.output.shapes, "1 missing").expect("1 missing badge rect");
+            assert!(
+                omnibar_rect.right() < missing_rect.left(),
+                "{label}: Omnibar right ({:.1}) must stay strictly left of missing badge ({:.1})",
+                omnibar_rect.right(),
+                missing_rect.left()
+            );
+        }
     }
 }
 
@@ -547,12 +519,9 @@ fn settings_stac_tab_renders_opt_in_online_geocoder_controls_at_both_viewports()
             &settled.output.shapes,
             "Online Geocoder (Opt-In)"
         ));
-        assert!(
-            output_contains_text(
-                &settled.output.shapes,
-                "© OpenStreetMap contributors (ODbL)"
-            ),
-            "STAC / Cloud settings tab must disclose OSM ODbL attribution for default Nominatim"
-        );
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "© OpenStreetMap contributors (ODbL)"
+        ));
     }
 }

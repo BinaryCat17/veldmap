@@ -913,11 +913,6 @@ impl SceneState {
         self.mark_dirty_if(self.measure.rev() != rev_before)
     }
 
-    /// Total count of loaded raster + vector + Pass-2 XYZ overlay layers (O(1), lock-free).
-    pub(crate) fn total_layer_count(&self) -> usize {
-        self.overlays.layer_count() + self.vectors.len() + self.basemap.xyz_overlay_count()
-    }
-
     /// Update the zoom-invariant CPU cursor readout for `cursor_geo`, cancelling
     /// any in-flight probe when the cursor leaves the globe, and applying
     /// `swipe_filter` when between-layer or intra-layer swipe clips the view.

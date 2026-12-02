@@ -11,10 +11,7 @@ use crate::ui::test_harness::{
 };
 
 use super::quick_help::show_quick_help_window;
-use super::{
-    EoToolKind, EoToolPlacement, EoToolsAction, EoToolsInputs, EoToolsState, show_eo_tools_docked,
-    show_eo_tools_floating,
-};
+use super::{EoToolKind, EoToolsAction, EoToolsInputs, EoToolsState, show_eo_tools_floating};
 
 fn sample_dsm_layer(id: LayerId) -> LayerSummary {
     let spec = TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0);
@@ -40,7 +37,7 @@ fn sample_dsm_layer(id: LayerId) -> LayerSummary {
 }
 
 #[test]
-fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_viewports() {
+fn eo_tools_floating_smoke_chm_handoff_and_tabs_at_both_viewports() {
     let dsm_id = LayerId::from_raw_for_test(41);
     let dem_id = LayerId::from_raw_for_test(42);
     let dsm_only = vec![sample_dsm_layer(dsm_id)];
@@ -57,7 +54,6 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
         layers_state.select_band_math_recipe("chm");
         eo_state.open_tool(EoToolKind::BandMathBuilder);
         assert_eq!(eo_state.active_tool, Some(EoToolKind::BandMathBuilder));
-        assert_eq!(eo_state.placement, EoToolPlacement::Floating);
 
         let settled = harness.run_two_frames(|ui| {
             show_eo_tools_floating(
@@ -86,6 +82,10 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
         assert!(
             !output_contains_text(&settled.output.shapes, "Attach COP-DEM GLO-30"),
             "duplicate legacy CHM banner must not render alongside unified inline helper"
+        );
+        assert!(
+            !output_contains_text(&settled.output.shapes, "Dock"),
+            "dead Dock button must not render in floating EO Tools window"
         );
 
         let attach_act = harness.click_text("Add Global COP-DEM 30 m", |ui| {
@@ -134,31 +134,10 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
         );
         layers_state.select_band_math_recipe("chm");
 
-        // 2. Clicking "Dock" switches placement to DockedLeft and renders as a
-        //    finite left panel with DSM + COP-DEM GLO-30 ready.
-        let _ = harness.click_text("Dock", |ui| {
+        // 2. Clicking "Create Layer" with DSM + COP-DEM GLO-30 emits CreateBandMath for "chm".
+        let _ = harness.run_two_frames(|ui| {
             show_eo_tools_floating(
                 ui.ctx(),
-                EoToolsInputs {
-                    layer_summaries: &dsm_and_dem,
-                    vector_summaries: &[],
-                    xyz_overlays: &[],
-                    xyz_profile_names: &[],
-                    unavailable_notices: &[],
-                    stac: None,
-                    draw_aoi_active: false,
-                    layers_state: &mut layers_state,
-                    stac_state: &mut stac_state,
-                    state: &mut eo_state,
-                },
-            );
-            Some(())
-        });
-        assert_eq!(eo_state.placement, EoToolPlacement::DockedLeft);
-
-        let docked = harness.run_two_frames(|ui| {
-            show_eo_tools_docked(
-                ui,
                 EoToolsInputs {
                     layer_summaries: &dsm_and_dem,
                     vector_summaries: &[],
@@ -174,13 +153,9 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
             )
             .map(|(_, rect)| rect)
         });
-        let dock_rect = docked.value.expect("docked EO Tools rect");
-        assert_finite_panel_rect(dock_rect, viewport);
-
-        // 3. Clicking "Create Layer" with DSM + COP-DEM GLO-30 emits CreateBandMath for "chm".
         let create_act = harness.click_text("Create Layer", |ui| {
-            show_eo_tools_docked(
-                ui,
+            show_eo_tools_floating(
+                ui.ctx(),
                 EoToolsInputs {
                     layer_summaries: &dsm_and_dem,
                     vector_summaries: &[],
@@ -209,10 +184,10 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
             "expected CHM CreateBandMath pairing (DSM, COP-DEM), got {create_act:?}"
         );
 
-        // 4. Switching to "Raw Layer Stack" tab updates active_tool cleanly.
+        // 3. Switching to "Raw Layer Stack" tab updates active_tool cleanly.
         let _ = harness.click_text("Raw Layer Stack", |ui| {
-            show_eo_tools_docked(
-                ui,
+            show_eo_tools_floating(
+                ui.ctx(),
                 EoToolsInputs {
                     layer_summaries: &dsm_and_dem,
                     vector_summaries: &[],

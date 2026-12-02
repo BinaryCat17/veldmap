@@ -8,32 +8,46 @@ use eframe::egui;
 use eframe::egui_wgpu;
 
 use crate::format;
+use crate::layers::{LayerId, LayerListEntry, LayerSummary, LayerSummaryKind};
 use crate::ui;
-use crate::ui::context_drawer::{ContextDrawerInputs, ContextDrawerTab, show_context_drawer};
+use crate::ui::context_drawer::{
+    ContextDrawerInputs, ContextDrawerTab, show_context_drawer_floating,
+};
 use crate::ui::crs_picker::show_crs_picker_window;
 use crate::ui::eo_tools::quick_help::show_quick_help_window;
-use crate::ui::eo_tools::{
-    EoToolKind, EoToolPlacement, EoToolsInputs, show_eo_tools_docked, show_eo_tools_floating,
-};
+use crate::ui::eo_tools::{EoToolKind, EoToolsInputs, show_eo_tools_floating};
 use crate::ui::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
 use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
 use crate::ui::hud;
-use crate::ui::measure::show_measure_window;
 use crate::ui::omnibar::OmnibarInputs;
-use crate::ui::resolution_hud::{ResolutionHudInputs, show_resolution_metered_hud};
 use crate::ui::settings::show_settings_window;
-use crate::ui::sidebar::{SidebarInputs, show_sidebar_panel};
-use crate::ui::timeline_ribbon::{
-    TimelineRibbonInputs, project_timeline_ribbon_context, show_timeline_ribbon,
+use crate::ui::shell::{
+    ActiveModePill, ModePillAction, RightColumnAction, RightColumnInputs, SafeViewportInsets,
+    TOP_CHROME_OFFSET_PT, ToolRailMode, paint_file_drop_overlay, show_mode_pill,
+    show_right_control_column,
 };
-use crate::ui::toolbar::{self, ToolbarInputs};
-use crate::ui::vector_editor::{show_unsaved_changes_modal, show_vector_editor_window};
+use crate::ui::sidebar::{SidebarInputs, show_sidebar_floating};
+use crate::ui::timeline::{
+    TimelineInputs, project_timeline_context, should_show_timeline, show_timeline,
+};
+use crate::ui::top_bar::{self, TopBarInputs};
+use crate::ui::vector_editor::{show_feature_properties_card, show_unsaved_changes_modal};
 use crate::vectors::VectorEditTool;
 
 use super::VeldmapApp;
 use super::png_export;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
 use super::viewport_input::{ViewportInputCtx, ViewportToolMode};
+
+/// Frame geometry and swipe metadata produced by [`VeldmapApp::show_globe_viewport`]
+/// and consumed immediately after `CentralPanel` by floating dark-glass chrome.
+pub(super) struct GlobeViewportFrame {
+    pub(super) viewport_rect: Option<egui::Rect>,
+    pub(super) needs_repaint: bool,
+    pub(super) swipe_entries: Vec<LayerListEntry>,
+    pub(super) swipe_hud_mode: Option<hud::SwipeHudMode>,
+    pub(super) m_per_pt: f64,
+}
 
 /// Strict top-of-stack z-order dismissal targets handled by global `Escape`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +59,7 @@ enum EscapeDismissTarget {
     Settings,
     QuickHelp,
     FloatingEoTools,
+    FeatureProperties,
     OmnibarPopup,
     ViewportTool,
     ClickInspect,
@@ -61,6 +76,7 @@ struct EscapeStackSnapshot {
     settings_open: bool,
     quick_help_open: bool,
     floating_eo_tools_open: bool,
+    feature_properties_open: bool,
     omnibar_popup_open: bool,
     viewport_tool_active: bool,
     click_inspect_open: bool,
@@ -69,10 +85,11 @@ struct EscapeStackSnapshot {
 /// Resolve the single topmost dismissible target in strict z-order:
 /// 1. `close_guard`
 /// 2. Open modal dialogs (`crs_picker`, `export_png`, `export_geotiff`, `settings`, `quick_help`)
-/// 3. Floating `eo_tools` (only when open and floating)
-/// 4. `omnibar.popup_open`
-/// 5. Active exclusive viewport tool (`Measure` / `Edit` / `Swipe` / `DrawAoiBox`)
-/// 6. `click_inspect_state`
+/// 3. Floating `eo_tools` (when open)
+/// 4. Floating `Feature Properties` card (when editing vector attributes)
+/// 5. `omnibar.popup_open`
+/// 6. Active exclusive viewport tool (`Measure` / `Edit` / `Swipe` / `DrawAoiBox`)
+/// 7. `click_inspect_state`
 const fn resolve_escape_target(stack: EscapeStackSnapshot) -> Option<EscapeDismissTarget> {
     if stack.close_guard_open {
         Some(EscapeDismissTarget::CloseGuard)
@@ -88,6 +105,8 @@ const fn resolve_escape_target(stack: EscapeStackSnapshot) -> Option<EscapeDismi
         Some(EscapeDismissTarget::QuickHelp)
     } else if stack.floating_eo_tools_open {
         Some(EscapeDismissTarget::FloatingEoTools)
+    } else if stack.feature_properties_open {
+        Some(EscapeDismissTarget::FeatureProperties)
     } else if stack.omnibar_popup_open {
         Some(EscapeDismissTarget::OmnibarPopup)
     } else if stack.viewport_tool_active {
@@ -164,6 +183,23 @@ fn reconcile_active_swipe_and_comparison(
     (entries, changed)
 }
 
+/// Return the topmost temporal raster layer eligible for `Dates A↔B` Epoch
+/// Swipe (`CatalogMosaic`, or a local `Timeline` with more than 1 epoch),
+/// preferring visible layers over hidden fallbacks.
+fn find_primary_swipe_temporal_layer(layers: &[LayerSummary]) -> Option<LayerId> {
+    let is_multi_epoch_temporal = |layer: &&LayerSummary| match &layer.kind {
+        LayerSummaryKind::CatalogMosaic(_) => true,
+        LayerSummaryKind::Timeline(tl) => tl.epochs.len() > 1,
+        _ => false,
+    };
+    layers
+        .iter()
+        .rev()
+        .find(|layer| layer.visible && is_multi_epoch_temporal(layer))
+        .or_else(|| layers.iter().rev().find(is_multi_epoch_temporal))
+        .map(|layer| layer.id)
+}
+
 impl VeldmapApp {
     fn escape_stack_snapshot(&self) -> EscapeStackSnapshot {
         EscapeStackSnapshot {
@@ -173,9 +209,10 @@ impl VeldmapApp {
             export_geotiff_open: self.panels.export_geotiff.open,
             settings_open: self.panels.settings.is_open(),
             quick_help_open: self.panels.quick_help_open,
-            floating_eo_tools_open: self.panels.eo_tools.is_open()
-                && self.panels.eo_tools.placement == EoToolPlacement::Floating,
-            omnibar_popup_open: self.panels.toolbar.omnibar.popup_open,
+            floating_eo_tools_open: self.panels.eo_tools.is_open(),
+            feature_properties_open: self.scene.vector_edit().is_active()
+                && self.panels.vector_editor.attributes_open,
+            omnibar_popup_open: self.panels.top_bar.omnibar.popup_open,
             viewport_tool_active: self.active_viewport_tool() != ViewportToolMode::Navigate,
             click_inspect_open: self.scene.click_inspect_state().is_some(),
         }
@@ -211,8 +248,11 @@ impl VeldmapApp {
             EscapeDismissTarget::FloatingEoTools => {
                 self.close_eo_tools();
             }
+            EscapeDismissTarget::FeatureProperties => {
+                self.panels.vector_editor.attributes_open = false;
+            }
             EscapeDismissTarget::OmnibarPopup => {
-                self.panels.toolbar.omnibar.close_popup();
+                self.panels.top_bar.omnibar.close_popup();
             }
             EscapeDismissTarget::ViewportTool => {
                 if self.scene.vector_edit().is_active()
@@ -232,13 +272,19 @@ impl VeldmapApp {
             }
             EscapeDismissTarget::ClickInspect => {
                 self.scene.clear_click_inspect();
+                self.click_inspect_anchor = None;
             }
         }
         true
     }
 
-    pub(super) fn show_toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
-        let query = self.panels.toolbar.omnibar.query().to_owned();
+    fn show_floating_top_bar(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+        frame: &eframe::Frame,
+    ) -> (bool, egui::Rect) {
+        let query = self.panels.top_bar.omnibar.query().to_owned();
         let _ = self.omnibar.update_local(
             &query,
             &self.storage.session().bookmarks,
@@ -251,35 +297,53 @@ impl VeldmapApp {
 
         let active_basemap = self.effective_basemap();
         let settings = self.storage.settings();
-        let basemap_status = self.scene.basemap().status_snapshot();
-        let toolbar_actions = toolbar::show_top_toolbar(
-            ui,
-            ToolbarInputs {
+        let visible_rasters = self
+            .scene
+            .overlays()
+            .layer_list_entries()
+            .iter()
+            .filter(|l| l.visible)
+            .count();
+        let visible_vectors = self
+            .scene
+            .vectors()
+            .summaries()
+            .iter()
+            .filter(|v| v.visible)
+            .count();
+        let visible_xyz = self
+            .scene
+            .basemap()
+            .xyz_overlay_summaries()
+            .iter()
+            .filter(|x| x.visible)
+            .count();
+        let visible_source_count = visible_rasters + visible_vectors + visible_xyz;
+
+        let (top_bar_actions, bar_rect) = top_bar::show_top_bar(
+            ctx,
+            viewport_rect,
+            TopBarInputs {
                 active_basemap,
                 custom_xyz_configured: settings
                     .xyz
                     .active_profile()
                     .is_some_and(crate::storage::settings::XyzProfile::is_configured),
                 show_graticule: settings.show_graticule,
-                basemap_status: &basemap_status,
                 adapter_label: &self.adapter_label,
-                layer_count: self.scene.total_layer_count(),
+                visible_source_count,
                 raster_layer_count: self.scene.overlays().layer_count(),
                 unavailable_layer_count: self.restore_tracker.unavailable_count(),
-                sidebar_open: self.panels.sidebar_open,
-                active_eo_tool: self.panels.eo_tools.active_tool,
+                layers_open: self.panels.sidebar_open,
+                inspector_open: self.panels.context_drawer.open,
+                settings_open: self.panels.settings.is_open(),
                 help_open: self.panels.quick_help_open,
-                measure_active: self.scene.measure().is_active(),
-                edit_active: self.scene.vector_edit().is_active(),
-                has_unsaved_edits: self.scene.vectors().has_dirty_layers(),
-                swipe_active: self.swipe.is_active(),
-                analytics_open: self.panels.context_drawer.open,
                 recent_files: &self.storage.session().recent_files,
                 bookmarks: &self.storage.session().bookmarks,
                 omnibar: OmnibarInputs {
                     suggestions: &omnibar_suggestions,
-                    gazetteer_count: if self.panels.toolbar.omnibar.popup_open
-                        || !self.panels.toolbar.omnibar.query.trim().is_empty()
+                    gazetteer_count: if self.panels.top_bar.omnibar.popup_open
+                        || !self.panels.top_bar.omnibar.query.trim().is_empty()
                     {
                         self.omnibar.gazetteer_count()
                     } else {
@@ -291,9 +355,10 @@ impl VeldmapApp {
                     geocoder_attribution,
                 },
             },
-            &mut self.panels.toolbar,
+            &mut self.panels.top_bar,
         );
-        self.apply_toolbar_actions(toolbar_actions, frame)
+        let repaint = self.apply_top_bar_actions(top_bar_actions, frame);
+        (repaint, bar_rect)
     }
 
     fn show_settings_if_open(&mut self, ctx: &egui::Context) -> bool {
@@ -330,23 +395,25 @@ impl VeldmapApp {
                 needs_repaint = true;
             }
         }
-        needs_repaint |= self.show_eo_tools_floating_if_open(ctx, frame);
+        // Auto-hide STAC Search while dragging a STAC AOI box on the globe and
+        // restore immediately once the drag completes or cancels.
+        if !(self.draw_aoi_active && self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser)) {
+            needs_repaint |= self.show_eo_tools_floating_if_open(ctx, frame);
+        }
         if let Some(crs_action) = show_crs_picker_window(ctx, &mut self.panels.crs_picker) {
             needs_repaint |= self.apply_crs_picker_action(crs_action);
         }
-        let measure_summary = self.scene.measure().summary();
-        if let Some(measure_action) =
-            show_measure_window(ctx, measure_summary, &self.panels.measure)
-        {
-            needs_repaint |= self.apply_measure_action(measure_action, frame);
-        }
-        if self.scene.vector_edit().is_active() {
+        let safe_rect = self
+            .viewport
+            .safe_rect()
+            .or_else(|| self.viewport.viewport_rect())
+            .unwrap_or_else(|| ctx.content_rect());
+        if self.scene.vector_edit().is_active() && self.panels.vector_editor.attributes_open {
             let editor_summary = self.scene.vector_editor_summary();
-            let vector_summaries = self.scene.vectors().summaries();
-            let (editor_actions, _rect) = show_vector_editor_window(
+            let (editor_actions, _rect) = show_feature_properties_card(
                 ctx,
+                safe_rect,
                 &editor_summary,
-                &vector_summaries,
                 &mut self.panels.vector_editor,
             );
             if !editor_actions.is_empty() {
@@ -525,11 +592,14 @@ impl VeldmapApp {
                     layers,
                     vectors,
                     selected_feature,
+                    safe_rect,
+                    anchor_pos: self.click_inspect_anchor,
                 },
             ) {
                 match inspect_action {
                     InspectPopoverAction::Close => {
                         self.scene.clear_click_inspect();
+                        self.click_inspect_anchor = None;
                     }
                     InspectPopoverAction::CopyCoordinates { label, text } => {
                         self.copy_coord_to_clipboard(ctx, label, text);
@@ -540,6 +610,9 @@ impl VeldmapApp {
                     InspectPopoverAction::SelectFeature(feature_ref) => {
                         let _ = self.scene.select_feature(Some(feature_ref));
                     }
+                    InspectPopoverAction::ViewInTable(feature_ref) => {
+                        self.open_inspector_table_for_feature(feature_ref);
+                    }
                 }
                 needs_repaint = true;
             }
@@ -547,21 +620,23 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    pub(super) fn show_sidebar_if_open(
+    fn show_floating_sidebar_if_open(
         &mut self,
-        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
         frame: &eframe::Frame,
-    ) -> bool {
+    ) -> (bool, Option<egui::Rect>) {
         if !self.panels.sidebar_open {
-            return false;
+            return (false, None);
         }
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
         let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
         let visible_notices = self.restore_tracker.visible_notices();
-        let (out, _panel_rect) = show_sidebar_panel(
-            ui,
+        let (out, panel_rect) = show_sidebar_floating(
+            ctx,
+            viewport_rect,
             SidebarInputs {
                 active_eo_tool: self.panels.eo_tools.active_tool,
                 layer_summaries: &layer_summaries,
@@ -579,7 +654,7 @@ impl VeldmapApp {
             self.close_sidebar();
             needs_repaint = true;
         }
-        needs_repaint
+        (needs_repaint, Some(panel_rect))
     }
 
     fn show_eo_tools_floating_if_open(
@@ -587,30 +662,10 @@ impl VeldmapApp {
         ctx: &egui::Context,
         frame: &eframe::Frame,
     ) -> bool {
-        self.render_eo_tools_for_placement(ctx, None, frame, EoToolPlacement::Floating)
-    }
-
-    pub(super) fn show_eo_tools_docked_if_open(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut egui::Ui,
-        frame: &eframe::Frame,
-    ) -> bool {
-        self.render_eo_tools_for_placement(ctx, Some(ui), frame, EoToolPlacement::DockedLeft)
-    }
-
-    fn render_eo_tools_for_placement(
-        &mut self,
-        ctx: &egui::Context,
-        dock_ui: Option<&mut egui::Ui>,
-        frame: &eframe::Frame,
-        placement: EoToolPlacement,
-    ) -> bool {
-        if !self.panels.eo_tools.is_open() || self.panels.eo_tools.placement != placement {
+        if !self.panels.eo_tools.is_open() {
             return false;
         }
         let prev_tool = self.panels.eo_tools.active_tool;
-        let prev_placement = self.panels.eo_tools.placement;
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
@@ -633,14 +688,10 @@ impl VeldmapApp {
             stac_state: &mut self.panels.stac,
             state: &mut self.panels.eo_tools,
         };
-        let rendered = match dock_ui {
-            Some(ui) => show_eo_tools_docked(ui, inputs),
-            None => show_eo_tools_floating(ctx, inputs),
-        };
-        let Some((out, _rect)) = rendered else {
+        let Some((out, _rect)) = show_eo_tools_floating(ctx, inputs) else {
             return false;
         };
-        self.finish_eo_tools_output(ctx, frame, prev_tool, prev_placement, out)
+        self.finish_eo_tools_output(ctx, frame, prev_tool, out)
     }
 
     fn finish_eo_tools_output(
@@ -648,15 +699,12 @@ impl VeldmapApp {
         ctx: &egui::Context,
         frame: &eframe::Frame,
         prev_tool: Option<EoToolKind>,
-        prev_placement: EoToolPlacement,
         out: crate::ui::eo_tools::EoToolsFrameOutput,
     ) -> bool {
         let mut needs_repaint = self.apply_eo_tools_actions(out.eo_actions);
         needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
         needs_repaint |= self.apply_stac_actions(out.stac_actions, ctx, frame);
-        if prev_tool != self.panels.eo_tools.active_tool
-            || prev_placement != self.panels.eo_tools.placement
-        {
+        if prev_tool != self.panels.eo_tools.active_tool {
             needs_repaint = true;
         }
         if prev_tool == Some(EoToolKind::StacBrowser)
@@ -672,7 +720,16 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    pub(super) fn show_timeline_ribbon(&mut self, ui: &mut egui::Ui) -> bool {
+    fn show_floating_timeline_if_contextual(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+        safe_rect: egui::Rect,
+    ) -> (bool, Option<egui::Rect>) {
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        if !should_show_timeline(&layer_summaries, self.effective_basemap()) {
+            return (false, None);
+        }
         let clock = self.scene.scene_clock();
         let active_date = clock.active_date();
         let (mut lo, mut hi) = match self.scene.overlays().timeline_date_bounds() {
@@ -687,27 +744,30 @@ impl VeldmapApp {
             hi = hi.max(cmp.epoch_a_date()).max(cmp.epoch_b_date());
         }
         let date_range = (lo, hi);
-        let layer_summaries = self.scene.overlays().layer_summaries_arc();
-        let context = project_timeline_ribbon_context(&layer_summaries);
-        let (actions, _rect) = show_timeline_ribbon(
-            ui,
-            TimelineRibbonInputs {
+        let context = project_timeline_context(&layer_summaries);
+        let (actions, rect) = show_timeline(
+            ctx,
+            viewport_rect,
+            safe_rect,
+            TimelineInputs {
                 clock,
                 date_range,
                 context: &context,
             },
-            &mut self.panels.timeline_ribbon,
+            &mut self.panels.timeline,
         );
-        self.apply_timeline_ribbon_actions(actions)
+        let repaint = self.apply_timeline_actions(actions);
+        (repaint, Some(rect))
     }
 
-    pub(super) fn show_context_drawer_if_open(
+    fn show_floating_inspector_if_open(
         &mut self,
-        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
         frame: &eframe::Frame,
-    ) -> bool {
+    ) -> (bool, Option<egui::Rect>) {
         if !self.panels.context_drawer.open {
-            return false;
+            return (false, None);
         }
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let layers = self.scene.overlays().layer_list_entries();
@@ -738,8 +798,9 @@ impl VeldmapApp {
             selected_feature.and_then(|f| self.scene.analytics().polygon_for_feature(f));
         let prev_tab = self.panels.context_drawer.tab;
 
-        let (actions, _rect) = show_context_drawer(
-            ui,
+        let (actions, rect) = show_context_drawer_floating(
+            ctx,
+            viewport_rect,
             ContextDrawerInputs {
                 offline_mode: self.scene.is_offline(),
                 layer_summaries: &layer_summaries,
@@ -766,6 +827,261 @@ impl VeldmapApp {
         if self.panels.context_drawer.tab != prev_tab {
             needs_repaint |= self.sync_analytics_choropleth();
         }
+        (needs_repaint, rect)
+    }
+
+    /// Render ALL floating dark-glass shell chrome (`Order::Background` +
+    /// `.interactable(true)`) strictly AFTER `CentralPanel`, anchored to
+    /// `viewport_rect`, collecting every floating rect into `ViewportInteraction`
+    /// and computing live-rect collision-free `SafeViewportInsets`.
+    pub(super) fn show_floating_shell_chrome(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+        frame: &eframe::Frame,
+        swipe_entries: &[LayerListEntry],
+        swipe_hud_mode: Option<&hud::SwipeHudMode>,
+        m_per_pt: f64,
+    ) -> bool {
+        let mut needs_repaint = false;
+
+        // 1. Floating 3-zone Top Bar.
+        let (bar_repaint, bar_rect) = self.show_floating_top_bar(ctx, viewport_rect, frame);
+        needs_repaint |= bar_repaint;
+        self.viewport.push_hud_rect(bar_rect);
+
+        // Re-reconcile `< 1180 pt` opposite-panel auto-collapse immediately
+        // after Top Bar toggles so opening `[Inspector]` while `Layers` is open
+        // collapses `Layers` on the exact same frame (no 1-frame double-drawer flash).
+        needs_repaint |= self.reconcile_narrow_panels(ctx);
+
+        // 2. Floating Left Layers card & Right Inspector card.
+        let (left_repaint, left_rect) =
+            self.show_floating_sidebar_if_open(ctx, viewport_rect, frame);
+        needs_repaint |= left_repaint;
+        if let Some(r) = left_rect {
+            self.viewport.push_hud_rect(r);
+        }
+
+        let (right_repaint, right_rect) =
+            self.show_floating_inspector_if_open(ctx, viewport_rect, frame);
+        needs_repaint |= right_repaint;
+        if let Some(r) = right_rect {
+            self.viewport.push_hud_rect(r);
+        }
+
+        // 3. Right-Edge Control Column (North Compass + Vertical Tool Rail).
+        let right_edge_x = right_rect.map_or(viewport_rect.right(), |r| r.left());
+        let active_rail = match self.active_viewport_tool() {
+            ViewportToolMode::Navigate | ViewportToolMode::DrawAoiBox => ToolRailMode::Select,
+            ViewportToolMode::Measure => ToolRailMode::Measure,
+            ViewportToolMode::EditVector => ToolRailMode::Edit,
+            ViewportToolMode::Swipe => ToolRailMode::Swipe,
+        };
+        let (col_actions, col_rects) = show_right_control_column(
+            ctx,
+            viewport_rect,
+            right_edge_x,
+            RightColumnInputs {
+                heading_deg: self.camera.heading_deg(),
+                active_tool: active_rail,
+                swipe_enabled: self.scene.overlays().layer_count() > 0 || self.swipe.is_active(),
+                has_unsaved_edits: self.scene.vectors().has_dirty_layers(),
+            },
+        );
+        let right_col_left = col_rects
+            .iter()
+            .map(|r| r.left())
+            .reduce(f32::min)
+            .unwrap_or(right_edge_x - 50.0);
+        for r in col_rects {
+            self.viewport.push_hud_rect(r);
+        }
+        for act in col_actions {
+            match act {
+                RightColumnAction::ResetNorth => {
+                    self.camera.reset_north();
+                    needs_repaint = true;
+                }
+                RightColumnAction::SelectTool(ToolRailMode::Select) => {
+                    self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                    needs_repaint = true;
+                }
+                RightColumnAction::SelectTool(ToolRailMode::Measure) => {
+                    self.toggle_measure_tool();
+                    needs_repaint = true;
+                }
+                RightColumnAction::SelectTool(ToolRailMode::Edit) => {
+                    self.toggle_vector_editor();
+                    needs_repaint = true;
+                }
+                RightColumnAction::SelectTool(ToolRailMode::Swipe) => {
+                    self.toggle_swipe_tool();
+                    needs_repaint = true;
+                }
+            }
+        }
+
+        // 4. Compute safe insets (top / left / right) before placing Mode Pill,
+        //    Provenance Pill, and Contextual Timeline.
+        let mut safe_insets = SafeViewportInsets {
+            left: left_rect.map_or(0.0, |r| (r.right() - viewport_rect.left() + 8.0).max(0.0)),
+            right: (viewport_rect.right() - right_col_left + 8.0).max(0.0),
+            top: TOP_CHROME_OFFSET_PT,
+            bottom: 0.0,
+        };
+        let upper_safe_rect = safe_insets.safe_rect(viewport_rect);
+
+        // 5. Unified Top-Center Mode Pill (rendered ONLY when an exclusive tool is active).
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let mode_pill_rect = match self.active_viewport_tool() {
+            ViewportToolMode::Navigate => None,
+            ViewportToolMode::Measure => {
+                let summary = self.scene.measure().summary();
+                let (acts, rect) = show_mode_pill(
+                    ctx,
+                    viewport_rect,
+                    upper_safe_rect,
+                    ActiveModePill::Measure {
+                        summary,
+                        notice: self.panels.measure.notice(),
+                    },
+                );
+                self.viewport.push_hud_rect(rect);
+                for act in acts {
+                    if let ModePillAction::Measure(m_act) = act {
+                        needs_repaint |= self.apply_measure_action(m_act, frame);
+                    }
+                }
+                Some(rect)
+            }
+            ViewportToolMode::Swipe => {
+                if let Some(mode) = swipe_hud_mode {
+                    let primary_temporal_layer =
+                        find_primary_swipe_temporal_layer(&layer_summaries);
+                    let (acts, rect) = show_mode_pill(
+                        ctx,
+                        viewport_rect,
+                        upper_safe_rect,
+                        ActiveModePill::Swipe {
+                            mode,
+                            layers: swipe_entries,
+                            primary_temporal_layer,
+                        },
+                    );
+                    self.viewport.push_hud_rect(rect);
+                    for act in acts {
+                        if let ModePillAction::Swipe(s_act) = act {
+                            needs_repaint |= self.apply_swipe_action(s_act);
+                        }
+                    }
+                    Some(rect)
+                } else {
+                    None
+                }
+            }
+            ViewportToolMode::EditVector => {
+                let editor_summary = self.scene.vector_editor_summary();
+                let vector_summaries = self.scene.vectors().summaries();
+                let (acts, rect) = show_mode_pill(
+                    ctx,
+                    viewport_rect,
+                    upper_safe_rect,
+                    ActiveModePill::EditVector {
+                        summary: &editor_summary,
+                        vector_layers: &vector_summaries,
+                        attributes_open: self.panels.vector_editor.attributes_open,
+                    },
+                );
+                self.viewport.push_hud_rect(rect);
+                let mut edit_actions = Vec::new();
+                for act in acts {
+                    match act {
+                        ModePillAction::Edit(ea) => edit_actions.push(ea),
+                        ModePillAction::ToggleEditAttributes => {
+                            self.panels.vector_editor.attributes_open =
+                                !self.panels.vector_editor.attributes_open;
+                            needs_repaint = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !edit_actions.is_empty() {
+                    needs_repaint |= self.apply_vector_editor_actions(ctx, edit_actions, frame);
+                }
+                Some(rect)
+            }
+            ViewportToolMode::DrawAoiBox => {
+                let (acts, rect) = show_mode_pill(
+                    ctx,
+                    viewport_rect,
+                    upper_safe_rect,
+                    ActiveModePill::DrawAoiBox,
+                );
+                self.viewport.push_hud_rect(rect);
+                for act in acts {
+                    if matches!(act, ModePillAction::CancelDrawAoiBox) {
+                        self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                        needs_repaint = true;
+                    }
+                }
+                Some(rect)
+            }
+        };
+
+        // 6. Slim Top-Left Provenance Pill (ONLY when an analytical raster/mosaic is visible).
+        let viewport_mpp = self
+            .camera
+            .metres_per_pixel(self.viewport.viewport_height_px());
+        if let Some(prov_rect) = hud::show_provenance_pill(
+            ctx,
+            viewport_rect,
+            upper_safe_rect,
+            mode_pill_rect,
+            viewport_mpp,
+            &layer_summaries,
+        ) {
+            self.viewport.push_hud_rect(prov_rect);
+        }
+
+        // 7. Contextual Floating Timeline (ONLY when temporal layer or NASA GIBS VIIRS active).
+        let (tl_repaint, timeline_rect) =
+            self.show_floating_timeline_if_contextual(ctx, viewport_rect, upper_safe_rect);
+        needs_repaint |= tl_repaint;
+        if let Some(tl_rect) = timeline_rect {
+            self.viewport.push_hud_rect(tl_rect);
+            safe_insets.bottom = (viewport_rect.bottom() - tl_rect.top() + 8.0).max(0.0);
+        }
+
+        // Record settled safe globe rect for `dev_remote` and inset-aware camera focus.
+        let settled_safe_rect = safe_insets.safe_rect(viewport_rect);
+        self.viewport.record_safe_rect(settled_safe_rect);
+
+        // 8. Paint Scale Bar & Colorbar on `LayerId::background()` using exact
+        //    live `timeline_rect` clearance so they stack cleanly above
+        //    `timeline_rect.top() - 8` whenever Timeline horizontally encroaches.
+        let bg_painter = ctx
+            .layer_painter(egui::LayerId::background())
+            .with_clip_rect(viewport_rect);
+        let colorbar = self.scene.overlays().topmost_colorbar_info();
+        let (scale_rect, colorbar_rect) = hud::paint_bottom_left_huds(
+            &bg_painter,
+            viewport_rect,
+            upper_safe_rect,
+            timeline_rect,
+            m_per_pt,
+            colorbar.as_ref(),
+        );
+        if let Some(sr) = scale_rect {
+            self.viewport.push_hud_rect(sr);
+        }
+        if let Some(cr) = colorbar_rect {
+            self.viewport.push_hud_rect(cr);
+        }
+
+        // 9. Translucent drop-target ring when dragging OS files over window.
+        paint_file_drop_overlay(ctx, settled_safe_rect);
+
         needs_repaint
     }
 
@@ -792,10 +1108,11 @@ impl VeldmapApp {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         frame: &eframe::Frame,
-    ) -> (Option<egui::Rect>, bool) {
+    ) -> GlobeViewportFrame {
         let mut viewport_rect = None;
         let mut viewport_needs_repaint = false;
         let mut swipe_hud_mode = None;
+        let mut m_per_pt = 0.0;
         let swipe_entries = if self.swipe.is_active() {
             let (entries, changed) =
                 reconcile_active_swipe_and_comparison(&mut self.scene, &mut self.swipe);
@@ -823,11 +1140,11 @@ impl VeldmapApp {
                     self.viewport.record_viewport(rect, vp.height_px, vp.aspect);
 
                     // Open the Copy Coordinates popup strictly on clean
-                    // secondary clicks over the globe (never over painted HUD
-                    // cards or conflicting with secondary-drag heading rotation).
+                    // secondary clicks over the unobstructed globe (never over
+                    // floating dark-glass cards, painted HUDs, or secondary-drag).
                     let open_coord_menu = if response.secondary_clicked()
                         && let Some(pos) = response.interact_pointer_pos()
-                        && !self.viewport.is_over_hud(pos)
+                        && self.viewport.is_unobstructed_globe_pos(ctx, pos)
                     {
                         self.context_menu_geo =
                             self.viewport.probe_screen_pos(&self.camera, rect, pos);
@@ -878,7 +1195,12 @@ impl VeldmapApp {
                         viewport_needs_repaint |= self.apply_viewport_event(ctx, ev, &edit_handles);
                     }
 
-                    let m_per_pt = self.camera.metres_per_pixel(height_pt);
+                    // Clear previous frame's HUD rects right after input handling
+                    // so every floating Area and painted HUD registers fresh rects
+                    // for this frame.
+                    self.viewport.clear_hud_rects();
+
+                    m_per_pt = self.camera.metres_per_pixel(height_pt);
                     let show_graticule = self.storage.settings().show_graticule;
                     let snapshot = self.scene.snapshot_for_frame(
                         self.camera,
@@ -889,9 +1211,6 @@ impl VeldmapApp {
                     );
                     let swipe_render = self.swipe.to_render_state();
 
-                    // Project de-collided vector labels and resolve swipe HUD
-                    // mode once on the exact GPU-readback frame so exported
-                    // PNGs match the live viewport pixel-for-pixel.
                     let rect_xywh = [rect.left(), rect.top(), rect.width(), rect.height()];
                     let vector_labels =
                         self.scene
@@ -932,7 +1251,7 @@ impl VeldmapApp {
                     ));
 
                     // Paint projected, bounding-box de-collided vector labels above
-                    // the globe and below interactive HUD controls.
+                    // the globe and below interactive floating chrome.
                     hud::paint_vector_labels(&painter, rect, &vector_labels);
 
                     if self.scene.vector_edit().is_active() {
@@ -942,83 +1261,34 @@ impl VeldmapApp {
                         hud::paint_edit_handles(&painter, rect, &fresh_handles);
                     }
 
-                    // Paint HiDPI-snapped split-screen swipe curtain divider & handle.
+                    // Paint HiDPI-snapped inset-aware split-screen swipe curtain divider & handle.
                     if let Some(ref mode) = swipe_hud_mode {
                         let div_x = vp.swipe_divider_x(self.swipe.split_t(), ppp);
                         let hovered_or_drag = self.viewport.is_swipe_dragging()
                             || self.viewport.is_hovering_swipe_divider(&response, div_x);
+                        let curtain_safe = self.viewport.safe_rect().unwrap_or(rect);
                         hud::paint_swipe_curtain(
                             &painter,
                             rect,
+                            curtain_safe,
                             div_x,
                             &swipe_entries,
                             mode,
                             hovered_or_drag,
                         );
                     }
-
-                    // Floating dynamic metric scale bar, scientific colorbar, and basemap attribution pill.
-                    let scale_rect = hud::paint_scale_bar(&painter, rect, m_per_pt);
-                    let attr_rect = self
-                        .scene
-                        .basemap()
-                        .attribution()
-                        .and_then(|attr| hud::paint_attribution_badge(&painter, rect, &attr));
-                    let colorbar_rect = self
-                        .scene
-                        .overlays()
-                        .topmost_colorbar_info()
-                        .and_then(|cb| hud::paint_colorbar(&painter, rect, scale_rect, &cb));
-                    self.viewport
-                        .set_hud_rects(scale_rect, attr_rect, colorbar_rect);
                 } else {
                     viewport_needs_repaint |= self.handle_viewport_collapsed(frame);
                 }
             });
 
-        // Floating Swipe controls bar in its own Background-ordered Area.
-        if let Some(rect) = viewport_rect
-            && let Some(ref mode) = swipe_hud_mode
-        {
-            let (action, bar_rect) = hud::show_swipe_controls(ctx, rect, &swipe_entries, mode);
-            self.viewport.set_swipe_bar_rect(Some(bar_rect));
-            if let Some(act) = action {
-                viewport_needs_repaint |= self.apply_swipe_action(act);
-            }
-        } else {
-            self.viewport.set_swipe_bar_rect(None);
+        GlobeViewportFrame {
+            viewport_rect,
+            needs_repaint: viewport_needs_repaint,
+            swipe_entries,
+            swipe_hud_mode,
+            m_per_pt,
         }
-
-        // Floating viewport Resolution / Metered HUD pill in top-left corner.
-        if let Some(rect) = viewport_rect {
-            let layer_summaries = self.scene.overlays().layer_summaries_arc();
-            let viewport_mpp = self
-                .camera
-                .metres_per_pixel(self.viewport.viewport_height_px());
-            let basemap_label = self.effective_basemap().label();
-            let (hud_action, hud_rect) = show_resolution_metered_hud(
-                ctx,
-                rect,
-                ResolutionHudInputs {
-                    viewport_mpp,
-                    layers: &layer_summaries,
-                    basemap_label,
-                    auto_stream_paused: self.scene.scene_clock().auto_stream_paused(),
-                    offline_mode: self.scene.is_offline(),
-                    offline_locked: self.scene.is_offline_locked(),
-                    received_bytes: self.scene.received_bytes(),
-                    swipe_active: self.swipe.is_active(),
-                },
-            );
-            self.viewport.set_resolution_hud_rect(Some(hud_rect));
-            if let Some(act) = hud_action {
-                viewport_needs_repaint |= self.apply_timeline_ribbon_actions(vec![act]);
-            }
-        } else {
-            self.viewport.set_resolution_hud_rect(None);
-        }
-
-        (viewport_rect, viewport_needs_repaint)
     }
 
     fn swipe_hud_mode(&self) -> hud::SwipeHudMode {
@@ -1077,22 +1347,71 @@ impl VeldmapApp {
         let dt_s = f64::from(ctx.input(|i| i.stable_dt)).clamp(0.0, 0.05);
         self.camera.advance(dt_s);
 
+        let close_guard_open = self.close_guard.pending().is_some();
+
         // Keyboard pan (`WASD`/Arrows), zoom (`+`/`-`), heading (`Q`/`E`), and
-        // North reset (`N`) when no text field holds focus.
-        let mut active = self
-            .viewport
-            .handle_keyboard_navigation(ctx, &mut self.camera, dt_s);
+        // North reset (`N`) when no text field holds focus and no blocking
+        // CloseGuard modal is open.
+        let mut active = if close_guard_open {
+            false
+        } else {
+            self.viewport
+                .handle_keyboard_navigation(ctx, &mut self.camera, dt_s)
+        };
 
         // Global Escape dismissal runs ABOVE `!ctx.egui_wants_keyboard_input()`
-        // so Escape dismisses modals/popups/omnibar even while a TextEdit has
-        // focus, while yielding first to any active egui ComboBox/menu popup.
+        // and above `close_guard_open` so Escape cancels CloseGuard or dismisses
+        // modals/popups/omnibar even while a TextEdit has focus, while yielding
+        // first to any active egui ComboBox/menu popup.
         if self.handle_global_escape(ctx) {
             active = true;
         }
 
-        if !ctx.egui_wants_keyboard_input() {
+        // `Ctrl+K` / `Cmd+K` focuses the Omnibar search well from anywhere
+        // unless a blocking CloseGuard modal is open.
+        if !close_guard_open
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::K)
+            })
+        {
+            self.panels.top_bar.omnibar.request_focus = true;
+            active = true;
+        }
+
+        if !close_guard_open && !ctx.egui_wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
                 self.panels.quick_help_open = !self.panels.quick_help_open;
+                active = true;
+            }
+            // Non-conflicting workstation shell shortcuts (preserving WASD/Q/E/N camera nav):
+            // 1 Select, 2 Measure, 3 Draw/Edit, 4 Swipe, L Layers, I Inspector, / Omnibar.
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num1)) {
+                self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                active = true;
+            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num2)) {
+                self.toggle_measure_tool();
+                active = true;
+            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num3)) {
+                self.toggle_vector_editor();
+                active = true;
+            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Num4)) {
+                if self.scene.overlays().layer_count() > 0 || self.swipe.is_active() {
+                    self.toggle_swipe_tool();
+                    active = true;
+                }
+            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
+                self.toggle_sidebar();
+                active = true;
+            } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::I)) {
+                if self.panels.context_drawer.open {
+                    self.close_context_drawer();
+                } else {
+                    self.panels.context_drawer.open = true;
+                }
+                active = true;
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
+                self.panels.top_bar.omnibar.request_focus = true;
                 active = true;
             }
             if self.scene.vector_edit().is_active() && self.close_guard.pending().is_none() {
@@ -1209,6 +1528,7 @@ mod escape_stack_tests {
             settings_open: true,
             quick_help_open: true,
             floating_eo_tools_open: true,
+            feature_properties_open: true,
             omnibar_popup_open: true,
             viewport_tool_active: true,
             click_inspect_open: true,
@@ -1222,6 +1542,7 @@ mod escape_stack_tests {
             EscapeDismissTarget::Settings,
             EscapeDismissTarget::QuickHelp,
             EscapeDismissTarget::FloatingEoTools,
+            EscapeDismissTarget::FeatureProperties,
             EscapeDismissTarget::OmnibarPopup,
             EscapeDismissTarget::ViewportTool,
             EscapeDismissTarget::ClickInspect,
@@ -1238,12 +1559,33 @@ mod escape_stack_tests {
                 EscapeDismissTarget::Settings => stack.settings_open = false,
                 EscapeDismissTarget::QuickHelp => stack.quick_help_open = false,
                 EscapeDismissTarget::FloatingEoTools => stack.floating_eo_tools_open = false,
+                EscapeDismissTarget::FeatureProperties => stack.feature_properties_open = false,
                 EscapeDismissTarget::OmnibarPopup => stack.omnibar_popup_open = false,
                 EscapeDismissTarget::ViewportTool => stack.viewport_tool_active = false,
                 EscapeDismissTarget::ClickInspect => stack.click_inspect_open = false,
             }
         }
         assert_eq!(resolve_escape_target(stack), None);
+    }
+
+    #[test]
+    fn escape_dismisses_feature_properties_before_exiting_edit_mode() {
+        let mut stack = EscapeStackSnapshot {
+            feature_properties_open: true,
+            viewport_tool_active: true,
+            ..EscapeStackSnapshot::default()
+        };
+        assert_eq!(
+            resolve_escape_target(stack),
+            Some(EscapeDismissTarget::FeatureProperties),
+            "first Escape press must close Feature Properties card without exiting Edit mode"
+        );
+        stack.feature_properties_open = false;
+        assert_eq!(
+            resolve_escape_target(stack),
+            Some(EscapeDismissTarget::ViewportTool),
+            "second Escape press exits the active Edit tool once Feature Properties is closed"
+        );
     }
 
     #[test]
@@ -1308,6 +1650,7 @@ mod escape_stack_tests {
                             online_status: &status,
                             geocoder_attribution: None,
                         },
+                        300.0,
                         &mut omnibar,
                         &mut actions,
                     );
