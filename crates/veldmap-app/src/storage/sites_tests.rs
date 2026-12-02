@@ -14,7 +14,7 @@ fn starter_sites_are_valid_normalized_zero_auth_and_preserve_bundled_default_bas
     assert_eq!(
         AppSettings::default().active_basemap,
         BasemapSelection::BundledBlueMarble,
-        "cold-start default basemap must remain BundledBlueMarble per §19"
+        "cold-start default basemap must remain BundledBlueMarble per §6"
     );
 
     let starters = builtin_starter_sites();

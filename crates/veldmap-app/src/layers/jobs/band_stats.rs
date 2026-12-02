@@ -274,7 +274,7 @@ fn submit_direct_band_stats(params: StatsJobParams) -> bool {
         None,
         guard,
     );
-    // Preserve pool isolation (`docs/decisions.md` §11): a remote source
+    // Preserve pool isolation (`docs/decisions.md` §5): a remote source
     // without an async prefetch handle still routes to `remote_pool`.
     let pool = rt.pool_for_source(is_remote);
     let disarm_on_reject = Arc::clone(&disarmed);

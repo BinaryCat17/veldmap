@@ -411,7 +411,7 @@ fn submit_direct_pointwise_job(
     let cancel = admitted.cancel;
     let rt = Arc::clone(runtime);
     let guard = PointwiseFlightGuard::new(Arc::clone(runtime), tile_key, job_id);
-    // Preserve pool isolation (`docs/decisions.md` §11): a remote source
+    // Preserve pool isolation (`docs/decisions.md` §5): a remote source
     // without an async prefetch handle still routes to `remote_pool`.
     let pool = runtime.pool_for_source(source.is_remote());
     let job = DecodeJob {
