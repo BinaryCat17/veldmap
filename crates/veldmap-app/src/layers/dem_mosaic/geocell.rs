@@ -226,6 +226,83 @@ impl GeocellCoord {
     }
 }
 
+/// Total number of `1°×1°` WGS84 geocells covering the entire planet
+/// (`lat_deg ∈ -90..=89`, `lon_deg ∈ -180..=179`).
+const TOTAL_PLANET_GEOCELLS: usize = 180 * 360;
+
+/// Number of `u64` words required to store one bit per `1°×1°` geocell
+/// (`ceil(64_800 / 64) = 1_013` words = `8,104` bytes).
+const GEOCELL_BITSET_WORDS: usize = TOTAL_PLANET_GEOCELLS.div_ceil(64);
+
+/// Runtime-populated full-planet `180×360` geocell membership bitset
+/// (`8,104` B heap-allocated, zero eviction, `O(1)` lookup/insert/len).
+///
+/// Populated lazily from HTTP `404` responses rather than a hardcoded static
+/// mask so custom COP-DEM mirrors and synthetic mock servers retain exact
+/// per-endpoint ocean/absence semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GeocellBitset {
+    words: Box<[u64]>,
+    count: usize,
+}
+
+impl Default for GeocellBitset {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GeocellBitset {
+    /// Create an empty full-planet geocell bitset (`8,104` B heap allocation).
+    pub(crate) fn new() -> Self {
+        Self {
+            words: vec![0u64; GEOCELL_BITSET_WORDS].into_boxed_slice(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn bit_pos(coord: GeocellCoord) -> Option<(usize, u64)> {
+        if !(-90..=89).contains(&coord.lat_deg) || !(-180..=179).contains(&coord.lon_deg) {
+            return None;
+        }
+        let lat_idx = (i32::from(coord.lat_deg) + 90) as usize;
+        let lon_idx = (i32::from(coord.lon_deg) + 180) as usize;
+        let bit = lat_idx * 360 + lon_idx;
+        Some((bit >> 6, 1u64 << (bit & 63)))
+    }
+
+    /// Return whether `coord` is present in the bitset (`O(1)`).
+    #[inline]
+    pub(crate) fn contains(&self, coord: &GeocellCoord) -> bool {
+        let Some((word, mask)) = Self::bit_pos(*coord) else {
+            return false;
+        };
+        (self.words[word] & mask) != 0
+    }
+
+    /// Insert `coord` into the bitset; returns `true` if it was newly inserted.
+    #[inline]
+    pub(crate) fn insert(&mut self, coord: GeocellCoord) -> bool {
+        let Some((word, mask)) = Self::bit_pos(coord) else {
+            return false;
+        };
+        let slot = &mut self.words[word];
+        if (*slot & mask) != 0 {
+            return false;
+        }
+        *slot |= mask;
+        self.count += 1;
+        true
+    }
+
+    /// Number of marked geocells (`O(1)`).
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.count
+    }
+}
+
 /// Result of resolving visible `1°×1°` geocells for the current camera frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VisibleGeocellQuery {

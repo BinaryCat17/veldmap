@@ -833,8 +833,10 @@ impl OverlayLayer {
                 }
                 false
             }
-            LayerKind::DemMosaic(_) => {
-                viewport_mpp.is_finite() && viewport_mpp <= MAX_DEM_MOSAIC_LOAD_MPP
+            LayerKind::DemMosaic(dm) => {
+                viewport_mpp.is_finite()
+                    && viewport_mpp <= MAX_DEM_MOSAIC_LOAD_MPP
+                    && dm.visible_open_count() > 0
             }
             LayerKind::CatalogMosaic(_) => {
                 viewport_mpp.is_finite() && viewport_mpp <= VISUAL_MAX_MPP

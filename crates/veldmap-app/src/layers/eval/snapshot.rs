@@ -5,7 +5,7 @@
 //! stream specs, and shared runtime handles without borrowing `LayerStack` so
 //! background workers never contend with UI state mutations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use veldmap_core::clock::UtcDate;
@@ -18,7 +18,7 @@ use veldmap_raster::DecodeContext;
 
 use super::super::LayerId;
 use super::super::band_math::BandMathStyleSpec;
-use super::super::dem_mosaic::{DemMosaicLayerData, DemMosaicPreset, GeocellCoord};
+use super::super::dem_mosaic::{DemMosaicLayerData, DemMosaicPreset, GeocellBitset, GeocellCoord};
 use super::super::layer::{LayerKind, OverlayLayer};
 use super::super::mosaic::{
     CatalogMosaicCompareMode, CatalogSceneSlot, CatalogSceneSlotKey, CatalogTemporalMosaic,
@@ -52,7 +52,7 @@ pub(crate) struct DemMosaicTarget {
     pub(crate) preset: DemMosaicPreset,
     pub(crate) base_url: String,
     pub(crate) open_geocells: HashMap<GeocellCoord, BandInputSpec>,
-    pub(crate) negative_ocean: HashSet<GeocellCoord>,
+    pub(crate) negative_ocean: GeocellBitset,
 }
 
 impl DemMosaicTarget {
@@ -242,10 +242,20 @@ pub(crate) enum GeoTiffExportKind {
         label_a: String,
         label_b: String,
     },
-    /// Global virtual DEM mosaic (`LayerKind::DemMosaic`) — supports
-    /// single-geocell Float32 GeoTIFF export (AOI or viewport strictly inside
-    /// one `1°×1°` geocell); rejects multi-geocell stitching explicitly.
+    /// Global virtual DEM mosaic (`LayerKind::DemMosaic`) — supports single-
+    /// and multi-geocell (`1..=16`) Float32 GeoTIFF export clipped to Active
+    /// AOI or Current Viewport.
     DemMosaic(DemMosaicTarget),
+    /// Resolved multi-geocell (`2..=16`) stitched `EPSG:4326` DEM mosaic grid
+    /// spanning the selected geocells at their finest `(dx, dy)`.
+    StitchedDemMosaic {
+        target: DemMosaicTarget,
+        selected_cells: Vec<GeocellCoord>,
+        frame: Arc<Frame>,
+        width: u32,
+        height: u32,
+        description: String,
+    },
     /// Live Sentinel-2 L2A catalog mosaic (`LayerKind::CatalogMosaic`) —
     /// supports single-scene (or single-scene `ScalarDiff`) Float32 GeoTIFF
     /// export clipped to Active AOI or Current Viewport; rejects multi-scene
@@ -256,12 +266,13 @@ pub(crate) enum GeoTiffExportKind {
 impl GeoTiffExportKind {
     /// Canonical output reference band (`bands[0]` of the exported grid: for
     /// [`Self::TemporalDiff`], this is always Epoch B's reference band; `None`
-    /// for unresolved [`Self::DemMosaic`] or [`Self::CatalogMosaic`]).
+    /// for unresolved [`Self::DemMosaic`], [`Self::StitchedDemMosaic`], or
+    /// [`Self::CatalogMosaic`]).
     pub(crate) fn canonical_reference(&self) -> Option<&BandInputSpec> {
         match self {
             Self::Single(spec) => Some(spec.reference_input()),
             Self::TemporalDiff { epoch_b, .. } => Some(epoch_b.reference_input()),
-            Self::DemMosaic(_) | Self::CatalogMosaic(_) => None,
+            Self::DemMosaic(_) | Self::StitchedDemMosaic { .. } | Self::CatalogMosaic(_) => None,
         }
     }
 
@@ -271,7 +282,7 @@ impl GeoTiffExportKind {
             Self::TemporalDiff {
                 epoch_a, epoch_b, ..
             } => epoch_a.is_remote() || epoch_b.is_remote(),
-            Self::DemMosaic(_) => true,
+            Self::DemMosaic(_) | Self::StitchedDemMosaic { .. } => true,
             Self::CatalogMosaic(cm) => cm
                 .scenes_b
                 .iter()
@@ -284,7 +295,7 @@ impl GeoTiffExportKind {
         match self {
             Self::Single(spec) => spec.output_units(),
             Self::TemporalDiff { epoch_b, .. } => epoch_b.output_units(),
-            Self::DemMosaic(_) => Some("m".to_owned()),
+            Self::DemMosaic(_) | Self::StitchedDemMosaic { .. } => Some("m".to_owned()),
             Self::CatalogMosaic(cm) => cm.scenes_b.first().and_then(|s| s.spec.output_units()),
         }
     }
@@ -306,6 +317,7 @@ impl GeoTiffExportKind {
                 format!("{} delta ({pair})", epoch_b.formula_or_band_label())
             }
             Self::DemMosaic(dm) => dm.preset.default_title().to_owned(),
+            Self::StitchedDemMosaic { description, .. } => description.clone(),
             Self::CatalogMosaic(cm) => {
                 if cm.is_scalar_diff
                     && let Some(la) = &cm.epoch_a_label
@@ -325,14 +337,21 @@ impl GeoTiffExportKind {
 
 impl EvalLayerTarget<GeoTiffExportKind> {
     /// Canonical output raster dimensions `(width, height)` in pixels (`None`
-    /// for unresolved `DemMosaic`).
+    /// for unresolved `DemMosaic` or `CatalogMosaic`).
     pub(crate) fn dimensions(&self) -> Option<(u32, u32)> {
+        if let GeoTiffExportKind::StitchedDemMosaic { width, height, .. } = &self.kind {
+            return Some((*width, *height));
+        }
         let r = self.kind.canonical_reference()?;
         Some((r.width(), r.height()))
     }
 
-    /// Canonical output georeference frame (`None` for unresolved `DemMosaic`).
+    /// Canonical output georeference frame (`None` for unresolved `DemMosaic`
+    /// or `CatalogMosaic`).
     pub(crate) fn frame(&self) -> Option<&Arc<Frame>> {
+        if let GeoTiffExportKind::StitchedDemMosaic { frame, .. } = &self.kind {
+            return Some(frame);
+        }
         Some(&self.kind.canonical_reference()?.frame)
     }
 

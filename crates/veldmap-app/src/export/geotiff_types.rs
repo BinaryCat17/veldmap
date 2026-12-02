@@ -64,8 +64,8 @@ pub(crate) struct GeoTiffExportPreview {
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
     pub(crate) estimated_uncompressed_bytes: u64,
-    /// True when the single-geocell dimensions are resolved lazily during the
-    /// background export stream (e.g. an unopened `DemMosaic` geocell).
+    /// True when mosaic dimensions are resolved lazily during the background
+    /// export stream (e.g. one or more unopened `DemMosaic` geocells).
     pub(crate) deferred_dimensions: bool,
     pub(crate) guardrail_warning: Option<String>,
     pub(crate) blocking_error: Option<String>,

@@ -818,3 +818,49 @@ pub fn build_tiled_f32_epsg4326_point_cog_bytes_rect(
     dir.finish().map_err(tiff_io_err)?;
     Ok(cursor.into_inner())
 }
+
+/// Build an in-memory tiled `F32` `EPSG:4326` `PixelIsPoint` `1°×1°` COG using
+/// the exact AWS COP-DEM GLO-30 grid convention (`step_x = 1.0 / width`,
+/// `step_y = 1.0 / height`, e.g. `3600×3600` below `50°` and `2400×3600` at
+/// `50°–60°`).
+pub fn build_tiled_f32_epsg4326_aws_cop_dem_cog_bytes(
+    lat_deg: i16,
+    lon_deg: i16,
+    width: u32,
+    height: u32,
+    tile: u32,
+    elev_fn: impl Fn(f64, f64) -> f32,
+) -> io::Result<Vec<u8>> {
+    let mut cursor = Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut cursor).map_err(tiff_io_err)?;
+    let mut dir = enc.image_directory().map_err(tiff_io_err)?;
+    let step_x = 1.0 / f64::from(width.max(1));
+    let step_y = 1.0 / f64::from(height.max(1));
+    write_tiled_f32_body(&mut dir, width, height, tile, f32::NAN, |px, py| {
+        let lat = f64::from(lat_deg + 1) - f64::from(py) * step_y;
+        let lon = f64::from(lon_deg) + f64::from(px) * step_x;
+        elev_fn(lat, lon)
+    })?;
+
+    let scale: [f64; 3] = [step_x, step_y, 0.0];
+    let tie: [f64; 6] = [
+        0.0,
+        0.0,
+        0.0,
+        f64::from(lon_deg),
+        f64::from(lat_deg + 1),
+        0.0,
+    ];
+    dir.write_tag(Tag::ModelPixelScaleTag, &scale[..])
+        .map_err(tiff_io_err)?;
+    dir.write_tag(Tag::ModelTiepointTag, &tie[..])
+        .map_err(tiff_io_err)?;
+    let geo_keys: [u16; 24] = [
+        1, 1, 0, 5, 1024, 0, 1, 2, 1025, 0, 1, 2, 2048, 0, 1, 4326, 4096, 0, 1, 3855, 4099, 0, 1,
+        9001,
+    ];
+    dir.write_tag(Tag::GeoKeyDirectoryTag, &geo_keys[..])
+        .map_err(tiff_io_err)?;
+    dir.finish().map_err(tiff_io_err)?;
+    Ok(cursor.into_inner())
+}

@@ -227,7 +227,7 @@ pub const VECTOR_WGSL: &str = concat!(
 pub const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
 
 /// Canonical registry of all WGSL shaders for automatic `naga` SPV/HLSL/MSL
-/// codegen, uniform layout parity, and `downlevel_defaults()` validation.
+/// codegen, uniform layout parity, and pipeline resource limit validation.
 #[cfg(any(test, feature = "test-support"))]
 pub const ALL_SHADERS: &[(&str, &str)] = &[
     ("globe.wgsl", GLOBE_WGSL),

@@ -323,8 +323,8 @@ impl DrawBandEpoch {
     /// Return whether the first `band_count` float bands share one geodetic
     /// grid, image dimensions, subdivision density, `R32Float` tile format,
     /// and identical patch `cell_rect` list so they can be rasterized in a
-    /// single MRT render pass (`2..=4` `R32Float` attachments, fitting
-    /// `downlevel_defaults()` `max_color_attachments = 4`).
+    /// single MRT render pass (`2..=4` `R32Float` attachments, bounded to the
+    /// 4-slot `ScratchTargetPool` MRT budget).
     pub fn can_use_mrt_for(&self, band_count: usize) -> bool {
         self.has_bands(band_count) && can_bands_use_mrt(&self.bands[..band_count])
     }
@@ -481,7 +481,7 @@ pub type DrawDisplayEpoch = WarpPatchSet;
 
 /// Dual-epoch scalar temporal difference draw payload (`expr(B, mask_B) -
 /// expr(A, mask_A)` or `Pre - Post` per `diff_sign`), supporting `N = 1..=3`
-/// input bands within `N + 1 <= 4` `R32Float` targets (`downlevel_defaults()`).
+/// input bands within the 4-slot `R32Float` `ScratchTargetPool` (`N + 1 <= 4`).
 #[derive(Clone, Debug)]
 pub struct DrawTemporalDiffLayer {
     pub expr: CompiledBandExpr,

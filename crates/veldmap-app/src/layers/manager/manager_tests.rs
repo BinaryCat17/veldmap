@@ -1572,7 +1572,7 @@ fn dem_mosaic_same_length_visible_geocells_pan_invalidates_summaries_cache_witho
 
     // Pre-populate 3 distinct geocells:
     // - g_fail (10N, 10E) in `failed_geocells`
-    // - g_ocean (20N, 10E) in `negative_ocean_set`
+    // - g_ocean (20N, 10E) in `negative_ocean`
     // - g_open (60N, 10E) in `open_geocells` (different pixel size due to cos(60°))
     let g_fail = GeocellCoord::new(10, 10).expect("g_fail");
     let g_ocean = GeocellCoord::new(20, 10).expect("g_ocean");

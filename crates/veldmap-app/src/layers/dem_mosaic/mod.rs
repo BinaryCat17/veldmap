@@ -1,12 +1,12 @@
 //! Global COP-DEM GLO-30 virtual mosaic (`DemMosaicLayer`) state machine:
-//! bounded open-geocell LRU (`<= 16`) via [`AsyncSlotCache`], bounded `404`
-//! ocean negative cache, off-screen stream deactivation, and
-//! single-logical-pyramid VRAM appetite accounting.
+//! bounded open-geocell LRU (`<= 16`) via [`AsyncSlotCache`], full-planet
+//! `180×360` (`8 KiB`) runtime `404` ocean negative bitset, off-screen stream
+//! deactivation, and single-logical-pyramid VRAM appetite accounting.
 
 mod geocell;
 mod types;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::{SourceId, StreamKey};
@@ -23,7 +23,8 @@ use super::slot_cache::AsyncSlotCache;
 use super::style::ReliefStyle;
 
 pub(crate) use geocell::{
-    GeocellCoord, MAX_DEM_MOSAIC_LOAD_MPP, VisibleGeocellQuery, visible_geocells_for_camera,
+    GeocellBitset, GeocellCoord, MAX_DEM_MOSAIC_LOAD_MPP, VisibleGeocellQuery,
+    visible_geocells_for_camera,
 };
 #[cfg(test)]
 pub(crate) use types::DEFAULT_COP_DEM_GLO30_BASE_URL;
@@ -39,9 +40,6 @@ pub(crate) const MAX_OPEN_GEOCELLS: usize = 16;
 
 /// Maximum simultaneous in-flight geocell HTTP opens per mosaic layer.
 pub(crate) const MAX_IN_FLIGHT_GEOCELL_OPENS: usize = 4;
-
-/// Maximum negative-cached `404` ocean/absent geocells retained per mosaic.
-pub(crate) const MAX_NEGATIVE_CACHE_ENTRIES: usize = 1024;
 
 /// Default single-tile VRAM weight for 1-mip `gutter = 1` (`514×514`) `R32Float`
 /// DEM tiles (`1,056,784` B) used for single-logical-pyramid appetite accounting.
@@ -71,8 +69,7 @@ pub(in crate::layers) struct DemMosaicLayerData {
     terrain_drape: bool,
     slots: AsyncSlotCache<GeocellCoord, SceneContent>,
     was_visible: HashSet<GeocellCoord>,
-    negative_ocean_order: VecDeque<GeocellCoord>,
-    negative_ocean_set: HashSet<GeocellCoord>,
+    negative_ocean: GeocellBitset,
     visible_geocells: Vec<GeocellCoord>,
     deactivated_streams: Vec<StreamKey>,
     too_coarse: bool,
@@ -102,8 +99,7 @@ impl DemMosaicLayerData {
             terrain_drape: req.terrain_drape,
             slots: AsyncSlotCache::new(MAX_OPEN_GEOCELLS, MAX_IN_FLIGHT_GEOCELL_OPENS),
             was_visible: HashSet::new(),
-            negative_ocean_order: VecDeque::new(),
-            negative_ocean_set: HashSet::new(),
+            negative_ocean: GeocellBitset::new(),
             visible_geocells: Vec::new(),
             deactivated_streams: Vec::new(),
             too_coarse: true,
@@ -144,11 +140,11 @@ impl DemMosaicLayerData {
     }
 
     pub(in crate::layers) fn is_negative_ocean(&self, coord: GeocellCoord) -> bool {
-        self.negative_ocean_set.contains(&coord)
+        self.negative_ocean.contains(&coord)
     }
 
-    pub(in crate::layers) fn negative_ocean_snapshot(&self) -> HashSet<GeocellCoord> {
-        self.negative_ocean_set.clone()
+    pub(in crate::layers) fn negative_ocean_snapshot(&self) -> GeocellBitset {
+        self.negative_ocean.clone()
     }
 
     pub(in crate::layers) fn open_asset(&self, coord: GeocellCoord) -> Option<&RasterAsset> {
@@ -288,7 +284,7 @@ impl DemMosaicLayerData {
             if self.slots.in_flight_count() >= MAX_IN_FLIGHT_GEOCELL_OPENS {
                 break;
             }
-            if !self.slots.is_unloaded(&coord) || self.negative_ocean_set.contains(&coord) {
+            if !self.slots.is_unloaded(&coord) || self.negative_ocean.contains(&coord) {
                 continue;
             }
             let open_seq = alloc_seq();
@@ -369,15 +365,7 @@ impl DemMosaicLayerData {
     }
 
     fn record_negative_ocean(&mut self, coord: GeocellCoord) {
-        if !self.negative_ocean_set.insert(coord) {
-            return;
-        }
-        self.negative_ocean_order.push_back(coord);
-        while self.negative_ocean_order.len() > MAX_NEGATIVE_CACHE_ENTRIES {
-            if let Some(oldest) = self.negative_ocean_order.pop_front() {
-                self.negative_ocean_set.remove(&oldest);
-            }
-        }
+        self.negative_ocean.insert(coord);
     }
 
     pub(in crate::layers) fn cancel_all_loading(&mut self) {
@@ -473,7 +461,7 @@ impl DemMosaicLayerData {
         DemMosaicSyncSnapshot {
             open_geocells: self.slots.ready_count(),
             loading_geocells: self.slots.in_flight_count(),
-            ocean_geocells_cached: self.negative_ocean_set.len(),
+            ocean_geocells_cached: self.negative_ocean.len(),
             failed_geocells: self.slots.failed_count(),
             first_failed_coord: self.slots.first_failed_entry().map(|(c, _)| *c),
             visible_geocells: self.visible_geocells.len(),
@@ -502,7 +490,7 @@ impl DemMosaicLayerData {
             terrain_drape: self.terrain_drape,
             open_geocells: self.slots.ready_count(),
             loading_geocells: self.slots.in_flight_count(),
-            ocean_geocells_cached: self.negative_ocean_set.len(),
+            ocean_geocells_cached: self.negative_ocean.len(),
             failed_geocells: self.slots.failed_count(),
             last_error,
             visible_geocells: self.visible_geocells.len(),

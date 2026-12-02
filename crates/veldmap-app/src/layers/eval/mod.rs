@@ -15,7 +15,7 @@ mod open;
 mod polygon_mask;
 mod snapshot;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use veldmap_core::domain::QaMaskSchema;
@@ -28,7 +28,7 @@ use veldmap_raster::{
 
 use super::asset::RasterAsset;
 use super::band_math::{BandMathLayerData, BandMathOperand, BandMathStyle};
-use super::dem_mosaic::GeocellCoord;
+use super::dem_mosaic::{GeocellBitset, GeocellCoord};
 use super::prefetch::RemotePrefetcher;
 use super::scene_content::SceneContent;
 use super::timeline::TimelineEpochSourceSpec;
@@ -277,10 +277,14 @@ enum PreparedBandSlot {
     DemMosaic {
         target: DemMosaicTarget,
         value_scale: f64,
+        /// Optional whitelist of geocells allowed to open/decode (set for
+        /// stitched multi-geocell exports so disjoint AOI polygons never touch
+        /// unselected gap geocells).
+        allowed_geocells: Option<GeocellBitset>,
         /// Per-geocell `(BandInputSpec, BandWindowReader)` cache opened lazily
         /// for the current batch's covering geocells.
         geocell_readers: HashMap<GeocellCoord, (BandInputSpec, BandWindowReader)>,
-        absent_geocells: HashSet<GeocellCoord>,
+        absent_geocells: GeocellBitset,
     },
 }
 
@@ -295,48 +299,166 @@ fn geocells_covering_rects(
     }
     let mut min_lat = f64::INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
-    let mut min_lon = f64::INFINITY;
-    let mut max_lon = f64::NEG_INFINITY;
+    let mut ref_lon: Option<f64> = None;
+    let mut min_dlon = 0.0_f64;
+    let mut max_dlon = 0.0_f64;
     for r in rects {
         if r.is_empty() {
             continue;
         }
-        let xs = [
-            f64::from(r.x0),
-            0.5 * (f64::from(r.x0) + f64::from(r.x1())),
-            f64::from(r.x1()),
-        ];
-        let ys = [
-            f64::from(r.y0),
-            0.5 * (f64::from(r.y0) + f64::from(r.y1())),
-            f64::from(r.y1()),
-        ];
+        // Sample actual pixel centers (`x0 + 0.5` .. `x1 - 0.5`) so rects
+        // abutting integer-degree boundaries stay on actual evaluated samples.
+        let x0 = f64::from(r.x0) + 0.5;
+        let x1 = f64::from(r.x1()) - 0.5;
+        let y0 = f64::from(r.y0) + 0.5;
+        let y1 = f64::from(r.y1()) - 0.5;
+        let xs = [x0, 0.5 * (x0 + x1), x1];
+        let ys = [y0, 0.5 * (y0 + y1), y1];
         for &y in &ys {
             for &x in &xs {
                 let (lat, lon) = out_frame.geodetic(x / f64::from(out_w), y / f64::from(out_h));
                 if lat.is_finite() && lon.is_finite() {
                     min_lat = min_lat.min(lat);
                     max_lat = max_lat.max(lat);
-                    min_lon = min_lon.min(lon);
-                    max_lon = max_lon.max(lon);
+                    let lon_w = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
+                    if let Some(rl) = ref_lon {
+                        let dlon = ((lon_w - rl + 540.0).rem_euclid(360.0)) - 180.0;
+                        min_dlon = min_dlon.min(dlon);
+                        max_dlon = max_dlon.max(dlon);
+                    } else {
+                        ref_lon = Some(lon_w);
+                    }
                 }
             }
         }
     }
+    let Some(ref_lon) = ref_lon else {
+        return Vec::new();
+    };
     if !min_lat.is_finite() {
         return Vec::new();
     }
-    let lat0 = (min_lat.floor() as i16).clamp(-90, 89);
-    let lat1 = (max_lat.floor() as i16).clamp(-90, 89);
-    let lon0 = (min_lon.floor() as i16).clamp(-180, 179);
-    let lon1 = (max_lon.floor() as i16).clamp(-180, 179);
+    // Include `lat - 1` when `min_lat` sits directly on an integer parallel so
+    // `PixelIsPoint` top-row (`gy = 0`) samples at `lat = lat_deg + 1.0` match
+    // their southern owning geocell.
+    let lat0_raw = if (min_lat - min_lat.floor()).abs() <= 1e-9 && min_lat > -90.0 {
+        (min_lat.floor() as i32) - 1
+    } else {
+        min_lat.floor() as i32
+    };
+    let lat0 = lat0_raw.clamp(-90, 89) as i16;
+    let lat1 = (max_lat.floor() as i32).clamp(i32::from(lat0), 89) as i16;
+
+    let lon_start = (ref_lon + min_dlon).floor() as i32;
+    let lon_end = ((ref_lon + max_dlon).floor() as i32).min(lon_start + 359);
+    let wrap_lon = |v: i32| -> i16 { ((v + 180).rem_euclid(360) - 180) as i16 };
+
+    let mut seen = GeocellBitset::new();
     let mut out = Vec::new();
     for lat_deg in lat0..=lat1 {
-        for lon_deg in lon0..=lon1 {
-            out.push(GeocellCoord { lat_deg, lon_deg });
+        for lon_raw in lon_start..=lon_end {
+            let coord = GeocellCoord {
+                lat_deg,
+                lon_deg: wrap_lon(lon_raw),
+            };
+            if seen.insert(coord) {
+                out.push(coord);
+            }
         }
     }
     out
+}
+
+/// Sample a `DemMosaic` geocell reader map at `(lat, lon)` with `±0.5 px`
+/// `PixelIsPoint` seam fallback across adjacent loaded geocells so integer-
+/// degree boundaries and latitude-band resolution transitions never produce
+/// `NaN` cracks.
+fn sample_dem_mosaic_at(
+    geocell_readers: &mut HashMap<GeocellCoord, (BandInputSpec, BandWindowReader)>,
+    lat: f64,
+    lon: f64,
+    value_scale: f64,
+) -> Option<f64> {
+    let primary = GeocellCoord::from_lat_lon(lat, lon)?;
+    if let Some((spec, reader)) = geocell_readers.get_mut(&primary)
+        && let Some((gx, gy)) = spec.pixel_at(lat, lon)
+    {
+        return reader
+            .sample_f64(gx, gy)
+            .map(|v| v * spec.vertical_to_metres * value_scale);
+    }
+
+    // Check immediate neighbors when `(lat, lon)` lies within `0.01°` (~36 px)
+    // of a geocell boundary (handles `PixelIsPoint` top row `lat == lat_deg + 1`
+    // and cross-latitude-band east edge `11.0 - 0.5*dx_coarse`).
+    let lon_w = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
+    let dlat: i16 = if (lat - f64::from(primary.lat_deg)) < 0.01 && primary.lat_deg > -90 {
+        -1
+    } else if (f64::from(primary.lat_deg + 1) - lat) < 0.01 && primary.lat_deg < 89 {
+        1
+    } else {
+        0
+    };
+    let dlon: i16 = if (lon_w - f64::from(primary.lon_deg)) < 0.01 {
+        -1
+    } else if (f64::from(primary.lon_deg + 1) - lon_w) < 0.01 {
+        1
+    } else {
+        0
+    };
+    let wrap_lon = |base: i16, delta: i16| -> i16 {
+        ((i32::from(base) + i32::from(delta) + 180).rem_euclid(360) - 180) as i16
+    };
+    let candidates = [
+        (dlat != 0).then_some(GeocellCoord {
+            lat_deg: primary.lat_deg + dlat,
+            lon_deg: primary.lon_deg,
+        }),
+        (dlon != 0).then_some(GeocellCoord {
+            lat_deg: primary.lat_deg,
+            lon_deg: wrap_lon(primary.lon_deg, dlon),
+        }),
+        (dlat != 0 && dlon != 0).then_some(GeocellCoord {
+            lat_deg: primary.lat_deg + dlat,
+            lon_deg: wrap_lon(primary.lon_deg, dlon),
+        }),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Some((spec, reader)) = geocell_readers.get_mut(&cand)
+            && let Some((gx, gy)) = spec.pixel_at(lat, lon)
+        {
+            return reader
+                .sample_f64(gx, gy)
+                .map(|v| v * spec.vertical_to_metres * value_scale);
+        }
+    }
+
+    // Final edge-clamp fallback when the primary geocell is loaded and `(lat, lon)`
+    // lies within half a coarse source pixel of its `PixelIsPoint` eastern/southern
+    // edge (e.g. a coarse polar band stitched against a finer band without an
+    // adjacent neighbor selected).
+    if let Some((spec, reader)) = geocell_readers.get_mut(&primary)
+        && let Some((fx, fy)) = spec.frame.fraction_at_unclamped(lat, lon)
+    {
+        let w = spec.width();
+        let h = spec.height();
+        if w > 0 && h > 0 {
+            let px_f = fx * f64::from(w);
+            let py_f = fy * f64::from(h);
+            if px_f >= -0.5
+                && px_f <= f64::from(w) + 0.5
+                && py_f >= -0.5
+                && py_f <= f64::from(h) + 0.5
+            {
+                let gx = (px_f.floor() as i64).clamp(0, i64::from(w - 1)) as u32;
+                let gy = (py_f.floor() as i64).clamp(0, i64::from(h - 1)) as u32;
+                return reader
+                    .sample_f64(gx, gy)
+                    .map(|v| v * spec.vertical_to_metres * value_scale);
+            }
+        }
+    }
+    None
 }
 
 /// Prepared evaluation state for one [`ScalarEvalSpec`] relative to a
@@ -356,6 +478,40 @@ pub(crate) struct PreparedScalarEvaluator {
 }
 
 impl PreparedScalarEvaluator {
+    /// Prepare an evaluator that samples directly from a stitched multi-geocell
+    /// [`DemMosaicTarget`] on a canonical `EPSG:4326` output grid, restricting
+    /// geocell opens/decodes strictly to `selected_cells`.
+    pub(crate) fn for_dem_mosaic(
+        target: DemMosaicTarget,
+        selected_cells: &[GeocellCoord],
+        out_frame: Arc<Frame>,
+        out_w: u32,
+        out_h: u32,
+    ) -> Self {
+        let absent_geocells = target.negative_ocean.clone();
+        let mut allowed = GeocellBitset::new();
+        for &coord in selected_cells {
+            allowed.insert(coord);
+        }
+        Self {
+            out_frame,
+            out_w,
+            out_h,
+            expr: None,
+            slots: vec![PreparedBandSlot::DemMosaic {
+                target,
+                value_scale: 1.0,
+                allowed_geocells: Some(allowed),
+                geocell_readers: HashMap::new(),
+                absent_geocells,
+            }],
+            qa: None,
+            qa_affine: None,
+            qa_mask: QaMaskConfig::disabled(),
+            qa_reader: BandWindowReader::new(),
+        }
+    }
+
     pub(crate) fn new(
         spec: ScalarEvalSpec,
         out_frame: Arc<Frame>,
@@ -412,6 +568,7 @@ impl PreparedScalarEvaluator {
                     PreparedBandSlot::DemMosaic {
                         target,
                         value_scale,
+                        allowed_geocells: None,
                         geocell_readers: HashMap::new(),
                         absent_geocells,
                     }
@@ -500,14 +657,35 @@ impl PreparedScalarEvaluator {
                 }
                 PreparedBandSlot::DemMosaic {
                     target,
+                    allowed_geocells,
                     geocell_readers,
                     absent_geocells,
                     ..
                 } => {
                     let needed_coords =
                         geocells_covering_rects(&self.out_frame, self.out_w, self.out_h, ref_rects);
-                    for coord in needed_coords {
+                    let mut active_set = GeocellBitset::new();
+                    for &coord in &needed_coords {
+                        if allowed_geocells
+                            .as_ref()
+                            .is_some_and(|allowed| !allowed.contains(&coord))
+                        {
+                            continue;
+                        }
                         if absent_geocells.contains(&coord) {
+                            continue;
+                        }
+                        active_set.insert(coord);
+                    }
+                    // Free decoded tile-row buffers for geocells outside the
+                    // current strip / batch (e.g. completed northern rows).
+                    for (coord, (_, reader)) in geocell_readers.iter_mut() {
+                        if !active_set.contains(coord) {
+                            reader.clear();
+                        }
+                    }
+                    for coord in needed_coords {
+                        if !active_set.contains(&coord) {
                             continue;
                         }
                         if let std::collections::hash_map::Entry::Vacant(e) =
@@ -628,13 +806,7 @@ impl PreparedScalarEvaluator {
                     let fx = (f64::from(px) + 0.5) / f64::from(self.out_w.max(1));
                     let fy = (f64::from(py) + 0.5) / f64::from(self.out_h.max(1));
                     let (lat, lon) = self.out_frame.geodetic(fx, fy);
-                    GeocellCoord::from_lat_lon(lat, lon).and_then(|coord| {
-                        let (spec, reader) = geocell_readers.get_mut(&coord)?;
-                        let (gx, gy) = spec.pixel_at(lat, lon)?;
-                        reader
-                            .sample_f64(gx, gy)
-                            .map(|v| v * spec.vertical_to_metres * *value_scale)
-                    })
+                    sample_dem_mosaic_at(geocell_readers, lat, lon, *value_scale)
                 }
             };
             scratch.push(val);

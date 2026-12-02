@@ -667,30 +667,75 @@ fn dense_tie_grid_is_explicitly_rejected_with_guidance() {
 }
 
 #[test]
-fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
+fn dem_mosaic_exports_single_and_stitched_multi_geocell_and_enforces_limits() {
     use crate::layers::{DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord};
 
     let mut h = OverlayTestHarness::with_net("dem_mosaic_export");
-    let coord = GeocellCoord::new(47, 10).expect("N47E010");
-    let tif_bytes = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
-        coord.lat_deg,
-        coord.lon_deg,
+    let c_47_10 = GeocellCoord::new(47, 10).expect("N47E010");
+    let c_47_11 = GeocellCoord::new(47, 11).expect("N47E011");
+    let c_49_10 = GeocellCoord::new(49, 10).expect("N49E010");
+    let c_50_10 = GeocellCoord::new(50, 10).expect("N50E010");
+
+    let tif_47_10 = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
+        c_47_10.lat_deg,
+        c_47_10.lon_deg,
         17,
         64,
         |_lat, _lon| 1234.5_f32,
     )
-    .expect("build tiled cop-dem cog");
+    .expect("build N47E010 cog");
+    let tif_47_11 = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
+        c_47_11.lat_deg,
+        c_47_11.lon_deg,
+        17,
+        64,
+        |_lat, _lon| 2345.0_f32,
+    )
+    .expect("build N47E011 cog");
+    // Simulate COP-DEM 50°N longitude thinning: N49 has finer resolution (33×33)
+    // while N50 is coarser (17×17); stitched export must preserve finest dx/dy.
+    let tif_49_10 = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
+        c_49_10.lat_deg,
+        c_49_10.lon_deg,
+        33,
+        64,
+        |_lat, _lon| 500.0_f32,
+    )
+    .expect("build N49E010 cog");
+    let tif_50_10 = veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes(
+        c_50_10.lat_deg,
+        c_50_10.lon_deg,
+        17,
+        64,
+        |_lat, _lon| 900.0_f32,
+    )
+    .expect("build N50E010 cog");
 
-    let expected_path = DemMosaicPreset::CopDemGlo30.geocell_url("", coord);
-    let srv_path = expected_path.clone();
-    let srv_bytes = tif_bytes.clone();
+    let routes = [
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_47_10),
+            tif_47_10,
+            "\"exp-47-10\"",
+        ),
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_47_11),
+            tif_47_11,
+            "\"exp-47-11\"",
+        ),
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_49_10),
+            tif_49_10,
+            "\"exp-49-10\"",
+        ),
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_50_10),
+            tif_50_10,
+            "\"exp-50-10\"",
+        ),
+    ];
     let srv = MockHttpServer::start_sync(move |req, _stop| {
-        if req.path() == srv_path {
-            Some(serve_byte_range(
-                &srv_bytes,
-                req.header("range"),
-                Some("\"exp-1\""),
-            ))
+        if let Some((_, bytes, etag)) = routes.iter().find(|(p, _, _)| req.path() == *p) {
+            Some(serve_byte_range(bytes, req.header("range"), Some(etag)))
         } else {
             Some(MockHttpResponse::not_found())
         }
@@ -710,7 +755,37 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     assert!(full_prev.blocking_error.is_some());
     assert!(!full_prev.can_export());
 
-    // 2. Multi-geocell AOI must be explicitly rejected.
+    // 2. Exceeding the 16-geocell limit or spanning the antimeridian must be rejected.
+    let too_many_prev = preview_geotiff_export(
+        &target,
+        GeoTiffExportBounds::CurrentViewport,
+        None,
+        Some([5.2, 45.2, 10.8, 49.8]),
+    );
+    assert!(
+        too_many_prev
+            .blocking_error
+            .as_deref()
+            .is_some_and(|e| e.contains("16-geocell")),
+        "expected >16 geocell rejection, got {:?}",
+        too_many_prev.blocking_error
+    );
+    let antimeridian_prev = preview_geotiff_export(
+        &target,
+        GeoTiffExportBounds::CurrentViewport,
+        None,
+        Some([179.5, 47.2, -179.5, 47.8]),
+    );
+    assert!(
+        antimeridian_prev
+            .blocking_error
+            .as_deref()
+            .is_some_and(|e| e.contains("antimeridian")),
+        "expected antimeridian rejection, got {:?}",
+        antimeridian_prev.blocking_error
+    );
+
+    // 3. Two-geocell AOI spanning N47E010 + N47E011 previews deferred and stitches cleanly.
     let multi_aoi = FeatureTable::from_geojson(&GeoJsonFeatureCollection {
         features: vec![GeoJsonFeature::new(
             Some("Two Geocells".into()),
@@ -735,15 +810,123 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
         None,
     );
     assert!(
+        multi_prev.can_export() && multi_prev.deferred_dimensions,
+        "unopened 2-geocell preview should defer and enable export: {multi_prev:?}"
+    );
+    assert!(
         multi_prev
-            .blocking_error
+            .guardrail_warning
             .as_deref()
-            .is_some_and(|e| e.contains("Multi-geocell")),
-        "expected multi-geocell rejection, got {:?}",
-        multi_prev.blocking_error
+            .is_some_and(|w| w.contains("2 geocells")),
+        "expected 2-geocell deferred warning, got {:?}",
+        multi_prev.guardrail_warning
     );
 
-    // 3. Single-geocell AOI inside N47E010 exports a valid Float32 GeoTIFF.
+    let stitched_tif = h.path("stitched_two_geocells.tif");
+    let stitched_out = run_geotiff_export_job(
+        &target,
+        &stitched_tif,
+        GeoTiffExportBounds::ActiveAoi(VectorLayerId::from_raw_for_test(1)),
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        Some(&multi_aoi),
+        None,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("2-geocell stitched DEM export must succeed");
+    assert!(stitched_out.valid_pixels > 0);
+    let (s_reopened, s_pixels) = read_exported_tif(&stitched_tif);
+    let s_desc = s_reopened.description();
+    let s_frame = veldmap_raster::frame_from_description(s_desc).expect("stitched frame");
+    let (w_fx, w_fy) = s_frame
+        .fraction_at(47.5, 10.75)
+        .expect("west pixel in stitched grid");
+    let (e_fx, e_fy) = s_frame
+        .fraction_at(47.5, 11.25)
+        .expect("east pixel in stitched grid");
+    let sample_at = |fx: f64, fy: f64| -> f32 {
+        let px = ((fx * f64::from(s_desc.width)).floor() as u32).min(s_desc.width - 1);
+        let py = ((fy * f64::from(s_desc.height)).floor() as u32).min(s_desc.height - 1);
+        s_pixels[(py * s_desc.width + px) as usize]
+    };
+    assert!(
+        (sample_at(w_fx, w_fy) - 1234.5).abs() < 1e-3,
+        "west geocell elevation mismatch: got {}",
+        sample_at(w_fx, w_fy)
+    );
+    assert!(
+        (sample_at(e_fx, e_fy) - 2345.0).abs() < 1e-3,
+        "east geocell elevation mismatch: got {}",
+        sample_at(e_fx, e_fy)
+    );
+
+    // 4. Partial-ocean multi-geocell export (N47E009=404 ocean + N47E010=land):
+    //    succeeds with valid land pixels and NaN nodata over ocean.
+    let coastal_tif = h.path("stitched_coastal.tif");
+    let coastal_out = run_geotiff_export_job(
+        &target,
+        &coastal_tif,
+        GeoTiffExportBounds::CurrentViewport,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        Some([9.5, 47.2, 10.5, 47.8]),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("coastal land+ocean stitched export must succeed");
+    assert!(coastal_out.valid_pixels > 0);
+    assert!(coastal_out.nodata_pixels > 0);
+    let (c_reopened, c_pixels) = read_exported_tif(&coastal_tif);
+    let c_desc = c_reopened.description();
+    let c_frame = veldmap_raster::frame_from_description(c_desc).expect("coastal frame");
+    let (ocean_fx, ocean_fy) = c_frame.fraction_at(47.5, 9.75).expect("ocean pixel");
+    let (land_fx, land_fy) = c_frame.fraction_at(47.5, 10.25).expect("land pixel");
+    let c_px = |fx: f64, fy: f64| -> f32 {
+        let px = ((fx * f64::from(c_desc.width)).floor() as u32).min(c_desc.width - 1);
+        let py = ((fy * f64::from(c_desc.height)).floor() as u32).min(c_desc.height - 1);
+        c_pixels[(py * c_desc.width + px) as usize]
+    };
+    assert!(c_px(ocean_fx, ocean_fy).is_nan(), "ocean half must be NaN");
+    assert!(
+        (c_px(land_fx, land_fy) - 1234.5).abs() < 1e-3,
+        "land half must be 1234.5 m"
+    );
+
+    // 5. Cross-latitude-band resolution transition (N49E010 33×33 + N50E010 17×17):
+    //    stitched grid uses finest resolution and samples both bands accurately.
+    let lat_band_tif = h.path("stitched_lat_band.tif");
+    let lat_band_out = run_geotiff_export_job(
+        &target,
+        &lat_band_tif,
+        GeoTiffExportBounds::CurrentViewport,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        Some([10.2, 49.5, 10.8, 50.5]),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("cross-latitude-band stitched DEM export must succeed");
+    assert!(lat_band_out.valid_pixels > 0);
+    let (lb_reopened, lb_pixels) = read_exported_tif(&lat_band_tif);
+    let lb_desc = lb_reopened.description();
+    // 1.0 deg at finest 32 px/deg -> ~32 rows (not ~16 from the coarser N50 cell).
+    assert!(
+        lb_desc.height >= 28,
+        "expected finest-resolution stitched height >= 28, got {}",
+        lb_desc.height
+    );
+    let lb_frame = veldmap_raster::frame_from_description(lb_desc).expect("lat-band frame");
+    let (s_fx, s_fy) = lb_frame.fraction_at(49.75, 10.5).expect("south band");
+    let (n_fx, n_fy) = lb_frame.fraction_at(50.25, 10.5).expect("north band");
+    let lb_px = |fx: f64, fy: f64| -> f32 {
+        let px = ((fx * f64::from(lb_desc.width)).floor() as u32).min(lb_desc.width - 1);
+        let py = ((fy * f64::from(lb_desc.height)).floor() as u32).min(lb_desc.height - 1);
+        lb_pixels[(py * lb_desc.width + px) as usize]
+    };
+    assert!((lb_px(s_fx, s_fy) - 500.0).abs() < 1e-3);
+    assert!((lb_px(n_fx, n_fy) - 900.0).abs() < 1e-3);
+
+    // 6. Single-geocell AOI inside N47E010 exports via the native single-geocell fast path.
     let single_aoi = FeatureTable::from_geojson(&GeoJsonFeatureCollection {
         features: vec![GeoJsonFeature::new(
             Some("Single Geocell".into()),
@@ -806,7 +989,7 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
         pixels[center_idx]
     );
 
-    // 4. Degenerate CurrentViewport (north == south or west == east) must be
+    // 7. Degenerate CurrentViewport (north == south or west == east) must be
     //    blocked before opening any remote geocell, and 404 ocean must fail cleanly.
     let degen_lat = preview_geotiff_export(
         &target,
@@ -836,6 +1019,221 @@ fn dem_mosaic_exports_single_geocell_and_rejects_multi_geocell_stitching() {
     assert!(
         ocean_err.contains("ocean") || ocean_err.contains("no DEM data"),
         "expected ocean rejection message, got {ocean_err}"
+    );
+}
+
+#[test]
+fn dem_mosaic_stitched_export_preserves_pixel_is_point_lattice_without_seams_or_gap_fetches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::layers::{DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord};
+
+    let mut h = OverlayTestHarness::with_net("dem_mosaic_stitch_lattice");
+    let c_49_10 = GeocellCoord::new(49, 10).expect("N49E010");
+    let c_49_11 = GeocellCoord::new(49, 11).expect("N49E011");
+    let c_49_12 = GeocellCoord::new(49, 12).expect("N49E012");
+    let c_50_10 = GeocellCoord::new(50, 10).expect("N50E010");
+    let c_50_11 = GeocellCoord::new(50, 11).expect("N50E011");
+
+    let ramp = |lat: f64, lon: f64| -> f32 {
+        (1000.0 + 100.0 * (lat - 49.0) + 10.0 * (lon - 10.0)) as f32
+    };
+
+    // Real AWS COP-DEM layout (W * dx = 1.0, non-power-of-two 36×36 below 50°
+    // and 24×36 at 50°–60°, matching 3600×3600 / 2400×3600 proportions).
+    let tif_49_10 = veldmap_raster::test_support::build_tiled_f32_epsg4326_aws_cop_dem_cog_bytes(
+        49, 10, 36, 36, 64, ramp,
+    )
+    .expect("N49E010");
+    let tif_49_11 = veldmap_raster::test_support::build_tiled_f32_epsg4326_aws_cop_dem_cog_bytes(
+        49, 11, 36, 36, 64, ramp,
+    )
+    .expect("N49E011");
+    let tif_49_12 = veldmap_raster::test_support::build_tiled_f32_epsg4326_aws_cop_dem_cog_bytes(
+        49, 12, 36, 36, 64, ramp,
+    )
+    .expect("N49E012");
+    let tif_50_10 = veldmap_raster::test_support::build_tiled_f32_epsg4326_aws_cop_dem_cog_bytes(
+        50, 10, 24, 36, 64, ramp,
+    )
+    .expect("N50E010");
+    let tif_50_11 = veldmap_raster::test_support::build_tiled_f32_epsg4326_aws_cop_dem_cog_bytes(
+        50, 11, 24, 36, 64, ramp,
+    )
+    .expect("N50E011");
+
+    let gap_path = DemMosaicPreset::CopDemGlo30.geocell_url("", c_49_11);
+    let gap_hits = Arc::new(AtomicUsize::new(0));
+    let gap_hits_srv = Arc::clone(&gap_hits);
+    let gap_path_srv = gap_path.clone();
+
+    let routes = [
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_49_10),
+            tif_49_10,
+            "\"lat-49-10\"",
+        ),
+        (gap_path, tif_49_11, "\"lat-49-11\""),
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_49_12),
+            tif_49_12,
+            "\"lat-49-12\"",
+        ),
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_50_10),
+            tif_50_10,
+            "\"lat-50-10\"",
+        ),
+        (
+            DemMosaicPreset::CopDemGlo30.geocell_url("", c_50_11),
+            tif_50_11,
+            "\"lat-50-11\"",
+        ),
+    ];
+    let srv = MockHttpServer::start_sync(move |req, _stop| {
+        if req.path() == gap_path_srv {
+            gap_hits_srv.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((_, bytes, etag)) = routes.iter().find(|(p, _, _)| req.path() == *p) {
+            Some(serve_byte_range(bytes, req.header("range"), Some(etag)))
+        } else {
+            Some(MockHttpResponse::not_found())
+        }
+    });
+
+    let mut req = DemMosaicOpenRequest::cop_dem_glo30();
+    req.custom_base_url = Some(srv.base_url());
+    let (dm_id, _) = h.overlays.open_dem_mosaic(req).expect("open dem mosaic");
+    let target = h
+        .overlays
+        .snapshot_layer_for_geotiff_export(dm_id)
+        .expect("snapshot dem mosaic");
+
+    // 1. Disjoint 2-polygon AOI in N49E010 and N49E012 (skipping N49E011):
+    //    export must NEVER request the unselected gap geocell N49E011.
+    let disjoint_aoi = FeatureTable::from_geojson(&GeoJsonFeatureCollection {
+        features: vec![
+            GeoJsonFeature::new(
+                Some("West Poly".into()),
+                GeoJsonGeometry::Polygon(Polygon {
+                    exterior: Ring {
+                        points: vec![
+                            GeoPoint::new(49.2, 10.2),
+                            GeoPoint::new(49.2, 10.8),
+                            GeoPoint::new(49.8, 10.8),
+                            GeoPoint::new(49.8, 10.2),
+                            GeoPoint::new(49.2, 10.2),
+                        ],
+                    },
+                    holes: Vec::new(),
+                }),
+            ),
+            GeoJsonFeature::new(
+                Some("East Poly".into()),
+                GeoJsonGeometry::Polygon(Polygon {
+                    exterior: Ring {
+                        points: vec![
+                            GeoPoint::new(49.2, 12.2),
+                            GeoPoint::new(49.2, 12.8),
+                            GeoPoint::new(49.8, 12.8),
+                            GeoPoint::new(49.8, 12.2),
+                            GeoPoint::new(49.2, 12.2),
+                        ],
+                    },
+                    holes: Vec::new(),
+                }),
+            ),
+        ],
+    });
+    let disjoint_out = run_geotiff_export_job(
+        &target,
+        &h.path("disjoint_dem.tif"),
+        GeoTiffExportBounds::ActiveAoi(VectorLayerId::from_raw_for_test(9)),
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        Some(&disjoint_aoi),
+        None,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("disjoint AOI stitched DEM export must succeed");
+    assert!(disjoint_out.valid_pixels > 0);
+    assert_eq!(
+        gap_hits.load(Ordering::Relaxed),
+        0,
+        "unselected gap geocell N49E011 must never be fetched"
+    );
+
+    // 2. Full 2×2 cross-latitude-band stitch (N49 36×36 + N50 24×36):
+    //    verify zero NaN seam cracks and exact PixelIsPoint lattice parity.
+    let quad_tif = h.path("quad_aws_cop_dem.tif");
+    let quad_out = run_geotiff_export_job(
+        &target,
+        &quad_tif,
+        GeoTiffExportBounds::CurrentViewport,
+        GeoTiffCompressionChoice::DeflatePredictor3,
+        None,
+        Some([10.0, 49.0, 12.0, 51.0]),
+        &CancelToken::new(),
+        |_| {},
+    )
+    .expect("2×2 AWS COP-DEM stitch must succeed");
+    assert_eq!(
+        quad_out.nodata_pixels, 0,
+        "stitched 2×2 AWS COP-DEM grid must have zero NaN seam cracks"
+    );
+    let (reopened, pixels) = read_exported_tif(&quad_tif);
+    let desc = reopened.description();
+    assert_eq!(desc.width, 72);
+    assert_eq!(desc.height, 72);
+    let frame = veldmap_raster::frame_from_description(desc).expect("quad frame");
+    for py in 0..desc.height {
+        for px in 0..desc.width {
+            let val = pixels[(py * desc.width + px) as usize];
+            assert!(val.is_finite(), "pixel ({px},{py}) unexpectedly NaN");
+            let fx = (f64::from(px) + 0.5) / f64::from(desc.width);
+            let fy = (f64::from(py) + 0.5) / f64::from(desc.height);
+            let (lat, lon) = frame.geodetic(fx, fy);
+            let expected = ramp(lat, lon);
+            // In N49 (native 1:1 lattice), error must be ~0 (no 0.5 px shift or jitter).
+            // In N50 (24->36 nearest-neighbor upsampling), error is <= half a 1/24° step.
+            let tol = if lat < 50.0 {
+                1e-2
+            } else {
+                (10.0 / 24.0) * 0.5 + 0.05
+            };
+            assert!(
+                (val - expected).abs() <= tol,
+                "pixel ({px},{py}) at ({lat:.5},{lon:.5}): got {val}, expected {expected} (tol {tol})"
+            );
+        }
+    }
+
+    // 3. Coastal deferred preview with one cached ocean cell + one unopened land cell
+    //    must preserve the 2-geocell description instead of mislabeling as single-geocell.
+    let mut coastal_target = target.clone();
+    if let crate::layers::eval::GeoTiffExportKind::DemMosaic(ref mut dm) = coastal_target.kind {
+        dm.negative_ocean
+            .insert(GeocellCoord::new(49, 9).expect("N49E009"));
+    }
+    let coastal_prev = preview_geotiff_export(
+        &coastal_target,
+        GeoTiffExportBounds::CurrentViewport,
+        None,
+        Some([9.5, 49.2, 10.5, 49.8]),
+    );
+    assert!(coastal_prev.can_export() && coastal_prev.deferred_dimensions);
+    assert!(
+        coastal_prev.description.contains("2 geocells"),
+        "expected 2-geocell coastal description, got {:?}",
+        coastal_prev.description
+    );
+    assert!(
+        coastal_prev
+            .guardrail_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("1 of 2 geocells")),
+        "expected '1 of 2 geocells' warning, got {:?}",
+        coastal_prev.guardrail_warning
     );
 }
 

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use veldmap_core::geo::{
-    ExportCrs, FeatureTable, Frame, FrameExportGeoref, shift_pixel_affine_origin,
+    CrsSpec, ExportCrs, FeatureTable, Frame, FrameExportGeoref, shift_pixel_affine_origin,
 };
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_raster::{
@@ -25,9 +25,9 @@ use veldmap_storage::{StorageError, write_atomic_durable, write_file_atomic_dura
 
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
-    CatalogMosaicEvalScene, CatalogMosaicEvalTarget, EvalLayerTarget, EvalPixelOutcome,
-    GeoTiffExportKind, PreparedScalarEvaluator, ProjectedPolygonMask, ScalarEvalSpec,
-    eval_temporal_delta, table_geocells,
+    BandInputSpec, CatalogMosaicEvalScene, CatalogMosaicEvalTarget, DemMosaicTarget,
+    EvalLayerTarget, EvalPixelOutcome, GeoTiffExportKind, PreparedScalarEvaluator,
+    ProjectedPolygonMask, ScalarEvalSpec, eval_temporal_delta, table_geocells,
 };
 use crate::worker::JobController;
 
@@ -47,6 +47,9 @@ pub(crate) const MAX_GEOTIFF_EXPORT_PIXELS_REMOTE: u64 = 16_000_000;
 
 /// Soft warning threshold for remote COG exports (4M px = 16 MiB uncompressed).
 pub(crate) const WARN_GEOTIFF_EXPORT_PIXELS_REMOTE: u64 = 4_000_000;
+
+/// Maximum `1°×1°` DEM mosaic geocells stitched in one Float32 GeoTIFF export.
+pub(crate) const MAX_EXPORT_DEM_GEOCELLS: usize = 16;
 
 /// Maximum horizontal column slice width (pixels) per strip decode pass so
 /// wide tiled rasters stay bounded in working RAM while normal rasters
@@ -202,20 +205,58 @@ impl ExportPlanError {
     }
 }
 
-fn resolve_dem_mosaic_single_geocell(
+fn validate_dem_geocell_grid_span(cells: &[GeocellCoord]) -> Result<(), String> {
+    if cells.len() <= 1 {
+        return Ok(());
+    }
+    let mut min_lat = i16::MAX;
+    let mut max_lat = i16::MIN;
+    let mut min_lon = i16::MAX;
+    let mut max_lon = i16::MIN;
+    let mut has_pos_179 = false;
+    let mut has_neg_180 = false;
+    for c in cells {
+        min_lat = min_lat.min(c.lat_deg);
+        max_lat = max_lat.max(c.lat_deg);
+        min_lon = min_lon.min(c.lon_deg);
+        max_lon = max_lon.max(c.lon_deg);
+        if c.lon_deg == 179 {
+            has_pos_179 = true;
+        }
+        if c.lon_deg == -180 {
+            has_neg_180 = true;
+        }
+    }
+    if has_pos_179 && has_neg_180 {
+        return Err(
+            "Multi-geocell DEM mosaic GeoTIFF export cannot span the ±180° antimeridian. Export each hemisphere separately."
+                .to_owned(),
+        );
+    }
+    let span_lat = (i32::from(max_lat) - i32::from(min_lat) + 1) as usize;
+    let span_lon = (i32::from(max_lon) - i32::from(min_lon) + 1) as usize;
+    if span_lat.saturating_mul(span_lon) > MAX_EXPORT_DEM_GEOCELLS {
+        return Err(format!(
+            "Selected extent spans a {span_lon}×{span_lat} geocell bounding grid, exceeding the {MAX_EXPORT_DEM_GEOCELLS}-geocell DEM mosaic export limit. Narrow the Active AOI or zoom in."
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_dem_mosaic_geocells(
     bounds: GeoTiffExportBounds,
     aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
-) -> Result<GeocellCoord, String> {
-    match bounds {
-        GeoTiffExportBounds::FullExtent => Err(
-            "Global DEM mosaics cannot be exported at Full Extent. Select an Active AOI inside one 1°×1° geocell or zoom into a single 1°×1° geocell and choose Current Viewport."
-                .to_owned(),
-        ),
+) -> Result<Vec<GeocellCoord>, String> {
+    let mut cells = match bounds {
+        GeoTiffExportBounds::FullExtent => {
+            return Err(format!(
+                "Global DEM mosaics cannot be exported at Full Extent. Select an Active AOI (up to {MAX_EXPORT_DEM_GEOCELLS} 1°×1° geocells) or zoom in and choose Current Viewport."
+            ));
+        }
         GeoTiffExportBounds::CurrentViewport => {
-            let [west, south, east, north] = viewport_bbox.ok_or_else(|| {
-                "Current viewport does not intersect the globe.".to_owned()
-            })?;
+            let [west, south, east, north] = viewport_bbox
+                .ok_or_else(|| "Current viewport does not intersect the globe.".to_owned())?;
             let lon_span = if east >= west {
                 east - west
             } else {
@@ -227,31 +268,140 @@ fn resolve_dem_mosaic_single_geocell(
             {
                 return Err("Current viewport covers no valid geocell.".to_owned());
             }
-            match GeocellCoord::geocells_for_bbox(west, south, east, north, 1) {
-                Ok(cells) if cells.len() == 1 => Ok(cells[0]),
-                Ok(_) => Err("Current viewport covers no valid geocell.".to_owned()),
-                Err(_) => Err(
-                    "Multi-geocell DEM mosaic GeoTIFF stitching (more than 1 geocell) is not supported in v1.0. Zoom into a single 1°×1° geocell or clip to an Active AOI within one 1°×1° geocell."
-                        .to_owned(),
-                ),
+            let cells = GeocellCoord::geocells_for_bbox(
+                west,
+                south,
+                east,
+                north,
+                MAX_EXPORT_DEM_GEOCELLS,
+            )
+            .map_err(|count| {
+                format!(
+                    "Current viewport spans {count} 1°×1° geocells, exceeding the {MAX_EXPORT_DEM_GEOCELLS}-geocell DEM mosaic export limit. Zoom in or clip to a smaller Active AOI."
+                )
+            })?;
+            if cells.is_empty() {
+                return Err("Current viewport covers no valid geocell.".to_owned());
             }
+            if cells.len() > 1 && east < west {
+                return Err(
+                    "Multi-geocell DEM mosaic GeoTIFF export cannot span the ±180° antimeridian. Export each hemisphere separately."
+                        .to_owned(),
+                );
+            }
+            cells
         }
         GeoTiffExportBounds::ActiveAoi(_) => {
             let table = aoi_table.ok_or_else(|| {
                 "Selected AOI vector layer is unavailable or contains no polygons.".to_owned()
             })?;
-            match table_geocells(table, 1) {
-                Ok(cells) if cells.len() == 1 => Ok(cells[0]),
-                Ok(_) => Err(
-                    "Selected AOI vector layer contains no valid polygons.".to_owned(),
-                ),
-                Err(_) => Err(
-                    "Multi-geocell DEM mosaic GeoTIFF stitching (more than 1 geocell) is not supported in v1.0. Narrow the Active AOI to fit inside a single 1°×1° geocell."
-                        .to_owned(),
-                ),
+            let cells = table_geocells(table, MAX_EXPORT_DEM_GEOCELLS).map_err(|count| {
+                format!(
+                    "Active AOI spans {count} 1°×1° geocells, exceeding the {MAX_EXPORT_DEM_GEOCELLS}-geocell DEM mosaic export limit. Narrow the Active AOI."
+                )
+            })?;
+            if cells.is_empty() {
+                return Err("Selected AOI vector layer contains no valid polygons.".to_owned());
+            }
+            cells
+        }
+    };
+    validate_dem_geocell_grid_span(&cells)?;
+    cells.sort();
+    Ok(cells)
+}
+
+fn build_stitched_dem_target(
+    target: &EvalLayerTarget<GeoTiffExportKind>,
+    stitched_dm: DemMosaicTarget,
+    cells: &[GeocellCoord],
+    ready_bands: &[BandInputSpec],
+    description: String,
+) -> Result<EvalLayerTarget<GeoTiffExportKind>, String> {
+    let mut min_lat = i16::MAX;
+    let mut max_lat = i16::MIN;
+    let mut min_lon = i16::MAX;
+    let mut max_lon = i16::MIN;
+    for c in cells {
+        min_lat = min_lat.min(c.lat_deg);
+        max_lat = max_lat.max(c.lat_deg);
+        min_lon = min_lon.min(c.lon_deg);
+        max_lon = max_lon.max(c.lon_deg);
+    }
+
+    let mut finest_dx = f64::INFINITY;
+    let mut finest_dy = f64::INFINITY;
+    for band in ready_bands {
+        if let FrameExportGeoref::Affine { pixel_affine, .. } =
+            band.frame.export_georef(band.width(), band.height())
+        {
+            let bdx = pixel_affine[0].abs();
+            let bdy = pixel_affine[4].abs();
+            if bdx.is_finite() && bdx > 0.0 {
+                finest_dx = finest_dx.min(bdx);
+            }
+            if bdy.is_finite() && bdy > 0.0 {
+                finest_dy = finest_dy.min(bdy);
             }
         }
     }
+    if !(finest_dx.is_finite() && finest_dy.is_finite() && finest_dx > 0.0 && finest_dy > 0.0) {
+        return Err(
+            "Ready DEM geocells lack a valid affine pixel resolution for stitching.".to_owned(),
+        );
+    }
+
+    let west = f64::from(min_lon);
+    let east = f64::from(max_lon) + 1.0;
+    let south = f64::from(min_lat);
+    let north = f64::from(max_lat) + 1.0;
+    let width_f = ((east - west) / finest_dx).round();
+    let height_f = ((north - south) / finest_dy).round();
+    if !(width_f.is_finite()
+        && height_f.is_finite()
+        && width_f >= 1.0
+        && height_f >= 1.0
+        && width_f <= f64::from(u32::MAX)
+        && height_f <= f64::from(u32::MAX))
+    {
+        return Err("Stitched DEM mosaic output grid dimensions overflowed.".to_owned());
+    }
+    let width = width_f as u32;
+    let height = height_f as u32;
+    let actual_dx = (east - west) / f64::from(width);
+    let actual_dy = (north - south) / f64::from(height);
+    // Align stitched pixel centers to the source COP-DEM `PixelIsPoint` lattice
+    // (`(west + px * actual_dx, north - py * actual_dy)`) by placing the
+    // `PixelIsArea` top-left corner at `(west - 0.5 * actual_dx, north + 0.5 * actual_dy)`,
+    // matching the single-geocell fast path with zero 0.5 px shift or floor() jitter.
+    let pixel_affine = [
+        actual_dx,
+        0.0,
+        west - 0.5 * actual_dx,
+        0.0,
+        -actual_dy,
+        north + 0.5 * actual_dy,
+    ];
+    let crs = CrsSpec::from_epsg(4326)
+        .map_err(|e| format!("EPSG:4326 CRS unavailable for stitched DEM mosaic: {e}"))?;
+    let frame = Arc::new(
+        Frame::from_crs_pixel_affine(&crs, pixel_affine, width, height)
+            .ok_or_else(|| "failed to build stitched DEM frame.".to_owned())?,
+    );
+
+    Ok(EvalLayerTarget {
+        layer_id: target.layer_id,
+        layer_name: target.layer_name.clone(),
+        ctx: target.ctx.clone(),
+        kind: GeoTiffExportKind::StitchedDemMosaic {
+            target: stitched_dm,
+            selected_cells: cells.to_vec(),
+            frame,
+            width,
+            height,
+            description,
+        },
+    })
 }
 
 fn resolve_export_plan(
@@ -474,7 +624,11 @@ fn resolve_catalog_mosaic_export_target(
 enum ConcreteGeoTiffTarget<'a> {
     Borrowed(&'a EvalLayerTarget<GeoTiffExportKind>),
     Owned(Box<EvalLayerTarget<GeoTiffExportKind>>),
-    DeferredDemGeocell(GeocellCoord),
+    DeferredDemMosaic {
+        total_cells: usize,
+        first_coord: GeocellCoord,
+        unopened_count: usize,
+    },
 }
 
 impl ConcreteGeoTiffTarget<'_> {
@@ -482,7 +636,7 @@ impl ConcreteGeoTiffTarget<'_> {
         match self {
             Self::Borrowed(t) => Some(t),
             Self::Owned(t) => Some(t.as_ref()),
-            Self::DeferredDemGeocell(_) => None,
+            Self::DeferredDemMosaic { .. } => None,
         }
     }
 }
@@ -493,11 +647,12 @@ struct TargetResolveError {
 }
 
 /// Resolve virtual mosaic targets (`DemMosaic` / `CatalogMosaic`) into a
-/// concrete single-grid or temporal-diff [`EvalLayerTarget`] without recursion.
+/// concrete single-grid, stitched multi-geocell DEM, or temporal-diff
+/// [`EvalLayerTarget`] without recursion.
 ///
-/// When `cancel` is `None` (UI-thread preview), an unopened `DemMosaic` geocell
-/// yields [`ConcreteGeoTiffTarget::DeferredDemGeocell`]; when `Some(cancel)`
-/// (off-UI-thread export job), it opens the geocell via
+/// When `cancel` is `None` (UI-thread preview), unopened `DemMosaic` geocells
+/// yield [`ConcreteGeoTiffTarget::DeferredDemMosaic`]; when `Some(cancel)`
+/// (off-UI-thread export job), it opens all non-ocean geocells via
 /// `DemMosaicTarget::resolve_geocell`.
 fn resolve_geotiff_concrete_target<'a>(
     target: &'a EvalLayerTarget<GeoTiffExportKind>,
@@ -507,48 +662,157 @@ fn resolve_geotiff_concrete_target<'a>(
     cancel: Option<&CancelToken>,
 ) -> Result<ConcreteGeoTiffTarget<'a>, TargetResolveError> {
     match &target.kind {
-        GeoTiffExportKind::Single(_) | GeoTiffExportKind::TemporalDiff { .. } => {
+        GeoTiffExportKind::Single(_)
+        | GeoTiffExportKind::TemporalDiff { .. }
+        | GeoTiffExportKind::StitchedDemMosaic { .. } => {
             Ok(ConcreteGeoTiffTarget::Borrowed(target))
         }
         GeoTiffExportKind::DemMosaic(dm) => {
-            let coord = resolve_dem_mosaic_single_geocell(bounds, aoi_table, viewport_bbox)
-                .map_err(|message| TargetResolveError {
+            let cells = resolve_dem_mosaic_geocells(bounds, aoi_table, viewport_bbox).map_err(
+                |message| TargetResolveError {
                     description_override: None,
                     message,
-                })?;
-            let description_with_coord =
-                format!("{} [{}]", target.kind.description(), coord.short_label());
-            let ocean_err = || TargetResolveError {
-                description_override: Some(description_with_coord.clone()),
-                message: format!(
-                    "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
-                    coord.short_label()
-                ),
-            };
-            if dm.negative_ocean.contains(&coord) {
-                return Err(ocean_err());
+                },
+            )?;
+            if cells.len() == 1 {
+                let coord = cells[0];
+                let description_with_coord =
+                    format!("{} [{}]", target.kind.description(), coord.short_label());
+                let ocean_err = || TargetResolveError {
+                    description_override: Some(description_with_coord.clone()),
+                    message: format!(
+                        "Geocell {} has no COP-DEM land coverage (ocean / HTTP 404).",
+                        coord.short_label()
+                    ),
+                };
+                if dm.negative_ocean.contains(&coord) {
+                    return Err(ocean_err());
+                }
+                let band = if let Some(open) = dm.open_geocells.get(&coord) {
+                    open.clone()
+                } else if let Some(cancel) = cancel {
+                    dm.resolve_geocell(&target.ctx, coord, cancel)
+                        .map_err(|message| TargetResolveError {
+                            description_override: Some(description_with_coord.clone()),
+                            message,
+                        })?
+                        .ok_or_else(ocean_err)?
+                } else {
+                    return Ok(ConcreteGeoTiffTarget::DeferredDemMosaic {
+                        total_cells: 1,
+                        first_coord: coord,
+                        unopened_count: 1,
+                    });
+                };
+                return Ok(ConcreteGeoTiffTarget::Owned(Box::new(EvalLayerTarget {
+                    layer_id: target.layer_id,
+                    layer_name: target.layer_name.clone(),
+                    ctx: target.ctx.clone(),
+                    kind: GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::Single {
+                        input: band,
+                        band_label: description_with_coord,
+                    })),
+                })));
             }
-            let band = if let Some(open) = dm.open_geocells.get(&coord) {
-                open.clone()
-            } else if let Some(cancel) = cancel {
-                dm.resolve_geocell(&target.ctx, coord, cancel)
-                    .map_err(|message| TargetResolveError {
-                        description_override: Some(description_with_coord.clone()),
-                        message,
-                    })?
-                    .ok_or_else(ocean_err)?
-            } else {
-                return Ok(ConcreteGeoTiffTarget::DeferredDemGeocell(coord));
+
+            // Multi-geocell (`2..=16`) stitched export path.
+            let description = format!("{} [{} geocells]", target.kind.description(), cells.len());
+            let non_ocean: Vec<GeocellCoord> = cells
+                .iter()
+                .copied()
+                .filter(|c| !dm.negative_ocean.contains(c))
+                .collect();
+            if non_ocean.is_empty() {
+                return Err(TargetResolveError {
+                    description_override: Some(description),
+                    message: format!(
+                        "All {} selected geocells have no COP-DEM land coverage (ocean / HTTP 404).",
+                        cells.len()
+                    ),
+                });
+            }
+
+            let Some(cancel) = cancel else {
+                let mut ready_bands = Vec::with_capacity(non_ocean.len());
+                let mut unopened_count = 0usize;
+                for coord in &non_ocean {
+                    if let Some(open) = dm.open_geocells.get(coord) {
+                        ready_bands.push(open.clone());
+                    } else {
+                        unopened_count += 1;
+                    }
+                }
+                if unopened_count > 0 {
+                    return Ok(ConcreteGeoTiffTarget::DeferredDemMosaic {
+                        total_cells: cells.len(),
+                        first_coord: cells[0],
+                        unopened_count,
+                    });
+                }
+                let stitched = build_stitched_dem_target(
+                    target,
+                    dm.clone(),
+                    &cells,
+                    &ready_bands,
+                    description.clone(),
+                )
+                .map_err(|message| TargetResolveError {
+                    description_override: Some(description),
+                    message,
+                })?;
+                return Ok(ConcreteGeoTiffTarget::Owned(Box::new(stitched)));
             };
-            Ok(ConcreteGeoTiffTarget::Owned(Box::new(EvalLayerTarget {
-                layer_id: target.layer_id,
-                layer_name: target.layer_name.clone(),
-                ctx: target.ctx.clone(),
-                kind: GeoTiffExportKind::Single(Box::new(ScalarEvalSpec::Single {
-                    input: band,
-                    band_label: description_with_coord,
-                })),
-            })))
+
+            let mut stitched_dm = dm.clone();
+            let mut ready_bands = Vec::with_capacity(non_ocean.len());
+            for coord in non_ocean {
+                if cancel.is_cancelled() {
+                    return Err(TargetResolveError {
+                        description_override: Some(description),
+                        message: "cancelled".to_owned(),
+                    });
+                }
+                if let Some(open) = stitched_dm.open_geocells.get(&coord) {
+                    ready_bands.push(open.clone());
+                } else {
+                    match stitched_dm.resolve_geocell(&target.ctx, coord, cancel) {
+                        Ok(Some(band)) => {
+                            stitched_dm.open_geocells.insert(coord, band.clone());
+                            ready_bands.push(band);
+                        }
+                        Ok(None) => {
+                            stitched_dm.negative_ocean.insert(coord);
+                        }
+                        Err(message) => {
+                            return Err(TargetResolveError {
+                                description_override: Some(description),
+                                message,
+                            });
+                        }
+                    }
+                }
+            }
+            if ready_bands.is_empty() {
+                return Err(TargetResolveError {
+                    description_override: Some(description),
+                    message: format!(
+                        "All {} selected geocells have no COP-DEM land coverage (ocean / HTTP 404).",
+                        cells.len()
+                    ),
+                });
+            }
+            let stitched = build_stitched_dem_target(
+                target,
+                stitched_dm,
+                &cells,
+                &ready_bands,
+                description.clone(),
+            )
+            .map_err(|message| TargetResolveError {
+                description_override: Some(description),
+                message,
+            })?;
+            Ok(ConcreteGeoTiffTarget::Owned(Box::new(stitched)))
         }
         GeoTiffExportKind::CatalogMosaic(mosaic) => {
             resolve_catalog_mosaic_export_target(target, mosaic, bounds, aoi_table, viewport_bbox)
@@ -563,7 +827,9 @@ fn resolve_geotiff_concrete_target<'a>(
 
 fn unresolved_preview_crs_label(kind: &GeoTiffExportKind) -> String {
     match kind {
-        GeoTiffExportKind::DemMosaic(_) => "EPSG:4326".to_owned(),
+        GeoTiffExportKind::DemMosaic(_) | GeoTiffExportKind::StitchedDemMosaic { .. } => {
+            "EPSG:4326".to_owned()
+        }
         GeoTiffExportKind::CatalogMosaic(mosaic) => mosaic
             .scenes_b
             .first()
@@ -582,11 +848,40 @@ pub(crate) fn preview_geotiff_export(
 ) -> GeoTiffExportPreview {
     let concrete =
         match resolve_geotiff_concrete_target(target, bounds, aoi_table, viewport_bbox, None) {
-            Ok(ConcreteGeoTiffTarget::DeferredDemGeocell(coord)) => {
+            Ok(ConcreteGeoTiffTarget::DeferredDemMosaic {
+                total_cells,
+                first_coord,
+                unopened_count,
+            }) => {
+                let (description, warning) = if total_cells == 1 {
+                    (
+                        format!(
+                            "{} [{}]",
+                            target.kind.description(),
+                            first_coord.short_label()
+                        ),
+                        format!(
+                            "Geocell {} is not yet loaded and will be streamed on export.",
+                            first_coord.short_label()
+                        ),
+                    )
+                } else if unopened_count == total_cells {
+                    (
+                        format!("{} [{total_cells} geocells]", target.kind.description()),
+                        format!("{total_cells} geocells will be streamed and stitched on export."),
+                    )
+                } else {
+                    (
+                        format!("{} [{total_cells} geocells]", target.kind.description()),
+                        format!(
+                            "{unopened_count} of {total_cells} geocells will be streamed and stitched on export."
+                        ),
+                    )
+                };
                 return GeoTiffExportPreview {
                     layer_id: target.layer_id,
                     layer_name: target.layer_name.clone(),
-                    description: format!("{} [{}]", target.kind.description(), coord.short_label()),
+                    description,
                     crs_label: "EPSG:4326".to_owned(),
                     is_remote: true,
                     will_write_prj: false,
@@ -594,10 +889,7 @@ pub(crate) fn preview_geotiff_export(
                     output_height: 0,
                     estimated_uncompressed_bytes: 0,
                     deferred_dimensions: true,
-                    guardrail_warning: Some(format!(
-                        "Geocell {} is not yet loaded and will be streamed on export.",
-                        coord.short_label()
-                    )),
+                    guardrail_warning: Some(warning),
                     blocking_error: None,
                 };
             }
@@ -622,7 +914,7 @@ pub(crate) fn preview_geotiff_export(
             }
         };
     let Some(target) = concrete.as_ready() else {
-        unreachable!("DeferredDemGeocell handled above");
+        unreachable!("DeferredDemMosaic handled above");
     };
 
     let is_remote = target.is_remote();
@@ -788,6 +1080,21 @@ pub(crate) fn run_geotiff_export_job(
                 *epoch_a, out_frame, out_w_full, out_h_full, false,
             )),
             diff_sign,
+        ),
+        GeoTiffExportKind::StitchedDemMosaic {
+            target: dm_target,
+            selected_cells,
+            ..
+        } => (
+            PreparedScalarEvaluator::for_dem_mosaic(
+                dm_target,
+                &selected_cells,
+                Arc::clone(&out_frame),
+                out_w_full,
+                out_h_full,
+            ),
+            None,
+            veldmap_core::expr::DiffSign::PostMinusPre,
         ),
         GeoTiffExportKind::DemMosaic(_) | GeoTiffExportKind::CatalogMosaic(_) => {
             return Err("Unresolved mosaic export target.".to_owned());

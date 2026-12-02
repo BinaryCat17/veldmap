@@ -3,8 +3,8 @@ use veldmap_core::sync::CancelToken;
 
 use super::{
     DEFAULT_COP_DEM_GLO30_BASE_URL, DemMosaicGeocellComplete, DemMosaicLayerData,
-    DemMosaicOpenRequest, GeocellCoord, MAX_NEGATIVE_CACHE_ENTRIES, MAX_OPEN_GEOCELLS,
-    VisibleGeocellQuery, visible_geocells_for_camera,
+    DemMosaicOpenRequest, GeocellBitset, GeocellCoord, MAX_OPEN_GEOCELLS, VisibleGeocellQuery,
+    visible_geocells_for_camera,
 };
 
 #[test]
@@ -197,14 +197,17 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
         "404 ocean geocell c0 must not be re-requested"
     );
 
-    // Negative cache must remain bounded at MAX_NEGATIVE_CACHE_ENTRIES.
-    for i in 0..(MAX_NEGATIVE_CACHE_ENTRIES + 50) {
+    // Full-planet 180×360 ocean negative bitset retains > 1,024 geocells with zero eviction.
+    const MANY_OCEAN_CELLS: usize = 1200;
+    let mut recorded = Vec::with_capacity(MANY_OCEAN_CELLS);
+    for i in 0..MANY_OCEAN_CELLS {
         let lat = -40 + (i / 60) as i16;
         let lon = -100 + (i % 60) as i16;
         let coord = GeocellCoord {
             lat_deg: lat,
             lon_deg: lon,
         };
+        recorded.push(coord);
         dm.update_visible_geocells(VisibleGeocellQuery::Geocells(vec![coord]));
         let loads = dm.take_geocells_to_load(&root_cancel, || {
             let s = seq;
@@ -216,7 +219,39 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
                 dm.complete_geocell_open(coord, load.open_seq, DemMosaicGeocellComplete::NotFound);
         }
     }
-    assert!(dm.to_summary().ocean_geocells_cached <= MAX_NEGATIVE_CACHE_ENTRIES);
+    assert!(dm.is_negative_ocean(c0), "initial ocean geocell must not be evicted");
+    for coord in &recorded {
+        assert!(
+            dm.is_negative_ocean(*coord),
+            "ocean geocell {} must remain cached without eviction",
+            coord.short_label()
+        );
+    }
+    assert_eq!(dm.to_summary().ocean_geocells_cached, MANY_OCEAN_CELLS + 1);
+}
+
+#[test]
+fn geocell_bitset_covers_full_planet_boundaries_without_duplicates() {
+    let mut bs = GeocellBitset::new();
+    let corners = [
+        GeocellCoord { lat_deg: -90, lon_deg: -180 },
+        GeocellCoord { lat_deg: -90, lon_deg: 179 },
+        GeocellCoord { lat_deg: 89, lon_deg: -180 },
+        GeocellCoord { lat_deg: 89, lon_deg: 179 },
+        GeocellCoord { lat_deg: 0, lon_deg: 0 },
+    ];
+    for c in corners {
+        assert!(!bs.contains(&c));
+        assert!(bs.insert(c));
+        assert!(!bs.insert(c), "duplicate insert must return false");
+        assert!(bs.contains(&c));
+    }
+    assert_eq!(bs.len(), corners.len());
+    // Out-of-range coordinates are ignored safely.
+    let oob = GeocellCoord { lat_deg: 90, lon_deg: 180 };
+    assert!(!bs.insert(oob));
+    assert!(!bs.contains(&oob));
+    assert_eq!(bs.len(), corners.len());
 }
 
 #[test]

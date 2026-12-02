@@ -548,9 +548,9 @@ pub(in crate::layers) fn open_dem_mosaic_geocell_url(
 }
 
 /// Open a single unopened `1°×1°` `DemMosaic` geocell off the UI thread for
-/// analytics or single-geocell Float32 GeoTIFF export, releasing its initial
-/// HTTP head pin immediately and returning `Ok(None)` when the server responds
-/// with HTTP `404 Not Found` (absent / ocean geocell).
+/// analytics or Float32 GeoTIFF export, releasing its initial HTTP head pin
+/// immediately and returning `Ok(None)` when the server responds with HTTP
+/// `404 Not Found` (absent / ocean geocell).
 pub(super) fn open_dem_mosaic_geocell_for_eval(
     eval_ctx: &EvalRuntimeCtx,
     preset: DemMosaicPreset,

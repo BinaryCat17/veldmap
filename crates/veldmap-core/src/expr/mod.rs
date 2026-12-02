@@ -20,8 +20,8 @@ mod parser;
 pub use ast::{BandExpr, BandExprError, BinaryOp, DiffSign, UnaryOp};
 pub use compiler::CompiledBandExpr;
 
-/// Maximum input bands for a single-epoch [`BandExpr`] (honors `wgpu`
-/// `downlevel_defaults()` `max_color_attachments == 4`).
+/// Maximum input bands for a single-epoch [`BandExpr`] (bounded to the 4-slot
+/// `R32Float` `ScratchTargetPool` MRT budget).
 pub const MAX_EXPR_BANDS_SINGLE: usize = 4;
 
 /// Maximum input bands for a dual-epoch diffable [`BandExpr`] (`N + 1 <= 4`

@@ -1,6 +1,7 @@
 //! CPU-only `naga` WGSL validation, auto-discovered uniform struct layout
-//! parity checks, static `downlevel_defaults()` (`group < 4`, fragment
-//! `location < 4`) assertions, and SPIR-V / HLSL / MSL codegen tests
+//! parity checks, static pipeline resource limit assertions (`@group < 4` for
+//! `wgpu::Limits::default()`, fragment `@location < 4` for the 4-slot
+//! `ScratchTargetPool`), and SPIR-V / HLSL / MSL codegen tests
 //! (pinned to `wgpu` 30's `naga` 30).
 
 use std::collections::HashSet;
@@ -60,20 +61,21 @@ fn assert_struct_layout(module: &naga::Module, spec: &UniformLayoutSpec) {
     }
 }
 
-fn assert_downlevel_limits(name: &str, module: &naga::Module) {
-    // 1. `max_bind_groups == 4` => every `@group(g)` binding must satisfy `g < 4`.
+fn assert_pipeline_resource_limits(name: &str, module: &naga::Module) {
+    // 1. `wgpu::Limits::default()` caps `max_bind_groups == 4` => every `@group(g)` must satisfy `g < 4`.
     for (_, global) in module.global_variables.iter() {
         if let Some(binding) = &global.binding {
             assert!(
                 binding.group < 4,
-                "{name}: global `{:?}` uses @group({}) >= 4 (exceeds downlevel_defaults)",
+                "{name}: global `{:?}` uses @group({}) >= 4 (exceeds wgpu::Limits::default().max_bind_groups)",
                 global.name,
                 binding.group
             );
         }
     }
 
-    // 2. `max_color_attachments == 4` => every fragment output `@location(l)` must satisfy `l < 4`.
+    // 2. `ScratchTargetPool` allocates at most 4 MRT color attachments (`R32Float`) for VRAM
+    //    budget predictability => every fragment output `@location(l)` must satisfy `l < 4`.
     for ep in &module.entry_points {
         if ep.stage != naga::ShaderStage::Fragment {
             continue;
@@ -84,7 +86,7 @@ fn assert_downlevel_limits(name: &str, module: &naga::Module) {
         if let Some(naga::Binding::Location { location, .. }) = result.binding {
             assert!(
                 location < 4,
-                "{name}::{}: fragment output @location({location}) >= 4 (exceeds downlevel_defaults)",
+                "{name}::{}: fragment output @location({location}) >= 4 (exceeds 4-slot ScratchTargetPool MRT budget)",
                 ep.name
             );
         } else if let naga::TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
@@ -92,7 +94,7 @@ fn assert_downlevel_limits(name: &str, module: &naga::Module) {
                 if let Some(naga::Binding::Location { location, .. }) = member.binding {
                     assert!(
                         location < 4,
-                        "{name}::{}: fragment struct member `{:?}` @location({location}) >= 4",
+                        "{name}::{}: fragment struct member `{:?}` @location({location}) >= 4 (exceeds 4-slot ScratchTargetPool MRT budget)",
                         ep.name,
                         member.name
                     );
@@ -158,7 +160,7 @@ fn all_wgsl_shaders_compile_and_match_rust_uniform_layouts() {
 
     for &(name, source) in ALL_SHADERS {
         let module = validate_and_compile_all_backends(name, source);
-        assert_downlevel_limits(name, &module);
+        assert_pipeline_resource_limits(name, &module);
 
         // Auto-discover every `var<uniform>` global and verify its WGSL struct
         // size & field offsets against Rust's single-source `define_uniforms!`.
