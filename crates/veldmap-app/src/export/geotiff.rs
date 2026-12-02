@@ -36,9 +36,10 @@ use super::geotiff_types::{
     GeoTiffExportProgress,
 };
 
-/// Upper guardrail on exported pixels for local rasters (64M px = 256 MiB
-/// uncompressed Float32; comfortably bounded in RAM & Classic TIFF offsets).
-pub(crate) const MAX_GEOTIFF_EXPORT_PIXELS_LOCAL: u64 = 64_000_000;
+/// Upper guardrail on exported pixels for local rasters (`256 MiPx` = exact
+/// `1024 MiB` uncompressed Float32; safely below the 4 GiB Classic TIFF offset
+/// limit while keeping working memory bounded via strip streaming).
+pub(crate) const MAX_GEOTIFF_EXPORT_PIXELS_LOCAL: u64 = 268_435_456;
 
 /// Upper guardrail on exported pixels for remote HTTP Range COGs (16M px = 64
 /// MiB uncompressed Float32) to prevent accidental multi-hundred-megabyte
@@ -55,6 +56,18 @@ pub(crate) const MAX_EXPORT_DEM_GEOCELLS: usize = 16;
 /// wide tiled rasters stay bounded in working RAM while normal rasters
 /// (`<= 4096 px`) decode in a single slice with full tile-row reuse across strips.
 const EXPORT_STRIP_COL_SLICE_WIDTH: u32 = 4096;
+
+/// Decoded `f64` tile-row retain budget (`64 MiB`) for local GeoTIFF exports so
+/// wide tiled rasters (`> 4096 px`, e.g. `16,384 px` wide × `512×512` tiles)
+/// reuse the full active tile row across horizontal slices and strips instead
+/// of re-decoding tiles `8×`.
+const LOCAL_EXPORT_TILE_ROW_RETAIN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Dynamic strip height bounding each uncompressed Float32 strip buffer to
+/// `<= 16 MiB` (`4,194,304` pixels) even for ultra-wide aspect ratios.
+pub(crate) fn compute_export_rows_per_strip(width: u32) -> u32 {
+    (4_194_304 / width.max(1)).clamp(1, DEFAULT_GEOTIFF_ROWS_PER_STRIP)
+}
 
 impl GeoTiffCompressionChoice {
     fn into_raster_codec(self) -> (GeoTiffCompression, bool) {
@@ -1040,10 +1053,11 @@ pub(crate) fn run_geotiff_export_job(
     let (compression, use_predictor3) = compression_choice.into_raster_codec();
     let companion_wkt = plan.crs.companion_wkt().map(str::to_owned);
 
+    let rows_per_strip = compute_export_rows_per_strip(plan.rect.width);
     let spec = Float32GeoTiffSpec {
         width: plan.rect.width,
         height: plan.rect.height,
-        rows_per_strip: DEFAULT_GEOTIFF_ROWS_PER_STRIP,
+        rows_per_strip,
         compression,
         use_predictor3,
         raster_type: GeoTiffRasterType::PixelIsArea,
@@ -1101,6 +1115,13 @@ pub(crate) fn run_geotiff_export_job(
         }
     };
 
+    let local_retain_per_eval = if target.is_remote() {
+        0
+    } else if spec_epoch_a.is_some() {
+        LOCAL_EXPORT_TILE_ROW_RETAIN_BYTES / 2
+    } else {
+        LOCAL_EXPORT_TILE_ROW_RETAIN_BYTES
+    };
     let decode_ctx = target.ctx.decode_context(cancel);
     let mut valid_pixels = 0u64;
     let mut nodata_pixels = 0u64;
@@ -1211,16 +1232,20 @@ pub(crate) fn run_geotiff_export_job(
                     strip_rows,
                 );
 
-                spec_primary.update_for_rects(
+                spec_primary.update_for_strip_slice(
                     &target.ctx,
-                    std::slice::from_ref(&slice_rect),
+                    slice_rect,
+                    strip_y0,
+                    local_retain_per_eval,
                     ChunkCachePolicy::ReadOnly,
                     &decode_ctx,
                 )?;
                 if let Some(epoch_a) = spec_epoch_a.as_mut() {
-                    epoch_a.update_for_rects(
+                    epoch_a.update_for_strip_slice(
                         &target.ctx,
-                        std::slice::from_ref(&slice_rect),
+                        slice_rect,
+                        strip_y0,
+                        local_retain_per_eval,
                         ChunkCachePolicy::ReadOnly,
                         &decode_ctx,
                     )?;

@@ -243,6 +243,8 @@ pub(in crate::ui) fn paint_pixel_time_series_chart(
 
     // Draw polyline across valid points, leaving breaks over masked/nodata/failed dates.
     let line_color = series_color(0);
+    let dot_r = if n > 20 { 2.2 } else { 3.5 };
+    let nodata_r = if n > 20 { 2.0 } else { 3.0 };
     let mut prev_pos: Option<egui::Pos2> = None;
     for (idx, pt) in res.points.iter().enumerate() {
         let x = x_pos_for_index(idx, n, plot_rect);
@@ -253,7 +255,7 @@ pub(in crate::ui) fn paint_pixel_time_series_chart(
                 if let Some(prev) = prev_pos {
                     painter.line_segment([prev, pos], egui::Stroke::new(2.0, line_color));
                 }
-                painter.circle_filled(pos, 3.5, line_color);
+                painter.circle_filled(pos, dot_r, line_color);
                 prev_pos = Some(pos);
             }
             (EpochRowStatus::QaMasked, _) => {
@@ -261,21 +263,21 @@ pub(in crate::ui) fn paint_pixel_time_series_chart(
                 let y = plot_rect.top() + 8.0;
                 painter.circle_stroke(
                     egui::pos2(x, y),
-                    3.5,
+                    dot_r,
                     egui::Stroke::new(1.5, WARN_TEXT_COLOR),
                 );
             }
             (EpochRowStatus::Failed, _) => {
                 prev_pos = None;
                 let y = plot_rect.bottom() - 8.0;
-                painter.circle_filled(egui::pos2(x, y), 3.5, ERROR_TEXT_COLOR);
+                painter.circle_filled(egui::pos2(x, y), dot_r, ERROR_TEXT_COLOR);
             }
             _ => {
                 prev_pos = None;
                 let y = plot_rect.bottom() - 8.0;
                 painter.circle_stroke(
                     egui::pos2(x, y),
-                    3.0,
+                    nodata_r,
                     egui::Stroke::new(1.2, CHART_AXIS_TEXT),
                 );
             }
@@ -452,7 +454,13 @@ fn paint_zonal_time_series_chart(
                 if let Some(prev) = prev_pos {
                     painter.line_segment([prev, pos], egui::Stroke::new(stroke_w, col));
                 }
-                painter.circle_filled(pos, if is_highlighted { 3.2 } else { 2.0 }, col);
+                let dot_r = match (is_highlighted, ep_count > 20) {
+                    (true, true) => 2.6,
+                    (true, false) => 3.2,
+                    (false, true) => 1.6,
+                    (false, false) => 2.0,
+                };
+                painter.circle_filled(pos, dot_r, col);
                 hit_candidates.push((pos, poly.polygon_index, row_idx));
                 prev_pos = Some(pos);
             } else {

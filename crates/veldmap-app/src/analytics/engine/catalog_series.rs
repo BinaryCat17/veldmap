@@ -29,12 +29,13 @@ use super::super::types::{
     PixelSeriesResult, WeightMode, ZonalEpochInfo, ZonalSeriesResult,
 };
 use super::zonal::{
-    failed_zonal_rows, scan_zonal_catalog_mosaic_diff, scan_zonal_catalog_mosaic_stack,
+    EpochScanError, failed_zonal_rows, scan_zonal_catalog_mosaic_diff,
+    scan_zonal_catalog_mosaic_stack,
 };
 use super::{eval_pixel_on_spec, outcome_to_pixel_status, reject_slope_metric};
 
 /// Maximum item IDs requested per batched `CatalogProvider::hydrate_items` call.
-const HYDRATE_BATCH_SIZE: usize = 24;
+const HYDRATE_BATCH_SIZE: usize = 64;
 
 /// One planned single-pass date in a bounded seasonal catalog series.
 #[derive(Clone, Debug)]
@@ -231,33 +232,18 @@ fn subsample_chronological_dates(
 /// items keyed by item ID.
 type HydratedCatalogSeries = (Vec<PlannedSeriesEpoch>, HashMap<String, StacItem>);
 
-/// Discover seasonal epochs and batch-hydrate uncached [`StacItem`]s via
-/// `EvalRuntimeCtx::catalog_provider()`. Returns `Ok(None)` when offline or no
-/// Tokio `NetContext` / `CatalogProvider` is available so callers fall back
-/// cleanly to already-open `CatalogMosaicEvalTarget` scenes.
-fn discover_and_hydrate_series(
-    target: &EvalLayerTarget<AnalyticsTargetKind>,
-    eval: &CatalogMosaicEvalTarget,
-    plan: &CatalogMosaicSeriesPlan,
+/// Discover Tier-1 ticks across `(mgrs_tiles × months)` while emitting
+/// cooperative progress updates so 12–13 month lookbacks stay visibly responsive.
+fn discover_ticks_for_months(
+    provider: &dyn veldmap_net::CatalogProvider,
+    net: &veldmap_net::NetContext,
     mgrs_tiles: &[String],
+    months: &[YearMonth],
     cancel: &CancelToken,
-) -> Result<Option<HydratedCatalogSeries>, String> {
-    if cancel.is_cancelled() {
-        return Err("cancelled".to_owned());
-    }
-    let (Some(provider), Some(net)) = (target.ctx.catalog_provider(), target.ctx.net()) else {
-        return Ok(None);
-    };
-    if net.is_offline() || mgrs_tiles.is_empty() {
-        return Ok(None);
-    }
-
-    let (start_date, end_date) = series_date_window(plan);
-    let months = YearMonth::months_covering(start_date, end_date);
-    if months.is_empty() {
-        return Ok(None);
-    }
-
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<Vec<(String, Vec<CatalogTickItem>)>, String> {
+    let total_calls = mgrs_tiles.len().saturating_mul(months.len()).max(1);
+    let mut done_calls = 0usize;
     let mut ticks_by_tile: Vec<(String, Vec<CatalogTickItem>)> =
         Vec::with_capacity(mgrs_tiles.len());
     for tile in mgrs_tiles {
@@ -265,13 +251,21 @@ fn discover_and_hydrate_series(
             return Err("cancelled".to_owned());
         }
         let Some(cell) = CatalogCell::mgrs_tile(tile) else {
+            done_calls = done_calls.saturating_add(months.len());
             continue;
         };
         let mut tile_ticks = Vec::new();
-        for &month in &months {
+        for &month in months {
             if cancel.is_cancelled() {
                 return Err("cancelled".to_owned());
             }
+            on_progress(AnalyticsProgress {
+                completed_epochs: 0,
+                total_epochs: 1,
+                completed_chunks: done_calls,
+                total_chunks: total_calls,
+                current_label: format!("Discovering {tile} ({})…", month.cache_key_part()),
+            });
             match net.handle().block_on(provider.discover_month_ticks(
                 cell.clone(),
                 month,
@@ -289,25 +283,25 @@ fn discover_and_hydrate_series(
                     );
                 }
             }
+            done_calls = done_calls.saturating_add(1);
         }
         ticks_by_tile.push((tile.clone(), tile_ticks));
     }
+    Ok(ticks_by_tile)
+}
 
-    let epochs = select_seasonal_single_pass_epochs(
-        &ticks_by_tile,
-        start_date,
-        end_date,
-        plan.reference_date,
-        plan.max_cloud_cover,
-        plan.max_epochs,
-    );
-    if epochs.is_empty() {
-        return Ok(None);
-    }
-
-    // Collect item IDs not already resident in `eval.scenes_a` / `eval.scenes_b`.
+/// Batch-hydrate all item IDs referenced by `epochs` that are not already open
+/// in `eval.scenes_a` / `eval.scenes_b`.
+fn hydrate_items_for_epochs(
+    provider: &dyn veldmap_net::CatalogProvider,
+    net: &veldmap_net::NetContext,
+    eval: &CatalogMosaicEvalTarget,
+    epochs: &[PlannedSeriesEpoch],
+    cancel: &CancelToken,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<HashMap<String, StacItem>, String> {
     let mut need_ids: Vec<String> = Vec::new();
-    for ep in &epochs {
+    for ep in epochs {
         for tick in &ep.items {
             let already_open = eval
                 .scenes_b
@@ -321,10 +315,18 @@ fn discover_and_hydrate_series(
     }
 
     let mut hydrated: HashMap<String, StacItem> = HashMap::new();
-    for chunk in need_ids.chunks(HYDRATE_BATCH_SIZE) {
+    let total_batches = need_ids.len().div_ceil(HYDRATE_BATCH_SIZE).max(1);
+    for (batch_idx, chunk) in need_ids.chunks(HYDRATE_BATCH_SIZE).enumerate() {
         if cancel.is_cancelled() {
             return Err("cancelled".to_owned());
         }
+        on_progress(AnalyticsProgress {
+            completed_epochs: 0,
+            total_epochs: 1,
+            completed_chunks: batch_idx,
+            total_chunks: total_batches,
+            current_label: format!("Hydrating {} scenes…", need_ids.len()),
+        });
         let ids_vec = chunk.to_vec();
         match net
             .handle()
@@ -345,8 +347,268 @@ fn discover_and_hydrate_series(
             }
         }
     }
+    Ok(hydrated)
+}
 
+/// Discover seasonal epochs and batch-hydrate uncached [`StacItem`]s via
+/// `EvalRuntimeCtx::catalog_provider()`. Returns `Ok(None)` when offline or no
+/// Tokio `NetContext` / `CatalogProvider` is available so callers fall back
+/// cleanly to already-open `CatalogMosaicEvalTarget` scenes.
+fn discover_and_hydrate_series(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    eval: &CatalogMosaicEvalTarget,
+    plan: &CatalogMosaicSeriesPlan,
+    mgrs_tiles: &[String],
+    cancel: &CancelToken,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<Option<HydratedCatalogSeries>, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let (Some(provider), Some(net)) = (target.ctx.catalog_provider(), target.ctx.net()) else {
+        return Ok(None);
+    };
+    if net.is_offline() || mgrs_tiles.is_empty() {
+        return Ok(None);
+    }
+
+    let (start_date, end_date) = series_date_window(plan);
+    let months = YearMonth::months_covering(start_date, end_date);
+    if months.is_empty() {
+        return Ok(None);
+    }
+
+    let ticks_by_tile =
+        discover_ticks_for_months(&*provider, &net, mgrs_tiles, &months, cancel, on_progress)?;
+
+    let epochs = select_seasonal_single_pass_epochs(
+        &ticks_by_tile,
+        start_date,
+        end_date,
+        plan.reference_date,
+        plan.max_cloud_cover,
+        plan.max_epochs,
+    );
+    if epochs.is_empty() {
+        return Ok(None);
+    }
+
+    let hydrated =
+        hydrate_items_for_epochs(&*provider, &net, eval, &epochs, cancel, on_progress)?;
     Ok(Some((epochs, hydrated)))
+}
+
+/// Hydrated endpoint epochs for pixelwise dual-epoch catalog diff (`A` and `B`).
+struct HydratedDiffEndpoints {
+    epoch_a: Option<PlannedSeriesEpoch>,
+    epoch_b: Option<PlannedSeriesEpoch>,
+    hydrated: HashMap<String, StacItem>,
+}
+
+/// Fetch any months in `months` not already cached in `fetched_months`, then
+/// assemble per-tile tick slices covering `months`.
+fn discover_ticks_cached_for_months(
+    provider: &dyn veldmap_net::CatalogProvider,
+    net: &veldmap_net::NetContext,
+    mgrs_tiles: &[String],
+    months: &[YearMonth],
+    fetched_months: &mut BTreeMap<YearMonth, Vec<(String, Vec<CatalogTickItem>)>>,
+    cancel: &CancelToken,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<Vec<(String, Vec<CatalogTickItem>)>, String> {
+    let missing: Vec<YearMonth> = months
+        .iter()
+        .copied()
+        .filter(|m| !fetched_months.contains_key(m))
+        .collect();
+    if !missing.is_empty() {
+        for &m in &missing {
+            let month_ticks =
+                discover_ticks_for_months(provider, net, mgrs_tiles, &[m], cancel, on_progress)?;
+            fetched_months.insert(m, month_ticks);
+        }
+    }
+    let mut by_tile: Vec<(String, Vec<CatalogTickItem>)> = mgrs_tiles
+        .iter()
+        .map(|t| (t.clone(), Vec::new()))
+        .collect();
+    for &m in months {
+        if let Some(m_tiles) = fetched_months.get(&m) {
+            for (tile, ticks) in m_tiles {
+                if let Some((_, dst)) = by_tile.iter_mut().find(|(t, _)| t == tile) {
+                    dst.extend(ticks.iter().cloned());
+                }
+            }
+        }
+    }
+    Ok(by_tile)
+}
+
+/// Resolve the nearest single-pass epoch strictly within `target_date`'s own
+/// isolated window (first `[-45, +15]` days, expanding once to `[-120, +30]`
+/// days if cloudy), clamped so it never crosses `other_date` when
+/// `target_date != other_date`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "isolated endpoint picker shares provider, net, tiles, dates, cloud threshold, month cache, cancel token, and progress callback"
+)]
+fn pick_isolated_diff_endpoint(
+    provider: &dyn veldmap_net::CatalogProvider,
+    net: &veldmap_net::NetContext,
+    mgrs_tiles: &[String],
+    target_date: UtcDate,
+    other_date: UtcDate,
+    max_cloud_cover: f32,
+    fetched_months: &mut BTreeMap<YearMonth, Vec<(String, Vec<CatalogTickItem>)>>,
+    cancel: &CancelToken,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<Option<PlannedSeriesEpoch>, String> {
+    let clamp_window = |back_days: i64, fwd_days: i64| -> (UtcDate, UtcDate) {
+        let mut s = target_date.add_days(-back_days);
+        let mut e = target_date.add_days(fwd_days);
+        if target_date < other_date {
+            e = e.min(other_date.add_days(-1));
+        } else if target_date > other_date {
+            s = s.max(other_date.add_days(1));
+        }
+        (s, e)
+    };
+
+    for &(back_days, fwd_days) in &[(45, 15), (120, 30)] {
+        let (start_date, end_date) = clamp_window(back_days, fwd_days);
+        if start_date > end_date {
+            continue;
+        }
+        let months = YearMonth::months_covering(start_date, end_date);
+        if months.is_empty() {
+            continue;
+        }
+        let ticks_by_tile = discover_ticks_cached_for_months(
+            provider,
+            net,
+            mgrs_tiles,
+            &months,
+            fetched_months,
+            cancel,
+            on_progress,
+        )?;
+        let candidates = select_seasonal_single_pass_epochs(
+            &ticks_by_tile,
+            start_date,
+            end_date,
+            Some(target_date),
+            max_cloud_cover,
+            usize::MAX,
+        );
+        if let Some(ep) = pick_nearest_epoch_for_date(&candidates, target_date) {
+            return Ok(Some(ep.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Narrowed discovery + hydration for dual-epoch pixelwise diff (`dNBR` /
+/// `dNDVI`): resolves each missing endpoint (`ref_date` / `anchor_date`)
+/// strictly within its own isolated window (preventing cross-endpoint `X - X`
+/// stealing) and hydrates only the chosen endpoint dates instead of scanning
+/// and hydrating the full 365-day seasonal window.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "endpoint diff discovery shares target, eval fallback, plan, tiles, endpoint dates, cancel token, and progress callback"
+)]
+fn discover_and_hydrate_diff_endpoints(
+    target: &EvalLayerTarget<AnalyticsTargetKind>,
+    eval: &CatalogMosaicEvalTarget,
+    plan: &CatalogMosaicSeriesPlan,
+    mgrs_tiles: &[String],
+    ref_date: UtcDate,
+    anchor_date: UtcDate,
+    cancel: &CancelToken,
+    on_progress: &mut impl FnMut(AnalyticsProgress),
+) -> Result<Option<HydratedDiffEndpoints>, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let (Some(provider), Some(net)) = (target.ctx.catalog_provider(), target.ctx.net()) else {
+        return Ok(None);
+    };
+    if net.is_offline() || mgrs_tiles.is_empty() {
+        return Ok(None);
+    }
+
+    let need_a = eval.scenes_a.is_empty();
+    let need_b = eval.scenes_b.is_empty();
+    if !need_a && !need_b {
+        return Ok(None);
+    }
+
+    let mut fetched_months: BTreeMap<YearMonth, Vec<(String, Vec<CatalogTickItem>)>> =
+        BTreeMap::new();
+    let mut ep_a = if need_a {
+        pick_isolated_diff_endpoint(
+            &*provider,
+            &net,
+            mgrs_tiles,
+            ref_date,
+            anchor_date,
+            plan.max_cloud_cover,
+            &mut fetched_months,
+            cancel,
+            on_progress,
+        )?
+    } else {
+        None
+    };
+    let mut ep_b = if need_b {
+        pick_isolated_diff_endpoint(
+            &*provider,
+            &net,
+            mgrs_tiles,
+            anchor_date,
+            ref_date,
+            plan.max_cloud_cover,
+            &mut fetched_months,
+            cancel,
+            on_progress,
+        )?
+    } else {
+        None
+    };
+
+    // Guard against degenerate identical-date diffs when ref_date != anchor_date.
+    if ref_date != anchor_date
+        && let (Some(a), Some(b)) = (&ep_a, &ep_b)
+        && a.date_label == b.date_label
+    {
+        let dist_a = UtcDate::parse_iso(&a.date_label)
+            .map_or(i64::MAX, |d| (d.days_since_epoch() - ref_date.days_since_epoch()).abs());
+        let dist_b = UtcDate::parse_iso(&b.date_label)
+            .map_or(i64::MAX, |d| (d.days_since_epoch() - anchor_date.days_since_epoch()).abs());
+        if dist_a > dist_b {
+            ep_a = None;
+        } else {
+            ep_b = None;
+        }
+    }
+
+    let mut chosen = Vec::with_capacity(2);
+    if let Some(a) = &ep_a {
+        chosen.push(a.clone());
+    }
+    if let Some(b) = &ep_b {
+        chosen.push(b.clone());
+    }
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+
+    let hydrated =
+        hydrate_items_for_epochs(&*provider, &net, eval, &chosen, cancel, on_progress)?;
+    Ok(Some(HydratedDiffEndpoints {
+        epoch_a: ep_a,
+        epoch_b: ep_b,
+        hydrated,
+    }))
 }
 
 fn find_already_open_scene(
@@ -477,7 +739,7 @@ pub(super) fn run_catalog_mosaic_pixel_series(
         .into_iter()
         .collect();
     let discovered = if can_discover {
-        discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel)?
+        discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel, on_progress)?
     } else {
         None
     };
@@ -753,11 +1015,22 @@ fn run_catalog_mosaic_zonal_diff(
         && let Some(ref_date) = series.reference_date
     {
         let mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
-        if let Some((epochs, hydrated)) =
-            discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel)?
-        {
+        if let Some(HydratedDiffEndpoints {
+            epoch_a,
+            epoch_b,
+            hydrated,
+        }) = discover_and_hydrate_diff_endpoints(
+            target,
+            eval,
+            series,
+            &mgrs_tiles,
+            ref_date,
+            series.anchor_date,
+            ctx.cancel,
+            on_progress,
+        )? {
             if eval.scenes_a.is_empty()
-                && let Some(ep_a) = pick_nearest_epoch_for_date(&epochs, ref_date)
+                && let Some(ep_a) = epoch_a
             {
                 label_a = ep_a.date_label.clone();
                 (owned_a, _) = open_epoch_scenes(
@@ -771,7 +1044,7 @@ fn run_catalog_mosaic_zonal_diff(
                 )?;
             }
             if eval.scenes_b.is_empty()
-                && let Some(ep_b) = pick_nearest_epoch_for_date(&epochs, series.anchor_date)
+                && let Some(ep_b) = epoch_b
             {
                 label_b = ep_b.date_label.clone();
                 (owned_b, _) = open_epoch_scenes(
@@ -893,7 +1166,7 @@ pub(super) fn run_catalog_mosaic_zonal_series(
     let can_discover = can_discover_live_series(target);
     let discovered = if can_discover {
         let mgrs_tiles = collect_aoi_mgrs_tiles(&polygons, series.max_mgrs_tiles)?;
-        discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel)?
+        discover_and_hydrate_series(target, eval, series, &mgrs_tiles, ctx.cancel, on_progress)?
     } else {
         None
     };
@@ -965,11 +1238,11 @@ pub(super) fn run_catalog_mosaic_zonal_series(
                     epoch_infos.push(info);
                     all_rows.extend(rows);
                 }
-                Err(err) if ctx.cancel.is_cancelled() || err == "cancelled" => {
+                Err(EpochScanError::Cancelled) => {
                     return Err("cancelled".to_owned());
                 }
-                Err(err) if err.contains("safety guardrail") => return Err(err),
-                Err(err) => {
+                Err(EpochScanError::Guardrail(msg)) => return Err(msg),
+                Err(EpochScanError::EpochFailed(err)) => {
                     let ts = normalize_iso8601_utc(&ep.date_label, &ep.date_label);
                     epoch_infos.push(ZonalEpochInfo {
                         epoch_index: epoch_idx,
@@ -1027,7 +1300,8 @@ pub(super) fn run_catalog_mosaic_zonal_series(
             total_epochs,
             ctx,
             on_progress,
-        )?;
+        )
+        .map_err(EpochScanError::into_string)?;
         epoch_infos.push(info);
         all_rows.extend(rows);
         epoch_idx += 1;
@@ -1044,7 +1318,8 @@ pub(super) fn run_catalog_mosaic_zonal_series(
             total_epochs,
             ctx,
             on_progress,
-        )?;
+        )
+        .map_err(EpochScanError::into_string)?;
         epoch_infos.push(info_b);
         all_rows.extend(rows_b);
     }

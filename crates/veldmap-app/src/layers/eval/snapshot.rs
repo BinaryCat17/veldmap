@@ -108,7 +108,7 @@ pub(crate) struct CatalogMosaicEvalTarget {
 
 /// Maximum acquisition dates evaluated in one bounded seasonal
 /// [`CatalogMosaicSeriesPlan`] analytics scan.
-pub(crate) const MAX_CATALOG_SERIES_EPOCHS: usize = 12;
+pub(crate) const MAX_CATALOG_SERIES_EPOCHS: usize = 24;
 
 /// Maximum distinct 100 km MGRS tiles discovered in one bounded
 /// [`CatalogMosaicSeriesPlan`] analytics scan.
@@ -116,7 +116,7 @@ pub(crate) const MAX_CATALOG_SERIES_MGRS_TILES: usize = 4;
 
 /// Default trailing seasonal lookback window (days) ending at the active
 /// `SceneClock` date for live `CatalogTemporalMosaic` time-series scans.
-pub(crate) const DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS: i64 = 120;
+pub(crate) const DEFAULT_CATALOG_SERIES_LOOKBACK_DAYS: i64 = 365;
 
 /// Analytics-only bounded seasonal series plan for live
 /// [`CatalogTemporalMosaic`] layers, keeping [`CatalogMosaicEvalTarget`] lean

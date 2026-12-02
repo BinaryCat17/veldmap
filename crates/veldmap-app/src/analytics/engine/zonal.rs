@@ -13,9 +13,10 @@ use veldmap_raster::{ChunkCachePolicy, DecodeContext, PixelRect, RegionChunkPlan
 use crate::layers::GeocellCoord;
 use crate::layers::eval::{
     AnalyticsTargetKind, BandInputSpec, BandWindowReader, CatalogMosaicEvalScene, EvalLayerTarget,
-    EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES, PreparedScalarEvaluator, ProjectedPolygonMask,
-    ScalarEvalSpec, eval_temporal_delta, gather_3x3_window, map_ref_rect_to_band_rect,
-    partition_ref_batches, safe_remote_batch_cap_bytes,
+    EvalPixelOutcome, MAX_REF_BATCH_DECODED_BYTES, MaskSweepAbort, MaskedPixelCount,
+    PreparedScalarEvaluator, ProjectedPolygonMask, ScalarEvalSpec, eval_temporal_delta,
+    gather_3x3_window, map_ref_rect_to_band_rect, partition_ref_batches,
+    safe_remote_batch_cap_bytes,
 };
 
 use super::super::csv::normalize_iso8601_utc;
@@ -77,18 +78,60 @@ impl EpochScanError {
 /// multi-chunk zonal `Slope (°)` scans (`32 MiB` = 16 `512×512` `f64` tiles).
 const SLOPE_CACHE_MAX_BYTES: usize = 2 * MAX_REF_BATCH_DECODED_BYTES;
 
+/// Ceiling on total decoded chunk pixels per epoch (`4 × MAX_AOI_PIXELS_PER_EPOCH`
+/// = `100M` px) so thin diagonal corridors or disjoint sparse parcels cannot
+/// trigger unbounded tile I/O even when exact covered pixels are `<= 25M`.
+pub(super) const MAX_AOI_DECODED_CHUNK_PIXELS_PER_EPOCH: u64 =
+    MAX_AOI_PIXELS_PER_EPOCH.saturating_mul(4);
+
+/// Maximum scanline `edge × row` operations permitted while counting exact
+/// covered pixels for AOIs whose bounding-box sum exceeds
+/// [`MAX_AOI_PIXELS_PER_EPOCH`].
+const MAX_SCANLINE_EDGE_ROW_OPS: u64 = 200_000_000;
+
+/// Cumulative per-epoch pixel guardrail accounting across single- and
+/// multi-grid (`DemMosaic` / multi-MGRS `CatalogMosaic`) zonal scans.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ZonalPixelBudget {
+    /// Cumulative covered (or per-grid-bounded fast-path bbox) AOI pixels.
+    pub(super) covered_px: u64,
+    /// Cumulative planned chunk pixels that will actually be decoded.
+    pub(super) decoded_chunk_px: u64,
+    /// Total grids sharing this budget (`>= 1`). When `> 1`, the `O(1)` bbox
+    /// fast path only fires if `local_bbox_px <= MAX_AOI_PIXELS_PER_EPOCH / total_grids`
+    /// so an inflated bbox upper bound on an earlier grid can never poison a
+    /// subsequent grid's exact scanline budget.
+    total_grids: usize,
+}
+
+impl ZonalPixelBudget {
+    pub(super) fn new(total_grids: usize) -> Self {
+        Self {
+            covered_px: 0,
+            decoded_chunk_px: 0,
+            total_grids: total_grids.max(1),
+        }
+    }
+
+    fn fast_path_local_bbox_cap(&self) -> u64 {
+        MAX_AOI_PIXELS_PER_EPOCH / (self.total_grids as u64)
+    }
+}
+
 struct PreparedZonalGrid {
     projected: Vec<ProjectedAoiPolygon>,
     plans: Vec<RegionChunkPlan>,
 }
 
 /// Project all AOI polygons onto `ref_band`'s canonical grid, enforce the
-/// cumulative `MAX_AOI_PIXELS_PER_EPOCH` guardrail, and plan strictly
-/// polygon-intersecting chunks.
+/// exact scanline-covered `MAX_AOI_PIXELS_PER_EPOCH` (`25M` px) guardrail with
+/// a per-grid-safe `O(1)` bounding-box fast path, prune empty chunks in a
+/// single scanline sweep, and enforce the `4×` (`100M` px) decoded-chunk pixel
+/// ceiling.
 fn prepare_projected_zonal_grid(
     ref_band: &BandInputSpec,
     polygons: &[AoiPolygonInfo],
-    cumulative_bbox_px: &mut u64,
+    budget: &mut ZonalPixelBudget,
     cancel: &CancelToken,
 ) -> Result<Option<PreparedZonalGrid>, EpochScanError> {
     let ref_frame = &ref_band.frame;
@@ -100,6 +143,7 @@ fn prepare_projected_zonal_grid(
     let mut union_y0 = u32::MAX;
     let mut union_x1 = 0u32;
     let mut union_y1 = 0u32;
+    let mut local_bbox_px = 0u64;
 
     for poly in polygons {
         if let Some(mask) =
@@ -107,7 +151,7 @@ fn prepare_projected_zonal_grid(
         {
             let bounds = mask.bounds;
             let area_px = u64::from(bounds.width).saturating_mul(u64::from(bounds.height));
-            *cumulative_bbox_px = cumulative_bbox_px.saturating_add(area_px);
+            local_bbox_px = local_bbox_px.saturating_add(area_px);
             union_x0 = union_x0.min(bounds.x0);
             union_y0 = union_y0.min(bounds.y0);
             union_x1 = union_x1.max(bounds.x1());
@@ -124,22 +168,124 @@ fn prepare_projected_zonal_grid(
         return Ok(None);
     }
 
-    if *cumulative_bbox_px > MAX_AOI_PIXELS_PER_EPOCH {
-        return Err(EpochScanError::Guardrail(format!(
-            "AOI bounding boxes cover {:.1}M pixels on this raster (exceeding the {:.0}M-pixel safety guardrail); narrow the AOI or select fewer parcels",
-            (*cumulative_bbox_px as f64) / 1e6,
-            (MAX_AOI_PIXELS_PER_EPOCH as f64) / 1e6,
-        )));
-    }
+    // O(1) fast path: only accept the bbox upper bound without exact scanline
+    // counting when it fits within BOTH the remaining global 25M budget AND
+    // this grid's fair share (`25M / total_grids`), preventing an earlier
+    // sparse grid's bbox from falsely rejecting a later grid.
+    let (local_covered_px, exact_counted) = if local_bbox_px <= budget.fast_path_local_bbox_cap()
+        && budget.covered_px.saturating_add(local_bbox_px) <= MAX_AOI_PIXELS_PER_EPOCH
+    {
+        budget.covered_px = budget.covered_px.saturating_add(local_bbox_px);
+        (local_bbox_px, false)
+    } else {
+        let mut exact_sum = 0u64;
+        let mut edge_row_ops = 0u64;
+        for proj in &projected {
+            let remaining = MAX_AOI_PIXELS_PER_EPOCH
+                .saturating_sub(budget.covered_px.saturating_add(exact_sum));
+            match proj.mask.count_covered_pixels_bounded(
+                remaining,
+                MAX_SCANLINE_EDGE_ROW_OPS,
+                &mut edge_row_ops,
+                cancel,
+            ) {
+                MaskedPixelCount::WithinLimit(n) => {
+                    exact_sum = exact_sum.saturating_add(n);
+                }
+                MaskedPixelCount::ExceededLimit(n) => {
+                    let total_so_far = budget
+                        .covered_px
+                        .saturating_add(exact_sum)
+                        .saturating_add(n);
+                    return Err(EpochScanError::Guardrail(format!(
+                        "AOI polygons cover over {:.1}M pixels on this raster (exceeding the {:.0}M-pixel safety guardrail); narrow the AOI or select fewer parcels",
+                        (total_so_far as f64) / 1e6,
+                        (MAX_AOI_PIXELS_PER_EPOCH as f64) / 1e6,
+                    )));
+                }
+                MaskedPixelCount::ExceededComplexity => {
+                    return Err(EpochScanError::Guardrail(format!(
+                        "AOI polygon scanline complexity exceeded the safety guardrail while counting {:.1}M bounding-box pixels; simplify or narrow the AOI",
+                        (local_bbox_px as f64) / 1e6,
+                    )));
+                }
+                MaskedPixelCount::Cancelled => return Err(EpochScanError::Cancelled),
+            }
+        }
+        budget.covered_px = budget.covered_px.saturating_add(exact_sum);
+        (exact_sum, true)
+    };
 
     let union_rect = PixelRect::from_bounds(union_x0, union_y0, union_x1, union_y1);
     let all_plans = ref_band
         .plan_region_chunks(union_rect)
         .map_err(|e| EpochScanError::from_io_err(e.to_string(), cancel))?;
-    let plans: Vec<RegionChunkPlan> = all_plans
+    let mut plans: Vec<RegionChunkPlan> = all_plans
         .into_iter()
         .filter(|plan| projected.iter().any(|p| p.bounds.intersects(plan.rect)))
         .collect();
+
+    let sum_plan_px = |ps: &[RegionChunkPlan]| -> u64 {
+        ps.iter()
+            .map(|p| u64::from(p.rect.width).saturating_mul(u64::from(p.rect.height)))
+            .fold(0u64, u64::saturating_add)
+    };
+    let mut decoded_px = sum_plan_px(&plans);
+
+    // Single-pass O(rows × edges) chunk pruning whenever there are many chunks
+    // (`> 16`), the polygon is known sparse (`bbox > 2 * covered`), or unpruned
+    // chunks would breach the 4× decoded-chunk ceiling.
+    let exceeds_unpruned_cap =
+        budget.decoded_chunk_px.saturating_add(decoded_px) > MAX_AOI_DECODED_CHUNK_PIXELS_PER_EPOCH;
+    let should_prune = plans.len() > 16
+        || (exact_counted && local_bbox_px > local_covered_px.saturating_mul(2))
+        || exceeds_unpruned_cap;
+    if should_prune && !plans.is_empty() {
+        let plan_rects: Vec<PixelRect> = plans.iter().map(|p| p.rect).collect();
+        let mut hits = vec![false; plans.len()];
+        let mut sweep_ops = 0u64;
+        let mut aborted_complexity = false;
+        for proj in &projected {
+            match proj.mask.mark_intersecting_rects(
+                &plan_rects,
+                &mut hits,
+                MAX_SCANLINE_EDGE_ROW_OPS,
+                &mut sweep_ops,
+                cancel,
+            ) {
+                Ok(()) => {}
+                Err(MaskSweepAbort::Cancelled) => return Err(EpochScanError::Cancelled),
+                Err(MaskSweepAbort::ExceededComplexity) => {
+                    aborted_complexity = true;
+                    break;
+                }
+            }
+        }
+        if !aborted_complexity {
+            plans = plans
+                .into_iter()
+                .zip(hits)
+                .filter_map(|(plan, hit)| hit.then_some(plan))
+                .collect();
+            decoded_px = sum_plan_px(&plans);
+        } else if exceeds_unpruned_cap {
+            return Err(EpochScanError::Guardrail(format!(
+                "AOI polygon scanline complexity exceeded the safety guardrail while pruning {} tiles; simplify or narrow the AOI",
+                plans.len(),
+            )));
+        }
+    }
+
+    let next_decoded = budget.decoded_chunk_px.saturating_add(decoded_px);
+    if next_decoded > MAX_AOI_DECODED_CHUNK_PIXELS_PER_EPOCH {
+        return Err(EpochScanError::Guardrail(format!(
+            "AOI requires decoding {:.1}M chunk pixels across {} tiles (exceeding the {:.0}M-pixel decoded-chunk safety guardrail); narrow the AOI or split sparse corridors",
+            (next_decoded as f64) / 1e6,
+            plans.len(),
+            (MAX_AOI_DECODED_CHUNK_PIXELS_PER_EPOCH as f64) / 1e6,
+        )));
+    }
+    budget.decoded_chunk_px = next_decoded;
 
     Ok(Some(PreparedZonalGrid { projected, plans }))
 }
@@ -188,7 +334,7 @@ pub(super) fn scan_zonal_slope_into(
     accumulators: &mut [ZonalAccumulator],
     weighting: WeightMode,
     ownership_geocell: Option<GeocellCoord>,
-    cumulative_bbox_px: &mut u64,
+    budget: &mut ZonalPixelBudget,
     meta: &EpochScanMeta<'_>,
     ctx: &DecodeContext<'_>,
     on_progress: &mut impl FnMut(AnalyticsProgress),
@@ -198,7 +344,7 @@ pub(super) fn scan_zonal_slope_into(
     let ref_h = ref_band.height();
 
     let Some(PreparedZonalGrid { projected, plans }) =
-        prepare_projected_zonal_grid(ref_band, polygons, cumulative_bbox_px, ctx.cancel)?
+        prepare_projected_zonal_grid(ref_band, polygons, budget, ctx.cancel)?
     else {
         return Ok(());
     };
@@ -303,7 +449,7 @@ pub(super) fn scan_zonal_scene_stack(
     accumulators: &mut [ZonalAccumulator],
     weighting: WeightMode,
     area_scale: f64,
-    cumulative_bbox_px: &mut u64,
+    budget: &mut ZonalPixelBudget,
     meta: &EpochScanMeta<'_>,
     ctx: &DecodeContext<'_>,
     mut is_pixel_owned: impl FnMut(&Frame, u32, u32, u32, u32) -> bool,
@@ -319,7 +465,7 @@ pub(super) fn scan_zonal_scene_stack(
     let ref_h = first_ref.height();
 
     let Some(PreparedZonalGrid { projected, plans }) =
-        prepare_projected_zonal_grid(first_ref, polygons, cumulative_bbox_px, ctx.cancel)?
+        prepare_projected_zonal_grid(first_ref, polygons, budget, ctx.cancel)?
     else {
         return Ok(());
     };
@@ -483,7 +629,7 @@ pub(super) fn scan_zonal_epoch(
     on_progress: &mut impl FnMut(AnalyticsProgress),
 ) -> Result<Vec<PolygonEpochRow>, EpochScanError> {
     let mut accumulators = init_zonal_accumulators(polygons, meta.epoch_index);
-    let mut cumulative_bbox_px = 0u64;
+    let mut pixel_budget = ZonalPixelBudget::new(1);
 
     if metric == AnalyticsMetric::SlopeDeg {
         let ScalarEvalSpec::Single { input, .. } = spec else {
@@ -498,7 +644,7 @@ pub(super) fn scan_zonal_epoch(
             &mut accumulators,
             weighting,
             None,
-            &mut cumulative_bbox_px,
+            &mut pixel_budget,
             &meta,
             ctx,
             on_progress,
@@ -512,7 +658,7 @@ pub(super) fn scan_zonal_epoch(
             &mut accumulators,
             weighting,
             1.0,
-            &mut cumulative_bbox_px,
+            &mut pixel_budget,
             &meta,
             ctx,
             |_, _, _, _, _| true,
@@ -703,18 +849,18 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
     total_epochs: usize,
     ctx: &DecodeContext<'_>,
     on_progress: &mut impl FnMut(AnalyticsProgress),
-) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), String> {
+) -> Result<(ZonalEpochInfo, Vec<PolygonEpochRow>), EpochScanError> {
     let groups = build_catalog_grid_groups(scenes);
     let present_mgrs: HashSet<&str> = groups.iter().filter_map(|g| g.mgrs_tile).collect();
 
     let mut accumulators = init_zonal_accumulators(polygons, epoch_index);
     let mut poly_scene_ids: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
     let mut contributing_dates: Vec<(String, String)> = Vec::new();
-    let mut cumulative_bbox_px = 0u64;
+    let mut pixel_budget = ZonalPixelBudget::new(groups.len());
 
     for (group_idx, group) in groups.iter().enumerate() {
         if ctx.cancel.is_cancelled() {
-            return Err("cancelled".to_owned());
+            return Err(EpochScanError::Cancelled);
         }
         let group_specs: Vec<&ScalarEvalSpec> = group.scenes.iter().map(|s| &s.spec).collect();
         let group_meta = EpochScanMeta {
@@ -731,7 +877,7 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
             &mut accumulators,
             weighting,
             1.0,
-            &mut cumulative_bbox_px,
+            &mut pixel_budget,
             &group_meta,
             ctx,
             |_frame, _w, _h, px, py| {
@@ -745,8 +891,7 @@ pub(super) fn scan_zonal_catalog_mosaic_stack(
                 );
             },
             on_progress,
-        )
-        .map_err(EpochScanError::into_string)?;
+        )?;
     }
 
     let (date_label, timestamp_utc) = if contributing_dates.len() == 1 {
@@ -837,7 +982,7 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
     let mut poly_scenes_b: Vec<Vec<String>> = vec![Vec::new(); polygons.len()];
     let mut contributing_dates_a: Vec<(String, String)> = Vec::new();
     let mut contributing_dates_b: Vec<(String, String)> = Vec::new();
-    let mut cumulative_bbox_px = 0u64;
+    let mut pixel_budget = ZonalPixelBudget::new(groups_b.len());
     let total_groups = groups_b.len().max(1);
     let progress_label = format!("{epoch_a_label} → {epoch_b_label}");
 
@@ -856,7 +1001,7 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
         let Some(PreparedZonalGrid { projected, plans }) = prepare_projected_zonal_grid(
             first_ref_b,
             polygons,
-            &mut cumulative_bbox_px,
+            &mut pixel_budget,
             ctx.cancel,
         )
         .map_err(EpochScanError::into_string)?

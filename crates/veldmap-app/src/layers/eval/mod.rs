@@ -42,7 +42,9 @@ pub(crate) use batch::{
 use open::open_dem_mosaic_geocell_for_eval;
 pub(crate) use open::{open_catalog_item_for_eval, open_timeline_epoch_for_eval};
 pub(in crate::layers) use open::{open_dem_mosaic_geocell_url, refresh_remote_cog_blocking};
-pub(crate) use polygon_mask::{ProjectedPolygonMask, table_geocells};
+pub(crate) use polygon_mask::{
+    MaskSweepAbort, MaskedPixelCount, ProjectedPolygonMask, table_geocells,
+};
 pub(crate) use snapshot::{
     AnalyticsEpochPlan, AnalyticsTargetKind, CatalogMosaicEvalScene, CatalogMosaicEvalTarget,
     CatalogMosaicSeriesPlan, DemMosaicTarget, EvalLayerTarget, EvalRuntimeCtx, GeoTiffExportKind,
@@ -740,6 +742,135 @@ impl PreparedScalarEvaluator {
                 .collect();
             self.qa_reader
                 .update_for_rects(eval_ctx, qa_band, &mapped, cache_policy, ctx)?;
+        } else {
+            self.qa_reader.clear();
+        }
+        Ok(())
+    }
+
+    /// Strip-streaming variant of [`Self::update_for_rects`] for local GeoTIFF
+    /// exports that retains decoded tile-row chunks across horizontal strip
+    /// slices up to `retain_budget_bytes` (preventing redundant re-decodes on
+    /// wide tiled rasters `> 4096 px` while dropping completed upper rows as
+    /// `strip_y0` advances).
+    pub(crate) fn update_for_strip_slice(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        slice_rect: PixelRect,
+        strip_y0: u32,
+        retain_budget_bytes: usize,
+        cache_policy: ChunkCachePolicy,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<(), String> {
+        let rects = std::slice::from_ref(&slice_rect);
+        if retain_budget_bytes == 0
+            || self
+                .slots
+                .iter()
+                .any(|s| matches!(s, PreparedBandSlot::DemMosaic { .. }))
+        {
+            return self.update_for_rects(eval_ctx, rects, cache_policy, ctx);
+        }
+
+        let local_slots = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s, PreparedBandSlot::Single { band, .. } if !band.is_remote()))
+            .count()
+            + usize::from(
+                self.qa_mask.enabled && self.qa.as_ref().is_some_and(|q| !q.is_remote()),
+            );
+        let per_slot_budget = retain_budget_bytes.checked_div(local_slots).unwrap_or(0);
+
+        for slot in &mut self.slots {
+            if let PreparedBandSlot::Single {
+                band,
+                affine,
+                is_identity,
+                reader,
+            } = slot
+            {
+                if *is_identity {
+                    if !band.is_remote() && per_slot_budget > 0 {
+                        reader.update_for_rect_with_retain_budget(
+                            eval_ctx,
+                            band,
+                            slice_rect,
+                            0,
+                            strip_y0,
+                            per_slot_budget,
+                            cache_policy,
+                            ctx,
+                        )?;
+                    } else {
+                        reader.update_for_rects(eval_ctx, band, rects, cache_policy, ctx)?;
+                    }
+                } else {
+                    let mapped = map_ref_rect_to_band_rect(
+                        slice_rect,
+                        &self.out_frame,
+                        self.out_w,
+                        self.out_h,
+                        band,
+                        *affine,
+                    );
+                    let monotonic_y = affine.is_some_and(|m| m[4] > 0.0 && m[3].abs() < 1e-9);
+                    if !band.is_remote() && per_slot_budget > 0 && monotonic_y {
+                        if let Some(mrect) = mapped {
+                            reader.update_for_rect_with_retain_budget(
+                                eval_ctx,
+                                band,
+                                mrect,
+                                0,
+                                mrect.y0,
+                                per_slot_budget,
+                                cache_policy,
+                                ctx,
+                            )?;
+                        }
+                        // When `mapped` is `None` on a non-overlapping horizontal
+                        // slice, keep retained tile-row chunks warm for the next
+                        // strip instead of clearing them.
+                    } else {
+                        let slice_vec: Vec<PixelRect> = mapped.into_iter().collect();
+                        reader.update_for_rects(eval_ctx, band, &slice_vec, cache_policy, ctx)?;
+                    }
+                }
+            }
+        }
+
+        if self.qa_mask.enabled
+            && let Some(qa_band) = self.qa.as_mut()
+        {
+            let mapped = map_ref_rect_to_band_rect(
+                slice_rect,
+                &self.out_frame,
+                self.out_w,
+                self.out_h,
+                qa_band,
+                self.qa_affine,
+            );
+            let monotonic_y = self
+                .qa_affine
+                .is_some_and(|m| m[4] > 0.0 && m[3].abs() < 1e-9);
+            if !qa_band.is_remote() && per_slot_budget > 0 && monotonic_y {
+                if let Some(mrect) = mapped {
+                    self.qa_reader.update_for_rect_with_retain_budget(
+                        eval_ctx,
+                        qa_band,
+                        mrect,
+                        0,
+                        mrect.y0,
+                        per_slot_budget,
+                        cache_policy,
+                        ctx,
+                    )?;
+                }
+            } else {
+                let slice_vec: Vec<PixelRect> = mapped.into_iter().collect();
+                self.qa_reader
+                    .update_for_rects(eval_ctx, qa_band, &slice_vec, cache_policy, ctx)?;
+            }
         } else {
             self.qa_reader.clear();
         }

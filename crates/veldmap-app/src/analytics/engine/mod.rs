@@ -42,14 +42,14 @@ use super::types::{
 
 use catalog_series::{run_catalog_mosaic_pixel_series, run_catalog_mosaic_zonal_series};
 use zonal::{
-    EpochScanError, EpochScanMeta, failed_zonal_rows, finalize_zonal_rows, init_zonal_accumulators,
-    pixel_angular_area_deg2, pixel_owned_by_geocell, scan_zonal_epoch, scan_zonal_scene_stack,
-    scan_zonal_slope_into,
+    EpochScanError, EpochScanMeta, ZonalPixelBudget, failed_zonal_rows, finalize_zonal_rows,
+    init_zonal_accumulators, pixel_angular_area_deg2, pixel_owned_by_geocell, scan_zonal_epoch,
+    scan_zonal_scene_stack, scan_zonal_slope_into,
 };
 
-/// Upper guardrail on summed clipped AOI bounding-box pixels per epoch so
-/// accidental continental AOIs at 10 m GSD fail fast with an actionable notice
-/// instead of stalling for minutes.
+/// Upper guardrail on exact scanline-covered AOI pixels per epoch (with an
+/// `O(1)` bounding-box fast path) so accidental continental AOIs at 10 m GSD
+/// fail fast with an actionable notice instead of stalling for minutes.
 pub(super) const MAX_AOI_PIXELS_PER_EPOCH: u64 = 25_000_000;
 
 /// Upper guardrail on distinct `1°×1°` geocells scanned for a single AOI
@@ -575,12 +575,12 @@ pub(crate) fn run_zonal_series_job(
             })?;
 
             let mut accumulators = init_zonal_accumulators(&polygons, 0);
-            let mut cumulative_bbox_px = 0u64;
             let active_geocells: Vec<GeocellCoord> = geocells
                 .into_iter()
                 .filter(|c| !dm.negative_ocean.contains(c))
                 .collect();
             let total_cells = active_geocells.len().max(1);
+            let mut pixel_budget = ZonalPixelBudget::new(total_cells);
 
             for (cell_idx, coord) in active_geocells.into_iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -612,7 +612,7 @@ pub(crate) fn run_zonal_series_job(
                         &mut accumulators,
                         weighting,
                         Some(coord),
-                        &mut cumulative_bbox_px,
+                        &mut pixel_budget,
                         &cell_meta,
                         &ctx,
                         &mut on_progress,
@@ -634,7 +634,7 @@ pub(crate) fn run_zonal_series_job(
                         &mut accumulators,
                         weighting,
                         area_scale,
-                        &mut cumulative_bbox_px,
+                        &mut pixel_budget,
                         &cell_meta,
                         &ctx,
                         |frame, w, h, px, py| pixel_owned_by_geocell(frame, w, h, px, py, coord),

@@ -1388,3 +1388,15 @@ fn catalog_mosaic_exports_single_scene_with_provenance_and_rejects_full_extent_o
         multi_prev.blocking_error
     );
 }
+
+#[test]
+fn local_export_pixel_cap_and_dynamic_rows_per_strip_stay_calibrated() {
+    assert_eq!(MAX_GEOTIFF_EXPORT_PIXELS_LOCAL, 268_435_456);
+    assert_eq!(MAX_GEOTIFF_EXPORT_PIXELS_REMOTE, 16_000_000);
+    assert_eq!(compute_export_rows_per_strip(1024), 64);
+    assert_eq!(compute_export_rows_per_strip(65_536), 64);
+    assert_eq!(compute_export_rows_per_strip(131_072), 32);
+    assert_eq!(compute_export_rows_per_strip(4_194_304), 1);
+    assert_eq!(compute_export_rows_per_strip(u32::MAX), 1);
+    assert_eq!(compute_export_rows_per_strip(0), 64);
+}
