@@ -106,9 +106,8 @@ fn cartographic_compositor_renders_dejavu_unicode_overlays_and_encodes_valid_png
     let height = 240;
     let mut rgba = solid_rgba(width, height, [20, 40, 60, 255]);
 
-    // Exercise ASCII, GIS symbols (° µ ² Δ), Greek (α), accented Latin (é ü),
-    // and Cyrillic via Unicode escapes (keeping source strictly English-only).
-    let unicode_caption = "2026-11-27 \u{00B7} \u{0394}NDVI \u{00B5}m\u{00B2} \u{03B1} caf\u{00E9} \u{041F}\u{043E}\u{043B}\u{0435}";
+    // Exercise ASCII, GIS symbols (° µ ² Δ), Greek (α), accented Latin (é), and Cyrillic.
+    let unicode_caption = "2026-11-27 · ΔNDVI µm² α café Поле";
     let opts = CartographicExportOptions {
         layout: ExportMapLayout::ViewportOverlay,
         include_scale_bar: true,
@@ -142,11 +141,7 @@ fn cartographic_compositor_renders_dejavu_unicode_overlays_and_encodes_valid_png
     // Verify non-ASCII glyphs and bundled monospace numerals actually paint ink pixels.
     let font = DejaVuRasterizer::new().expect("dejavu sans loads");
     let mono = DejaVuRasterizer::mono().expect("dejavu sans mono loads");
-    for sample in [
-        "\u{0394}\u{00B5}\u{00B2}\u{00B0}",
-        "\u{041F}\u{043E}\u{043B}\u{0435}",
-        "caf\u{00E9} \u{03B1}\u{03B2}",
-    ] {
+    for sample in ["Δµ²°", "Поле", "café αβ"] {
         let mut ink = 0usize;
         font.draw_text(4, 4, sample, 16.0, |_x, _y, cov| {
             if cov > 0.2 {
@@ -465,8 +460,7 @@ fn vector_labels_render_non_ascii_pills_enforce_cap_and_clip_to_map_frame() {
     let bg = [30, 50, 70, 255];
     let labels = vec![
         ExportVectorLabel {
-            // Cyrillic + GIS symbols via Unicode escapes (English-only source).
-            text: "\u{041F}\u{043E}\u{043B}\u{0435} #1 \u{00B7} \u{0394}NDVI".to_owned(),
+            text: "Поле #1 · ΔNDVI".to_owned(),
             norm_pos: [0.5, 0.5],
             font_size_pt: 12.0,
             accent_rgb: [220, 80, 40],

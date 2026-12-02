@@ -22,7 +22,7 @@ fn zst_round_trip_and_file_load_preserve_entries() {
         },
         GazetteerEntry {
             name: "Rostov-on-Don".to_owned(),
-            alt_name: "\u{0420}\u{043e}\u{0441}\u{0442}\u{043e}\u{0432}-\u{043d}\u{0430}-\u{0414}\u{043e}\u{043d}\u{0443}".to_owned(),
+            alt_name: "Ростов-на-Дону".to_owned(),
             country_code: *b"RU",
             kind: GazetteerKind::City,
             lat_deg: 47.2357,
@@ -53,8 +53,8 @@ fn zst_round_trip_and_file_load_preserve_entries() {
     assert!((hits[0].entry.lat_deg - 47.3769).abs() < 1e-5);
     assert!((hits[0].entry.lon_deg - 8.5417).abs() < 1e-5);
 
-    // Cyrillic query via `\u{...}` escapes (English-only CI hygiene).
-    let cyr_hits = decoded.search("\u{0440}\u{043e}\u{0441}\u{0442}\u{043e}\u{0432}", 5);
+    // Cyrillic query matching folded alt_name.
+    let cyr_hits = decoded.search("ростов", 5);
     assert_eq!(cyr_hits.len(), 1);
     assert_eq!(cyr_hits[0].entry.name, "Rostov-on-Don");
     assert_eq!(cyr_hits[0].rank, 3); // alt prefix
@@ -90,8 +90,8 @@ fn builtin_oncelock_natural_earth_searches_unicode_and_ranks_exact_prefix_popula
     assert!(!mtl.is_empty());
     assert_eq!(mtl[0].entry.name, "Montr\u{00e9}al");
 
-    // Cyrillic `io` folding and exact semicolon-delimited alt_name match.
-    let msk = idx.search("\u{043c}\u{043e}\u{0441}\u{043a}\u{0432}\u{0430}", 5);
+    // Cyrillic exact semicolon-delimited alt_name match.
+    let msk = idx.search("москва", 5);
     assert!(!msk.is_empty());
     assert_eq!(msk[0].entry.name, "Moscow");
     assert_eq!(msk[0].rank, 1);

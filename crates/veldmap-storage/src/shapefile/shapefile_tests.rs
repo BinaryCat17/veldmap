@@ -197,9 +197,8 @@ fn shapefile_decodes_cp1251_via_cpg_and_dbf_ldid_byte() {
     let dbf_path = dir.path().join("fields.dbf");
     let cpg_path = dir.path().join("fields.cpg");
 
-    // Expected text using Unicode escapes only (English-only CI hygiene):
-    // Cyrillic word "Pole" = U+041F U+043E U+043B U+0435
-    let expected_word = "\u{041F}\u{043E}\u{043B}\u{0435}";
+    // Cyrillic word "Pole" ("Поле") encoded as CP1251.
+    let expected_word = "Поле";
     let (cp1251_bytes, _, had_errors) = encoding_rs::WINDOWS_1251.encode(expected_word);
     assert!(!had_errors);
     assert_eq!(cp1251_bytes.as_ref(), &[0xCF, 0xEE, 0xEB, 0xE5]);

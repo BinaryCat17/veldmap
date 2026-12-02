@@ -132,13 +132,8 @@ fn five_tier_local_ranking_covers_coords_sites_bookmarks_parcels_and_gazetteer()
     assert_eq!(attr_hits[0].tier, OmnibarTier::VectorFeature);
     assert!(attr_hits[0].subtitle.contains("crop: Winter Wheat"));
 
-    // Tier 4 Unicode & Cyrillic gazetteer match (using `\u{...}` escapes).
-    let cyr = controller.update_local(
-        "\u{0420}\u{043e}\u{0441}\u{0442}\u{043e}\u{0432}",
-        &saved_sites,
-        &bookmarks,
-        &vectors,
-    );
+    // Tier 4 Unicode & Cyrillic gazetteer match.
+    let cyr = controller.update_local("Ростов", &saved_sites, &bookmarks, &vectors);
     assert!(
         cyr.iter()
             .any(|s| s.tier == OmnibarTier::OfflineGazetteer && s.title.contains("Rostov"))

@@ -127,8 +127,8 @@ fn rejects_invalid_inputs() {
         "inf, 10.0",
         "37MAA",
         "32XAA",
-        "37UD\u{0419}",
-        "37UD\u{00E9}",
+        "37UDЙ",
+        "37UDé",
     ] {
         assert!(
             matches!(

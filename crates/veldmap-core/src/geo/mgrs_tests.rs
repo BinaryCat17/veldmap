@@ -36,9 +36,9 @@ fn garbage_codes_are_refused() {
     assert!(parse_to_wgs84("00WFC").is_err());
     assert!(parse_to_wgs84("40ZFC").is_err());
     // Non-ASCII 5-byte and multi-byte UTF-8 inputs must error, never panic on char boundaries.
-    assert!(parse_to_wgs84("a\u{00E9}bc").is_err());
-    assert!(parse_to_wgs84("37UD\u{0419}").is_err());
-    assert!(parse_to_wgs84("37UD\u{00E9}").is_err());
+    assert!(parse_to_wgs84("aébc").is_err());
+    assert!(parse_to_wgs84("37UDЙ").is_err());
+    assert!(parse_to_wgs84("37UDé").is_err());
     // Out-of-band row letter wrapping into the wrong hemisphere, unequal digit halves,
     // nonexistent Svalbard zones (32X/34X/36X), and out-of-zone high-latitude columns.
     assert!(parse_to_wgs84("37MAA").is_err());

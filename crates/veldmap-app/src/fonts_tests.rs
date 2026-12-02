@@ -237,13 +237,11 @@ fn dejavu_fonts_cover_scripts_gis_symbols_and_ui_glyphs_with_monospace_fallback(
 
     // Common scripts & GIS/UI glyphs resolved directly by both bundled fonts.
     let shared_chars: &[char] = &[
-        'A', 'z', '\u{0410}', '\u{044F}', '\u{0401}', '\u{049A}',
-        '\u{0457}', // Latin & Cyrillic
-        '\u{03A9}', '\u{03B1}', '\u{0394}', // Greek / Delta
-        '\u{00B0}', '\u{00B5}', '\u{00B2}', '\u{00B1}', '\u{00A9}',
-        '\u{00D7}', // ° µ ² ± © ×
-        '\u{2014}', '\u{2026}', '\u{00B7}', // — … ·
-        '\u{25B2}', '\u{25BC}', '\u{25B8}', // ▲ ▼ ▸
+        'A', 'z', 'А', 'я', 'Ё', 'Қ', 'ї', // Latin & Cyrillic
+        'Ω', 'α', 'Δ', // Greek / Delta
+        '°', 'µ', '²', '±', '©', '×', // ° µ ² ± © ×
+        '—', '…', '·', // — … ·
+        '▲', '▼', '▸', // ▲ ▼ ▸
     ];
     for &ch in shared_chars {
         assert!(
