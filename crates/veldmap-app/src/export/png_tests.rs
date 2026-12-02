@@ -169,6 +169,31 @@ fn cartographic_compositor_renders_dejavu_unicode_overlays_and_encodes_valid_png
         "expected DejaVu Sans Mono to paint ink pixels"
     );
 
+    // Verify optional fallback font resolves glyphs missing from primary face:
+    // DejaVu Sans Mono lacks Hebrew (`\u{05D0}`), whereas DejaVu Sans provides it.
+    let hebrew = "\u{05D0}\u{05D1}\u{05D2}";
+    assert!(
+        !mono.has_renderable_glyph(hebrew, 14.0),
+        "DejaVu Sans Mono alone must not claim Hebrew coverage"
+    );
+    let mono_with_fb =
+        DejaVuRasterizer::mono_with_fallback(Some(std::sync::Arc::from(dejavu::sans::regular())))
+            .expect("mono with fallback");
+    assert!(
+        mono_with_fb.has_renderable_glyph(hebrew, 14.0),
+        "fallback font must supply missing glyphs in DejaVuRasterizer"
+    );
+    let mut fb_ink = 0usize;
+    mono_with_fb.draw_text(4, 4, hebrew, 16.0, |_x, _y, cov| {
+        if cov > 0.2 {
+            fb_ink += 1;
+        }
+    });
+    assert!(
+        fb_ink > 20,
+        "expected fallback font rasterizer to paint > 20 ink pixels, got {fb_ink}"
+    );
+
     // Non-finite metrics and compact 2x HiDPI viewports must never panic or
     // paint out-of-bounds.
     let mut hidpi_rgba = vec![0u8; (300 * 270 * 4) as usize];

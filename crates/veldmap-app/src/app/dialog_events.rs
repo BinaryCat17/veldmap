@@ -271,12 +271,13 @@ impl VeldmapApp {
                             f64::from(r.height()).max(1.0)
                         });
                     let m_per_pt = self.camera.metres_per_pixel(height_pt);
-                    let spec = CartographicOverlaySpec::from_pending(
+                    let mut spec = CartographicOverlaySpec::from_pending(
                         &request,
                         ppp,
                         m_per_pt,
                         self.camera.heading_deg(),
                     );
+                    spec.fallback_font = self.fallback_font_bytes.clone();
                     if !self.png_export.begin_capture(path, spec) {
                         self.set_status_notice("PNG export is already in progress.".to_owned());
                     }

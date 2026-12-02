@@ -54,7 +54,7 @@ fn open_regular_file(path: &Path) -> Result<(File, Metadata), StorageError> {
 /// Rejects directories, FIFOs, and device nodes before and after `File::open`,
 /// checks `file.metadata().len() <= max_bytes`, and caps the actual read via
 /// [`std::io::Read::take`] so a file growing concurrently cannot exhaust RAM.
-pub(crate) fn read_regular_file_bytes_limited(
+pub fn read_regular_file_bytes_limited(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Vec<u8>, StorageError> {

@@ -750,7 +750,7 @@ pub(crate) fn composite_cartographic_overlays(
     let Some(mut canvas) = Canvas::new(width, height, rgba) else {
         return;
     };
-    let Some(font) = DejaVuRasterizer::new() else {
+    let Some(font) = DejaVuRasterizer::with_fallback(spec.fallback_font.clone()) else {
         return;
     };
     let metrics = OverlayMetrics::from_canvas(width, height, spec.pixels_per_point);
@@ -1518,7 +1518,7 @@ pub(crate) fn composite_cartographic_export(
         ExportMapLayout::PrintableTemplate => {
             let plan = plan_template_layout(width, height, spec)?;
             let out_bytes = validate_png_canvas_bounds(plan.out_width, plan.out_height)?;
-            let sans = DejaVuRasterizer::new();
+            let sans = DejaVuRasterizer::with_fallback(spec.fallback_font.clone());
 
             // Composite projected vector labels & active swipe divider onto the
             // exact `width × height` captured viewport buffer BEFORE 1:1 blitting
@@ -1558,7 +1558,7 @@ pub(crate) fn composite_cartographic_export(
                 );
 
                 if let Some(sans) = sans {
-                    let mono = DejaVuRasterizer::mono();
+                    let mono = DejaVuRasterizer::mono_with_fallback(spec.fallback_font.clone());
                     let mono_ref = mono.as_ref().unwrap_or(&sans);
 
                     if let Some(rect) = plan.header_rect {

@@ -79,6 +79,12 @@ impl StoragePaths {
     pub fn catalog_cache_db_path(&self) -> PathBuf {
         self.cache_dir.join("catalog.sqlite3")
     }
+
+    /// Optional user-supplied offline gazetteer override (`config_dir/gazetteer.bin.zst`)
+    /// loaded at startup in place of the bundled Natural Earth 1:10m asset.
+    pub fn gazetteer_override_path(&self) -> PathBuf {
+        self.config_dir.join("gazetteer.bin.zst")
+    }
 }
 
 #[cfg(test)]

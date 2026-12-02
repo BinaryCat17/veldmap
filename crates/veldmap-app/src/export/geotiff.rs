@@ -859,73 +859,78 @@ pub(crate) fn preview_geotiff_export(
     aoi_table: Option<&FeatureTable>,
     viewport_bbox: Option<[f64; 4]>,
 ) -> GeoTiffExportPreview {
-    let concrete =
-        match resolve_geotiff_concrete_target(target, bounds, aoi_table, viewport_bbox, None) {
-            Ok(ConcreteGeoTiffTarget::DeferredDemMosaic {
-                total_cells,
-                first_coord,
-                unopened_count,
-            }) => {
-                let (description, warning) = if total_cells == 1 {
-                    (
-                        format!(
-                            "{} [{}]",
-                            target.kind.description(),
-                            first_coord.short_label()
-                        ),
-                        format!(
-                            "Geocell {} is not yet loaded and will be streamed on export.",
-                            first_coord.short_label()
-                        ),
-                    )
-                } else if unopened_count == total_cells {
-                    (
-                        format!("{} [{total_cells} geocells]", target.kind.description()),
-                        format!("{total_cells} geocells will be streamed and stitched on export."),
-                    )
-                } else {
-                    (
-                        format!("{} [{total_cells} geocells]", target.kind.description()),
-                        format!(
-                            "{unopened_count} of {total_cells} geocells will be streamed and stitched on export."
-                        ),
-                    )
-                };
-                return GeoTiffExportPreview {
-                    layer_id: target.layer_id,
-                    layer_name: target.layer_name.clone(),
-                    description,
-                    crs_label: "EPSG:4326".to_owned(),
-                    is_remote: true,
-                    will_write_prj: false,
-                    output_width: 0,
-                    output_height: 0,
-                    estimated_uncompressed_bytes: 0,
-                    deferred_dimensions: true,
-                    guardrail_warning: Some(warning),
-                    blocking_error: None,
-                };
-            }
-            Ok(resolved) => resolved,
-            Err(err) => {
-                return GeoTiffExportPreview {
-                    layer_id: target.layer_id,
-                    layer_name: target.layer_name.clone(),
-                    description: err
-                        .description_override
-                        .unwrap_or_else(|| target.kind.description()),
-                    crs_label: unresolved_preview_crs_label(&target.kind),
-                    is_remote: target.is_remote(),
-                    will_write_prj: false,
-                    output_width: 0,
-                    output_height: 0,
-                    estimated_uncompressed_bytes: 0,
-                    deferred_dimensions: false,
-                    guardrail_warning: None,
-                    blocking_error: Some(err.message),
-                };
-            }
-        };
+    let concrete = match resolve_geotiff_concrete_target(
+        target,
+        bounds,
+        aoi_table,
+        viewport_bbox,
+        None,
+    ) {
+        Ok(ConcreteGeoTiffTarget::DeferredDemMosaic {
+            total_cells,
+            first_coord,
+            unopened_count,
+        }) => {
+            let (description, warning) = if total_cells == 1 {
+                (
+                    format!(
+                        "{} [{}]",
+                        target.kind.description(),
+                        first_coord.short_label()
+                    ),
+                    format!(
+                        "Geocell {} is not yet loaded and will be streamed on export.",
+                        first_coord.short_label()
+                    ),
+                )
+            } else if unopened_count == total_cells {
+                (
+                    format!("{} [{total_cells} geocells]", target.kind.description()),
+                    format!("{total_cells} geocells will be streamed and stitched on export."),
+                )
+            } else {
+                (
+                    format!("{} [{total_cells} geocells]", target.kind.description()),
+                    format!(
+                        "{unopened_count} of {total_cells} geocells will be streamed and stitched on export."
+                    ),
+                )
+            };
+            return GeoTiffExportPreview {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                description,
+                crs_label: "EPSG:4326".to_owned(),
+                is_remote: true,
+                will_write_prj: false,
+                output_width: 0,
+                output_height: 0,
+                estimated_uncompressed_bytes: 0,
+                deferred_dimensions: true,
+                guardrail_warning: Some(warning),
+                blocking_error: None,
+            };
+        }
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return GeoTiffExportPreview {
+                layer_id: target.layer_id,
+                layer_name: target.layer_name.clone(),
+                description: err
+                    .description_override
+                    .unwrap_or_else(|| target.kind.description()),
+                crs_label: unresolved_preview_crs_label(&target.kind),
+                is_remote: target.is_remote(),
+                will_write_prj: false,
+                output_width: 0,
+                output_height: 0,
+                estimated_uncompressed_bytes: 0,
+                deferred_dimensions: false,
+                guardrail_warning: None,
+                blocking_error: Some(err.message),
+            };
+        }
+    };
     let Some(target) = concrete.as_ready() else {
         unreachable!("DeferredDemMosaic handled above");
     };

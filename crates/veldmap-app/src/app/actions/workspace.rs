@@ -103,7 +103,44 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    pub(in crate::app) fn apply_settings_action(&mut self, action: SettingsAction) -> bool {
+    fn reload_fallback_font_if_changed(&mut self, ctx: &eframe::egui::Context) -> bool {
+        let desired = self.storage.settings().fallback_font_path.clone();
+        if desired == self.loaded_fallback_font_path
+            && self.fallback_font_bytes.is_some() == desired.is_some()
+        {
+            return false;
+        }
+        let had_bytes = self.fallback_font_bytes.is_some();
+        self.loaded_fallback_font_path = desired.clone();
+        match desired.as_deref() {
+            Some(path) => match crate::fonts::load_fallback_font_bytes(path) {
+                Ok(bytes) => {
+                    self.fallback_font_bytes = Some(bytes);
+                    self.panels.settings.set_fallback_font_error(None);
+                }
+                Err(err) => {
+                    self.fallback_font_bytes = None;
+                    self.panels.settings.set_fallback_font_error(Some(err));
+                }
+            },
+            None => {
+                self.fallback_font_bytes = None;
+                self.panels.settings.set_fallback_font_error(None);
+            }
+        }
+        if had_bytes || self.fallback_font_bytes.is_some() {
+            ctx.set_fonts(crate::fonts::build_font_definitions_with_fallback(
+                self.fallback_font_bytes.as_ref(),
+            ));
+        }
+        true
+    }
+
+    pub(in crate::app) fn apply_settings_action(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        action: SettingsAction,
+    ) -> bool {
         let mut needs_repaint = false;
         match action {
             SettingsAction::ApplyDraft {
@@ -111,10 +148,12 @@ impl VeldmapApp {
                 apply_basemap_selection,
             } => {
                 needs_repaint |= self.apply_settings_draft(&draft, apply_basemap_selection);
+                needs_repaint |= self.reload_fallback_font_if_changed(ctx);
             }
             SettingsAction::AddActiveXyzAsOverlay(draft) => {
                 let xyz_valid = draft.xyz.validation_error().is_none();
                 let _ = self.apply_settings_draft(&draft, false);
+                let _ = self.reload_fallback_font_if_changed(ctx);
                 if xyz_valid {
                     let xyz_settings = self.storage.settings().xyz.clone();
                     if let Some(profile) =

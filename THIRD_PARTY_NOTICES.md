@@ -63,9 +63,10 @@ Except as contained in this notice, the name of Tavmjong Bah shall not be used i
 
 - **`crs-definitions` (`0.6.0`)** — EPSG CRS definition table licensed under `CC0-1.0`.
 
-## Bundled Imagery Assets
+## Bundled Imagery & Gazetteer Assets
 
 - **`assets/basemap/blue_marble_ng.jpg`** — NASA *Blue Marble Next Generation + Topography + Bathymetry* by Reto Stöckli / NASA Earth Observatory (**Public Domain**, U.S. Government work). See [assets/README.md](assets/README.md) for source provenance, dimensions, and SHA-256 checksum.
+- **`assets/gazetteer/natural_earth_10m.bin.zst`** — *Natural Earth 1:10m Populated Places* v5.1.2 (**Public Domain / CC0** — made with Natural Earth, `naturalearthdata.com`). See [assets/README.md](assets/README.md) for reproducible build instructions, entry count, and SHA-256 checksum.
 
 ## Optional Live Data & Map Services
 

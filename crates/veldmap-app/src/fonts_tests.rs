@@ -346,3 +346,41 @@ fn all_non_ascii_ui_glyphs_in_veldmap_app_resolve_in_dejavu_sans() {
         missing.join("\n")
     );
 }
+
+#[test]
+fn fallback_font_loader_validates_fonts_and_wires_egui_fallback_families() {
+    let tmp =
+        std::env::temp_dir().join(format!("veldmap-fallback-font-test-{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+
+    // 1. Missing file fails cleanly.
+    let missing = tmp.join("missing.ttf");
+    let _ = fs::remove_file(&missing);
+    assert!(load_fallback_font_bytes(&missing).is_err());
+
+    // 2. Non-font garbage file fails skrifa FontRef validation.
+    let bad = tmp.join("bad.ttf");
+    fs::write(&bad, b"not a font file").expect("write bad font");
+    assert!(load_fallback_font_bytes(&bad).is_err());
+
+    // 3. Valid TTF loads and appends `user_fallback` to Proportional & Monospace.
+    let good = tmp.join("dejavu_copy.ttf");
+    fs::write(&good, dejavu::sans::regular()).expect("write valid font");
+    let bytes = load_fallback_font_bytes(&good).expect("load valid fallback font");
+    let defs = build_font_definitions_with_fallback(Some(&bytes));
+    assert!(defs.font_data.contains_key(USER_FALLBACK_FONT));
+    assert_eq!(
+        defs.families[&egui::FontFamily::Proportional],
+        vec![PROPORTIONAL_FONT.to_owned(), USER_FALLBACK_FONT.to_owned()]
+    );
+    assert_eq!(
+        defs.families[&egui::FontFamily::Monospace],
+        vec![
+            MONOSPACE_FONT.to_owned(),
+            PROPORTIONAL_FONT.to_owned(),
+            USER_FALLBACK_FONT.to_owned()
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -56,7 +56,9 @@ pub use atomic::{
 pub use catalog_cache::{
     CatalogDiskCache, CatalogDiskEntry, CatalogDiskStats, DEFAULT_CATALOG_CACHE_MAX_BYTES,
 };
-pub use file_source::{LocalFileSource, read_regular_file_utf8_limited};
+pub use file_source::{
+    LocalFileSource, read_regular_file_bytes_limited, read_regular_file_utf8_limited,
+};
 pub use fingerprint::LocalFingerprintCache;
 #[cfg(any(test, feature = "test-support"))]
 pub use fingerprint::fingerprint_byte_source;

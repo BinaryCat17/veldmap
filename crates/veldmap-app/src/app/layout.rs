@@ -78,6 +78,13 @@ impl VeldmapApp {
                 bookmarks: &self.storage.session().bookmarks,
                 omnibar: OmnibarInputs {
                     suggestions: &omnibar_suggestions,
+                    gazetteer_count: if self.panels.toolbar.omnibar.popup_open
+                        || !self.panels.toolbar.omnibar.query.trim().is_empty()
+                    {
+                        self.omnibar.gazetteer_count()
+                    } else {
+                        0
+                    },
                     online_enabled: settings.geocoder.enabled,
                     offline_mode: self.scene.is_offline(),
                     online_status: &online_status,
@@ -104,7 +111,7 @@ impl VeldmapApp {
         );
         let mut needs_repaint = false;
         for action in settings_actions {
-            needs_repaint |= self.apply_settings_action(action);
+            needs_repaint |= self.apply_settings_action(ctx, action);
         }
         needs_repaint
     }
@@ -522,22 +529,7 @@ impl VeldmapApp {
         let parcel_table = if self.panels.context_drawer.tab == ContextDrawerTab::ParcelTable
             && let Some(vec_id) = self.panels.context_drawer.cadastral_vector_id
         {
-            let content_rev = self.scene.vectors().content_rev();
-            let cached = self
-                .parcel_table_cache
-                .as_ref()
-                .filter(|(id, rev, _)| *id == vec_id && *rev == content_rev)
-                .map(|(_, _, snap)| std::sync::Arc::clone(snap));
-            if let Some(snap) = cached {
-                Some(snap)
-            } else if let Some(fresh) = self.scene.vectors().parcel_table_snapshot(vec_id) {
-                let arc = std::sync::Arc::new(fresh);
-                self.parcel_table_cache = Some((vec_id, content_rev, std::sync::Arc::clone(&arc)));
-                Some(arc)
-            } else {
-                self.parcel_table_cache = None;
-                None
-            }
+            self.scene.vectors().parcel_table_view(vec_id)
         } else {
             None
         };
@@ -564,7 +556,7 @@ impl VeldmapApp {
                 vector_summaries: &vector_summaries,
                 xyz_overlays: &xyz_overlays,
                 xyz_profile_names: &xyz_profile_names,
-                parcel_table: parcel_table.as_deref(),
+                parcel_table: parcel_table.as_ref(),
                 running: self.scene.analytics().is_running(),
                 progress: self.scene.analytics().progress(),
                 result: self.scene.analytics().result(),

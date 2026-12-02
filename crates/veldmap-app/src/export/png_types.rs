@@ -229,6 +229,9 @@ pub(crate) struct CartographicOverlaySpec {
     pub(crate) crs: ExportCrsProvenance,
     pub(crate) vector_labels: Vec<ExportVectorLabel>,
     pub(crate) swipe_divider: Option<ExportSwipeDivider>,
+    /// Optional validated user fallback font bytes (`.ttf`/`.otf`/`.ttc`) for
+    /// CJK / Indic glyphs missing from bundled DejaVu Sans / Mono.
+    pub(crate) fallback_font: Option<std::sync::Arc<[u8]>>,
 }
 
 impl CartographicOverlaySpec {
@@ -276,6 +279,7 @@ impl CartographicOverlaySpec {
             crs: pending.crs.clone(),
             vector_labels: Vec::new(),
             swipe_divider: None,
+            fallback_font: None,
         }
     }
 

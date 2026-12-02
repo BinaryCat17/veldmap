@@ -37,7 +37,7 @@ use veldmap_storage::detect_memory_budget;
 
 use crate::analytics::AnalyticsViewConfig;
 use crate::export::{GeoTiffExportBounds, GeoTiffExportPreview};
-use crate::fonts::build_font_definitions;
+use crate::fonts::{build_font_definitions_with_fallback, load_fallback_font_bytes};
 use crate::gpu_tiles::UploadChannelClosed;
 use crate::layers::LayerId;
 use crate::omnibar::OmnibarController;
@@ -201,11 +201,6 @@ pub struct VeldmapApp {
     active_domain_pack_id: String,
     analytics_view: AnalyticsViewConfig,
     last_synced_analytics_gen: u64,
-    parcel_table_cache: Option<(
-        crate::vectors::VectorLayerId,
-        u64,
-        Arc<crate::vectors::ParcelTableSnapshot>,
-    )>,
     draw_aoi_active: bool,
     swipe: SwipeState,
     png_export: PngExportController,
@@ -214,6 +209,8 @@ pub struct VeldmapApp {
     status_notice: StatusNotice,
     clock_anchor_date: UtcDate,
     close_guard: CloseGuard,
+    fallback_font_bytes: Option<Arc<[u8]>>,
+    loaded_fallback_font_path: Option<PathBuf>,
     #[cfg(any(debug_assertions, feature = "dev-remote"))]
     dev_remote: Option<DevRemoteController>,
 }
@@ -520,10 +517,6 @@ impl VeldmapApp {
             #[cfg(any(debug_assertions, feature = "dev-remote"))]
                 dev_remote: dev_remote_startup,
         } = startup;
-        // Install bundled DejaVu Sans / Mono as the primary and sole UI fonts
-        // for Latin, non-Latin scripts, international file paths, and GIS symbols.
-        cc.egui_ctx.set_fonts(build_font_definitions());
-
         let render_state = cc.wgpu_render_state.as_ref().ok_or(AppError::MissingWgpu)?;
         let info = render_state.adapter.get_info();
         let adapter_label = format!("{} ({:?})", info.name, info.backend);
@@ -551,6 +544,23 @@ impl VeldmapApp {
         let dialogs = DialogHost::new(Arc::clone(&wakeup));
         let png_export = PngExportController::new(Arc::clone(&wakeup));
         let settings = storage.settings();
+
+        // Install bundled DejaVu Sans / Mono plus optional user fallback font.
+        let loaded_fallback_font_path = settings.fallback_font_path.clone();
+        let (fallback_font_bytes, fallback_font_err) = match loaded_fallback_font_path.as_deref() {
+            Some(path) => match load_fallback_font_bytes(path) {
+                Ok(bytes) => (Some(bytes), None),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Ignoring invalid startup fallback font");
+                    (None, Some(err))
+                }
+            },
+            None => (None, None),
+        };
+        cc.egui_ctx.set_fonts(build_font_definitions_with_fallback(
+            fallback_font_bytes.as_ref(),
+        ));
+
         let offline_policy = OfflinePolicy::from_flags(offline_locked, settings.offline_mode);
         let scene = SceneState::new(
             settings.basemap_config(),
@@ -561,7 +571,11 @@ impl VeldmapApp {
             &budget,
             offline_policy,
         )?;
-        let panels = UiPanels::new(settings);
+        let mut panels = UiPanels::new(settings);
+        panels.settings.set_fallback_font_error(fallback_font_err);
+        let gazetteer_override_path = storage
+            .paths()
+            .map(veldmap_storage::StoragePaths::gazetteer_override_path);
 
         let restored_session = storage.session().clone();
         let camera = restored_session
@@ -590,7 +604,10 @@ impl VeldmapApp {
             storage,
             dialogs,
             panels,
-            omnibar: OmnibarController::new(),
+            omnibar: gazetteer_override_path.as_deref().map_or_else(
+                OmnibarController::new,
+                OmnibarController::with_override_path,
+            ),
             viewport: ViewportInteraction::default(),
             restore_tracker: SessionRestoreTracker::default(),
             deferred_startup_session: None,
@@ -598,7 +615,6 @@ impl VeldmapApp {
             active_domain_pack_id,
             analytics_view: AnalyticsViewConfig::default(),
             last_synced_analytics_gen: 0,
-            parcel_table_cache: None,
             draw_aoi_active: false,
             swipe: SwipeState::default(),
             png_export,
@@ -607,6 +623,8 @@ impl VeldmapApp {
             status_notice: StatusNotice::default(),
             clock_anchor_date,
             close_guard: CloseGuard::default(),
+            fallback_font_bytes,
+            loaded_fallback_font_path,
             #[cfg(any(debug_assertions, feature = "dev-remote"))]
             dev_remote,
         };
@@ -702,23 +720,8 @@ impl VeldmapApp {
             .cadastral_vector_id
             .filter(|id| vectors.iter().any(|v| v.id == *id))
             .or_else(|| vectors.iter().rev().find(|v| v.visible).map(|v| v.id));
-        let parcel_snap = parcel_vec_id.and_then(|vec_id| {
-            let content_rev = self.scene.vectors().content_rev();
-            if let Some(snap) = self
-                .parcel_table_cache
-                .as_ref()
-                .filter(|(id, rev, _)| *id == vec_id && *rev == content_rev)
-                .map(|(_, _, snap)| std::sync::Arc::clone(snap))
-            {
-                Some(snap)
-            } else if let Some(fresh) = self.scene.vectors().parcel_table_snapshot(vec_id) {
-                let arc = std::sync::Arc::new(fresh);
-                self.parcel_table_cache = Some((vec_id, content_rev, std::sync::Arc::clone(&arc)));
-                Some(arc)
-            } else {
-                None
-            }
-        });
+        let parcel_snap =
+            parcel_vec_id.and_then(|vec_id| self.scene.vectors().parcel_table_view(vec_id));
 
         let av = &self.analytics_view;
         let kpi_table = png_export::build_export_kpi_table(png_export::ExportKpiInputs {
@@ -727,7 +730,7 @@ impl VeldmapApp {
             ref_epoch_pos: av.ref_epoch_pos,
             alert_config: av.alert_config,
             zonal_sort: (av.zonal_sort_col, av.zonal_sort_asc),
-            parcel_table: parcel_snap.as_deref(),
+            parcel_table: parcel_snap.as_ref(),
         });
         png_export::freeze_pending_png_export(
             self.png_export.options(),

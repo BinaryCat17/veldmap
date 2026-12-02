@@ -88,6 +88,7 @@ fn render_toolbar_with_omnibar(
             bookmarks: &[],
             omnibar: OmnibarInputs {
                 suggestions,
+                gazetteer_count: 7_342,
                 online_enabled,
                 offline_mode,
                 online_status,
@@ -169,8 +170,8 @@ fn click_go_with_empty_local_match(
         )
     });
     assert!(
-        output_contains_text(&settled.output.shapes, "42 major world cities/landmarks"),
-        "empty local match must disclose 42-entry offline gazetteer scope"
+        output_contains_text(&settled.output.shapes, "7,342 world places"),
+        "empty local match must disclose dynamic offline gazetteer count"
     );
     let go_rect = find_text_rect(&settled.output.shapes, "Go").expect("Go button rect");
     let (press, release) = harness.click_at(go_rect.center(), |ui| {

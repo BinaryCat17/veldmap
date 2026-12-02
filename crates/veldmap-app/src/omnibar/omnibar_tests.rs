@@ -141,7 +141,7 @@ fn five_tier_local_ranking_covers_coords_sites_bookmarks_parcels_and_gazetteer()
     );
     assert!(
         cyr.iter()
-            .any(|s| s.tier == OmnibarTier::OfflineGazetteer && s.title == "Rostov-on-Don")
+            .any(|s| s.tier == OmnibarTier::OfflineGazetteer && s.title.contains("Rostov"))
     );
 
     // Curated Starter Site match under Tier 2.
@@ -310,10 +310,10 @@ fn omnibar_tier_badges_builtin_gazetteer_count_and_geocoder_attribution_formatti
         OmnibarTier::OfflineGazetteer.badge_label(),
         "Place (offline)"
     );
-    assert_eq!(
-        GazetteerIndex::builtin().len(),
-        42,
-        "built-in offline gazetteer entry count must match UI empty-state disclosure (42)"
+    assert!(
+        GazetteerIndex::builtin().len() >= 7_000,
+        "built-in Natural Earth 1:10m offline gazetteer must contain >= 7,000 entries, got {}",
+        GazetteerIndex::builtin().len()
     );
 
     // Default OpenStreetMap Nominatim emits mandatory ODbL attribution.

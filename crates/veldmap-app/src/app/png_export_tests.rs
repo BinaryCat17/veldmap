@@ -12,7 +12,7 @@ use crate::layers::{
 use crate::storage::settings::BasemapSelection;
 use crate::terrain::{ReliefBlendMode, ReliefMode};
 use crate::vectors::{
-    ParcelTableRow, ParcelTableSnapshot, VectorCategoryRule, VectorFillMode, VectorFormatKind,
+    ParcelTableRow, ParcelTableView, VectorCategoryRule, VectorFillMode, VectorFormatKind,
     VectorLayerId, VectorLayerSummary, VectorStyle,
 };
 
@@ -622,14 +622,12 @@ fn default_export_caption_skips_terrain_drape_gates_winning_date_and_gibs() {
 
 #[test]
 fn pending_png_export_freezes_template_options_kpi_legend_and_crs() {
-    let parcels = ParcelTableSnapshot {
-        layer_id: VectorLayerId::from_raw_for_test(7),
-        layer_name: "Demo Cadastral Parcels".to_owned(),
-        source_crs_label: Some("EPSG:32632".to_owned()),
-        datum_warning: None,
-        is_web_mercator: false,
-        columns: vec!["parcel_id".to_owned()],
-        rows: (0..20)
+    let parcels = ParcelTableView::from_test_rows(
+        VectorLayerId::from_raw_for_test(7),
+        "Demo Cadastral Parcels".to_owned(),
+        Some("EPSG:32632".to_owned()),
+        vec!["parcel_id".to_owned()],
+        (0..20)
             .map(|i| ParcelTableRow {
                 row_index: i,
                 feature_id: format!("P-{:03}", 200 + i),
@@ -642,9 +640,7 @@ fn pending_png_export_freezes_template_options_kpi_legend_and_crs() {
                 bounds: None,
             })
             .collect(),
-        total_feature_count: 20,
-        truncated: false,
-    };
+    );
     let kpi = build_export_kpi_table(ExportKpiInputs {
         domain_pack_id: "cadastral",
         analytics_result: None,

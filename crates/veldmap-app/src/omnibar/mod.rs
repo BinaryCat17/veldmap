@@ -16,6 +16,7 @@ pub(crate) mod types;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 
 use veldmap_core::geo::{LocationKind, parse_location};
 use veldmap_storage::GazetteerIndex;
@@ -43,6 +44,7 @@ const MAX_LOCAL_SUGGESTIONS: usize = 12;
 /// sources change (zero per-frame rescans and zero network traffic).
 pub(crate) struct OmnibarController {
     starter_sites: Vec<SavedSite>,
+    gazetteer_override: Option<GazetteerIndex>,
     cached_query: String,
     cached_fingerprint: u64,
     cached_local: Vec<OmnibarSuggestion>,
@@ -61,10 +63,35 @@ impl OmnibarController {
     pub(crate) fn new() -> Self {
         Self {
             starter_sites: builtin_starter_sites(),
+            gazetteer_override: None,
             cached_query: String::new(),
             cached_fingerprint: 0,
             cached_local: Vec::new(),
         }
+    }
+
+    /// Construct an [`OmnibarController`] loading an optional user-dir
+    /// `gazetteer.bin.zst` override when present on disk.
+    pub(crate) fn with_override_path(override_path: &Path) -> Self {
+        Self {
+            starter_sites: builtin_starter_sites(),
+            gazetteer_override: GazetteerIndex::load_override_if_present(override_path),
+            cached_query: String::new(),
+            cached_fingerprint: 0,
+            cached_local: Vec::new(),
+        }
+    }
+
+    fn active_gazetteer(&self) -> &GazetteerIndex {
+        self.gazetteer_override
+            .as_ref()
+            .unwrap_or_else(|| GazetteerIndex::builtin())
+    }
+
+    /// Entry count of the active offline gazetteer (user override or bundled
+    /// Natural Earth 1:10m asset).
+    pub(crate) fn gazetteer_count(&self) -> usize {
+        self.active_gazetteer().len()
     }
 
     /// Recompute (or serve memoized) local Tiers 1–4 suggestions for `query`
@@ -87,17 +114,19 @@ impl OmnibarController {
             return &self.cached_local;
         }
 
-        self.cached_query.clear();
-        self.cached_query.push_str(trimmed);
-        self.cached_fingerprint = fp;
-        self.cached_local = compute_local_suggestions(
+        let gazetteer = self.active_gazetteer();
+        let local = compute_local_suggestions(
             trimmed,
             &self.starter_sites,
             saved_sites,
             bookmarks,
             vectors,
-            GazetteerIndex::builtin(),
+            gazetteer,
         );
+        self.cached_query.clear();
+        self.cached_query.push_str(trimmed);
+        self.cached_fingerprint = fp;
+        self.cached_local = local;
         &self.cached_local
     }
 

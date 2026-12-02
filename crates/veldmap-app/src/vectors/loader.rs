@@ -16,6 +16,7 @@ use veldmap_storage::{
 };
 
 use super::labels::{FeatureLabelAnchor, compute_table_label_anchors};
+use super::table_view::{FeatureAreaEntry, compute_table_areas};
 
 /// Source format of a loaded vector layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub(super) struct LoadedVectorData {
     pub(super) polygon_count: usize,
     pub(super) table: Arc<FeatureTable>,
     pub(super) label_anchors: Vec<Option<FeatureLabelAnchor>>,
+    pub(super) feature_areas: Arc<[FeatureAreaEntry]>,
     pub(super) mesh: Arc<VectorMesh>,
 }
 
@@ -108,6 +110,7 @@ pub(super) fn finalize_loaded_table(
         ));
     }
     let label_anchors = compute_table_label_anchors(&table);
+    let feature_areas = compute_table_areas(&table);
     Ok(LoadedVectorData {
         path,
         format,
@@ -115,6 +118,7 @@ pub(super) fn finalize_loaded_table(
         polygon_count,
         table: Arc::new(table),
         label_anchors,
+        feature_areas,
         mesh,
     })
 }

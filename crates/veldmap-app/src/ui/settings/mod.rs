@@ -110,6 +110,8 @@ pub(crate) struct SettingsWindowState {
     /// any active workspace basemap override even if the selection matches
     /// persisted `settings.active_basemap`.
     basemap_selected: bool,
+    /// Validation / load error for `fallback_font_path`, populated outside `ui/`.
+    fallback_font_error: Option<String>,
 }
 
 impl SettingsWindowState {
@@ -119,7 +121,14 @@ impl SettingsWindowState {
             active_tab: SettingsTab::Basemap,
             draft: AppSettingsDraft::from_settings(initial),
             basemap_selected: false,
+            fallback_font_error: None,
         }
+    }
+
+    /// Update the user-facing fallback font load/validation error shown in the
+    /// Settings modal (`None` when unloaded or loaded cleanly).
+    pub(crate) fn set_fallback_font_error(&mut self, error: Option<String>) {
+        self.fallback_font_error = error;
     }
 
     /// Whether the Settings modal is currently open.
@@ -258,6 +267,8 @@ pub(crate) fn show_settings_window(
                         disk_status,
                         &mut state.draft.disk_cache_max_mb,
                         &mut state.draft.gpu_tile_cache_max_mb,
+                        &mut state.draft.fallback_font_path,
+                        state.fallback_font_error.as_deref(),
                         &mut actions,
                     );
                     (

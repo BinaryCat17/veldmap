@@ -25,14 +25,18 @@
 //! - `name_len: u16` (`1..=MAX_GAZETTEER_NAME_BYTES`) + UTF-8 `name` bytes
 //! - `alt_len: u16` (`0..=MAX_GAZETTEER_NAME_BYTES`) + UTF-8 `alt_name` bytes
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::OnceLock;
 
 use thiserror::Error;
 
-mod fixture;
+/// Embedded Natural Earth 1:10m Populated Places (`CC0` Public Domain) offline
+/// gazetteer in `VMGZ` v1 `zstd` format (~209 KiB, ~7,342 world places).
+const BUILTIN_GAZETTEER_ZST: &[u8] =
+    include_bytes!("../../../../assets/gazetteer/natural_earth_10m.bin.zst");
 
 /// Magic header identifying an uncompressed VeldMap gazetteer payload.
 pub const GAZETTEER_MAGIC: [u8; 4] = *b"VMGZ";
@@ -180,12 +184,43 @@ static BUILTIN_GAZETTEER: OnceLock<GazetteerIndex> = OnceLock::new();
 
 impl GazetteerIndex {
     /// Return the process-wide `OnceLock`-cached built-in offline gazetteer
-    /// constructed directly from the deterministic 42-entry synthetic fixture.
-    ///
-    /// Full `Natural Earth 1:10m` / `GeoNames cities15000` `.bin.zst` asset
-    /// ingestion and `CC BY 4.0` provenance remain deferred to human review.
+    /// decoded lazily from the embedded Natural Earth 1:10m Populated Places
+    /// (`CC0` Public Domain) `.bin.zst` asset.
     pub fn builtin() -> &'static Self {
-        BUILTIN_GAZETTEER.get_or_init(|| Self::from_entries(fixture::synthetic_fixture_entries()))
+        BUILTIN_GAZETTEER.get_or_init(|| match Self::decode_zst(BUILTIN_GAZETTEER_ZST) {
+            Ok(idx) => idx,
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to decode embedded offline gazetteer asset");
+                Self::from_entries(Vec::new())
+            }
+        })
+    }
+
+    /// Load a user-supplied `gazetteer.bin.zst` override from `path` if it
+    /// exists on disk. Logs a warning and returns `None` on missing or corrupt
+    /// files so callers fall back cleanly to [`Self::builtin`].
+    pub fn load_override_if_present(path: &Path) -> Option<Self> {
+        if !path.is_file() {
+            return None;
+        }
+        match Self::load_zst_file(path) {
+            Ok(idx) => {
+                tracing::info!(
+                    path = %path.display(),
+                    entries = idx.len(),
+                    "Loaded user offline gazetteer override"
+                );
+                Some(idx)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Ignoring invalid user gazetteer override; falling back to bundled gazetteer"
+                );
+                None
+            }
+        }
     }
 
     /// Construct a [`GazetteerIndex`] directly from validated in-memory entries.
@@ -367,7 +402,8 @@ impl GazetteerIndex {
 
     /// Search for up to `limit` places matching `query` (Unicode case- and
     /// diacritic-folded exact > prefix > word-prefix > substring ranking,
-    /// tie-broken by descending population then ascending name).
+    /// tie-broken by descending population then ascending name) using a
+    /// rank-pruned top-K `BinaryHeap`.
     pub fn search(&self, query: &str, limit: usize) -> Vec<GazetteerMatch<'_>> {
         if limit == 0 {
             return Vec::new();
@@ -377,24 +413,72 @@ impl GazetteerIndex {
             return Vec::new();
         }
 
-        let mut matches: Vec<GazetteerMatch<'_>> = Vec::new();
+        let mut heap: BinaryHeap<HeapMatch<'_>> = BinaryHeap::with_capacity(limit.min(64) + 1);
         for item in &self.entries {
-            if let Some(rank) = match_rank(item, &needle) {
-                matches.push(GazetteerMatch {
-                    entry: &item.entry,
-                    rank,
-                });
+            let max_rank = if heap.len() == limit {
+                heap.peek().map_or(u8::MAX, |worst| worst.rank)
+            } else {
+                u8::MAX
+            };
+            let Some(rank) = match_rank_bounded(item, &needle, max_rank) else {
+                continue;
+            };
+            let cand = HeapMatch {
+                entry: &item.entry,
+                rank,
+            };
+            if heap.len() < limit {
+                heap.push(cand);
+            } else if let Some(worst) = heap.peek()
+                && cand < *worst
+            {
+                heap.pop();
+                heap.push(cand);
             }
         }
-        matches.sort_by(|a, b| {
-            (a.rank, Reverse(a.entry.population), a.entry.name.as_str()).cmp(&(
-                b.rank,
-                Reverse(b.entry.population),
-                b.entry.name.as_str(),
-            ))
-        });
-        matches.truncate(limit);
-        matches
+
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|m| GazetteerMatch {
+                entry: m.entry,
+                rank: m.rank,
+            })
+            .collect()
+    }
+}
+
+/// Wrapper implementing exact `(rank, Reverse(population), name)` ordering for
+/// a max-heap where the *worst* kept match sits at `peek()` and
+/// `BinaryHeap::into_sorted_vec()` yields results in final best-to-worst order.
+struct HeapMatch<'a> {
+    entry: &'a GazetteerEntry,
+    rank: u8,
+}
+
+impl HeapMatch<'_> {
+    #[inline]
+    fn key(&self) -> (u8, Reverse<u32>, &str) {
+        (self.rank, Reverse(self.entry.population), &self.entry.name)
+    }
+}
+
+impl PartialEq for HeapMatch<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for HeapMatch<'_> {}
+
+impl PartialOrd for HeapMatch<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapMatch<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
     }
 }
 
@@ -493,23 +577,43 @@ fn is_valid_country_code(code: [u8; 2]) -> bool {
     code == *b"  " || (code[0].is_ascii_uppercase() && code[1].is_ascii_uppercase())
 }
 
-fn match_rank(item: &IndexedEntry, needle: &str) -> Option<u8> {
+fn match_rank_bounded(item: &IndexedEntry, needle: &str, max_rank: u8) -> Option<u8> {
     if item.name_folded == needle {
         return Some(0);
     }
-    if !item.alt_folded.is_empty() && item.alt_folded == needle {
+    if max_rank < 1 {
+        return None;
+    }
+    if !item.alt_folded.is_empty() && item.alt_folded.split(';').any(|a| a.trim() == needle) {
         return Some(1);
+    }
+    if max_rank < 2 {
+        return None;
     }
     if item.name_folded.starts_with(needle) {
         return Some(2);
     }
-    if !item.alt_folded.is_empty() && item.alt_folded.starts_with(needle) {
+    if max_rank < 3 {
+        return None;
+    }
+    if !item.alt_folded.is_empty()
+        && item
+            .alt_folded
+            .split(';')
+            .any(|a| a.trim().starts_with(needle))
+    {
         return Some(3);
+    }
+    if max_rank < 4 {
+        return None;
     }
     if contains_word_prefix(&item.name_folded, needle)
         || (!item.alt_folded.is_empty() && contains_word_prefix(&item.alt_folded, needle))
     {
         return Some(4);
+    }
+    if max_rank < 5 {
+        return None;
     }
     if item.name_folded.contains(needle)
         || (!item.alt_folded.is_empty() && item.alt_folded.contains(needle))

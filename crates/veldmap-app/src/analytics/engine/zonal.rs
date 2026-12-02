@@ -998,13 +998,9 @@ pub(super) fn scan_zonal_catalog_mosaic_diff(
         let ref_w = first_ref_b.width();
         let ref_h = first_ref_b.height();
 
-        let Some(PreparedZonalGrid { projected, plans }) = prepare_projected_zonal_grid(
-            first_ref_b,
-            polygons,
-            &mut pixel_budget,
-            ctx.cancel,
-        )
-        .map_err(EpochScanError::into_string)?
+        let Some(PreparedZonalGrid { projected, plans }) =
+            prepare_projected_zonal_grid(first_ref_b, polygons, &mut pixel_budget, ctx.cancel)
+                .map_err(EpochScanError::into_string)?
         else {
             continue;
         };

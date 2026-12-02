@@ -4,9 +4,10 @@
 //!   banners projected from [`crate::vectors::VectorLayerSummary`]
 //! - Collapsible `▸ Style & Labels` controls reusing
 //!   `ui/layers/vector_card.rs::show_style_and_label_controls`
-//! - Searchable/filterable Parcel Attribute Table fed via plain
-//!   [`crate::vectors::ParcelTableSnapshot`] DTOs with side-by-side **Geodesic Area** and
-//!   **Planar CRS Area**, unified `FeatureRef` highlighting, and Zoom-to-Parcel.
+//! - Searchable/filterable virtual-scrolled Parcel Attribute Table fed via
+//!   opaque [`crate::vectors::ParcelTableView`] handles with side-by-side
+//!   **Geodesic Area** and **Planar CRS Area**, unified `FeatureRef`
+//!   highlighting, and Zoom-to-Parcel.
 
 use eframe::egui;
 use veldmap_core::geo::PlanarAreaWarning;
@@ -256,27 +257,35 @@ pub(super) fn show_cadastral_section(
 
     let needle_lower = state.parcel_search.trim().to_lowercase();
     let col_filter = state.parcel_filter_column.as_deref();
-    let filtered_rows: Vec<_> = table
-        .rows
-        .iter()
-        .filter(|r| r.matches_filter(&needle_lower, col_filter))
-        .collect();
+    let cache = &mut state.parcel_filter_cache;
+    let filter_or_layer_changed = cache.layer_id != Some(table.layer_id)
+        || cache.needle_lower != needle_lower
+        || cache.column_filter.as_deref() != col_filter;
+    let cache_valid = !filter_or_layer_changed && cache.content_rev == table.content_rev;
+    if !cache_valid {
+        cache.layer_id = Some(table.layer_id);
+        cache.content_rev = table.content_rev;
+        cache.needle_lower = needle_lower;
+        cache.column_filter = col_filter.map(str::to_owned);
+        cache.matching_rows = if cache.needle_lower.is_empty() {
+            None
+        } else {
+            Some(table.filter_row_indices(&cache.needle_lower, cache.column_filter.as_deref()))
+        };
+    }
+    let visible_count = cache
+        .matching_rows
+        .as_ref()
+        .map_or(table.total_feature_count, Vec::len);
 
     ui.horizontal(|ui| {
         ui.weak(
             egui::RichText::new(format!(
-                "Showing {} of {} parcels",
-                filtered_rows.len(),
+                "Showing {visible_count} of {} parcels",
                 table.total_feature_count
             ))
             .small(),
         );
-        if table.truncated {
-            ui.colored_label(
-                WARN_TEXT_COLOR,
-                egui::RichText::new("(table capped)").small(),
-            );
-        }
     });
 
     let planar_header = match table.source_crs_label.as_deref() {
@@ -284,94 +293,199 @@ pub(super) fn show_cadastral_section(
         None => "Planar".to_owned(),
     };
 
-    egui::ScrollArea::vertical()
-        .id_salt("cadastral_parcel_table_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new("cadastral_parcel_table_grid")
-                .striped(true)
-                .spacing([6.0, 3.0])
-                .show(ui, |ui| {
-                    ui.strong(egui::RichText::new("Parcel").small());
-                    ui.strong(egui::RichText::new("Geodesic").small());
-                    ui.strong(egui::RichText::new(&planar_header).small());
-                    ui.strong(egui::RichText::new("Attributes").small());
-                    ui.end_row();
+    // Deterministic column widths shared between the sticky header row and each
+    // virtualized row so columns stay aligned while scrolling 100k+ rows.
+    const ROW_HEIGHT: f32 = 22.0;
+    const COL_GAP: f32 = 6.0;
+    let avail_w = (ui.available_width() - 12.0).max(260.0);
+    let col_parcel_w = (avail_w * 0.28).clamp(76.0, 140.0);
+    let col_geo_w = (avail_w * 0.22).clamp(62.0, 96.0);
+    let col_planar_w = (avail_w * 0.22).clamp(62.0, 104.0);
+    let col_attr_w = (avail_w - col_parcel_w - col_geo_w - col_planar_w - COL_GAP * 3.0).max(60.0);
 
-                    for row in &filtered_rows {
-                        let fref = FeatureRef {
-                            layer_id: table.layer_id,
-                            row_index: row.row_index,
-                        };
-                        let is_sel = inputs.selected_feature == Some(fref);
+    // Left-aligned sticky column header outside the virtualized ScrollArea.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = COL_GAP;
+        for (width, label) in [
+            (col_parcel_w, "Parcel"),
+            (col_geo_w, "Geodesic"),
+            (col_planar_w, planar_header.as_str()),
+            (col_attr_w, "Attributes"),
+        ] {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(label).small().strong()).truncate(),
+                    );
+                },
+            );
+        }
+    });
+    ui.separator();
 
-                        ui.horizontal(|ui| {
-                            let resp = ui.selectable_label(
-                                is_sel,
-                                egui::RichText::new(row.display_title()).small(),
-                            );
-                            if resp.clicked() {
-                                let next = if is_sel { None } else { Some(fref) };
-                                actions.push(ContextDrawerAction::SelectFeature(next));
-                            }
-                            if row.bounds.is_some()
-                                && ui
-                                    .small_button("◎")
-                                    .on_hover_text("Select and zoom to parcel")
-                                    .clicked()
-                            {
-                                actions.push(ContextDrawerAction::ZoomToFeature(fref));
-                            }
-                        });
+    let matching_rows = state.parcel_filter_cache.matching_rows.as_deref();
+    let stripe_fill = ui.visuals().faint_bg_color;
+    // Set `item_spacing.y = 0.0` BEFORE `ScrollArea::show_rows` so its internal
+    // `row_height_with_spacing` calculation matches our packed `ROW_HEIGHT` rows
+    // with zero 3 pt popping or bottom gap.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("cadastral_parcel_table_scroll")
+            .auto_shrink([false, false]);
+        if filter_or_layer_changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show_rows(ui, ROW_HEIGHT, visible_count, |ui, row_range| {
+            for display_idx in row_range {
+                let actual_row_idx = matching_rows
+                    .and_then(|indices| indices.get(display_idx).copied())
+                    .unwrap_or(display_idx);
+                let Some(row) = table.row(actual_row_idx) else {
+                    continue;
+                };
+                let fref = FeatureRef {
+                    layer_id: table.layer_id,
+                    row_index: row.row_index,
+                };
+                let is_sel = inputs.selected_feature == Some(fref);
 
-                        if let Some(geo_m2) = row.geodesic_area_m2 {
-                            ui.monospace(
-                                egui::RichText::new(format::format_area_m2(geo_m2)).small(),
-                            );
-                        } else {
-                            ui.weak(egui::RichText::new("—").small());
+                let row_resp = ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), ROW_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if display_idx % 2 == 1 {
+                            ui.painter().rect_filled(ui.max_rect(), 0.0, stripe_fill);
                         }
+                        ui.spacing_mut().item_spacing.x = COL_GAP;
 
-                        if let Some(planar_m2) = row.planar_area_m2 {
-                            let txt = format::format_area_m2(planar_m2);
-                            if row.planar_warning == Some(PlanarAreaWarning::WebMercatorDistortion)
-                            {
-                                ui.colored_label(
-                                    WARN_TEXT_COLOR,
-                                    egui::RichText::new(txt).monospace().small(),
-                                )
-                                .on_hover_text(super::super::widgets::WEB_MERCATOR_AREA_WARNING);
-                            } else {
-                                ui.monospace(egui::RichText::new(txt).small());
-                            }
-                        } else {
-                            ui.weak(egui::RichText::new("—").small());
-                        }
-
-                        let attr_summary = row
-                            .attributes
-                            .iter()
-                            .take(3)
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        if attr_summary.is_empty() {
-                            ui.weak(egui::RichText::new(row.geometry_kind).small());
-                        } else {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&attr_summary).small())
+                        // 1. Parcel title + Zoom button.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_parcel_w, ROW_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let title_w = if row.bounds.is_some() {
+                                    (col_parcel_w - 22.0).max(36.0)
+                                } else {
+                                    col_parcel_w
+                                };
+                                let resp = ui.add_sized(
+                                    [title_w, ROW_HEIGHT - 2.0],
+                                    egui::Button::selectable(
+                                        is_sel,
+                                        egui::RichText::new(row.display_title()).small(),
+                                    )
                                     .truncate(),
-                            )
-                            .on_hover_text(
-                                row.attributes
+                                );
+                                if resp.clicked() {
+                                    let next = if is_sel { None } else { Some(fref) };
+                                    actions.push(ContextDrawerAction::SelectFeature(next));
+                                }
+                                if row.bounds.is_some()
+                                    && ui
+                                        .small_button("◎")
+                                        .on_hover_text("Select and zoom to parcel")
+                                        .clicked()
+                                {
+                                    actions.push(ContextDrawerAction::ZoomToFeature(fref));
+                                }
+                            },
+                        );
+
+                        // 2. Geodesic Area.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_geo_w, ROW_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if let Some(geo_m2) = row.geodesic_area_m2 {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format::format_area_m2(geo_m2))
+                                                .monospace()
+                                                .small(),
+                                        )
+                                        .truncate(),
+                                    );
+                                } else {
+                                    ui.weak(egui::RichText::new("—").small());
+                                }
+                            },
+                        );
+
+                        // 3. Planar CRS Area.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_planar_w, ROW_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if let Some(planar_m2) = row.planar_area_m2 {
+                                    let txt = format::format_area_m2(planar_m2);
+                                    if row.planar_warning
+                                        == Some(PlanarAreaWarning::WebMercatorDistortion)
+                                    {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(txt)
+                                                    .color(WARN_TEXT_COLOR)
+                                                    .monospace()
+                                                    .small(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(
+                                            super::super::widgets::WEB_MERCATOR_AREA_WARNING,
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(txt).monospace().small(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                } else {
+                                    ui.weak(egui::RichText::new("—").small());
+                                }
+                            },
+                        );
+
+                        // 4. Attributes summary with full hover tooltip.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(col_attr_w, ROW_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let attr_summary = row
+                                    .attributes
                                     .iter()
-                                    .map(|(k, v)| format!("{k}: {v}"))
+                                    .take(3)
+                                    .map(|(k, v)| format!("{k}={v}"))
                                     .collect::<Vec<_>>()
-                                    .join("\n"),
-                            );
-                        }
-                        ui.end_row();
-                    }
-                });
+                                    .join(" · ");
+                                if attr_summary.is_empty() {
+                                    ui.weak(egui::RichText::new(row.geometry_kind).small());
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&attr_summary).small(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(
+                                        row.attributes
+                                            .iter()
+                                            .map(|(k, v)| format!("{k}: {v}"))
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    );
+                                }
+                            },
+                        );
+                    },
+                );
+                let _ = row_resp;
+            }
         });
+    });
 }

@@ -35,7 +35,7 @@ use crate::storage::sites::{
     STARTER_SITE_AGRONOMY_ID, STARTER_SITE_CADASTRAL_ID, STARTER_SITE_FORESTRY_ID,
 };
 use crate::vectors::{
-    FeatureRef, ParcelTableSnapshot, PolygonAoiOption, VectorLayerId, VectorLayerSummary,
+    FeatureRef, ParcelTableView, PolygonAoiOption, VectorLayerId, VectorLayerSummary,
 };
 
 use super::analytics::charts::{fmt_opt_4, series_color};
@@ -142,6 +142,19 @@ pub(crate) enum ContextDrawerTab {
     ParcelTable,
 }
 
+/// Memoized row-index filter cache for the virtual-scrolled Cadastral Parcel
+/// Attribute Table, preventing per-frame full-table scans when scrolling or
+/// hovering 100k+ parcel datasets.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ParcelFilterCache {
+    pub(super) layer_id: Option<VectorLayerId>,
+    pub(super) content_rev: u64,
+    pub(super) needle_lower: String,
+    pub(super) column_filter: Option<String>,
+    /// `None` means unfiltered (all `0..total_feature_count` rows, zero alloc).
+    pub(super) matching_rows: Option<Vec<usize>>,
+}
+
 /// Transient presentation chrome state for the collapsible Right Context Drawer.
 #[derive(Clone, Debug)]
 pub(crate) struct ContextDrawerState {
@@ -153,6 +166,7 @@ pub(crate) struct ContextDrawerState {
     pub(crate) parcel_search: String,
     pub(crate) parcel_filter_column: Option<String>,
     pub(crate) cadastral_style_open: bool,
+    pub(super) parcel_filter_cache: ParcelFilterCache,
 }
 
 impl Default for ContextDrawerState {
@@ -169,6 +183,7 @@ impl Default for ContextDrawerState {
             parcel_search: String::new(),
             parcel_filter_column: None,
             cadastral_style_open: false,
+            parcel_filter_cache: ParcelFilterCache::default(),
         }
     }
 }
@@ -231,7 +246,7 @@ pub(crate) struct ContextDrawerInputs<'a> {
     pub(crate) vector_summaries: &'a [VectorLayerSummary],
     pub(crate) xyz_overlays: &'a [XyzOverlaySummary],
     pub(crate) xyz_profile_names: &'a [String],
-    pub(crate) parcel_table: Option<&'a ParcelTableSnapshot>,
+    pub(crate) parcel_table: Option<&'a ParcelTableView>,
     pub(crate) running: bool,
     pub(crate) progress: Option<&'a AnalyticsProgress>,
     pub(crate) result: Option<&'a AnalyticsResult>,

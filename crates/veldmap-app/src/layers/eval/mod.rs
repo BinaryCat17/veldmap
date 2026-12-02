@@ -777,9 +777,7 @@ impl PreparedScalarEvaluator {
             .iter()
             .filter(|s| matches!(s, PreparedBandSlot::Single { band, .. } if !band.is_remote()))
             .count()
-            + usize::from(
-                self.qa_mask.enabled && self.qa.as_ref().is_some_and(|q| !q.is_remote()),
-            );
+            + usize::from(self.qa_mask.enabled && self.qa.as_ref().is_some_and(|q| !q.is_remote()));
         let per_slot_budget = retain_budget_bytes.checked_div(local_slots).unwrap_or(0);
 
         for slot in &mut self.slots {
@@ -868,8 +866,13 @@ impl PreparedScalarEvaluator {
                 }
             } else {
                 let slice_vec: Vec<PixelRect> = mapped.into_iter().collect();
-                self.qa_reader
-                    .update_for_rects(eval_ctx, qa_band, &slice_vec, cache_policy, ctx)?;
+                self.qa_reader.update_for_rects(
+                    eval_ctx,
+                    qa_band,
+                    &slice_vec,
+                    cache_policy,
+                    ctx,
+                )?;
             }
         } else {
             self.qa_reader.clear();

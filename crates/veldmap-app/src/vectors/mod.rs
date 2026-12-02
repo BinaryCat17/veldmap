@@ -41,14 +41,14 @@ pub(crate) use style::{
 };
 #[cfg(test)]
 pub(crate) use table_view::ParcelTableRow;
-pub(crate) use table_view::ParcelTableSnapshot;
+pub(crate) use table_view::ParcelTableView;
 
 use labels::{
     FeatureLabelAnchor, LabelLayerInput, compute_table_label_anchors, project_and_decollide_labels,
 };
 use loader::{LoadedVectorData, load_vector_file};
 use style::evaluate_feature_fill_colors;
-use table_view::build_parcel_table_snapshot;
+use table_view::{FeatureAreaEntry, compute_table_areas};
 
 /// Lightweight presentation-only option for a selectable polygon AOI vector layer
 /// (shared by Analytics zonal statistics and Float32 GeoTIFF export).
@@ -284,6 +284,7 @@ struct VectorLayer {
     dirty: bool,
     table: Arc<FeatureTable>,
     label_anchors: Vec<Option<FeatureLabelAnchor>>,
+    feature_areas: Arc<[FeatureAreaEntry]>,
     mesh: Arc<VectorMesh>,
 }
 
@@ -493,6 +494,7 @@ impl VectorLayerStack {
             dirty: false,
             table: data.table,
             label_anchors: data.label_anchors,
+            feature_areas: data.feature_areas,
             mesh: data.mesh,
         });
         self.content_rev = self.content_rev.wrapping_add(1);
@@ -752,6 +754,7 @@ impl VectorLayerStack {
             DEFAULT_VECTOR_MAX_CHORD_DEG,
         ));
         let label_anchors = compute_table_label_anchors(&table);
+        let feature_areas = compute_table_areas(&table);
         let bounds = mesh.bounds;
         self.layers.push(VectorLayer {
             id,
@@ -776,6 +779,7 @@ impl VectorLayerStack {
             dirty: true,
             table,
             label_anchors,
+            feature_areas,
             mesh,
         });
         self.content_rev = self.content_rev.wrapping_add(1);
@@ -822,6 +826,7 @@ impl VectorLayerStack {
             DEFAULT_VECTOR_MAX_CHORD_DEG,
         ));
         let label_anchors = compute_table_label_anchors(&table);
+        let feature_areas = compute_table_areas(&table);
         let bounds = mesh.bounds;
         self.layers.push(VectorLayer {
             id,
@@ -846,6 +851,7 @@ impl VectorLayerStack {
             dirty: false,
             table,
             label_anchors,
+            feature_areas,
             mesh,
         });
         self.content_rev = self.content_rev.wrapping_add(1);
@@ -1216,14 +1222,16 @@ impl VectorManager {
         table.geometry(feature.row_index)?.bounds()
     }
 
-    /// Project a read-only Cadastral [`ParcelTableSnapshot`] for `id` (keeping
-    /// `VectorManager` and `FeatureTable` outside `crate::ui`).
-    pub(crate) fn parcel_table_snapshot(&self, id: VectorLayerId) -> Option<ParcelTableSnapshot> {
+    /// Build an `O(1)` opaque read-only Cadastral [`ParcelTableView`] for `id`
+    /// (keeping `VectorManager` and `FeatureTable` outside `crate::ui`).
+    pub(crate) fn parcel_table_view(&self, id: VectorLayerId) -> Option<ParcelTableView> {
         let layer = self.stack.layers.iter().find(|l| l.id == id)?;
-        Some(build_parcel_table_snapshot(
+        Some(ParcelTableView::from_live(
             layer.id,
+            self.stack.content_rev,
             &layer.name,
-            &layer.table,
+            Arc::clone(&layer.table),
+            Arc::clone(&layer.feature_areas),
         ))
     }
 
@@ -1364,6 +1372,7 @@ impl VectorManager {
             dirty: false,
             table,
             label_anchors: Vec::new(),
+            feature_areas: Arc::from([]),
             mesh,
         });
         self.stack.content_rev = self.stack.content_rev.wrapping_add(1);
@@ -1401,11 +1410,13 @@ impl VectorManager {
             DEFAULT_VECTOR_MAX_CHORD_DEG,
         ));
         let label_anchors = compute_table_label_anchors(&table_arc);
+        let feature_areas = compute_table_areas(&table_arc);
         layer.feature_count = feature_count;
         layer.polygon_count = polygon_count;
         layer.dirty = dirty;
         layer.table = table_arc;
         layer.label_anchors = label_anchors;
+        layer.feature_areas = feature_areas;
         layer.mesh = mesh;
         layer.analytics_color_override = None;
         layer.geometry_rev = layer.geometry_rev.saturating_add(1);

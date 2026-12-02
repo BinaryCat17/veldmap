@@ -819,17 +819,27 @@ fn vector_layer_summary_projects_datum_warning_web_mercator_and_parcel_table() {
         outline_only: false,
         style: VectorStyle::default(),
     });
-    let snap = mgr
-        .parcel_table_snapshot(cad_id)
-        .expect("parcel table snapshot");
-    assert_eq!(snap.source_crs_label.as_deref(), Some("EPSG:32632"));
-    assert!(!snap.is_web_mercator);
-    assert!(snap.datum_warning.is_none());
-    assert_eq!(snap.rows.len(), 5);
-    assert!(snap.rows.iter().all(|r| r.geodesic_area_m2.is_some()));
-    assert!(snap.rows.iter().all(|r| r.planar_area_m2.is_some()));
-    assert!(snap.rows[0].matches_filter("residential", Some("zoning")));
-    assert!(!snap.rows[0].matches_filter("alpine", Some("zoning")));
+    let view = mgr.parcel_table_view(cad_id).expect("parcel table view");
+    assert_eq!(view.source_crs_label.as_deref(), Some("EPSG:32632"));
+    assert_eq!(view.total_feature_count, 5);
+    assert!(view.has_any_planar_area());
+    let rows = view.take_rows(10);
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|r| r.geodesic_area_m2.is_some()));
+    assert!(rows.iter().all(|r| r.planar_area_m2.is_some()));
+    assert!(
+        view.filter_row_indices("residential", Some("zoning"))
+            .contains(&0)
+    );
+    assert!(
+        !view
+            .filter_row_indices("alpine", Some("zoning"))
+            .contains(&0)
+    );
+    assert!(
+        view.filter_row_indices("no_such_zoning", Some("zoning"))
+            .is_empty()
+    );
 
     // 2. EPSG:3857 Web Mercator & NAD83 EPSG:4269 datum warning summaries.
     let mut merc_b =
@@ -893,6 +903,59 @@ fn vector_layer_summary_projects_datum_warning_web_mercator_and_parcel_table() {
         "expected NAD83 datum warning, got {:?}",
         nad_sum.datum_warning
     );
+
+    shutdown.cancel();
+    mgr.begin_shutdown();
+    mgr.finish_shutdown();
+}
+
+#[test]
+fn parcel_table_view_supports_over_5000_rows_lazily_without_truncation() {
+    use veldmap_core::geo::{AttributeType, AttributeValue, ColumnSchema};
+
+    let shutdown = CancelToken::new();
+    let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
+    let mut builder = FeatureTableBuilder::new(
+        CrsSpec::from_epsg(4326).expect("4326"),
+        vec![ColumnSchema::new("code", AttributeType::Text)],
+    )
+    .expect("builder");
+    for i in 0..5_500usize {
+        builder
+            .push_row(
+                Some(format!("P-{i:05}")),
+                Some(format!("Parcel {i}")),
+                Some(GeoJsonGeometry::Point(GeoPoint::new(
+                    45.0 + (i as f64) * 1e-4,
+                    10.0,
+                ))),
+                vec![AttributeValue::Text(if i == 5_432 {
+                    "TARGET_PARCEL".to_owned()
+                } else {
+                    "STD".to_owned()
+                })],
+            )
+            .expect("push row");
+    }
+    let (id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
+        builtin_aoi_id: "large_parcel_test".to_owned(),
+        name: "Large Parcels".to_owned(),
+        table: builder.finish(),
+        visible: true,
+        opacity: 1.0,
+        outline_only: false,
+        style: VectorStyle::default(),
+    });
+
+    let view = mgr.parcel_table_view(id).expect("parcel table view");
+    assert_eq!(view.total_feature_count, 5_500);
+    let last = view.row(5_499).expect("row past former 5,000 cap");
+    assert_eq!(last.feature_id, "P-05499");
+    assert_eq!(
+        view.filter_row_indices("target_parcel", Some("code")),
+        vec![5_432]
+    );
+    assert_eq!(view.take_rows(16).len(), 16);
 
     shutdown.cancel();
     mgr.begin_shutdown();

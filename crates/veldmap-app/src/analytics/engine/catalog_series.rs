@@ -393,8 +393,7 @@ fn discover_and_hydrate_series(
         return Ok(None);
     }
 
-    let hydrated =
-        hydrate_items_for_epochs(&*provider, &net, eval, &epochs, cancel, on_progress)?;
+    let hydrated = hydrate_items_for_epochs(&*provider, &net, eval, &epochs, cancel, on_progress)?;
     Ok(Some((epochs, hydrated)))
 }
 
@@ -428,10 +427,8 @@ fn discover_ticks_cached_for_months(
             fetched_months.insert(m, month_ticks);
         }
     }
-    let mut by_tile: Vec<(String, Vec<CatalogTickItem>)> = mgrs_tiles
-        .iter()
-        .map(|t| (t.clone(), Vec::new()))
-        .collect();
+    let mut by_tile: Vec<(String, Vec<CatalogTickItem>)> =
+        mgrs_tiles.iter().map(|t| (t.clone(), Vec::new())).collect();
     for &m in months {
         if let Some(m_tiles) = fetched_months.get(&m) {
             for (tile, ticks) in m_tiles {
@@ -580,10 +577,12 @@ fn discover_and_hydrate_diff_endpoints(
         && let (Some(a), Some(b)) = (&ep_a, &ep_b)
         && a.date_label == b.date_label
     {
-        let dist_a = UtcDate::parse_iso(&a.date_label)
-            .map_or(i64::MAX, |d| (d.days_since_epoch() - ref_date.days_since_epoch()).abs());
-        let dist_b = UtcDate::parse_iso(&b.date_label)
-            .map_or(i64::MAX, |d| (d.days_since_epoch() - anchor_date.days_since_epoch()).abs());
+        let dist_a = UtcDate::parse_iso(&a.date_label).map_or(i64::MAX, |d| {
+            (d.days_since_epoch() - ref_date.days_since_epoch()).abs()
+        });
+        let dist_b = UtcDate::parse_iso(&b.date_label).map_or(i64::MAX, |d| {
+            (d.days_since_epoch() - anchor_date.days_since_epoch()).abs()
+        });
         if dist_a > dist_b {
             ep_a = None;
         } else {
@@ -602,8 +601,7 @@ fn discover_and_hydrate_diff_endpoints(
         return Ok(None);
     }
 
-    let hydrated =
-        hydrate_items_for_epochs(&*provider, &net, eval, &chosen, cancel, on_progress)?;
+    let hydrated = hydrate_items_for_epochs(&*provider, &net, eval, &chosen, cancel, on_progress)?;
     Ok(Some(HydratedDiffEndpoints {
         epoch_a: ep_a,
         epoch_b: ep_b,

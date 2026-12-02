@@ -8,7 +8,7 @@ use crate::storage::settings::{
 };
 use crate::storage::{DiskCacheNotice, DiskCacheStatus};
 
-use super::SettingsAction;
+use super::{ERROR_TEXT_COLOR, SettingsAction};
 
 fn format_disk_cache_notice(notice: &DiskCacheNotice) -> String {
     match notice {
@@ -26,6 +26,8 @@ pub(super) fn show_cache_tab(
     disk_status: &DiskCacheStatus,
     disk_cache_max_mb: &mut u64,
     gpu_tile_cache_max_mb: &mut Option<u64>,
+    fallback_font_path: &mut String,
+    fallback_font_error: Option<&str>,
     actions: &mut Vec<SettingsAction>,
 ) {
     ui.heading("Tile Disk & GPU Cache");
@@ -99,4 +101,33 @@ pub(super) fn show_cache_tab(
             );
         }
     });
+
+    ui.separator();
+    ui.heading("Typography / Fallback Font");
+    ui.label(
+        egui::RichText::new(
+            "Optional local .ttf / .otf / .ttc font for CJK or Indic scripts (applied live to UI and PNG map exports; max 64 MiB).",
+        )
+        .small()
+        .weak(),
+    );
+    ui.horizontal(|ui| {
+        ui.label("Fallback font:");
+        ui.add(
+            egui::TextEdit::singleline(fallback_font_path)
+                .desired_width(250.0)
+                .hint_text("e.g. /usr/share/fonts/NotoSansCJK-Regular.ttc"),
+        );
+        if !fallback_font_path.trim().is_empty()
+            && ui
+                .small_button("Clear")
+                .on_hover_text("Revert to bundled DejaVu Sans / Mono only")
+                .clicked()
+        {
+            fallback_font_path.clear();
+        }
+    });
+    if let Some(err) = fallback_font_error {
+        ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
+    }
 }

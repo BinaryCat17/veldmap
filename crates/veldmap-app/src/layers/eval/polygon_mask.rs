@@ -442,7 +442,14 @@ impl ProjectedPolygonMask {
                     row_x0 = row_x0.min(r.x0);
                     row_x1 = row_x1.max(r.x1());
                 }
-                self.row_covered_spans(cur_y, row_x0, row_x1, &mut ext_xs, &mut hole_xs, &mut spans);
+                self.row_covered_spans(
+                    cur_y,
+                    row_x0,
+                    row_x1,
+                    &mut ext_xs,
+                    &mut hole_xs,
+                    &mut spans,
+                );
                 if !spans.is_empty() {
                     for &(idx, r) in &active {
                         let rx0 = r.x0;
@@ -662,12 +669,7 @@ mod tests {
         };
         let geom = GeoJsonGeometry::Polygon(Polygon {
             exterior: Ring {
-                points: vec![
-                    pt(0.0, 2.0),
-                    pt(2.0, 0.0),
-                    pt(100.0, 98.0),
-                    pt(98.0, 100.0),
-                ],
+                points: vec![pt(0.0, 2.0), pt(2.0, 0.0), pt(100.0, 98.0), pt(98.0, 100.0)],
             },
             holes: Vec::new(),
         });
@@ -685,7 +687,10 @@ mod tests {
         else {
             panic!("diagonal corridor must be well under 1,000 covered pixels");
         };
-        assert!(exact > 200 && exact < 600, "unexpected diagonal pixel count {exact}");
+        assert!(
+            exact > 200 && exact < 600,
+            "unexpected diagonal pixel count {exact}"
+        );
 
         // Off-diagonal corner chunks inside mask.bounds must NOT intersect.
         assert!(!mask.intersects_rect(PixelRect::new(0, 75, 25, 25)));

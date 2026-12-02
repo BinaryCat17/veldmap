@@ -3,6 +3,8 @@
 //! present in `Cargo.lock` via `epaint`) with exact analytic anti-aliased
 //! non-zero winding scanline coverage.
 
+use std::sync::Arc;
+
 use skrifa::charmap::Charmap;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -17,31 +19,65 @@ pub(super) struct TextMetrics {
 }
 
 /// CPU TrueType text rasterizer backed by bundled `dejavu::sans::regular()` or
-/// `dejavu::sans_mono::regular()` (both already embedded in `veldmap-app` with
-/// zero additional binary footprint).
+/// `dejavu::sans_mono::regular()`, with optional user-supplied `.ttf`/`.otf`/
+/// `.ttc` fallback bytes for CJK / Indic glyphs missing from DejaVu.
 pub(super) struct DejaVuRasterizer {
     font: FontRef<'static>,
+    fallback: Option<Arc<[u8]>>,
 }
 
 impl DejaVuRasterizer {
-    /// Load bundled `dejavu::sans::regular()`.
+    /// Load bundled `dejavu::sans::regular()` with no user fallback font.
+    #[cfg(test)]
     pub(super) fn new() -> Option<Self> {
+        Self::with_fallback(None)
+    }
+
+    /// Load bundled `dejavu::sans::regular()` with an optional user fallback font.
+    pub(super) fn with_fallback(fallback: Option<Arc<[u8]>>) -> Option<Self> {
         let font = FontRef::new(dejavu::sans::regular()).ok()?;
-        Some(Self { font })
+        Some(Self { font, fallback })
     }
 
     /// Load bundled `dejavu::sans_mono::regular()` for aligned KPI numerals.
+    #[cfg(test)]
     pub(super) fn mono() -> Option<Self> {
+        Self::mono_with_fallback(None)
+    }
+
+    /// Load bundled `dejavu::sans_mono::regular()` with an optional user fallback font.
+    pub(super) fn mono_with_fallback(fallback: Option<Arc<[u8]>>) -> Option<Self> {
         let font = FontRef::new(dejavu::sans_mono::regular()).ok()?;
-        Some(Self { font })
+        Some(Self { font, fallback })
+    }
+
+    fn fallback_font(&self) -> Option<FontRef<'_>> {
+        self.fallback
+            .as_deref()
+            .and_then(|bytes| FontRef::from_index(bytes, 0).ok())
     }
 
     #[inline]
-    fn resolve_glyph(charmap: &Charmap<'_>, ch: char) -> Option<GlyphId> {
+    fn resolve_glyph_for_char(
+        primary_charmap: &Charmap<'_>,
+        fallback_charmap: Option<&Charmap<'_>>,
+        ch: char,
+    ) -> Option<(bool, GlyphId)> {
         if ch.is_control() {
             return None;
         }
-        Some(charmap.map(ch).unwrap_or(GlyphId::NOTDEF))
+        if let Some(gid) = primary_charmap.map(ch)
+            && gid != GlyphId::NOTDEF
+        {
+            return Some((false, gid));
+        }
+        if let Some(fb_map) = fallback_charmap
+            && let Some(gid) = fb_map.map(ch)
+            && gid != GlyphId::NOTDEF
+        {
+            return Some((true, gid));
+        }
+        Some((false, GlyphId::NOTDEF))
     }
 
     /// Measure pixel width and vertical line metrics for `text` at `font_px`.
@@ -51,13 +87,25 @@ impl DejaVuRasterizer {
         let metrics = self.font.metrics(size, loc);
         let charmap = self.font.charmap();
         let glyph_metrics = self.font.glyph_metrics(size, loc);
+        let fb_font = self.fallback_font();
+        let fb_charmap = fb_font.as_ref().map(MetadataProvider::charmap);
+        let fb_glyph_metrics = fb_font.as_ref().map(|f| f.glyph_metrics(size, loc));
 
         let mut width = 0.0_f32;
         for ch in text.chars() {
-            if let Some(gid) = Self::resolve_glyph(&charmap, ch)
-                && let Some(adv) = glyph_metrics.advance_width(gid)
+            if let Some((use_fb, gid)) =
+                Self::resolve_glyph_for_char(&charmap, fb_charmap.as_ref(), ch)
             {
-                width += adv;
+                let adv = if use_fb {
+                    fb_glyph_metrics
+                        .as_ref()
+                        .and_then(|gm| gm.advance_width(gid))
+                } else {
+                    glyph_metrics.advance_width(gid)
+                };
+                if let Some(adv) = adv {
+                    width += adv;
+                }
             }
         }
         let ascent_px = metrics.ascent.max(font_px * 0.75);
@@ -82,8 +130,20 @@ impl DejaVuRasterizer {
         let loc = LocationRef::default();
         let charmap = self.font.charmap();
         let glyph_metrics = self.font.glyph_metrics(size, loc);
-        let ellipsis_w = Self::resolve_glyph(&charmap, '…')
-            .and_then(|gid| glyph_metrics.advance_width(gid))
+        let fb_font = self.fallback_font();
+        let fb_charmap = fb_font.as_ref().map(MetadataProvider::charmap);
+        let fb_glyph_metrics = fb_font.as_ref().map(|f| f.glyph_metrics(size, loc));
+
+        let ellipsis_w = Self::resolve_glyph_for_char(&charmap, fb_charmap.as_ref(), '…')
+            .and_then(|(use_fb, gid)| {
+                if use_fb {
+                    fb_glyph_metrics
+                        .as_ref()
+                        .and_then(|gm| gm.advance_width(gid))
+                } else {
+                    glyph_metrics.advance_width(gid)
+                }
+            })
             .unwrap_or(font_px * 0.6);
         if ellipsis_w.ceil() as i32 > max_width_px {
             return String::new();
@@ -92,8 +152,16 @@ impl DejaVuRasterizer {
         let mut out = String::new();
         let mut acc = 0.0_f32;
         for ch in text.chars() {
-            let adv = Self::resolve_glyph(&charmap, ch)
-                .and_then(|gid| glyph_metrics.advance_width(gid))
+            let adv = Self::resolve_glyph_for_char(&charmap, fb_charmap.as_ref(), ch)
+                .and_then(|(use_fb, gid)| {
+                    if use_fb {
+                        fb_glyph_metrics
+                            .as_ref()
+                            .and_then(|gm| gm.advance_width(gid))
+                    } else {
+                        glyph_metrics.advance_width(gid)
+                    }
+                })
                 .unwrap_or(0.0);
             if (acc + adv + ellipsis_w).ceil() as i32 > max_width_px {
                 break;
@@ -106,22 +174,39 @@ impl DejaVuRasterizer {
     }
 
     /// Return `true` when at least one character in `text` maps to a non-empty
-    /// outline glyph in `dejavu::sans::regular()`.
+    /// outline glyph in DejaVu or the optional user fallback font.
     pub(super) fn has_renderable_glyph(&self, text: &str, font_px: f32) -> bool {
         let size = Size::new(font_px.max(4.0));
         let loc = LocationRef::default();
         let charmap = self.font.charmap();
         let outlines = self.font.outline_glyphs();
+        let fb_font = self.fallback_font();
+        let fb_charmap = fb_font.as_ref().map(MetadataProvider::charmap);
+        let fb_outlines = fb_font.as_ref().map(MetadataProvider::outline_glyphs);
+
         text.chars().any(|ch| {
-            !ch.is_whitespace()
-                && charmap
-                    .map(ch)
-                    .and_then(|gid| outlines.get(gid))
-                    .is_some_and(|og| {
-                        let mut probe = NonEmptyPen::default();
-                        let _ = og.draw(DrawSettings::unhinted(size, loc), &mut probe);
-                        probe.has_segments
-                    })
+            if ch.is_whitespace() {
+                return false;
+            }
+            let check = |og: skrifa::OutlineGlyph<'_>| {
+                let mut probe = NonEmptyPen::default();
+                let _ = og.draw(DrawSettings::unhinted(size, loc), &mut probe);
+                probe.has_segments
+            };
+            if charmap
+                .map(ch)
+                .filter(|&gid| gid != GlyphId::NOTDEF)
+                .and_then(|gid| outlines.get(gid))
+                .is_some_and(check)
+            {
+                return true;
+            }
+            fb_charmap
+                .as_ref()
+                .and_then(|cm| cm.map(ch))
+                .filter(|&gid| gid != GlyphId::NOTDEF)
+                .and_then(|gid| fb_outlines.as_ref().and_then(|ol| ol.get(gid)))
+                .is_some_and(check)
         })
     }
 
@@ -144,16 +229,35 @@ impl DejaVuRasterizer {
         let charmap = self.font.charmap();
         let glyph_metrics = self.font.glyph_metrics(size, loc);
         let outlines = self.font.outline_glyphs();
+        let fb_font = self.fallback_font();
+        let fb_charmap = fb_font.as_ref().map(MetadataProvider::charmap);
+        let fb_glyph_metrics = fb_font.as_ref().map(|f| f.glyph_metrics(size, loc));
+        let fb_outlines = fb_font.as_ref().map(MetadataProvider::outline_glyphs);
 
         let mut cursor_x = x0 as f32;
         let mut pen = FlattenPen::new();
 
         for ch in text.chars() {
-            let Some(gid) = Self::resolve_glyph(&charmap, ch) else {
+            let Some((use_fb, gid)) =
+                Self::resolve_glyph_for_char(&charmap, fb_charmap.as_ref(), ch)
+            else {
                 continue;
             };
-            let adv = glyph_metrics.advance_width(gid).unwrap_or(0.0);
-            if let Some(outline) = outlines.get(gid) {
+            let (adv, outline) = if use_fb {
+                (
+                    fb_glyph_metrics
+                        .as_ref()
+                        .and_then(|gm| gm.advance_width(gid))
+                        .unwrap_or(0.0),
+                    fb_outlines.as_ref().and_then(|ol| ol.get(gid)),
+                )
+            } else {
+                (
+                    glyph_metrics.advance_width(gid).unwrap_or(0.0),
+                    outlines.get(gid),
+                )
+            };
+            if let Some(outline) = outline {
                 pen.reset(cursor_x, baseline_y);
                 if outline
                     .draw(DrawSettings::unhinted(size, loc), &mut pen)

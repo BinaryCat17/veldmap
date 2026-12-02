@@ -72,10 +72,14 @@ fn zst_round_trip_and_file_load_preserve_entries() {
 }
 
 #[test]
-fn builtin_oncelock_fixture_searches_unicode_and_ranks_exact_prefix_population() {
+fn builtin_oncelock_natural_earth_searches_unicode_and_ranks_exact_prefix_population() {
     let idx = GazetteerIndex::builtin();
     assert!(!idx.is_empty());
-    assert!(idx.len() >= 30);
+    assert!(
+        idx.len() >= 7_000,
+        "bundled Natural Earth 1:10m gazetteer must contain >= 7,000 places, got {}",
+        idx.len()
+    );
 
     // Diacritic folding: ASCII "sao paulo" and "montreal" match accented entries.
     let sp = idx.search("sao paulo", 5);
@@ -86,20 +90,58 @@ fn builtin_oncelock_fixture_searches_unicode_and_ranks_exact_prefix_population()
     assert!(!mtl.is_empty());
     assert_eq!(mtl[0].entry.name, "Montr\u{00e9}al");
 
-    // Cyrillic `io` folding and case-insensitive match.
+    // Cyrillic `io` folding and exact semicolon-delimited alt_name match.
     let msk = idx.search("\u{043c}\u{043e}\u{0441}\u{043a}\u{0432}\u{0430}", 5);
-    assert_eq!(msk.len(), 1);
+    assert!(!msk.is_empty());
     assert_eq!(msk[0].entry.name, "Moscow");
+    assert_eq!(msk[0].rank, 1);
 
-    // Prefix ranking tie-breaks by descending population (`New Delhi` > `New York`).
-    let new_hits = idx.search("New ", 5);
-    assert!(new_hits.len() >= 2);
-    assert_eq!(new_hits[0].entry.name, "New Delhi");
-    assert_eq!(new_hits[1].entry.name, "New York");
+    // Prefix ranking tie-breaks strictly by (rank, descending population, ascending name).
+    let new_hits = idx.search("New ", 6);
+    assert_eq!(new_hits.len(), 6);
+    for pair in new_hits.windows(2) {
+        let a = (
+            pair[0].rank,
+            std::cmp::Reverse(pair[0].entry.population),
+            pair[0].entry.name.as_str(),
+        );
+        let b = (
+            pair[1].rank,
+            std::cmp::Reverse(pair[1].entry.population),
+            pair[1].entry.name.as_str(),
+        );
+        assert!(a <= b, "expected sorted top-K order: {a:?} <= {b:?}");
+    }
+    assert_eq!(new_hits[0].entry.name, "New York");
 
     // Empty / whitespace queries return empty without error.
     assert!(idx.search("   ", 5).is_empty());
     assert!(idx.search("London", 0).is_empty());
+
+    // User-dir override loads valid `.bin.zst` and ignores corrupt files cleanly.
+    let dir = TestTempDir::new("gazetteer-override");
+    let override_path = dir.path().join("gazetteer.bin.zst");
+    assert!(GazetteerIndex::load_override_if_present(&override_path).is_none());
+    std::fs::write(&override_path, b"corrupt").expect("write corrupt");
+    assert!(GazetteerIndex::load_override_if_present(&override_path).is_none());
+    let custom = encode_zst(&[GazetteerEntry {
+        name: "Custom Field Site".to_owned(),
+        alt_name: String::new(),
+        country_code: *b"US",
+        kind: GazetteerKind::Landmark,
+        lat_deg: 40.0,
+        lon_deg: -105.0,
+        radius_deg: 0.05,
+        population: 1,
+    }])
+    .expect("encode custom");
+    std::fs::write(&override_path, &custom).expect("write valid override");
+    let loaded = GazetteerIndex::load_override_if_present(&override_path).expect("valid override");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(
+        loaded.search("Custom Field", 5)[0].entry.name,
+        "Custom Field Site"
+    );
 }
 
 #[test]

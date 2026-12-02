@@ -32,9 +32,7 @@ use crate::layers::{
     CatalogMosaicCompareMode, LayerId, LayerSummary, LayerSummaryKind, TimelineCompareMode,
 };
 use crate::storage::settings::BasemapSelection;
-use crate::vectors::{
-    ParcelTableSnapshot, ProjectedVectorLabel, VectorFillMode, VectorLayerSummary,
-};
+use crate::vectors::{ParcelTableView, ProjectedVectorLabel, VectorFillMode, VectorLayerSummary};
 
 use super::swipe::AppSwipeTarget;
 use super::viewport_bridge::PngReadbackBridge;
@@ -676,7 +674,7 @@ pub(super) struct ExportKpiInputs<'a> {
     pub(super) ref_epoch_pos: Option<usize>,
     pub(super) alert_config: AgronomyAlertConfig,
     pub(super) zonal_sort: (ZonalSortColumn, bool),
-    pub(super) parcel_table: Option<&'a ParcelTableSnapshot>,
+    pub(super) parcel_table: Option<&'a ParcelTableView>,
 }
 
 fn kpi_col(label: impl Into<String>, align_right: bool, monospace: bool) -> ExportKpiColumn {
@@ -772,9 +770,9 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
     }
 
     if let Some(parcels) = inputs.parcel_table
-        && !parcels.rows.is_empty()
+        && parcels.total_feature_count > 0
     {
-        let has_planar = parcels.rows.iter().any(|r| r.planar_area_m2.is_some());
+        let has_planar = parcels.has_any_planar_area();
         let mut columns = vec![
             kpi_col("Parcel", false, false),
             kpi_col("Geod. Area", true, true),
@@ -783,9 +781,8 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
             columns.push(kpi_col("Planar", true, true));
         }
         let rows = parcels
-            .rows
+            .take_rows(MAX_EXPORT_KPI_ROWS)
             .iter()
-            .take(MAX_EXPORT_KPI_ROWS)
             .map(|r| {
                 let mut cells = vec![
                     r.display_title().to_owned(),

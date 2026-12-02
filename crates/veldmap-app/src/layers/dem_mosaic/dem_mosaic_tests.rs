@@ -219,7 +219,10 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
                 dm.complete_geocell_open(coord, load.open_seq, DemMosaicGeocellComplete::NotFound);
         }
     }
-    assert!(dm.is_negative_ocean(c0), "initial ocean geocell must not be evicted");
+    assert!(
+        dm.is_negative_ocean(c0),
+        "initial ocean geocell must not be evicted"
+    );
     for coord in &recorded {
         assert!(
             dm.is_negative_ocean(*coord),
@@ -234,11 +237,26 @@ fn dem_mosaic_404_negative_cache_and_pan_cancellation_work() {
 fn geocell_bitset_covers_full_planet_boundaries_without_duplicates() {
     let mut bs = GeocellBitset::new();
     let corners = [
-        GeocellCoord { lat_deg: -90, lon_deg: -180 },
-        GeocellCoord { lat_deg: -90, lon_deg: 179 },
-        GeocellCoord { lat_deg: 89, lon_deg: -180 },
-        GeocellCoord { lat_deg: 89, lon_deg: 179 },
-        GeocellCoord { lat_deg: 0, lon_deg: 0 },
+        GeocellCoord {
+            lat_deg: -90,
+            lon_deg: -180,
+        },
+        GeocellCoord {
+            lat_deg: -90,
+            lon_deg: 179,
+        },
+        GeocellCoord {
+            lat_deg: 89,
+            lon_deg: -180,
+        },
+        GeocellCoord {
+            lat_deg: 89,
+            lon_deg: 179,
+        },
+        GeocellCoord {
+            lat_deg: 0,
+            lon_deg: 0,
+        },
     ];
     for c in corners {
         assert!(!bs.contains(&c));
@@ -248,7 +266,10 @@ fn geocell_bitset_covers_full_planet_boundaries_without_duplicates() {
     }
     assert_eq!(bs.len(), corners.len());
     // Out-of-range coordinates are ignored safely.
-    let oob = GeocellCoord { lat_deg: 90, lon_deg: 180 };
+    let oob = GeocellCoord {
+        lat_deg: 90,
+        lon_deg: 180,
+    };
     assert!(!bs.insert(oob));
     assert!(!bs.contains(&oob));
     assert_eq!(bs.len(), corners.len());

@@ -37,10 +37,23 @@ pub(crate) enum OmnibarAction {
 #[derive(Clone, Copy)]
 pub(crate) struct OmnibarInputs<'a> {
     pub(crate) suggestions: &'a [OmnibarSuggestion],
+    pub(crate) gazetteer_count: usize,
     pub(crate) online_enabled: bool,
     pub(crate) offline_mode: bool,
     pub(crate) online_status: &'a OnlineGeocodeStatus,
     pub(crate) geocoder_attribution: Option<&'a str>,
+}
+
+fn format_place_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Transient UI state for the toolbar Omnibar input and dropdown popup.
@@ -186,19 +199,18 @@ pub(crate) fn show_omnibar(
                     state.local_notice = None;
                     actions.push(OmnibarAction::SubmitOnlineSearch(trimmed));
                 } else if inputs.offline_mode {
-                    state.local_notice = Some(
-                        "No local match · Built-in offline list covers 42 major world \
-                         cities/landmarks (try coordinates/MGRS or loaded parcels; Online \
-                         Geocoder blocked in Offline Mode)."
-                            .to_owned(),
-                    );
+                    state.local_notice = Some(format!(
+                        "No local match · Offline gazetteer covers {} world places \
+                         (try coordinates/MGRS or loaded parcels; Online Geocoder blocked in \
+                         Offline Mode).",
+                        format_place_count(inputs.gazetteer_count),
+                    ));
                 } else {
-                    state.local_notice = Some(
-                        "No local match · Built-in offline list covers 42 major world \
-                         cities/landmarks. Try coordinates/MGRS or enable Online Geocoder in \
-                         Settings."
-                            .to_owned(),
-                    );
+                    state.local_notice = Some(format!(
+                        "No local match · Offline gazetteer covers {} world places. \
+                         Try coordinates/MGRS or enable Online Geocoder in Settings.",
+                        format_place_count(inputs.gazetteer_count),
+                    ));
                 }
             }
         }
@@ -311,10 +323,11 @@ pub(crate) fn show_omnibar(
                             && state.local_notice.is_none()
                         {
                             ui.label(
-                                egui::RichText::new(
-                                    "No local match · Built-in offline list covers 42 major world \
-                                     cities/landmarks. Try coordinates/MGRS or search online:",
-                                )
+                                egui::RichText::new(format!(
+                                    "No local match · Offline gazetteer covers {} world \
+                                     places. Try coordinates/MGRS or search online:",
+                                    format_place_count(inputs.gazetteer_count),
+                                ))
                                 .small()
                                 .weak(),
                             );
@@ -335,11 +348,12 @@ pub(crate) fn show_omnibar(
                         if inputs.offline_mode {
                             if state.local_notice.is_none() {
                                 ui.label(
-                                    egui::RichText::new(
-                                        "No local match · Built-in offline list covers 42 major \
-                                         world cities/landmarks (try coordinates/MGRS or loaded \
-                                         parcels; Online Geocoder blocked in Offline Mode).",
-                                    )
+                                    egui::RichText::new(format!(
+                                        "No local match · Offline gazetteer covers {} \
+                                         world places (try coordinates/MGRS or loaded parcels; \
+                                         Online Geocoder blocked in Offline Mode).",
+                                        format_place_count(inputs.gazetteer_count),
+                                    ))
                                     .small()
                                     .weak(),
                                 );
@@ -347,11 +361,12 @@ pub(crate) fn show_omnibar(
                         } else if !inputs.online_enabled {
                             if state.local_notice.is_none() {
                                 ui.label(
-                                    egui::RichText::new(
-                                        "No local match · Built-in offline list covers 42 major \
-                                         world cities/landmarks. Try coordinates/MGRS, loaded \
-                                         parcels, or opt-in Online Geocoder:",
-                                    )
+                                    egui::RichText::new(format!(
+                                        "No local match · Offline gazetteer covers {} \
+                                         world places. Try coordinates/MGRS, loaded parcels, or \
+                                         opt-in Online Geocoder:",
+                                        format_place_count(inputs.gazetteer_count),
+                                    ))
                                     .small()
                                     .weak(),
                                 );

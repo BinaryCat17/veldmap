@@ -13,8 +13,8 @@ use crate::ui::test_harness::{
     base_vector_summary, output_contains_text, sample_cop_dem_layer,
 };
 use crate::vectors::{
-    FeatureRef, ParcelTableRow, ParcelTableSnapshot, PolygonAoiOption, VectorColumnInfo,
-    VectorLayerId, VectorLayerSummary,
+    FeatureRef, ParcelTableRow, ParcelTableView, PolygonAoiOption, VectorColumnInfo, VectorLayerId,
+    VectorLayerSummary,
 };
 
 fn sample_poly() -> GeoJsonGeometry {
@@ -163,19 +163,17 @@ fn sample_cadastral_summary(vec_id: VectorLayerId, is_merc: bool) -> VectorLayer
     }
 }
 
-fn sample_parcel_table(vec_id: VectorLayerId, is_merc: bool) -> ParcelTableSnapshot {
-    ParcelTableSnapshot {
-        layer_id: vec_id,
-        layer_name: "Demo Cadastral Parcels".to_owned(),
-        source_crs_label: Some(if is_merc {
+fn sample_parcel_table(vec_id: VectorLayerId, is_merc: bool) -> ParcelTableView {
+    ParcelTableView::from_test_rows(
+        vec_id,
+        "Demo Cadastral Parcels".to_owned(),
+        Some(if is_merc {
             "EPSG:3857".to_owned()
         } else {
             "EPSG:32632".to_owned()
         }),
-        datum_warning: Some("Datum (NAD83) uses a grid shift that is not bundled.".to_owned()),
-        is_web_mercator: is_merc,
-        columns: vec!["parcel_id".to_owned(), "zoning".to_owned()],
-        rows: vec![
+        vec!["parcel_id".to_owned(), "zoning".to_owned()],
+        vec![
             ParcelTableRow {
                 row_index: 0,
                 feature_id: "P-201".to_owned(),
@@ -205,9 +203,7 @@ fn sample_parcel_table(vec_id: VectorLayerId, is_merc: bool) -> ParcelTableSnaps
                 bounds: sample_poly().bounds(),
             },
         ],
-        total_feature_count: 2,
-        truncated: false,
-    }
+    )
 }
 
 #[test]

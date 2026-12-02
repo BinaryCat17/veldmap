@@ -14,6 +14,7 @@ mod stac;
 
 use std::fmt;
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use veldmap_storage::wire::deserialize_lossy_str_default;
@@ -219,6 +220,7 @@ pub(crate) struct AppSettingsDraft {
     pub(crate) offline_mode: bool,
     pub(crate) stac: StacSettings,
     pub(crate) geocoder: GeocoderSettings,
+    pub(crate) fallback_font_path: String,
 }
 
 impl AppSettingsDraft {
@@ -232,6 +234,11 @@ impl AppSettingsDraft {
             offline_mode: settings.offline_mode,
             stac: settings.stac.clone(),
             geocoder: settings.geocoder.clone(),
+            fallback_font_path: settings
+                .fallback_font_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         }
     }
 
@@ -264,6 +271,8 @@ impl AppSettingsDraft {
             geocoder.normalize();
             target.geocoder = geocoder;
         }
+        let trimmed_font = self.fallback_font_path.trim();
+        target.fallback_font_path = (!trimmed_font.is_empty()).then(|| PathBuf::from(trimmed_font));
     }
 }
 
@@ -301,6 +310,10 @@ pub(crate) struct AppSettings {
     pub(crate) stac: StacSettings,
     #[serde(default)]
     pub(crate) geocoder: GeocoderSettings,
+    /// Optional user-supplied TrueType/OpenType/TTC fallback font file path
+    /// (for CJK / Indic scripts in both UI and off-thread PNG map exports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_font_path: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -316,6 +329,7 @@ impl Default for AppSettings {
             offline_mode: false,
             stac: StacSettings::default(),
             geocoder: GeocoderSettings::default(),
+            fallback_font_path: None,
         }
     }
 }
@@ -348,6 +362,11 @@ impl AppSettings {
         }
         self.stac.normalize();
         self.geocoder.normalize();
+        self.fallback_font_path = self.fallback_font_path.take().and_then(|p| {
+            let trimmed = p.to_string_lossy();
+            let trimmed = trimmed.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        });
     }
 
     /// Optional user GPU tile cache cap override in bytes (`None` = auto
