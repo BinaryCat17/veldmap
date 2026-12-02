@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::clamp_opacity;
-use crate::terrain::{ReliefBlendMode, ReliefMode};
 
 use super::super::dem_mosaic::{DemMosaicPreset, sanitize_dem_mosaic_base_url};
 use super::super::style::ReliefStyleSpec;
@@ -48,24 +47,6 @@ impl Default for SavedDemMosaicEntry {
 }
 
 impl SavedDemMosaicEntry {
-    /// Construct a curated starter Terrain Drape entry (`Hillshade Multiply`)
-    /// for `preset` at the given `opacity`.
-    pub(crate) fn starter_terrain_drape(preset: DemMosaicPreset, opacity: f32) -> Self {
-        Self {
-            preset: Some(preset),
-            custom_base_url: None,
-            title: preset.default_title().to_owned(),
-            visible: true,
-            opacity: clamp_opacity(opacity),
-            relief: ReliefStyleSpec {
-                mode: Some(ReliefMode::Hillshade),
-                blend_mode: Some(ReliefBlendMode::Multiply),
-                ..ReliefStyleSpec::default()
-            },
-            terrain_drape: true,
-        }
-    }
-
     pub(crate) fn preset(&self) -> DemMosaicPreset {
         self.preset.unwrap_or(DemMosaicPreset::CopDemGlo30)
     }

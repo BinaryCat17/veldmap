@@ -34,14 +34,6 @@ fn sample_suggestions() -> Vec<OmnibarSuggestion> {
             }),
         },
         OmnibarSuggestion {
-            tier: OmnibarTier::Site,
-            title: "Agronomy Starter".to_owned(),
-            subtitle: "Starter · Field NDVI".to_owned(),
-            target: OmnibarTarget::StarterSite {
-                id: "starter_agronomy".to_owned(),
-            },
-        },
-        OmnibarSuggestion {
             tier: OmnibarTier::OfflineGazetteer,
             title: "Rostov-on-Don".to_owned(),
             subtitle: "RU · City · 47.2357° N, 39.7015° E".to_owned(),

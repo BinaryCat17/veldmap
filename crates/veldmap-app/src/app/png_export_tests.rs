@@ -642,14 +642,14 @@ fn pending_png_export_freezes_template_options_kpi_legend_and_crs() {
             .collect(),
     );
     let kpi = build_export_kpi_table(ExportKpiInputs {
-        domain_pack_id: "cadastral",
+        is_parcel_table_active: true,
         analytics_result: None,
         ref_epoch_pos: None,
-        alert_config: AgronomyAlertConfig::default(),
+        alert_config: ZonalAlertConfig::default(),
         zonal_sort: (ZonalSortColumn::Mean, false),
         parcel_table: Some(&parcels),
     })
-    .expect("cadastral KPI table built");
+    .expect("parcel KPI table built");
     assert_eq!(kpi.rows.len(), MAX_EXPORT_KPI_ROWS);
     assert_eq!(kpi.total_rows, 20);
     assert_eq!(kpi.remaining_rows(kpi.rows.len()), 4);
@@ -770,4 +770,100 @@ fn build_export_vector_labels_normalizes_viewport_coords_and_caps_at_160() {
 
     let edge = build_export_swipe_divider(1.75, "Left".to_owned(), "Right".to_owned());
     assert!((edge.split_t - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn build_export_kpi_table_switches_by_active_tab_and_zonal_terrain_severity_columns() {
+    use crate::analytics::types_for_test::make_aoi_poly;
+    use crate::analytics::{
+        EpochRowStatus, PolygonEpochRow, PolygonZonalStats, SecondaryMetricPolygonRow,
+        SecondaryZonalMetric, WeightMode, ZonalEpochInfo, ZonalSeriesResult,
+    };
+
+    let mut zonal = ZonalSeriesResult {
+        layer_id: LayerId::from_raw_for_test(1),
+        layer_name: "Sentinel-2 L2A".to_owned(),
+        aoi_name: "AOI".to_owned(),
+        formula_or_band: "NDVI".to_owned(),
+        unit: None,
+        crs: "EPSG:32637".to_owned(),
+        weighting: WeightMode::Unweighted,
+        qa_mask_bits: Some(1 << 9),
+        epochs: vec![ZonalEpochInfo {
+            epoch_index: 0,
+            date_label: "2025-07-01".to_owned(),
+            timestamp_utc: "2025-07-01T00:00:00Z".to_owned(),
+        }],
+        polygons: vec![make_aoi_poly(0, 0, "F-01", 100_000.0)],
+        rows: vec![PolygonEpochRow {
+            polygon_index: 0,
+            polygon_id: "F-01".to_owned(),
+            polygon_name: "Field 1".to_owned(),
+            epoch_index: 0,
+            date_label: "2025-07-01".to_owned(),
+            timestamp_utc: "2025-07-01T00:00:00Z".to_owned(),
+            scene_id: None,
+            status: EpochRowStatus::Ok,
+            stats: PolygonZonalStats {
+                valid_px: 90,
+                qa_masked_px: 10,
+                area_m2: 100_000.0,
+                mean: Some(0.65),
+                ..PolygonZonalStats::default()
+            },
+            error: None,
+        }],
+        secondary_metrics: Vec::new(),
+    };
+
+    // Standard zonal results emit the standard zonal statistics columns.
+    let res_std = AnalyticsResult::Zonal(zonal.clone());
+    let tbl_std = build_export_kpi_table(ExportKpiInputs {
+        is_parcel_table_active: false,
+        analytics_result: Some(&res_std),
+        ref_epoch_pos: None,
+        alert_config: ZonalAlertConfig::default(),
+        zonal_sort: (ZonalSortColumn::Mean, false),
+        parcel_table: None,
+    })
+    .expect("standard zonal KPI table");
+    assert_eq!(tbl_std.title, "Zonal Statistics Summary");
+    assert!(tbl_std.columns.iter().any(|c| c.label == "Alert"));
+
+    // Adding joined slope secondary metric switches automatically to terrain/severity columns.
+    zonal.formula_or_band = "dNBR".to_owned();
+    zonal.secondary_metrics.push(SecondaryZonalMetric {
+        layer_id: Some(LayerId::from_raw_for_test(2)),
+        layer_name: "COP-DEM GLO-30".to_owned(),
+        metric_label: "Slope".to_owned(),
+        unit: Some("°".to_owned()),
+        crs: "EPSG:4326".to_owned(),
+        weighting: WeightMode::CosLat,
+        rows: vec![SecondaryMetricPolygonRow {
+            polygon_index: 0,
+            feature_row_index: 0,
+            status: EpochRowStatus::Ok,
+            stats: PolygonZonalStats {
+                valid_px: 50,
+                mean: Some(18.5),
+                ..PolygonZonalStats::default()
+            },
+            error: None,
+        }],
+        error: None,
+    });
+    let res_slope = AnalyticsResult::Zonal(zonal);
+    let tbl_slope = build_export_kpi_table(ExportKpiInputs {
+        is_parcel_table_active: false,
+        analytics_result: Some(&res_slope),
+        ref_epoch_pos: None,
+        alert_config: ZonalAlertConfig::default(),
+        zonal_sort: (ZonalSortColumn::Mean, false),
+        parcel_table: None,
+    })
+    .expect("terrain/severity KPI table");
+    assert_eq!(tbl_slope.title, "Zonal Terrain & Severity Summary");
+    assert!(tbl_slope.columns.iter().any(|c| c.label == "Slope"));
+    assert_eq!(tbl_slope.rows[0][3], "18.5°");
+    assert_eq!(tbl_slope.rows[0][4], "Mod-High");
 }

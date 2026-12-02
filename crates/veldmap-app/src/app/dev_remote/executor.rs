@@ -1539,7 +1539,6 @@ fn capture_app_state(app: &mut VeldmapApp, ctx: &egui::Context) -> AppStateSnaps
             heading_deg: app.camera.heading_deg(),
             is_flying: app.camera.is_flying(),
         },
-        active_domain_pack_id: app.active_domain_pack_id.clone(),
         active_basemap: format!("{:?}", app.effective_basemap()),
         offline_mode: app.scene.is_offline(),
         offline_locked: app.scene.is_offline_locked(),

@@ -1056,17 +1056,6 @@ impl SceneState {
         changed
     }
 
-    /// Insert an in-repo built-in synthetic starter AOI layer and mark the
-    /// scene dirty.
-    pub(crate) fn add_builtin_aoi(
-        &mut self,
-        request: crate::vectors::BuiltinAoiRequest,
-    ) -> (VectorLayerId, Option<veldmap_core::geo::FootprintBounds>) {
-        let res = self.vectors.add_builtin_aoi(request);
-        self.mark_dirty();
-        res
-    }
-
     /// Return the currently selected vector feature (shared across unified
     /// Click-to-Inspect globe highlighting and Right Context Drawer rows).
     pub(crate) fn selected_feature(&self) -> Option<crate::vectors::FeatureRef> {

@@ -206,8 +206,7 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
 
 impl ProjectFile {
     /// Wrap a [`WorkspaceSnapshot`] into a normalized `v1` portable
-    /// `.veldmap.json` [`ProjectFile`] (never including `sites.json` entries
-    /// or `recent_files`).
+    /// `.veldmap.json` [`ProjectFile`] (never including `recent_files`).
     pub(crate) fn from_workspace(mut workspace: WorkspaceSnapshot) -> Self {
         workspace.normalize();
         Self {

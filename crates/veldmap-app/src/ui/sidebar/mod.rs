@@ -1,15 +1,4 @@
-//! Left **Lenses & Sources Sidebar** replacing the raw `Layers | Cloud / STAC`
-//! protocol tabs.
-//!
-//! Surfaces:
-//! - Curated starter Sites + user-pinned Sites switcher & *Pin as Site*
-//! - Active [`DomainPack`] workspace selector (`Explore` / `Agronomy` / `Forestry` / `Cadastral`)
-//! - Domain-localized 1-click Lens radio list (with direct `"CHM (DSM − DEM) → Open Builder…"`
-//!   handoff into dockable EO Tools and sensor role filtering)
-//! - Independent toggleable Terrain Drape modifier (`Hillshade` / `Slope` / `Aspect`)
-//! - Source & Overlay checkboxes with inline `▸ Contrast & Scale` & `▸ Raw Bands / QA / CRS`
-//! - Quick launchers for optional dockable EO Tools (`STAC Catalog Browser`,
-//!   `Custom BandExpr / CHM Builder`, `Raw Layer Stack`).
+//! Left **Lenses & Sources Sidebar**.
 //!
 //! Strictly presentation-only (`ui_forbidden`-compliant).
 
@@ -17,14 +6,12 @@ mod lens_filter;
 mod sources;
 
 use eframe::egui;
-use veldmap_core::domain::{DomainPack, builtin_domain_packs_ref};
 
 use crate::basemap::XyzOverlaySummary;
 use crate::layers::{
     CatalogMosaicEdit, CatalogMosaicLens, LayerId, LayerSummary, LayerSummaryKind,
     LocalBandRoleOverride, LocalLensSpec, OverlayEdit, ReliefEdit,
 };
-use crate::storage::sites::{SavedSite, builtin_starter_sites};
 use crate::terrain::ReliefMode;
 use crate::vectors::VectorLayerSummary;
 
@@ -34,28 +21,20 @@ use super::layers::{
     LayerUiAction, LayersPanelState, UnavailableLayerNotice, show_open_prompt,
     show_unavailable_session_banner,
 };
-use super::widgets::{show_opacity_slider, submitted_with_enter};
-use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
+use super::widgets::show_opacity_slider;
+use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
 
-use lens_filter::{LensTarget, catalog_lens_for_recipe_id, resolve_domain_lenses};
+use lens_filter::{LensTarget, catalog_lens_for_recipe_id, resolve_lenses};
 
 /// Transient UI state for the left Lenses & Sources sidebar.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SidebarState {
-    pub(crate) pin_site_open: bool,
-    pub(crate) pin_site_name: String,
     pub(crate) advanced_open: bool,
 }
 
-/// Domain/Site/Lens/Terrain-Drape/EO-Tool user intents emitted by
-/// [`show_sidebar_panel`].
+/// Lens/Terrain-Drape/EO-Tool user intents emitted by [`show_sidebar_panel`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SidebarAction {
-    Workspace(WorkspaceCommand),
-    SelectDomainPack(String),
-    ActivateSavedSite(String),
-    PinCurrentAsSite(String),
-    DeleteSavedSite(String),
     OpenCatalogMosaicWithLens(CatalogMosaicLens),
     OpenBandMathBuilderForRecipe(String),
     OpenEoTool(EoToolKind),
@@ -85,9 +64,6 @@ pub(crate) struct SidebarFrameOutput {
 
 /// Borrowed inputs for rendering [`show_sidebar_panel`].
 pub(crate) struct SidebarInputs<'a> {
-    pub(crate) active_domain_pack: &'a DomainPack,
-    pub(crate) saved_sites: &'a [SavedSite],
-    pub(crate) offline_mode: bool,
     pub(crate) active_eo_tool: Option<EoToolKind>,
     pub(crate) layer_summaries: &'a [LayerSummary],
     pub(crate) vector_summaries: &'a [VectorLayerSummary],
@@ -98,119 +74,13 @@ pub(crate) struct SidebarInputs<'a> {
     pub(crate) state: &'a mut SidebarState,
 }
 
-fn show_site_and_domain_section(
-    ui: &mut egui::Ui,
-    active_domain_pack: &DomainPack,
-    saved_sites: &[SavedSite],
-    offline_mode: bool,
-    state: &mut SidebarState,
-    sidebar_actions: &mut Vec<SidebarAction>,
-) {
-    ui.horizontal(|ui| {
-        ui.strong("Site");
-        egui::ComboBox::from_id_salt("sidebar_site_switcher")
-            .selected_text(egui::RichText::new("Switch Site…").small())
-            .width((ui.available_width() - 96.0).clamp(96.0, 170.0))
-            .show_ui(ui, |ui| {
-                ui.label(egui::RichText::new("Curated Starter Sites").small().strong());
-                for site in builtin_starter_sites() {
-                    let mut tip = site.description.clone().unwrap_or_default();
-                    if offline_mode && site.has_remote_sources() {
-                        if !tip.is_empty() {
-                            tip.push('\n');
-                        }
-                        tip.push_str(
-                            "Offline Mode active: remote imagery/DEM require cached tiles or going online.",
-                        );
-                    }
-                    let resp = ui.button(&site.name);
-                    let resp = if tip.is_empty() {
-                        resp
-                    } else {
-                        resp.on_hover_text(tip)
-                    };
-                    if resp.clicked() {
-                        sidebar_actions.push(SidebarAction::Workspace(
-                            WorkspaceCommand::ActivateStarterSite(site.id),
-                        ));
-                        ui.close();
-                    }
-                }
-                if !saved_sites.is_empty() {
-                    ui.separator();
-                    ui.label(egui::RichText::new("Pinned Sites").small().strong());
-                    for site in saved_sites {
-                        ui.horizontal(|ui| {
-                            if ui.button(&site.name).clicked() {
-                                sidebar_actions
-                                    .push(SidebarAction::ActivateSavedSite(site.id.clone()));
-                                ui.close();
-                            }
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Delete pinned site")
-                                .clicked()
-                            {
-                                sidebar_actions
-                                    .push(SidebarAction::DeleteSavedSite(site.id.clone()));
-                            }
-                        });
-                    }
-                }
-            });
-
-        if ui
-            .selectable_label(state.pin_site_open, egui::RichText::new("Pin as Site").small())
-            .on_hover_text("Save current camera, Domain Pack, sources, Lens, and SceneClock as a Site")
-            .clicked()
-        {
-            state.pin_site_open = !state.pin_site_open;
-        }
-    });
-
-    if state.pin_site_open {
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut state.pin_site_name)
-                    .desired_width((ui.available_width() - 56.0).max(110.0))
-                    .hint_text("Site name (optional)"),
-            );
-            let enter = submitted_with_enter(ui, &resp);
-            if ui.small_button("Pin").clicked() || enter {
-                let name = state.pin_site_name.trim().to_owned();
-                sidebar_actions.push(SidebarAction::PinCurrentAsSite(name));
-                state.pin_site_name.clear();
-                state.pin_site_open = false;
-            }
-        });
-    }
-
-    // Domain Pack selector pills (`Explore` | `Agronomy` | `Forestry` | `Cadastral`).
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for pack in builtin_domain_packs_ref() {
-            let active = pack.id.eq_ignore_ascii_case(&active_domain_pack.id);
-            if ui
-                .selectable_label(active, egui::RichText::new(&pack.name).small())
-                .on_hover_text(&pack.description)
-                .clicked()
-                && !active
-            {
-                sidebar_actions.push(SidebarAction::SelectDomainPack(pack.id.clone()));
-            }
-        }
-    });
-}
-
 fn show_lenses_section(
     ui: &mut egui::Ui,
-    domain_pack: &DomainPack,
     layers: &[LayerSummary],
     layer_actions: &mut Vec<LayerUiAction>,
     sidebar_actions: &mut Vec<SidebarAction>,
 ) {
-    let group = resolve_domain_lenses(domain_pack, layers);
+    let group = resolve_lenses(layers);
     ui.horizontal(|ui| {
         ui.strong("Lenses");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -515,19 +385,8 @@ pub(crate) fn show_sidebar_panel(
             egui::ScrollArea::vertical()
                 .id_salt("lenses_sources_sidebar_scroll")
                 .show(ui, |ui| {
-                    show_site_and_domain_section(
-                        ui,
-                        inputs.active_domain_pack,
-                        inputs.saved_sites,
-                        inputs.offline_mode,
-                        inputs.state,
-                        &mut sidebar_actions,
-                    );
-                    ui.separator();
-
                     show_lenses_section(
                         ui,
-                        inputs.active_domain_pack,
                         inputs.layer_summaries,
                         &mut layer_actions,
                         &mut sidebar_actions,

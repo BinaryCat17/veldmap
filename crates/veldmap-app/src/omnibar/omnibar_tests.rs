@@ -3,6 +3,7 @@
 //! `< 1 ms` zero-HTTP local autocomplete, Offline Mode hard-blocking, and
 //! `CatalogDiskCache` (`catalog.sqlite3`) caching via `SqliteCatalogCacheStore`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -17,10 +18,9 @@ use veldmap_net::{CatalogCacheStore, GeocodeConfig, NetConfig, NetContext, geoco
 use veldmap_storage::{CatalogDiskCache, DEFAULT_CATALOG_CACHE_MAX_BYTES, GazetteerIndex};
 
 use crate::stac::SqliteCatalogCacheStore;
-use crate::storage::session::{CameraBookmark, SavedCameraPose, WorkspaceSnapshot};
+use crate::storage::session::{CameraBookmark, SavedCameraPose};
 use crate::storage::settings::GeocoderSettings;
-use crate::storage::sites::SavedSite;
-use crate::vectors::{BuiltinAoiRequest, VectorManager, VectorStyle};
+use crate::vectors::{VectorManager, VectorStyle};
 
 use super::{
     GeocoderController, OmnibarController, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus,
@@ -55,27 +55,21 @@ fn build_test_vector_manager() -> VectorManager {
         )
         .expect("push row");
     let table = builder.finish();
-    let _ = vm.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: "test_parcels".to_owned(),
-        name: "Farm Parcels".to_owned(),
+    let _ = vm.add_test_table(
+        PathBuf::from("/tmp/farm_parcels.geojson"),
         table,
-        visible: true,
-        opacity: 1.0,
-        outline_only: false,
-        style: VectorStyle::default(),
-    });
+        true,
+        1.0,
+        false,
+        VectorStyle::default(),
+    );
     vm
 }
 
 #[test]
-fn five_tier_local_ranking_covers_coords_sites_bookmarks_parcels_and_gazetteer() {
+fn local_ranking_covers_coords_bookmarks_parcels_and_gazetteer() {
     let mut controller = OmnibarController::new();
     let mut vectors = build_test_vector_manager();
-    let saved_sites = vec![SavedSite::new(
-        "rostov_farm",
-        "Rostov Test Farm",
-        WorkspaceSnapshot::default(),
-    )];
     let bookmarks = vec![CameraBookmark {
         name: "Rostov River Bend".to_owned(),
         pose: SavedCameraPose {
@@ -87,24 +81,23 @@ fn five_tier_local_ranking_covers_coords_sites_bookmarks_parcels_and_gazetteer()
     }];
 
     // Tier 1: Coordinates & MGRS.
-    let dd = controller.update_local("47.2357, 39.7015", &saved_sites, &bookmarks, &vectors);
+    let dd = controller.update_local("47.2357, 39.7015", &bookmarks, &vectors);
     assert!(!dd.is_empty());
     assert_eq!(dd[0].tier, OmnibarTier::Coordinates);
     assert!(matches!(dd[0].target, OmnibarTarget::Location(_)));
 
-    let mgrs = controller.update_local("37UDQ", &saved_sites, &bookmarks, &vectors);
+    let mgrs = controller.update_local("37UDQ", &bookmarks, &vectors);
     assert!(!mgrs.is_empty());
     assert_eq!(mgrs[0].tier, OmnibarTier::Coordinates);
 
-    // Tiers 2 + 3 + 4 all match "Rostov" in strict tier order: Site -> Bookmark -> Parcel -> Place.
+    // Tiers 2 + 3 + 4 all match "Rostov" in strict tier order: Bookmark -> Parcel -> Place.
     let t0 = Instant::now();
-    let rostov = controller.update_local("Rostov", &saved_sites, &bookmarks, &vectors);
+    let rostov = controller.update_local("Rostov", &bookmarks, &vectors);
     assert!(
         t0.elapsed() < Duration::from_millis(50),
         "local autocomplete should be sub-millisecond in release and well under 50ms in debug"
     );
     let tiers: Vec<OmnibarTier> = rostov.iter().map(|s| s.tier).collect();
-    assert!(tiers.contains(&OmnibarTier::Site));
     assert!(tiers.contains(&OmnibarTier::Bookmark));
     assert!(tiers.contains(&OmnibarTier::VectorFeature));
     assert!(tiers.contains(&OmnibarTier::OfflineGazetteer));
@@ -116,7 +109,7 @@ fn five_tier_local_ranking_covers_coords_sites_bookmarks_parcels_and_gazetteer()
     }
 
     // Tier 3 attribute & parcel ID lookup (`CAD-61-402` / `Winter Wheat`).
-    let parcel_id_hits = controller.update_local("PARCEL-402", &saved_sites, &bookmarks, &vectors);
+    let parcel_id_hits = controller.update_local("PARCEL-402", &bookmarks, &vectors);
     assert_eq!(parcel_id_hits.len(), 1);
     assert_eq!(parcel_id_hits[0].tier, OmnibarTier::VectorFeature);
     assert!(matches!(
@@ -127,24 +120,16 @@ fn five_tier_local_ranking_covers_coords_sites_bookmarks_parcels_and_gazetteer()
         }
     ));
 
-    let attr_hits = controller.update_local("Winter Wheat", &saved_sites, &bookmarks, &vectors);
+    let attr_hits = controller.update_local("Winter Wheat", &bookmarks, &vectors);
     assert_eq!(attr_hits.len(), 1);
     assert_eq!(attr_hits[0].tier, OmnibarTier::VectorFeature);
     assert!(attr_hits[0].subtitle.contains("crop: Winter Wheat"));
 
     // Tier 4 Unicode & Cyrillic gazetteer match.
-    let cyr = controller.update_local("Ростов", &saved_sites, &bookmarks, &vectors);
+    let cyr = controller.update_local("Ростов", &bookmarks, &vectors);
     assert!(
         cyr.iter()
             .any(|s| s.tier == OmnibarTier::OfflineGazetteer && s.title.contains("Rostov"))
-    );
-
-    // Curated Starter Site match under Tier 2.
-    let starter = controller.update_local("Agronomy", &saved_sites, &bookmarks, &vectors);
-    assert!(
-        starter
-            .iter()
-            .any(|s| matches!(s.target, OmnibarTarget::StarterSite { .. }))
     );
 
     vectors.begin_shutdown();

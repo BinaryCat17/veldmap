@@ -621,7 +621,7 @@ pub(super) fn show_sources_section(
     if non_drape_rasters.is_empty() && xyz_overlays.is_empty() && vectors.is_empty() {
         ui.weak(
             egui::RichText::new(
-                "Pick a starter Site above, click a Lens to stream Sentinel-2 L2A, or drop local rasters/vectors onto the globe.",
+                "Search a place above, click a Lens to stream Sentinel-2 L2A, or drop local rasters/vectors onto the globe.",
             )
             .small(),
         );

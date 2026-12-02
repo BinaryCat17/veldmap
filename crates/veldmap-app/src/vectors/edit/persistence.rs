@@ -13,17 +13,16 @@ use crate::vectors::VectorFormatKind;
 
 use super::types::EditSavePolicy;
 
-/// Evaluate whether a vector layer backed by `(path, format, builtin_aoi_id)`
-/// may safely overwrite in place or must route to `"Save As .gpkg / .geojson"`.
+/// Evaluate whether a vector layer backed by `(path, format)` may safely
+/// overwrite in place or must route to `"Save As .gpkg / .geojson"`.
 pub(crate) fn evaluate_save_policy(
     path: &Path,
     format: VectorFormatKind,
-    builtin_aoi_id: Option<&str>,
     target_layer_name: &str,
 ) -> EditSavePolicy {
-    if builtin_aoi_id.is_some() || path.as_os_str().is_empty() {
+    if path.as_os_str().is_empty() {
         return EditSavePolicy::RequireSaveAs {
-            reason: "Unsaved or built-in layer — use Save As (.gpkg or .geojson).".to_owned(),
+            reason: "Unsaved layer — use Save As (.gpkg or .geojson).".to_owned(),
         };
     }
     match format {

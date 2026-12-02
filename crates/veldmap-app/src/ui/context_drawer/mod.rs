@@ -1,17 +1,5 @@
-//! Collapsible **`320–400 pt` Right Context Drawer** tailored declaratively to
-//! the active [`DomainPack`] (`Explore`, `Agronomy`, `Forestry`, `Cadastral`),
-//! retiring the legacy bottom `analytics_panel`.
-//!
-//! Includes:
-//! - Pure transition- and width-crossing-triggered `< 1000 pt` opposite-sidebar
-//!   auto-collapse helper ([`PanelAutoCollapseState`])
-//! - Agronomy Field Leaderboard (`Field | Area ha | Mean | Δ vs Ref | QA/Cloud%
-//!   | Alert`) wired to `< 1 ms` vector choropleths & seasonal curve charts
-//! - Cadastral searchable Parcel Attribute Table with side-by-side Planar CRS
-//!   & WGS84 Geodesic areas, CRS/datum/`EPSG:3857` banners, inline style/label
-//!   controls, and local orthophoto / BYOK XYZ emphasis
-//! - Vertically stacked Explore & Forestry analytics views with actionable
-//!   empty/blocked cards (`Offline Mode`, `TooCoarse` zoom, missing AOI/raster)
+//! Collapsible **`320–400 pt` Right Context Drawer** for zonal analytics,
+//! 1D pixel time-series, and searchable Parcel Attribute Table inspection.
 //!
 //! Strictly presentation-only (`ui_forbidden`-compliant).
 
@@ -20,8 +8,6 @@ mod cadastral;
 mod forestry;
 
 use eframe::egui;
-use veldmap_core::clock::SceneTemporalMode;
-use veldmap_core::domain::DomainPack;
 
 use crate::analytics::{
     AnalyticsMode, AnalyticsProgress, AnalyticsResult, AnalyticsViewConfig, BurnSeverityClass,
@@ -31,9 +17,6 @@ use crate::analytics::{
 use crate::basemap::XyzOverlaySummary;
 use crate::colormap::ColormapId;
 use crate::layers::{LayerListEntry, LayerSummary, LayerSummaryKind};
-use crate::storage::sites::{
-    STARTER_SITE_AGRONOMY_ID, STARTER_SITE_CADASTRAL_ID, STARTER_SITE_FORESTRY_ID,
-};
 use crate::vectors::{
     FeatureRef, ParcelTableView, PolygonAoiOption, VectorLayerId, VectorLayerSummary,
 };
@@ -133,18 +116,26 @@ impl PanelAutoCollapseState {
 /// Active primary view mode inside the collapsible Right Context Drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ContextDrawerTab {
-    /// Domain-tailored Analytics (Agronomy Leaderboard / Forestry / Explore
-    /// vertical-stack Zonal & 1D Pixel views).
+    /// Zonal & 1D Pixel Analytics view.
     #[default]
     Analytics,
-    /// Cadastral searchable Parcel Attribute Table, CRS/datum banners, style &
-    /// label controls, and orthophoto/BYOK XYZ quick actions.
+    /// Searchable Parcel Attribute Table, CRS/datum banners, style & label
+    /// controls, and orthophoto/BYOK XYZ quick actions.
     ParcelTable,
 }
 
-/// Memoized row-index filter cache for the virtual-scrolled Cadastral Parcel
-/// Attribute Table, preventing per-frame full-table scans when scrolling or
-/// hovering 100k+ parcel datasets.
+/// Analytics sub-view mode inside [`ContextDrawerTab::Analytics`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AnalyticsDrawerLayout {
+    #[default]
+    Standard,
+    Leaderboard,
+    TerrainJoin,
+}
+
+/// Memoized row-index filter cache for the virtual-scrolled Parcel Attribute
+/// Table, preventing per-frame full-table scans when scrolling or hovering
+/// 100k+ parcel datasets.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ParcelFilterCache {
     pub(super) layer_id: Option<VectorLayerId>,
@@ -160,6 +151,7 @@ pub(super) struct ParcelFilterCache {
 pub(crate) struct ContextDrawerState {
     pub(crate) open: bool,
     pub(crate) tab: ContextDrawerTab,
+    pub(crate) analytics_layout: AnalyticsDrawerLayout,
     pub(crate) analytics: AnalyticsPanelState,
     pub(crate) forestry_include_dem_slope: bool,
     pub(crate) cadastral_vector_id: Option<VectorLayerId>,
@@ -174,6 +166,7 @@ impl Default for ContextDrawerState {
         Self {
             open: false,
             tab: ContextDrawerTab::Analytics,
+            analytics_layout: AnalyticsDrawerLayout::Standard,
             analytics: AnalyticsPanelState {
                 mode: AnalyticsMode::ZonalAoi,
                 ..AnalyticsPanelState::default()
@@ -189,36 +182,8 @@ impl Default for ContextDrawerState {
 }
 
 impl ContextDrawerState {
-    /// Declaratively configure drawer chrome defaults for `domain_pack_id`
-    /// without destroying any user layers or cached analytics results.
-    pub(crate) fn apply_domain_pack_defaults(
-        &mut self,
-        domain_pack_id: &str,
-        has_active_result: bool,
-    ) {
-        match domain_pack_id {
-            "cadastral" => {
-                self.open = true;
-                self.tab = ContextDrawerTab::ParcelTable;
-            }
-            "agronomy" | "forestry" => {
-                self.open = true;
-                self.tab = ContextDrawerTab::Analytics;
-                self.analytics.mode = AnalyticsMode::ZonalAoi;
-            }
-            _ => {
-                // Explore: non-destructive — keep open if results are visible,
-                // otherwise collapse quietly to maximize the globe viewport.
-                if !has_active_result {
-                    self.open = false;
-                }
-                self.tab = ContextDrawerTab::Analytics;
-            }
-        }
-    }
-
-    /// Reconcile selected raster layer, AOI polygon layer, and Cadastral
-    /// vector layer against the live stack.
+    /// Reconcile selected raster layer, AOI polygon layer, and vector layer
+    /// against the live stack.
     pub(crate) fn reconcile(
         &mut self,
         layers: &[LayerListEntry],
@@ -237,8 +202,6 @@ impl ContextDrawerState {
 
 /// Read-only snapshot passed into [`show_context_drawer`].
 pub(crate) struct ContextDrawerInputs<'a> {
-    pub(crate) active_domain_pack: &'a DomainPack,
-    pub(crate) temporal_mode: SceneTemporalMode,
     pub(crate) offline_mode: bool,
     pub(crate) layer_summaries: &'a [LayerSummary],
     pub(crate) layers: &'a [LayerListEntry],
@@ -270,15 +233,10 @@ pub(crate) enum ContextDrawerAction {
     ZoomToFeature(FeatureRef),
     ChoroplethChanged,
     AddXyzOverlayProfile(String),
-    SetSinglePassMode,
     EnableHillshadeDrape,
 }
 
-fn show_blocked_and_status_cards(
-    ui: &mut egui::Ui,
-    inputs: &ContextDrawerInputs<'_>,
-    actions: &mut Vec<ContextDrawerAction>,
-) {
+fn show_blocked_and_status_cards(ui: &mut egui::Ui, inputs: &ContextDrawerInputs<'_>) {
     let any_too_coarse = inputs.layer_summaries.iter().any(|l| {
         l.visible
             && matches!(
@@ -323,59 +281,6 @@ fn show_blocked_and_status_cards(
             );
         });
     }
-
-    if inputs.active_domain_pack.id == "agronomy"
-        && matches!(
-            inputs.temporal_mode,
-            SceneTemporalMode::CloudFreeComposite { .. }
-        )
-    {
-        ui.group(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    BADGE_CLOUD_COLOR,
-                    egui::RichText::new("Composite active").small().strong(),
-                );
-                ui.weak(
-                    egui::RichText::new("Agronomy analytics default to Single Pass dates.").small(),
-                );
-                if ui.small_button("Switch to Single Pass").clicked() {
-                    actions.push(ContextDrawerAction::SetSinglePassMode);
-                }
-            });
-        });
-    }
-}
-
-fn show_missing_starter_actions(
-    ui: &mut egui::Ui,
-    domain_pack_id: &str,
-    has_layers: bool,
-    has_vectors: bool,
-    actions: &mut Vec<ContextDrawerAction>,
-) {
-    if has_layers && has_vectors {
-        return;
-    }
-    let (site_id, label) = match domain_pack_id {
-        "agronomy" => (STARTER_SITE_AGRONOMY_ID, "Load Agronomy Starter Site"),
-        "forestry" => (STARTER_SITE_FORESTRY_ID, "Load Forestry Starter Site"),
-        "cadastral" => (STARTER_SITE_CADASTRAL_ID, "Load Cadastral Starter Site"),
-        _ => return,
-    };
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        if ui.small_button(label).clicked() {
-            actions.push(ContextDrawerAction::Workspace(
-                WorkspaceCommand::ActivateStarterSite(site_id.to_owned()),
-            ));
-        }
-        if ui.small_button("Open Local File…").clicked() {
-            actions.push(ContextDrawerAction::Workspace(
-                WorkspaceCommand::OpenFileDialog,
-            ));
-        }
-    });
 }
 
 pub(super) struct ChoroplethChoice<'a> {
@@ -529,25 +434,13 @@ pub(crate) fn show_context_drawer(
     state.reconcile(inputs.layers, inputs.aois, inputs.vector_summaries);
 
     let mut actions = Vec::new();
-    let domain_id = inputs.active_domain_pack.id.as_str();
     let resp = egui::Panel::right("context_drawer")
         .resizable(true)
         .default_size(360.0)
         .size_range(320.0..=400.0)
         .show(ui, |ui| {
-            // Drawer Header: Domain badge + primary tab switcher + close button.
             ui.horizontal(|ui| {
-                let title = match domain_id {
-                    "agronomy" => "Agronomy Context",
-                    "forestry" => "Forestry Context",
-                    "cadastral" => "Cadastral Context",
-                    _ => "Explore Context",
-                };
-                ui.strong(title);
-                ui.colored_label(
-                    BADGE_RECIPE_COLOR,
-                    egui::RichText::new(&inputs.active_domain_pack.name).small(),
-                );
+                ui.strong("Analytics & Attributes");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("×")
@@ -559,32 +452,25 @@ pub(crate) fn show_context_drawer(
                 });
             });
 
-            // Quick tab switcher between Analytics and Parcel Table when
-            // Cadastral is active or vectors are loaded.
             ui.horizontal(|ui| {
-                let analytics_label = match domain_id {
-                    "agronomy" => "Field Leaderboard",
-                    "forestry" => "Stand Analytics",
-                    _ => "Analytics",
-                };
                 if ui
                     .selectable_label(
                         state.tab == ContextDrawerTab::Analytics,
-                        egui::RichText::new(analytics_label).small(),
+                        egui::RichText::new("Analytics").small(),
                     )
                     .clicked()
                 {
                     state.tab = ContextDrawerTab::Analytics;
                 }
                 let parcel_label = if inputs.vector_summaries.is_empty() {
-                    "Parcels".to_owned()
+                    "Attributes".to_owned()
                 } else {
                     let total: usize = inputs
                         .vector_summaries
                         .iter()
                         .map(|v| v.feature_count)
                         .sum();
-                    format!("Parcels ({total})")
+                    format!("Attributes ({total})")
                 };
                 if ui
                     .selectable_label(
@@ -596,20 +482,41 @@ pub(crate) fn show_context_drawer(
                     state.tab = ContextDrawerTab::ParcelTable;
                 }
             });
+            if state.tab == ContextDrawerTab::Analytics {
+                ui.horizontal(|ui| {
+                    for (layout, label) in [
+                        (AnalyticsDrawerLayout::Standard, "Standard"),
+                        (AnalyticsDrawerLayout::Leaderboard, "Leaderboard"),
+                        (AnalyticsDrawerLayout::TerrainJoin, "Terrain Join"),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                state.analytics_layout == layout,
+                                egui::RichText::new(label).small(),
+                            )
+                            .clicked()
+                        {
+                            state.analytics_layout = layout;
+                        }
+                    }
+                });
+            }
             ui.separator();
 
-            show_blocked_and_status_cards(ui, &inputs, &mut actions);
+            show_blocked_and_status_cards(ui, &inputs);
 
             match state.tab {
                 ContextDrawerTab::ParcelTable => {
                     show_cadastral_section(ui, &inputs, state, &mut actions);
                 }
-                ContextDrawerTab::Analytics => {
-                    if domain_id == "agronomy" {
+                ContextDrawerTab::Analytics => match state.analytics_layout {
+                    AnalyticsDrawerLayout::Leaderboard => {
                         show_agronomy_section(ui, &inputs, analytics_view, state, &mut actions);
-                    } else if domain_id == "forestry" {
+                    }
+                    AnalyticsDrawerLayout::TerrainJoin => {
                         show_forestry_section(ui, &inputs, analytics_view, state, &mut actions);
-                    } else {
+                    }
+                    AnalyticsDrawerLayout::Standard => {
                         show_general_analytics_section(
                             ui,
                             &inputs,
@@ -618,7 +525,7 @@ pub(crate) fn show_context_drawer(
                             &mut actions,
                         );
                     }
-                }
+                },
             }
         });
 
@@ -632,8 +539,6 @@ fn show_general_analytics_section(
     state: &mut ContextDrawerState,
     actions: &mut Vec<ContextDrawerAction>,
 ) {
-    let domain_id = inputs.active_domain_pack.id.as_str();
-
     let mut analytics_actions = Vec::new();
     show_analytics_controls(
         ui,
@@ -671,13 +576,6 @@ fn show_general_analytics_section(
                 inputs.picked_point,
                 !inputs.layers.is_empty(),
                 !inputs.aois.is_empty(),
-            );
-            show_missing_starter_actions(
-                ui,
-                domain_id,
-                !inputs.layers.is_empty(),
-                !inputs.vector_summaries.is_empty(),
-                actions,
             );
         }
     }

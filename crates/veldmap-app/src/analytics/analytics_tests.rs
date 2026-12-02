@@ -1285,8 +1285,8 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
     use veldmap_core::geo::{CrsSpec, FeatureTableBuilder};
 
     use super::{
-        AgronomyAlertConfig, ChoroplethMetric, DEFAULT_AGRONOMY_ALERT_DELTA, FieldAlertStatus,
-        QaMaskPercent, ZonalSortColumn, build_zonal_choropleth_colors, build_zonal_summary_rows,
+        ChoroplethMetric, DEFAULT_ZONAL_ALERT_DELTA, FieldAlertStatus, QaMaskPercent,
+        ZonalAlertConfig, ZonalSortColumn, build_zonal_choropleth_colors, build_zonal_summary_rows,
         sort_zonal_summary_rows,
     };
 
@@ -1379,10 +1379,10 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
 
     // QA masking disabled (`qa_mask_bits == None` or `Some(0)`) -> QaMaskPercent::Disabled ("n/a").
     assert!(zonal.qa_mask_bits.is_none());
-    let rows_disabled = build_zonal_summary_rows(&zonal, None, AgronomyAlertConfig::default());
+    let rows_disabled = build_zonal_summary_rows(&zonal, None, ZonalAlertConfig::default());
     assert_eq!(rows_disabled[0].qa_masked, QaMaskPercent::Disabled);
     zonal.qa_mask_bits = Some(0);
-    let rows_zero_bits = build_zonal_summary_rows(&zonal, None, AgronomyAlertConfig::default());
+    let rows_zero_bits = build_zonal_summary_rows(&zonal, None, ZonalAlertConfig::default());
     assert_eq!(rows_zero_bits[0].qa_masked, QaMaskPercent::Disabled);
 
     // Add a second epoch where Field A drops -0.15 (alert!) and Field B improves +0.05 (OK),
@@ -1433,8 +1433,8 @@ fn agronomy_kpi_qa_percent_delta_alert_and_mixed_geometry_feature_row_index_chor
     let mut lb = build_zonal_summary_rows(
         &zonal,
         Some(0),
-        AgronomyAlertConfig {
-            delta_threshold: DEFAULT_AGRONOMY_ALERT_DELTA,
+        ZonalAlertConfig {
+            delta_threshold: DEFAULT_ZONAL_ALERT_DELTA,
             min_mean: None,
         },
     );
@@ -2160,8 +2160,8 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     };
 
     use super::{
-        AgronomyAlertConfig, AnalyticsController, BurnSeverityClass, ChoroplethMetric,
-        MissingSecondaryMetric, ZonalPassSpec, ZonalSortColumn, build_zonal_choropleth_colors,
+        AnalyticsController, BurnSeverityClass, ChoroplethMetric, MissingSecondaryMetric,
+        ZonalAlertConfig, ZonalPassSpec, ZonalSortColumn, build_zonal_choropleth_colors,
         build_zonal_summary_rows, run_zonal_join_job, sort_zonal_summary_rows,
     };
 
@@ -2350,7 +2350,7 @@ fn forestry_two_layer_native_grid_zonal_join_partial_failure_cancel_and_dual_lay
     assert_eq!(slope_sec.rows[1].feature_row_index, 3);
 
     // Verify Forestry stand table join by feature_row_index + USGS severity + choropleth alignment.
-    let mut stands = build_zonal_summary_rows(&joined, None, AgronomyAlertConfig::default());
+    let mut stands = build_zonal_summary_rows(&joined, None, ZonalAlertConfig::default());
     assert_eq!(stands.len(), 2);
     assert_eq!(stands[0].feature_row_index, 1);
     assert!((stands[0].mean.expect("S-01 dNBR") - 0.80).abs() < 1e-3);

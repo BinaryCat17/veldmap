@@ -47,7 +47,6 @@ fn qa_mask_schema_class_index_and_bitfield_semantics() {
 fn builtin_registries_are_valid_and_consistent() {
     let sensors = builtin_sensor_profiles();
     let recipes = builtin_product_recipes();
-    let packs = builtin_domain_packs();
 
     // Every scalar recipe compiles and matches its required_roles length.
     for recipe in &recipes {
@@ -136,7 +135,6 @@ fn builtin_registries_are_valid_and_consistent() {
     // OnceLock-backed borrowed registries match the owned constructors.
     assert_eq!(builtin_sensor_profiles_ref(), sensors.as_slice());
     assert_eq!(builtin_product_recipes_ref(), recipes.as_slice());
-    assert_eq!(builtin_domain_packs_ref(), packs.as_slice());
     assert!(
         builtin_qa_schemas_ref()
             .iter()
@@ -147,27 +145,4 @@ fn builtin_registries_are_valid_and_consistent() {
             .iter()
             .any(|s| s.id() == "landsat_qa_pixel")
     );
-
-    // Every DomainPack references valid sensor + recipe IDs.
-    for pack in &packs {
-        assert!(
-            sensors.iter().any(|s| s.id == pack.default_sensor_id),
-            "unknown sensor `{}` in pack `{}`",
-            pack.default_sensor_id,
-            pack.id
-        );
-        assert!(
-            recipes.iter().any(|r| r.id == pack.default_recipe_id),
-            "unknown default recipe `{}` in pack `{}`",
-            pack.default_recipe_id,
-            pack.id
-        );
-        for rid in &pack.recipe_ids {
-            assert!(
-                recipes.iter().any(|r| &r.id == rid),
-                "unknown recipe `{rid}` in pack `{}`",
-                pack.id
-            );
-        }
-    }
 }

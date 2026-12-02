@@ -67,12 +67,12 @@ pub(crate) use mosaic::{
 };
 #[cfg(test)]
 pub(crate) use persist::{
-    BandKeyWire, SavedBandMathEntry, SavedDiffStyle, SavedLocalRasterEntry, SavedRemoteCogEntry,
-    SavedTimelineEntry, SavedTimelineEpoch,
+    BandKeyWire, SavedBandMathEntry, SavedCatalogMosaicEntry, SavedDemMosaicEntry, SavedDiffStyle,
+    SavedLocalRasterEntry, SavedRemoteCogEntry, SavedTimelineEntry, SavedTimelineEpoch,
 };
 pub(crate) use persist::{
-    SavedBandAssetSource, SavedCatalogMosaicEntry, SavedDemMosaicEntry, SavedLayerEntry,
-    SavedRemoteAssetRef, SavedTimelineEpochSource, default_one_f32, default_true,
+    SavedBandAssetSource, SavedLayerEntry, SavedRemoteAssetRef, SavedTimelineEpochSource,
+    default_one_f32, default_true,
 };
 #[cfg(test)]
 pub(crate) use style::ReliefStyleSpec;

@@ -99,29 +99,6 @@ impl StacCogStreamSpec {
     }
 }
 
-/// UI-facing view of a built-in zero-auth COG sample scene.
-#[derive(Clone, Debug)]
-pub(crate) struct SampleSceneView {
-    pub(crate) title: &'static str,
-    pub(crate) description: &'static str,
-    pub(crate) cog_url: &'static str,
-    pub(crate) external_bands: Vec<ExternalBandMeta>,
-}
-
-impl SampleSceneView {
-    pub(crate) fn to_stream_spec(&self) -> StacCogStreamSpec {
-        StacCogStreamSpec {
-            url: RedactedUrl::new(self.cog_url),
-            title: self.title.to_owned(),
-            auth_mode: StacCogAuthMode::None,
-            external_bands: self.external_bands.clone(),
-            is_scl: false,
-            stac_item_href: None,
-            asset_key: None,
-        }
-    }
-}
-
 /// UI-facing view of one constituent COG asset in a 1-click STAC Band Math
 /// scene recipe.
 #[derive(Clone, Debug)]
@@ -141,17 +118,6 @@ pub(crate) struct StacRecipeView {
     pub(crate) short_label: String,
     pub(crate) button_label: String,
     pub(crate) tooltip: String,
-    pub(crate) bands: Vec<StacRecipeAssetView>,
-    pub(crate) qa: Option<StacRecipeAssetView>,
-    pub(crate) qa_schema: Option<QaMaskSchema>,
-}
-
-/// UI-facing view of a built-in zero-auth multi-band sample scene recipe.
-#[derive(Clone, Debug)]
-pub(crate) struct SampleRecipeView {
-    pub(crate) title: &'static str,
-    pub(crate) description: &'static str,
-    pub(crate) recipe_id: &'static str,
     pub(crate) bands: Vec<StacRecipeAssetView>,
     pub(crate) qa: Option<StacRecipeAssetView>,
     pub(crate) qa_schema: Option<QaMaskSchema>,
@@ -222,8 +188,6 @@ pub(crate) struct StacViewSnapshot<'a> {
     pub(crate) hovered_idx: Option<usize>,
     pub(crate) items: &'a [StacItemView],
     pub(crate) timeline_groups: &'a [StacTimelineGroupView],
-    pub(crate) sample_scenes: &'static [SampleSceneView],
-    pub(crate) sample_recipes: &'static [SampleRecipeView],
     pub(crate) custom_profiles: Vec<StacProfileView>,
 }
 

@@ -1,10 +1,10 @@
 //! Thin `eframe::App` shell coordinating globe input, GIS HUD layout,
-//! left Lenses & Sources sidebar (with Site switcher, Domain Packs, 1-click
-//! Lenses, Terrain Drape modifier, Sources checklist, and Advanced / EO Tools),
-//! viewport-docked Timeline Ribbon & Resolution/Metered HUD pill, split-screen
-//! swipe, cartographic PNG/GeoTIFF export, `session.json` / `sites.json` /
-//! `.veldmap.json` persistence, native file dialogs, geodesic measurement, AOI
-//! drawing, CRS overrides, and [`SceneState`] frame updates.
+//! left Lenses & Sources sidebar (with 1-click Lenses, Terrain Drape modifier,
+//! Sources checklist, and Advanced / EO Tools), viewport-docked Timeline Ribbon
+//! & Resolution/Metered HUD pill, split-screen swipe, cartographic PNG/GeoTIFF
+//! export, `session.json` / `.veldmap.json` persistence, native file dialogs,
+//! geodesic measurement, AOI drawing, CRS overrides, and [`SceneState`] frame
+//! updates.
 
 mod actions;
 mod close_guard;
@@ -76,17 +76,6 @@ use viewport_input::ViewportInteraction;
 
 const STATUS_NOTICE_DURATION: Duration = Duration::from_secs(4);
 const PNG_GPU_POLL_INTERVAL: Duration = Duration::from_millis(8);
-
-/// Default domain pack ID when none is persisted (`"explore"`).
-const DEFAULT_DOMAIN_PACK_ID: &str = "explore";
-
-/// Resolve a persisted or requested `domain_pack_id` against the built-in
-/// [`veldmap_core::domain::DomainPack`] registry, falling back to `"explore"`.
-pub(super) fn resolve_domain_pack_id(requested: Option<&str>) -> String {
-    requested
-        .and_then(veldmap_core::domain::find_domain_pack)
-        .map_or_else(|| DEFAULT_DOMAIN_PACK_ID.to_owned(), |pack| pack.id)
-}
 
 /// Auto-expiring status-bar toast notification.
 #[derive(Default)]
@@ -198,7 +187,6 @@ pub struct VeldmapApp {
     restore_tracker: SessionRestoreTracker,
     deferred_startup_session: Option<WorkspaceSnapshot>,
     workspace_basemap_override: Option<BasemapSelection>,
-    active_domain_pack_id: String,
     analytics_view: AnalyticsViewConfig,
     last_synced_analytics_gen: u64,
     draw_aoi_active: bool,
@@ -429,9 +417,9 @@ fn parse_cli_args_impl(
 }
 
 /// Resolve the effective active basemap for the current session: an ephemeral
-/// workspace override (from an activated `SavedSite` or `.veldmap.json`
-/// project) takes precedence over persisted `settings.active_basemap` without
-/// mutating global `settings.json`.
+/// workspace override (from an opened `.veldmap.json` project) takes precedence
+/// over persisted `settings.active_basemap` without mutating global
+/// `settings.json`.
 pub(super) fn effective_basemap_selection(
     settings_basemap: BasemapSelection,
     workspace_override: Option<BasemapSelection>,
@@ -583,8 +571,6 @@ impl VeldmapApp {
             .map_or_else(Camera::default, SavedCameraPose::to_camera);
 
         let clock_anchor_date = scene.scene_clock().active_date();
-        let active_domain_pack_id =
-            resolve_domain_pack_id(restored_session.workspace.domain_pack_id.as_deref());
         #[cfg(any(debug_assertions, feature = "dev-remote"))]
         let dev_remote = match dev_remote_startup {
             Some(ref cfg) => Some(
@@ -612,7 +598,6 @@ impl VeldmapApp {
             restore_tracker: SessionRestoreTracker::default(),
             deferred_startup_session: None,
             workspace_basemap_override: None,
-            active_domain_pack_id,
             analytics_view: AnalyticsViewConfig::default(),
             last_synced_analytics_gen: 0,
             draw_aoi_active: false,
@@ -725,7 +710,7 @@ impl VeldmapApp {
 
         let av = &self.analytics_view;
         let kpi_table = png_export::build_export_kpi_table(png_export::ExportKpiInputs {
-            domain_pack_id: &self.active_domain_pack_id,
+            is_parcel_table_active: self.panels.context_drawer.tab == ContextDrawerTab::ParcelTable,
             analytics_result: self.scene.analytics().result(),
             ref_epoch_pos: av.ref_epoch_pos,
             alert_config: av.alert_config,

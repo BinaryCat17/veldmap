@@ -1,10 +1,8 @@
-//! Built-in [`SensorProfile`], [`ProductRecipe`], and [`DomainPack`]
-//! registries.
+//! Built-in [`SensorProfile`] and [`ProductRecipe`] registries.
 //!
-//! Keeps all canonical sensor band aliases, QA schemas, spectral/terrain
-//! recipes, and domain packs in pure `veldmap-core` so STAC discovery,
-//! `CatalogMosaic`, Band Math, and Domain Workspaces share one drift-free
-//! source of truth.
+//! Keeps all canonical sensor band aliases, QA schemas, and spectral/terrain
+//! recipes in pure `veldmap-core` so STAC discovery, `CatalogMosaic`, and Band
+//! Math share one drift-free source of truth.
 
 use std::sync::OnceLock;
 
@@ -218,25 +216,6 @@ impl SensorProfile {
             .iter()
             .all(|role| self.aliases_for_role(role).is_some())
     }
-}
-
-/// Curated domain workspace configuration (`Explore`, `Agronomy`, `Forestry`, `Cadastral`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DomainPack {
-    /// Stable identifier (`"explore"`, `"agronomy"`, `"forestry"`, `"cadastral"`).
-    pub id: String,
-    /// Display name.
-    pub name: String,
-    /// Concise domain summary.
-    pub description: String,
-    /// Default primary sensor profile ID.
-    pub default_sensor_id: String,
-    /// Ordered product recipe IDs surfaced for this domain.
-    pub recipe_ids: Vec<String>,
-    /// Default active recipe ID.
-    pub default_recipe_id: String,
-    /// Whether terrain hillshade drape is enabled by default for this domain.
-    pub enable_terrain_drape: bool,
 }
 
 fn s(v: &str) -> String {
@@ -648,64 +627,6 @@ pub fn builtin_product_recipes() -> Vec<ProductRecipe> {
     ]
 }
 
-/// Built-in [`DomainPack`] registry (`Explore`, `Agronomy`, `Forestry`, `Cadastral`).
-#[must_use]
-pub fn builtin_domain_packs() -> Vec<DomainPack> {
-    vec![
-        DomainPack {
-            id: s("explore"),
-            name: s("Explore"),
-            description: s("General planetary & multispectral EO exploration"),
-            default_sensor_id: s("sentinel-2-l2a"),
-            recipe_ids: sv(&[
-                "true_color",
-                "ndvi",
-                "ndwi",
-                "nbr",
-                "ndsi",
-                "false_color_nir",
-                "swir",
-            ]),
-            default_recipe_id: s("true_color"),
-            enable_terrain_drape: false,
-        },
-        DomainPack {
-            id: s("agronomy"),
-            name: s("Agronomy"),
-            description: s("Crop vigor, chlorophyll, moisture & soil-adjusted indices"),
-            default_sensor_id: s("sentinel-2-l2a"),
-            recipe_ids: sv(&["ndvi", "ndre", "ndmi", "evi", "savi", "msavi", "true_color"]),
-            default_recipe_id: s("ndvi"),
-            enable_terrain_drape: false,
-        },
-        DomainPack {
-            id: s("forestry"),
-            name: s("Forestry"),
-            description: s("Burn severity (dNBR = Pre - Post), canopy moisture & CHM"),
-            default_sensor_id: s("sentinel-2-l2a"),
-            recipe_ids: sv(&[
-                "nbr",
-                "ndvi",
-                "ndmi",
-                "chm",
-                "false_color_nir",
-                "true_color",
-            ]),
-            default_recipe_id: s("nbr"),
-            enable_terrain_drape: true,
-        },
-        DomainPack {
-            id: s("cadastral"),
-            name: s("Cadastral"),
-            description: s("High-resolution orthophoto, parcel inspection & terrain context"),
-            default_sensor_id: s("sentinel-2-l2a"),
-            recipe_ids: sv(&["true_color", "ndvi", "chm"]),
-            default_recipe_id: s("true_color"),
-            enable_terrain_drape: true,
-        },
-    ]
-}
-
 /// Cached read-only slice of built-in [`SensorProfile`]s (`OnceLock`, zero
 /// per-call heap allocations).
 #[must_use]
@@ -720,14 +641,6 @@ pub fn builtin_sensor_profiles_ref() -> &'static [SensorProfile] {
 pub fn builtin_product_recipes_ref() -> &'static [ProductRecipe] {
     static RECIPES: OnceLock<Vec<ProductRecipe>> = OnceLock::new();
     RECIPES.get_or_init(builtin_product_recipes)
-}
-
-/// Cached read-only slice of built-in [`DomainPack`]s (`OnceLock`, zero
-/// per-call heap allocations).
-#[must_use]
-pub fn builtin_domain_packs_ref() -> &'static [DomainPack] {
-    static PACKS: OnceLock<Vec<DomainPack>> = OnceLock::new();
-    PACKS.get_or_init(builtin_domain_packs)
 }
 
 /// Cached read-only slice of distinct built-in [`QaMaskSchema`] presets
@@ -816,14 +729,5 @@ pub fn find_product_recipe(id: &str) -> Option<ProductRecipe> {
     builtin_product_recipes_ref()
         .iter()
         .find(|r| r.id.eq_ignore_ascii_case(id))
-        .cloned()
-}
-
-/// Look up a built-in [`DomainPack`] by `id` (case-insensitive).
-#[must_use]
-pub fn find_domain_pack(id: &str) -> Option<DomainPack> {
-    builtin_domain_packs_ref()
-        .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(id))
         .cloned()
 }

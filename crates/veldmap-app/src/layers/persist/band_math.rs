@@ -135,15 +135,6 @@ impl SavedBandMathEntry {
         }
     }
 
-    pub(crate) fn has_remote_asset(&self) -> bool {
-        self.bands.iter().chain(self.qa.iter()).any(|src| {
-            matches!(
-                src,
-                SavedBandAssetSource::Remote { .. } | SavedBandAssetSource::DemMosaic { .. }
-            )
-        })
-    }
-
     pub(super) fn sanitize(&mut self) -> bool {
         self.opacity = clamp_opacity(self.opacity);
         self.style.sanitize();

@@ -241,7 +241,6 @@ impl VeldmapApp {
         let query = self.panels.toolbar.omnibar.query().to_owned();
         let _ = self.omnibar.update_local(
             &query,
-            self.storage.sites(),
             &self.storage.session().bookmarks,
             self.scene.vectors(),
         );
@@ -556,8 +555,6 @@ impl VeldmapApp {
         if !self.panels.sidebar_open {
             return false;
         }
-        let active_domain_pack = self.active_domain_pack();
-        let saved_sites = self.storage.sites().to_vec();
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
@@ -566,9 +563,6 @@ impl VeldmapApp {
         let (out, _panel_rect) = show_sidebar_panel(
             ui,
             SidebarInputs {
-                active_domain_pack: &active_domain_pack,
-                saved_sites: &saved_sites,
-                offline_mode: self.scene.is_offline(),
                 active_eo_tool: self.panels.eo_tools.active_tool,
                 layer_summaries: &layer_summaries,
                 vector_summaries: &vector_summaries,
@@ -579,7 +573,7 @@ impl VeldmapApp {
                 state: &mut self.panels.sidebar,
             },
         );
-        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions, frame);
+        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions);
         needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
         if out.close_requested {
             self.close_sidebar();
@@ -715,7 +709,6 @@ impl VeldmapApp {
         if !self.panels.context_drawer.open {
             return false;
         }
-        let active_domain_pack = self.active_domain_pack();
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let layers = self.scene.overlays().layer_list_entries();
         let aois = self.scene.vectors().polygon_aoi_options();
@@ -748,8 +741,6 @@ impl VeldmapApp {
         let (actions, _rect) = show_context_drawer(
             ui,
             ContextDrawerInputs {
-                active_domain_pack: &active_domain_pack,
-                temporal_mode: self.scene.scene_clock().mode(),
                 offline_mode: self.scene.is_offline(),
                 layer_summaries: &layer_summaries,
                 layers: &layers,

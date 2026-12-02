@@ -27,7 +27,6 @@ use crate::vectors::VectorStyle;
 use crate::{clamp_opacity, clamp_unit_ratio};
 
 use super::settings::{BasemapSelection, CUSTOM_MAX_LEVEL_RANGE};
-use super::sites::is_known_builtin_aoi;
 
 /// Current on-disk schema version for both `session.json` and portable
 /// `.veldmap.json` project files (`v1`: unified [`WorkspaceSnapshot`] with
@@ -135,15 +134,12 @@ impl SavedXyzOverlayEntry {
     }
 }
 
-/// Saved read-only vector layer entry (GeoJSON, GeoPackage, or Shapefile, or
-/// built-in synthetic starter AOI) with per-feature styling and label
-/// configuration.
+/// Saved vector layer entry (GeoJSON, GeoPackage, or Shapefile) with
+/// per-feature styling and label configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedVectorEntry {
     pub(crate) path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) builtin_aoi_id: Option<String>,
     /// Optional sub-layer name reserved for multi-layer GeoPackage (`.gpkg`)
     /// addressing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,7 +158,6 @@ impl Default for SavedVectorEntry {
     fn default() -> Self {
         Self {
             path: PathBuf::new(),
-            builtin_aoi_id: None,
             layer_name: None,
             visible: true,
             opacity: 1.0,
@@ -394,7 +389,6 @@ fn remap_saved_swipe(swipe: &mut Option<SavedSwipeState>, index_map: &[Option<us
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct WorkspaceSnapshotWire {
-    domain_pack_id: Option<String>,
     #[serde(deserialize_with = "deserialize_lossy_opt")]
     basemap: Option<BasemapSelection>,
     #[serde(deserialize_with = "deserialize_lossy_tagged_vec_slots")]
@@ -407,13 +401,10 @@ struct WorkspaceSnapshotWire {
     scene_clock: Option<SceneClockWire>,
 }
 
-/// Unified workspace state shared identically by [`AppSession`], portable
-/// [`super::project::ProjectFile`] (`#[serde(flatten)]`), and
-/// [`super::sites::SavedSite`].
+/// Unified workspace state shared identically by [`AppSession`] and portable
+/// [`super::project::ProjectFile`] (`#[serde(flatten)]`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct WorkspaceSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) domain_pack_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) basemap: Option<BasemapSelection>,
     pub(crate) open_layers: Vec<SavedLayerEntry>,
@@ -448,7 +439,6 @@ impl<'de> Deserialize<'de> for WorkspaceSnapshot {
         let mut swipe = wire.swipe;
         remap_saved_swipe(&mut swipe, &index_map);
         Ok(Self {
-            domain_pack_id: wire.domain_pack_id,
             basemap: wire.basemap,
             open_layers,
             open_vectors: wire.open_vectors,
@@ -465,12 +455,6 @@ impl WorkspaceSnapshot {
     /// Normalize bounds, sanitize all remote URLs, drop invalid entries, and
     /// remap (or clear) [`SavedSwipeState`] positional layer indices.
     pub(crate) fn normalize(&mut self) {
-        self.domain_pack_id = self
-            .domain_pack_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
         let mut kept_layers = Vec::with_capacity(self.open_layers.len());
         let mut index_map = Vec::with_capacity(self.open_layers.len());
         for mut entry in std::mem::take(&mut self.open_layers) {
@@ -485,19 +469,13 @@ impl WorkspaceSnapshot {
         self.open_layers = kept_layers;
         remap_saved_swipe(&mut self.swipe, &index_map);
         self.open_vectors.retain_mut(|v| {
-            v.builtin_aoi_id = v
-                .builtin_aoi_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| is_known_builtin_aoi(id))
-                .map(str::to_owned);
             v.layer_name = v
                 .layer_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let keep = !v.path.as_os_str().is_empty() || v.builtin_aoi_id.is_some();
+            let keep = !v.path.as_os_str().is_empty();
             if keep {
                 v.opacity = clamp_opacity(v.opacity);
                 v.style.sanitize();
@@ -525,10 +503,6 @@ impl WorkspaceSnapshot {
 }
 
 /// Durable workstation session persisted in `session.json`.
-///
-/// User-authored saved Sites are stored separately in `sites.json`
-/// ([`super::sites::SavedSitesFile`]) so session churn or corruption never
-/// affects saved Sites.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AppSession {
     #[serde(deserialize_with = "deserialize_v1_version")]

@@ -59,17 +59,13 @@ fn initial_vector_edit_tool(
 }
 
 /// Return `true` when `id` is an untouched 0-feature auto-created `Drawn AOI`
-/// layer (no backing file, not a starter builtin AOI, not dirty, zero features).
+/// layer (no backing file, not dirty, zero features).
 fn is_untouched_empty_drawn_aoi(vectors: &VectorManager, id: VectorLayerId) -> bool {
-    let Some((path, format, builtin_aoi_id, dirty, _name)) = vectors.layer_meta(id) else {
+    let Some((path, format, dirty, _name)) = vectors.layer_meta(id) else {
         return false;
     };
     let is_empty = vectors.table(id).is_some_and(|t| t.is_empty());
-    format == VectorFormatKind::DrawnAoi
-        && path.as_os_str().is_empty()
-        && builtin_aoi_id.is_none()
-        && !dirty
-        && is_empty
+    format == VectorFormatKind::DrawnAoi && path.as_os_str().is_empty() && !dirty && is_empty
 }
 
 /// Exit interactive vector editing and auto-discard an untouched 0-feature

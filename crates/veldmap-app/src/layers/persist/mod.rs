@@ -277,16 +277,6 @@ impl SavedLayerEntry {
         }
     }
 
-    /// Return `true` if this entry references any remote HTTP/STAC/DEM asset.
-    pub(crate) fn has_remote_source(&self) -> bool {
-        match self {
-            Self::LocalRaster(_) => false,
-            Self::RemoteCog(_) | Self::DemMosaic(_) | Self::CatalogMosaic(_) => true,
-            Self::BandMath(e) => e.has_remote_asset(),
-            Self::Timeline(e) => e.has_remote_asset(),
-        }
-    }
-
     /// Transform persisted `auth_mode` on every remote asset inside this entry
     /// using caller-supplied policy `map_mode` (keeping STAC origin-fencing
     /// rules outside persistence types).

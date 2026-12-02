@@ -1,5 +1,5 @@
 //! Data-driven EO domain abstractions: [`QaMaskSchema`], [`SensorProfile`],
-//! [`ProductRecipe`], and [`DomainPack`].
+//! and [`ProductRecipe`].
 
 mod qa;
 mod registry;
@@ -9,12 +9,10 @@ pub use qa::{
     QaBitDef, QaClassDef, QaMaskSchema,
 };
 pub use registry::{
-    BandSpec, DomainPack, OPTICAL_BAND_ROLES, ProductRecipe, RecipeKind, SensorProfile,
-    band_role_display_name, builtin_domain_packs, builtin_domain_packs_ref,
+    BandSpec, OPTICAL_BAND_ROLES, ProductRecipe, RecipeKind, SensorProfile, band_role_display_name,
     builtin_product_recipes, builtin_product_recipes_ref, builtin_qa_schemas_ref,
-    builtin_sensor_profiles, builtin_sensor_profiles_ref, default_ndvi_recipe, find_domain_pack,
-    find_product_recipe, find_sensor_profile, find_sensor_profile_by_collection,
-    find_sensor_profile_by_platform,
+    builtin_sensor_profiles, builtin_sensor_profiles_ref, default_ndvi_recipe, find_product_recipe,
+    find_sensor_profile, find_sensor_profile_by_collection, find_sensor_profile_by_platform,
 };
 
 #[cfg(test)]

@@ -13,8 +13,7 @@ use crate::omnibar::types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier, Onlin
 use super::settings::SettingsTab;
 use super::widgets::submitted_with_enter;
 use super::{
-    BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, SELECTION_ACCENT_COLOR,
-    WARN_TEXT_COLOR, WorkspaceCommand,
+    BADGE_CLOUD_COLOR, ERROR_TEXT_COLOR, SELECTION_ACCENT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
 };
 
 /// User intent emitted by the Omnibar widget and handled by `VeldmapApp`.
@@ -90,7 +89,6 @@ impl OmnibarUiState {
 fn tier_badge_color(tier: OmnibarTier) -> egui::Color32 {
     match tier {
         OmnibarTier::Coordinates => BADGE_CLOUD_COLOR,
-        OmnibarTier::Site => BADGE_RECIPE_COLOR,
         OmnibarTier::Bookmark => SELECTION_ACCENT_COLOR,
         OmnibarTier::VectorFeature => egui::Color32::from_rgb(199, 153, 255),
         OmnibarTier::OfflineGazetteer => egui::Color32::from_rgb(170, 200, 225),
@@ -119,7 +117,7 @@ pub(crate) fn show_omnibar(
         egui::TextEdit::singleline(&mut state.query)
             .id_salt("omnibar_search_input")
             .desired_width(input_width)
-            .hint_text("Search coords, MGRS, Site, parcel, or place…"),
+            .hint_text("Search coords, MGRS, bookmark, parcel, or place…"),
     );
 
     let query_changed = edit_resp.changed();

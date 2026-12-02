@@ -16,9 +16,7 @@ use crate::vectors::FeatureRef;
 pub(crate) enum OmnibarTier {
     /// Tier 1: Decimal degrees, DMS, or MGRS (`parse_location`).
     Coordinates,
-    /// Tier 2a: Curated starter Site or user-pinned Saved Site.
-    Site,
-    /// Tier 2b: Saved camera bookmark.
+    /// Tier 2: Saved camera bookmark.
     Bookmark,
     /// Tier 3: Loaded vector parcel / field feature (`FeatureTable`).
     VectorFeature,
@@ -33,7 +31,6 @@ impl OmnibarTier {
     pub(crate) const fn badge_label(self) -> &'static str {
         match self {
             Self::Coordinates => "Coords",
-            Self::Site => "Site",
             Self::Bookmark => "Bookmark",
             Self::VectorFeature => "Parcel",
             Self::OfflineGazetteer => "Place (offline)",
@@ -47,10 +44,6 @@ impl OmnibarTier {
 pub(crate) enum OmnibarTarget {
     /// Fly camera to a parsed DD/DMS/MGRS coordinate.
     Location(ParsedLocation),
-    /// Activate a curated built-in starter Site preset by stable ID.
-    StarterSite { id: String },
-    /// Activate a user-pinned Saved Site by stable ID.
-    SavedSite { id: String },
     /// Fly camera to a saved camera bookmark pose.
     Bookmark(CameraBookmark),
     /// Focus and highlight a feature inside a loaded vector layer.

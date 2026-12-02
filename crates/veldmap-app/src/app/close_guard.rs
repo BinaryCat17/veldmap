@@ -1,13 +1,11 @@
 //! Pure dirty-state close & destructive-action guard (`CloseGuard`) wired
 //! into `eframe::App::logic(ctx, frame)` (handling minimized/occluded close
 //! requests where `eframe 0.37` skips `App::ui`) as well as workspace-replacing
-//! transitions (`apply_site`, `apply_loaded_project`, `VectorEdit::Remove`).
+//! transitions (`apply_loaded_project`, `VectorEdit::Remove`).
 
 use std::path::PathBuf;
 
-use crate::stac::AuthTrust;
 use crate::storage::project::ProjectFile;
-use crate::storage::sites::SavedSite;
 use crate::ui::vector_editor::UnsavedChangesPrompt;
 use crate::vectors::VectorLayerId;
 
@@ -16,10 +14,6 @@ use crate::vectors::VectorLayerId;
 #[derive(Clone, Debug)]
 pub(super) enum PendingDestructiveAction {
     CloseApp,
-    ApplySite {
-        site: Box<SavedSite>,
-        trust: AuthTrust,
-    },
     ApplyProject {
         project: Box<ProjectFile>,
         source_path: PathBuf,
@@ -33,7 +27,6 @@ impl PendingDestructiveAction {
     fn prompt_title(&self) -> &'static str {
         match self {
             Self::CloseApp => "Unsaved Boundary Edits — Close VeldMap?",
-            Self::ApplySite { .. } => "Unsaved Boundary Edits — Switch Site?",
             Self::ApplyProject { .. } => "Unsaved Boundary Edits — Load Project?",
             Self::RemoveVectorLayer { .. } => "Unsaved Boundary Edits — Remove Layer?",
         }
@@ -42,7 +35,6 @@ impl PendingDestructiveAction {
     fn discard_button_label(&self) -> &'static str {
         match self {
             Self::CloseApp => "Discard & Close",
-            Self::ApplySite { .. } => "Discard & Switch Site",
             Self::ApplyProject { .. } => "Discard & Load Project",
             Self::RemoveVectorLayer { .. } => "Discard & Remove",
         }
@@ -53,7 +45,7 @@ impl PendingDestructiveAction {
     pub(super) const fn target_vector_id(&self) -> Option<VectorLayerId> {
         match self {
             Self::RemoveVectorLayer { id } => Some(*id),
-            Self::CloseApp | Self::ApplySite { .. } | Self::ApplyProject { .. } => None,
+            Self::CloseApp | Self::ApplyProject { .. } => None,
         }
     }
 }
@@ -70,8 +62,8 @@ pub(super) enum CloseDecision {
     CancelCloseAndPrompt,
 }
 
-/// Pure, unit-tested state machine guarding window close, Site switches,
-/// project loads, and dirty vector layer removal.
+/// Pure, unit-tested state machine guarding window close, project loads, and
+/// dirty vector layer removal.
 #[derive(Default)]
 pub(super) struct CloseGuard {
     pending: Option<PendingDestructiveAction>,
@@ -223,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn close_guard_intercepts_remove_site_and_resumes_after_save() {
+    fn close_guard_intercepts_remove_vector_layer_and_resumes_after_save() {
         let mut guard = CloseGuard::default();
         let id = VectorLayerId::from_raw_for_test(7);
 

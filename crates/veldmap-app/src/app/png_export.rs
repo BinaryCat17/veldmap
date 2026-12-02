@@ -16,8 +16,8 @@ use veldmap_core::expr::DiffSign;
 use veldmap_core::sync::{Wakeup, lock_unpoisoned};
 
 use crate::analytics::{
-    AgronomyAlertConfig, AnalyticsResult, FieldAlertStatus, ZonalSortColumn,
-    build_zonal_summary_rows, sort_zonal_summary_rows,
+    AnalyticsResult, FieldAlertStatus, ZonalAlertConfig, ZonalSortColumn, build_zonal_summary_rows,
+    sort_zonal_summary_rows,
 };
 use crate::clamp_unit_ratio;
 use crate::colormap::ColorbarInfo;
@@ -668,14 +668,13 @@ pub(super) fn build_default_export_caption_and_provenance(
     (caption, provenance)
 }
 
-/// Inputs for projecting the active workspace table (Agronomy Leaderboard,
-/// Forestry Stand Table, or Cadastral Parcel Table) into a plain
-/// [`ExportKpiTable`] DTO.
+/// Inputs for projecting the active workspace table (Zonal Statistics or
+/// Attribute / Parcel Table) into a plain [`ExportKpiTable`] DTO.
 pub(super) struct ExportKpiInputs<'a> {
-    pub(super) domain_pack_id: &'a str,
+    pub(super) is_parcel_table_active: bool,
     pub(super) analytics_result: Option<&'a AnalyticsResult>,
     pub(super) ref_epoch_pos: Option<usize>,
-    pub(super) alert_config: AgronomyAlertConfig,
+    pub(super) alert_config: ZonalAlertConfig,
     pub(super) zonal_sort: (ZonalSortColumn, bool),
     pub(super) parcel_table: Option<&'a ParcelTableView>,
 }
@@ -688,13 +687,16 @@ fn kpi_col(label: impl Into<String>, align_right: bool, monospace: bool) -> Expo
     }
 }
 
-/// Project the active domain's KPI table into a bounded [`ExportKpiTable`]
-/// (max [`MAX_EXPORT_KPI_ROWS`] rows with exact `total_rows` for `"+N more"`).
+/// Project the active workspace KPI table into a bounded [`ExportKpiTable`]
+/// (max [`MAX_EXPORT_KPI_ROWS`] rows with exact `total_rows` for `"+N more"`),
+/// driven strictly by whether the parcel/attribute table tab is active and by
+/// the presence of joined `slope_mean_deg` / `severity` columns in zonal
+/// results.
 pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<ExportKpiTable> {
-    let want_cadastral = inputs.domain_pack_id == "cadastral"
+    let want_parcels = inputs.is_parcel_table_active
         || (inputs.analytics_result.is_none() && inputs.parcel_table.is_some());
 
-    if !want_cadastral
+    if !want_parcels
         && let Some(AnalyticsResult::Zonal(zonal)) = inputs.analytics_result
         && !zonal.polygons.is_empty()
     {
@@ -706,7 +708,11 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
             zonal.layer_name, zonal.formula_or_band
         ));
 
-        let (title, columns, projected) = if inputs.domain_pack_id == "forestry" {
+        let has_terrain_or_severity = rows
+            .iter()
+            .any(|r| r.slope_mean_deg.is_some() || r.severity.is_some());
+
+        let (title, columns, projected) = if has_terrain_or_severity {
             let projected = rows
                 .into_iter()
                 .take(MAX_EXPORT_KPI_ROWS)
@@ -724,13 +730,13 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
                 })
                 .collect();
             let columns = vec![
-                kpi_col("Stand", false, false),
+                kpi_col("Polygon", false, false),
                 kpi_col("Area ha", true, true),
                 kpi_col(zonal.formula_or_band.clone(), true, true),
                 kpi_col("Slope", true, true),
                 kpi_col("Status", true, false),
             ];
-            ("Forestry Stand Table", columns, projected)
+            ("Zonal Terrain & Severity Summary", columns, projected)
         } else {
             let projected = rows
                 .into_iter()
@@ -753,14 +759,14 @@ pub(super) fn build_export_kpi_table(inputs: ExportKpiInputs<'_>) -> Option<Expo
                 })
                 .collect();
             let columns = vec![
-                kpi_col("Field", false, false),
+                kpi_col("Polygon", false, false),
                 kpi_col("Area ha", true, true),
                 kpi_col("Mean", true, true),
                 kpi_col("\u{0394} Ref", true, true),
                 kpi_col("QA%", true, true),
                 kpi_col("Alert", true, false),
             ];
-            ("Agronomy Field Leaderboard", columns, projected)
+            ("Zonal Statistics Summary", columns, projected)
         };
 
         return Some(ExportKpiTable {

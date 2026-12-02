@@ -656,30 +656,65 @@ fn antimeridian_polyline_label_anchor_unwinds_longitude() {
     );
 }
 
-#[test]
-fn unified_click_feature_ref_selection_highlight_and_builtin_aoi_persistence() {
-    use crate::storage::sites::{BUILTIN_AOI_AGRONOMY, build_builtin_aoi_table};
+fn make_test_polygon_table(
+    crs: CrsSpec,
+    rows: &[(&str, &str, &str, f64, f64, f64, f64)],
+) -> FeatureTable {
+    let mut builder =
+        FeatureTableBuilder::new(crs, vec![ColumnSchema::new("zoning", AttributeType::Text)])
+            .expect("test polygon builder");
+    for &(fid, fname, zoning, lat0, lon0, dlat, dlon) in rows {
+        builder
+            .push_row(
+                Some(fid.to_owned()),
+                Some(fname.to_owned()),
+                Some(GeoJsonGeometry::Polygon(make_rect_poly(
+                    lat0, lon0, dlat, dlon,
+                ))),
+                vec![AttributeValue::Text(zoning.to_owned())],
+            )
+            .expect("push test polygon");
+    }
+    builder.finish()
+}
 
+#[test]
+fn unified_click_feature_ref_selection_highlight_and_layer_persistence() {
     let shutdown = CancelToken::new();
     let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
-    let (name, table) = build_builtin_aoi_table(BUILTIN_AOI_AGRONOMY).expect("agronomy demo AOI");
-    let (layer_id, bounds) = mgr.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: BUILTIN_AOI_AGRONOMY.to_owned(),
-        name,
-        table,
-        visible: true,
-        opacity: 0.9,
-        outline_only: true,
-        style: VectorStyle::default(),
-    });
+    let table = make_test_polygon_table(
+        CrsSpec::wgs84(),
+        &[
+            (
+                "F-101",
+                "Field 101",
+                "Arable",
+                42.032,
+                -93.635,
+                0.008,
+                0.014,
+            ),
+            (
+                "F-102",
+                "Field 102",
+                "Arable",
+                42.042,
+                -93.635,
+                0.008,
+                0.014,
+            ),
+        ],
+    );
+    let path = PathBuf::from("/tmp/fields_test.geojson");
+    let (layer_id, bounds) =
+        mgr.add_test_table(path.clone(), table, true, 0.9, true, VectorStyle::default());
     assert!(bounds.is_some());
     assert!(mgr.is_persisted(layer_id));
 
-    // Persisted entries include the builtin_aoi_id with empty path.
+    // Persisted entries include the file path.
     let saved: Vec<_> = mgr.saved_entries_iter().collect();
     assert_eq!(saved.len(), 1);
-    assert!(saved[0].path.as_os_str().is_empty());
-    assert_eq!(saved[0].builtin_aoi_id, Some(BUILTIN_AOI_AGRONOMY));
+    assert_eq!(saved[0].path, path.as_path());
 
     // Clicking inside Field F-101 (42.032..42.040, -93.635..-93.621) yields a
     // hit carrying FeatureRef { layer_id, row_index: 0 }.
@@ -714,21 +749,49 @@ fn unified_click_feature_ref_selection_highlight_and_builtin_aoi_persistence() {
 
 #[test]
 fn analytics_color_override_honors_outline_only_and_restores_persisted_style() {
-    use crate::storage::sites::{BUILTIN_AOI_AGRONOMY, build_builtin_aoi_table};
-
     let shutdown = CancelToken::new();
     let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
-    let (name, table) = build_builtin_aoi_table(BUILTIN_AOI_AGRONOMY).expect("agronomy demo AOI");
+    let table = make_test_polygon_table(
+        CrsSpec::wgs84(),
+        &[
+            (
+                "F-101",
+                "Field 101",
+                "Arable",
+                42.032,
+                -93.635,
+                0.008,
+                0.014,
+            ),
+            (
+                "F-102",
+                "Field 102",
+                "Arable",
+                42.042,
+                -93.635,
+                0.008,
+                0.014,
+            ),
+            (
+                "F-103",
+                "Field 103",
+                "Pasture",
+                42.052,
+                -93.635,
+                0.008,
+                0.014,
+            ),
+        ],
+    );
     let row_count = table.len();
-    let (layer_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: BUILTIN_AOI_AGRONOMY.to_owned(),
-        name,
+    let (layer_id, _) = mgr.add_test_table(
+        PathBuf::from("/tmp/fields_a.geojson"),
         table,
-        visible: true,
-        opacity: 0.9,
-        outline_only: true,
-        style: VectorStyle::default(),
-    });
+        true,
+        0.9,
+        true,
+        VectorStyle::default(),
+    );
 
     // Baseline: outline_only == true suppresses polygon fill (alpha == 0.0).
     let draw0 = mgr.draw_layers();
@@ -763,19 +826,22 @@ fn analytics_color_override_honors_outline_only_and_restores_persisted_style() {
 
     // Applying a choropleth on a sibling layer clears the previous layer's
     // override in the same pass without mutating geometry_rev.
-    let (cad_name, cad_table) =
-        build_builtin_aoi_table(crate::storage::sites::BUILTIN_AOI_CADASTRAL)
-            .expect("cadastral demo AOI");
+    let cad_table = make_test_polygon_table(
+        CrsSpec::from_epsg(32632).expect("epsg 32632"),
+        &[
+            ("P-01", "Parcel 1", "Residential", 47.37, 8.54, 0.005, 0.005),
+            ("P-02", "Parcel 2", "Alpine", 47.38, 8.54, 0.005, 0.005),
+        ],
+    );
     let cad_rows = cad_table.len();
-    let (other_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: crate::storage::sites::BUILTIN_AOI_CADASTRAL.to_owned(),
-        name: cad_name,
-        table: cad_table,
-        visible: true,
-        opacity: 0.9,
-        outline_only: true,
-        style: VectorStyle::default(),
-    });
+    let (other_id, _) = mgr.add_test_table(
+        PathBuf::from("/tmp/parcels_b.geojson"),
+        cad_table,
+        true,
+        0.9,
+        true,
+        VectorStyle::default(),
+    );
     assert!(mgr.set_analytics_color_override(
         other_id,
         Some(Arc::new(vec![[220, 80, 60, 150]; cad_rows]))
@@ -802,23 +868,44 @@ fn analytics_color_override_honors_outline_only_and_restores_persisted_style() {
 
 #[test]
 fn vector_layer_summary_projects_datum_warning_web_mercator_and_parcel_table() {
-    use crate::storage::sites::{BUILTIN_AOI_CADASTRAL, build_builtin_aoi_table};
-
     let shutdown = CancelToken::new();
     let mut mgr = VectorManager::new(Arc::new(|| {}), shutdown.clone());
 
-    // 1. Cadastral starter site (EPSG:32632): planar & geodesic side-by-side.
-    let (cad_name, cad_table) =
-        build_builtin_aoi_table(BUILTIN_AOI_CADASTRAL).expect("cadastral table");
-    let (cad_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: BUILTIN_AOI_CADASTRAL.to_owned(),
-        name: cad_name,
-        table: cad_table,
-        visible: true,
-        opacity: 0.85,
-        outline_only: false,
-        style: VectorStyle::default(),
-    });
+    // 1. Projected UTM parcel table (EPSG:32632): planar & geodesic side-by-side.
+    let cad_table = make_test_polygon_table(
+        CrsSpec::from_epsg(32632).expect("epsg 32632"),
+        &[
+            (
+                "P-01",
+                "Parcel 1",
+                "Residential",
+                47.370,
+                8.540,
+                0.004,
+                0.004,
+            ),
+            (
+                "P-02",
+                "Parcel 2",
+                "Commercial",
+                47.375,
+                8.540,
+                0.004,
+                0.004,
+            ),
+            ("P-03", "Parcel 3", "Alpine", 47.380, 8.540, 0.004, 0.004),
+            ("P-04", "Parcel 4", "Forest", 47.385, 8.540, 0.004, 0.004),
+            ("P-05", "Parcel 5", "Civic", 47.390, 8.540, 0.004, 0.004),
+        ],
+    );
+    let (cad_id, _) = mgr.add_test_table(
+        PathBuf::from("/tmp/parcels_utm32.geojson"),
+        cad_table,
+        true,
+        0.85,
+        false,
+        VectorStyle::default(),
+    );
     let view = mgr.parcel_table_view(cad_id).expect("parcel table view");
     assert_eq!(view.source_crs_label.as_deref(), Some("EPSG:32632"));
     assert_eq!(view.total_feature_count, 5);
@@ -842,51 +929,31 @@ fn vector_layer_summary_projects_datum_warning_web_mercator_and_parcel_table() {
     );
 
     // 2. EPSG:3857 Web Mercator & NAD83 EPSG:4269 datum warning summaries.
-    let mut merc_b =
-        FeatureTableBuilder::new(CrsSpec::from_epsg(3857).expect("epsg 3857"), Vec::new())
-            .expect("merc builder");
-    merc_b
-        .push_row(
-            Some("M-1".into()),
-            None,
-            Some(GeoJsonGeometry::Polygon(make_rect_poly(
-                46.0, 9.0, 0.01, 0.01,
-            ))),
-            Vec::new(),
-        )
-        .expect("push merc");
-    let (merc_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: "test_merc".to_owned(),
-        name: "Mercator".to_owned(),
-        table: merc_b.finish(),
-        visible: true,
-        opacity: 1.0,
-        outline_only: false,
-        style: VectorStyle::default(),
-    });
+    let merc_table = make_test_polygon_table(
+        CrsSpec::from_epsg(3857).expect("epsg 3857"),
+        &[("M-1", "Mercator", "Test", 46.0, 9.0, 0.01, 0.01)],
+    );
+    let (merc_id, _) = mgr.add_test_table(
+        PathBuf::from("/tmp/merc.geojson"),
+        merc_table,
+        true,
+        1.0,
+        false,
+        VectorStyle::default(),
+    );
 
-    let mut nad_b =
-        FeatureTableBuilder::new(CrsSpec::from_epsg(4269).expect("epsg 4269"), Vec::new())
-            .expect("nad83 builder");
-    nad_b
-        .push_row(
-            Some("N-1".into()),
-            None,
-            Some(GeoJsonGeometry::Polygon(make_rect_poly(
-                42.0, -93.0, 0.01, 0.01,
-            ))),
-            Vec::new(),
-        )
-        .expect("push nad83");
-    let (nad_id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: "test_nad83".to_owned(),
-        name: "NAD83".to_owned(),
-        table: nad_b.finish(),
-        visible: true,
-        opacity: 1.0,
-        outline_only: false,
-        style: VectorStyle::default(),
-    });
+    let nad_table = make_test_polygon_table(
+        CrsSpec::from_epsg(4269).expect("epsg 4269"),
+        &[("N-1", "NAD83", "Test", 42.0, -93.0, 0.01, 0.01)],
+    );
+    let (nad_id, _) = mgr.add_test_table(
+        PathBuf::from("/tmp/nad83.geojson"),
+        nad_table,
+        true,
+        1.0,
+        false,
+        VectorStyle::default(),
+    );
 
     let sums = mgr.summaries();
     let merc_sum = sums.iter().find(|s| s.id == merc_id).expect("merc summary");
@@ -937,15 +1004,14 @@ fn parcel_table_view_supports_over_5000_rows_lazily_without_truncation() {
             )
             .expect("push row");
     }
-    let (id, _) = mgr.add_builtin_aoi(BuiltinAoiRequest {
-        builtin_aoi_id: "large_parcel_test".to_owned(),
-        name: "Large Parcels".to_owned(),
-        table: builder.finish(),
-        visible: true,
-        opacity: 1.0,
-        outline_only: false,
-        style: VectorStyle::default(),
-    });
+    let (id, _) = mgr.add_test_table(
+        PathBuf::from("/tmp/large_parcels.geojson"),
+        builder.finish(),
+        true,
+        1.0,
+        false,
+        VectorStyle::default(),
+    );
 
     let view = mgr.parcel_table_view(id).expect("parcel table view");
     assert_eq!(view.total_feature_count, 5_500);

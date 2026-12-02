@@ -18,9 +18,7 @@ use super::aoi::{AoiState, VectorOverlayStyle, build_vector_layer};
 use super::pagination::{PaginationState, SearchFlight};
 use super::timeline::{StacTimelineGroupView, build_timeline_groups};
 use super::types::{StacProfileView, StacSearchRequest};
-use super::views::{
-    build_item_view, builtin_sample_recipe_views, builtin_sample_scene_views, item_geometry,
-};
+use super::views::{build_item_view, item_geometry};
 use super::{StacItemView, StacViewSnapshot};
 
 /// Default visual styles (sRGB RGB + linear alpha) for STAC overlays on globe.
@@ -216,8 +214,6 @@ impl StacSession {
             hovered_idx,
             items,
             timeline_groups,
-            sample_scenes: builtin_sample_scene_views(),
-            sample_recipes: builtin_sample_recipe_views(),
             custom_profiles,
         }
     }

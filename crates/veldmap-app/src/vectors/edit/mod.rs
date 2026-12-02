@@ -230,14 +230,13 @@ impl VectorEditSession {
     }
 
     /// Refresh [`EditSavePolicy`] by inspecting the target layer's backing
-    /// format, path, built-in status, and (for `.gpkg`) `sqlite_master` safety.
+    /// format, path, and (for `.gpkg`) `sqlite_master` safety.
     pub(crate) fn refresh_save_policy(&mut self, vectors: &VectorManager) {
         let Some(layer_id) = self.target_layer_id else {
             self.cached_save_policy = EditSavePolicy::default();
             return;
         };
-        let Some((path, format, builtin_aoi_id, _dirty, _name)) = vectors.layer_meta(layer_id)
-        else {
+        let Some((path, format, _dirty, _name)) = vectors.layer_meta(layer_id) else {
             self.cached_save_policy = EditSavePolicy::default();
             return;
         };
@@ -246,8 +245,7 @@ impl VectorEditSession {
             .and_then(|t| t.layer_name().map(str::to_owned))
             .unwrap_or_else(|| "features".to_owned());
 
-        self.cached_save_policy =
-            evaluate_save_policy(&path, format, builtin_aoi_id.as_deref(), &layer_table_name);
+        self.cached_save_policy = evaluate_save_policy(&path, format, &layer_table_name);
     }
 
     /// Handle a primary click on the globe while `EditVector` mode is active.
@@ -906,7 +904,7 @@ impl VectorEditSession {
         let table = vectors.table(layer_id);
         let meta = vectors.layer_meta(layer_id);
         let (target_layer_name, is_dirty) = meta
-            .map(|(_, _, _, dirty, name)| (name, dirty))
+            .map(|(_, _, dirty, name)| (name, dirty))
             .unwrap_or_default();
         let crs = table
             .as_ref()

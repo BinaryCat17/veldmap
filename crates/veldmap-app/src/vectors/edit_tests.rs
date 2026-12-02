@@ -281,7 +281,6 @@ fn vector_edit_session_gpkg_geojson_roundtrip_and_save_safety_policies() {
     let shp_policy = evaluate_save_policy(
         Path::new("parcels.shp"),
         VectorFormatKind::Shapefile,
-        None,
         "parcels",
     );
     assert!(matches!(shp_policy, EditSavePolicy::RequireSaveAs { .. }));

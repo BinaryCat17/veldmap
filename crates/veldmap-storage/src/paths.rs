@@ -55,13 +55,6 @@ impl StoragePaths {
         self.config_dir.join("session.json")
     }
 
-    /// Path to durable user-authored saved Sites JSON (`config_dir/sites.json`),
-    /// kept separate from volatile `session.json` so session churn or corruption
-    /// never affects user-pinned Sites.
-    pub fn sites_path(&self) -> PathBuf {
-        self.config_dir.join("sites.json")
-    }
-
     /// Path to the private dev-remote discovery JSON (`config_dir/dev-remote.json`)
     /// written only when VeldMap is explicitly launched with `--dev-remote`.
     pub fn dev_remote_discovery_path(&self) -> PathBuf {
@@ -101,10 +94,6 @@ mod tests {
         assert_eq!(
             paths.session_path(),
             PathBuf::from("/tmp/veldmap-test-root/config/session.json")
-        );
-        assert_eq!(
-            paths.sites_path(),
-            PathBuf::from("/tmp/veldmap-test-root/config/sites.json")
         );
         assert_eq!(
             paths.dev_remote_discovery_path(),

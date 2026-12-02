@@ -38,8 +38,8 @@ pub(crate) fn show_quick_help_window(
             ui.add_space(2.0);
             for (step, desc) in [
                 (
-                    "1. Open or Pick a Site",
-                    "Choose a Starter Site (Agronomy, Forestry, Cadastral) in Lenses & Sources, or drag-and-drop GeoTIFF / GPKG / SHP / GeoJSON files onto the globe.",
+                    "1. Open Data or Live Mosaics",
+                    "Drag-and-drop GeoTIFF / GPKG / SHP / GeoJSON files onto the globe, or stream live Sentinel-2 L2A & COP-DEM GLO-30 mosaics from EO Tools.",
                 ),
                 (
                     "2. Switch Lenses & Drape",

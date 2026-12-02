@@ -376,7 +376,6 @@ pub struct AppStateSnapshot {
     pub pixels_per_point: f32,
     pub globe_rect: Option<LogicalRectSnapshot>,
     pub camera: CameraSnapshot,
-    pub active_domain_pack_id: String,
     pub active_basemap: String,
     pub offline_mode: bool,
     pub offline_locked: bool,

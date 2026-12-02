@@ -6,7 +6,7 @@ use veldmap_storage::wire::deserialize_lossy_opt;
 
 use crate::{clamp_opacity, clamp_unit_ratio};
 
-use super::super::band_math::{BandMathStyleSpec, default_diff_style_for_recipe};
+use super::super::band_math::BandMathStyleSpec;
 use super::super::mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicLens, DEFAULT_MOSAIC_MAX_CLOUD_COVER,
 };
@@ -58,28 +58,6 @@ impl Default for SavedCatalogMosaicEntry {
 }
 
 impl SavedCatalogMosaicEntry {
-    /// Construct a normalized starter entry for a given [`CatalogMosaicLens`]
-    /// using the target [`ProductRecipe`](veldmap_core::domain::ProductRecipe)'s
-    /// declared temporal difference scale and colormap.
-    pub(crate) fn for_lens(
-        title: impl Into<String>,
-        lens: CatalogMosaicLens,
-        max_cloud_cover: f32,
-    ) -> Self {
-        let diff = default_diff_style_for_recipe(Some(lens.physical_recipe_id()));
-        Self {
-            title: title.into(),
-            sensor_profile_id: Some("sentinel-2-l2a".to_owned()),
-            lens: Some(lens),
-            visible: true,
-            opacity: 1.0,
-            max_cloud_cover: max_cloud_cover.clamp(0.0, 100.0),
-            compare: Some(CatalogMosaicCompareMode::Single),
-            style: None,
-            diff: SavedDiffStyle::from_domain(diff),
-        }
-    }
-
     pub(crate) fn lens(&self) -> CatalogMosaicLens {
         self.lens.clone().unwrap_or(CatalogMosaicLens::TrueColor)
     }

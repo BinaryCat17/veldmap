@@ -1,5 +1,3 @@
-use veldmap_core::clock::SceneTemporalMode;
-use veldmap_core::domain::find_domain_pack;
 use veldmap_core::geo::{GeoJsonGeometry, GeoPoint, PlanarAreaWarning, Polygon, Ring};
 
 use super::*;
@@ -275,10 +273,9 @@ fn panel_auto_collapse_triggers_on_width_crossing_and_open_transitions_only() {
 }
 
 #[test]
-fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewports() {
+fn leaderboard_context_drawer_renders_and_emits_actions_at_both_viewports() {
     let lid = LayerId::from_raw_for_test(1);
     let vid = VectorLayerId::from_raw_for_test(2);
-    let pack = find_domain_pack("agronomy").expect("agronomy pack");
     let layers = vec![LayerListEntry {
         id: lid,
         name: "Sentinel-2 L2A · Crop Vigor".to_owned(),
@@ -296,16 +293,17 @@ fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewpor
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
         let mut analytics_view = AnalyticsViewConfig::default();
-        analytics_view.apply_domain_pack_defaults("agronomy");
-        let mut state = ContextDrawerState::default();
-        state.apply_domain_pack_defaults("agronomy", true);
+        let mut state = ContextDrawerState {
+            open: true,
+            tab: ContextDrawerTab::Analytics,
+            analytics_layout: AnalyticsDrawerLayout::Leaderboard,
+            ..Default::default()
+        };
 
         let settled = harness.run_two_frames(|ui| {
             let (actions, rect) = show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &[],
                     layers: &layers,
@@ -340,8 +338,6 @@ fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewpor
             let (actions, _) = show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &[],
                     layers: &layers,
@@ -373,26 +369,25 @@ fn agronomy_context_drawer_renders_leaderboard_and_emits_actions_at_both_viewpor
 }
 
 #[test]
-fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
+fn parcel_table_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
     let vid = VectorLayerId::from_raw_for_test(5);
-    let pack = find_domain_pack("cadastral").expect("cadastral pack");
     let summary = sample_cadastral_summary(vid, true);
     let table = sample_parcel_table(vid, true);
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
         let mut analytics_view = AnalyticsViewConfig::default();
-        analytics_view.apply_domain_pack_defaults("cadastral");
-        let mut state = ContextDrawerState::default();
-        state.apply_domain_pack_defaults("cadastral", false);
-        state.cadastral_vector_id = Some(vid);
+        let mut state = ContextDrawerState {
+            open: true,
+            tab: ContextDrawerTab::ParcelTable,
+            cadastral_vector_id: Some(vid),
+            ..Default::default()
+        };
 
         let settled = harness.run_two_frames(|ui| {
             show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &[],
                     layers: &[],
@@ -415,7 +410,7 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
                 &mut state,
             )
         });
-        let panel_rect = settled.value.1.expect("cadastral drawer rect");
+        let panel_rect = settled.value.1.expect("parcel drawer rect");
         assert_finite_panel_rect(panel_rect, viewport);
         assert!(output_contains_text(&settled.output.shapes, "EPSG:3857"));
         assert!(output_contains_text(&settled.output.shapes, "NAD83"));
@@ -436,8 +431,6 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
             show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &[],
                     layers: &[],
@@ -474,8 +467,6 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
             let (actions, _) = show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &[],
                     layers: &[],
@@ -513,8 +504,7 @@ fn cadastral_context_drawer_shows_areas_warnings_filters_and_selects_feature() {
 }
 
 #[test]
-fn explore_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
-    let pack = find_domain_pack("explore").expect("explore pack");
+fn standard_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
     let layers = vec![LayerListEntry {
         id: LayerId::from_raw_for_test(3),
         name: "DEM.tif".to_owned(),
@@ -535,8 +525,6 @@ fn explore_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
         show_context_drawer(
             ui,
             ContextDrawerInputs {
-                active_domain_pack: &pack,
-                temporal_mode: SceneTemporalMode::SinglePass,
                 offline_mode: false,
                 layer_summaries: &[],
                 layers: &layers,
@@ -570,8 +558,7 @@ fn explore_drawer_updated_empty_copy_mentions_inspect_point_and_plot_button() {
 }
 
 #[test]
-fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
-    let pack = find_domain_pack("forestry").expect("forestry pack");
+fn terrain_join_stand_table_and_missing_dem_degradation_at_both_viewports() {
     let opt_id = LayerId::from_raw_for_test(21);
     let dem_id = LayerId::from_raw_for_test(22);
     let vid = VectorLayerId::from_raw_for_test(4);
@@ -699,17 +686,18 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
         let mut analytics_view = AnalyticsViewConfig::default();
-        analytics_view.apply_domain_pack_defaults("forestry");
-        let mut state = ContextDrawerState::default();
-        state.apply_domain_pack_defaults("forestry", true);
+        let mut state = ContextDrawerState {
+            open: true,
+            tab: ContextDrawerTab::Analytics,
+            analytics_layout: AnalyticsDrawerLayout::TerrainJoin,
+            ..Default::default()
+        };
         let summaries = vec![dem_summary.clone()];
 
         let settled = harness.run_two_frames(|ui| {
             show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &summaries,
                     layers: &layers,
@@ -733,7 +721,7 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
             )
             .1
         });
-        let rect = settled.value.expect("Forestry drawer rect");
+        let rect = settled.value.expect("TerrainJoin drawer rect");
         assert_finite_panel_rect(rect, viewport);
         assert!(output_contains_text(
             &settled.output.shapes,
@@ -748,8 +736,6 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
             let (actions, _) = show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &summaries,
                     layers: &layers,
@@ -794,8 +780,6 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
             let (actions, _) = show_context_drawer(
                 ui,
                 ContextDrawerInputs {
-                    active_domain_pack: &pack,
-                    temporal_mode: SceneTemporalMode::SinglePass,
                     offline_mode: false,
                     layer_summaries: &summaries,
                     layers: &layers,
@@ -846,15 +830,16 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
     let degraded = AnalyticsResult::Zonal(missing_dem_res);
     let mut h_deg = HeadlessUiHarness::desktop();
     let mut av_deg = AnalyticsViewConfig::default();
-    av_deg.apply_domain_pack_defaults("forestry");
-    let mut s_deg = ContextDrawerState::default();
-    s_deg.apply_domain_pack_defaults("forestry", true);
+    let mut s_deg = ContextDrawerState {
+        open: true,
+        tab: ContextDrawerTab::Analytics,
+        analytics_layout: AnalyticsDrawerLayout::TerrainJoin,
+        ..Default::default()
+    };
     let enable_act = h_deg.click_text("Enable COP-DEM 30 m", |ui| {
         let (actions, _) = show_context_drawer(
             ui,
             ContextDrawerInputs {
-                active_domain_pack: &pack,
-                temporal_mode: SceneTemporalMode::SinglePass,
                 offline_mode: false,
                 layer_summaries: &[],
                 layers: &layers[..1],
@@ -884,33 +869,4 @@ fn forestry_stand_table_join_and_missing_dem_degradation_at_both_viewports() {
         enable_act,
         Some(ContextDrawerAction::EnableHillshadeDrape)
     ));
-
-    // Cross-domain switches must normalize unsupported ChoroplethMetric and
-    // ZonalSortColumn modes rather than leaving no active Globe Fill button or
-    // sorting on a column hidden in the target Domain Pack.
-    let mut xdom = AnalyticsViewConfig::default();
-    xdom.apply_domain_pack_defaults("agronomy");
-    xdom.choropleth_metric = ChoroplethMetric::DeltaVsRef;
-    xdom.zonal_sort_col = ZonalSortColumn::Alert;
-    xdom.zonal_sort_asc = true;
-    xdom.apply_domain_pack_defaults("forestry");
-    assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
-    assert_eq!(xdom.choropleth_colormap, ColormapId::RdBu);
-    assert_eq!(xdom.zonal_sort_col, ZonalSortColumn::Mean);
-    assert!(!xdom.zonal_sort_asc);
-
-    xdom.choropleth_metric = ChoroplethMetric::SlopeDeg;
-    xdom.choropleth_colormap = ColormapId::Inferno;
-    xdom.zonal_sort_col = ZonalSortColumn::Severity;
-    xdom.zonal_sort_asc = true;
-    xdom.apply_domain_pack_defaults("agronomy");
-    assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
-    assert_eq!(xdom.choropleth_colormap, ColormapId::RdYlGn);
-    assert_eq!(xdom.zonal_sort_col, ZonalSortColumn::Mean);
-    assert!(!xdom.zonal_sort_asc);
-
-    xdom.choropleth_metric = ChoroplethMetric::SlopeDeg;
-    xdom.apply_domain_pack_defaults("explore");
-    assert_eq!(xdom.choropleth_metric, ChoroplethMetric::Mean);
-    assert_eq!(xdom.choropleth_colormap, ColormapId::RdYlGn);
 }

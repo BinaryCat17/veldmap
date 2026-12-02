@@ -263,20 +263,4 @@ impl SavedTimelineEntry {
         }
         true
     }
-
-    pub(crate) fn has_remote_asset(&self) -> bool {
-        self.epochs.iter().any(|epoch| match &epoch.source {
-            SavedTimelineEpochSource::LocalSingle { .. } => false,
-            SavedTimelineEpochSource::RemoteSingle { .. } => true,
-            SavedTimelineEpochSource::BandMath { bands, qa } => {
-                bands.iter().chain(qa.iter()).any(|src| {
-                    matches!(
-                        src,
-                        SavedBandAssetSource::Remote { .. }
-                            | SavedBandAssetSource::DemMosaic { .. }
-                    )
-                })
-            }
-        })
-    }
 }

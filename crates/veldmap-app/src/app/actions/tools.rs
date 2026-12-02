@@ -3,7 +3,6 @@
 //! [`VeldmapApp`].
 
 use eframe::egui;
-use veldmap_core::clock::SceneTemporalMode;
 
 use crate::layers::{LayerId, OverlayEdit, ReliefEdit};
 use crate::measure::{MeasureMode, MeasureSession};
@@ -113,15 +112,6 @@ impl VeldmapApp {
                 }
                 ContextDrawerAction::AddXyzOverlayProfile(profile_name) => {
                     layer_actions.push(LayerUiAction::AddXyzOverlayFromProfile(profile_name));
-                }
-                ContextDrawerAction::SetSinglePassMode => {
-                    if self
-                        .scene
-                        .set_scene_clock_mode(SceneTemporalMode::SinglePass)
-                    {
-                        self.persist_session_snapshot(false, &[]);
-                        needs_repaint = true;
-                    }
                 }
                 ContextDrawerAction::EnableHillshadeDrape => {
                     let _ = self.scene.set_terrain_drape_enabled(true);
@@ -524,9 +514,6 @@ impl VeldmapApp {
         match action {
             PendingDestructiveAction::CloseApp => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            PendingDestructiveAction::ApplySite { site, trust } => {
-                self.apply_site_now(&site, trust);
             }
             PendingDestructiveAction::ApplyProject {
                 project,

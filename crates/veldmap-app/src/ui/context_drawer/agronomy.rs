@@ -14,8 +14,7 @@ use super::super::analytics::{
 };
 use super::{
     ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, ZonalTableMode,
-    show_default_choropleth_strip, show_missing_starter_actions, show_pixel_series_body,
-    show_zonal_chart_and_table,
+    show_default_choropleth_strip, show_pixel_series_body, show_zonal_chart_and_table,
 };
 
 pub(super) fn show_agronomy_section(
@@ -106,13 +105,6 @@ pub(super) fn show_agronomy_section(
                 inputs.picked_point,
                 !inputs.layers.is_empty(),
                 !inputs.aois.is_empty(),
-            );
-            show_missing_starter_actions(
-                ui,
-                "agronomy",
-                !inputs.layers.is_empty(),
-                !inputs.vector_summaries.is_empty(),
-                actions,
             );
         }
     }

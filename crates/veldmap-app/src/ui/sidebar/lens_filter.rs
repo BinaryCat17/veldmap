@@ -6,7 +6,7 @@
 //! surfaced with clear disabled explanations rather than dispatched onto an
 //! incompatible source.
 
-use veldmap_core::domain::{DomainPack, find_product_recipe, find_sensor_profile};
+use veldmap_core::domain::{builtin_product_recipes_ref, find_sensor_profile};
 
 use crate::layers::{CatalogMosaicLens, LayerId, LayerSummary, LayerSummaryKind};
 
@@ -39,8 +39,7 @@ pub(crate) struct LensOption {
     pub(crate) target: LensTarget,
 }
 
-/// Resolved group of 1-click Lenses for the current [`DomainPack`] and loaded
-/// layer stack.
+/// Resolved group of 1-click Lenses for the current loaded layer stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LensGroup {
     pub(crate) target_label: String,
@@ -84,11 +83,8 @@ fn is_lens_target_layer(layer: &LayerSummary) -> bool {
 }
 
 /// Resolve the active Lens target and role-filtered 1-click [`LensOption`]
-/// list for `domain_pack` against `layers`.
-pub(crate) fn resolve_domain_lenses(
-    domain_pack: &DomainPack,
-    layers: &[LayerSummary],
-) -> LensGroup {
+/// list against `layers`.
+pub(crate) fn resolve_lenses(layers: &[LayerSummary]) -> LensGroup {
     // Prefer the topmost visible lens-capable layer (live CatalogMosaic or
     // multispectral local SingleRaster); fall back to the topmost hidden one
     // before offering lazy Sentinel-2 streaming.
@@ -137,8 +133,7 @@ pub(crate) fn resolve_domain_lenses(
         },
     };
 
-    let sensor_profile = find_sensor_profile(&domain_pack.default_sensor_id)
-        .or_else(|| find_sensor_profile("sentinel-2-l2a"));
+    let sensor_profile = find_sensor_profile("sentinel-2-l2a");
 
     let (target, target_label, show_raw_reset, raw_reset_active) = match &resolved {
         ResolvedTarget::Catalog { id, label, .. } => {
@@ -160,17 +155,14 @@ pub(crate) fn resolve_domain_lenses(
         }
     };
 
-    let mut options = Vec::with_capacity(domain_pack.recipe_ids.len());
-    for rid in &domain_pack.recipe_ids {
-        let Some(recipe) = find_product_recipe(rid) else {
-            continue;
-        };
-
+    let all_recipes = builtin_product_recipes_ref();
+    let mut options = Vec::with_capacity(all_recipes.len());
+    for recipe in all_recipes {
         if recipe.is_cross_layer() {
             options.push(LensOption {
-                recipe_id: recipe.id,
-                label: recipe.label,
-                short_label: recipe.short_label,
+                recipe_id: recipe.id.clone(),
+                label: recipe.label.clone(),
+                short_label: recipe.short_label.clone(),
                 description: format!(
                     "{} — opens the dockable BandExpr Builder pre-selected to this recipe (with 1-click COP-DEM GLO-30 attach if absent).",
                     recipe.description
@@ -188,7 +180,7 @@ pub(crate) fn resolve_domain_lenses(
             ResolvedTarget::Catalog { active_lens, .. } => {
                 let supported = sensor_profile
                     .as_ref()
-                    .is_none_or(|profile| profile.supports_recipe(&recipe));
+                    .is_none_or(|profile| profile.supports_recipe(recipe));
                 let reason = (!supported).then(|| {
                     let sensor = sensor_profile
                         .as_ref()
@@ -208,7 +200,7 @@ pub(crate) fn resolve_domain_lenses(
             ResolvedTarget::LazyCatalog { .. } => {
                 let supported = sensor_profile
                     .as_ref()
-                    .is_none_or(|profile| profile.supports_recipe(&recipe));
+                    .is_none_or(|profile| profile.supports_recipe(recipe));
                 let reason = (!supported).then(|| {
                     let sensor = sensor_profile
                         .as_ref()
@@ -244,10 +236,10 @@ pub(crate) fn resolve_domain_lenses(
         };
 
         options.push(LensOption {
-            recipe_id: recipe.id,
-            label: recipe.label,
-            short_label: recipe.short_label,
-            description: recipe.description,
+            recipe_id: recipe.id.clone(),
+            label: recipe.label.clone(),
+            short_label: recipe.short_label.clone(),
+            description: recipe.description.clone(),
             active,
             enabled,
             builder_handoff: false,

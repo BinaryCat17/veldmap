@@ -27,8 +27,7 @@ use super::super::analytics::{
 use super::super::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 use super::{
     ChoroplethChoice, ContextDrawerAction, ContextDrawerInputs, ContextDrawerState, ZonalTableMode,
-    show_choropleth_strip, show_missing_starter_actions, show_pixel_series_body,
-    show_zonal_chart_and_table,
+    show_choropleth_strip, show_pixel_series_body, show_zonal_chart_and_table,
 };
 
 fn find_loaded_dem_layer(inputs: &ContextDrawerInputs<'_>) -> Option<(LayerId, String)> {
@@ -358,13 +357,6 @@ pub(super) fn show_forestry_section(
                 inputs.picked_point,
                 !inputs.layers.is_empty(),
                 !inputs.aois.is_empty(),
-            );
-            show_missing_starter_actions(
-                ui,
-                "forestry",
-                !inputs.layers.is_empty(),
-                !inputs.vector_summaries.is_empty(),
-                actions,
             );
         }
     }

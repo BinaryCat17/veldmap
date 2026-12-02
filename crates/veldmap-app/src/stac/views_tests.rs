@@ -165,46 +165,6 @@ fn build_item_view_resolves_landsat_c2_recipes_with_qa_pixel_bitfield_schema() {
 }
 
 #[test]
-fn builtin_samples_and_recipes_use_https_cog_urls() {
-    let samples = builtin_sample_scene_views();
-    assert!(samples.len() >= 3);
-    for s in samples {
-        assert!(s.cog_url.starts_with("https://"), "bad URL: {}", s.cog_url);
-        assert!(s.cog_url.ends_with(".tif"), "bad URL: {}", s.cog_url);
-    }
-
-    let recipes = builtin_sample_recipe_views();
-    assert!(!recipes.is_empty());
-    let mut s2_prefixes = std::collections::HashSet::new();
-    for r in recipes {
-        assert!(!r.bands.is_empty());
-        for b in &r.bands {
-            assert!(b.href.as_str().starts_with("https://"));
-            assert!(b.href.as_str().ends_with(".tif"));
-            if let Some((prefix, _)) = b.href.as_str().rsplit_once('/')
-                && prefix.contains("sentinel-s2-l2a-cogs")
-            {
-                s2_prefixes.insert(prefix.to_owned());
-            }
-        }
-        if let Some(qa) = &r.qa {
-            assert!(qa.href.as_str().starts_with("https://"));
-            assert!(qa.href.as_str().ends_with(".tif"));
-            if let Some((prefix, _)) = qa.href.as_str().rsplit_once('/')
-                && prefix.contains("sentinel-s2-l2a-cogs")
-            {
-                s2_prefixes.insert(prefix.to_owned());
-            }
-        }
-    }
-    assert_eq!(
-        s2_prefixes.len(),
-        1,
-        "all Alps Sentinel-2 sample recipes should reference one consistent scene: {s2_prefixes:?}"
-    );
-}
-
-#[test]
 fn stac_catalog_presets_derive_from_zero_auth_sensor_profiles() {
     use super::super::StacCatalogPreset;
     use crate::storage::settings::StacSettings;

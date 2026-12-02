@@ -36,9 +36,10 @@ pub(crate) use edit::{EditAttributeField, EditGeometryMetrics};
 pub(crate) use labels::ProjectedVectorLabel;
 pub(crate) use loader::{VectorFormatKind, is_vector_path};
 pub(crate) use style::{
-    LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorCategoryRule, VectorColumnInfo,
-    VectorFillMode, VectorLabelStyle, VectorStyle,
+    LABEL_COL_FEATURE_ID, LABEL_COL_FEATURE_NAME, VectorColumnInfo, VectorFillMode, VectorStyle,
 };
+#[cfg(test)]
+pub(crate) use style::{VectorCategoryRule, VectorLabelStyle};
 #[cfg(test)]
 pub(crate) use table_view::ParcelTableRow;
 pub(crate) use table_view::ParcelTableView;
@@ -122,24 +123,11 @@ pub(crate) struct FeatureRef {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VectorPersistEntry<'a> {
     pub(crate) path: &'a Path,
-    pub(crate) builtin_aoi_id: Option<&'a str>,
     pub(crate) layer_name: Option<&'a str>,
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) outline_only: bool,
     pub(crate) style: &'a VectorStyle,
-}
-
-/// Parameters for inserting an in-repo built-in synthetic starter AOI layer via
-/// [`VectorManager::add_builtin_aoi`].
-pub(crate) struct BuiltinAoiRequest {
-    pub(crate) builtin_aoi_id: String,
-    pub(crate) name: String,
-    pub(crate) table: FeatureTable,
-    pub(crate) visible: bool,
-    pub(crate) opacity: f32,
-    pub(crate) outline_only: bool,
-    pub(crate) style: VectorStyle,
 }
 
 /// Parameters for queuing a non-blocking local vector file open via
@@ -258,7 +246,6 @@ struct VectorLayer {
     id: VectorLayerId,
     name: String,
     path: PathBuf,
-    builtin_aoi_id: Option<String>,
     source_layer_name: Option<String>,
     format: VectorFormatKind,
     visible: bool,
@@ -276,7 +263,7 @@ struct VectorLayer {
     /// Ephemeral analytics choropleth color override (`< 1 ms` slot-1
     /// `queue.write_buffer` update), kept strictly separate from persisted
     /// [`Self::style`] and [`Self::cached_feature_fill_colors`] and honored
-    /// even when `outline_only == true` so starter-site choropleths render
+    /// even when `outline_only == true` so outline-only choropleths render
     /// cleanly and restore `outline_only` when cleared.
     analytics_color_override: Option<Arc<Vec<[u8; 4]>>>,
     feature_count: usize,
@@ -431,7 +418,7 @@ impl VectorLayerStack {
         self.layers
             .iter()
             .find(|l| l.id == id)
-            .is_some_and(|l| !l.path.as_os_str().is_empty() || l.builtin_aoi_id.is_some())
+            .is_some_and(|l| !l.path.as_os_str().is_empty())
     }
 
     #[cfg(test)]
@@ -475,7 +462,6 @@ impl VectorLayerStack {
             id,
             name,
             path: data.path,
-            builtin_aoi_id: None,
             source_layer_name,
             format: data.format,
             visible,
@@ -661,10 +647,9 @@ impl VectorLayerStack {
     fn saved_entries_iter(&self) -> impl Iterator<Item = VectorPersistEntry<'_>> {
         self.layers
             .iter()
-            .filter(|l| !l.path.as_os_str().is_empty() || l.builtin_aoi_id.is_some())
+            .filter(|l| !l.path.as_os_str().is_empty())
             .map(|l| VectorPersistEntry {
                 path: &l.path,
-                builtin_aoi_id: l.builtin_aoi_id.as_deref(),
                 layer_name: l.source_layer_name.as_deref(),
                 visible: l.visible,
                 opacity: l.opacity,
@@ -760,7 +745,6 @@ impl VectorLayerStack {
             id,
             name,
             path: PathBuf::new(),
-            builtin_aoi_id: None,
             source_layer_name: None,
             format: VectorFormatKind::DrawnAoi,
             visible: true,
@@ -777,78 +761,6 @@ impl VectorLayerStack {
             feature_count: 1,
             polygon_count,
             dirty: true,
-            table,
-            label_anchors,
-            feature_areas,
-            mesh,
-        });
-        self.content_rev = self.content_rev.wrapping_add(1);
-        (id, bounds)
-    }
-
-    /// Insert an in-repo built-in synthetic starter AOI layer backed by a
-    /// [`FeatureTable`] and persisted by its stable `builtin_aoi_id`.
-    fn push_builtin_aoi(
-        &mut self,
-        request: BuiltinAoiRequest,
-    ) -> (VectorLayerId, Option<FootprintBounds>) {
-        let BuiltinAoiRequest {
-            builtin_aoi_id,
-            name,
-            table,
-            visible,
-            opacity,
-            outline_only,
-            mut style,
-        } = request;
-        style.sanitize();
-        let id = VectorLayerId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        let palette_idx = id.0.saturating_sub(1) as usize % VECTOR_PALETTE.len();
-        let (default_fill_color, default_line_color, default_color_rgb) =
-            VECTOR_PALETTE[palette_idx];
-        let feature_count = table.len();
-        let polygon_count = table
-            .geometries()
-            .iter()
-            .flatten()
-            .filter(|g| {
-                matches!(
-                    g,
-                    GeoJsonGeometry::Polygon(_) | GeoJsonGeometry::MultiPolygon(_)
-                )
-            })
-            .count();
-        let table = Arc::new(table);
-        let cached_feature_fill_colors = evaluate_feature_fill_colors(&table, &style).map(Arc::new);
-        let mesh = Arc::new(VectorMesh::from_feature_table(
-            &table,
-            DEFAULT_VECTOR_MAX_CHORD_DEG,
-        ));
-        let label_anchors = compute_table_label_anchors(&table);
-        let feature_areas = compute_table_areas(&table);
-        let bounds = mesh.bounds;
-        self.layers.push(VectorLayer {
-            id,
-            name,
-            path: PathBuf::new(),
-            builtin_aoi_id: Some(builtin_aoi_id),
-            source_layer_name: None,
-            format: VectorFormatKind::GeoJson,
-            visible,
-            opacity: clamp_opacity(opacity),
-            outline_only,
-            geometry_rev: 1,
-            style_rev: 1,
-            style,
-            default_fill_color,
-            default_line_color,
-            default_color_rgb,
-            cached_feature_fill_colors,
-            analytics_color_override: None,
-            feature_count,
-            polygon_count,
-            dirty: false,
             table,
             label_anchors,
             feature_areas,
@@ -1263,13 +1175,22 @@ impl VectorManager {
         changed
     }
 
-    /// Insert an in-repo built-in synthetic starter AOI layer backed by a
-    /// [`FeatureTable`] and persisted by its stable `builtin_aoi_id`.
-    pub(crate) fn add_builtin_aoi(
+    /// Insert a synthetic [`FeatureTable`] backed by a test path into the
+    /// stack without background file I/O (test-only fixture helper).
+    #[cfg(test)]
+    pub(crate) fn add_test_table(
         &mut self,
-        request: BuiltinAoiRequest,
+        path: PathBuf,
+        table: FeatureTable,
+        visible: bool,
+        opacity: f32,
+        outline_only: bool,
+        style: VectorStyle,
     ) -> (VectorLayerId, Option<FootprintBounds>) {
-        self.stack.push_builtin_aoi(request)
+        let data = loader::finalize_loaded_table(path, VectorFormatKind::GeoJson, table)
+            .unwrap_or_else(|e| panic!("add_test_table failed: {e}"));
+        self.stack
+            .push_loaded(data, visible, opacity, outline_only, style)
     }
 
     pub(crate) fn draw_layers(&self) -> Vec<DrawVectorLayer> {
@@ -1353,7 +1274,6 @@ impl VectorManager {
             id,
             name: display_name,
             path: PathBuf::new(),
-            builtin_aoi_id: None,
             source_layer_name: None,
             format: VectorFormatKind::DrawnAoi,
             visible: true,
@@ -1449,7 +1369,6 @@ impl VectorManager {
         layer.path = path.clone();
         layer.format = format;
         layer.name = display_name_from_path(&path);
-        layer.builtin_aoi_id = None;
         layer.source_layer_name = (format == VectorFormatKind::GeoPackage)
             .then(|| layer.table.layer_name().map(str::to_owned))
             .flatten();
@@ -1460,20 +1379,16 @@ impl VectorManager {
         true
     }
 
-    /// Return `(path, format, builtin_aoi_id, dirty, name)` for `id`.
+    /// Return `(path, format, dirty, name)` for `id`.
     pub(crate) fn layer_meta(
         &self,
         id: VectorLayerId,
-    ) -> Option<(PathBuf, VectorFormatKind, Option<String>, bool, String)> {
-        self.stack.layers.iter().find(|l| l.id == id).map(|l| {
-            (
-                l.path.clone(),
-                l.format,
-                l.builtin_aoi_id.clone(),
-                l.dirty,
-                l.name.clone(),
-            )
-        })
+    ) -> Option<(PathBuf, VectorFormatKind, bool, String)> {
+        self.stack
+            .layers
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| (l.path.clone(), l.format, l.dirty, l.name.clone()))
     }
 
     /// Return whether vector layer `id` currently has unsaved boundary edits.
@@ -1494,11 +1409,10 @@ impl VectorManager {
     /// without a backing filesystem path (excluded from `session.json` /
     /// `.veldmap.json` persistence until saved).
     pub(crate) fn has_unsaved_drawn_aoi(&self) -> bool {
-        self.stack.layers.iter().any(|l| {
-            l.format == VectorFormatKind::DrawnAoi
-                && l.path.as_os_str().is_empty()
-                && l.builtin_aoi_id.is_none()
-        })
+        self.stack
+            .layers
+            .iter()
+            .any(|l| l.format == VectorFormatKind::DrawnAoi && l.path.as_os_str().is_empty())
     }
 
     /// Display names of all loaded vector layers with unsaved edits.

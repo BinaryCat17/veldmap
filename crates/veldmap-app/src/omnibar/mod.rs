@@ -3,7 +3,7 @@
 //!
 //! Tiers 1–4 execute synchronously in `< 1 ms` with **zero HTTP** requests:
 //! 1. Coordinates / MGRS (`veldmap_core::geo::parse_location`)
-//! 2. Saved Sites & Camera Bookmarks (including curated starter Sites)
+//! 2. Camera Bookmarks
 //! 3. Loaded Vector Parcel / Field IDs (`FeatureTable` / `rstar`)
 //! 4. Offline `.bin.zst` Gazetteer (`veldmap_storage::GazetteerIndex::builtin`)
 //!
@@ -23,7 +23,6 @@ use veldmap_storage::GazetteerIndex;
 
 use crate::format;
 use crate::storage::session::CameraBookmark;
-use crate::storage::sites::{SavedSite, builtin_starter_sites};
 use crate::vectors::VectorManager;
 
 pub(crate) use geocoder::GeocoderController;
@@ -33,7 +32,7 @@ pub(crate) use geocoder::geocoder_attribution_for_url;
 pub(crate) use types::OnlineGeocodeStatus;
 pub(crate) use types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier};
 
-const MAX_TIER2_SITES_BOOKMARKS: usize = 4;
+const MAX_TIER2_BOOKMARKS: usize = 4;
 const MAX_TIER3_VECTOR_FEATURES: usize = 5;
 const MAX_TIER4_GAZETTEER_PLACES: usize = 6;
 const MAX_LOCAL_SUGGESTIONS: usize = 12;
@@ -43,7 +42,6 @@ const MAX_LOCAL_SUGGESTIONS: usize = 12;
 /// Recomputes local Tiers 1–4 strictly when the query or underlying local
 /// sources change (zero per-frame rescans and zero network traffic).
 pub(crate) struct OmnibarController {
-    starter_sites: Vec<SavedSite>,
     gazetteer_override: Option<GazetteerIndex>,
     cached_query: String,
     cached_fingerprint: u64,
@@ -57,12 +55,10 @@ impl Default for OmnibarController {
 }
 
 impl OmnibarController {
-    /// Construct a fresh [`OmnibarController`] pre-loading the curated starter
-    /// Site metadata once so keystroke autocomplete never allocates starter
-    /// `FeatureTable`s.
+    /// Construct a fresh [`OmnibarController`] using the bundled offline
+    /// Natural Earth 1:10m gazetteer.
     pub(crate) fn new() -> Self {
         Self {
-            starter_sites: builtin_starter_sites(),
             gazetteer_override: None,
             cached_query: String::new(),
             cached_fingerprint: 0,
@@ -74,7 +70,6 @@ impl OmnibarController {
     /// `gazetteer.bin.zst` override when present on disk.
     pub(crate) fn with_override_path(override_path: &Path) -> Self {
         Self {
-            starter_sites: builtin_starter_sites(),
             gazetteer_override: GazetteerIndex::load_override_if_present(override_path),
             cached_query: String::new(),
             cached_fingerprint: 0,
@@ -99,7 +94,6 @@ impl OmnibarController {
     pub(crate) fn update_local(
         &mut self,
         query: &str,
-        saved_sites: &[SavedSite],
         bookmarks: &[CameraBookmark],
         vectors: &VectorManager,
     ) -> &[OmnibarSuggestion] {
@@ -109,20 +103,13 @@ impl OmnibarController {
             self.cached_local.clear();
             return &self.cached_local;
         }
-        let fp = fingerprint_local_sources(saved_sites, bookmarks, vectors.content_rev());
+        let fp = fingerprint_local_sources(bookmarks, vectors.content_rev());
         if self.cached_query == trimmed && self.cached_fingerprint == fp {
             return &self.cached_local;
         }
 
         let gazetteer = self.active_gazetteer();
-        let local = compute_local_suggestions(
-            trimmed,
-            &self.starter_sites,
-            saved_sites,
-            bookmarks,
-            vectors,
-            gazetteer,
-        );
+        let local = compute_local_suggestions(trimmed, bookmarks, vectors, gazetteer);
         self.cached_query.clear();
         self.cached_query.push_str(trimmed);
         self.cached_fingerprint = fp;
@@ -143,19 +130,9 @@ impl OmnibarController {
     }
 }
 
-fn fingerprint_local_sources(
-    saved_sites: &[SavedSite],
-    bookmarks: &[CameraBookmark],
-    vector_rev: u64,
-) -> u64 {
+fn fingerprint_local_sources(bookmarks: &[CameraBookmark], vector_rev: u64) -> u64 {
     let mut hasher = DefaultHasher::new();
     vector_rev.hash(&mut hasher);
-    saved_sites.len().hash(&mut hasher);
-    for site in saved_sites {
-        site.id.hash(&mut hasher);
-        site.name.hash(&mut hasher);
-        site.description.hash(&mut hasher);
-    }
     bookmarks.len().hash(&mut hasher);
     for bm in bookmarks {
         bm.name.hash(&mut hasher);
@@ -169,8 +146,6 @@ fn fingerprint_local_sources(
 /// unit testing with custom [`GazetteerIndex`] fixtures).
 pub(crate) fn compute_local_suggestions(
     query: &str,
-    starter_sites: &[SavedSite],
-    saved_sites: &[SavedSite],
     bookmarks: &[CameraBookmark],
     vectors: &VectorManager,
     gazetteer: &GazetteerIndex,
@@ -203,53 +178,9 @@ pub(crate) fn compute_local_suggestions(
         });
     }
 
-    // Tier 2: Saved Sites, Starter Sites & Camera Bookmarks.
+    // Tier 2: Camera Bookmarks.
     let needle = trimmed.to_lowercase();
-    let mut tier2: Vec<(u8, u8, String, OmnibarSuggestion)> = Vec::new();
-
-    for site in saved_sites {
-        if let Some(rank) = match_site_rank(site, &needle) {
-            let subtitle = site
-                .description
-                .clone()
-                .unwrap_or_else(|| "Pinned Site".to_owned());
-            tier2.push((
-                rank,
-                0,
-                site.name.clone(),
-                OmnibarSuggestion {
-                    tier: OmnibarTier::Site,
-                    title: site.name.clone(),
-                    subtitle,
-                    target: OmnibarTarget::SavedSite {
-                        id: site.id.clone(),
-                    },
-                },
-            ));
-        }
-    }
-
-    for site in starter_sites {
-        if let Some(rank) = match_site_rank(site, &needle) {
-            let subtitle = site
-                .description
-                .as_deref()
-                .map_or_else(|| "Starter Site".to_owned(), |d| format!("Starter · {d}"));
-            tier2.push((
-                rank,
-                1,
-                site.name.clone(),
-                OmnibarSuggestion {
-                    tier: OmnibarTier::Site,
-                    title: site.name.clone(),
-                    subtitle,
-                    target: OmnibarTarget::StarterSite {
-                        id: site.id.clone(),
-                    },
-                },
-            ));
-        }
-    }
+    let mut tier2: Vec<(u8, String, OmnibarSuggestion)> = Vec::new();
 
     for bm in bookmarks {
         if let Some(rank) = match_text_rank(&bm.name, &needle) {
@@ -259,7 +190,6 @@ pub(crate) fn compute_local_suggestions(
             );
             tier2.push((
                 rank,
-                2,
                 bm.name.clone(),
                 OmnibarSuggestion {
                     tier: OmnibarTier::Bookmark,
@@ -271,8 +201,8 @@ pub(crate) fn compute_local_suggestions(
         }
     }
 
-    tier2.sort_by(|a, b| (a.0, a.1, a.2.as_str()).cmp(&(b.0, b.1, b.2.as_str())));
-    for (_, _, _, suggestion) in tier2.into_iter().take(MAX_TIER2_SITES_BOOKMARKS) {
+    tier2.sort_by(|a, b| (a.0, a.1.as_str()).cmp(&(b.0, b.1.as_str())));
+    for (_, _, suggestion) in tier2.into_iter().take(MAX_TIER2_BOOKMARKS) {
         if out.len() >= MAX_LOCAL_SUGGESTIONS {
             return out;
         }
@@ -356,21 +286,6 @@ fn match_text_rank(candidate: &str, needle_lower: &str) -> Option<u8> {
     } else {
         None
     }
-}
-
-fn match_site_rank(site: &SavedSite, needle_lower: &str) -> Option<u8> {
-    let mut best = match_text_rank(&site.name, needle_lower);
-    if let Some(r) = match_text_rank(&site.id, needle_lower) {
-        let adjusted = r.saturating_add(1);
-        best = Some(best.map_or(adjusted, |cur| cur.min(adjusted)));
-    }
-    if let Some(desc) = site.description.as_deref()
-        && let Some(r) = match_text_rank(desc, needle_lower)
-    {
-        let adjusted = r.saturating_add(2);
-        best = Some(best.map_or(adjusted, |cur| cur.min(adjusted)));
-    }
-    best
 }
 
 #[cfg(test)]

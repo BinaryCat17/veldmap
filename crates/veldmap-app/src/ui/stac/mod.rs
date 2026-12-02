@@ -1,6 +1,6 @@
 //! Cloud EO & STAC Catalog workbench panel (zero-auth AWS Earth Search
 //! Sentinel-2 L2A & COP-DEM GLO-30, custom authenticated STAC, direct HTTP COG
-//! URL streaming, built-in sample scenes, AOI tools, and scene asset browser).
+//! URL streaming, AOI tools, and scene asset browser).
 //!
 //! Strictly presentation- and action-only: reads [`StacViewSnapshot`] and emits
 //! [`StacUiAction`] back to `VeldmapApp` with zero direct `veldmap-net` or
@@ -15,9 +15,9 @@ use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::geo::FootprintBounds;
 
 use crate::stac::{
-    RedactedUrl, SampleRecipeView, SampleSceneView, StacCatalogPreset, StacCogAuthMode,
-    StacCogStreamSpec, StacRecipeAssetView, StacSearchRequest, StacSortOption,
-    StacTimelineGroupView, StacTimelineMode, StacViewSnapshot, rolling_days_utc_interval,
+    RedactedUrl, StacCatalogPreset, StacCogAuthMode, StacCogStreamSpec, StacRecipeAssetView,
+    StacSearchRequest, StacSortOption, StacTimelineGroupView, StacTimelineMode, StacViewSnapshot,
+    rolling_days_utc_interval,
 };
 use crate::vectors::VectorLayerSummary;
 
@@ -140,14 +140,9 @@ fn show_quick_open_card(
     clicked
 }
 
-fn show_sample_scenes_section(
-    ui: &mut egui::Ui,
-    samples: &[SampleSceneView],
-    recipes: &[SampleRecipeView],
-    actions: &mut Vec<StacUiAction>,
-) {
-    egui::CollapsingHeader::new(egui::RichText::new("Quick-Open Sample Scenes").strong())
-        .id_salt("stac_sample_scenes")
+fn show_global_mosaics_section(ui: &mut egui::Ui, actions: &mut Vec<StacUiAction>) {
+    egui::CollapsingHeader::new(egui::RichText::new("Global Live Mosaics").strong())
+        .id_salt("stac_global_mosaics")
         .default_open(true)
         .show(ui, |ui| {
             if show_quick_open_card(
@@ -169,37 +164,6 @@ fn show_sample_scenes_section(
                 "Add seamless multi-MGRS Sentinel-2 L2A live mosaic synced to SceneClock (zero STAC traffic at orbital zoom)",
             ) {
                 actions.push(StacUiAction::OpenLiveSentinel2Mosaic);
-            }
-            for recipe in recipes {
-                if show_quick_open_card(
-                    ui,
-                    Some("Recipe"),
-                    recipe.title,
-                    recipe.description,
-                    "Open",
-                    "Stream this public multi-band Sentinel-2 recipe with SCL masking",
-                ) {
-                    actions.push(StacUiAction::OpenRecipe {
-                        title: recipe.title.to_owned(),
-                        recipe_id: recipe.recipe_id.to_owned(),
-                        qa_schema: recipe.qa_schema.clone(),
-                        auth_mode: StacCogAuthMode::None,
-                        bands: recipe.bands.clone(),
-                        qa: recipe.qa.clone(),
-                    });
-                }
-            }
-            for sample in samples {
-                if show_quick_open_card(
-                    ui,
-                    None,
-                    sample.title,
-                    sample.description,
-                    "Stream",
-                    "Stream this public zero-auth COG over HTTP Range",
-                ) {
-                    actions.push(StacUiAction::StreamCog(sample.to_stream_spec()));
-                }
             }
         });
 }
@@ -342,7 +306,7 @@ pub(super) fn show_stac_tab_contents(
         .id_salt("stac_workbench_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            show_sample_scenes_section(ui, stac.sample_scenes, stac.sample_recipes, &mut actions);
+            show_global_mosaics_section(ui, &mut actions);
             ui.add_space(4.0);
             show_direct_cog_section(ui, state, &mut actions);
             ui.separator();

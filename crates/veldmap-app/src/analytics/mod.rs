@@ -35,13 +35,12 @@ pub(crate) use engine::{MissingSecondaryMetric, ZonalPassSpec};
 #[cfg(test)]
 pub(crate) use engine::{run_pixel_series_job, run_zonal_join_job, run_zonal_series_job};
 pub(crate) use kpi::{
-    AgronomyAlertConfig, AnalyticsViewConfig, BurnSeverityClass, ChoroplethMetric,
-    DEFAULT_ANALYTICS_CHOROPLETH_ALPHA, FieldAlertStatus, ZonalSortColumn,
-    build_zonal_choropleth_colors, build_zonal_summary_rows, find_slope_secondary_metric,
-    sort_zonal_summary_rows,
+    AnalyticsViewConfig, BurnSeverityClass, ChoroplethMetric, DEFAULT_ANALYTICS_CHOROPLETH_ALPHA,
+    FieldAlertStatus, ZonalAlertConfig, ZonalSortColumn, build_zonal_choropleth_colors,
+    build_zonal_summary_rows, find_slope_secondary_metric, sort_zonal_summary_rows,
 };
 #[cfg(test)]
-pub(crate) use kpi::{DEFAULT_AGRONOMY_ALERT_DELTA, QaMaskPercent};
+pub(crate) use kpi::{DEFAULT_ZONAL_ALERT_DELTA, QaMaskPercent};
 #[cfg(test)]
 pub(crate) use types::{
     PolygonZonalStats, SecondaryMetricPolygonRow, SecondaryZonalMetric, ZonalEpochInfo,

@@ -1,9 +1,9 @@
 //! `egui` workstation UI chrome: top toolbar, left Lenses & Sources sidebar
-//! (with Site switcher, Domain Packs, 1-click Lenses, Terrain Drape modifier,
-//! Sources checklist, and secondary Advanced / EO Tools), viewport-docked
-//! Timeline Ribbon & Resolution/Metered HUD pill, 3-tab Settings modal,
-//! Export PNG/GeoTIFF modals, CRS picker, geodesic measurement panel, single-
-//! line status bar with quiet Offline Mode pill, and floating GIS HUD widgets.
+//! (with 1-click Lenses, Terrain Drape modifier, Sources checklist, and
+//! secondary Advanced / EO Tools), viewport-docked Timeline Ribbon &
+//! Resolution/Metered HUD pill, 3-tab Settings modal, Export PNG/GeoTIFF
+//! modals, CRS picker, geodesic measurement panel, single-line status bar with
+//! quiet Offline Mode pill, and floating GIS HUD widgets.
 
 pub(crate) mod analytics;
 pub(crate) mod basemap;
@@ -44,8 +44,6 @@ pub(crate) enum WorkspaceCommand {
     OpenFileDialog,
     /// Open the unified Settings modal directly on the requested tab.
     OpenSettings(SettingsTab),
-    /// Activate a curated starter Site by its built-in ID.
-    ActivateStarterSite(String),
     /// Create a fresh editable polygon layer and begin drawing an AOI on the globe.
     DrawPolygonAoi,
     /// Open the Right Context Drawer in Zonal Analytics mode targeting `VectorLayerId`.

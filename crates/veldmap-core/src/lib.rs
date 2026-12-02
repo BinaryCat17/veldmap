@@ -8,7 +8,7 @@
 //! - [`budget`] — Pure host-RAM-scaled [`budget::MemoryBudget`] math.
 //! - [`clock`] — Pure UTC date math and global [`clock::SceneClock`] temporal state.
 //! - [`domain`] — Data-driven [`domain::QaMaskSchema`], [`domain::SensorProfile`],
-//!   [`domain::ProductRecipe`], and [`domain::DomainPack`] registries.
+//!   and [`domain::ProductRecipe`] registries.
 //! - [`expr`] — Bounded stack-machine [`expr::BandExpr`] AST, compiler, and
 //!   native-`f64` evaluator with [`expr::DiffSign`].
 //! - [`geo`] — WGS84 geodesy, Krueger & pure-Rust `proj4rs`/`proj4wkt` CRS

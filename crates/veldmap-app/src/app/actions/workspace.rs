@@ -37,7 +37,6 @@ impl VeldmapApp {
                 self.open_settings_tab(tab);
                 true
             }
-            WorkspaceCommand::ActivateStarterSite(site_id) => self.activate_starter_site(&site_id),
             WorkspaceCommand::DrawPolygonAoi => {
                 self.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
                 self.set_status_notice(
@@ -360,7 +359,6 @@ impl VeldmapApp {
                 // Never issue online requests during autocomplete typing.
                 let _ = self.omnibar.update_local(
                     &query,
-                    self.storage.sites(),
                     &self.storage.session().bookmarks,
                     self.scene.vectors(),
                 );
@@ -378,12 +376,6 @@ impl VeldmapApp {
                             "Flying camera to Omnibar parsed coordinate"
                         );
                         self.camera.focus(loc.lat_deg, loc.lon_deg, loc.radius_deg);
-                    }
-                    OmnibarTarget::StarterSite { id } => {
-                        let _ = self.activate_starter_site(&id);
-                    }
-                    OmnibarTarget::SavedSite { id } => {
-                        let _ = self.activate_saved_site(&id);
                     }
                     OmnibarTarget::Bookmark(bm) => {
                         self.camera.fly_to_pose(
@@ -468,45 +460,11 @@ impl VeldmapApp {
         }
     }
 
-    pub(in crate::app) fn apply_sidebar_actions(
-        &mut self,
-        actions: Vec<SidebarAction>,
-        frame: &eframe::Frame,
-    ) -> bool {
+    pub(in crate::app) fn apply_sidebar_actions(&mut self, actions: Vec<SidebarAction>) -> bool {
         let mut needs_repaint = false;
         let mut session_dirty = false;
         for action in actions {
             match action {
-                SidebarAction::Workspace(cmd) => {
-                    needs_repaint |= self.apply_workspace_command(cmd, frame);
-                }
-                SidebarAction::SelectDomainPack(pack_id) => {
-                    self.set_domain_pack(&pack_id);
-                    needs_repaint = true;
-                }
-                SidebarAction::ActivateSavedSite(site_id) => {
-                    needs_repaint |= self.activate_saved_site(&site_id);
-                }
-                SidebarAction::PinCurrentAsSite(raw_name) => {
-                    let trimmed = raw_name.trim();
-                    let name = if trimmed.is_empty() {
-                        let (lat, lon) = self.camera.center();
-                        format!("Site · {}", format::format_lat_lon(lat, lon))
-                    } else {
-                        trimmed.to_owned()
-                    };
-                    let _ = self.pin_current_as_site(name);
-                    needs_repaint = true;
-                }
-                SidebarAction::DeleteSavedSite(site_id) => {
-                    let removed = self.storage.mutate_sites(|s| {
-                        let _ = s.remove_site(&site_id);
-                    });
-                    if removed {
-                        self.set_status_notice("Removed pinned site.".to_owned());
-                        needs_repaint = true;
-                    }
-                }
                 SidebarAction::OpenCatalogMosaicWithLens(lens) => {
                     let label = lens.label();
                     let req = CatalogMosaicOpenRequest {

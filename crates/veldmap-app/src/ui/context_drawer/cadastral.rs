@@ -14,7 +14,6 @@ use veldmap_core::geo::PlanarAreaWarning;
 
 use crate::format;
 use crate::layers::LayerSummaryKind;
-use crate::storage::sites::STARTER_SITE_CADASTRAL_ID;
 use crate::vectors::FeatureRef;
 
 use super::super::layers::LayerUiAction;
@@ -119,13 +118,6 @@ pub(super) fn show_cadastral_section(
                 if ui.small_button("Open Vector File…").clicked() {
                     actions.push(ContextDrawerAction::Workspace(
                         WorkspaceCommand::OpenFileDialog,
-                    ));
-                }
-                if ui.small_button("Load Cadastral Starter Site").clicked() {
-                    actions.push(ContextDrawerAction::Workspace(
-                        WorkspaceCommand::ActivateStarterSite(
-                            STARTER_SITE_CADASTRAL_ID.to_owned(),
-                        ),
                     ));
                 }
             });

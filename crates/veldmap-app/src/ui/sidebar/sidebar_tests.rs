@@ -1,5 +1,5 @@
 use veldmap_core::clock::{SceneTemporalMode, UtcDate};
-use veldmap_core::domain::{QaMaskSchema, find_domain_pack};
+use veldmap_core::domain::QaMaskSchema;
 use veldmap_core::expr::DiffSign;
 use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
 
@@ -10,7 +10,6 @@ use crate::layers::{
     CatalogMosaicSummary, CatalogStreamKind, LayerBandOption, LayerId, LayerSummary,
     LayerSummaryKind, LocalLensSummary, OverlayEdit, ReliefEdit, SingleRasterSummary, TrackKind,
 };
-use crate::storage::sites::{SavedSite, builtin_starter_sites};
 use crate::terrain::ReliefMode;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::layers::{LayerUiAction, LayersPanelState};
@@ -20,7 +19,7 @@ use crate::ui::test_harness::{
 };
 use crate::vectors::{VectorLayerId, VectorLayerSummary};
 
-use super::lens_filter::{LensTarget, resolve_domain_lenses};
+use super::lens_filter::{LensTarget, resolve_lenses};
 use super::{SidebarAction, SidebarInputs, SidebarState, show_sidebar_panel};
 
 fn sample_band_math_summary(recipe_label: &str, diff_sign: DiffSign) -> BandMathSummary {
@@ -200,92 +199,85 @@ fn sample_vector_layer() -> VectorLayerSummary {
 
 #[test]
 fn lens_role_filtering_disables_chm_on_sentinel2_and_local_rasters() {
-    let forestry = find_domain_pack("forestry").expect("forestry pack");
-    let cadastral = find_domain_pack("cadastral").expect("cadastral pack");
-    let agronomy = find_domain_pack("agronomy").expect("agronomy pack");
-
     let chm_recipe = veldmap_core::domain::find_product_recipe("chm").expect("chm recipe");
     assert!(chm_recipe.is_cross_layer());
 
-    // 1. Live Sentinel-2 mosaic in Forestry pack: NBR active/enabled, CHM is a direct
+    // 1. Live Sentinel-2 mosaic: NBR active/enabled, CHM is a direct
     //    builder handoff rather than dispatched onto Sentinel-2.
     let s2_id = LayerId::from_raw_for_test(10);
     let s2_layers = vec![sample_catalog_mosaic_layer(
         s2_id,
         CatalogMosaicLens::analytical("nbr"),
     )];
-    let forestry_group = resolve_domain_lenses(&forestry, &s2_layers);
-    assert_eq!(forestry_group.target, LensTarget::CatalogMosaic(s2_id));
-    assert!(!forestry_group.show_raw_reset);
-    let chm_opt = forestry_group
+    let s2_group = resolve_lenses(&s2_layers);
+    assert_eq!(s2_group.target, LensTarget::CatalogMosaic(s2_id));
+    assert!(!s2_group.show_raw_reset);
+    let chm_opt = s2_group
         .options
         .iter()
         .find(|o| o.recipe_id == "chm")
-        .expect("forestry pack includes chm");
+        .expect("recipes include chm");
     assert!(
         chm_opt.builder_handoff && chm_opt.enabled && !chm_opt.active,
         "CHM must be surfaced as a direct BandExpr Builder handoff rather than dispatched onto Sentinel-2"
     );
-    let nbr_opt = forestry_group
+    let nbr_opt = s2_group
         .options
         .iter()
         .find(|o| o.recipe_id == "nbr")
         .expect("nbr option");
     assert!(nbr_opt.enabled && nbr_opt.active && !nbr_opt.builder_handoff);
 
-    // 2. Empty workspace (lazy Sentinel-2) in Cadastral pack: CHM is builder handoff, True Color & NDVI enabled.
-    let cadastral_group = resolve_domain_lenses(&cadastral, &[]);
-    assert_eq!(cadastral_group.target, LensTarget::OpenCatalogMosaic);
-    let cad_chm = cadastral_group
+    // 2. Empty workspace (lazy Sentinel-2): CHM is builder handoff, True Color & NDVI enabled.
+    let empty_group = resolve_lenses(&[]);
+    assert_eq!(empty_group.target, LensTarget::OpenCatalogMosaic);
+    let empty_chm = empty_group
         .options
         .iter()
         .find(|o| o.recipe_id == "chm")
-        .expect("cadastral includes chm");
-    assert!(cad_chm.builder_handoff && cad_chm.enabled);
-    let cad_ndvi = cadastral_group
+        .expect("includes chm");
+    assert!(empty_chm.builder_handoff && empty_chm.enabled);
+    let empty_ndvi = empty_group
         .options
         .iter()
         .find(|o| o.recipe_id == "ndvi")
-        .expect("cadastral includes ndvi");
-    assert!(cad_ndvi.enabled && !cad_ndvi.active);
+        .expect("includes ndvi");
+    assert!(empty_ndvi.enabled && !empty_ndvi.active);
 
-    // 3. 4-band RGB+NIR local drone raster in Agronomy pack: NDVI/EVI enabled, NDRE/NDMI disabled.
+    // 3. 4-band RGB+NIR local drone raster: NDVI/EVI enabled, NDRE/NDMI disabled, CHM handoff.
     let local_id = LayerId::from_raw_for_test(20);
     let local_layers = vec![sample_multispectral_local_layer(
         local_id,
         Some("ndvi"),
         &["true_color", "ndvi", "evi", "savi", "msavi"],
     )];
-    let agro_group = resolve_domain_lenses(&agronomy, &local_layers);
-    assert_eq!(agro_group.target, LensTarget::LocalRaster(local_id));
-    assert!(agro_group.show_raw_reset);
-    assert!(!agro_group.raw_reset_active);
+    let local_group = resolve_lenses(&local_layers);
+    assert_eq!(local_group.target, LensTarget::LocalRaster(local_id));
+    assert!(local_group.show_raw_reset);
+    assert!(!local_group.raw_reset_active);
     assert!(
-        agro_group
+        local_group
             .options
             .iter()
             .find(|o| o.recipe_id == "ndvi")
             .is_some_and(|o| o.enabled && o.active)
     );
     assert!(
-        agro_group
+        local_group
             .options
             .iter()
             .find(|o| o.recipe_id == "ndre")
             .is_some_and(|o| !o.enabled && o.disabled_reason.is_some())
     );
     assert!(
-        agro_group
+        local_group
             .options
             .iter()
             .find(|o| o.recipe_id == "ndmi")
             .is_some_and(|o| !o.enabled && o.disabled_reason.is_some())
     );
-
-    // 4. Local raster in Forestry pack also surfaces CHM as a builder handoff.
-    let local_forestry = resolve_domain_lenses(&forestry, &local_layers);
     assert!(
-        local_forestry
+        local_group
             .options
             .iter()
             .find(|o| o.recipe_id == "chm")
@@ -295,7 +287,6 @@ fn lens_role_filtering_disables_chm_on_sentinel2_and_local_rasters() {
 
 #[test]
 fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
-    let forestry = find_domain_pack("forestry").expect("forestry pack");
     let s2_id = LayerId::from_raw_for_test(11);
     let drape_id = LayerId::from_raw_for_test(12);
     let layers = vec![
@@ -305,7 +296,6 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
     let vectors = vec![sample_vector_layer()];
     let xyz_overlays = vec![sample_xyz_overlay()];
     let xyz_profiles = vec!["Cadastral".to_owned()];
-    let saved_sites: Vec<SavedSite> = builtin_starter_sites();
 
     for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
         let mut harness = HeadlessUiHarness::new(viewport);
@@ -317,9 +307,6 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
             let (out, rect) = show_sidebar_panel(
                 ui,
                 SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
                     active_eo_tool: None,
                     layer_summaries: &layers,
                     vector_summaries: &vectors,
@@ -336,39 +323,11 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
         assert_finite_panel_rect(settled.value.1, viewport);
         assert!(settled.value.1.width() >= 239.0);
 
-        // 1. Clicking "Agronomy" Domain Pack pill emits SelectDomainPack("agronomy").
-        let pack_act = harness.click_text("Agronomy", |ui| {
-            let (out, _) = show_sidebar_panel(
-                ui,
-                SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
-                    active_eo_tool: None,
-                    layer_summaries: &layers,
-                    vector_summaries: &vectors,
-                    xyz_overlays: &xyz_overlays,
-                    xyz_profile_names: &xyz_profiles,
-                    unavailable_notices: &[],
-                    layers_state: &mut layers_state,
-                    state: &mut sidebar_state,
-                },
-            );
-            out.sidebar_actions.into_iter().next()
-        });
-        assert_eq!(
-            pack_act,
-            Some(SidebarAction::SelectDomainPack("agronomy".to_owned()))
-        );
-
-        // 2. Clicking enabled "NDVI (Vegetation)" radio emits CatalogMosaicEdit::SetLens(NDVI).
+        // 1. Clicking enabled "NDVI (Vegetation)" radio emits CatalogMosaicEdit::SetLens(NDVI).
         let lens_act = harness.click_text("NDVI (Vegetation)", |ui| {
             let (out, _) = show_sidebar_panel(
                 ui,
                 SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
                     active_eo_tool: None,
                     layer_summaries: &layers,
                     vector_summaries: &vectors,
@@ -395,14 +354,11 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
             "expected SetLens(ndvi), got {lens_act:?}"
         );
 
-        // 3. Clicking "CHM (DSM − DEM) → Open Builder…" emits direct builder handoff.
+        // 2. Clicking "CHM (DSM − DEM) → Open Builder…" emits direct builder handoff.
         let chm_act = harness.click_text("CHM (DSM − DEM) → Open Builder…", |ui| {
             let (out, _) = show_sidebar_panel(
                 ui,
                 SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
                     active_eo_tool: None,
                     layer_summaries: &layers,
                     vector_summaries: &vectors,
@@ -422,14 +378,11 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
             ))
         );
 
-        // 4. Clicking "Slope" on Terrain Drape emits EditTerrainDrape(Mode(Slope)).
+        // 3. Clicking "Slope" on Terrain Drape emits EditTerrainDrape(Mode(Slope)).
         let drape_act = harness.click_text("Slope", |ui| {
             let (out, _) = show_sidebar_panel(
                 ui,
                 SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
                     active_eo_tool: None,
                     layer_summaries: &layers,
                     vector_summaries: &vectors,
@@ -449,53 +402,7 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
             )))
         );
 
-        // 5. Clicking "Pin as Site" opens the inline form, and clicking "Pin" emits PinCurrentAsSite.
-        let _ = harness.click_text("Pin as Site", |ui| {
-            let _ = show_sidebar_panel(
-                ui,
-                SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
-                    active_eo_tool: None,
-                    layer_summaries: &layers,
-                    vector_summaries: &vectors,
-                    xyz_overlays: &xyz_overlays,
-                    xyz_profile_names: &xyz_profiles,
-                    unavailable_notices: &[],
-                    layers_state: &mut layers_state,
-                    state: &mut sidebar_state,
-                },
-            );
-            Some(())
-        });
-        assert!(sidebar_state.pin_site_open);
-        sidebar_state.pin_site_name = "North Block".to_owned();
-        let pin_act = harness.click_text("Pin", |ui| {
-            let (out, _) = show_sidebar_panel(
-                ui,
-                SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
-                    active_eo_tool: None,
-                    layer_summaries: &layers,
-                    vector_summaries: &vectors,
-                    xyz_overlays: &xyz_overlays,
-                    xyz_profile_names: &xyz_profiles,
-                    unavailable_notices: &[],
-                    layers_state: &mut layers_state,
-                    state: &mut sidebar_state,
-                },
-            );
-            out.sidebar_actions.into_iter().next()
-        });
-        assert_eq!(
-            pin_act,
-            Some(SidebarAction::PinCurrentAsSite("North Block".to_owned()))
-        );
-
-        // 6. Opening EO Tools & Power Actions reveals dockable EO Tool launchers;
+        // 4. Opening EO Tools & Power Actions reveals dockable EO Tool launchers;
         //    clicking "Raw Layer Stack…" emits OpenEoTool(RawLayerStack).
         let compact_layers = vec![sample_catalog_mosaic_layer(
             s2_id,
@@ -506,9 +413,6 @@ fn sidebar_headless_smoke_and_actions_at_desktop_and_narrow_viewports() {
             let (out, _) = show_sidebar_panel(
                 ui,
                 SidebarInputs {
-                    active_domain_pack: &forestry,
-                    saved_sites: &saved_sites,
-                    offline_mode: false,
                     active_eo_tool: None,
                     layer_summaries: &compact_layers,
                     vector_summaries: &[],

@@ -11,26 +11,26 @@ use crate::colormap::{ColormapId, sample_colormap_srgb};
 
 use super::types::{EpochRowStatus, PolygonEpochRow, SecondaryZonalMetric, ZonalSeriesResult};
 
-/// Default reference-epoch negative delta threshold triggering an Agronomy
-/// stress alert (`Δ vs Ref <= -0.10`, e.g. NDVI drop of 0.10 or more).
-pub(crate) const DEFAULT_AGRONOMY_ALERT_DELTA: f64 = -0.10;
+/// Default reference-epoch negative delta threshold triggering a zonal change
+/// alert (`Δ vs Ref <= -0.10`, e.g. NDVI drop of 0.10 or more).
+pub(crate) const DEFAULT_ZONAL_ALERT_DELTA: f64 = -0.10;
 
 /// Default fill alpha for ephemeral analytics vector choropleth overrides.
 pub(crate) const DEFAULT_ANALYTICS_CHOROPLETH_ALPHA: f32 = 0.55;
 
-/// Configurable Agronomy Field Leaderboard alert thresholds.
+/// Configurable zonal leaderboard alert thresholds.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct AgronomyAlertConfig {
-    /// Flag a field when `delta_vs_ref <= delta_threshold` (e.g. `-0.10`).
+pub(crate) struct ZonalAlertConfig {
+    /// Flag a polygon when `delta_vs_ref <= delta_threshold` (e.g. `-0.10`).
     pub(crate) delta_threshold: f64,
-    /// Optional absolute floor flagging a field when `mean <= min_mean`.
+    /// Optional absolute floor flagging a polygon when `mean <= min_mean`.
     pub(crate) min_mean: Option<f64>,
 }
 
-impl Default for AgronomyAlertConfig {
+impl Default for ZonalAlertConfig {
     fn default() -> Self {
         Self {
-            delta_threshold: DEFAULT_AGRONOMY_ALERT_DELTA,
+            delta_threshold: DEFAULT_ZONAL_ALERT_DELTA,
             min_mean: None,
         }
     }
@@ -182,15 +182,15 @@ impl ChoroplethMetric {
     }
 }
 
-/// Domain analytics view configuration (vector choropleth metric/colormap,
-/// reference epoch index, Agronomy alert thresholds, and zonal table sort
-/// order) owned by `VeldmapApp` and edited by the Right Context Drawer UI.
+/// Analytics view configuration (vector choropleth metric/colormap, reference
+/// epoch index, zonal alert thresholds, and zonal table sort order) owned by
+/// `VeldmapApp` and edited by the Analytics/Inspector UI.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AnalyticsViewConfig {
     pub(crate) choropleth_metric: ChoroplethMetric,
     pub(crate) choropleth_colormap: ColormapId,
     pub(crate) ref_epoch_pos: Option<usize>,
-    pub(crate) alert_config: AgronomyAlertConfig,
+    pub(crate) alert_config: ZonalAlertConfig,
     pub(crate) zonal_sort_col: ZonalSortColumn,
     pub(crate) zonal_sort_asc: bool,
 }
@@ -201,59 +201,9 @@ impl Default for AnalyticsViewConfig {
             choropleth_metric: ChoroplethMetric::Mean,
             choropleth_colormap: ColormapId::RdYlGn,
             ref_epoch_pos: None,
-            alert_config: AgronomyAlertConfig::default(),
+            alert_config: ZonalAlertConfig::default(),
             zonal_sort_col: ZonalSortColumn::Mean,
             zonal_sort_asc: false,
-        }
-    }
-}
-
-impl AnalyticsViewConfig {
-    /// Align default choropleth metric/colormap and reset unsupported sort
-    /// columns when switching between Domain Packs.
-    pub(crate) fn apply_domain_pack_defaults(&mut self, domain_id: &str) {
-        match domain_id {
-            "cadastral" => {}
-            "agronomy" => {
-                if matches!(
-                    self.zonal_sort_col,
-                    ZonalSortColumn::SlopeDeg | ZonalSortColumn::Severity
-                ) {
-                    self.zonal_sort_col = ZonalSortColumn::Mean;
-                    self.zonal_sort_asc = false;
-                }
-                if matches!(
-                    self.choropleth_metric,
-                    ChoroplethMetric::Off | ChoroplethMetric::SlopeDeg
-                ) {
-                    if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
-                        self.choropleth_colormap = ColormapId::RdYlGn;
-                    }
-                    self.choropleth_metric = ChoroplethMetric::Mean;
-                }
-            }
-            "forestry" => {
-                if matches!(
-                    self.zonal_sort_col,
-                    ZonalSortColumn::DeltaVsRef | ZonalSortColumn::Alert
-                ) {
-                    self.zonal_sort_col = ZonalSortColumn::Mean;
-                    self.zonal_sort_asc = false;
-                }
-                if matches!(
-                    self.choropleth_metric,
-                    ChoroplethMetric::Off | ChoroplethMetric::DeltaVsRef
-                ) {
-                    self.choropleth_metric = ChoroplethMetric::Mean;
-                    self.choropleth_colormap = ColormapId::RdBu;
-                }
-            }
-            _ => {
-                if self.choropleth_metric == ChoroplethMetric::SlopeDeg {
-                    self.choropleth_metric = ChoroplethMetric::Mean;
-                    self.choropleth_colormap = ColormapId::RdYlGn;
-                }
-            }
         }
     }
 }
@@ -305,7 +255,7 @@ pub(crate) fn find_slope_secondary_metric(
 pub(crate) fn build_zonal_summary_rows(
     result: &ZonalSeriesResult,
     ref_epoch_pos: Option<usize>,
-    alert_cfg: AgronomyAlertConfig,
+    alert_cfg: ZonalAlertConfig,
 ) -> Vec<ZonalSummaryRow> {
     let qa_enabled = is_zonal_qa_enabled(result);
     let is_dnbr = result.formula_or_band.eq_ignore_ascii_case("dnbr");
@@ -404,7 +354,7 @@ pub(crate) fn build_zonal_summary_rows(
 fn evaluate_field_alert(
     mean: Option<f64>,
     delta_vs_ref: Option<f64>,
-    cfg: AgronomyAlertConfig,
+    cfg: ZonalAlertConfig,
 ) -> FieldAlertStatus {
     if let Some(d) = delta_vs_ref
         && cfg.delta_threshold.is_finite()

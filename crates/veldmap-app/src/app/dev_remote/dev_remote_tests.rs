@@ -131,7 +131,6 @@ fn protocol_roundtrips_every_command_and_redacts_token_in_debug() {
             heading_deg: 0.0,
             is_flying: false,
         },
-        active_domain_pack_id: "explore".to_owned(),
         active_basemap: "BundledBlueMarble".to_owned(),
         offline_mode: true,
         offline_locked: false,

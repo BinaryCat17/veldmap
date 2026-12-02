@@ -1077,7 +1077,6 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     // Categorized + labeled .gpkg vector.
     session.open_vectors.push(SavedVectorEntry {
         path: PathBuf::from("/tmp/cadastre.gpkg"),
-        builtin_aoi_id: None,
         layer_name: Some("parcels_2026".to_owned()),
         visible: true,
         opacity: 0.85,
@@ -1106,7 +1105,6 @@ fn v1_vector_style_persistence_roundtrips_sanitizes_and_falls_back_on_unknown_mo
     // Graduated choropleth .shp vector with swapped min/max override.
     session.open_vectors.push(SavedVectorEntry {
         path: PathBuf::from("/tmp/yield.shp"),
-        builtin_aoi_id: None,
         layer_name: None,
         visible: true,
         opacity: 1.0,

@@ -261,7 +261,7 @@ pub(crate) fn show_top_toolbar(
             };
             if ui
                 .selectable_label(inputs.sidebar_open, sidebar_label)
-                .on_hover_text("Toggle Lenses & Sources sidebar (Sites, Lenses, Terrain Drape, Sources, and EO tools)")
+                .on_hover_text("Toggle Lenses & Sources sidebar (Lenses, Terrain Drape, Sources, and EO tools)")
                 .clicked()
             {
                 actions.push(ToolbarAction::ToggleSidebar);
