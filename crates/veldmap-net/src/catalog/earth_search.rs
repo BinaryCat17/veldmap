@@ -50,9 +50,22 @@ const MAX_TIER1_PAGES: usize = 5;
 /// when a server enforces a smaller page limit than `MAX_HYDRATE_BATCH_IDS`.
 const MAX_TIER2_CHUNK_PAGES: usize = 5;
 
+/// STAC Fields extension inclusions for Tier-1 timeline tick discovery.
+///
+/// Explicitly including `"properties"` prevents Earth Search v1 / `stac-server`
+/// from falling back to its minimal default whitelist (which keeps only
+/// `properties.datetime` and strips `eo:cloud_cover`, `grid:code`, `platform`,
+/// and `s2:product_type`).
+pub const TIER1_INCLUDED_FIELDS: &[&str] = &["id", "collection", "bbox", "properties"];
+
 /// STAC Fields extension exclusions for Tier-1 timeline tick discovery
 /// (`~355 B`/item on AWS Earth Search v1).
 pub const TIER1_EXCLUDED_FIELDS: &[&str] = &["assets", "geometry", "links", "stac_extensions"];
+
+/// STAC Fields extension inclusions for Tier-2 batched active-scene hydration
+/// (retains full `assets` and `properties` alongside `id`, `collection`, and
+/// `bbox`).
+pub const TIER2_INCLUDED_FIELDS: &[&str] = &["id", "collection", "bbox", "assets", "properties"];
 
 /// STAC Fields extension exclusions for Tier-2 batched active-scene hydration
 /// (retains full `assets` and `raster:bands` while dropping heavy polygon
@@ -118,13 +131,15 @@ impl EarthSearchCatalogConfig {
 }
 
 /// Two-tier STAC catalog provider for AWS Earth Search v1 (and compatible STAC
-/// APIs supporting `ids` and `fields.exclude`).
+/// APIs supporting `ids` and `fields.include` / `fields.exclude`).
 ///
 /// - **Tier 1 (`discover_month_ticks`):** `POST /search` per `(cell, month)`
-///   excluding `assets`, `geometry`, `links`, and `stac_extensions`, coalesced
-///   through [`SingleflightTtlCache`] and persisted in [`CatalogCacheStore`]
-///   with variable historical (`21 d`) vs. active (`30 min`) TTLs.
+///   including `id`, `collection`, `bbox`, and `properties` while excluding
+///   `assets`, `geometry`, `links`, and `stac_extensions`, coalesced through
+///   [`SingleflightTtlCache`] and persisted in [`CatalogCacheStore`] with
+///   variable historical (`21 d`) vs. active (`30 min`) TTLs.
 /// - **Tier 2 (`hydrate_items`):** Batched `POST /search` with `ids: [...]`
+///   including `id`, `collection`, `bbox`, `assets`, and `properties` while
 ///   excluding `geometry`, `links`, and `stac_extensions` (avoiding uncached
 ///   per-item `GET`s).
 /// - **Offline symmetry:** Accepts `Option<StacClient>` so startup-offline and
@@ -407,6 +422,10 @@ impl EarthSearchCatalogProvider {
         for chunk in deduped.chunks(MAX_HYDRATE_BATCH_IDS) {
             let query = StacSearchQuery {
                 ids: Some(chunk.to_vec()),
+                fields_include: TIER2_INCLUDED_FIELDS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
                 fields_exclude: TIER2_EXCLUDED_FIELDS
                     .iter()
                     .map(|s| (*s).to_owned())
@@ -504,6 +523,10 @@ fn build_tier1_query(cell: &CatalogCell, month: YearMonth) -> StacSearchQuery {
         grid_code,
         datetime: Some(month.rfc3339_interval()),
         sort_by: Some(StacSortBy::Newest),
+        fields_include: TIER1_INCLUDED_FIELDS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         fields_exclude: TIER1_EXCLUDED_FIELDS
             .iter()
             .map(|s| (*s).to_owned())
@@ -572,9 +595,23 @@ mod tests {
         );
 
         let direct = CatalogCell::MgrsTile("MGRS-32TLS".to_owned());
+        let direct_query = build_tier1_query(&direct, july);
+        assert_eq!(direct_query.grid_code.as_deref(), Some("MGRS-32TLS"));
         assert_eq!(
-            build_tier1_query(&direct, july).grid_code.as_deref(),
-            Some("MGRS-32TLS")
+            direct_query
+                .fields_include
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            TIER1_INCLUDED_FIELDS
+        );
+        assert_eq!(
+            direct_query
+                .fields_exclude
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            TIER1_EXCLUDED_FIELDS
         );
     }
 }

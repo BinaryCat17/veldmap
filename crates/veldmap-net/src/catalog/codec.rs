@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use super::types::{CatalogTickItem, CatalogTickPage};
 
 /// Current wire version for cached [`CatalogTickPage`] JSON blobs.
-const TICK_PAGE_WIRE_VERSION: u64 = 1;
+///
+/// Bumped to `2` so warm v1 Tier-1 pages cached prior to explicit
+/// `fields.include` (which may lack `eo:cloud_cover` and other `properties.*`)
+/// automatically invalidate on upgrade.
+const TICK_PAGE_WIRE_VERSION: u64 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct TickItemWire {
@@ -106,9 +110,20 @@ mod tests {
             fetched_at_unix_secs: 1_752_315_600,
         };
         let encoded = encode_tick_page(&page).expect("encode");
+        let raw_json: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
+        assert_eq!(raw_json["v"], serde_json::json!(TICK_PAGE_WIRE_VERSION));
         let decoded = decode_tick_page(&encoded, page.fetched_at_unix_secs).expect("decode");
         assert_eq!(decoded, page);
 
+        // Legacy v1 cached pages (which may lack `eo:cloud_cover` from pre-`fields.include`
+        // Earth Search responses) must be rejected so they automatically refetch.
+        assert!(
+            decode_tick_page(
+                br#"{"v":1,"items":[{"id":"S2A_32TLS_20250712_0_L2A","datetime":"2025-07-12T10:20:31Z"}]}"#,
+                0
+            )
+            .is_none()
+        );
         assert!(decode_tick_page(br#"{"v":99,"items":[]}"#, 0).is_none());
         assert!(decode_tick_page(b"not-json", 0).is_none());
     }

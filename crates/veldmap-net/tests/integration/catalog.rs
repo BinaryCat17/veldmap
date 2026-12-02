@@ -14,7 +14,8 @@ use veldmap_net::{
     CatalogCacheStore, CatalogCell, CatalogPageKey, CatalogProvider,
     DEFAULT_ACTIVE_WINDOW_TTL_SECS, DEFAULT_HISTORICAL_TTL_SECS, EarthSearchCatalogConfig,
     EarthSearchCatalogProvider, NetConfig, NetContext, StacAuth, StacCatalogConfig, StacClient,
-    StacError, TIER1_EXCLUDED_FIELDS, TIER2_EXCLUDED_FIELDS, YearMonth,
+    StacError, TIER1_EXCLUDED_FIELDS, TIER1_INCLUDED_FIELDS, TIER2_EXCLUDED_FIELDS,
+    TIER2_INCLUDED_FIELDS, YearMonth,
 };
 
 use crate::common::InMemoryCatalogStore;
@@ -134,10 +135,16 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
         .expect("tier1 historical");
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, "S2A_32TLS_20250712_0_L2A");
+    assert_eq!(page.items[0].cloud_cover, Some(3.2));
     assert_eq!(store.puts(), 1);
 
     let recorded = bodies.lock().expect("lock").clone();
     assert_eq!(recorded.len(), 1);
+    let included = recorded[0]["fields"]["include"]
+        .as_array()
+        .expect("fields.include array");
+    let included_strs: Vec<&str> = included.iter().filter_map(Value::as_str).collect();
+    assert_eq!(included_strs, TIER1_INCLUDED_FIELDS);
     let excluded = recorded[0]["fields"]["exclude"]
         .as_array()
         .expect("fields.exclude array");
@@ -246,6 +253,7 @@ fn tier1_discovery_sends_fields_exclude_caches_with_variable_ttl_and_serves_offl
         ))
         .expect("cache-only hit");
     assert_eq!(warm_offline.items[0].id, "S2A_32TLS_20250712_0_L2A");
+    assert_eq!(warm_offline.items[0].cloud_cover, Some(3.2));
     assert!(matches!(
         net.handle().block_on(cache_only.discover_month_ticks_at(
             cell.clone(),
@@ -500,6 +508,7 @@ fn tier2_hydrate_items_batches_chunks_follows_next_preserves_order_and_handles_e
     }
     assert!(hydrated[0].find_band_asset(&["red"]).is_some());
     assert!(hydrated[0].find_band_asset(&["nir"]).is_some());
+    assert_eq!(hydrated[0].cloud_cover, Some(5.0));
 
     let recorded = bodies.lock().expect("lock");
     assert_eq!(
@@ -509,6 +518,13 @@ fn tier2_hydrate_items_batches_chunks_follows_next_preserves_order_and_handles_e
     );
     assert_eq!(recorded[0]["ids"].as_array().expect("batch 1").len(), 100);
     assert_eq!(recorded[1]["ids"].as_array().expect("batch 2").len(), 5);
+    let included: Vec<&str> = recorded[0]["fields"]["include"]
+        .as_array()
+        .expect("fields.include")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(included, TIER2_INCLUDED_FIELDS);
     let excluded: Vec<&str> = recorded[0]["fields"]["exclude"]
         .as_array()
         .expect("fields.exclude")
@@ -591,4 +607,131 @@ fn stac_discovery_semaphore_caps_concurrent_in_flight_requests() {
         "peak concurrent STAC discovery requests ({}) exceeded 2-permit cap",
         peak.load(Ordering::SeqCst)
     );
+}
+
+#[test]
+fn earth_search_fields_semantics_preserve_cloud_cover_and_invalidate_v1_cache() {
+    // Simulate Earth Search v1 / stac-server `fields` behavior: when `fields`
+    // is present without `"properties"` in `fields.include`, non-datetime
+    // properties (`eo:cloud_cover`, `grid:code`, `platform`) are stripped.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let server = MockHttpServer::start(move |req, mut stream, _stop| {
+        let hits = Arc::clone(&hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let parsed: Value = serde_json::from_str(&req.body_string()).expect("valid json");
+            let includes_properties = parsed
+                .get("fields")
+                .and_then(|f| f.get("include"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("properties")));
+            let is_tier2 = parsed.get("ids").is_some();
+
+            let props = if includes_properties {
+                serde_json::json!({
+                    "datetime": "2025-07-12T10:20:31Z",
+                    "eo:cloud_cover": 12.5,
+                    "platform": "sentinel-2b",
+                    "grid:code": "MGRS-32TLS"
+                })
+            } else {
+                serde_json::json!({
+                    "datetime": "2025-07-12T10:20:31Z"
+                })
+            };
+
+            let mut feature = serde_json::json!({
+                "type": "Feature",
+                "id": "S2B_32TLS_20250712_0_L2A",
+                "collection": "sentinel-2-l2a",
+                "bbox": [7.0, 46.0, 8.0, 47.0],
+                "properties": props
+            });
+            if is_tier2 {
+                feature["assets"] = serde_json::json!({
+                    "red": {
+                        "href": "https://sentinel-cogs.example/S2B/B04.tif",
+                        "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                        "roles": ["data"]
+                    }
+                });
+            }
+            let body = serde_json::json!({
+                "type": "FeatureCollection",
+                "features": [feature]
+            })
+            .to_string();
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "Content-Type: application/geo+json\r\n",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    });
+
+    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net"));
+    let store = Arc::new(InMemoryCatalogStore::default());
+    let cfg = EarthSearchCatalogConfig {
+        catalog: StacCatalogConfig {
+            endpoint: format!("http://{}/v1", server.addr()),
+            collection: "sentinel-2-l2a".to_owned(),
+            auth: StacAuth::None,
+        },
+        ..EarthSearchCatalogConfig::default()
+    };
+    let cell = CatalogCell::geo_1deg(46, 7).expect("cell");
+    let july = YearMonth::new(2025, 7).expect("2025-07");
+    let now = july.end_unix_secs() + 20 * 86_400;
+    let cache_key = CatalogPageKey {
+        provider_id: cfg.provider_id.clone(),
+        collection: cfg.catalog.collection.clone(),
+        cell: cell.clone(),
+        month: july,
+    }
+    .cache_key();
+
+    // Seed a warm legacy v1 cache entry missing `cloud_cover`.
+    store.seed_raw(
+        &cache_key,
+        br#"{"v":1,"items":[{"id":"S2B_32TLS_20250712_0_L2A","datetime":"2025-07-12T10:20:31Z"}]}"#,
+        now - 60,
+        DEFAULT_HISTORICAL_TTL_SECS,
+    );
+
+    let provider = EarthSearchCatalogProvider::new(
+        Some(StacClient::new(Arc::clone(&net))),
+        cfg,
+        Some(Arc::clone(&store) as Arc<dyn CatalogCacheStore>),
+    );
+    let cancel = CancelToken::new();
+
+    // Tier-1 must reject v1 cache, refetch with `fields.include` containing
+    // `"properties"`, preserve `eo:cloud_cover`, and overwrite with v2 cache.
+    let page = net
+        .handle()
+        .block_on(provider.discover_month_ticks_at(cell, july, now, true, &cancel))
+        .expect("tier1 refetch after v1 invalidation");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].cloud_cover, Some(12.5));
+    assert_eq!(page.items[0].platform.as_deref(), Some("sentinel-2b"));
+    assert_eq!(page.items[0].mgrs_tile.as_deref(), Some("MGRS-32TLS"));
+    assert_eq!(store.puts(), 1);
+
+    // Tier-2 hydration must also send `fields.include` with `"properties"` and
+    // preserve `eo:cloud_cover` alongside `assets`.
+    let hydrated = net
+        .handle()
+        .block_on(provider.hydrate_items(&["S2B_32TLS_20250712_0_L2A".to_owned()], &cancel))
+        .expect("tier2 hydrate");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(hydrated.len(), 1);
+    assert_eq!(hydrated[0].cloud_cover, Some(12.5));
+    assert_eq!(hydrated[0].platform.as_deref(), Some("sentinel-2b"));
+    assert_eq!(hydrated[0].mgrs_tile.as_deref(), Some("MGRS-32TLS"));
+    assert!(hydrated[0].find_band_asset(&["red"]).is_some());
 }

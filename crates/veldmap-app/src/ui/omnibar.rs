@@ -136,8 +136,12 @@ pub(crate) fn show_omnibar(
     }
 
     // `Escape` unfocuses `TextEdit` inside `egui::Memory::begin_pass` before
-    // `show_omnibar` runs, so check it outside `edit_resp.has_focus()`.
-    if state.popup_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // `show_omnibar` runs, so check it outside `edit_resp.has_focus()`, while
+    // yielding to any open `egui::Popup` and requiring unmodified `Escape`.
+    if state.popup_open
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Escape))
+    {
         state.close_popup();
     }
 

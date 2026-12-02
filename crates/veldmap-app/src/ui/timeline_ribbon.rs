@@ -4,7 +4,7 @@
 //! Strictly presentation-only: reads [`TimelineRibbonInputs`] and emits action
 //! DTOs without importing scene/net/storage/runtime types.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui;
 use veldmap_core::clock::{DEFAULT_COMPOSITE_WINDOW_DAYS, SceneClock, SceneTemporalMode, UtcDate};
@@ -213,6 +213,58 @@ pub(crate) struct TimelineRibbonInputs<'a> {
     pub(crate) context: &'a TimelineRibbonContext,
 }
 
+/// Collect sorted unique acquisition dates across all loaded `CatalogMosaic`
+/// and `Timeline` layers for tick-snapping step buttons.
+pub(crate) fn collect_unique_acquisition_dates(layers: &[LayerSummary]) -> Vec<UtcDate> {
+    let mut dates = BTreeSet::new();
+    for layer in layers {
+        match &layer.kind {
+            LayerSummaryKind::CatalogMosaic(cm) => {
+                for &(date, _) in &cm.discovered_ticks {
+                    dates.insert(date);
+                }
+            }
+            LayerSummaryKind::Timeline(tl) => {
+                for ep in &tl.epochs {
+                    if let Some(date) = UtcDate::parse_iso(&ep.date_label) {
+                        dates.insert(date);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    dates.into_iter().collect()
+}
+
+/// Step `current` backward (`direction < 0`) or forward (`direction > 0`) to
+/// the previous/next unique acquisition date in `sorted_unique_ticks`, falling
+/// back to `±1` calendar day when no earlier/later acquisition tick exists.
+pub(crate) fn step_acquisition_date(
+    current: UtcDate,
+    sorted_unique_ticks: &[UtcDate],
+    direction: i8,
+) -> UtcDate {
+    let sign = i64::from(direction.signum());
+    if sign == 0 {
+        return current;
+    }
+    if sign < 0 {
+        sorted_unique_ticks
+            .iter()
+            .copied()
+            .rev()
+            .find(|&d| d < current)
+            .unwrap_or_else(|| current.add_days(-1))
+    } else {
+        sorted_unique_ticks
+            .iter()
+            .copied()
+            .find(|&d| d > current)
+            .unwrap_or_else(|| current.add_days(1))
+    }
+}
+
 /// User intents emitted by [`show_timeline_ribbon`] and
 /// [`super::resolution_hud::show_resolution_metered_hud`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,10 +272,12 @@ pub(crate) enum TimelineRibbonAction {
     SetDate(UtcDate),
     SetEpochA(UtcDate),
     StepDays(i64),
+    StepAcquisition(i8),
     SetMode(SceneTemporalMode),
     ToggleCompare,
     SetCompareChoice(RibbonCompareChoice),
     StepEpochADays(i64),
+    StepEpochAAcquisition(i8),
     SetMaxCloudCover {
         layer_id: LayerId,
         is_catalog: bool,
@@ -466,11 +520,13 @@ pub(crate) fn show_timeline_ribbon(
     } else {
         (inputs.date_range.1, inputs.date_range.0)
     };
-    let display_date = inputs
+    let active_iso = active_date.format_iso();
+    let single_pass_iso = inputs
         .context
         .winning_center_date
         .unwrap_or(active_date)
         .format_iso();
+    let has_ticks = !inputs.context.ticks.is_empty();
 
     if inputs.clock.comparison().is_none() {
         state.compare_focus = CompareDateFocus::PostB;
@@ -483,36 +539,37 @@ pub(crate) fn show_timeline_ribbon(
         .frame(frame)
         .resizable(false)
         .show(ui, |ui| {
-            // Row 1: Step buttons, Single Pass / Cloud-Free · 14d provenance pill,
+            // Row 1: Step buttons, Single Pass / Cloud-Free provenance pill,
             // `▸ Clouds & Scenes` chevron, and 1-click `Compare A <-> B` controls.
             let editing_pre_a = inputs.clock.comparison().is_some()
                 && state.compare_focus == CompareDateFocus::PreA;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = if state.compact { 4.0 } else { 5.0 };
-                if ui
-                    .small_button("◀")
-                    .on_hover_text(if editing_pre_a {
-                        "Previous Pre (A) day (-1 day)"
-                    } else {
-                        "Previous day (-1 day)"
-                    })
-                    .clicked()
-                {
-                    if editing_pre_a {
-                        actions.push(TimelineRibbonAction::StepEpochADays(-1));
-                    } else {
-                        actions.push(TimelineRibbonAction::StepDays(-1));
-                    }
+                let prev_tip = match (editing_pre_a, has_ticks) {
+                    (true, true) => "Previous Pre (A) acquisition (Shift: -1 day)",
+                    (true, false) => "Previous Pre (A) day (-1 day)",
+                    (false, true) => "Previous acquisition (Shift: -1 day)",
+                    (false, false) => "Previous day (-1 day)",
+                };
+                if ui.small_button("◀").on_hover_text(prev_tip).clicked() {
+                    let shift_held = ui.input(|i| i.modifiers.shift);
+                    let action = match (editing_pre_a, shift_held) {
+                        (true, true) => TimelineRibbonAction::StepEpochADays(-1),
+                        (true, false) => TimelineRibbonAction::StepEpochAAcquisition(-1),
+                        (false, true) => TimelineRibbonAction::StepDays(-1),
+                        (false, false) => TimelineRibbonAction::StepAcquisition(-1),
+                    };
+                    actions.push(action);
                 }
 
                 let (mode_pill_label, next_mode, mode_tip) = match inputs.clock.mode() {
                     SceneTemporalMode::SinglePass => (
-                        format!("Single Pass · {display_date}"),
+                        format!("Single Pass · {single_pass_iso}"),
                         SceneTemporalMode::cloud_free_composite(DEFAULT_COMPOSITE_WINDOW_DAYS),
                         "Single-pass provenance (exact acquisition date; click to switch to 14-day Cloud-Free Composite)",
                     ),
                     SceneTemporalMode::CloudFreeComposite { window_days } => (
-                        format!("Cloud-Free · {window_days}d"),
+                        format!("Cloud-Free ({window_days}d) · {active_iso}"),
                         SceneTemporalMode::SinglePass,
                         "Trailing cloud-free composite mode (click to switch back to Single Pass provenance)",
                     ),
@@ -540,20 +597,21 @@ pub(crate) fn show_timeline_ribbon(
                     actions.push(TimelineRibbonAction::SetMode(next_mode));
                 }
 
-                if ui
-                    .small_button("▶")
-                    .on_hover_text(if editing_pre_a {
-                        "Next Pre (A) day (+1 day)"
-                    } else {
-                        "Next day (+1 day)"
-                    })
-                    .clicked()
-                {
-                    if editing_pre_a {
-                        actions.push(TimelineRibbonAction::StepEpochADays(1));
-                    } else {
-                        actions.push(TimelineRibbonAction::StepDays(1));
-                    }
+                let next_tip = match (editing_pre_a, has_ticks) {
+                    (true, true) => "Next Pre (A) acquisition (Shift: +1 day)",
+                    (true, false) => "Next Pre (A) day (+1 day)",
+                    (false, true) => "Next acquisition (Shift: +1 day)",
+                    (false, false) => "Next day (+1 day)",
+                };
+                if ui.small_button("▶").on_hover_text(next_tip).clicked() {
+                    let shift_held = ui.input(|i| i.modifiers.shift);
+                    let action = match (editing_pre_a, shift_held) {
+                        (true, true) => TimelineRibbonAction::StepEpochADays(1),
+                        (true, false) => TimelineRibbonAction::StepEpochAAcquisition(1),
+                        (false, true) => TimelineRibbonAction::StepDays(1),
+                        (false, false) => TimelineRibbonAction::StepAcquisition(1),
+                    };
+                    actions.push(action);
                 }
 
                 ui.separator();
@@ -699,8 +757,10 @@ pub(crate) fn show_timeline_ribbon(
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    let mut has_item = false;
 
                     if let Some((layer_id, is_catalog)) = inputs.context.active_temporal_layer {
+                        has_item = true;
                         let mut max_cc = inputs.context.max_cloud_cover.unwrap_or(80.0);
                         ui.label(egui::RichText::new("Max cloud").small());
                         let r = ui.add(
@@ -725,7 +785,10 @@ pub(crate) fn show_timeline_ribbon(
                     if let SceneTemporalMode::CloudFreeComposite { window_days } =
                         inputs.clock.mode()
                     {
-                        ui.separator();
+                        if has_item {
+                            ui.separator();
+                        }
+                        has_item = true;
                         ui.label(egui::RichText::new("Window").small());
                         for days in [7u16, 14, 30] {
                             let active = window_days == days;
@@ -742,7 +805,10 @@ pub(crate) fn show_timeline_ribbon(
                     }
 
                     if inputs.clock.comparison().is_some() {
-                        ui.separator();
+                        if has_item {
+                            ui.separator();
+                        }
+                        has_item = true;
                         ui.label(egui::RichText::new("Ref A:").small());
                         for (lbl, delta) in [("-30d", -30), ("-7d", -7), ("+7d", 7), ("+30d", 30)] {
                             if ui.small_button(lbl).clicked() {
@@ -752,18 +818,33 @@ pub(crate) fn show_timeline_ribbon(
                     }
 
                     if let Some(status) = &inputs.context.scene_status {
-                        ui.separator();
+                        if has_item {
+                            ui.separator();
+                        }
+                        has_item = true;
                         ui.weak(egui::RichText::new(status).small());
                     }
 
                     let tick_count = inputs.context.ticks.len();
                     if tick_count > 0 {
-                        ui.separator();
+                        if has_item {
+                            ui.separator();
+                        }
+                        has_item = true;
                         ui.weak(
                             egui::RichText::new(format!(
                                 "{tick_count} acquisition{}",
                                 if tick_count == 1 { "" } else { "s" }
                             ))
+                            .small(),
+                        );
+                    }
+
+                    if !has_item {
+                        ui.weak(
+                            egui::RichText::new(
+                                "No temporal layers loaded — add Sentinel-2 Live Mosaic or open a dated folder for cloud filtering.",
+                            )
                             .small(),
                         );
                     }

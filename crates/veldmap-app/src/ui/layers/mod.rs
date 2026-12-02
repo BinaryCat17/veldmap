@@ -29,7 +29,7 @@ use super::settings::SettingsTab;
 use super::widgets::{show_opacity_slider, submitted_with_enter};
 use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 
-use band_math_builder::{BandMathBuilderState, has_band_math_inputs, show_band_math_builder};
+use band_math_builder::{BandMathBuilderState, show_band_math_builder};
 use raster_card::show_raster_card;
 use vector_card::show_vector_card;
 
@@ -189,10 +189,6 @@ impl LayersPanelState {
         }
     }
 
-    pub(in crate::ui) fn band_math_builder(&self) -> &BandMathBuilderState {
-        &self.band_math_builder
-    }
-
     pub(in crate::ui) fn band_math_builder_mut(&mut self) -> &mut BandMathBuilderState {
         &mut self.band_math_builder
     }
@@ -213,7 +209,6 @@ impl LayersPanelState {
 fn show_panel_header(
     ui: &mut egui::Ui,
     layer_count: usize,
-    has_raster_sources: bool,
     state: &mut LayersPanelState,
     actions: &mut Vec<LayerUiAction>,
 ) {
@@ -251,14 +246,13 @@ fn show_panel_header(
             {
                 actions.push(LayerUiAction::Workspace(WorkspaceCommand::DrawPolygonAoi));
             }
-            if has_raster_sources
-                && ui
-                    .selectable_label(
-                        state.band_math_builder.open,
-                        egui::RichText::new("+ Math").small(),
-                    )
-                    .on_hover_text("Build a Band Math / RGB composite from loaded raster layers")
-                    .clicked()
+            if ui
+                .selectable_label(
+                    state.band_math_builder.open,
+                    egui::RichText::new("+ Math").small(),
+                )
+                .on_hover_text("Build a Band Math / RGB composite from loaded raster layers")
+                .clicked()
             {
                 state.band_math_builder.open = !state.band_math_builder.open;
             }
@@ -538,12 +532,8 @@ pub(super) fn show_layers_tab_contents(
 ) -> Vec<LayerUiAction> {
     let mut actions = Vec::new();
     let total = layers.len() + vectors.len() + xyz_overlays.len();
-    let can_build_band_math = has_band_math_inputs(layers);
-    if !can_build_band_math {
-        state.band_math_builder.open = false;
-    }
 
-    show_panel_header(ui, total, can_build_band_math, state, &mut actions);
+    show_panel_header(ui, total, state, &mut actions);
 
     ui.horizontal(|ui| {
         show_add_xyz_menu(

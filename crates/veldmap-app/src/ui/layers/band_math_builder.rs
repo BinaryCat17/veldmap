@@ -17,9 +17,18 @@ use crate::layers::{
     LayerId, LayerSummary, LayerSummaryKind, LocalBandMathInput, LocalBandMathSpec,
 };
 use crate::ui::eo_tools::EoToolsAction;
-use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+use crate::ui::{
+    BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
+};
 
 use super::LayerUiAction;
+
+/// Hard upper bound on `ComboBox` / `TextEdit` widths inside the Band Math
+/// builder so floating `egui::Window` containers never expand uncontrollably.
+const MAX_COMBO_WIDTH_PT: f32 = 320.0;
+/// Estimated width reserved for column-0 slot labels and grid spacing inside
+/// the 2-column builder grid.
+const GRID_LABEL_RESERVE_PT: f32 = 108.0;
 
 /// Selectable `(LayerId, BandKey)` candidate collected from loaded
 /// `SingleRaster` and `DemMosaic` layers for the Band Math builder.
@@ -66,15 +75,7 @@ fn qa_schema_combo_label(schema: &QaMaskSchema) -> String {
     }
 }
 
-pub(in crate::ui) fn has_band_math_inputs(layers: &[LayerSummary]) -> bool {
-    layers.iter().any(|layer| match &layer.kind {
-        LayerSummaryKind::SingleRaster(single) => !single.band_options.is_empty(),
-        LayerSummaryKind::DemMosaic(_) => true,
-        _ => false,
-    })
-}
-
-fn collect_band_choices(layers: &[LayerSummary]) -> Vec<BandChoice> {
+fn collect_band_choices(layers: &[LayerSummary], allow_dem_mosaic: bool) -> Vec<BandChoice> {
     let mut choices = Vec::new();
     for layer in layers {
         match &layer.kind {
@@ -106,7 +107,7 @@ fn collect_band_choices(layers: &[LayerSummary]) -> Vec<BandChoice> {
                     });
                 }
             }
-            LayerSummaryKind::DemMosaic(_) => {
+            LayerSummaryKind::DemMosaic(_) if allow_dem_mosaic => {
                 choices.push(BandChoice {
                     layer_id: layer.id,
                     band: BandKey::Index(0),
@@ -169,6 +170,24 @@ impl BandMathBuilderState {
     /// Return `true` when the active builder template matches `recipe_id`.
     pub(in crate::ui) fn is_recipe(&self, recipe_id: &str) -> bool {
         matches!(&self.template, BuilderTemplate::Recipe(id) if id.eq_ignore_ascii_case(recipe_id))
+    }
+
+    /// Return `true` when elevation-only `DemMosaic` layers (e.g. `COP-DEM`)
+    /// are valid inputs for the active template. Optical/spectral/RGB/SAR
+    /// recipes (`NDVI`, `NDWI`, `NBR`, `NDSI`, `EVI`, `SAVI`, `NDRE`, `NDMI`,
+    /// etc.) exclude `DemMosaic` so elevation rasters are never pre-filled into
+    /// NIR/Red slots.
+    fn template_allows_dem_mosaic(&self) -> bool {
+        match &self.template {
+            BuilderTemplate::Recipe(id) => find_product_recipe(id).is_some_and(|r| {
+                r.requires_vertical_metres()
+                    || r.required_roles.iter().any(|role| {
+                        role.eq_ignore_ascii_case("dem") || role.eq_ignore_ascii_case("dsm")
+                    })
+            }),
+            BuilderTemplate::CustomExpr => true,
+            BuilderTemplate::CustomRgb => false,
+        }
     }
 
     fn resolved_template(
@@ -295,6 +314,11 @@ impl BandMathBuilderState {
     }
 
     fn reconcile_choices(&mut self, choices: &[BandChoice]) {
+        if choices.is_empty() {
+            self.slot_keys = [None; 4];
+            self.qa_key = None;
+            return;
+        }
         let missing_slot = self
             .slot_keys
             .iter()
@@ -396,6 +420,98 @@ fn build_local_band_math_spec(
     })
 }
 
+fn show_chm_inline_helper(
+    ui: &mut egui::Ui,
+    layers: &[LayerSummary],
+    actions: &mut Vec<LayerUiAction>,
+    eo_actions: &mut Option<&mut Vec<EoToolsAction>>,
+) {
+    let has_dem_mosaic = layers
+        .iter()
+        .any(|l| matches!(l.kind, LayerSummaryKind::DemMosaic(_)));
+    let has_single_raster = layers
+        .iter()
+        .any(|l| matches!(l.kind, LayerSummaryKind::SingleRaster(_)));
+    if has_dem_mosaic && has_single_raster {
+        return;
+    }
+    ui.add_space(3.0);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.colored_label(
+            BADGE_RECIPE_COLOR,
+            egui::RichText::new("CHM = Local DSM − DEM (Vertical Metres)")
+                .small()
+                .strong(),
+        );
+        ui.weak(
+            egui::RichText::new(
+                "Assign a local DSM to b0 (dsm) and a DEM (e.g. COP-DEM 30 m) to b1 (dem). Vertical units normalize to metres on the finest-GSD grid.",
+            )
+            .small(),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            if !has_dem_mosaic {
+                if ui
+                    .small_button("Add Global COP-DEM 30 m")
+                    .on_hover_text("Attach zero-auth global 30 m COP-DEM GLO-30 as the DEM operand")
+                    .clicked()
+                {
+                    if let Some(eo) = eo_actions.as_deref_mut() {
+                        eo.push(EoToolsAction::AttachCopDemGlo30);
+                    } else {
+                        actions.push(LayerUiAction::Workspace(
+                            WorkspaceCommand::AttachCopDemGlo30,
+                        ));
+                    }
+                }
+            } else {
+                ui.colored_label(
+                    BADGE_CLOUD_COLOR,
+                    egui::RichText::new("COP-DEM 30 m ready").small(),
+                );
+            }
+            if !has_single_raster
+                && ui
+                    .small_button("Open Local DSM…")
+                    .on_hover_text("Open a local GeoTIFF DSM / surface elevation raster")
+                    .clicked()
+            {
+                actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenFileDialog));
+            }
+        });
+    });
+}
+
+fn show_empty_inputs_state(
+    ui: &mut egui::Ui,
+    layers: &[LayerSummary],
+    state: &BandMathBuilderState,
+    actions: &mut Vec<LayerUiAction>,
+) {
+    let has_dem_only = layers
+        .iter()
+        .any(|l| matches!(l.kind, LayerSummaryKind::DemMosaic(_)));
+    let message = if state.is_recipe("chm") {
+        "Load a local DSM GeoTIFF and add Global COP-DEM 30 m (or a second elevation raster) to compute Canopy Height."
+    } else if has_dem_only && !state.template_allows_dem_mosaic() {
+        "Elevation-only DEM layers are excluded from optical recipes. Load a multi-band optical GeoTIFF or search STAC imagery, or switch Recipe to CHM / Custom Expression."
+    } else {
+        "Load a multi-band local GeoTIFF or stream optical imagery from STAC to assign band inputs."
+    };
+    ui.add_space(4.0);
+    ui.weak(egui::RichText::new(message).small());
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("Open Local GeoTIFF…").clicked() {
+            actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenFileDialog));
+        }
+        if ui.small_button("Search STAC…").clicked() {
+            actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenStacBrowser));
+        }
+    });
+}
+
 /// Render the Band Math / Custom `BandExpr` / `CHM (DSM − DEM)` builder
 /// embedded inside the optional dockable EO Tools window/panel (staying open
 /// with actionable CTAs even before any local rasters or DEMs are loaded).
@@ -406,28 +522,7 @@ pub(in crate::ui) fn show_band_math_builder_embedded(
     actions: &mut Vec<LayerUiAction>,
     eo_actions: &mut Vec<EoToolsAction>,
 ) {
-    let choices = collect_band_choices(layers);
-    if choices.is_empty() {
-        ui.weak(
-            egui::RichText::new(
-                "Load at least one local raster / DSM or attach COP-DEM GLO-30 to assign BandExpr inputs.",
-            )
-            .small(),
-        );
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Open Local File…").clicked() {
-                actions.push(LayerUiAction::Workspace(
-                    crate::ui::WorkspaceCommand::OpenFileDialog,
-                ));
-            }
-            if ui.small_button("Attach COP-DEM GLO-30").clicked() {
-                eo_actions.push(EoToolsAction::AttachCopDemGlo30);
-            }
-        });
-        return;
-    }
-    show_band_math_builder_inner(ui, &choices, state, actions, false);
+    show_band_math_builder_inner(ui, layers, state, actions, Some(eo_actions), false);
 }
 
 /// Render the collapsible Band Math / RGB Composite builder inside the Layers
@@ -439,24 +534,18 @@ pub(in crate::ui) fn show_band_math_builder(
     state: &mut BandMathBuilderState,
     actions: &mut Vec<LayerUiAction>,
 ) {
-    let choices = collect_band_choices(layers);
-    if choices.is_empty() {
-        state.open = false;
-        return;
-    }
-    show_band_math_builder_inner(ui, &choices, state, actions, true);
+    show_band_math_builder_inner(ui, layers, state, actions, None, true);
     ui.separator();
 }
 
 fn show_band_math_builder_inner(
     ui: &mut egui::Ui,
-    choices: &[BandChoice],
+    layers: &[LayerSummary],
     state: &mut BandMathBuilderState,
     actions: &mut Vec<LayerUiAction>,
+    mut eo_actions: Option<&mut Vec<EoToolsAction>>,
     show_close_header: bool,
 ) {
-    state.reconcile_choices(choices);
-
     egui::Frame::group(ui.style()).show(ui, |ui| {
         if show_close_header {
             ui.horizontal(|ui| {
@@ -469,49 +558,67 @@ fn show_band_math_builder_inner(
             });
         }
 
-        let combo_w = (ui.available_width() - 62.0).max(110.0);
+        let combo_w =
+            (ui.available_width() - GRID_LABEL_RESERVE_PT).clamp(110.0, MAX_COMBO_WIDTH_PT);
+        let prev_template = state.template.clone();
 
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Recipe").small());
-            let prev_template = state.template.clone();
-            egui::ComboBox::from_id_salt("bm_builder_formula")
-                .selected_text(egui::RichText::new(template_label(&state.template)).small())
-                .width(combo_w)
-                .show_ui(ui, |ui| {
-                    for recipe in builtin_product_recipes_ref() {
+        egui::Grid::new("bm_builder_recipe_grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Recipe").small());
+                egui::ComboBox::from_id_salt("bm_builder_formula")
+                    .selected_text(egui::RichText::new(template_label(&state.template)).small())
+                    .width(combo_w)
+                    .show_ui(ui, |ui| {
+                        for recipe in builtin_product_recipes_ref() {
+                            ui.selectable_value(
+                                &mut state.template,
+                                BuilderTemplate::Recipe(recipe.id.clone()),
+                                &recipe.label,
+                            );
+                        }
+                        ui.separator();
                         ui.selectable_value(
                             &mut state.template,
-                            BuilderTemplate::Recipe(recipe.id.clone()),
-                            &recipe.label,
+                            BuilderTemplate::CustomExpr,
+                            "Custom Expression (b0..b3)",
                         );
-                    }
-                    ui.separator();
-                    ui.selectable_value(
-                        &mut state.template,
-                        BuilderTemplate::CustomExpr,
-                        "Custom Expression (b0..b3)",
-                    );
-                    ui.selectable_value(
-                        &mut state.template,
-                        BuilderTemplate::CustomRgb,
-                        "Custom RGB Composite",
-                    );
-                });
-            if state.template != prev_template && !state.user_customized_slots {
-                state.apply_smart_defaults(choices);
-            }
-        });
+                        ui.selectable_value(
+                            &mut state.template,
+                            BuilderTemplate::CustomRgb,
+                            "Custom RGB Composite",
+                        );
+                    });
+                ui.end_row();
 
-        if matches!(state.template, BuilderTemplate::CustomExpr) {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Expr").small());
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.custom_expr_text)
-                        .desired_width(combo_w)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("e.g. 2.5*(b0-b1)/(b0+6*b1-7.5*b2+1)"),
-                );
+                if matches!(state.template, BuilderTemplate::CustomExpr) {
+                    ui.label(egui::RichText::new("Expr").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.custom_expr_text)
+                            .desired_width(combo_w)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("e.g. 2.5*(b0-b1)/(b0+6*b1-7.5*b2+1)"),
+                    );
+                    ui.end_row();
+                }
             });
+
+        // Collect choices AFTER rendering the Recipe dropdown so switching
+        // between optical recipes and CHM/CustomExpr takes effect immediately.
+        let choices = collect_band_choices(layers, state.template_allows_dem_mosaic());
+        if state.template != prev_template && !state.user_customized_slots {
+            state.apply_smart_defaults(&choices);
+        }
+        state.reconcile_choices(&choices);
+
+        if state.is_recipe("chm") {
+            show_chm_inline_helper(ui, layers, actions, &mut eo_actions);
+        }
+
+        if choices.is_empty() {
+            show_empty_inputs_state(ui, layers, state, actions);
+            return;
         }
 
         let (mode_res, slot_names, _, _) = state.resolved_template();
@@ -519,85 +626,89 @@ fn show_band_math_builder_inner(
             ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
         }
 
-        for (i, slot_name) in slot_names.iter().enumerate().take(4) {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(slot_name).small());
-                let cur_label = state.slot_keys[i]
-                    .and_then(|key| choices.iter().find(|c| c.key() == key))
-                    .map_or("—", |c| c.label.as_str());
-                let prev = state.slot_keys[i];
-                egui::ComboBox::from_id_salt(("bm_builder_slot", i))
-                    .selected_text(egui::RichText::new(cur_label).small())
-                    .width(combo_w)
-                    .show_ui(ui, |ui| {
-                        for choice in choices {
-                            ui.selectable_value(
-                                &mut state.slot_keys[i],
-                                Some(choice.key()),
-                                &choice.label,
-                            );
-                        }
-                    });
-                if state.slot_keys[i] != prev {
-                    state.user_customized_slots = true;
-                }
-            });
-        }
-
         let qa_choices: Vec<&BandChoice> =
             choices.iter().filter(|c| c.supports_qa_mask()).collect();
-        if !qa_choices.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("QA Mask").small());
-                let cur = state
-                    .qa_key
-                    .and_then(|key| choices.iter().find(|c| c.key() == key))
-                    .map_or("None", |c| c.label.as_str());
-                let prev = state.qa_key;
-                egui::ComboBox::from_id_salt("bm_builder_qa")
-                    .selected_text(egui::RichText::new(cur).small())
-                    .width(combo_w)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut state.qa_key, None, "None");
-                        for choice in &qa_choices {
-                            ui.selectable_value(
-                                &mut state.qa_key,
-                                Some(choice.key()),
-                                &choice.label,
-                            );
-                        }
-                    });
-                if state.qa_key != prev {
-                    state.user_customized_qa = true;
-                    if let Some(key) = state.qa_key
-                        && let Some(c) = choices.iter().find(|c| c.key() == key)
-                        && c.qa_format == Some(PixelFormat::R16Uint)
-                    {
-                        state.qa_schema_id = "landsat_qa_pixel".to_owned();
-                    }
-                }
-            });
-            if state.qa_key.is_some() {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Schema").small());
-                    let active_schema = qa_schema_by_id(&state.qa_schema_id);
-                    egui::ComboBox::from_id_salt("bm_builder_qa_schema")
-                        .selected_text(
-                            egui::RichText::new(qa_schema_combo_label(&active_schema)).small(),
-                        )
+
+        egui::Grid::new("bm_builder_slots_grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for (i, slot_name) in slot_names.iter().enumerate().take(4) {
+                    ui.label(egui::RichText::new(slot_name).small());
+                    let cur_label = state.slot_keys[i]
+                        .and_then(|key| choices.iter().find(|c| c.key() == key))
+                        .map_or("—", |c| c.label.as_str());
+                    let prev = state.slot_keys[i];
+                    egui::ComboBox::from_id_salt(("bm_builder_slot", i))
+                        .selected_text(egui::RichText::new(cur_label).small())
                         .width(combo_w)
                         .show_ui(ui, |ui| {
-                            for schema in builtin_qa_schemas_ref() {
+                            for choice in &choices {
                                 ui.selectable_value(
-                                    &mut state.qa_schema_id,
-                                    schema.id().to_owned(),
-                                    qa_schema_combo_label(schema),
+                                    &mut state.slot_keys[i],
+                                    Some(choice.key()),
+                                    &choice.label,
                                 );
                             }
                         });
-                });
-            }
-        }
+                    if state.slot_keys[i] != prev {
+                        state.user_customized_slots = true;
+                    }
+                    ui.end_row();
+                }
+
+                if !qa_choices.is_empty() {
+                    ui.label(egui::RichText::new("QA Mask").small());
+                    let cur = state
+                        .qa_key
+                        .and_then(|key| choices.iter().find(|c| c.key() == key))
+                        .map_or("None", |c| c.label.as_str());
+                    let prev = state.qa_key;
+                    egui::ComboBox::from_id_salt("bm_builder_qa")
+                        .selected_text(egui::RichText::new(cur).small())
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.qa_key, None, "None");
+                            for choice in &qa_choices {
+                                ui.selectable_value(
+                                    &mut state.qa_key,
+                                    Some(choice.key()),
+                                    &choice.label,
+                                );
+                            }
+                        });
+                    if state.qa_key != prev {
+                        state.user_customized_qa = true;
+                        if let Some(key) = state.qa_key
+                            && let Some(c) = choices.iter().find(|c| c.key() == key)
+                            && c.qa_format == Some(PixelFormat::R16Uint)
+                        {
+                            state.qa_schema_id = "landsat_qa_pixel".to_owned();
+                        }
+                    }
+                    ui.end_row();
+
+                    if state.qa_key.is_some() {
+                        ui.label(egui::RichText::new("Schema").small());
+                        let active_schema = qa_schema_by_id(&state.qa_schema_id);
+                        egui::ComboBox::from_id_salt("bm_builder_qa_schema")
+                            .selected_text(
+                                egui::RichText::new(qa_schema_combo_label(&active_schema)).small(),
+                            )
+                            .width(combo_w)
+                            .show_ui(ui, |ui| {
+                                for schema in builtin_qa_schemas_ref() {
+                                    ui.selectable_value(
+                                        &mut state.qa_schema_id,
+                                        schema.id().to_owned(),
+                                        qa_schema_combo_label(schema),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    }
+                }
+            });
 
         let duplicate_scalar_bands = mode_res.as_ref().is_ok_and(|m| {
             let req = m.required_bands();
@@ -617,7 +728,7 @@ fn show_band_math_builder_inner(
 
         let can_create = mode_res.is_ok() && !duplicate_scalar_bands;
         ui.horizontal(|ui| {
-            let title_w = (ui.available_width() - 92.0).max(96.0);
+            let title_w = (ui.available_width() - 108.0).clamp(96.0, MAX_COMBO_WIDTH_PT);
             ui.add(
                 egui::TextEdit::singleline(&mut state.title)
                     .desired_width(title_w)
@@ -626,10 +737,249 @@ fn show_band_math_builder_inner(
             if ui
                 .add_enabled(can_create, egui::Button::new("Create Layer").small())
                 .clicked()
-                && let Some(spec) = build_local_band_math_spec(state, choices)
+                && let Some(spec) = build_local_band_math_spec(state, &choices)
             {
                 actions.push(LayerUiAction::CreateBandMath(spec));
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+    use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
+
+    use crate::layers::{
+        LayerBandOption, LayerId, LayerSummary, LayerSummaryKind, SingleRasterSummary, TrackKind,
+    };
+    use crate::ui::WorkspaceCommand;
+    use crate::ui::layers::LayerUiAction;
+    use crate::ui::test_harness::{
+        HeadlessUiHarness, VIEWPORT_DESKTOP, base_layer_summary, base_single_raster_summary,
+        output_contains_text, sample_cop_dem_layer,
+    };
+
+    use super::{
+        BandMathBuilderState, BuilderTemplate, collect_band_choices, show_band_math_builder,
+    };
+
+    fn sample_optical_4band_layer(id: LayerId) -> LayerSummary {
+        let mk = |idx: u16, label: &str, short: &str| LayerBandOption {
+            label: label.to_owned(),
+            short_label: short.to_owned(),
+            spec: TileStreamSpec::new(BandKey::Index(idx), PixelFormat::R32Float, 0, 0),
+            track: TrackKind::Scientific,
+        };
+        let b0 = TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0);
+        LayerSummary {
+            source_pixel_size_m: Some((1.0, 1.0)),
+            crs_label: "EPSG:32637".to_owned(),
+            sample_info: "4 ch, F32".to_owned(),
+            ..base_layer_summary(
+                id,
+                "field_rgbn.tif",
+                LayerSummaryKind::SingleRaster(SingleRasterSummary {
+                    band_options: vec![
+                        mk(0, "Band 1 (Red)", "B1"),
+                        mk(1, "Band 2 (Green)", "B2"),
+                        mk(2, "Band 3 (Blue)", "B3"),
+                        mk(3, "Band 4 (NIR)", "B4"),
+                    ],
+                    ..base_single_raster_summary("field_rgbn.tif", b0, TrackKind::Scientific)
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn optical_recipes_exclude_dem_mosaic_while_chm_and_custom_expr_allow_it() {
+        let dem_id = LayerId::from_raw_for_test(10);
+        let opt_id = LayerId::from_raw_for_test(11);
+        let dem_only = vec![sample_cop_dem_layer(dem_id)];
+        let mixed = vec![
+            sample_cop_dem_layer(dem_id),
+            sample_optical_4band_layer(opt_id),
+        ];
+
+        for recipe_id in [
+            "ndvi",
+            "ndwi",
+            "nbr",
+            "ndsi",
+            "evi",
+            "savi",
+            "msavi",
+            "ndre",
+            "ndmi",
+            "false_color_nir",
+            "swir",
+        ] {
+            let mut state = BandMathBuilderState::default();
+            state.select_recipe(recipe_id);
+            assert!(
+                !state.template_allows_dem_mosaic(),
+                "optical recipe '{recipe_id}' must exclude DemMosaic layers"
+            );
+            let dem_only_choices =
+                collect_band_choices(&dem_only, state.template_allows_dem_mosaic());
+            assert!(
+                dem_only_choices.is_empty(),
+                "COP-DEM must never appear as a choice for optical recipe '{recipe_id}'"
+            );
+
+            let mixed_choices = collect_band_choices(&mixed, state.template_allows_dem_mosaic());
+            assert!(
+                mixed_choices.iter().all(|c| c.layer_id != dem_id),
+                "COP-DEM must be excluded from mixed choices for '{recipe_id}'"
+            );
+            state.reconcile_choices(&mixed_choices);
+            assert!(
+                state
+                    .slot_keys
+                    .iter()
+                    .flatten()
+                    .all(|(lid, _)| *lid != dem_id),
+                "COP-DEM must never be pre-filled into optical slots for '{recipe_id}'"
+            );
+        }
+
+        // CHM and CustomExpr MUST allow DemMosaic layers.
+        let mut chm_state = BandMathBuilderState::default();
+        chm_state.select_recipe("chm");
+        assert!(chm_state.template_allows_dem_mosaic());
+        let chm_choices = collect_band_choices(&mixed, chm_state.template_allows_dem_mosaic());
+        assert!(chm_choices.iter().any(|c| c.layer_id == dem_id));
+
+        let mut custom_state = BandMathBuilderState {
+            template: BuilderTemplate::CustomExpr,
+            ..BandMathBuilderState::default()
+        };
+        assert!(custom_state.template_allows_dem_mosaic());
+        let custom_choices =
+            collect_band_choices(&dem_only, custom_state.template_allows_dem_mosaic());
+        assert_eq!(custom_choices.len(), 1);
+        assert_eq!(custom_choices[0].layer_id, dem_id);
+        custom_state.reconcile_choices(&custom_choices);
+        assert_eq!(custom_state.slot_keys[0], Some((dem_id, BandKey::Index(0))));
+    }
+
+    #[test]
+    fn zero_input_builder_stays_open_with_actionable_buttons_and_chm_helper() {
+        let mut harness = HeadlessUiHarness::new(VIEWPORT_DESKTOP);
+        let mut state = BandMathBuilderState {
+            open: true,
+            ..BandMathBuilderState::default()
+        };
+
+        // 1. With 0 layers loaded, show_band_math_builder must NOT auto-close state.open
+        //    and must offer "Open Local GeoTIFF…" and "Search STAC…".
+        let settled = harness.run_two_frames(|ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut actions = Vec::new();
+                show_band_math_builder(ui, &[], &mut state, &mut actions);
+                actions
+            });
+        });
+        assert!(
+            state.open,
+            "show_band_math_builder must never silently set state.open = false when choices are empty"
+        );
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "Open Local GeoTIFF…"
+        ));
+        assert!(output_contains_text(&settled.output.shapes, "Search STAC…"));
+
+        let open_act = harness.click_text("Open Local GeoTIFF…", |ui| {
+            let mut actions = Vec::new();
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_band_math_builder(ui, &[], &mut state, &mut actions);
+            });
+            actions.into_iter().next()
+        });
+        assert!(matches!(
+            open_act,
+            Some(LayerUiAction::Workspace(WorkspaceCommand::OpenFileDialog))
+        ));
+
+        let stac_act = harness.click_text("Search STAC…", |ui| {
+            let mut actions = Vec::new();
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_band_math_builder(ui, &[], &mut state, &mut actions);
+            });
+            actions.into_iter().next()
+        });
+        assert!(matches!(
+            stac_act,
+            Some(LayerUiAction::Workspace(WorkspaceCommand::OpenStacBrowser))
+        ));
+
+        // 2. Switching directly to recipe "chm" (without any external handoff hint)
+        //    surfaces inline "Add Global COP-DEM 30 m" and "Open Local DSM…" buttons.
+        state.select_recipe("chm");
+        let chm_frame = harness.run_two_frames(|ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut actions = Vec::new();
+                show_band_math_builder(ui, &[], &mut state, &mut actions);
+            });
+        });
+        assert!(state.open);
+        assert!(output_contains_text(
+            &chm_frame.output.shapes,
+            "Add Global COP-DEM 30 m"
+        ));
+        assert!(output_contains_text(
+            &chm_frame.output.shapes,
+            "Open Local DSM…"
+        ));
+
+        let dem_act = harness.click_text("Add Global COP-DEM 30 m", |ui| {
+            let mut actions = Vec::new();
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_band_math_builder(ui, &[], &mut state, &mut actions);
+            });
+            actions.into_iter().next()
+        });
+        assert!(matches!(
+            dem_act,
+            Some(LayerUiAction::Workspace(
+                WorkspaceCommand::AttachCopDemGlo30
+            ))
+        ));
+    }
+
+    #[test]
+    fn floating_band_math_window_width_stabilizes_without_runaway_growth() {
+        let opt_id = LayerId::from_raw_for_test(21);
+        let layers = vec![sample_optical_4band_layer(opt_id)];
+        let mut harness = HeadlessUiHarness::new(VIEWPORT_DESKTOP);
+        let mut state = BandMathBuilderState {
+            open: true,
+            ..BandMathBuilderState::default()
+        };
+
+        let mut widths = Vec::new();
+        for _ in 0..5 {
+            let frame = harness.run_frame(Vec::new(), |ui| {
+                egui::Window::new("Band Math Floating Stability")
+                    .default_size([360.0, 400.0])
+                    .show(ui.ctx(), |ui| {
+                        let mut actions = Vec::new();
+                        show_band_math_builder(ui, &layers, &mut state, &mut actions);
+                    })
+                    .map(|r| r.response.rect.width())
+            });
+            widths.push(frame.value.expect("floating window rect width"));
+        }
+        // Width after frame 2 must remain completely stable (no horizontal expansion loop).
+        assert!(
+            (widths[4] - widths[2]).abs() < 1.0,
+            "floating Band Math window width must not grow uncontrollably across frames: {widths:?}"
+        );
+        assert!(
+            widths[4] < 600.0,
+            "floating Band Math window width must remain bounded: {widths:?}"
+        );
+    }
 }

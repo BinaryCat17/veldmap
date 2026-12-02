@@ -2,13 +2,55 @@
 //! for [`VeldmapApp`].
 
 use crate::layers::{
-    CatalogMosaicCompareMode, CatalogMosaicEdit, LayerSummaryKind, OverlayEdit,
+    CatalogMosaicCompareMode, CatalogMosaicEdit, LayerSummary, LayerSummaryKind, OverlayEdit,
     TimelineCompareMode, TimelineEdit, TimelineSummary, find_primary_temporal_layer,
 };
-use crate::ui::timeline_ribbon::{RibbonCompareChoice, TimelineRibbonAction};
+use crate::scene::SceneState;
+use crate::ui::timeline_ribbon::{
+    RibbonCompareChoice, TimelineRibbonAction, collect_unique_acquisition_dates,
+    step_acquisition_date,
+};
 
 use super::super::VeldmapApp;
 use super::super::viewport_input::ViewportToolMode;
+
+/// Resolve the default pre-event `Epoch A` date for `ToggleCompare`, returning
+/// `None` when no temporal layer (`CatalogMosaic` or `Timeline`) is loaded so
+/// `scene_clock.comparison()` is never pinned without a temporal layer.
+fn resolve_toggle_compare_epoch_a(
+    summaries: &[LayerSummary],
+    date_b: veldmap_core::clock::UtcDate,
+) -> Option<veldmap_core::clock::UtcDate> {
+    let primary = find_primary_temporal_layer(summaries)?;
+    let prior_tick = match &primary.kind {
+        LayerSummaryKind::CatalogMosaic(cm) => cm
+            .discovered_ticks
+            .iter()
+            .rev()
+            .find(|(d, _)| {
+                let gap = date_b.days_since(*d);
+                (5..=120).contains(&gap)
+            })
+            .map(|(d, _)| *d),
+        LayerSummaryKind::Timeline(tl) => tl
+            .active_idx
+            .checked_sub(1)
+            .and_then(|idx| tl.epochs.get(idx))
+            .and_then(|ep| veldmap_core::clock::UtcDate::parse_iso(&ep.date_label)),
+        _ => None,
+    };
+    Some(prior_tick.unwrap_or_else(|| date_b.add_days(-30)))
+}
+
+/// Pin `scene_clock.comparison()` on `scene` only when a temporal layer exists.
+fn try_pin_compare_on_scene(scene: &mut SceneState) -> bool {
+    let date_b = scene.scene_clock().active_date();
+    let summaries = scene.overlays().layer_summaries_arc();
+    let Some(date_a) = resolve_toggle_compare_epoch_a(&summaries, date_b) else {
+        return false;
+    };
+    scene.pin_scene_clock_comparison(date_a, date_b)
+}
 
 impl VeldmapApp {
     fn nearest_timeline_epoch_idx(
@@ -167,6 +209,13 @@ impl VeldmapApp {
                     let next = self.scene.scene_clock().active_date().add_days(delta);
                     needs_repaint |= self.apply_ribbon_active_date(next);
                 }
+                TimelineRibbonAction::StepAcquisition(direction) => {
+                    let summaries = self.scene.overlays().layer_summaries_arc();
+                    let ticks = collect_unique_acquisition_dates(&summaries);
+                    let current = self.scene.scene_clock().active_date();
+                    let next = step_acquisition_date(current, &ticks, direction);
+                    needs_repaint |= self.apply_ribbon_active_date(next);
+                }
                 TimelineRibbonAction::SetMode(mode) => {
                     if self.scene.set_scene_clock_mode(mode) {
                         session_dirty = true;
@@ -178,34 +227,16 @@ impl VeldmapApp {
                     if self.scene.scene_clock().comparison().is_some() {
                         changed |= self.apply_ribbon_compare_choice(RibbonCompareChoice::Off);
                         changed |= self.scene.clear_scene_clock_comparison();
-                    } else {
-                        let date_b = self.scene.scene_clock().active_date();
-                        // Prefer a prior discovered acquisition on the primary temporal layer.
-                        let summaries = self.scene.overlays().layer_summaries_arc();
-                        let prior_tick =
-                            find_primary_temporal_layer(&summaries).and_then(|l| match &l.kind {
-                                LayerSummaryKind::CatalogMosaic(cm) => cm
-                                    .discovered_ticks
-                                    .iter()
-                                    .rev()
-                                    .find(|(d, _)| {
-                                        let gap = date_b.days_since(*d);
-                                        (5..=120).contains(&gap)
-                                    })
-                                    .map(|(d, _)| *d),
-                                LayerSummaryKind::Timeline(tl) => tl
-                                    .active_idx
-                                    .checked_sub(1)
-                                    .and_then(|idx| tl.epochs.get(idx))
-                                    .and_then(|ep| {
-                                        veldmap_core::clock::UtcDate::parse_iso(&ep.date_label)
-                                    }),
-                                _ => None,
-                            });
-                        let date_a = prior_tick.unwrap_or_else(|| date_b.add_days(-30));
-                        changed |= self.scene.pin_scene_clock_comparison(date_a, date_b);
+                    } else if try_pin_compare_on_scene(&mut self.scene) {
+                        changed = true;
                         changed |=
                             self.apply_ribbon_compare_choice(RibbonCompareChoice::EpochSwipe);
+                    } else {
+                        self.set_status_notice(
+                            "Load a temporal layer (Sentinel-2 Live Mosaic or dated folder) to compare epochs."
+                                .to_owned(),
+                        );
+                        needs_repaint = true;
                     }
                     if changed {
                         session_dirty = true;
@@ -226,6 +257,17 @@ impl VeldmapApp {
                 TimelineRibbonAction::StepEpochADays(delta) => {
                     if let Some(cmp) = self.scene.scene_clock().comparison() {
                         let next_a = cmp.epoch_a_date().add_days(delta);
+                        if self.apply_ribbon_epoch_a(next_a) {
+                            session_dirty = true;
+                            needs_repaint = true;
+                        }
+                    }
+                }
+                TimelineRibbonAction::StepEpochAAcquisition(direction) => {
+                    if let Some(cmp) = self.scene.scene_clock().comparison() {
+                        let summaries = self.scene.overlays().layer_summaries_arc();
+                        let ticks = collect_unique_acquisition_dates(&summaries);
+                        let next_a = step_acquisition_date(cmp.epoch_a_date(), &ticks, direction);
                         if self.apply_ribbon_epoch_a(next_a) {
                             session_dirty = true;
                             needs_repaint = true;
@@ -276,5 +318,88 @@ impl VeldmapApp {
             self.persist_session_snapshot(false, &[]);
         }
         needs_repaint
+    }
+}
+
+#[cfg(test)]
+mod timeline_action_tests {
+    use std::sync::Arc;
+
+    use veldmap_core::budget::MemoryBudget;
+    use veldmap_core::clock::UtcDate;
+    use veldmap_core::sync::Wakeup;
+    use veldmap_storage::StoragePaths;
+    use veldmap_storage::test_support::TestTempDir;
+
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest};
+    use crate::scene::{OfflinePolicy, SceneState};
+    use crate::storage::AppStorage;
+    use crate::ui::timeline_ribbon::step_acquisition_date;
+
+    use super::try_pin_compare_on_scene;
+
+    #[test]
+    fn toggle_compare_guard_refuses_to_pin_when_no_temporal_layer_loaded() {
+        let dir = TestTempDir::new("timeline-toggle-compare-guard");
+        let paths = StoragePaths::with_root(dir.path());
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let budget = MemoryBudget::default();
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            storage.disk_cache(),
+            storage.catalog_cache(),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("scene init");
+
+        // 1. With zero temporal layers, ToggleCompare must NOT pin scene_clock.comparison().
+        assert!(
+            !try_pin_compare_on_scene(&mut scene),
+            "ToggleCompare must be a no-op without a temporal layer"
+        );
+        assert_eq!(scene.scene_clock().comparison(), None);
+
+        // 2. Once a CatalogMosaic temporal layer is loaded, ToggleCompare pins comparison cleanly.
+        let _ = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open catalog mosaic");
+        assert!(try_pin_compare_on_scene(&mut scene));
+        assert!(scene.scene_clock().comparison().is_some());
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    #[test]
+    fn acquisition_tick_stepping_snaps_to_unique_dates_and_falls_back_to_one_day() {
+        let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+        let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+        let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+        let ticks = [d1, d2, d3];
+
+        // Snap backward/forward from exact ticks.
+        assert_eq!(step_acquisition_date(d2, &ticks, -1), d1);
+        assert_eq!(step_acquisition_date(d2, &ticks, 1), d3);
+
+        // Snap from dates between ticks.
+        let between = UtcDate::new(2024, 7, 10).expect("between");
+        assert_eq!(step_acquisition_date(between, &ticks, -1), d1);
+        assert_eq!(step_acquisition_date(between, &ticks, 1), d2);
+
+        // Fall back to ±1 calendar day past the earliest/latest tick or with zero ticks.
+        assert_eq!(step_acquisition_date(d1, &ticks, -1), d1.add_days(-1));
+        assert_eq!(step_acquisition_date(d3, &ticks, 1), d3.add_days(1));
+        assert_eq!(step_acquisition_date(d2, &[], -1), d2.add_days(-1));
+        assert_eq!(step_acquisition_date(d2, &[], 1), d2.add_days(1));
     }
 }

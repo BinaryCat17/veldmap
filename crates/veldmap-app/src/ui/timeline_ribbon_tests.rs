@@ -563,7 +563,7 @@ fn timeline_ribbon_pre_post_focus_toggle_assigns_epoch_a_directly_at_both_viewpo
             "clicking middle tick in Pre (A) focus must emit SetEpochA(2024-07-15), got {emitted:?}"
         );
 
-        // 4. Clicking "▶" in Pre (A) focus steps Epoch A (+1 day) rather than Post B.
+        // 4. Clicking "▶" in Pre (A) focus snaps Epoch A to next acquisition rather than Post B.
         let step_act = harness.click_text("▶", |ui| {
             show_timeline_ribbon(
                 ui,
@@ -578,7 +578,84 @@ fn timeline_ribbon_pre_post_focus_toggle_assigns_epoch_a_directly_at_both_viewpo
             .into_iter()
             .next()
         });
-        assert_eq!(step_act, Some(TimelineRibbonAction::StepEpochADays(1)));
+        assert_eq!(
+            step_act,
+            Some(TimelineRibbonAction::StepEpochAAcquisition(1))
+        );
+
+        // 4b. Holding Shift while clicking "▶" steps Epoch A by +1 calendar day.
+        let next_rect = crate::ui::test_harness::find_text_rect(&settled.output.shapes, "▶")
+            .expect("next step button rect");
+        let shift_press = harness.run_frame(
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::PointerMoved(next_rect.center()),
+                egui::Event::PointerButton {
+                    pos: next_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+            |ui| {
+                show_timeline_ribbon(
+                    ui,
+                    TimelineRibbonInputs {
+                        clock,
+                        date_range: (d1, d3),
+                        context: &ctx_proj,
+                    },
+                    &mut state,
+                )
+                .0
+            },
+        );
+        let shift_release = harness.run_frame(
+            vec![
+                egui::Event::PointerMoved(next_rect.center()),
+                egui::Event::PointerButton {
+                    pos: next_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+            |ui| {
+                show_timeline_ribbon(
+                    ui,
+                    TimelineRibbonInputs {
+                        clock,
+                        date_range: (d1, d3),
+                        context: &ctx_proj,
+                    },
+                    &mut state,
+                )
+                .0
+            },
+        );
+        let _ = harness.run_frame(
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+            |ui| {
+                let _ = show_timeline_ribbon(
+                    ui,
+                    TimelineRibbonInputs {
+                        clock,
+                        date_range: (d1, d3),
+                        context: &ctx_proj,
+                    },
+                    &mut state,
+                );
+            },
+        );
+        let shift_emitted: Vec<TimelineRibbonAction> = shift_press
+            .value
+            .into_iter()
+            .chain(shift_release.value)
+            .collect();
+        assert!(
+            shift_emitted.contains(&TimelineRibbonAction::StepEpochADays(1)),
+            "Shift+▶ in Pre (A) focus must emit StepEpochADays(1), got {shift_emitted:?}"
+        );
 
         // 5. Switch back to Post (B) and click middle tick -> emits SetDate(d2).
         let _ = harness.click_text("Post (B) 2024-07-25", |ui| {
@@ -610,6 +687,60 @@ fn timeline_ribbon_pre_post_focus_toggle_assigns_epoch_a_directly_at_both_viewpo
         assert!(
             emitted2.contains(&TimelineRibbonAction::SetDate(d2)),
             "clicking middle tick in Post (B) focus must emit SetDate(2024-07-15), got {emitted2:?}"
+        );
+    }
+}
+
+#[test]
+fn cloud_free_mode_displays_active_iso_date_and_expanded_shelf_has_no_leading_separator() {
+    let d1 = UtcDate::new(2024, 7, 5).expect("d1");
+    let d2 = UtcDate::new(2024, 7, 15).expect("d2");
+    let d3 = UtcDate::new(2024, 7, 25).expect("d3");
+    let mut clock = SceneClock::from_utc_date(d2);
+    clock.set_mode(SceneTemporalMode::cloud_free_composite(14));
+    let empty_ctx = project_timeline_ribbon_context(&[]);
+    assert!(empty_ctx.active_temporal_layer.is_none());
+
+    for viewport in [VIEWPORT_DESKTOP, VIEWPORT_NARROW] {
+        let mut harness = HeadlessUiHarness::new(viewport);
+        let mut state = TimelineRibbonState {
+            clouds_and_scenes_open: true,
+            ..TimelineRibbonState::default()
+        };
+        let settled = harness.run_two_frames(|ui| {
+            show_timeline_ribbon(
+                ui,
+                TimelineRibbonInputs {
+                    clock,
+                    date_range: (d1, d3),
+                    context: &empty_ctx,
+                },
+                &mut state,
+            )
+            .1
+        });
+        assert_finite_panel_rect(settled.value, viewport);
+        assert!(
+            output_contains_text(&settled.output.shapes, "Cloud-Free (14d) · 2024-07-15"),
+            "Cloud-Free provenance pill must display active ISO date"
+        );
+        let window_rect = crate::ui::test_harness::find_text_rect(&settled.output.shapes, "Window")
+            .expect("Window label in expanded Cloud-Free shelf");
+        // Verify no stray vertical separator line is drawn immediately to the left of `Window`.
+        let has_leading_sep = settled.output.shapes.iter().any(|cs| {
+            if let egui::Shape::LineSegment { points, .. } = cs.shape {
+                let is_vertical = (points[0].x - points[1].x).abs() < 1.0
+                    && (points[0].y - points[1].y).abs() >= 6.0;
+                let same_row = points[0].y.min(points[1].y) <= window_rect.center().y
+                    && points[0].y.max(points[1].y) >= window_rect.center().y;
+                is_vertical && same_row && points[0].x < window_rect.left()
+            } else {
+                false
+            }
+        });
+        assert!(
+            !has_leading_sep,
+            "expanded Clouds & Scenes shelf must not paint a stray leading separator before Window"
         );
     }
 }

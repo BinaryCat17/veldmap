@@ -413,6 +413,94 @@ fn omnibar_duplicate_titles_escape_and_many_rows_behave_cleanly() {
         );
     }
 
+    // 2b. Pressing Escape while an egui::Popup is open (or with modifiers held)
+    //     must NOT close the Omnibar dropdown.
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = ToolbarState::default();
+        state.omnibar.query = "Springfield".to_owned();
+        state.omnibar.popup_open = true;
+        let popup_id = egui::Id::unique("omnibar_test_blocking_popup");
+
+        let _ = harness.run_frame(Vec::new(), |ui| {
+            egui::Popup::open_id(ui.ctx(), popup_id);
+            render_toolbar_with_omnibar(
+                ui,
+                &mut state,
+                &dup_suggestions,
+                true,
+                false,
+                &status,
+                None,
+            )
+        });
+        let _ = harness.run_frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            |ui| {
+                render_toolbar_with_omnibar(
+                    ui,
+                    &mut state,
+                    &dup_suggestions,
+                    true,
+                    false,
+                    &status,
+                    None,
+                )
+            },
+        );
+        assert!(
+            state.omnibar.popup_open,
+            "Omnibar dropdown must remain open when an egui::Popup is open on Escape"
+        );
+
+        // Close the egui::Popup, then verify modified Shift+Escape also leaves omnibar open.
+        let _ = harness.run_frame(Vec::new(), |ui| {
+            egui::Popup::close_id(ui.ctx(), popup_id);
+            render_toolbar_with_omnibar(
+                ui,
+                &mut state,
+                &dup_suggestions,
+                true,
+                false,
+                &status,
+                None,
+            )
+        });
+        let _ = harness.run_frame(
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+            |ui| {
+                render_toolbar_with_omnibar(
+                    ui,
+                    &mut state,
+                    &dup_suggestions,
+                    true,
+                    false,
+                    &status,
+                    None,
+                )
+            },
+        );
+        assert!(
+            state.omnibar.popup_open,
+            "Shift+Escape must not dismiss the Omnibar dropdown"
+        );
+    }
+
     // 3. Long 16-row dropdown stays bounded inside the narrow 900x700 viewport.
     {
         let many: Vec<OmnibarSuggestion> = (0..16)

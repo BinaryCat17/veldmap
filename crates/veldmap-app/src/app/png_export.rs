@@ -77,7 +77,6 @@ pub(super) struct PngExportController {
 }
 
 impl PngExportController {
-    #[cfg(any(debug_assertions, feature = "dev-remote"))]
     pub(super) const fn is_modal_open(&self) -> bool {
         self.modal_open
     }
@@ -126,6 +125,10 @@ impl PngExportController {
 
     pub(super) const fn options(&self) -> &CartographicExportOptions {
         &self.options
+    }
+
+    pub(super) fn close_modal(&mut self) {
+        self.modal_open = false;
     }
 
     pub(super) fn modal_state_mut(&mut self) -> (&mut bool, &mut CartographicExportOptions) {

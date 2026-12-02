@@ -5,16 +5,161 @@
 use veldmap_core::geo::GeoPoint;
 
 use crate::analytics::AnalyticsMode;
-use crate::layers::LayerId;
+use crate::layers::{CatalogMosaicCompareMode, LayerId, LayerSummaryKind, TimelineCompareMode};
 use crate::measure::{MeasureMode, MeasureSession};
+use crate::scene::SceneState;
 use crate::stac::StacSession;
 use crate::ui::context_drawer::ContextDrawerTab;
 use crate::ui::eo_tools::EoToolKind;
 use crate::ui::settings::SettingsTab;
-use crate::vectors::{VectorEditTool, VectorLayerId};
+use crate::vectors::{VectorEdit, VectorEditTool, VectorFormatKind, VectorLayerId, VectorManager};
 
 use super::VeldmapApp;
+use super::swipe::SwipeState;
 use super::viewport_input::ViewportToolMode;
+
+/// Return `true` when `id` is a `CatalogMosaic` or `Timeline` currently in a
+/// non-swipe dual-epoch comparison mode (`ScalarDiff` or `CrossFade`), so
+/// exiting the Swipe curtain preserves `scene_clock.comparison()` during mode
+/// switches while clearing it on genuine Swipe dismissal (`Esc` / toolbar).
+fn layer_has_non_swipe_comparison(scene: &SceneState, id: LayerId) -> bool {
+    scene
+        .overlays()
+        .layer_summaries_arc()
+        .iter()
+        .find(|s| s.id == id)
+        .is_some_and(|s| match &s.kind {
+            LayerSummaryKind::CatalogMosaic(cm) => matches!(
+                cm.compare,
+                CatalogMosaicCompareMode::ScalarDiff | CatalogMosaicCompareMode::CrossFade { .. }
+            ),
+            LayerSummaryKind::Timeline(tl) => matches!(
+                tl.compare,
+                TimelineCompareMode::ScalarDiff { .. } | TimelineCompareMode::CrossFade { .. }
+            ),
+            _ => false,
+        })
+}
+
+/// Resolve the initial boundary-editing sub-tool when entering Edit mode on
+/// `id`: default to [`VectorEditTool::DrawPolygon`] on 0-feature layers so the
+/// analyst can draw immediately instead of landing in `Select / Vertices` with
+/// zero selectable features.
+fn initial_vector_edit_tool(
+    vectors: &VectorManager,
+    id: VectorLayerId,
+    requested: VectorEditTool,
+) -> VectorEditTool {
+    if requested == VectorEditTool::SelectAndEdit && vectors.table(id).is_some_and(|t| t.is_empty())
+    {
+        VectorEditTool::DrawPolygon
+    } else {
+        requested
+    }
+}
+
+/// Return `true` when `id` is an untouched 0-feature auto-created `Drawn AOI`
+/// layer (no backing file, not a starter builtin AOI, not dirty, zero features).
+fn is_untouched_empty_drawn_aoi(vectors: &VectorManager, id: VectorLayerId) -> bool {
+    let Some((path, format, builtin_aoi_id, dirty, _name)) = vectors.layer_meta(id) else {
+        return false;
+    };
+    let is_empty = vectors.table(id).is_some_and(|t| t.is_empty());
+    format == VectorFormatKind::DrawnAoi
+        && path.as_os_str().is_empty()
+        && builtin_aoi_id.is_none()
+        && !dirty
+        && is_empty
+}
+
+/// Exit interactive vector editing and auto-discard an untouched 0-feature
+/// auto-created `Drawn AOI` target layer so toggling Edit on/off leaves zero
+/// ghost layers behind.
+fn stop_editing_and_discard_empty_drawn_aoi(scene: &mut SceneState) {
+    if !scene.vector_edit().is_active() {
+        return;
+    }
+    let active_target = scene.vector_edit().target_layer_id();
+    scene.stop_editing_vector_layer();
+    if let Some(id) = active_target
+        && is_untouched_empty_drawn_aoi(scene.vectors(), id)
+    {
+        let _ = scene.edit_vector(id, VectorEdit::Remove);
+    }
+}
+
+/// Deactivate intra-layer / between-layer swipe scene state and clear
+/// `scene_clock.comparison()` unless the intra-layer target transitioned to a
+/// non-swipe dual-epoch mode (`ScalarDiff` / `CrossFade`).
+fn deactivate_swipe_scene_state(scene: &mut SceneState, swipe: &mut SwipeState) {
+    if let Some(layer_id) = swipe.intra_layer_id() {
+        let _ = scene.exit_epoch_swipe_if_active(layer_id);
+        if !layer_has_non_swipe_comparison(scene, layer_id) {
+            let _ = scene.clear_scene_clock_comparison();
+        }
+    }
+    swipe.deactivate();
+}
+
+/// Enter `EditVector` mode targeting an existing vector layer (defaulting to
+/// `DrawPolygon` on 0-feature layers) or auto-creating a fresh `Drawn AOI`
+/// layer when none exist.
+fn enter_edit_vector_mode(scene: &mut SceneState) {
+    if scene.vector_edit().is_active() {
+        return;
+    }
+    if let Some(target_id) = scene
+        .vector_edit()
+        .target_layer_id()
+        .filter(|&id| scene.vectors().table(id).is_some())
+        .or_else(|| scene.selected_feature().map(|f| f.layer_id))
+        .or_else(|| scene.vectors().last_layer_id())
+    {
+        let initial_tool =
+            initial_vector_edit_tool(scene.vectors(), target_id, VectorEditTool::SelectAndEdit);
+        scene.start_editing_vector_layer(target_id, initial_tool);
+    } else {
+        let _ = scene.create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
+    }
+}
+
+/// Tear down every exclusive viewport interaction tool in scene/swipe/viewport
+/// state other than `keep`, clearing `click_inspect_state` whenever entering
+/// an exclusive viewport tool (`Measure` / `EditVector` / `Swipe` / `DrawAoiBox`).
+/// Returns `true` if an active swipe session was deactivated.
+fn teardown_exclusive_scene_tools_except(
+    scene: &mut SceneState,
+    swipe: &mut SwipeState,
+    draw_aoi_active: &mut bool,
+    viewport: &mut super::viewport_input::ViewportInteraction,
+    restore_tracker: &mut super::restore_tracker::SessionRestoreTracker,
+    keep: ViewportToolMode,
+) -> bool {
+    if keep != ViewportToolMode::Navigate {
+        scene.clear_click_inspect();
+    }
+    if keep != ViewportToolMode::DrawAoiBox {
+        *draw_aoi_active = false;
+        viewport.cancel_aoi_drag();
+        scene.mutate_stac(StacSession::clear_aoi_preview);
+    }
+    if keep != ViewportToolMode::Measure {
+        scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
+    }
+    if keep != ViewportToolMode::EditVector && scene.vector_edit().is_active() {
+        stop_editing_and_discard_empty_drawn_aoi(scene);
+        viewport.cancel_edit_drag();
+    }
+    if keep != ViewportToolMode::Swipe && swipe.is_active() {
+        deactivate_swipe_scene_state(scene, swipe);
+        restore_tracker.clear_pending_swipe();
+        viewport.cancel_swipe_drag();
+        viewport.set_swipe_bar_rect(None);
+        true
+    } else {
+        false
+    }
+}
 
 impl VeldmapApp {
     /// Open the unified Settings modal on `tab`, synchronizing the draft when
@@ -66,21 +211,16 @@ impl VeldmapApp {
         keep: ViewportToolMode,
         persist_swipe_exit: bool,
     ) {
-        if keep != ViewportToolMode::DrawAoiBox {
-            self.deactivate_draw_aoi();
-        }
-        if keep != ViewportToolMode::Measure {
-            self.scene.mutate_measure(|m| m.set_mode(MeasureMode::Off));
-        }
-        if keep != ViewportToolMode::EditVector && self.scene.vector_edit().is_active() {
-            self.scene.stop_editing_vector_layer();
-            self.viewport.cancel_edit_drag();
-        }
-        if keep != ViewportToolMode::Swipe && self.swipe.is_active() {
-            self.deactivate_swipe_ui();
-            if persist_swipe_exit {
-                self.persist_session_snapshot(false, &[]);
-            }
+        let deactivated_swipe = teardown_exclusive_scene_tools_except(
+            &mut self.scene,
+            &mut self.swipe,
+            &mut self.draw_aoi_active,
+            &mut self.viewport,
+            &mut self.restore_tracker,
+            keep,
+        );
+        if deactivated_swipe && persist_swipe_exit {
+            self.persist_session_snapshot(false, &[]);
         }
     }
 
@@ -100,18 +240,6 @@ impl VeldmapApp {
             .edit_overlay(layer_id, crate::layers::OverlayEdit::SetVisible(true));
     }
 
-    /// Deactivate split-screen swipe UI and drag state without writing
-    /// `session.json`.
-    fn deactivate_swipe_ui(&mut self) {
-        if let Some(layer_id) = self.swipe.intra_layer_id() {
-            let _ = self.scene.exit_epoch_swipe_if_active(layer_id);
-        }
-        self.swipe.deactivate();
-        self.restore_tracker.clear_pending_swipe();
-        self.viewport.cancel_swipe_drag();
-        self.viewport.set_swipe_bar_rect(None);
-    }
-
     /// Reset transient viewport tools and floating panel/picker errors without
     /// persisting an intermediate `session.json` snapshot.
     pub(super) fn reset_transient_tools(&mut self) {
@@ -121,7 +249,7 @@ impl VeldmapApp {
         self.panels.measure.clear_notice();
         self.panels.layers.clear_error();
         self.panels.crs_picker.close();
-        self.deactivate_swipe_ui();
+        self.restore_tracker.clear_pending_swipe();
         self.swipe.reset();
     }
 
@@ -141,21 +269,7 @@ impl VeldmapApp {
             }
             ViewportToolMode::EditVector => {
                 if !self.scene.vector_edit().is_active() {
-                    if let Some(target_id) = self
-                        .scene
-                        .vector_edit()
-                        .target_layer_id()
-                        .filter(|&id| self.scene.vectors().table(id).is_some())
-                        .or_else(|| self.scene.selected_feature().map(|f| f.layer_id))
-                        .or_else(|| self.scene.vectors().last_layer_id())
-                    {
-                        self.scene
-                            .start_editing_vector_layer(target_id, VectorEditTool::SelectAndEdit);
-                    } else {
-                        let _ = self
-                            .scene
-                            .create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
-                    }
+                    enter_edit_vector_mode(&mut self.scene);
                     self.panels.vector_editor.invalidate_drafts();
                 }
             }
@@ -191,8 +305,15 @@ impl VeldmapApp {
 
     /// Open the Boundary Editor on a specific loaded vector layer `id`.
     pub(super) fn start_editing_vector_layer(&mut self, id: VectorLayerId, tool: VectorEditTool) {
-        self.teardown_exclusive_tools_except(ViewportToolMode::Navigate, true);
-        self.scene.start_editing_vector_layer(id, tool);
+        let keep = if self.scene.vector_edit().target_layer_id() == Some(id) {
+            ViewportToolMode::EditVector
+        } else {
+            ViewportToolMode::Navigate
+        };
+        self.teardown_exclusive_tools_except(keep, true);
+        self.scene.clear_click_inspect();
+        let effective_tool = initial_vector_edit_tool(self.scene.vectors(), id, tool);
+        self.scene.start_editing_vector_layer(id, effective_tool);
         self.panels.vector_editor.invalidate_drafts();
     }
 
@@ -200,6 +321,7 @@ impl VeldmapApp {
     /// Editor in `tool` mode (e.g. `DrawPolygon`).
     pub(super) fn create_and_edit_vector_layer(&mut self, tool: VectorEditTool) {
         self.teardown_exclusive_tools_except(ViewportToolMode::Navigate, true);
+        self.scene.clear_click_inspect();
         let _ = self.scene.create_and_edit_vector_layer(tool);
         self.panels.vector_editor.invalidate_drafts();
     }
@@ -358,11 +480,7 @@ impl VeldmapApp {
     pub(super) fn open_band_math_builder_for_recipe(&mut self, recipe_id: &str) {
         let leaving_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser);
         self.panels.layers.select_band_math_recipe(recipe_id);
-        if recipe_id.eq_ignore_ascii_case("chm") {
-            self.panels.eo_tools.open_chm_builder();
-        } else {
-            self.panels.eo_tools.open_tool(EoToolKind::BandMathBuilder);
-        }
+        self.panels.eo_tools.open_tool(EoToolKind::BandMathBuilder);
         if leaving_stac {
             self.cleanup_stac_transient_modes();
         }
@@ -373,5 +491,280 @@ impl VeldmapApp {
             self.cleanup_stac_transient_modes();
         }
         self.panels.eo_tools.close();
+    }
+}
+
+#[cfg(test)]
+mod tool_state_contract_tests {
+    use std::sync::Arc;
+
+    use veldmap_core::budget::MemoryBudget;
+    use veldmap_core::clock::UtcDate;
+    use veldmap_core::geo::GeoPoint;
+    use veldmap_core::sync::Wakeup;
+    use veldmap_storage::StoragePaths;
+    use veldmap_storage::test_support::TestTempDir;
+
+    use crate::app::restore_tracker::SessionRestoreTracker;
+    use crate::app::swipe::SwipeState;
+    use crate::app::viewport_input::{ViewportInteraction, ViewportToolMode};
+    use crate::layers::{
+        CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
+        OverlayEdit,
+    };
+    use crate::scene::{OfflinePolicy, SceneState};
+    use crate::storage::AppStorage;
+    use crate::vectors::VectorEditTool;
+
+    use super::{
+        deactivate_swipe_scene_state, enter_edit_vector_mode, initial_vector_edit_tool,
+        stop_editing_and_discard_empty_drawn_aoi, teardown_exclusive_scene_tools_except,
+    };
+
+    struct TestSceneHarness {
+        _dir: TestTempDir,
+        storage: AppStorage,
+        scene: SceneState,
+    }
+
+    impl TestSceneHarness {
+        fn new(label: &str) -> Self {
+            let dir = TestTempDir::new(label);
+            let paths = StoragePaths::with_root(dir.path());
+            let wakeup: Wakeup = Arc::new(|| {});
+            let storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+            let budget = MemoryBudget::default();
+            let scene = SceneState::new(
+                storage.settings().basemap_config(),
+                None,
+                storage.disk_cache(),
+                storage.catalog_cache(),
+                wakeup,
+                &budget,
+                OfflinePolicy::AirGapped,
+            )
+            .expect("test scene init");
+            Self {
+                _dir: dir,
+                storage,
+                scene,
+            }
+        }
+    }
+
+    impl Drop for TestSceneHarness {
+        fn drop(&mut self) {
+            self.scene.begin_shutdown();
+            self.storage.begin_shutdown();
+            self.scene.close_uploads();
+            self.scene.finish_shutdown();
+            self.storage.finish_shutdown();
+        }
+    }
+
+    #[test]
+    fn deactivate_swipe_clears_scene_clock_comparison_but_preserves_scalar_diff() {
+        let mut h = TestSceneHarness::new("tools-swipe-comparison");
+        let layer_id = h
+            .scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open catalog mosaic");
+
+        let d_a = UtcDate::new(2024, 6, 1).expect("d_a");
+        let d_b = UtcDate::new(2024, 7, 1).expect("d_b");
+        assert!(h.scene.pin_scene_clock_comparison(d_a, d_b));
+        assert!(h.scene.edit_overlay(
+            layer_id,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::EpochSwipe
+            )),
+        ));
+        let mut swipe = SwipeState::default();
+        swipe.activate_intra_layer(layer_id);
+
+        // Exiting Swipe via Esc / toolbar clears scene_clock.comparison() so Compare A↔B is never stranded.
+        deactivate_swipe_scene_state(&mut h.scene, &mut swipe);
+        assert!(!swipe.is_active());
+        assert_eq!(
+            h.scene.scene_clock().comparison(),
+            None,
+            "exiting EpochSwipe must clear scene_clock.comparison()"
+        );
+
+        // Transitioning from EpochSwipe -> ScalarDiff before deactivating Swipe must preserve comparison.
+        assert!(h.scene.pin_scene_clock_comparison(d_a, d_b));
+        assert!(h.scene.edit_overlay(
+            layer_id,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::EpochSwipe
+            )),
+        ));
+        swipe.activate_intra_layer(layer_id);
+        assert!(h.scene.edit_overlay(
+            layer_id,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::ScalarDiff
+            )),
+        ));
+        deactivate_swipe_scene_state(&mut h.scene, &mut swipe);
+        assert!(!swipe.is_active());
+        assert!(
+            h.scene.scene_clock().comparison().is_some(),
+            "switching from EpochSwipe to ScalarDiff must preserve scene_clock.comparison()"
+        );
+    }
+
+    #[test]
+    fn teardown_exclusive_tools_clears_click_inspect_state_when_entering_exclusive_tool() {
+        let mut h = TestSceneHarness::new("tools-clear-inspect");
+        let mut swipe = SwipeState::default();
+        let mut draw_aoi_active = false;
+        let mut viewport = ViewportInteraction::default();
+        let mut restore_tracker = SessionRestoreTracker::default();
+
+        for tool in [
+            ViewportToolMode::Measure,
+            ViewportToolMode::EditVector,
+            ViewportToolMode::Swipe,
+            ViewportToolMode::DrawAoiBox,
+        ] {
+            h.scene
+                .start_click_inspect(GeoPoint::new(47.2, 39.7), 100.0, None);
+            assert!(h.scene.click_inspect_state().is_some());
+
+            let _ = teardown_exclusive_scene_tools_except(
+                &mut h.scene,
+                &mut swipe,
+                &mut draw_aoi_active,
+                &mut viewport,
+                &mut restore_tracker,
+                tool,
+            );
+            assert!(
+                h.scene.click_inspect_state().is_none(),
+                "entering exclusive tool {tool:?} must clear click_inspect_state"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_mode_defaults_to_draw_polygon_on_empty_layer_and_discards_untouched_drawn_aoi() {
+        let mut h = TestSceneHarness::new("tools-edit-empty-aoi");
+        assert_eq!(h.scene.vectors().len(), 0);
+
+        // 1. Entering Edit with no vector layers auto-creates a Drawn AOI in DrawPolygon mode.
+        enter_edit_vector_mode(&mut h.scene);
+        assert!(h.scene.vector_edit().is_active());
+        assert_eq!(h.scene.vector_edit().tool(), VectorEditTool::DrawPolygon);
+        assert_eq!(h.scene.vectors().len(), 1);
+
+        // 2. Exiting Edit without drawing any feature auto-discards the ghost Drawn AOI.
+        stop_editing_and_discard_empty_drawn_aoi(&mut h.scene);
+        assert!(!h.scene.vector_edit().is_active());
+        assert_eq!(
+            h.scene.vectors().len(),
+            0,
+            "exiting Edit without drawing must leave zero ghost Drawn AOI layers behind"
+        );
+
+        // 3. Re-entering Edit and drawing a real polygon retains the layer on exit,
+        //    and re-entering Edit on that non-empty layer defaults to SelectAndEdit.
+        enter_edit_vector_mode(&mut h.scene);
+        let id = h
+            .scene
+            .vector_edit()
+            .target_layer_id()
+            .expect("auto-created target id");
+        let _ = h.scene.mutate_vector_edit(|ed, vecs| {
+            ed.handle_map_click(GeoPoint::new(47.0, 39.0), [0.0, 0.0], 100.0, &[], vecs);
+            ed.handle_map_click(GeoPoint::new(47.1, 39.0), [10.0, 0.0], 100.0, &[], vecs);
+            ed.handle_map_click(GeoPoint::new(47.1, 39.1), [10.0, 10.0], 100.0, &[], vecs);
+            ed.finish_draft(vecs)
+        });
+        stop_editing_and_discard_empty_drawn_aoi(&mut h.scene);
+        assert_eq!(
+            h.scene.vectors().len(),
+            1,
+            "Drawn AOI with drawn polygon must be retained on Edit exit"
+        );
+        assert_eq!(
+            initial_vector_edit_tool(h.scene.vectors(), id, VectorEditTool::SelectAndEdit),
+            VectorEditTool::SelectAndEdit
+        );
+
+        // 4. Entering Edit on an existing 0-feature vector layer defaults to DrawPolygon.
+        let empty_id = h
+            .scene
+            .create_and_edit_vector_layer(VectorEditTool::SelectAndEdit);
+        h.scene.stop_editing_vector_layer();
+        assert_eq!(
+            initial_vector_edit_tool(h.scene.vectors(), empty_id, VectorEditTool::SelectAndEdit),
+            VectorEditTool::DrawPolygon
+        );
+        enter_edit_vector_mode(&mut h.scene);
+        assert_eq!(h.scene.vector_edit().tool(), VectorEditTool::DrawPolygon);
+    }
+
+    #[test]
+    fn edit_exit_preserves_zero_feature_geojson_and_dirty_drawn_aoi_layers() {
+        use crate::vectors::VectorFormatKind;
+
+        let mut h = TestSceneHarness::new("tools-edit-preserve-non-ghosts");
+
+        // 1. A 0-feature file-backed GeoJSON layer must default to DrawPolygon on
+        //    entry AND must NOT be discarded on Edit exit.
+        let geojson_id = h
+            .scene
+            .create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
+        let geojson_path = h._dir.path().join("empty_parcels.geojson");
+        assert!(h.scene.mutate_vector_edit(|_, vecs| {
+            vecs.mark_layer_saved(geojson_id, geojson_path, VectorFormatKind::GeoJson, true)
+        }));
+        stop_editing_and_discard_empty_drawn_aoi(&mut h.scene);
+        assert_eq!(
+            h.scene.vectors().len(),
+            1,
+            "0-feature GeoJSON file layer must NOT be auto-discarded on Edit exit"
+        );
+        assert!(
+            h.scene
+                .vectors()
+                .table(geojson_id)
+                .is_some_and(|t| t.is_empty())
+        );
+        assert_eq!(
+            initial_vector_edit_tool(h.scene.vectors(), geojson_id, VectorEditTool::SelectAndEdit),
+            VectorEditTool::DrawPolygon
+        );
+
+        // 2. A 0-feature dirty DrawnAoi (user drew a feature and then deleted it,
+        //    leaving feature_count == 0 with dirty == true) must NOT be discarded on Edit exit.
+        let dirty_id = h
+            .scene
+            .create_and_edit_vector_layer(VectorEditTool::DrawPolygon);
+        let _ = h.scene.mutate_vector_edit(|ed, vecs| {
+            ed.handle_map_click(GeoPoint::new(47.0, 39.0), [0.0, 0.0], 100.0, &[], vecs);
+            ed.handle_map_click(GeoPoint::new(47.1, 39.0), [10.0, 0.0], 100.0, &[], vecs);
+            ed.handle_map_click(GeoPoint::new(47.1, 39.1), [10.0, 10.0], 100.0, &[], vecs);
+            let _ = ed.finish_draft(vecs);
+            ed.delete_selected_feature(vecs)
+        });
+        assert!(h.scene.vectors().is_layer_dirty(dirty_id));
+        assert!(
+            h.scene
+                .vectors()
+                .table(dirty_id)
+                .is_some_and(|t| t.is_empty())
+        );
+        stop_editing_and_discard_empty_drawn_aoi(&mut h.scene);
+        assert_eq!(
+            h.scene.vectors().len(),
+            2,
+            "0-feature dirty DrawnAoi must NOT be auto-discarded on Edit exit"
+        );
+        assert!(h.scene.vectors().table(dirty_id).is_some());
     }
 }

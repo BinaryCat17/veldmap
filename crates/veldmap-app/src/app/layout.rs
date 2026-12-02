@@ -35,7 +35,208 @@ use super::png_export;
 use super::viewport_bridge::{self, GlobePaintCallback, clamped_ppp, viewport_pixels};
 use super::viewport_input::{ViewportInputCtx, ViewportToolMode};
 
+/// Strict top-of-stack z-order dismissal targets handled by global `Escape`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeDismissTarget {
+    CloseGuard,
+    CrsPicker,
+    ExportPng,
+    ExportGeoTiff,
+    Settings,
+    QuickHelp,
+    FloatingEoTools,
+    OmnibarPopup,
+    ViewportTool,
+    ClickInspect,
+}
+
+/// Read-only snapshot of dismissible UI layers ordered from highest to lowest
+/// z-order priority for global `Escape` handling.
+#[derive(Clone, Copy, Debug, Default)]
+struct EscapeStackSnapshot {
+    close_guard_open: bool,
+    crs_picker_open: bool,
+    export_png_open: bool,
+    export_geotiff_open: bool,
+    settings_open: bool,
+    quick_help_open: bool,
+    floating_eo_tools_open: bool,
+    omnibar_popup_open: bool,
+    viewport_tool_active: bool,
+    click_inspect_open: bool,
+}
+
+/// Resolve the single topmost dismissible target in strict z-order:
+/// 1. `close_guard`
+/// 2. Open modal dialogs (`crs_picker`, `export_png`, `export_geotiff`, `settings`, `quick_help`)
+/// 3. Floating `eo_tools` (only when open and floating)
+/// 4. `omnibar.popup_open`
+/// 5. Active exclusive viewport tool (`Measure` / `Edit` / `Swipe` / `DrawAoiBox`)
+/// 6. `click_inspect_state`
+const fn resolve_escape_target(stack: EscapeStackSnapshot) -> Option<EscapeDismissTarget> {
+    if stack.close_guard_open {
+        Some(EscapeDismissTarget::CloseGuard)
+    } else if stack.crs_picker_open {
+        Some(EscapeDismissTarget::CrsPicker)
+    } else if stack.export_png_open {
+        Some(EscapeDismissTarget::ExportPng)
+    } else if stack.export_geotiff_open {
+        Some(EscapeDismissTarget::ExportGeoTiff)
+    } else if stack.settings_open {
+        Some(EscapeDismissTarget::Settings)
+    } else if stack.quick_help_open {
+        Some(EscapeDismissTarget::QuickHelp)
+    } else if stack.floating_eo_tools_open {
+        Some(EscapeDismissTarget::FloatingEoTools)
+    } else if stack.omnibar_popup_open {
+        Some(EscapeDismissTarget::OmnibarPopup)
+    } else if stack.viewport_tool_active {
+        Some(EscapeDismissTarget::ViewportTool)
+    } else if stack.click_inspect_open {
+        Some(EscapeDismissTarget::ClickInspect)
+    } else {
+        None
+    }
+}
+
+/// Check and consume unmodified `Key::Escape` for the topmost dismissible layer,
+/// yielding first to any open `egui` popup (`ComboBox` / `menu_button` / context
+/// menu). Runs above `!ctx.egui_wants_keyboard_input()` so Escape works even
+/// while a `TextEdit` holds focus.
+fn take_global_escape_target(
+    ctx: &egui::Context,
+    stack: EscapeStackSnapshot,
+) -> Option<EscapeDismissTarget> {
+    if egui::Popup::is_any_open(ctx) {
+        return None;
+    }
+    let target = resolve_escape_target(stack)?;
+    let consumed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if !consumed {
+        return None;
+    }
+    if target == EscapeDismissTarget::OmnibarPopup {
+        let focused = ctx.memory(|m| m.focused());
+        if let Some(id) = focused {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+    Some(target)
+}
+
+/// Dismiss the Export GeoTIFF modal on `Escape` only when no background export
+/// is currently in flight (`!export_in_flight`), matching the modal's own close
+/// lock while still consuming `Escape` at this z-order so lower layers stay put.
+fn dismiss_export_geotiff_on_escape(open: &mut bool, export_in_flight: bool) -> bool {
+    if !export_in_flight {
+        *open = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// Reconcile `swipe` against the current raster overlay stack, clearing
+/// `scene_clock.comparison()` whenever removing an `IntraLayerEpochs` target
+/// exits Swipe and no remaining temporal layer holds a comparison mode.
+fn reconcile_active_swipe_and_comparison(
+    scene: &mut crate::scene::SceneState,
+    swipe: &mut super::swipe::SwipeState,
+) -> (Vec<crate::layers::LayerListEntry>, bool) {
+    let entries = scene.overlays().layer_list_entries();
+    let was_intra = swipe.intra_layer_id().is_some();
+    let changed = swipe.reconcile_layers(&entries);
+    if changed && was_intra && !swipe.is_active() {
+        let summaries = scene.overlays().layer_summaries_arc();
+        let any_other_layer_comparing = summaries.iter().any(|s| match &s.kind {
+            crate::layers::LayerSummaryKind::CatalogMosaic(cm) => {
+                !matches!(cm.compare, crate::layers::CatalogMosaicCompareMode::Single)
+            }
+            crate::layers::LayerSummaryKind::Timeline(tl) => {
+                !matches!(tl.compare, crate::layers::TimelineCompareMode::Single)
+            }
+            _ => false,
+        });
+        if !any_other_layer_comparing {
+            let _ = scene.clear_scene_clock_comparison();
+        }
+    }
+    (entries, changed)
+}
+
 impl VeldmapApp {
+    fn escape_stack_snapshot(&self) -> EscapeStackSnapshot {
+        EscapeStackSnapshot {
+            close_guard_open: self.close_guard.pending().is_some(),
+            crs_picker_open: self.panels.crs_picker.is_open(),
+            export_png_open: self.png_export.is_modal_open(),
+            export_geotiff_open: self.panels.export_geotiff.open,
+            settings_open: self.panels.settings.is_open(),
+            quick_help_open: self.panels.quick_help_open,
+            floating_eo_tools_open: self.panels.eo_tools.is_open()
+                && self.panels.eo_tools.placement == EoToolPlacement::Floating,
+            omnibar_popup_open: self.panels.toolbar.omnibar.popup_open,
+            viewport_tool_active: self.active_viewport_tool() != ViewportToolMode::Navigate,
+            click_inspect_open: self.scene.click_inspect_state().is_some(),
+        }
+    }
+
+    fn handle_global_escape(&mut self, ctx: &egui::Context) -> bool {
+        let Some(target) = take_global_escape_target(ctx, self.escape_stack_snapshot()) else {
+            return false;
+        };
+        match target {
+            EscapeDismissTarget::CloseGuard => {
+                self.close_guard.cancel();
+            }
+            EscapeDismissTarget::CrsPicker => {
+                self.panels.crs_picker.close();
+            }
+            EscapeDismissTarget::ExportPng => {
+                self.png_export.close_modal();
+            }
+            EscapeDismissTarget::ExportGeoTiff => {
+                let in_flight = self.scene.geotiff_export().progress().is_some();
+                if dismiss_export_geotiff_on_escape(&mut self.panels.export_geotiff.open, in_flight)
+                {
+                    self.geotiff_preview_cache = None;
+                }
+            }
+            EscapeDismissTarget::Settings => {
+                self.panels.settings.close();
+            }
+            EscapeDismissTarget::QuickHelp => {
+                self.panels.quick_help_open = false;
+            }
+            EscapeDismissTarget::FloatingEoTools => {
+                self.close_eo_tools();
+            }
+            EscapeDismissTarget::OmnibarPopup => {
+                self.panels.toolbar.omnibar.close_popup();
+            }
+            EscapeDismissTarget::ViewportTool => {
+                if self.scene.vector_edit().is_active()
+                    && self.scene.vector_edit().is_dragging_vertex()
+                {
+                    self.viewport.cancel_edit_drag();
+                    self.scene
+                        .mutate_vector_edit(|ed, vecs| ed.cancel_vertex_drag(vecs));
+                } else if self.scene.vector_edit().is_active()
+                    && self.scene.vector_editor_summary().draft_vertex_count > 0
+                {
+                    self.scene
+                        .mutate_vector_edit(|ed, vecs| ed.cancel_draft(vecs));
+                } else {
+                    self.set_viewport_tool(ViewportToolMode::Navigate, None);
+                }
+            }
+            EscapeDismissTarget::ClickInspect => {
+                self.scene.clear_click_inspect();
+            }
+        }
+        true
+    }
+
     pub(super) fn show_toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> bool {
         let query = self.panels.toolbar.omnibar.query().to_owned();
         let _ = self.omnibar.update_local(
@@ -605,8 +806,9 @@ impl VeldmapApp {
         let mut viewport_needs_repaint = false;
         let mut swipe_hud_mode = None;
         let swipe_entries = if self.swipe.is_active() {
-            let entries = self.scene.overlays().layer_list_entries();
-            if self.swipe.reconcile_layers(&entries) {
+            let (entries, changed) =
+                reconcile_active_swipe_and_comparison(&mut self.scene, &mut self.swipe);
+            if changed {
                 self.persist_session_snapshot(false, &[]);
             }
             entries
@@ -890,41 +1092,17 @@ impl VeldmapApp {
             .viewport
             .handle_keyboard_navigation(ctx, &mut self.camera, dt_s);
 
+        // Global Escape dismissal runs ABOVE `!ctx.egui_wants_keyboard_input()`
+        // so Escape dismisses modals/popups/omnibar even while a TextEdit has
+        // focus, while yielding first to any active egui ComboBox/menu popup.
+        if self.handle_global_escape(ctx) {
+            active = true;
+        }
+
         if !ctx.egui_wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
                 self.panels.quick_help_open = !self.panels.quick_help_open;
                 active = true;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.close_guard.pending().is_some() {
-                    self.close_guard.cancel();
-                    active = true;
-                } else if self.panels.quick_help_open {
-                    self.panels.quick_help_open = false;
-                    active = true;
-                } else if self.panels.toolbar.omnibar.popup_open {
-                    self.panels.toolbar.omnibar.close_popup();
-                    active = true;
-                } else if self.active_viewport_tool() != ViewportToolMode::Navigate {
-                    if self.scene.vector_edit().is_active()
-                        && self.scene.vector_edit().is_dragging_vertex()
-                    {
-                        self.viewport.cancel_edit_drag();
-                        self.scene
-                            .mutate_vector_edit(|ed, vecs| ed.cancel_vertex_drag(vecs));
-                    } else if self.scene.vector_edit().is_active()
-                        && self.scene.vector_editor_summary().draft_vertex_count > 0
-                    {
-                        self.scene
-                            .mutate_vector_edit(|ed, vecs| ed.cancel_draft(vecs));
-                    } else {
-                        self.set_viewport_tool(ViewportToolMode::Navigate, None);
-                    }
-                    active = true;
-                } else if self.scene.click_inspect_state().is_some() {
-                    self.scene.clear_click_inspect();
-                    active = true;
-                }
             }
             if self.scene.vector_edit().is_active() && self.close_guard.pending().is_none() {
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1006,5 +1184,328 @@ impl VeldmapApp {
             self.storage.dismiss_persistence_fault();
         }
         action.dismiss_gpu || action.dismiss_storage
+    }
+}
+
+#[cfg(test)]
+mod escape_stack_tests {
+    use eframe::egui;
+
+    use crate::omnibar::types::OnlineGeocodeStatus;
+    use crate::ui::omnibar::{OmnibarInputs, OmnibarUiState, show_omnibar};
+
+    use super::{
+        EscapeDismissTarget, EscapeStackSnapshot, resolve_escape_target, take_global_escape_target,
+    };
+
+    fn escape_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn escape_priority_stack_dismisses_strict_z_order_one_layer_per_press() {
+        let mut stack = EscapeStackSnapshot {
+            close_guard_open: true,
+            crs_picker_open: true,
+            export_png_open: true,
+            export_geotiff_open: true,
+            settings_open: true,
+            quick_help_open: true,
+            floating_eo_tools_open: true,
+            omnibar_popup_open: true,
+            viewport_tool_active: true,
+            click_inspect_open: true,
+        };
+
+        let expected = [
+            EscapeDismissTarget::CloseGuard,
+            EscapeDismissTarget::CrsPicker,
+            EscapeDismissTarget::ExportPng,
+            EscapeDismissTarget::ExportGeoTiff,
+            EscapeDismissTarget::Settings,
+            EscapeDismissTarget::QuickHelp,
+            EscapeDismissTarget::FloatingEoTools,
+            EscapeDismissTarget::OmnibarPopup,
+            EscapeDismissTarget::ViewportTool,
+            EscapeDismissTarget::ClickInspect,
+        ];
+
+        for expected_target in expected {
+            let actual = resolve_escape_target(stack);
+            assert_eq!(actual, Some(expected_target));
+            match expected_target {
+                EscapeDismissTarget::CloseGuard => stack.close_guard_open = false,
+                EscapeDismissTarget::CrsPicker => stack.crs_picker_open = false,
+                EscapeDismissTarget::ExportPng => stack.export_png_open = false,
+                EscapeDismissTarget::ExportGeoTiff => stack.export_geotiff_open = false,
+                EscapeDismissTarget::Settings => stack.settings_open = false,
+                EscapeDismissTarget::QuickHelp => stack.quick_help_open = false,
+                EscapeDismissTarget::FloatingEoTools => stack.floating_eo_tools_open = false,
+                EscapeDismissTarget::OmnibarPopup => stack.omnibar_popup_open = false,
+                EscapeDismissTarget::ViewportTool => stack.viewport_tool_active = false,
+                EscapeDismissTarget::ClickInspect => stack.click_inspect_open = false,
+            }
+        }
+        assert_eq!(resolve_escape_target(stack), None);
+    }
+
+    #[test]
+    fn escape_dismisses_modal_while_text_edit_focused_and_consumes_key_before_omnibar() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::build_font_definitions());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut text = "47.2357".to_owned();
+        let mut omnibar = OmnibarUiState::default();
+        omnibar.query = "Rostov".to_owned();
+        omnibar.popup_open = true;
+        let status = OnlineGeocodeStatus::Idle;
+
+        // Frame 1: focus a TextEdit so `egui_wants_keyboard_input()` becomes true.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::top("test_bar").show(ui, |ui| {
+                    let resp = ui.text_edit_singleline(&mut text);
+                    resp.request_focus();
+                });
+            },
+        );
+        out1.textures_delta.clear();
+
+        // Frame 2: verify TextEdit holds focus (`egui_wants_keyboard_input()` is true),
+        // then simulate pressing Escape with BOTH Settings modal AND Omnibar popup open.
+        // Global Escape must dismiss Settings, consume Key::Escape, and NOT double-fire
+        // into `show_omnibar` on the same frame.
+        let mut dismissed: Option<EscapeDismissTarget> = None;
+        let mut key_still_pressed_after_consume = true;
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.016),
+                events: vec![escape_event()],
+                ..Default::default()
+            },
+            |ui| {
+                let stack = EscapeStackSnapshot {
+                    settings_open: true,
+                    omnibar_popup_open: omnibar.popup_open,
+                    ..EscapeStackSnapshot::default()
+                };
+                dismissed = take_global_escape_target(ui.ctx(), stack);
+                key_still_pressed_after_consume = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+                egui::Panel::top("test_bar").show(ui, |ui| {
+                    let _ = ui.text_edit_singleline(&mut text);
+                    let mut actions = Vec::new();
+                    let _ = show_omnibar(
+                        ui,
+                        OmnibarInputs {
+                            suggestions: &[],
+                            gazetteer_count: 100,
+                            online_enabled: false,
+                            offline_mode: true,
+                            online_status: &status,
+                            geocoder_attribution: None,
+                        },
+                        &mut omnibar,
+                        &mut actions,
+                    );
+                });
+            },
+        );
+        out2.textures_delta.clear();
+
+        assert_eq!(dismissed, Some(EscapeDismissTarget::Settings));
+        assert!(
+            !key_still_pressed_after_consume,
+            "consumed Escape must not remain pressed on the same frame"
+        );
+        assert!(
+            omnibar.popup_open,
+            "Omnibar popup must NOT double-dismiss on the same frame as Settings modal"
+        );
+    }
+
+    #[test]
+    fn escape_yields_when_egui_popup_is_open() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::build_font_definitions());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let popup_id = egui::Id::unique("test_open_combo_popup");
+
+        // Frame 1: open a popup in egui's popup memory.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Popup::open_id(ui.ctx(), popup_id);
+            },
+        );
+        out1.textures_delta.clear();
+
+        // Frame 2: with popup open, global Escape must return None and leave Escape unconsumed.
+        let mut dismissed: Option<EscapeDismissTarget> = Some(EscapeDismissTarget::Settings);
+        let mut escape_preserved = false;
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.016),
+                events: vec![escape_event()],
+                ..Default::default()
+            },
+            |ui| {
+                let stack = EscapeStackSnapshot {
+                    settings_open: true,
+                    quick_help_open: true,
+                    ..EscapeStackSnapshot::default()
+                };
+                dismissed = take_global_escape_target(ui.ctx(), stack);
+                escape_preserved = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            },
+        );
+        out2.textures_delta.clear();
+
+        assert_eq!(dismissed, None);
+        assert!(
+            escape_preserved,
+            "Escape must remain unconsumed when an egui popup is open"
+        );
+    }
+
+    #[test]
+    fn escape_consumes_key_but_keeps_in_flight_geotiff_export_modal_open() {
+        use super::dismiss_export_geotiff_on_escape;
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts::build_font_definitions());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let mut export_open = true;
+        let mut dismissed: Option<EscapeDismissTarget> = None;
+        let mut key_still_pressed = true;
+
+        // While export is running (`in_flight == true`), Escape matches & consumes
+        // at ExportGeoTiff (so Settings/QuickHelp/Omnibar below do not dismiss)
+        // and leaves `export_open == true`.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![escape_event()],
+                ..Default::default()
+            },
+            |ui| {
+                let stack = EscapeStackSnapshot {
+                    export_geotiff_open: export_open,
+                    settings_open: true,
+                    omnibar_popup_open: true,
+                    ..EscapeStackSnapshot::default()
+                };
+                dismissed = take_global_escape_target(ui.ctx(), stack);
+                key_still_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if dismissed == Some(EscapeDismissTarget::ExportGeoTiff) {
+                    let _ = dismiss_export_geotiff_on_escape(&mut export_open, true);
+                }
+            },
+        );
+        out.textures_delta.clear();
+
+        assert_eq!(dismissed, Some(EscapeDismissTarget::ExportGeoTiff));
+        assert!(
+            !key_still_pressed,
+            "Escape must be consumed while in-flight ExportGeoTiff modal blocks lower layers"
+        );
+        assert!(
+            export_open,
+            "in-flight Float32 GeoTIFF export modal must not close on Escape"
+        );
+
+        // Once export completes (`in_flight == false`), Escape closes the modal cleanly.
+        assert!(dismiss_export_geotiff_on_escape(&mut export_open, false));
+        assert!(!export_open);
+    }
+
+    #[test]
+    fn removing_last_temporal_layer_in_intra_layer_swipe_clears_scene_clock_comparison() {
+        use std::sync::Arc;
+        use veldmap_core::budget::MemoryBudget;
+        use veldmap_core::clock::UtcDate;
+        use veldmap_core::sync::Wakeup;
+        use veldmap_storage::StoragePaths;
+        use veldmap_storage::test_support::TestTempDir;
+
+        use crate::app::swipe::SwipeState;
+        use crate::layers::{
+            CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens,
+            CatalogMosaicOpenRequest, OverlayEdit,
+        };
+        use crate::scene::{OfflinePolicy, SceneState};
+        use crate::storage::AppStorage;
+
+        use super::reconcile_active_swipe_and_comparison;
+
+        let dir = TestTempDir::new("layout-reconcile-swipe-clear-cmp");
+        let paths = StoragePaths::with_root(dir.path());
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let budget = MemoryBudget::default();
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            storage.disk_cache(),
+            storage.catalog_cache(),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("scene init");
+
+        let layer_id = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::analytical("ndvi"),
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open catalog mosaic");
+        let d_a = UtcDate::new(2024, 6, 1).expect("d_a");
+        let d_b = UtcDate::new(2024, 7, 1).expect("d_b");
+        assert!(scene.pin_scene_clock_comparison(d_a, d_b));
+        assert!(scene.edit_overlay(
+            layer_id,
+            OverlayEdit::CatalogMosaic(CatalogMosaicEdit::SetCompareMode(
+                CatalogMosaicCompareMode::EpochSwipe
+            )),
+        ));
+        let mut swipe = SwipeState::default();
+        swipe.activate_intra_layer(layer_id);
+
+        // Removing the temporal layer while IntraLayerEpochs swipe is active exits swipe
+        // AND clears scene_clock.comparison() so Compare A↔B is not stranded.
+        assert!(scene.edit_overlay(layer_id, OverlayEdit::Remove));
+        let (_, changed) = reconcile_active_swipe_and_comparison(&mut scene, &mut swipe);
+        assert!(changed);
+        assert!(!swipe.is_active());
+        assert_eq!(
+            scene.scene_clock().comparison(),
+            None,
+            "removing the last temporal layer during IntraLayerEpochs swipe must clear scene_clock.comparison()"
+        );
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
     }
 }

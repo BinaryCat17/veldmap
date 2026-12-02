@@ -279,6 +279,13 @@ pub struct StacSearchQuery {
     /// Optional list of specific STAC item IDs to fetch in one batched `/search`
     /// POST request (used for Tier-2 active-scene hydration).
     pub ids: Option<Vec<String>>,
+    /// Optional STAC API Fields extension `fields.include` paths (e.g.
+    /// `["id", "collection", "bbox", "properties"]`). When sending
+    /// `fields.exclude` to Earth Search v1 / `stac-server`, callers must also
+    /// specify `fields.include` containing `"properties"` so the server does
+    /// not fall back to its minimal default whitelist and strip
+    /// `properties.eo:cloud_cover`, `properties.grid:code`, `platform`, etc.
+    pub fields_include: Vec<String>,
     /// Optional STAC API Fields extension `fields.exclude` paths (e.g.
     /// `["assets", "geometry", "links", "stac_extensions"]` for lightweight
     /// Tier-1 timeline discovery).
@@ -297,6 +304,7 @@ impl Default for StacSearchQuery {
             sort_by: None,
             grid_code: None,
             ids: None,
+            fields_include: Vec::new(),
             fields_exclude: Vec::new(),
             limit: 20,
         }

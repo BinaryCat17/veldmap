@@ -70,20 +70,29 @@ pub(super) fn build_search_payload(collection: &str, query: &StacSearchQuery) ->
         }
     }
 
-    if !query.fields_exclude.is_empty() {
-        let exclude: Vec<Value> = query
-            .fields_exclude
-            .iter()
-            .map(|f| f.trim())
-            .filter(|f| !f.is_empty())
-            .map(|f| Value::String(f.to_owned()))
-            .collect();
-        if !exclude.is_empty() {
-            obj.insert(
-                "fields".to_owned(),
-                serde_json::json!({ "exclude": exclude }),
-            );
+    let include: Vec<Value> = query
+        .fields_include
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .map(|f| Value::String(f.to_owned()))
+        .collect();
+    let exclude: Vec<Value> = query
+        .fields_exclude
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .map(|f| Value::String(f.to_owned()))
+        .collect();
+    if !include.is_empty() || !exclude.is_empty() {
+        let mut fields = Map::new();
+        if !include.is_empty() {
+            fields.insert("include".to_owned(), Value::Array(include));
         }
+        if !exclude.is_empty() {
+            fields.insert("exclude".to_owned(), Value::Array(exclude));
+        }
+        obj.insert("fields".to_owned(), Value::Object(fields));
     }
 
     if let Some(sort_by) = query.sort_by {

@@ -52,10 +52,10 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
         let mut stac_state = StacUiState::default();
         let mut eo_state = EoToolsState::default();
 
-        // 1. Open BandExpr Builder via CHM handoff without DEM present -> shows
-        //    CHM banner and clicking "Attach COP-DEM GLO-30" emits AttachCopDemGlo30.
+        // 1. Open BandExpr Builder on CHM recipe without DEM present -> shows
+        //    single unified CHM helper and clicking "Add Global COP-DEM 30 m" emits AttachCopDemGlo30.
         layers_state.select_band_math_recipe("chm");
-        eo_state.open_chm_builder();
+        eo_state.open_tool(EoToolKind::BandMathBuilder);
         assert_eq!(eo_state.active_tool, Some(EoToolKind::BandMathBuilder));
         assert_eq!(eo_state.placement, EoToolPlacement::Floating);
 
@@ -83,8 +83,12 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
             &settled.output.shapes,
             "CHM = Local DSM − DEM"
         ));
+        assert!(
+            !output_contains_text(&settled.output.shapes, "Attach COP-DEM GLO-30"),
+            "duplicate legacy CHM banner must not render alongside unified inline helper"
+        );
 
-        let attach_act = harness.click_text("Attach COP-DEM GLO-30", |ui| {
+        let attach_act = harness.click_text("Add Global COP-DEM 30 m", |ui| {
             show_eo_tools_floating(
                 ui.ctx(),
                 EoToolsInputs {
@@ -103,6 +107,32 @@ fn eo_tools_floating_and_docked_smoke_chm_handoff_and_placement_toggle_at_both_v
             .and_then(|(out, _)| out.eo_actions.into_iter().next())
         });
         assert_eq!(attach_act, Some(EoToolsAction::AttachCopDemGlo30));
+
+        // 1b. Switching away from CHM to NDVI immediately clears the CHM helper (no stale banner).
+        layers_state.select_band_math_recipe("ndvi");
+        let ndvi_frame = harness.run_two_frames(|ui| {
+            show_eo_tools_floating(
+                ui.ctx(),
+                EoToolsInputs {
+                    layer_summaries: &dsm_only,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    stac: None,
+                    draw_aoi_active: false,
+                    layers_state: &mut layers_state,
+                    stac_state: &mut stac_state,
+                    state: &mut eo_state,
+                },
+            )
+            .map(|(_, rect)| rect)
+        });
+        assert!(
+            !output_contains_text(&ndvi_frame.output.shapes, "CHM = Local DSM − DEM"),
+            "CHM helper must clear immediately when switching recipe to NDVI"
+        );
+        layers_state.select_band_math_recipe("chm");
 
         // 2. Clicking "Dock" switches placement to DockedLeft and renders as a
         //    finite left panel with DSM + COP-DEM GLO-30 ready.

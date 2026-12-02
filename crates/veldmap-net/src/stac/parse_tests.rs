@@ -286,3 +286,57 @@ fn build_search_payload_emits_ids_fields_exclude_and_grid_code() {
         })
     );
 }
+
+#[test]
+fn build_search_payload_emits_fields_include_and_exclude_combinations() {
+    // Empty or whitespace-only include/exclude omits "fields" completely.
+    let empty = build_search_payload(
+        "sentinel-2-l2a",
+        &StacSearchQuery {
+            fields_include: vec!["  ".to_owned()],
+            fields_exclude: vec!["".to_owned()],
+            ..StacSearchQuery::default()
+        },
+    );
+    assert!(empty.get("fields").is_none());
+
+    // Include-only emits {"include": [...]} without "exclude".
+    let include_only = build_search_payload(
+        "sentinel-2-l2a",
+        &StacSearchQuery {
+            fields_include: vec![" id ".to_owned(), "  ".to_owned(), "properties".to_owned()],
+            ..StacSearchQuery::default()
+        },
+    );
+    assert_eq!(
+        include_only["fields"],
+        serde_json::json!({"include": ["id", "properties"]})
+    );
+
+    // Both include and exclude emit both keys together.
+    let both = build_search_payload(
+        "sentinel-2-l2a",
+        &StacSearchQuery {
+            fields_include: vec![
+                "id".to_owned(),
+                "collection".to_owned(),
+                "bbox".to_owned(),
+                "properties".to_owned(),
+            ],
+            fields_exclude: vec![
+                "assets".to_owned(),
+                "geometry".to_owned(),
+                "links".to_owned(),
+                "stac_extensions".to_owned(),
+            ],
+            ..StacSearchQuery::default()
+        },
+    );
+    assert_eq!(
+        both["fields"],
+        serde_json::json!({
+            "include": ["id", "collection", "bbox", "properties"],
+            "exclude": ["assets", "geometry", "links", "stac_extensions"]
+        })
+    );
+}

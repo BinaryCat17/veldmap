@@ -58,7 +58,7 @@ pub use catalog::{
     CatalogPageKey, CatalogProvider, CatalogTickItem, CatalogTickPage, DEFAULT_ACTIVE_WINDOW_DAYS,
     DEFAULT_ACTIVE_WINDOW_TTL_SECS, DEFAULT_HISTORICAL_TTL_SECS, DEFAULT_STAC_DISCOVERY_PERMITS,
     EarthSearchCatalogConfig, EarthSearchCatalogProvider, TIER1_EXCLUDED_FIELDS,
-    TIER2_EXCLUDED_FIELDS, YearMonth,
+    TIER1_INCLUDED_FIELDS, TIER2_EXCLUDED_FIELDS, TIER2_INCLUDED_FIELDS, YearMonth,
 };
 pub use context::{NetConfig, NetContext};
 #[cfg(any(test, feature = "test-support"))]

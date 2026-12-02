@@ -54,6 +54,10 @@ pub(crate) enum WorkspaceCommand {
     UseVectorAsStacAoi(VectorLayerId),
     /// Open the Float32 GeoTIFF export modal, optionally pre-selecting `LayerId`.
     OpenExportGeoTiff(Option<LayerId>),
+    /// Open the STAC catalog search browser to discover and stream optical/SAR imagery.
+    OpenStacBrowser,
+    /// Attach zero-auth global 30 m `COP-DEM GLO-30` (`DemMosaic`) if not already present.
+    AttachCopDemGlo30,
 }
 
 /// Validation / fatal badge text color (`#EB6E5F`).

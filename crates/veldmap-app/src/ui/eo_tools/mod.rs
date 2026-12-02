@@ -19,7 +19,7 @@ use super::layers::{
     LayerUiAction, LayersPanelState, UnavailableLayerNotice, show_layers_tab_contents,
 };
 use super::stac::{StacUiAction, StacUiState, show_stac_tab_contents};
-use super::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
+use super::{BADGE_CLOUD_COLOR, WARN_TEXT_COLOR};
 
 /// Which optional power EO tool is active inside [`EoToolsState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,10 +57,6 @@ pub(crate) enum EoToolPlacement {
 pub(crate) struct EoToolsState {
     pub(crate) active_tool: Option<EoToolKind>,
     pub(crate) placement: EoToolPlacement,
-    /// Set when opened via the sidebar `"CHM (DSM − DEM) → Open Builder…"`
-    /// handoff so the builder surfaces a 1-click `COP-DEM GLO-30` attach CTA
-    /// when no `DemMosaic` is present.
-    pub(crate) chm_handoff_hint: bool,
 }
 
 impl EoToolsState {
@@ -74,19 +70,10 @@ impl EoToolsState {
 
     pub(crate) fn open_tool(&mut self, tool: EoToolKind) {
         self.active_tool = Some(tool);
-        if tool != EoToolKind::BandMathBuilder {
-            self.chm_handoff_hint = false;
-        }
-    }
-
-    pub(crate) fn open_chm_builder(&mut self) {
-        self.active_tool = Some(EoToolKind::BandMathBuilder);
-        self.chm_handoff_hint = true;
     }
 
     pub(crate) fn close(&mut self) {
         self.active_tool = None;
-        self.chm_handoff_hint = false;
     }
 }
 
@@ -119,65 +106,6 @@ pub(crate) struct EoToolsInputs<'a> {
     pub(crate) layers_state: &'a mut LayersPanelState,
     pub(crate) stac_state: &'a mut StacUiState,
     pub(crate) state: &'a mut EoToolsState,
-}
-
-fn show_chm_handoff_banner(
-    ui: &mut egui::Ui,
-    layers: &[LayerSummary],
-    eo_actions: &mut Vec<EoToolsAction>,
-    layer_actions: &mut Vec<LayerUiAction>,
-) {
-    let has_dem_mosaic = layers
-        .iter()
-        .any(|l| matches!(l.kind, LayerSummaryKind::DemMosaic(_)));
-    let has_single_raster = layers
-        .iter()
-        .any(|l| matches!(l.kind, LayerSummaryKind::SingleRaster(_)));
-
-    ui.group(|ui| {
-        ui.colored_label(
-            BADGE_RECIPE_COLOR,
-            egui::RichText::new("CHM = Local DSM − DEM (Vertical Metres)")
-                .small()
-                .strong(),
-        );
-        ui.weak(
-            egui::RichText::new(
-                "Assign a local DSM/surface raster to b0 (dsm) and a DEM (e.g. COP-DEM GLO-30) to b1 (dem). Vertical units normalize to metres on the finest-GSD grid.",
-            )
-            .small(),
-        );
-        if !has_dem_mosaic || !has_single_raster {
-            ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                if !has_dem_mosaic {
-                    if ui
-                        .small_button("Attach COP-DEM GLO-30")
-                        .on_hover_text("Add zero-auth global 30 m COP-DEM GLO-30 as the DEM operand")
-                        .clicked()
-                    {
-                        eo_actions.push(EoToolsAction::AttachCopDemGlo30);
-                    }
-                } else {
-                    ui.colored_label(
-                        BADGE_CLOUD_COLOR,
-                        egui::RichText::new("COP-DEM GLO-30 ready").small(),
-                    );
-                }
-                if !has_single_raster
-                    && ui
-                        .small_button("Open Local DSM…")
-                        .on_hover_text("Open a local GeoTIFF DSM / elevation raster")
-                        .clicked()
-                {
-                    layer_actions.push(LayerUiAction::Workspace(
-                        crate::ui::WorkspaceCommand::OpenFileDialog,
-                    ));
-                }
-            });
-        }
-    });
-    ui.add_space(4.0);
 }
 
 fn show_raw_overrides_strip(
@@ -308,19 +236,9 @@ fn show_eo_tools_body(
             }
         }
         Some(EoToolKind::BandMathBuilder) => {
-            let show_chm_banner = inputs.state.chm_handoff_hint
-                || inputs.layers_state.band_math_builder().is_recipe("chm");
             egui::ScrollArea::vertical()
                 .id_salt("eo_tools_band_math_scroll")
                 .show(ui, |ui| {
-                    if show_chm_banner {
-                        show_chm_handoff_banner(
-                            ui,
-                            inputs.layer_summaries,
-                            &mut out.eo_actions,
-                            &mut out.layer_actions,
-                        );
-                    }
                     show_band_math_builder_embedded(
                         ui,
                         inputs.layer_summaries,

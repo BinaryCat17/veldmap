@@ -253,6 +253,119 @@ pub(crate) fn paint_attribution_badge(
     Some(badge_rect)
 }
 
+fn clean_colorbar_source_name(src: &str) -> &str {
+    let trimmed = src.trim();
+    trimmed
+        .strip_suffix(" Live Mosaic")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+fn with_colorbar_unit(label: &str, unit: Option<&str>) -> String {
+    match unit {
+        Some(u) => format!("{label} [{u}]"),
+        None => label.to_owned(),
+    }
+}
+
+fn source_already_starts_with_metric(src: &str, metric: &str) -> bool {
+    let src_len = src.len();
+    let metric_len = metric.len();
+    if metric_len == 0 || src_len < metric_len {
+        return false;
+    }
+    if !src.is_char_boundary(metric_len) || !src[..metric_len].eq_ignore_ascii_case(metric) {
+        return false;
+    }
+    src[metric_len..]
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '·' | ':' | '-'))
+}
+
+/// Format a colorbar header metric-first (e.g. `"NDVI · Sentinel-2 L2A"` or
+/// `"Slope [°] · COP-DEM GLO-30"`) so narrow HUD cards keep the scientific
+/// index/metric visible at the leading edge instead of clipping it at the right.
+pub(crate) fn format_colorbar_header(info: &ColorbarInfo) -> String {
+    let unit = if info.log10_db {
+        Some("dB")
+    } else {
+        info.units
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+    };
+    let title = info.title.trim();
+    if let Some((raw_src, raw_metric)) = title.rsplit_once(" · ") {
+        let src = clean_colorbar_source_name(raw_src);
+        let metric = raw_metric.trim();
+        if !src.is_empty() && !metric.is_empty() {
+            if source_already_starts_with_metric(src, metric) {
+                return with_colorbar_unit(src, unit);
+            }
+            return format!("{} · {src}", with_colorbar_unit(metric, unit));
+        }
+    }
+    if let Some(rest) = title.strip_prefix("Δ ")
+        && let Some(without_close) = rest.strip_suffix(')')
+        && let Some((raw_src, raw_metric)) = without_close.rsplit_once(" (")
+    {
+        let src = clean_colorbar_source_name(raw_src);
+        let metric = raw_metric.trim();
+        if !src.is_empty() && !metric.is_empty() && !metric.contains('−') && !metric.contains(" - ")
+        {
+            return format!("Δ {} · {src}", with_colorbar_unit(metric, unit));
+        }
+    }
+    with_colorbar_unit(title, unit)
+}
+
+/// Truncate `header` with a single-character ellipsis (`…`) so its measured
+/// width fits within `max_width`, trimming dangling separators before `…`.
+pub(crate) fn truncate_header_to_width(
+    header: &str,
+    max_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    if !max_width.is_finite() || max_width <= 0.0 {
+        return "…".to_owned();
+    }
+    if measure(header) <= max_width {
+        return header.to_owned();
+    }
+    let char_ends: Vec<usize> = header
+        .char_indices()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .collect();
+    let format_prefix = |count: usize| -> String {
+        let raw = &header[..char_ends[count - 1]];
+        let trimmed =
+            raw.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | '—'));
+        if trimmed.is_empty() {
+            "…".to_owned()
+        } else {
+            format!("{trimmed}…")
+        }
+    };
+    let mut lo = 1usize;
+    let mut hi = char_ends.len();
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = format_prefix(mid);
+        if measure(&candidate) <= max_width {
+            best = Some(candidate);
+            lo = mid + 1;
+        } else if mid == 1 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best.unwrap_or_else(|| "…".to_owned())
+}
+
 /// Paint a floating horizontal colorbar HUD above the bottom-left scale bar
 /// (or anchored directly to the bottom-left margin when the scale bar is hidden
 /// at extreme orbital zoom) whenever the topmost active overlay is on a
@@ -280,8 +393,16 @@ pub(crate) fn paint_colorbar(
     paint_hud_card(painter, box_rect);
 
     let pad_x = 8.0;
-    let header = info.header_text();
-    let galley = painter.layout_no_wrap(header, egui::FontId::proportional(10.5), HUD_INK_PRIMARY);
+    let header_font = egui::FontId::proportional(10.5);
+    let max_header_w = (box_w - pad_x * 2.0).max(24.0);
+    let formatted_header = format_colorbar_header(info);
+    let header = truncate_header_to_width(&formatted_header, max_header_w, |candidate| {
+        painter
+            .layout_no_wrap(candidate.to_owned(), header_font.clone(), HUD_INK_PRIMARY)
+            .size()
+            .x
+    });
+    let galley = painter.layout_no_wrap(header, header_font, HUD_INK_PRIMARY);
     painter.with_clip_rect(box_rect.shrink(4.0)).galley(
         egui::pos2(box_rect.left() + pad_x, box_rect.top() + 5.0),
         galley,
@@ -390,4 +511,102 @@ pub(crate) fn show_coord_context_menu(
             );
         });
     copied_choice
+}
+
+#[cfg(test)]
+mod colorbar_header_tests {
+    use eframe::egui;
+
+    use crate::colormap::{ColorbarInfo, ColormapId};
+    use crate::ui::test_harness::{HeadlessUiHarness, VIEWPORT_NARROW, output_contains_text};
+
+    use super::{format_colorbar_header, paint_colorbar, truncate_header_to_width};
+
+    fn sample_colorbar(title: &str, units: Option<&str>, log10_db: bool) -> ColorbarInfo {
+        ColorbarInfo {
+            title: title.to_owned(),
+            units: units.map(str::to_owned),
+            min: -0.2,
+            max: 0.9,
+            log10_db,
+            colormap: ColormapId::RdYlGn,
+            invert_colormap: false,
+        }
+    }
+
+    #[test]
+    fn colorbar_header_formats_metric_first_and_preserves_units() {
+        assert_eq!(
+            format_colorbar_header(&sample_colorbar(
+                "Sentinel-2 L2A Live Mosaic · NDVI",
+                None,
+                false
+            )),
+            "NDVI · Sentinel-2 L2A"
+        );
+        assert_eq!(
+            format_colorbar_header(&sample_colorbar("COP-DEM GLO-30 · Slope", Some("°"), false)),
+            "Slope [°] · COP-DEM GLO-30"
+        );
+        assert_eq!(
+            format_colorbar_header(&sample_colorbar(
+                "Δ Sentinel-2 L2A Live Mosaic (NBR)",
+                None,
+                false
+            )),
+            "Δ NBR · Sentinel-2 L2A"
+        );
+        assert_eq!(
+            format_colorbar_header(&sample_colorbar("NDVI (B8, B4) · NDVI", None, false)),
+            "NDVI (B8, B4)"
+        );
+        assert_eq!(
+            format_colorbar_header(&sample_colorbar("sentinel1_vv.tif", None, true)),
+            "sentinel1_vv.tif [dB]"
+        );
+    }
+
+    #[test]
+    fn colorbar_header_truncates_with_ellipsis_without_clipping_index_name() {
+        let header = "NDVI · Very Long Multi-Spectral Orthophoto Mosaic Dataset 2024";
+        let measure = |s: &str| s.chars().count() as f32 * 6.0;
+        let fitted = truncate_header_to_width(header, 120.0, measure);
+        assert!(
+            measure(&fitted) <= 120.0,
+            "fitted '{fitted}' exceeded width"
+        );
+        assert!(
+            fitted.starts_with("NDVI · "),
+            "metric prefix must remain intact, got '{fitted}'"
+        );
+        assert!(
+            fitted.ends_with('…'),
+            "truncated header must end with ellipsis, got '{fitted}'"
+        );
+
+        // Tight boundary just after `NDVI · ` trims the dangling separator before `…`.
+        let tight = truncate_header_to_width("NDVI · Source", 42.0, measure);
+        assert_eq!(tight, "NDVI…");
+
+        // Headless narrow paint_colorbar keeps `NDVI` fully intact and truncates long source with `…`.
+        let mut harness = HeadlessUiHarness::new(VIEWPORT_NARROW);
+        let info = sample_colorbar(
+            "Extremely Long Sentinel-2 L2A Surface Reflectance Product Archive · NDVI",
+            None,
+            false,
+        );
+        let vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let frame = harness.run_frame(Vec::new(), |ui| {
+            egui::CentralPanel::default()
+                .show(ui, |ui| paint_colorbar(ui.painter(), vp_rect, None, &info))
+        });
+        assert!(
+            output_contains_text(&frame.output.shapes, "NDVI · "),
+            "painted colorbar header must lead with full 'NDVI · ' metric"
+        );
+        assert!(
+            output_contains_text(&frame.output.shapes, "…"),
+            "long colorbar header must truncate with ellipsis inside narrow box_w"
+        );
+    }
 }

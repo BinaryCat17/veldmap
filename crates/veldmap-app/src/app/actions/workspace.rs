@@ -59,6 +59,43 @@ impl VeldmapApp {
                 self.open_export_geotiff(preferred_layer);
                 true
             }
+            WorkspaceCommand::OpenStacBrowser => {
+                self.open_eo_tool(EoToolKind::StacBrowser);
+                true
+            }
+            WorkspaceCommand::AttachCopDemGlo30 => {
+                if self.attach_cop_dem_glo30() {
+                    self.persist_session_snapshot(false, &[]);
+                }
+                true
+            }
+        }
+    }
+
+    fn attach_cop_dem_glo30(&mut self) -> bool {
+        let has_dem = self
+            .scene
+            .overlays()
+            .layer_summaries_arc()
+            .iter()
+            .any(|l| matches!(l.kind, crate::layers::LayerSummaryKind::DemMosaic(_)));
+        if has_dem {
+            return false;
+        }
+        match self
+            .scene
+            .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
+        {
+            Ok(_) => {
+                self.set_status_notice(
+                    "Attached COP-DEM GLO-30 as DEM operand for BandExpr / CHM Builder.".to_owned(),
+                );
+                true
+            }
+            Err(err) => {
+                self.panels.layers.push_error(err);
+                false
+            }
         }
     }
 
@@ -563,27 +600,7 @@ impl VeldmapApp {
         for action in actions {
             match action {
                 EoToolsAction::AttachCopDemGlo30 => {
-                    let has_dem =
-                        self.scene.overlays().layer_summaries_arc().iter().any(|l| {
-                            matches!(l.kind, crate::layers::LayerSummaryKind::DemMosaic(_))
-                        });
-                    if !has_dem {
-                        match self
-                            .scene
-                            .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
-                        {
-                            Ok(_) => {
-                                session_dirty = true;
-                                self.set_status_notice(
-                                    "Attached COP-DEM GLO-30 as DEM operand for BandExpr / CHM Builder."
-                                        .to_owned(),
-                                );
-                            }
-                            Err(err) => {
-                                self.panels.layers.push_error(err);
-                            }
-                        }
-                    }
+                    session_dirty |= self.attach_cop_dem_glo30();
                     needs_repaint = true;
                 }
             }

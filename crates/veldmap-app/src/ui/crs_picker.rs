@@ -54,7 +54,6 @@ pub(crate) struct CrsPickerState {
 }
 
 impl CrsPickerState {
-    #[cfg(any(debug_assertions, feature = "dev-remote"))]
     pub(crate) const fn is_open(&self) -> bool {
         self.open
     }
