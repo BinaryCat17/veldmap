@@ -107,6 +107,45 @@ impl TiffSource {
         self.base_ifd().tiled
     }
 
+    fn sample_band_impl(
+        &self,
+        spec: TileStreamSpec,
+        px: u32,
+        py: u32,
+        allow_remote_io: bool,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<BandSample, RasterError> {
+        if px >= self.description.width || py >= self.description.height {
+            return Ok(BandSample::Unavailable);
+        }
+        let view = self.source_view_with(ctx.nodata_override);
+        if spec.band == BandKey::Display && spec.format == PixelFormat::Rgba8UnormSrgb {
+            return sample_display_rgba(
+                view,
+                spec,
+                (px, py),
+                allow_remote_io,
+                || self.display_mapping(ctx),
+                ctx,
+            );
+        }
+        if self.validate_stream_spec(spec).is_err() {
+            return Ok(BandSample::Unavailable);
+        }
+        let BandKey::Index(band_u16) = spec.band else {
+            return Ok(BandSample::Unavailable);
+        };
+        sample_indexed_band(
+            view,
+            spec,
+            usize::from(band_u16),
+            self.band_scale_offset(spec.band),
+            (px, py),
+            allow_remote_io,
+            ctx,
+        )
+    }
+
     fn base_ifd(&self) -> &CachedIfd {
         &self.ifds[0]
     }
@@ -478,28 +517,17 @@ impl RasterSource for TiffSource {
         py: u32,
         ctx: &DecodeContext<'_>,
     ) -> Result<BandSample, RasterError> {
-        if px >= self.description.width || py >= self.description.height {
-            return Ok(BandSample::Unavailable);
-        }
-        let view = self.source_view_with(ctx.nodata_override);
-        if spec.band == BandKey::Display && spec.format == PixelFormat::Rgba8UnormSrgb {
-            return sample_display_rgba(view, spec, px, py, || self.display_mapping(ctx), ctx);
-        }
-        if self.validate_stream_spec(spec).is_err() {
-            return Ok(BandSample::Unavailable);
-        }
-        let BandKey::Index(band_u16) = spec.band else {
-            return Ok(BandSample::Unavailable);
-        };
-        sample_indexed_band(
-            view,
-            spec,
-            usize::from(band_u16),
-            self.band_scale_offset(spec.band),
-            px,
-            py,
-            ctx,
-        )
+        self.sample_band_impl(spec, px, py, false, ctx)
+    }
+
+    fn sample_band_exact(
+        &self,
+        spec: TileStreamSpec,
+        px: u32,
+        py: u32,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<BandSample, RasterError> {
+        self.sample_band_impl(spec, px, py, true, ctx)
     }
 
     fn band_stats(

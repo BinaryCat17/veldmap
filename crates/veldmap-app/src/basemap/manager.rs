@@ -71,15 +71,6 @@ pub(crate) struct TileStreamManagerDeps<'a> {
     pub(crate) decode_shutdown: CancelToken,
 }
 
-/// Deferred dependencies retained when starting in runtime Offline Mode so
-/// [`TileStreamManager::attach_net`] can spawn [`LiveTilePipeline`] lazily when
-/// switched online.
-struct LivePipelineFactory {
-    blob_store: Option<Arc<dyn TileBlobStore>>,
-    decode_executor: Arc<dyn TileDecodeExecutor>,
-    wakeup: Wakeup,
-}
-
 /// Coordinates offline bundled + multi-source live HTTP basemap and Pass-2
 /// transparent XYZ overlay streaming without owning application-wide storage,
 /// shared CPU decode threads, GPU cache, or upload queue state.
@@ -89,9 +80,7 @@ pub(crate) struct TileStreamManager {
     pub(super) streaming_paused: bool,
     pub(super) bundled_provider: BundledBasemapProvider,
     pub(super) live_pipeline: Option<LiveTilePipeline>,
-    live_pipeline_factory: Option<LivePipelineFactory>,
     live_pipeline_error: Option<String>,
-    pending_live_spec: Option<LiveBasemapSpec>,
     pub(super) active_live_spec: Option<LiveBasemapSpec>,
     config_error: Option<String>,
     pub(super) observed_live_tile_bytes: usize,
@@ -148,7 +137,7 @@ impl TileStreamManager {
             Arc::new(SqliteBlobStore::new(cache, tile_writer)) as Arc<dyn TileBlobStore>
         });
 
-        let (live_pipeline, live_pipeline_factory, live_pipeline_error) = match net {
+        let (live_pipeline, live_pipeline_error) = match net {
             Some(net_ctx) => (
                 Some(LiveTilePipeline::spawn_with_context(
                     net_ctx,
@@ -158,19 +147,15 @@ impl TileStreamManager {
                     wakeup,
                 )),
                 None,
-                None,
             ),
             None => (
                 None,
-                Some(LivePipelineFactory {
-                    blob_store,
-                    decode_executor,
-                    wakeup,
-                }),
-                if offline_mode {
+                if let Some(err) = net_init_error {
+                    Some(err)
+                } else if offline_mode {
                     None
                 } else {
-                    Some(net_init_error.unwrap_or_else(|| "network context unavailable".to_owned()))
+                    Some("network context unavailable".to_owned())
                 },
             ),
         };
@@ -181,9 +166,7 @@ impl TileStreamManager {
             streaming_paused: false,
             bundled_provider,
             live_pipeline,
-            live_pipeline_factory,
             live_pipeline_error,
-            pending_live_spec: None,
             active_live_spec: None,
             config_error: None,
             observed_live_tile_bytes: 0,
@@ -264,54 +247,6 @@ impl TileStreamManager {
                 .seed_roots(self.quadtree_config().scheme);
         }
         (evict_source, true)
-    }
-
-    /// Lazily attach a [`NetContext`] when transitioning from startup runtime
-    /// Offline Mode to Online Mode, spawning [`LiveTilePipeline`] and
-    /// activating any selected Pass-1 basemap and Pass-2 XYZ overlays.
-    pub(crate) fn attach_net(&mut self, net: Arc<NetContext>) -> BasemapSyncOutcome {
-        let prev_source = self.active_source();
-        let prev_spec = self.active_live_spec.clone();
-        let had_active_overlays = self.has_active_xyz_overlays();
-        self.offline_mode = net.is_offline();
-
-        if self.live_pipeline.is_none()
-            && let Some(factory) = self.live_pipeline_factory.take()
-        {
-            let pipeline = LiveTilePipeline::spawn_with_context(
-                net,
-                FetcherConfig::default(),
-                factory.blob_store,
-                factory.decode_executor,
-                factory.wakeup,
-            );
-            // Apply any engaged Pause / Metered state BEFORE registering active
-            // specs so RuntimeOffline -> Online never leaks background HTTP tiles.
-            if self.streaming_paused {
-                pipeline.set_streaming_paused(true);
-            }
-            self.live_pipeline_error = None;
-            let spec = self.pending_live_spec.clone();
-            let next_id = spec.as_ref().map(LiveBasemapSpec::source_id);
-            self.active_live_spec = spec;
-            self.polar_rim.reset_for_source(next_id);
-            for ov in &mut self.xyz_overlays {
-                ov.active_spec = ov.pending_spec.clone();
-            }
-            self.live_pipeline = Some(pipeline);
-            self.sync_pipeline_specs();
-        }
-
-        let (evict_source, evict_polar_revs) = self.finish_pass1_source_transition(prev_source);
-
-        BasemapSyncOutcome {
-            changed: evict_polar_revs
-                || prev_spec != self.active_live_spec
-                || had_active_overlays != self.has_active_xyz_overlays(),
-            evict_source,
-            evict_pass2_sources: Vec::new(),
-            evict_polar_revs,
-        }
     }
 
     /// Update runtime Offline Mode state and wake any attached
@@ -613,7 +548,6 @@ impl TileStreamManager {
         match spec_from_config(config) {
             Ok(spec) => {
                 self.config_error = None;
-                self.pending_live_spec = spec.clone();
                 if self.live_pipeline.is_some() {
                     let prev_id = self
                         .active_live_spec
@@ -631,7 +565,6 @@ impl TileStreamManager {
             }
             Err(err) => {
                 self.config_error = Some(err.to_string());
-                self.pending_live_spec = None;
                 self.active_live_spec = None;
                 self.polar_rim.reset_for_source(None);
             }

@@ -135,12 +135,6 @@ impl StacSession {
         }
     }
 
-    /// Attach a lazily constructed [`NetContext`] when transitioning from
-    /// startup runtime Offline Mode to Online Mode.
-    pub(crate) fn attach_net(&mut self, net: Arc<NetContext>) {
-        self.net = Some(net);
-    }
-
     fn online_net(&self) -> Result<Arc<NetContext>, String> {
         let Some(net) = self.net.clone() else {
             return Err(

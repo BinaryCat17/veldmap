@@ -243,6 +243,53 @@ impl ManagedBandSource {
         )
     }
 
+    /// Plan, prefetch (capped at `safe_batch_cap_bytes()`), and sample a single
+    /// exact native-precision pixel `(px, py)` (returning exact `{ raw, physical }`
+    /// without back-computing `raw` from scaled physical values) with at most
+    /// one STAC `401`/`403` refresh and reopen.
+    pub(in crate::layers) fn sample_pixel_exact_with_retry(
+        &mut self,
+        eval_ctx: &EvalRuntimeCtx,
+        px: u32,
+        py: u32,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<veldmap_raster::BandSample, RemoteRetryFailure> {
+        self.with_retry(
+            eval_ctx,
+            ctx.cancel,
+            |m| -> Result<veldmap_raster::BandSample, EvalRemoteError> {
+                let plans = m
+                    .source
+                    .plan_region_chunks(m.spec, PixelRect::new(px, py, 1, 1))?;
+                let mut combined_plan = PrefetchPlan::None;
+                for p in &plans {
+                    combined_plan.extend(p.prefetch.clone());
+                }
+                let pin = if let (Some(prefetcher), Some(net)) =
+                    (m.prefetcher.as_ref(), eval_ctx.net())
+                {
+                    let safe_cap = prefetcher.safe_batch_cap_bytes();
+                    prefetcher.prefetch_blocking(
+                        &net,
+                        combined_plan,
+                        0,
+                        Some(safe_cap),
+                        ctx.cancel,
+                    )?
+                } else {
+                    None
+                };
+                let band_ctx = DecodeContext {
+                    nodata_override: m.nodata_override,
+                    ..*ctx
+                };
+                let sample = m.source.sample_band_exact(m.spec, px, py, &band_ctx)?;
+                drop(pin);
+                Ok(sample)
+            },
+        )
+    }
+
     /// Plan, prefetch (capped at `safe_batch_cap_bytes()`, including display
     /// stretch prefetch when needed), and decode a single pointwise tile
     /// `(level, tx, ty)` with at most one STAC `401`/`403` refresh and reopen.

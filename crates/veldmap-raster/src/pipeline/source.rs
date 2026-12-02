@@ -236,7 +236,8 @@ pub trait RasterSource: Send + Sync {
     }
 
     /// Zoom-invariant native-resolution CPU sample readout for active stream
-    /// `spec` at `(px, py)`.
+    /// `spec` at `(px, py)` (strictly cache-only on remote sources for zero-HTTP
+    /// interactive hover).
     fn sample_band(
         &self,
         spec: TileStreamSpec,
@@ -244,6 +245,23 @@ pub trait RasterSource: Send + Sync {
         py: u32,
         ctx: &DecodeContext<'_>,
     ) -> Result<BandSample, RasterError>;
+
+    /// Exact native-precision single-pixel readout for explicit user queries
+    /// (such as Click-to-Inspect) where the caller has already prefetched or
+    /// permitted blocking remote I/O on a dedicated non-Tokio pool.
+    ///
+    /// Returns exact `{ raw, physical }` directly from the base IFD (including
+    /// native `f64` for `U32`/`I32`/`F64` remote COGs) without back-computing
+    /// `raw` from scaled physical values.
+    fn sample_band_exact(
+        &self,
+        spec: TileStreamSpec,
+        px: u32,
+        py: u32,
+        ctx: &DecodeContext<'_>,
+    ) -> Result<BandSample, RasterError> {
+        self.sample_band(spec, px, py, ctx)
+    }
 
     /// Compute or return cached sampled physical statistics and histograms for
     /// `band` (`None` if unsupported or all nodata).

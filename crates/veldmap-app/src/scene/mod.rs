@@ -99,9 +99,10 @@ pub(crate) enum OfflinePolicy {
     /// Normal online startup (`NetContext` initialized immediately).
     #[default]
     Online,
-    /// Runtime Offline Mode (`settings.offline_mode == true`): defers
-    /// `NetContext` construction until switched online via
-    /// [`SceneState::set_offline_mode`].
+    /// Runtime Offline Mode (`settings.offline_mode == true`): initializes
+    /// `NetContext` with `NetworkGate` closed (`start_offline: true`, zero
+    /// outgoing HTTP/DNS) so warm SQLite caches serve immediately and toggling
+    /// back online requires no hot-plugging.
     RuntimeOffline,
     /// Startup air-gap lock (`--offline` CLI flag or `VELDMAP_OFFLINE=1`):
     /// `NetContext::new` is never constructed and toggling online is
@@ -133,7 +134,6 @@ impl OfflinePolicy {
 /// threads, active basemap + raster/vector overlay scheduling, cursor probes,
 /// and cached frame snapshots.
 pub(crate) struct SceneState {
-    budget: MemoryBudget,
     offline_locked: bool,
     offline_mode: bool,
     scene_clock: SceneClock,
@@ -143,7 +143,6 @@ pub(crate) struct SceneState {
     decode_shutdown: CancelToken,
     decode_pool: Option<TwoLaneDecodePool>,
     net: Option<Arc<NetContext>>,
-    catalog_cache_store: Option<Arc<dyn CatalogCacheStore>>,
     catalog_provider: Option<Arc<dyn CatalogProvider>>,
     basemap: TileStreamManager,
     overlays: OverlayManager,
@@ -162,9 +161,9 @@ pub(crate) struct SceneState {
 }
 
 impl SceneState {
-    /// Initialize GPU/upload caches, the shared [`NetContext`] (deferred or
-    /// omitted entirely under [`OfflinePolicy::RuntimeOffline`] /
-    /// [`OfflinePolicy::AirGapped`]), the shared two-lane CPU decode pool,
+    /// Initialize GPU/upload caches, the shared [`NetContext`] (omitted
+    /// entirely under [`OfflinePolicy::AirGapped`], offline-gated under
+    /// [`OfflinePolicy::RuntimeOffline`]), the shared two-lane CPU decode pool,
     /// basemap streaming, local + remote raster overlay management, STAC
     /// controller, analytics controller, and the GeoJSON vector manager from
     /// startup `budget` and persisted `settings`.
@@ -183,13 +182,18 @@ impl SceneState {
         let offline_locked = offline_policy.is_locked();
         let offline_mode = offline_policy.is_offline();
 
-        // Air-gap & runtime-offline startup invariant: `NetContext::new` is
-        // NEVER constructed when starting offline (zero Tokio runtime, sockets,
-        // or DNS threads).
-        let (net, net_init_error) = if offline_mode {
+        // Air-gap startup invariant (`--offline` / `VELDMAP_OFFLINE=1`):
+        // `NetContext::new` is NEVER constructed (zero Tokio runtime, sockets,
+        // or DNS threads). Under `RuntimeOffline`, `NetContext` is initialized
+        // with `NetworkGate` closed (`start_offline: true`) so zero HTTP/DNS
+        // occurs while warm SQLite caches serve immediately and toggling back
+        // online requires no hot-plugging.
+        let (net, net_init_error) = if offline_locked {
             (None, None)
         } else {
-            match NetContext::new(NetConfig::from_budget(budget)) {
+            let mut net_cfg = NetConfig::from_budget(budget);
+            net_cfg.start_offline = offline_mode;
+            match NetContext::new(net_cfg) {
                 Ok(ctx) => (Some(Arc::new(ctx)), None),
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to initialize shared NetContext");
@@ -252,8 +256,8 @@ impl SceneState {
             decode_shutdown.clone(),
         );
         // Always construct `EarthSearchCatalogProvider` (with `client: None`
-        // when offline at startup) so warm `catalog.sqlite3` pages remain
-        // readable offline without constructing `NetContext`.
+        // under `--offline` air-gap mode) so warm `catalog.sqlite3` pages
+        // remain readable offline.
         let catalog_provider: Option<Arc<dyn CatalogProvider>> =
             Some(Arc::new(EarthSearchCatalogProvider::new(
                 net.as_ref().map(|ctx| StacClient::new(Arc::clone(ctx))),
@@ -268,7 +272,6 @@ impl SceneState {
         let vram_budget =
             VramBudgetState::new(budget.gpu_tile_cache_bytes, gpu_tile_cache_override_bytes);
         let scene = Self {
-            budget: *budget,
             offline_locked,
             offline_mode,
             scene_clock,
@@ -278,7 +281,6 @@ impl SceneState {
             decode_shutdown,
             decode_pool: Some(decode_pool),
             net,
-            catalog_cache_store,
             catalog_provider,
             basemap,
             overlays,
@@ -348,15 +350,8 @@ impl SceneState {
     /// Toggle runtime Offline Mode.
     ///
     /// - Under [`OfflinePolicy::AirGapped`], switching online returns `Err`.
-    /// - Switching Online → Offline calls [`NetContext::set_offline`] with `true`,
-    ///   cancelling ALL outgoing HTTP jobs (background and explicit) while
-    ///   continuing to serve warm SQLite caches.
-    /// - Switching Offline → Online lazily constructs [`NetContext`] and calls
-    ///   `attach_net(Arc<NetContext>)` on `TileStreamManager`, `OverlayManager`,
-    ///   `GeocoderController`, and `StacSession` (even when `Pause / Metered`
-    ///   is engaged, applying `streaming_paused` before registering specs so
-    ///   zero background tiles leak while explicit user actions become
-    ///   immediately available).
+    /// - Switching Online ↔ Offline flips [`NetContext::set_offline`], cancelling
+    ///   outgoing HTTP jobs while keeping warm SQLite caches serving.
     pub(crate) fn set_offline_mode(&mut self, offline: bool) -> Result<bool, String> {
         if self.offline_locked {
             if offline {
@@ -370,57 +365,24 @@ impl SceneState {
         if self.offline_mode == offline {
             return Ok(false);
         }
+        if !offline && self.net.is_none() {
+            return Err("Network context failed to initialize at startup.".to_owned());
+        }
 
+        self.offline_mode = offline;
+        if let Some(net) = &self.net {
+            net.set_offline(offline);
+        }
+        self.basemap.set_offline_mode(offline);
         if offline {
-            self.offline_mode = true;
-            if let Some(net) = &self.net {
-                net.set_offline(true);
-            }
-            self.basemap.set_offline_mode(true);
             self.stac.cancel();
             self.geocoder.cancel();
-            self.overlays.on_offline_mode_changed(true);
-            self.mark_dirty();
-            return Ok(true);
         }
-
-        // Switching Offline -> Online.
-        let mut basemap_outcome = None;
-        if self.net.is_none() {
-            let ctx = NetContext::new(NetConfig::from_budget(&self.budget))
-                .map_err(|err| format!("Failed to initialize network context: {err}"))?;
-            let net = Arc::new(ctx);
-            self.offline_mode = false;
-            self.net = Some(Arc::clone(&net));
-            let provider: Arc<dyn CatalogProvider> = Arc::new(EarthSearchCatalogProvider::new(
-                Some(StacClient::new(Arc::clone(&net))),
-                EarthSearchCatalogConfig::default(),
-                self.catalog_cache_store.clone(),
-            ));
-            self.catalog_provider = Some(Arc::clone(&provider));
-            basemap_outcome = Some(self.basemap.attach_net(Arc::clone(&net)));
-            self.overlays.attach_net(Arc::clone(&net));
-            self.overlays.attach_catalog_provider(provider);
-            self.geocoder.attach_net(Arc::clone(&net));
-            self.stac.attach_net(net);
-        } else if let Some(net) = &self.net {
-            self.offline_mode = false;
-            net.set_offline(false);
+        self.overlays.on_offline_mode_changed(offline);
+        self.mark_dirty();
+        if !offline {
+            self.reconcile_providers();
         }
-
-        self.basemap.set_offline_mode(false);
-        self.overlays.on_offline_mode_changed(false);
-
-        if let Some(outcome) = basemap_outcome {
-            if self.apply_basemap_evictions(outcome) {
-                self.mark_topology_changed();
-            } else {
-                self.mark_dirty();
-            }
-        } else {
-            self.mark_dirty();
-        }
-        self.reconcile_providers();
         Ok(true)
     }
 

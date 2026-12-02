@@ -82,12 +82,13 @@ fn fetch_cached_pixel_bytes(
     spec: TileStreamSpec,
     loc: ChunkPixelLoc,
     raw_depth: u32,
+    allow_remote_io: bool,
     get_mapping: impl FnOnce() -> Result<Option<DisplayMapping>, RasterError>,
     ctx: &DecodeContext<'_>,
 ) -> Result<Option<(Arc<DecodedChunk>, usize, usize)>, RasterError> {
     let bpp = spec.format.bytes_per_pixel();
     admit_cursor_chunk_bytes(ctx, loc.dims, raw_depth, Some(bpp as u32))?;
-    let policy = if view.access.byte_source.is_remote() {
+    let policy = if view.access.byte_source.is_remote() && !allow_remote_io {
         ChunkCachePolicy::ReadOnly
     } else {
         ChunkCachePolicy::ReadWrite
@@ -136,8 +137,8 @@ fn categorical_sample(value: u32, nodata: Option<f64>) -> BandSample {
 pub(super) fn sample_display_rgba(
     view: TiffSourceView<'_>,
     spec: TileStreamSpec,
-    px: u32,
-    py: u32,
+    (px, py): (u32, u32),
+    allow_remote_io: bool,
     get_mapping: impl FnOnce() -> Result<DisplayMapping, RasterError>,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
@@ -148,6 +149,7 @@ pub(super) fn sample_display_rgba(
         spec,
         loc,
         base.raw_pixel_bytes(),
+        allow_remote_io,
         || get_mapping().map(Some),
         ctx,
     )?
@@ -165,23 +167,30 @@ pub(super) fn sample_display_rgba(
 
 /// Sample one scientific or categorical band pixel at `(px, py)` from the base
 /// IFD, using `SharedChunkCache` whenever lossless and falling back to direct
-/// native `f64` reads for local `U32`/`I32`/`F64` scientific rasters.
+/// native `f64` reads for `U32`/`I32`/`F64` scientific rasters.
 ///
-/// Remote sources stay strictly cache-only so interactive hover probes never
-/// block the fast decode pool on uncached HTTP Range reads.
+/// When `allow_remote_io` is `false`, remote sources stay strictly cache-only
+/// so interactive hover probes never block on uncached HTTP Range reads.
 pub(super) fn sample_indexed_band(
     view: TiffSourceView<'_>,
     spec: TileStreamSpec,
     band_idx: usize,
     scale_offset: (f64, f64),
-    px: u32,
-    py: u32,
+    (px, py): (u32, u32),
+    allow_remote_io: bool,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
     let base = view.base_ifd();
     let loc = base.chunk_loc(px, py)?;
+    // Detect sparse TIFF chunks upfront before consulting `SharedChunkCache` so
+    // sparse categorical chunks with `nodata == None` return `Nodata` rather
+    // than dense zero-fill `Categorical(0)` (matching `region.rs`).
+    let (chunk_off, chunk_len) = base.chunk_span(base.band_plane(band_idx), loc.chunk_index)?;
+    if chunk_off == 0 || chunk_len == 0 {
+        return Ok(BandSample::Nodata);
+    }
     let is_remote = view.access.byte_source.is_remote();
-    let needs_raw_f64 = !is_remote
+    let needs_raw_f64 = (!is_remote || allow_remote_io)
         && spec.format == PixelFormat::R32Float
         && matches!(
             base.sample_type,
@@ -190,24 +199,34 @@ pub(super) fn sample_indexed_band(
     if needs_raw_f64 {
         sample_raw_f64_band(view, base, band_idx, scale_offset, loc, ctx)
     } else {
-        sample_cached_band(view, base, spec, band_idx, scale_offset, loc, ctx)
+        sample_cached_band(
+            view,
+            spec,
+            band_idx,
+            scale_offset,
+            loc,
+            allow_remote_io,
+            ctx,
+        )
     }
 }
 
 fn sample_cached_band(
     view: TiffSourceView<'_>,
-    base: &CachedIfd,
     spec: TileStreamSpec,
     band_idx: usize,
     (scale, offset): (f64, f64),
     loc: ChunkPixelLoc,
+    allow_remote_io: bool,
     ctx: &DecodeContext<'_>,
 ) -> Result<BandSample, RasterError> {
+    let base = view.base_ifd();
     let Some((chunk, off, end)) = fetch_cached_pixel_bytes(
         view,
         spec,
         loc,
         base.band_raw_pixel_bytes(),
+        allow_remote_io,
         || Ok(None),
         ctx,
     )?

@@ -32,11 +32,10 @@ use crate::colormap::ColorbarInfo;
 use crate::gpu_tiles::{GpuTileCache, PendingUploads, UploadBatchReport, UploadSender};
 use crate::render::{DrawOverlayLayer, ScratchDemand};
 use crate::tile_writer::TileWriteHandle;
-use crate::worker::SingleThreadWorker;
 
 use super::cursor::CursorProber;
 use super::frame::{LayerFrameCtx, PrepareFrameCtx, finish_scheduled_layer, prepare_layer_wanted};
-use super::io_worker::{OverlayIoCmd, OverlayIoResult, spawn_overlay_io_worker};
+use super::io_worker::LocalOverlayIoQueue;
 use super::jobs::{BandStatsTracker, ScheduledAssetWork, schedule_assets_two_sweep_round_robin};
 use super::layer::LayerKind;
 use super::remote_opener::RemoteOpenTracker;
@@ -103,7 +102,7 @@ pub(crate) struct OverlayManager {
     remote_opener: RemoteOpenTracker,
     cursor: CursorProber,
     click_inspect: super::cursor::ClickInspector,
-    io_worker: SingleThreadWorker<OverlayIoCmd, OverlayIoResult>,
+    io_worker: LocalOverlayIoQueue,
     band_stats: BandStatsTracker,
 }
 
@@ -203,7 +202,7 @@ impl OverlayManager {
         }));
         let workspace_cancel = runtime.shutdown.child_token();
         let remote_opener = RemoteOpenTracker::new(runtime.item_flight_cache().clone());
-        let io_worker = spawn_overlay_io_worker(Arc::clone(&runtime));
+        let io_worker = LocalOverlayIoQueue::new(Arc::clone(&runtime));
         Self {
             stack: LayerStack::default(),
             next_layer_id: 1,
@@ -228,12 +227,6 @@ impl OverlayManager {
 
     pub(crate) fn extend_pinned_root_streams(&self, out: &mut Vec<StreamKey>) {
         self.stack.extend_pinned_root_streams(out);
-    }
-
-    /// Attach a lazily initialized [`NetContext`] when transitioning from
-    /// startup runtime Offline Mode to Online Mode.
-    pub(crate) fn attach_net(&self, net: Arc<NetContext>) {
-        self.runtime.attach_net(net);
     }
 
     fn resume_auto_streaming(&mut self) {
@@ -973,16 +966,16 @@ impl OverlayManager {
         }
         self.cursor.cancel();
         self.click_inspect.clear();
-        self.io_worker.close_channel();
+        self.io_worker.clear_overflow();
     }
 
-    /// Phase 3 shutdown: deterministically join the remote I/O pool and local
-    /// overlay I/O worker.
+    /// Phase 3 shutdown: deterministically join the remote I/O pool (local
+    /// open/reload jobs run on `TwoLaneDecodePool::bulk()`, joined by
+    /// `SceneState::finish_shutdown`).
     pub(crate) fn finish_shutdown(&mut self) {
         if let Some(pool) = self.remote_pool.take() {
             pool.shutdown();
         }
-        self.io_worker.join();
     }
 }
 

@@ -204,12 +204,10 @@ fn unavailable_live_pipeline_degrades_cleanly_to_full_bundled_basemap() {
         active_basemap: BasemapSelection::EoxSentinel2Cloudless,
         bundled_provider,
         live_pipeline: None,
-        live_pipeline_factory: None,
         live_pipeline_error: Some("simulated TLS init failure".to_owned()),
         offline_mode: false,
         streaming_paused: false,
         active_live_spec: None,
-        pending_live_spec: None,
         config_error: None,
         observed_live_tile_bytes: 0,
         xyz_overlays: Vec::new(),
@@ -534,7 +532,7 @@ fn tight_live_budget_prioritizes_center_tiles_and_rim_ingestion_bumps_polar_rev(
 }
 
 #[test]
-fn offline_startup_holds_pending_live_spec_and_attaches_net_without_evicting_warm_cache() {
+fn runtime_offline_startup_keeps_live_spec_gated_and_preserves_warm_cache_across_toggles() {
     let settings = settings_with_basemap(BasemapSelection::EoxSentinel2Cloudless);
     let wakeup: Wakeup = Arc::new(|| {});
     let mut pending = PendingUploads::new();
@@ -545,11 +543,18 @@ fn offline_startup_holds_pending_live_spec_and_attaches_net_without_evicting_war
         decode_shutdown.clone(),
     );
 
+    let cfg = NetConfig {
+        start_offline: true,
+        ..NetConfig::default()
+    };
+    let net = Arc::new(NetContext::new(cfg).expect("net context"));
+    assert!(net.is_offline());
+
     let mut manager = TileStreamManager::new(TileStreamManagerDeps {
         config: settings.basemap_config(),
         disk_cache: None,
         tile_writer: None,
-        net: None,
+        net: Some(Arc::clone(&net)),
         net_init_error: None,
         offline_mode: true,
         done_tx: tx,
@@ -558,17 +563,15 @@ fn offline_startup_holds_pending_live_spec_and_attaches_net_without_evicting_war
         decode_shutdown: decode_shutdown.clone(),
     });
 
-    assert_eq!(manager.active_source(), SourceId::BUNDLED_BASEMAP);
+    let live_src = manager.active_source();
+    assert_ne!(live_src, SourceId::BUNDLED_BASEMAP);
     assert!(manager.status_snapshot().offline_mode);
     assert!(manager.status_snapshot().live_pipeline_error.is_none());
 
-    // Attaching NetContext promotes the pending EOX live spec.
-    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net context"));
-    let outcome = manager.attach_net(Arc::clone(&net));
-    assert!(outcome.changed);
+    // Switching Offline -> Online opens the gate on the existing pipeline.
+    net.set_offline(false);
     manager.set_offline_mode(false);
-    let live_src = manager.active_source();
-    assert_ne!(live_src, SourceId::BUNDLED_BASEMAP);
+    assert_eq!(manager.active_source(), live_src);
     assert!(!manager.status_snapshot().offline_mode);
 
     // Toggling Online -> Offline keeps the live pipeline and active source so
@@ -800,7 +803,7 @@ fn pass2_premultiplied_decode_skips_polar_rim_and_preserves_decode_rev_partition
 }
 
 #[test]
-fn attach_net_while_streaming_paused_propagates_pause_and_reports_paused_status() {
+fn runtime_offline_to_online_while_streaming_paused_preserves_pause_and_reports_paused_status() {
     let mut settings = settings_with_basemap(BasemapSelection::CustomXyz);
     settings.xyz = XyzSettings::from_single_profile(XyzProfile {
         name: "Local Mock".to_owned(),
@@ -818,11 +821,16 @@ fn attach_net_while_streaming_paused_propagates_pause_and_reports_paused_status(
         TwoLaneDecodePoolConfig::from_budget(&MemoryBudget::default()),
         decode_shutdown.clone(),
     );
+    let cfg = NetConfig {
+        start_offline: true,
+        ..NetConfig::default()
+    };
+    let net = Arc::new(NetContext::new(cfg).expect("net context"));
     let mut manager = TileStreamManager::new(TileStreamManagerDeps {
         config: settings.basemap_config(),
         disk_cache: None,
         tile_writer: None,
-        net: None,
+        net: Some(Arc::clone(&net)),
         net_init_error: None,
         offline_mode: true,
         done_tx: tx,
@@ -844,10 +852,9 @@ fn attach_net_while_streaming_paused_propagates_pause_and_reports_paused_status(
         &settings.xyz,
     );
 
-    // Engage Pause / Metered BEFORE lazily attaching NetContext.
+    // Engage Pause / Metered BEFORE switching from Offline -> Online.
     manager.set_streaming_paused(true);
-    let net = Arc::new(NetContext::new(NetConfig::default()).expect("net context"));
-    assert!(manager.attach_net(Arc::clone(&net)).changed);
+    net.set_offline(false);
     manager.set_offline_mode(false);
 
     let snap = manager.status_snapshot();
@@ -859,7 +866,7 @@ fn attach_net_while_streaming_paused_propagates_pause_and_reports_paused_status(
             .as_ref()
             .expect("live pipeline attached")
             .is_streaming_paused(),
-        "attach_net must propagate streaming_paused to LiveTilePipeline"
+        "LiveTilePipeline must remain paused across Offline -> Online toggle"
     );
     let ovs = manager.xyz_overlay_summaries();
     assert_eq!(ovs.len(), 1);

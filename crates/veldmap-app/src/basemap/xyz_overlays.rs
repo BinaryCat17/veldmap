@@ -74,9 +74,6 @@ pub(super) struct XyzOverlayLayer {
     pub(super) attribution: String,
     pub(super) visible: bool,
     pub(super) opacity: f32,
-    /// Pending live spec (retained across Offline Mode startup so
-    /// [`TileStreamManager::attach_net`] activates overlays seamlessly).
-    pub(super) pending_spec: Option<LiveBasemapSpec>,
     /// Active live spec registered in `live_pipeline` (`None` when
     /// `live_pipeline` is unavailable or `url_template` is invalid).
     pub(super) active_spec: Option<LiveBasemapSpec>,
@@ -217,14 +214,12 @@ impl TileStreamManager {
             attribution: open.attribution.trim().to_owned(),
             visible: open.visible,
             opacity: clamp_opacity(open.opacity),
-            pending_spec: None,
             active_spec: None,
             config_error: None,
             observed_tile_bytes: 0,
         };
         match layer.build_spec(xyz_settings) {
             Ok(spec) => {
-                layer.pending_spec = Some(spec.clone());
                 if self.live_pipeline.is_some() {
                     layer.active_spec = Some(spec);
                 }
@@ -293,16 +288,11 @@ impl TileStreamManager {
             }
             XyzOverlayEdit::Remove => {
                 let removed = self.xyz_overlays.remove(idx);
-                let removed_src = removed
-                    .active_spec
-                    .as_ref()
-                    .or(removed.pending_spec.as_ref())
-                    .map(LiveBasemapSpec::source_id);
+                let removed_src = removed.active_spec.as_ref().map(LiveBasemapSpec::source_id);
                 let still_used = removed_src.is_some_and(|src| {
                     self.xyz_overlays.iter().any(|ov| {
                         ov.active_spec
                             .as_ref()
-                            .or(ov.pending_spec.as_ref())
                             .is_some_and(|s| s.source_id() == src)
                     })
                 });
@@ -331,11 +321,7 @@ impl TileStreamManager {
     pub(crate) fn clear_xyz_overlays(&mut self) -> Vec<SourceId> {
         let mut removed = Vec::new();
         for ov in self.xyz_overlays.drain(..) {
-            if let Some(src) = ov
-                .active_spec
-                .as_ref()
-                .or(ov.pending_spec.as_ref())
-                .map(LiveBasemapSpec::source_id)
+            if let Some(src) = ov.active_spec.as_ref().map(LiveBasemapSpec::source_id)
                 && !removed.contains(&src)
             {
                 removed.push(src);
@@ -357,7 +343,6 @@ impl TileStreamManager {
             match ov.build_spec(xyz_settings) {
                 Ok(spec) => {
                     ov.config_error = None;
-                    ov.pending_spec = Some(spec.clone());
                     if self.live_pipeline.is_some() {
                         ov.active_spec = Some(spec);
                     } else {
@@ -366,7 +351,6 @@ impl TileStreamManager {
                 }
                 Err(err) => {
                     ov.config_error = Some(err.to_string());
-                    ov.pending_spec = None;
                     ov.active_spec = None;
                 }
             }

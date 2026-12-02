@@ -100,8 +100,9 @@ impl Drop for InspectSlotGuard {
 ///   categorical, and Display COGs fast-path warm `SharedChunkCache` entries
 ///   via `sample_band` before issuing single-chunk/tile HTTP Range prefetches
 ///   on `veldmap-remote-io` (with 1-retry STAC `401`/`403` refresh).
-/// - Remote `U32`/`I32`/`F64` scientific COGs always read native `f64` from the
-///   base IFD via `read_region_chunk` (`ChunkCachePolicy::ReadWrite`).
+/// - Remote `U32`/`I32`/`F64` scientific COGs read exact native `f64`
+///   `{ raw, physical }` directly from the base IFD via
+///   `sample_pixel_exact_with_retry` / `sample_band_exact`.
 fn probe_band_on_click(
     eval_ctx: &EvalRuntimeCtx,
     input: &mut ProbeBandInput,
@@ -161,38 +162,11 @@ fn probe_remote_region_single_pixel(
         }
     }
 
-    match input.managed.read_region_chunks_with_retry(
-        eval_ctx,
-        PixelRect::new(px, py, 1, 1),
-        ChunkCachePolicy::ReadWrite,
-        ctx,
-    ) {
-        Ok(chunks) => match chunks.first() {
-            Some(chunk) => match &chunk.values {
-                RegionChunkValues::ScalarF64(_) => {
-                    let Some(physical) = chunk.sample_f64(px, py) else {
-                        return ProbeStep::Ok(BandSample::Nodata);
-                    };
-                    let (scale, offset) = input.scale_offset;
-                    let raw = if scale.abs() > 1e-18 {
-                        (physical - offset) / scale
-                    } else {
-                        physical
-                    };
-                    ProbeStep::Ok(BandSample::Scalar { raw, physical })
-                }
-                RegionChunkValues::CategoricalU16 { nodata, .. } => {
-                    if let Some(cls) = chunk.sample_u16_raw(px, py)
-                        && *nodata != Some(u32::from(cls))
-                    {
-                        ProbeStep::Ok(BandSample::Categorical(u32::from(cls)))
-                    } else {
-                        ProbeStep::Ok(BandSample::Nodata)
-                    }
-                }
-            },
-            None => ProbeStep::Ok(BandSample::Nodata),
-        },
+    match input
+        .managed
+        .sample_pixel_exact_with_retry(eval_ctx, px, py, ctx)
+    {
+        Ok(sample) => ProbeStep::Ok(sample),
         Err(RemoteRetryFailure::Cancelled) => ProbeStep::Cancelled,
         Err(RemoteRetryFailure::Failed(_)) => ProbeStep::Ok(BandSample::Unavailable),
     }
@@ -326,9 +300,6 @@ impl ProbeSampler for ClickInspectSampler<'_> {
                 self.resolved_pixel = Some((px, py));
                 self.resolved_pixel_size_m = band_spec.frame.pixel_size_m(width, height);
                 let desc = band_spec.managed.source.description();
-                let scale_offset = desc
-                    .band_info(BandKey::Index(0))
-                    .map_or((1.0, 0.0), |b| (b.scale, b.offset));
                 let resolved_label = desc
                     .vertical_label_for_band(BandKey::Index(0))
                     .or(vertical_label);
@@ -336,7 +307,6 @@ impl ProbeSampler for ClickInspectSampler<'_> {
                     label: "DEM".to_owned(),
                     managed: band_spec.managed,
                     pixel: Some((px, py)),
-                    scale_offset,
                     value_scale: 1.0,
                     qa_maskable_nodata: None,
                 };

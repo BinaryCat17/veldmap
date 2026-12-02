@@ -64,7 +64,6 @@ pub(super) struct ProbeBandInput {
     pub(super) label: String,
     pub(super) managed: ManagedBandSource,
     pub(super) pixel: Option<(u32, u32)>,
-    pub(super) scale_offset: (f64, f64),
     /// Multiplier applied to physical samples during `BandMath` evaluation
     /// (e.g. feet→metres normalization for `CHM`; `1.0` otherwise).
     pub(super) value_scale: f64,
@@ -112,7 +111,6 @@ impl ProbeBandInput {
                 refresh_remote,
             ),
             pixel,
-            scale_offset: asset.band_scale_offset(),
             value_scale,
             qa_maskable_nodata,
         }

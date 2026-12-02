@@ -151,6 +151,11 @@ pub struct NetConfig {
     pub read_timeout: Duration,
     pub range_block_pool_bytes: usize,
     pub remote_prefetch_bytes: usize,
+    /// When `true`, initializes [`NetworkGate`] in runtime Offline Mode before
+    /// returning from [`NetContext::new`] (zero outgoing HTTP/DNS while warm
+    /// SQLite caches stay readable and toggling back online requires no
+    /// hot-plugging).
+    pub start_offline: bool,
 }
 
 impl NetConfig {
@@ -175,6 +180,7 @@ impl Default for NetConfig {
             read_timeout: Duration::from_secs(20),
             range_block_pool_bytes: budget.range_block_pool_bytes,
             remote_prefetch_bytes: budget.remote_prefetch_bytes,
+            start_offline: false,
         }
     }
 }
@@ -228,6 +234,9 @@ impl NetContext {
 
         let shutdown = CancelToken::new();
         let network_gate = Arc::new(NetworkGate::new(shutdown.clone()));
+        if config.start_offline {
+            network_gate.set_offline(true);
+        }
 
         Ok(Self {
             runtime: Mutex::new(Some(runtime)),

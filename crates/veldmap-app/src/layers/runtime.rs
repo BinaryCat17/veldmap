@@ -78,7 +78,7 @@ pub(super) struct OverlayRuntime {
     next_write_gen: AtomicU64,
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
     pub(super) tile_writer: Option<TileWriteHandle>,
-    net: Mutex<Option<Arc<NetContext>>>,
+    net: Option<Arc<NetContext>>,
     catalog_provider: Mutex<Option<Arc<dyn CatalogProvider>>>,
     pub(super) fast_pool: DecodePoolHandle,
     pub(super) bulk_pool: DecodePoolHandle,
@@ -122,7 +122,7 @@ impl OverlayRuntime {
             next_write_gen: AtomicU64::new(1),
             disk_cache,
             tile_writer,
-            net: Mutex::new(net),
+            net,
             catalog_provider: Mutex::new(None),
             fast_pool,
             bulk_pool,
@@ -166,16 +166,9 @@ impl OverlayRuntime {
         self.next_refresh_open_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Clone the currently attached [`NetContext`], if initialized.
+    /// Clone the [`NetContext`], if initialized (`None` only in `--offline` air-gap mode).
     pub(super) fn net(&self) -> Option<Arc<NetContext>> {
-        lock_unpoisoned(&self.net).clone()
-    }
-
-    /// Attach a lazily constructed [`NetContext`] (when transitioning from
-    /// startup runtime Offline Mode to Online Mode) and trigger a reschedule.
-    pub(super) fn attach_net(&self, net: Arc<NetContext>) {
-        *lock_unpoisoned(&self.net) = Some(net);
-        self.request_reschedule();
+        self.net.clone()
     }
 
     /// Clone the currently attached [`CatalogProvider`], if configured.

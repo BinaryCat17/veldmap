@@ -81,7 +81,7 @@ fn air_gapped_startup_never_constructs_net_context_and_blocks_online_toggle() {
 }
 
 #[test]
-fn runtime_offline_defers_net_context_attaches_on_online_and_preserves_cache_on_offline_toggle() {
+fn runtime_offline_starts_gated_and_preserves_cache_across_offline_online_toggles() {
     let dir = TestTempDir::new("scene-runtime-offline");
     let paths = StoragePaths::with_root(dir.path());
     let mut initial = AppSettings::default();
@@ -104,28 +104,27 @@ fn runtime_offline_defers_net_context_attaches_on_online_and_preserves_cache_on_
     )
     .expect("scene init");
 
-    // Deferred NetContext creation at startup when settings.offline_mode = true.
-    assert!(
-        !scene.has_net_context(),
-        "RuntimeOffline startup must defer NetContext creation"
-    );
+    // RuntimeOffline starts with an offline-gated NetContext (zero HTTP/DNS)
+    // so warm SQLite caches stay readable and toggling back online requires no
+    // hot-plugging.
+    assert!(scene.has_net_context());
+    assert!(scene.net.as_ref().expect("net").is_offline());
     assert!(scene.is_offline());
     assert!(!scene.is_offline_locked());
-    assert_eq!(scene.basemap.active_source(), SourceId::BUNDLED_BASEMAP);
-
-    // Switching Offline -> Online lazily creates NetContext and attaches it to
-    // BasemapManager, OverlayManager, and StacSession, promoting the pending
-    // live basemap spec.
-    assert_eq!(scene.set_offline_mode(false), Ok(true));
-    assert!(scene.has_net_context());
-    assert!(!scene.is_offline());
-    assert!(!scene.basemap.status_snapshot().offline_mode);
     let live_src = scene.basemap.active_source();
     assert_ne!(
         live_src,
         SourceId::BUNDLED_BASEMAP,
-        "attaching NetContext must promote pending EOX live basemap spec"
+        "RuntimeOffline startup must keep persisted EOX live basemap active for warm SQLite hits"
     );
+    assert_eq!(scene.received_bytes(), 0);
+
+    // Switching Offline -> Online opens the NetworkGate cleanly.
+    assert_eq!(scene.set_offline_mode(false), Ok(true));
+    assert!(scene.has_net_context());
+    assert!(!scene.is_offline());
+    assert!(!scene.basemap.status_snapshot().offline_mode);
+    assert_eq!(scene.basemap.active_source(), live_src);
     assert!(
         scene
             .basemap

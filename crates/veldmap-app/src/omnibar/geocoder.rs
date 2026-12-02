@@ -28,7 +28,6 @@ struct GeocodeDoneMsg {
 /// Stateful controller for Tier 5 Enter-only Nominatim `jsonv2` online lookup.
 pub(crate) struct GeocoderController {
     net: Option<Arc<NetContext>>,
-    cache_store: Option<Arc<dyn CatalogCacheStore>>,
     client: Option<GeocoderClient>,
     wakeup: Wakeup,
     shutdown: CancelToken,
@@ -45,9 +44,8 @@ pub(crate) struct GeocoderController {
 }
 
 impl GeocoderController {
-    /// Construct a new [`GeocoderController`]. When `net` is `None` (startup
-    /// Offline Mode), zero Tokio or HTTP resources are allocated until
-    /// [`Self::attach_net`] is called.
+    /// Construct a new [`GeocoderController`]. When `net` is `None` (`--offline`
+    /// air-gap mode), zero Tokio or HTTP resources are allocated.
     pub(crate) fn new(
         net: Option<Arc<NetContext>>,
         cache_store: Option<Arc<dyn CatalogCacheStore>>,
@@ -56,11 +54,10 @@ impl GeocoderController {
     ) -> Self {
         let client = net
             .as_ref()
-            .map(|ctx| GeocoderClient::new(ctx, cache_store.clone()));
+            .map(|ctx| GeocoderClient::new(ctx, cache_store));
         let (tx, rx) = mpsc::channel();
         Self {
             net,
-            cache_store,
             client,
             wakeup,
             shutdown,
@@ -75,13 +72,6 @@ impl GeocoderController {
             status: OnlineGeocodeStatus::Idle,
             rev: 1,
         }
-    }
-
-    /// Attach a lazily constructed [`NetContext`] when transitioning from
-    /// startup runtime Offline Mode to Online Mode.
-    pub(crate) fn attach_net(&mut self, net: Arc<NetContext>) {
-        self.client = Some(GeocoderClient::new(&net, self.cache_store.clone()));
-        self.net = Some(net);
     }
 
     /// Cancel any in-flight online lookup (e.g. when entering Offline Mode,

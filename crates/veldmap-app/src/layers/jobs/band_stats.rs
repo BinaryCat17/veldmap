@@ -751,11 +751,14 @@ mod tests {
         let done_tx = pending.sender().expect("upload sender");
         let wakeup: Wakeup = Arc::new(|| {});
 
+        let mut net_cfg = NetConfig::from_budget(&budget);
+        net_cfg.start_offline = true;
+        let net = Arc::new(NetContext::new(net_cfg).expect("net"));
         let runtime = Arc::new(OverlayRuntime::new(OverlayRuntimeDeps {
             budget,
             disk_cache: None,
             tile_writer: None,
-            net: None, // offline
+            net: Some(Arc::clone(&net)), // started offline
             fast_pool: fast_pool.handle(),
             bulk_pool: bulk_pool.handle(),
             remote_pool: remote_pool.handle(),
@@ -774,9 +777,8 @@ mod tests {
         );
         assert_eq!(tracker.drain_into(&mut stack), (false, false));
 
-        // Online: attach NetContext, request_if_needed submits to remote_pool and succeeds.
-        let net = Arc::new(NetContext::new(NetConfig::from_budget(&budget)).expect("net"));
-        runtime.attach_net(Arc::clone(&net));
+        // Online: open NetworkGate, request_if_needed submits to remote_pool and succeeds.
+        net.set_offline(false);
         assert!(!runtime.is_offline());
 
         assert!(tracker.request_if_needed(stack.get_mut(layer_id).expect("layer"), &runtime));
