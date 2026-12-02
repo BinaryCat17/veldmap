@@ -145,6 +145,11 @@ impl AppStorage {
         &self.sites.sites
     }
 
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    pub(crate) fn paths(&self) -> Option<&StoragePaths> {
+        self.paths.as_ref()
+    }
+
     /// Update and durably persist [`AppSession`] asynchronously when changed.
     fn update_session(&mut self, mut next: AppSession) -> bool {
         next.normalize();

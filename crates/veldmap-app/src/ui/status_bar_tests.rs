@@ -84,6 +84,7 @@ fn status_bar_offline_pill_smoke_and_toggle_at_desktop_and_narrow_viewports() {
                     status_notice: None,
                     offline_mode: false,
                     offline_locked: false,
+                    dev_remote_endpoint: None,
                 },
             )
         });
@@ -102,6 +103,7 @@ fn status_bar_offline_pill_smoke_and_toggle_at_desktop_and_narrow_viewports() {
                     status_notice: Some("Switched to Offline Mode."),
                     offline_mode: true,
                     offline_locked: false,
+                    dev_remote_endpoint: None,
                 },
             )
         });
@@ -120,6 +122,7 @@ fn status_bar_offline_pill_smoke_and_toggle_at_desktop_and_narrow_viewports() {
                     status_notice: None,
                     offline_mode: true,
                     offline_locked: true,
+                    dev_remote_endpoint: None,
                 },
             )
         });
@@ -138,10 +141,35 @@ fn status_bar_offline_pill_smoke_and_toggle_at_desktop_and_narrow_viewports() {
                     status_notice: None,
                     offline_mode: true,
                     offline_locked: true,
+                    dev_remote_endpoint: None,
                 },
             )
         });
         assert_eq!(p.value, None);
         assert_eq!(r.value, None);
+
+        // 4. Active dev-remote badge renders cleanly alongside Offline (locked).
+        let remote_settled = harness.run_two_frames(|ui| {
+            show_status_bar(
+                ui,
+                StatusBarInputs {
+                    cursor_geo: None,
+                    cursor_readout: None,
+                    topmost_source_px: None,
+                    camera: &camera,
+                    viewport_height_px: f64::from(viewport.y),
+                    status_notice: None,
+                    offline_mode: true,
+                    offline_locked: true,
+                    dev_remote_endpoint: Some("127.0.0.1:49152"),
+                },
+            )
+        });
+        let remote_rect =
+            find_text_rect(&remote_settled.output.shapes, "[REMOTE]").expect("[REMOTE] badge rect");
+        assert_finite_panel_rect(remote_rect, viewport);
+        let locked_with_remote = find_text_rect(&remote_settled.output.shapes, "Offline (locked)")
+            .expect("locked pill rect alongside [REMOTE]");
+        assert_finite_panel_rect(locked_with_remote, viewport);
     }
 }

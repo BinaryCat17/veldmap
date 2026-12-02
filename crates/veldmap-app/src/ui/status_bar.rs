@@ -26,6 +26,9 @@ pub(crate) struct StatusBarInputs<'a> {
     pub(crate) status_notice: Option<&'a str>,
     pub(crate) offline_mode: bool,
     pub(crate) offline_locked: bool,
+    /// Loopback endpoint label (e.g. `"127.0.0.1:54321"`) when the opt-in
+    /// dev-remote bridge is active; `None` in normal production runs.
+    pub(crate) dev_remote_endpoint: Option<&'a str>,
 }
 
 fn format_unit_suffix(units: Option<&str>) -> String {
@@ -397,6 +400,18 @@ pub(crate) fn show_status_bar(
                             .clicked()
                         {
                             emitted = Some(StatusBarAction::SetOfflineMode(true));
+                        }
+
+                        if let Some(endpoint) = inputs.dev_remote_endpoint {
+                            ui.label(
+                                egui::RichText::new("[REMOTE]")
+                                    .small()
+                                    .monospace()
+                                    .color(super::WARN_TEXT_COLOR),
+                            )
+                            .on_hover_text(format!(
+                                "Dev remote control active on {endpoint} (--dev-remote / VELDMAP_DEV_REMOTE=1)."
+                            ));
                         }
 
                         if let Some(notice) = inputs.status_notice {

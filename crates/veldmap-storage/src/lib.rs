@@ -48,8 +48,9 @@ mod tile_cache;
 pub mod wire;
 
 pub use atomic::{
-    read_json_limited, read_json_or_default_with_backup, write_atomic_durable,
-    write_file_atomic_durable, write_json_durable, write_json_durable_private,
+    from_json_str, generate_ephemeral_token, read_json_limited, read_json_or_default_with_backup,
+    to_json_string, write_atomic_durable, write_file_atomic_durable, write_json_durable,
+    write_json_durable_private,
 };
 pub use catalog_cache::{
     CatalogDiskCache, CatalogDiskEntry, CatalogDiskStats, DEFAULT_CATALOG_CACHE_MAX_BYTES,

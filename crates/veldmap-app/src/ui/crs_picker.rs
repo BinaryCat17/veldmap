@@ -54,6 +54,11 @@ pub(crate) struct CrsPickerState {
 }
 
 impl CrsPickerState {
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    pub(crate) const fn is_open(&self) -> bool {
+        self.open
+    }
+
     fn reset_form_from(&mut self, existing: Option<&CrsOverride>) {
         self.error = None;
         self.search_query.clear();

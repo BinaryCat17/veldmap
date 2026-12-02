@@ -41,6 +41,15 @@ mod vectors;
 mod worker;
 
 pub use app::{AppError, CliOutcome, StartupOptions, VeldmapApp, parse_cli_args};
+#[cfg(any(debug_assertions, feature = "dev-remote"))]
+pub use app::{DevRemoteStartup, parse_cli_args_with_dev_remote};
+/// Narrow public surface of the opt-in Dev Remote Control bridge (compiled by
+/// default in debug builds and via `--features dev-remote` in release builds)
+/// used by the companion `veldmap-ctl` binary.
+#[cfg(any(debug_assertions, feature = "dev-remote"))]
+pub mod dev_remote {
+    pub use crate::app::dev_remote::{client, protocol};
+}
 #[cfg(any(test, feature = "test-support"))]
 pub use basemap::policy as basemap_policy;
 #[cfg(any(test, feature = "test-support"))]

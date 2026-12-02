@@ -62,6 +62,12 @@ impl StoragePaths {
         self.config_dir.join("sites.json")
     }
 
+    /// Path to the private dev-remote discovery JSON (`config_dir/dev-remote.json`)
+    /// written only when VeldMap is explicitly launched with `--dev-remote`.
+    pub fn dev_remote_discovery_path(&self) -> PathBuf {
+        self.config_dir.join("dev-remote.json")
+    }
+
     /// Path to the single-file SQLite WAL tile cache (`cache_dir/tiles.sqlite3`).
     pub fn tile_cache_db_path(&self) -> PathBuf {
         self.cache_dir.join("tiles.sqlite3")
@@ -93,6 +99,10 @@ mod tests {
         assert_eq!(
             paths.sites_path(),
             PathBuf::from("/tmp/veldmap-test-root/config/sites.json")
+        );
+        assert_eq!(
+            paths.dev_remote_discovery_path(),
+            PathBuf::from("/tmp/veldmap-test-root/config/dev-remote.json")
         );
         assert_eq!(
             paths.tile_cache_db_path(),

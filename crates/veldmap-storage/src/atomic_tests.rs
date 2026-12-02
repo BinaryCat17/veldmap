@@ -232,3 +232,34 @@ fn write_file_atomic_durable_commits_overwrites_and_cleans_up_on_error_and_panic
         .collect();
     assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
 }
+
+#[test]
+fn compact_json_roundtrip_and_ephemeral_token_hygiene() {
+    use serde::Deserialize;
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Msg {
+        text: String,
+        count: u32,
+    }
+
+    let original = Msg {
+        text: "line1\nline2".to_owned(),
+        count: 42,
+    };
+    let wire = to_json_string(&original).expect("serialize compact json");
+    assert!(
+        !wire.contains('\n') && !wire.contains('\r'),
+        "compact NDJSON wire string must not contain raw newlines: {wire:?}"
+    );
+    let parsed: Msg = from_json_str(&wire).expect("deserialize compact json");
+    assert_eq!(parsed, original);
+
+    let t1 = generate_ephemeral_token();
+    let t2 = generate_ephemeral_token();
+    assert_eq!(t1.len(), 64);
+    assert_eq!(t2.len(), 64);
+    assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(t2.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(t1, t2);
+}

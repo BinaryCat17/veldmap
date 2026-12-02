@@ -270,6 +270,86 @@ fn write_json_impl<T: Serialize>(
     write_atomic_impl(path, &bytes, private)
 }
 
+/// Serialize `value` as compact single-line JSON (guaranteed free of unescaped
+/// newline characters, suitable for newline-delimited JSON protocols).
+pub fn to_json_string<T: Serialize>(value: &T) -> Result<String, StorageError> {
+    Ok(serde_json::to_string(value)?)
+}
+
+/// Deserialize a UTF-8 JSON string into `T`.
+pub fn from_json_str<T: DeserializeOwned>(json: &str) -> Result<T, StorageError> {
+    Ok(serde_json::from_str(json)?)
+}
+
+#[cfg(unix)]
+fn mix_os_urandom(hasher: &mut blake3::Hasher) -> bool {
+    use std::io::Read;
+    let Ok(mut urandom) = File::open("/dev/urandom") else {
+        return false;
+    };
+    let mut raw = [0u8; 32];
+    if urandom.read_exact(&mut raw).is_ok() {
+        hasher.update(&raw);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(unix))]
+fn mix_os_urandom(_hasher: &mut blake3::Hasher) -> bool {
+    false
+}
+
+/// Generate a fresh 256-bit (64 lowercase hex characters) ephemeral session
+/// token using OS-seeded entropy mixed through BLAKE3, with zero `unsafe` code.
+///
+/// On Unix, draws 32 bytes directly from `/dev/urandom` (falling back to
+/// fresh-thread `RandomState` mixing if unavailable). On Windows and fallback
+/// paths, spawns 3 short-lived threads whose per-thread `RandomState::new()`
+/// keys are independently seeded from the OS CSPRNG, mixed with `SystemTime`,
+/// `Instant`, and process ID via `blake3::Hasher`.
+pub fn generate_ephemeral_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veldmap-ephemeral-token-v1");
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&TMP_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.update(&dur.as_nanos().to_le_bytes());
+    }
+    let now = Instant::now();
+    hasher.update(&now.elapsed().as_nanos().to_le_bytes());
+
+    if !mix_os_urandom(&mut hasher) {
+        // Each newly spawned thread initializes an independent 128-bit OS
+        // CSPRNG seed for `RandomState`, isolated from the caller's thread-local
+        // `HashMap` state; 3 threads provide >256 bits of independent entropy.
+        for lane in 0u64..3 {
+            let handle = std::thread::spawn(move || {
+                let state = RandomState::new();
+                let mut out = [0u8; 32];
+                for (i, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let h = state.hash_one((lane, i as u64, 0x9E37_79B9_7F4A_7C15u64));
+                    *chunk = h.to_le_bytes();
+                }
+                out
+            });
+            if let Ok(bytes) = handle.join() {
+                hasher.update(&bytes);
+            } else {
+                let state = RandomState::new();
+                hasher.update(&state.hash_one(lane).to_le_bytes());
+            }
+        }
+    }
+
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Serialize `value` as pretty JSON and persist it via atomic durable write
 /// with standard user permissions (suitable for sanitized user-exported project
 /// files such as `.veldmap.json`).

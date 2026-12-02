@@ -5,7 +5,11 @@
 use eframe::egui;
 use eframe::egui_wgpu;
 use tracing_subscriber::EnvFilter;
-use veldmap_app::{CliOutcome, VeldmapApp, clamp_to_primary_backends, parse_cli_args};
+#[cfg(not(any(debug_assertions, feature = "dev-remote")))]
+use veldmap_app::parse_cli_args;
+#[cfg(any(debug_assertions, feature = "dev-remote"))]
+use veldmap_app::parse_cli_args_with_dev_remote;
+use veldmap_app::{CliOutcome, VeldmapApp, clamp_to_primary_backends};
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -20,7 +24,21 @@ fn main() -> eframe::Result<()> {
     init_tracing();
 
     let offline_env = std::env::var("VELDMAP_OFFLINE").ok();
-    let startup = match parse_cli_args(std::env::args_os().skip(1), offline_env.as_deref()) {
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    let startup_outcome = {
+        let dev_remote_env = std::env::var("VELDMAP_DEV_REMOTE").ok();
+        let dev_remote_file_env = std::env::var("VELDMAP_DEV_REMOTE_FILE").ok();
+        parse_cli_args_with_dev_remote(
+            std::env::args_os().skip(1),
+            offline_env.as_deref(),
+            dev_remote_env.as_deref(),
+            dev_remote_file_env.as_deref(),
+        )
+    };
+    #[cfg(not(any(debug_assertions, feature = "dev-remote")))]
+    let startup_outcome = parse_cli_args(std::env::args_os().skip(1), offline_env.as_deref());
+
+    let startup = match startup_outcome {
         CliOutcome::Run(opts) => opts,
         CliOutcome::ExitWithMessage(msg) => {
             println!("{msg}");

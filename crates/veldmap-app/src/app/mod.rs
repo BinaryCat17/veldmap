@@ -8,6 +8,8 @@
 
 mod actions;
 mod close_guard;
+#[cfg(any(debug_assertions, feature = "dev-remote"))]
+pub(crate) mod dev_remote;
 mod dialog_events;
 mod dialogs;
 mod io_events;
@@ -61,6 +63,10 @@ use crate::ui::toolbar::ToolbarState;
 use crate::ui::vector_editor::VectorEditorUiState;
 
 use close_guard::{CloseDecision, CloseGuard};
+#[cfg(any(debug_assertions, feature = "dev-remote"))]
+pub use dev_remote::DevRemoteStartup;
+#[cfg(any(debug_assertions, feature = "dev-remote"))]
+use dev_remote::{DevRemoteController, RemoteRepaintNeed};
 use dialogs::DialogHost;
 use png_export::PngExportController;
 use restore_tracker::SessionRestoreTracker;
@@ -115,6 +121,9 @@ pub enum AppError {
     MissingWgpu,
     #[error("tile upload completion channel was closed during initialization")]
     UploadChannelClosed,
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    #[error("dev-remote bridge failed: {0}")]
+    DevRemote(String),
 }
 
 impl From<UploadChannelClosed> for AppError {
@@ -205,6 +214,8 @@ pub struct VeldmapApp {
     status_notice: StatusNotice,
     clock_anchor_date: UtcDate,
     close_guard: CloseGuard,
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    dev_remote: Option<DevRemoteController>,
 }
 
 impl Drop for VeldmapApp {
@@ -215,11 +226,15 @@ impl Drop for VeldmapApp {
 
         // Deterministic 3-phase shutdown (canonical sequence in `docs/README.md`):
         // Phase 1: cancel/close channels (`dialogs`, `scene` incl. `veldmap-geotiff-export`, `storage`).
-        // Phase 2: close `PendingUploads` and join `veldmap-png-export`.
+        // Phase 2: close `PendingUploads`, shut down optional dev-remote bridge, and join `veldmap-png-export`.
         // Phase 3: join all scene workers (strictly before `NetContext::shutdown()`) -> join `DiskCacheWorker`.
         self.dialogs.begin_shutdown();
         self.scene.begin_shutdown();
         self.storage.begin_shutdown();
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        if let Some(remote) = &mut self.dev_remote {
+            remote.shutdown();
+        }
         self.scene.close_uploads();
         self.png_export.join_background_encode();
         self.scene.finish_shutdown();
@@ -235,6 +250,10 @@ pub struct StartupOptions {
     /// True when launched with `--offline` or `VELDMAP_OFFLINE=1` (hard air-gap
     /// lock: `NetContext::new` is never constructed).
     pub offline_locked: bool,
+    /// Present when launched with `--dev-remote[=<path>]` or
+    /// `VELDMAP_DEV_REMOTE=1` under the `dev-remote` Cargo feature.
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    pub dev_remote: Option<DevRemoteStartup>,
 }
 
 /// Result of parsing process CLI arguments and `VELDMAP_OFFLINE`.
@@ -260,6 +279,105 @@ fn parse_offline_env(val: Option<&str>) -> bool {
 /// Parse CLI arguments and optional `VELDMAP_OFFLINE` environment variable into
 /// a [`CliOutcome`].
 pub fn parse_cli_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    offline_env: Option<&str>,
+) -> CliOutcome {
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    {
+        parse_cli_args_with_dev_remote(args, offline_env, None, None)
+    }
+    #[cfg(not(any(debug_assertions, feature = "dev-remote")))]
+    {
+        parse_cli_args_impl(args, offline_env)
+    }
+}
+
+/// Parse CLI arguments alongside `VELDMAP_OFFLINE`, `VELDMAP_DEV_REMOTE`, and
+/// `VELDMAP_DEV_REMOTE_FILE` environment variables (available under the
+/// `dev-remote` Cargo feature).
+#[cfg(any(debug_assertions, feature = "dev-remote"))]
+pub fn parse_cli_args_with_dev_remote(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    offline_env: Option<&str>,
+    dev_remote_env: Option<&str>,
+    dev_remote_file_env: Option<&str>,
+) -> CliOutcome {
+    let mut startup_files = Vec::new();
+    let mut offline_locked = parse_offline_env(offline_env);
+    let mut dev_remote_enabled = parse_offline_env(dev_remote_env);
+    let mut dev_remote_path = dev_remote_file_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut positional_only = false;
+
+    for arg in args {
+        if !positional_only && let Some(flag) = arg.to_str() {
+            if flag == "--" {
+                positional_only = true;
+                continue;
+            }
+            if flag == "--offline" {
+                offline_locked = true;
+                continue;
+            }
+            if flag == "--dev-remote" {
+                dev_remote_enabled = true;
+                continue;
+            }
+            if let Some(raw_path) = flag.strip_prefix("--dev-remote=") {
+                let trimmed = raw_path.trim();
+                if trimmed.is_empty() {
+                    tracing::warn!("Ignoring empty --dev-remote= path override");
+                } else {
+                    dev_remote_enabled = true;
+                    dev_remote_path = Some(PathBuf::from(trimmed));
+                }
+                continue;
+            }
+            if flag == "-h" || flag == "--help" {
+                return CliOutcome::ExitWithMessage(
+                    "Usage: veldmap [OPTIONS] [FILE_PATH...]\n\
+                     \n\
+                     Supported files: GeoTIFF/BigTIFF/COG, PNG/JPEG (with world-file/.prj sidecars), GeoJSON, .veldmap.json projects.\n\
+                     \n\
+                     Options:\n\
+                       --offline                 Air-gap offline mode (never initializes networking; overrides settings)\n\
+                       --dev-remote[=<path>]     Enable loopback dev remote-control bridge (writes private discovery JSON)\n\
+                       -h, --help                Print this help message\n\
+                       -V, --version             Print version information\n\
+                       --                        Treat remaining arguments as file paths"
+                        .to_owned(),
+                );
+            }
+            if flag == "-V" || flag == "--version" {
+                return CliOutcome::ExitWithMessage(format!(
+                    "{} {}",
+                    veldmap_core::APP_NAME,
+                    env!("CARGO_PKG_VERSION")
+                ));
+            }
+            // Skip unknown flags and macOS Finder launch arguments (`-psn_*`).
+            if flag.starts_with('-') {
+                tracing::warn!(flag, "Ignoring unrecognized CLI flag");
+                continue;
+            }
+        }
+        startup_files.push(PathBuf::from(arg));
+    }
+
+    let dev_remote = dev_remote_enabled.then_some(DevRemoteStartup {
+        discovery_path: dev_remote_path,
+    });
+    CliOutcome::Run(StartupOptions {
+        startup_files,
+        offline_locked,
+        dev_remote,
+    })
+}
+
+#[cfg(not(any(debug_assertions, feature = "dev-remote")))]
+fn parse_cli_args_impl(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     offline_env: Option<&str>,
 ) -> CliOutcome {
@@ -399,6 +517,8 @@ impl VeldmapApp {
         let StartupOptions {
             startup_files,
             offline_locked,
+            #[cfg(any(debug_assertions, feature = "dev-remote"))]
+                dev_remote: dev_remote_startup,
         } = startup;
         // Install bundled DejaVu Sans / Mono as the primary and sole UI fonts
         // for Latin, non-Latin scripts, international file paths, and GIS symbols.
@@ -451,6 +571,15 @@ impl VeldmapApp {
         let clock_anchor_date = scene.scene_clock().active_date();
         let active_domain_pack_id =
             resolve_domain_pack_id(restored_session.workspace.domain_pack_id.as_deref());
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        let dev_remote = match dev_remote_startup {
+            Some(ref cfg) => Some(
+                DevRemoteController::start(cfg, storage.paths(), cc.egui_ctx.clone())
+                    .map_err(AppError::DevRemote)?,
+            ),
+            None => None,
+        };
+
         let mut app = Self {
             adapter_label,
             device,
@@ -478,6 +607,8 @@ impl VeldmapApp {
             status_notice: StatusNotice::default(),
             clock_anchor_date,
             close_guard: CloseGuard::default(),
+            #[cfg(any(debug_assertions, feature = "dev-remote"))]
+            dev_remote,
         };
 
         if startup_files.iter().any(|p| is_project_path(p)) {
@@ -637,6 +768,19 @@ impl VeldmapApp {
         self.set_status_notice(format!("Copied {label}: {text}"));
     }
 
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    fn with_dev_remote(
+        &mut self,
+        f: impl FnOnce(&mut DevRemoteController, &mut Self) -> bool,
+    ) -> bool {
+        let Some(mut remote) = self.dev_remote.take() else {
+            return false;
+        };
+        let needs_repaint = f(&mut remote, self);
+        self.dev_remote = Some(remote);
+        needs_repaint
+    }
+
     fn schedule_next_repaint(
         &self,
         ctx: &egui::Context,
@@ -645,10 +789,21 @@ impl VeldmapApp {
         needs_repaint: bool,
         scene_hint: SceneRepaintHint,
     ) {
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        let remote_need = self
+            .dev_remote
+            .as_ref()
+            .map_or(RemoteRepaintNeed::None, DevRemoteController::repaint_need);
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        let remote_immediate = remote_need == RemoteRepaintNeed::Immediate;
+        #[cfg(not(any(debug_assertions, feature = "dev-remote")))]
+        let remote_immediate = false;
+
         if self.camera.is_flying()
             || self.camera != camera_before
             || self.viewport.viewport_rect() != rect_before
             || needs_repaint
+            || remote_immediate
             || matches!(scene_hint, SceneRepaintHint::Immediate)
         {
             ctx.request_repaint();
@@ -662,6 +817,11 @@ impl VeldmapApp {
             min_delay =
                 Some(min_delay.map_or(PNG_GPU_POLL_INTERVAL, |d| d.min(PNG_GPU_POLL_INTERVAL)));
         }
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        if remote_need == RemoteRepaintNeed::GpuPoll {
+            min_delay =
+                Some(min_delay.map_or(PNG_GPU_POLL_INTERVAL, |d| d.min(PNG_GPU_POLL_INTERVAL)));
+        }
         if let Some(remaining) = self.status_notice.remaining_duration() {
             min_delay = Some(min_delay.map_or(remaining, |d| d.min(remaining)));
         }
@@ -672,28 +832,49 @@ impl VeldmapApp {
 }
 
 impl eframe::App for VeldmapApp {
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(remote) = &mut self.dev_remote {
+            remote.on_raw_input(raw_input);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Intercept OS window close inside `App::logic` (not solely `App::ui`)
         // because `eframe 0.37`'s `update_logic_only` skips `App::ui` when the
         // root window is minimized/occluded on taskbar/Dock close.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let mut allow_close_in_progress = false;
         if close_requested {
             let has_unsaved = self.scene.vectors().has_dirty_layers();
-            if self.close_guard.on_close_requested(has_unsaved)
-                == CloseDecision::CancelCloseAndPrompt
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                ctx.request_repaint();
+            match self.close_guard.on_close_requested(has_unsaved) {
+                CloseDecision::CancelCloseAndPrompt => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+                CloseDecision::AllowClose => {
+                    allow_close_in_progress = true;
+                }
             }
         }
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        if let Some(remote) = &mut self.dev_remote {
+            remote.on_logic(ctx, allow_close_in_progress);
+        }
+        #[cfg(not(any(debug_assertions, feature = "dev-remote")))]
+        let _ = allow_close_in_progress;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Drain native file dialogs, PNG readback/encode completions & scene I/O events BEFORE `begin_frame`.
         let mut needs_repaint = self.drain_file_dialog_events(&ctx);
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        {
+            needs_repaint |= self.with_dev_remote(|r, app| r.on_ui_pre_layout(app, &ctx));
+        }
         if let Some(done) = self.png_export.poll(&self.device) {
             match done.result {
                 Ok(()) => self.set_status_notice(format!(
@@ -733,6 +914,14 @@ impl eframe::App for VeldmapApp {
         let rect_before = self.viewport.viewport_rect();
         let status_notice = self.status_notice.active().map(str::to_owned);
 
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        let dev_remote_endpoint = self
+            .dev_remote
+            .as_ref()
+            .map(|r| r.endpoint_label().to_owned());
+        #[cfg(not(any(debug_assertions, feature = "dev-remote")))]
+        let dev_remote_endpoint: Option<String> = None;
+
         if let Some(status_action) = status_bar::show_status_bar(
             ui,
             StatusBarInputs {
@@ -744,6 +933,7 @@ impl eframe::App for VeldmapApp {
                 status_notice: status_notice.as_deref(),
                 offline_mode: self.scene.is_offline(),
                 offline_locked: self.scene.is_offline_locked(),
+                dev_remote_endpoint: dev_remote_endpoint.as_deref(),
             },
         ) {
             needs_repaint |= self.apply_status_bar_action(status_action);
@@ -791,6 +981,11 @@ impl eframe::App for VeldmapApp {
             if clicked {
                 self.camera.reset_north();
             }
+        }
+
+        #[cfg(any(debug_assertions, feature = "dev-remote"))]
+        {
+            needs_repaint |= self.with_dev_remote(|r, app| r.on_ui_post_layout(app, &ctx));
         }
 
         self.schedule_next_repaint(&ctx, camera_before, rect_before, needs_repaint, scene_hint);
@@ -849,6 +1044,82 @@ mod cli_tests {
             panic!("expected ExitWithMessage for --version");
         };
         assert!(ver.contains(veldmap_core::APP_NAME));
+    }
+
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    #[test]
+    fn parses_dev_remote_cli_flags_and_env_vars() {
+        use super::{DevRemoteStartup, parse_cli_args_with_dev_remote};
+
+        let CliOutcome::Run(opts) = parse_cli_args_with_dev_remote(
+            [OsString::from("--dev-remote"), OsString::from("scene.tif")],
+            None,
+            None,
+            None,
+        ) else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            opts.dev_remote,
+            Some(DevRemoteStartup {
+                discovery_path: None
+            })
+        );
+        assert_eq!(opts.startup_files, vec![PathBuf::from("scene.tif")]);
+
+        let CliOutcome::Run(path_opts) = parse_cli_args_with_dev_remote(
+            [OsString::from("--dev-remote=/tmp/custom-remote.json")],
+            None,
+            None,
+            None,
+        ) else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            path_opts.dev_remote,
+            Some(DevRemoteStartup {
+                discovery_path: Some(PathBuf::from("/tmp/custom-remote.json")),
+            })
+        );
+
+        let CliOutcome::Run(env_opts) =
+            parse_cli_args_with_dev_remote([], None, Some("1"), Some("/tmp/env-remote.json"))
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            env_opts.dev_remote,
+            Some(DevRemoteStartup {
+                discovery_path: Some(PathBuf::from("/tmp/env-remote.json")),
+            })
+        );
+
+        // `VELDMAP_DEV_REMOTE_FILE` alone must NOT silently activate the server.
+        let CliOutcome::Run(file_only_opts) =
+            parse_cli_args_with_dev_remote([], None, Some("0"), Some("/tmp/env-remote.json"))
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(file_only_opts.dev_remote, None);
+
+        // After `--`, `--dev-remote` is treated as a literal filename.
+        let CliOutcome::Run(pos_opts) = parse_cli_args_with_dev_remote(
+            [OsString::from("--"), OsString::from("--dev-remote")],
+            None,
+            None,
+            None,
+        ) else {
+            panic!("expected Run");
+        };
+        assert_eq!(pos_opts.dev_remote, None);
+        assert_eq!(pos_opts.startup_files, vec![PathBuf::from("--dev-remote")]);
+
+        let CliOutcome::ExitWithMessage(help) =
+            parse_cli_args_with_dev_remote([OsString::from("--help")], None, None, None)
+        else {
+            panic!("expected Help");
+        };
+        assert!(help.contains("--dev-remote"));
     }
 
     #[test]

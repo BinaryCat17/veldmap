@@ -79,6 +79,11 @@ pub(super) struct PngExportController {
 }
 
 impl PngExportController {
+    #[cfg(any(debug_assertions, feature = "dev-remote"))]
+    pub(super) const fn is_modal_open(&self) -> bool {
+        self.modal_open
+    }
+
     pub(super) fn new(wakeup: Wakeup) -> Self {
         let (encode_tx, encode_rx) = mpsc::channel();
         Self {
