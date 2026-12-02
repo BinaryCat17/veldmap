@@ -234,27 +234,7 @@ fn write_file_atomic_durable_commits_overwrites_and_cleans_up_on_error_and_panic
 }
 
 #[test]
-fn compact_json_roundtrip_and_ephemeral_token_hygiene() {
-    use serde::Deserialize;
-
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct Msg {
-        text: String,
-        count: u32,
-    }
-
-    let original = Msg {
-        text: "line1\nline2".to_owned(),
-        count: 42,
-    };
-    let wire = to_json_string(&original).expect("serialize compact json");
-    assert!(
-        !wire.contains('\n') && !wire.contains('\r'),
-        "compact NDJSON wire string must not contain raw newlines: {wire:?}"
-    );
-    let parsed: Msg = from_json_str(&wire).expect("deserialize compact json");
-    assert_eq!(parsed, original);
-
+fn ephemeral_token_hygiene_and_future_schema_version_protection() {
     let t1 = generate_ephemeral_token();
     let t2 = generate_ephemeral_token();
     assert_eq!(t1.len(), 64);
@@ -262,4 +242,53 @@ fn compact_json_roundtrip_and_ephemeral_token_hygiene() {
     assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(t2.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_ne!(t1, t2);
+
+    #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+    struct SampleCfg {
+        version: u32,
+        label: String,
+    }
+
+    let dir = TestTempDir::new("versioned-json");
+    let path = dir.path().join("cfg.json");
+    fs::write(&path, r#"{"version": 2, "label": "future"}"#).expect("write v2");
+
+    let err =
+        read_versioned_json_limited::<SampleCfg>(&path, 4096, 1).expect_err("v2 must be rejected");
+    assert!(
+        matches!(
+            err,
+            StorageError::UnsupportedSchemaVersion {
+                found: 2,
+                max_supported: 1
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let loaded: VersionedJsonLoad<SampleCfg> = read_versioned_json_or_default_with_backup(&path, 1);
+    assert_eq!(loaded.unsupported_future_version, Some(2));
+    assert_eq!(loaded.value, SampleCfg::default());
+    // Must NOT rename to `.corrupt` and must leave the original v2 file untouched.
+    assert!(path.exists(), "v2 file must remain on disk");
+    assert!(
+        !dir.path().join("cfg.json.corrupt").exists(),
+        "v2 file must NOT be renamed to .corrupt"
+    );
+
+    // Non-u32 version values (-1, 1.5, "2") must fail as corrupt JSON (not UnsupportedSchemaVersion).
+    for raw in [
+        r#"{"version": -1, "label": "neg"}"#,
+        r#"{"version": 1.5, "label": "float"}"#,
+        r#"{"version": "2", "label": "str"}"#,
+    ] {
+        let bad = dir.path().join("bad_ver.json");
+        fs::write(&bad, raw).expect("write bad version");
+        let err = read_versioned_json_limited::<SampleCfg>(&bad, 4096, 1)
+            .expect_err("malformed version must error");
+        assert!(
+            matches!(err, StorageError::Json(_)),
+            "expected StorageError::Json for {raw}, got {err:?}"
+        );
+    }
 }

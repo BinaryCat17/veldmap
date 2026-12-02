@@ -270,17 +270,6 @@ fn write_json_impl<T: Serialize>(
     write_atomic_impl(path, &bytes, private)
 }
 
-/// Serialize `value` as compact single-line JSON (guaranteed free of unescaped
-/// newline characters, suitable for newline-delimited JSON protocols).
-pub fn to_json_string<T: Serialize>(value: &T) -> Result<String, StorageError> {
-    Ok(serde_json::to_string(value)?)
-}
-
-/// Deserialize a UTF-8 JSON string into `T`.
-pub fn from_json_str<T: DeserializeOwned>(json: &str) -> Result<T, StorageError> {
-    Ok(serde_json::from_str(json)?)
-}
-
 #[cfg(unix)]
 fn mix_os_urandom(hasher: &mut blake3::Hasher) -> bool {
     use std::io::Read;
@@ -366,6 +355,33 @@ pub fn write_json_durable_private<T: Serialize>(
     write_json_impl(path, value, true)
 }
 
+/// Outcome of loading a schema-versioned persisted JSON configuration file.
+#[derive(Debug)]
+pub struct VersionedJsonLoad<T> {
+    pub value: T,
+    /// Set when the on-disk file declared a schema `version > max_supported`.
+    /// Callers must NOT rename the file to `.corrupt` and must inhibit writes
+    /// to that file during the session so newer-version data is preserved.
+    pub unsupported_future_version: Option<u32>,
+}
+
+fn check_max_schema_version(bytes: &[u8], max_supported: u32) -> Result<(), StorageError> {
+    #[derive(serde::Deserialize)]
+    struct VersionProbe {
+        version: Option<serde_json::Value>,
+    }
+    if let Ok(probe) = serde_json::from_slice::<VersionProbe>(bytes)
+        && let Some(found) = probe.version.as_ref().and_then(serde_json::Value::as_u64)
+        && found > u64::from(max_supported)
+    {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            found: u32::try_from(found).unwrap_or(u32::MAX),
+            max_supported,
+        });
+    }
+    Ok(())
+}
+
 /// Read and deserialize a bounded regular UTF-8 JSON file without renaming it
 /// on parse failure (suitable for explicitly opened user project files).
 pub fn read_json_limited<T: DeserializeOwned>(
@@ -376,14 +392,58 @@ pub fn read_json_limited<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Read JSON from `path`, falling back to `T::default()` when missing or
-/// unreadable. On JSON parse failure, preserves the corrupt file as
-/// `<path>.corrupt` via atomic rename so a subsequent save never silently
-/// destroys a hand-edited configuration file.
-pub fn read_json_or_default_with_backup<T: DeserializeOwned + Default>(path: &Path) -> T {
-    match read_json_limited::<T>(path, MAX_DEFAULT_JSON_BYTES) {
-        Ok(value) => value,
-        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => T::default(),
+/// Read and deserialize a schema-versioned bounded JSON file, returning
+/// [`StorageError::UnsupportedSchemaVersion`] if the top-level `"version"`
+/// exceeds `max_supported_version`.
+pub fn read_versioned_json_limited<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+    max_supported_version: u32,
+) -> Result<T, StorageError> {
+    let bytes = crate::file_source::read_regular_file_bytes_limited(path, max_bytes)?;
+    check_max_schema_version(&bytes, max_supported_version)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Read a schema-versioned JSON config file from `path`, falling back to
+/// `T::default()` when missing, unreadable, or unsupported.
+///
+/// - Corrupt/malformed JSON (including `"version": 0` or missing `"version"`)
+///   is backed up to `<path>.corrupt` via atomic rename.
+/// - Files written by a newer schema (`version > max_supported_version`) are
+///   left untouched on disk (no `.corrupt` rename) and reported via
+///   [`VersionedJsonLoad::unsupported_future_version`] so the caller can
+///   inhibit writes for that file during the session.
+pub fn read_versioned_json_or_default_with_backup<T: DeserializeOwned + Default>(
+    path: &Path,
+    max_supported_version: u32,
+) -> VersionedJsonLoad<T> {
+    match read_versioned_json_limited::<T>(path, MAX_DEFAULT_JSON_BYTES, max_supported_version) {
+        Ok(value) => VersionedJsonLoad {
+            value,
+            unsupported_future_version: None,
+        },
+        Err(StorageError::UnsupportedSchemaVersion {
+            found,
+            max_supported,
+        }) => {
+            tracing::warn!(
+                path = %path.display(),
+                found_version = found,
+                max_supported_version = max_supported,
+                "Persisted JSON uses a newer schema version; preserving file on disk and running with defaults"
+            );
+            VersionedJsonLoad {
+                value: T::default(),
+                unsupported_future_version: Some(found),
+            }
+        }
+        Err(StorageError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            VersionedJsonLoad {
+                value: T::default(),
+                unsupported_future_version: None,
+            }
+        }
         Err(StorageError::Json(err)) => {
             let backup = append_path_suffix(path, ".corrupt");
             match rename_replace(path, &backup) {
@@ -405,7 +465,10 @@ pub fn read_json_or_default_with_backup<T: DeserializeOwned + Default>(path: &Pa
                     );
                 }
             }
-            T::default()
+            VersionedJsonLoad {
+                value: T::default(),
+                unsupported_future_version: None,
+            }
         }
         Err(err) => {
             tracing::warn!(
@@ -413,9 +476,20 @@ pub fn read_json_or_default_with_backup<T: DeserializeOwned + Default>(path: &Pa
                 error = %err,
                 "Failed to read persisted JSON; using defaults"
             );
-            T::default()
+            VersionedJsonLoad {
+                value: T::default(),
+                unsupported_future_version: None,
+            }
         }
     }
+}
+
+/// Read JSON from `path`, falling back to `T::default()` when missing or
+/// unreadable. On JSON parse failure, preserves the corrupt file as
+/// `<path>.corrupt` via atomic rename so a subsequent save never silently
+/// destroys a hand-edited configuration file.
+pub fn read_json_or_default_with_backup<T: DeserializeOwned + Default>(path: &Path) -> T {
+    read_versioned_json_or_default_with_backup(path, u32::MAX).value
 }
 
 #[cfg(test)]

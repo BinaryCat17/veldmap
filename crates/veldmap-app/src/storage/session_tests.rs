@@ -882,20 +882,37 @@ fn v1_workspace_round_trip_and_strict_version_rejection() {
         );
     }
 
-    // Forward-compat: version 99 loads cleanly without triggering .corrupt.
+    // Future major schema version (> 1) must be rejected cleanly:
+    // - session.json is NOT renamed to `.corrupt` and reports `unsupported_future_version`
+    // - `.veldmap.json` project returns `Err(StorageError::UnsupportedSchemaVersion)`
     let _ = std::fs::remove_file(&backup);
     let fwd_json = r#"{ "version": 99, "open_layers": [] }"#;
     std::fs::write(&session_path, fwd_json).expect("write v99 session");
-    let fwd_session = AppSession::load_or_default(&paths);
+    let fwd_loaded = AppSession::load_or_default_checked(&paths);
     assert!(
         !backup.exists(),
         "version 99 session must not trigger .corrupt"
     );
-    assert_eq!(fwd_session.version, WORKSPACE_SCHEMA_VERSION);
+    assert!(
+        session_path.exists(),
+        "version 99 session must stay on disk"
+    );
+    assert_eq!(fwd_loaded.unsupported_future_version, Some(99));
+    assert_eq!(fwd_loaded.value.version, WORKSPACE_SCHEMA_VERSION);
     let fwd_proj_path = tmp.path().join("fwd_v99.veldmap.json");
     std::fs::write(&fwd_proj_path, fwd_json).expect("write v99 project");
-    let fwd_proj = ProjectFile::load_from(&fwd_proj_path).expect("v99 project loads cleanly");
-    assert_eq!(fwd_proj.version, WORKSPACE_SCHEMA_VERSION);
+    let proj_err = ProjectFile::load_from(&fwd_proj_path)
+        .expect_err("v99 project must be rejected instead of silently downgraded");
+    assert!(
+        matches!(
+            proj_err,
+            StorageError::UnsupportedSchemaVersion {
+                found: 99,
+                max_supported: 1
+            }
+        ),
+        "unexpected error: {proj_err:?}"
+    );
 
     // 2. Unified v1 WorkspaceSnapshot round-trip: SceneClock + CatalogMosaic + CHM (Local DSM + DemMosaic)
     //    + Landsat QA_PIXEL + BandKey::Named string persistence (never numeric FNV-1a hash in JSON).
@@ -1181,7 +1198,7 @@ fn v1_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 99,
+          "version": 1,
           "open_layers": [
             { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
             { "kind": "local_raster", "path": "/tmp/a.tif", "visible": true, "opacity": 1.0 },
@@ -1220,7 +1237,7 @@ fn v1_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 99,
+          "version": 1,
           "open_layers": [
             { "kind": "future_eopf_zarr_v4", "url": "https://example.org/cube.zarr" },
             { "kind": "local_raster", "path": "/tmp/a.tif" }
@@ -1243,7 +1260,7 @@ fn v1_forward_compat_skips_unknown_layer_kind_remaps_swipe_and_rejects_corruptio
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 99,
+          "version": 1,
           "open_layers": [
             { "kind": "local_raster", "path": "" },
             { "kind": "future_netcdf_v4", "path": "/tmp/s5p.nc" },
@@ -1304,7 +1321,7 @@ fn v1_forward_compat_lossy_band_math_crs_override_and_graduated_colormap() {
     std::fs::write(
         paths.session_path(),
         r#"{
-          "version": 99,
+          "version": 1,
           "open_layers": [
             {
               "kind": "local_raster",

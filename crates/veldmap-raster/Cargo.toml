@@ -15,6 +15,7 @@ jpeg-decoder.workspace = true
 lz4_flex.workspace = true
 png.workspace = true
 qoi.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tiff = { workspace = true, optional = true }
 tracing.workspace = true

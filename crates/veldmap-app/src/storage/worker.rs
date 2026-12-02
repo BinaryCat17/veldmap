@@ -7,7 +7,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use veldmap_core::sync::{Wakeup, lock_unpoisoned};
-use veldmap_storage::{DiskCacheStats, StorageError, StoragePaths, TileDiskCache};
+use veldmap_storage::{
+    CatalogDiskCache, CatalogDiskStats, DiskCacheStats, StorageError, StoragePaths, TileDiskCache,
+};
 
 use crate::worker::{CommandSendError, CommandWorker};
 
@@ -20,11 +22,12 @@ struct PersistenceFaultInner {
     settings: Option<String>,
     session: Option<String>,
     sites: Option<String>,
+    schema_warnings: Vec<String>,
 }
 
 /// Lock-free fast-path tracker for `settings.json` / `session.json` / `sites.json`
-/// persistence failures, kept separate from [`DiskCacheStatus::notice`] so
-/// opening the Settings window never clears save errors.
+/// persistence failures and newer-schema read-only warnings, kept separate from
+/// [`DiskCacheStatus::notice`] so opening the Settings window never clears them.
 #[derive(Default)]
 pub(super) struct PersistenceFaults {
     has_fault: AtomicBool,
@@ -32,6 +35,13 @@ pub(super) struct PersistenceFaults {
 }
 
 impl PersistenceFaults {
+    fn has_any(inner: &PersistenceFaultInner) -> bool {
+        inner.settings.is_some()
+            || inner.session.is_some()
+            || inner.sites.is_some()
+            || !inner.schema_warnings.is_empty()
+    }
+
     fn update_slot(
         &self,
         next: Option<String>,
@@ -43,9 +53,15 @@ impl PersistenceFaults {
             return false;
         }
         *slot = next;
-        let any = guard.settings.is_some() || guard.session.is_some() || guard.sites.is_some();
+        let any = Self::has_any(&guard);
         self.has_fault.store(any, Ordering::Release);
         true
+    }
+
+    pub(super) fn add_schema_warning(&self, warning: String) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.schema_warnings.push(warning);
+        self.has_fault.store(true, Ordering::Release);
     }
 
     pub(super) fn set_settings_result(&self, err: Option<String>) -> bool {
@@ -65,22 +81,31 @@ impl PersistenceFaults {
             return None;
         }
         let guard = lock_unpoisoned(&self.inner);
-        let mut parts = Vec::with_capacity(3);
+        let mut messages = Vec::new();
+        for warn in &guard.schema_warnings {
+            messages.push(warn.clone());
+        }
+        let mut save_parts = Vec::with_capacity(3);
         if let Some(s) = &guard.settings {
-            parts.push(format!("settings ({s})"));
+            save_parts.push(format!("settings ({s})"));
         }
         if let Some(sess) = &guard.session {
-            parts.push(format!("session ({sess})"));
+            save_parts.push(format!("session ({sess})"));
         }
         if let Some(sites) = &guard.sites {
-            parts.push(format!("sites ({sites})"));
+            save_parts.push(format!("sites ({sites})"));
         }
-        match parts.as_slice() {
-            [] => None,
-            [a] => Some(format!("Failed to save {a}")),
-            [a, b] => Some(format!("Failed to save {a} and {b}")),
-            [a, b, c] => Some(format!("Failed to save {a}, {b}, and {c}")),
+        match save_parts.as_slice() {
+            [] => {}
+            [a] => messages.push(format!("Failed to save {a}")),
+            [a, b] => messages.push(format!("Failed to save {a} and {b}")),
+            [a, b, c] => messages.push(format!("Failed to save {a}, {b}, and {c}")),
             _ => unreachable!(),
+        }
+        if messages.is_empty() {
+            None
+        } else {
+            Some(messages.join(" · "))
         }
     }
 
@@ -92,6 +117,7 @@ impl PersistenceFaults {
         guard.settings = None;
         guard.session = None;
         guard.sites = None;
+        guard.schema_warnings.clear();
         self.has_fault.store(false, Ordering::Release);
     }
 }
@@ -106,11 +132,30 @@ pub(crate) enum DiskCacheNotice {
     WorkerDisconnected,
 }
 
+/// Presentation-safe snapshot of `catalog.sqlite3` utilization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CatalogCacheStatsView {
+    pub(crate) page_count: u64,
+    pub(crate) payload_bytes: u64,
+    pub(crate) max_bytes: u64,
+}
+
+impl From<CatalogDiskStats> for CatalogCacheStatsView {
+    fn from(s: CatalogDiskStats) -> Self {
+        Self {
+            page_count: s.page_count,
+            payload_bytes: s.payload_bytes,
+            max_bytes: s.max_bytes,
+        }
+    }
+}
+
 /// Snapshot of asynchronous disk cache stats and maintenance state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DiskCacheStatus {
     pub(crate) available: bool,
     pub(crate) stats: Option<DiskCacheStats>,
+    pub(crate) catalog_stats: Option<CatalogCacheStatsView>,
     pub(crate) busy: bool,
     pub(crate) notice: Option<DiskCacheNotice>,
 }
@@ -149,6 +194,7 @@ enum DiskCacheCmd {
 
 struct DiskWorkerCtx<'a> {
     cache: Option<&'a TileDiskCache>,
+    catalog_cache: Option<&'a CatalogDiskCache>,
     paths: Option<&'a StoragePaths>,
     wakeup: &'a Wakeup,
     state: &'a Mutex<DiskCacheStatus>,
@@ -188,10 +234,20 @@ fn handle_disk_cmd(
 ) {
     match cmd {
         DiskCacheCmd::RefreshStats => {
-            if let Some(cache) = ctx.cache
-                && let Ok(stats) = cache.stats()
-            {
-                lock_unpoisoned(ctx.state).stats = Some(stats);
+            let tile_stats = ctx.cache.and_then(|c| c.stats().ok());
+            let catalog_stats = ctx
+                .catalog_cache
+                .and_then(|c| c.stats().ok())
+                .map(CatalogCacheStatsView::from);
+            if tile_stats.is_some() || catalog_stats.is_some() {
+                let mut st = lock_unpoisoned(ctx.state);
+                if let Some(s) = tile_stats {
+                    st.stats = Some(s);
+                }
+                if let Some(cs) = catalog_stats {
+                    st.catalog_stats = Some(cs);
+                }
+                drop(st);
                 (ctx.wakeup)();
             }
         }
@@ -210,29 +266,45 @@ fn handle_disk_cmd(
             }
         }
         DiskCacheCmd::Clear => {
-            let Some(cache) = ctx.cache else {
+            if ctx.cache.is_none() && ctx.catalog_cache.is_none() {
                 lock_unpoisoned(ctx.state).busy = false;
                 return;
-            };
-            let res = cache.clear();
-            let stats = cache.stats().ok();
-            let succeeded = res.is_ok();
+            }
+            let mut errors = Vec::new();
+            let mut any_cleared = false;
+            let mut tile_stats = None;
+            if let Some(cache) = ctx.cache {
+                match cache.clear() {
+                    Ok(()) => any_cleared = true,
+                    Err(err) => errors.push(format!("tiles: {err}")),
+                }
+                tile_stats = cache.stats().ok();
+            }
+            let mut catalog_stats = None;
+            if let Some(cat) = ctx.catalog_cache {
+                match cat.clear() {
+                    Ok(()) => any_cleared = true,
+                    Err(err) => errors.push(format!("catalog: {err}")),
+                }
+                catalog_stats = cat.stats().ok().map(CatalogCacheStatsView::from);
+            }
+            let succeeded = errors.is_empty();
             {
                 let mut st = lock_unpoisoned(ctx.state);
                 st.busy = false;
-                if let Some(s) = stats {
+                if let Some(s) = tile_stats {
                     st.stats = Some(s);
                 }
-                match res {
-                    Ok(()) => {
-                        st.notice = Some(DiskCacheNotice::Cleared);
-                    }
-                    Err(err) => {
-                        st.notice = Some(DiskCacheNotice::ClearFailed(err.to_string()));
-                    }
+                if let Some(cs) = catalog_stats {
+                    st.catalog_stats = Some(cs);
+                }
+                if succeeded {
+                    st.notice = Some(DiskCacheNotice::Cleared);
+                } else {
+                    st.notice = Some(DiskCacheNotice::ClearFailed(errors.join("; ")));
                 }
             }
-            if succeeded {
+            if any_cleared {
                 ctx.clear_gen.fetch_add(1, Ordering::Release);
             }
             (ctx.wakeup)();
@@ -289,16 +361,18 @@ pub(super) struct DiskCacheWorker {
 impl DiskCacheWorker {
     pub(super) fn spawn(
         cache: Option<Arc<TileDiskCache>>,
+        catalog_cache: Option<Arc<CatalogDiskCache>>,
         paths: Option<StoragePaths>,
         wakeup: Wakeup,
         persistence_faults: Arc<PersistenceFaults>,
     ) -> Option<Self> {
-        if cache.is_none() && paths.is_none() {
+        if cache.is_none() && catalog_cache.is_none() && paths.is_none() {
             return None;
         }
         let state = Arc::new(Mutex::new(DiskCacheStatus {
-            available: cache.is_some(),
+            available: cache.is_some() || catalog_cache.is_some(),
             stats: None,
+            catalog_stats: None,
             busy: false,
             notice: None,
         }));
@@ -309,6 +383,7 @@ impl DiskCacheWorker {
         let worker = CommandWorker::try_spawn("veldmap-disk-cache-ui", move |rx| {
             let ctx = DiskWorkerCtx {
                 cache: cache.as_deref(),
+                catalog_cache: catalog_cache.as_deref(),
                 paths: paths.as_ref(),
                 wakeup: &wakeup,
                 state: &worker_state,

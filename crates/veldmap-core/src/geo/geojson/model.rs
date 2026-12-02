@@ -273,19 +273,6 @@ impl GeoJsonFeature {
         format!("feature_{index}")
     }
 
-    /// Return this feature's GeoJSON `properties` formatted as deterministic,
-    /// key-sorted `(key, display_value)` pairs without exposing `serde_json`
-    /// outside `veldmap-core`.
-    pub fn formatted_properties(&self) -> Vec<(String, String)> {
-        let mut pairs: Vec<(String, String)> = self
-            .properties
-            .iter()
-            .map(|(k, v)| (k.clone(), format_json_property_value(v)))
-            .collect();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        pairs
-    }
-
     /// Return this feature's GeoJSON `properties` converted into typed
     /// [`AttributeValue`] entries in deterministic key-sorted order without
     /// exposing `serde_json` outside `veldmap-core`.
@@ -324,26 +311,6 @@ impl GeoJsonFeature {
     /// [`crate::geo::FeatureTable::from_geojson`].
     pub(in crate::geo) fn raw_properties(&self) -> &Map<String, Value> {
         &self.properties
-    }
-}
-
-fn format_json_property_value(v: &Value) -> String {
-    const MAX_VALUE_CHARS: usize = 200;
-    let raw = match v {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(_) | Value::Object(_) => {
-            serde_json::to_string(v).unwrap_or_else(|_| "<object>".to_owned())
-        }
-    };
-    if raw.chars().count() > MAX_VALUE_CHARS {
-        let mut truncated: String = raw.chars().take(MAX_VALUE_CHARS - 1).collect();
-        truncated.push('…');
-        truncated
-    } else {
-        raw
     }
 }
 
@@ -519,26 +486,6 @@ pub(super) fn extract_feature_name(props: &Map<String, Value>) -> Option<String>
 mod tests {
     use super::*;
     use crate::geo::Ring;
-
-    #[test]
-    fn formatted_properties_sorts_keys_and_truncates_long_values() {
-        let long_str = "a".repeat(250);
-        let feat = GeoJsonFeature::new(
-            Some("Parcel".to_owned()),
-            GeoJsonGeometry::Point(GeoPoint::new(47.0, 39.0)),
-        )
-        .with_string_prop("zeta", long_str)
-        .with_f64_prop("area_ha", 12.5)
-        .with_string_prop("alpha", "wheat");
-
-        let props = feat.formatted_properties();
-        assert_eq!(props.len(), 3);
-        assert_eq!(props[0], ("alpha".to_owned(), "wheat".to_owned()));
-        assert_eq!(props[1], ("area_ha".to_owned(), "12.5".to_owned()));
-        assert_eq!(props[2].0, "zeta");
-        assert!(props[2].1.ends_with('…'));
-        assert_eq!(props[2].1.chars().count(), 200);
-    }
 
     #[test]
     fn hit_test_covers_polygon_with_hole_point_and_linestring() {

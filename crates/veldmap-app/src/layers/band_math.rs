@@ -3,16 +3,14 @@
 //! `veldmap_core::expr::BandExpr`, `DiffSign`, `QaMaskSchema`, and
 //! `ProductRecipe`.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use veldmap_core::domain::{
     ProductRecipe, QaMaskSchema, RecipeKind, default_ndvi_recipe, find_product_recipe,
 };
 use veldmap_core::expr::{CompiledBandExpr, DiffSign};
 use veldmap_core::geo::{CullFrustum, FootprintBounds};
 use veldmap_core::tile::StreamKey;
-use veldmap_storage::wire::{
-    QaMaskSchemaWire, deserialize_lossy_opt, deserialize_lossy_tagged_default,
-};
+use veldmap_storage::wire::{deserialize_lossy_opt, deserialize_lossy_tagged_default};
 
 use crate::band_math::{BandMathMode, clamp_rgb_gamma, colormap_id_from_name};
 use crate::colormap::ColormapId;
@@ -66,24 +64,11 @@ fn deserialize_default_scalar_range<'de, D: Deserializer<'de>>(
     Ok(Option::<(f64, f64)>::deserialize(deserializer)?.unwrap_or((f64::NAN, f64::NAN)))
 }
 
-mod serde_qa_schema {
-    use super::*;
-
-    pub(super) fn serialize<S: Serializer>(
-        schema: &QaMaskSchema,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        QaMaskSchemaWire::from(schema).serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<QaMaskSchema, D::Error> {
-        Ok(deserialize_lossy_opt::<D, QaMaskSchemaWire>(deserializer)?
-            .as_ref()
-            .map(QaMaskSchema::from)
-            .unwrap_or_else(QaMaskSchema::sentinel2_scl))
-    }
+fn deserialize_qa_schema<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<QaMaskSchema, D::Error> {
+    Ok(deserialize_lossy_opt::<D, QaMaskSchema>(deserializer)?
+        .unwrap_or_else(QaMaskSchema::sentinel2_scl))
 }
 
 /// Canonical persisted style descriptor for [`BandMathStyle`] (analogous to
@@ -113,7 +98,10 @@ pub(crate) struct BandMathStyleSpec {
     pub(crate) rgb_max: [f64; 3],
     pub(crate) default_rgb_range: ([f64; 3], [f64; 3]),
     pub(crate) rgb_gamma: f32,
-    #[serde(default = "QaMaskSchema::sentinel2_scl", with = "serde_qa_schema")]
+    #[serde(
+        default = "QaMaskSchema::sentinel2_scl",
+        deserialize_with = "deserialize_qa_schema"
+    )]
     pub(crate) qa_schema: QaMaskSchema,
     pub(crate) qa_mask_enabled: bool,
     pub(crate) qa_mask_bits: u32,

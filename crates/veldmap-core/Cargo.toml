@@ -16,6 +16,7 @@ glam.workspace = true
 proj4rs.workspace = true
 proj4wkt.workspace = true
 rstar.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

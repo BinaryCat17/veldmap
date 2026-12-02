@@ -3,10 +3,13 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use super::{MAX_EXPR_BANDS_DIFF, op};
 
 /// Sign convention for dual-epoch temporal scalar differencing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffSign {
     /// Post minus Pre (`Epoch B - Epoch A`, e.g. `ΔNDVI`).
     #[default]
@@ -458,6 +461,19 @@ impl BandExpr {
 impl fmt::Display for BandExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.format_expr())
+    }
+}
+
+impl Serialize for BandExpr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.format_expr())
+    }
+}
+
+impl<'de> Deserialize<'de> for BandExpr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 

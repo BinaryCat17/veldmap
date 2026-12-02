@@ -344,8 +344,8 @@ fn two_sweep_round_robin_isolates_remote_saturation_from_local_assets() {
     let budget = MemoryBudget::default();
     let tiff = Arc::new(
         TiffSource::open(
-            prefetcher.as_byte_source().expect("byte source"),
-            prefetcher.fingerprint().expect("fp"),
+            prefetcher.as_byte_source(),
+            prefetcher.fingerprint(),
             &budget,
             &shutdown,
         )

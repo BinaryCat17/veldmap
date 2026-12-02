@@ -1,22 +1,18 @@
-//! Canonical `serde` wire DTOs for `serde`-free [`veldmap_core`] domain types.
+//! Forward-compatible `serde` deserialization helpers and non-1:1 wire DTOs
+//! ([`SceneClockWire`]) shared across persisted JSON schemas.
 //!
-//! Defined once in `veldmap-storage` and re-exported to `veldmap-app` so
-//! `veldmap-core` stays permanently free of `serde` derives, `veldmap-app`
-//! stays free of `serde_json`, and wire schemas are never duplicated across
-//! crates.
+//! Domain types with 1:1 wire shapes (`BandExpr`, `DiffSign`, `QaMaskSchema`,
+//! `CustomTmParams`, `DatumPreset`, `LinearUnit`, `NodataOverride`) derive or
+//! implement `serde` directly in `veldmap-core`.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use veldmap_core::clock::{SceneClock, SceneEpochComparison, SceneTemporalMode, UtcDate};
-use veldmap_core::domain::{QaBitDef, QaClassDef, QaMaskSchema};
-use veldmap_core::expr::{BandExpr, BandExprError, DiffSign};
-use veldmap_core::geo::{CustomTmParams, DatumPreset, LinearUnit};
-use veldmap_core::tile::NodataOverride;
 
 /// Deserialize an `Option<T>` lossily: if the field is present with an unknown
-/// string or object variant from a newer VeldMap version, log a warning and
-/// return `Ok(None)` instead of failing the whole JSON file. Primitive type
-/// mismatches (numbers, booleans, arrays) return a serde error so corrupt files
-/// trigger `.corrupt` backup recovery.
+/// string or object variant from a newer additive `v1.x` VeldMap release, log
+/// a warning and return `Ok(None)` instead of failing the whole JSON file.
+/// Primitive type mismatches (numbers, booleans, arrays) return a serde error
+/// so corrupt files trigger `.corrupt` backup recovery.
 pub fn deserialize_lossy_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -45,8 +41,8 @@ where
 }
 
 /// Forward-compatible deserializer for string-encoded enums (e.g. settings):
-/// unknown string variants written by newer versions warn and fall back to
-/// `T::default()`, while non-string JSON (such as `123` or `{}`) errors so
+/// unknown string variants written by newer `v1.x` versions warn and fall back
+/// to `T::default()`, while non-string JSON (such as `123` or `{}`) errors so
 /// corrupt files trigger `.corrupt` backup recovery.
 pub fn deserialize_lossy_str_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -159,197 +155,8 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// BandExpr & DiffSign
-// ---------------------------------------------------------------------------
-
-/// Canonical string-encoded wire representation of [`BandExpr`]
-/// (e.g. `"(b0 - b1) / (b0 + b1)"`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BandExprWire(pub String);
-
-impl BandExprWire {
-    /// Construct from a compiled/valid [`BandExpr`].
-    #[must_use]
-    pub fn from_expr(expr: &BandExpr) -> Self {
-        Self(expr.format_expr())
-    }
-
-    /// Parse and validate into a bounded [`BandExpr`].
-    pub fn to_expr(&self) -> Result<BandExpr, BandExprError> {
-        BandExpr::parse(&self.0)
-    }
-}
-
-/// Canonical wire DTO for [`DiffSign`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffSignWire {
-    #[default]
-    PostMinusPre,
-    PreMinusPost,
-}
-
-impl From<DiffSign> for DiffSignWire {
-    fn from(sign: DiffSign) -> Self {
-        match sign {
-            DiffSign::PostMinusPre => Self::PostMinusPre,
-            DiffSign::PreMinusPost => Self::PreMinusPost,
-        }
-    }
-}
-
-impl From<DiffSignWire> for DiffSign {
-    fn from(wire: DiffSignWire) -> Self {
-        match wire {
-            DiffSignWire::PostMinusPre => Self::PostMinusPre,
-            DiffSignWire::PreMinusPost => Self::PreMinusPost,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// QaMaskSchema
-// ---------------------------------------------------------------------------
-
-/// Canonical wire DTO for [`QaClassDef`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaClassDefWire {
-    pub value: u8,
-    pub label: String,
-    #[serde(default)]
-    pub quick_toggle: bool,
-}
-
-impl From<&QaClassDef> for QaClassDefWire {
-    fn from(c: &QaClassDef) -> Self {
-        Self {
-            value: c.value,
-            label: c.label.clone(),
-            quick_toggle: c.quick_toggle,
-        }
-    }
-}
-
-impl From<&QaClassDefWire> for QaClassDef {
-    fn from(c: &QaClassDefWire) -> Self {
-        Self {
-            value: c.value,
-            label: c.label.clone(),
-            quick_toggle: c.quick_toggle,
-        }
-    }
-}
-
-/// Canonical wire DTO for [`QaBitDef`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QaBitDefWire {
-    pub bit: u8,
-    pub label: String,
-    #[serde(default)]
-    pub quick_toggle: bool,
-}
-
-impl From<&QaBitDef> for QaBitDefWire {
-    fn from(b: &QaBitDef) -> Self {
-        Self {
-            bit: b.bit,
-            label: b.label.clone(),
-            quick_toggle: b.quick_toggle,
-        }
-    }
-}
-
-impl From<&QaBitDefWire> for QaBitDef {
-    fn from(b: &QaBitDefWire) -> Self {
-        Self {
-            bit: b.bit,
-            label: b.label.clone(),
-            quick_toggle: b.quick_toggle,
-        }
-    }
-}
-
-/// Canonical wire DTO for [`QaMaskSchema`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum QaMaskSchemaWire {
-    ClassIndexMask {
-        id: String,
-        name: String,
-        #[serde(default)]
-        classes: Vec<QaClassDefWire>,
-        default_masked_bits: u32,
-    },
-    BitfieldMask {
-        id: String,
-        name: String,
-        #[serde(default)]
-        bits: Vec<QaBitDefWire>,
-        default_masked_bits: u32,
-    },
-}
-
-impl From<&QaMaskSchema> for QaMaskSchemaWire {
-    fn from(schema: &QaMaskSchema) -> Self {
-        match schema {
-            QaMaskSchema::ClassIndexMask {
-                id,
-                name,
-                classes,
-                default_masked_bits,
-            } => Self::ClassIndexMask {
-                id: id.clone(),
-                name: name.clone(),
-                classes: classes.iter().map(QaClassDefWire::from).collect(),
-                default_masked_bits: *default_masked_bits,
-            },
-            QaMaskSchema::BitfieldMask {
-                id,
-                name,
-                bits,
-                default_masked_bits,
-            } => Self::BitfieldMask {
-                id: id.clone(),
-                name: name.clone(),
-                bits: bits.iter().map(QaBitDefWire::from).collect(),
-                default_masked_bits: *default_masked_bits,
-            },
-        }
-    }
-}
-
-impl From<&QaMaskSchemaWire> for QaMaskSchema {
-    fn from(wire: &QaMaskSchemaWire) -> Self {
-        match wire {
-            QaMaskSchemaWire::ClassIndexMask {
-                id,
-                name,
-                classes,
-                default_masked_bits,
-            } => Self::ClassIndexMask {
-                id: id.clone(),
-                name: name.clone(),
-                classes: classes.iter().map(QaClassDef::from).collect(),
-                default_masked_bits: *default_masked_bits,
-            },
-            QaMaskSchemaWire::BitfieldMask {
-                id,
-                name,
-                bits,
-                default_masked_bits,
-            } => Self::BitfieldMask {
-                id: id.clone(),
-                name: name.clone(),
-                bits: bits.iter().map(QaBitDef::from).collect(),
-                default_masked_bits: *default_masked_bits,
-            },
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SceneClock
+// SceneClock (intentionally non-1:1: omits ephemeral `auto_stream_paused`,
+// writes both `active_unix_secs` and ISO `active_date` fallback, clamps mode)
 // ---------------------------------------------------------------------------
 
 /// Canonical wire DTO for [`SceneTemporalMode`].
@@ -455,168 +262,6 @@ impl From<&SceneClockWire> for SceneClock {
             clock.pin_comparison(SceneEpochComparison::from(comp));
         }
         clock
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Core Geo & Tile wire DTOs
-// ---------------------------------------------------------------------------
-
-/// Canonical wire DTO for [`LinearUnit`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LinearUnitWire {
-    Metre,
-    InternationalFoot,
-    UsSurveyFoot,
-}
-
-impl From<LinearUnit> for LinearUnitWire {
-    fn from(u: LinearUnit) -> Self {
-        match u {
-            LinearUnit::Metre => Self::Metre,
-            LinearUnit::InternationalFoot => Self::InternationalFoot,
-            LinearUnit::UsSurveyFoot => Self::UsSurveyFoot,
-        }
-    }
-}
-
-impl From<LinearUnitWire> for LinearUnit {
-    fn from(w: LinearUnitWire) -> Self {
-        match w {
-            LinearUnitWire::Metre => Self::Metre,
-            LinearUnitWire::InternationalFoot => Self::InternationalFoot,
-            LinearUnitWire::UsSurveyFoot => Self::UsSurveyFoot,
-        }
-    }
-}
-
-/// Canonical wire DTO for [`DatumPreset`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DatumPresetWire {
-    #[default]
-    Wgs84,
-    Pulkovo1942,
-}
-
-impl From<DatumPreset> for DatumPresetWire {
-    fn from(d: DatumPreset) -> Self {
-        match d {
-            DatumPreset::Wgs84 => Self::Wgs84,
-            DatumPreset::Pulkovo1942 => Self::Pulkovo1942,
-        }
-    }
-}
-
-impl From<DatumPresetWire> for DatumPreset {
-    fn from(w: DatumPresetWire) -> Self {
-        match w {
-            DatumPresetWire::Wgs84 => Self::Wgs84,
-            DatumPresetWire::Pulkovo1942 => Self::Pulkovo1942,
-        }
-    }
-}
-
-/// Canonical wire DTO for [`CustomTmParams`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CustomTmParamsWire {
-    pub name: String,
-    #[serde(default)]
-    pub datum: DatumPresetWire,
-    pub central_meridian_deg: f64,
-    pub origin_lat_deg: f64,
-    pub scale: f64,
-    pub false_easting_m: f64,
-    pub false_northing_m: f64,
-    pub unit: LinearUnitWire,
-}
-
-impl From<&CustomTmParams> for CustomTmParamsWire {
-    fn from(params: &CustomTmParams) -> Self {
-        Self {
-            name: params.name.clone(),
-            datum: DatumPresetWire::from(params.datum),
-            central_meridian_deg: params.central_meridian_deg,
-            origin_lat_deg: params.origin_lat_deg,
-            scale: params.scale,
-            false_easting_m: params.false_easting_m,
-            false_northing_m: params.false_northing_m,
-            unit: LinearUnitWire::from(params.unit),
-        }
-    }
-}
-
-impl From<&CustomTmParamsWire> for CustomTmParams {
-    fn from(saved: &CustomTmParamsWire) -> Self {
-        Self {
-            name: saved.name.clone(),
-            datum: DatumPreset::from(saved.datum),
-            central_meridian_deg: saved.central_meridian_deg,
-            origin_lat_deg: saved.origin_lat_deg,
-            scale: saved.scale,
-            false_easting_m: saved.false_easting_m,
-            false_northing_m: saved.false_northing_m,
-            unit: LinearUnit::from(saved.unit),
-        }
-    }
-}
-
-/// Canonical forward-compatible wire DTO for [`NodataOverride`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum NodataOverrideWire {
-    #[default]
-    Source,
-    Value {
-        value: f64,
-    },
-    Disabled,
-}
-
-impl NodataOverrideWire {
-    #[must_use]
-    pub const fn is_source(self) -> bool {
-        matches!(self, Self::Source)
-    }
-
-    #[must_use]
-    pub fn from_domain(value: NodataOverride) -> Self {
-        match value {
-            NodataOverride::Source => Self::Source,
-            NodataOverride::Value(v) if v.is_finite() => Self::Value { value: v },
-            NodataOverride::Value(_) => Self::Source,
-            NodataOverride::Disabled => Self::Disabled,
-        }
-    }
-
-    #[must_use]
-    pub fn to_domain(self) -> NodataOverride {
-        match self {
-            Self::Source => NodataOverride::Source,
-            Self::Value { value } if value.is_finite() => NodataOverride::Value(value),
-            Self::Value { .. } => NodataOverride::Source,
-            Self::Disabled => NodataOverride::Disabled,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for NodataOverrideWire {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            mode: Option<String>,
-            value: Option<f64>,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        Ok(match raw.mode.as_deref() {
-            Some("value") => match raw.value {
-                Some(v) if v.is_finite() => Self::Value { value: v },
-                _ => Self::Source,
-            },
-            Some("disabled") => Self::Disabled,
-            _ => Self::Source,
-        })
     }
 }
 

@@ -17,9 +17,7 @@ use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 use veldmap_storage::wire::deserialize_lossy_str_default;
-use veldmap_storage::{
-    StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
-};
+use veldmap_storage::{StorageError, StoragePaths, write_json_durable_private};
 
 use crate::layers::default_true;
 
@@ -371,12 +369,25 @@ impl AppSettings {
             .saturating_mul(1024 * 1024)
     }
 
+    /// Load settings from `paths.settings_path()`, backing up corrupt JSON to
+    /// `settings.json.corrupt` while leaving newer-schema files untouched.
+    pub(super) fn load_or_default_checked(
+        paths: &StoragePaths,
+    ) -> veldmap_storage::VersionedJsonLoad<Self> {
+        let mut loaded: veldmap_storage::VersionedJsonLoad<Self> =
+            veldmap_storage::read_versioned_json_or_default_with_backup(
+                &paths.settings_path(),
+                SETTINGS_SCHEMA_VERSION,
+            );
+        loaded.value.normalize();
+        loaded
+    }
+
     /// Load settings from `paths.settings_path()`, falling back to defaults if
     /// missing or malformed (backing up corrupt JSON to `settings.json.corrupt`).
+    #[cfg(test)]
     pub(super) fn load_or_default(paths: &StoragePaths) -> Self {
-        let mut settings: Self = read_json_or_default_with_backup(&paths.settings_path());
-        settings.normalize();
-        settings
+        Self::load_or_default_checked(paths).value
     }
 
     /// Persist settings durably via `write_json_durable_private` (`0600` on

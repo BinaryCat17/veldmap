@@ -237,7 +237,7 @@ fn project_file_v1_skips_unknown_layer_kind_remaps_intra_layer_swipe_and_preserv
     let tmp = TestTempDir::new("project-v1-forward");
     let proj_path = tmp.path().join("forward.veldmap.json");
     let raw = r#"{
-        "version": 99,
+        "version": 1,
         "open_layers": [
             { "kind": "future_eopf_zarr_v4", "url": "https://example.org/a.zarr" },
             {

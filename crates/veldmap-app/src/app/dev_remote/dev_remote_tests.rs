@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use veldmap_storage::read_json_limited;
 use veldmap_storage::test_support::TestTempDir;
-use veldmap_storage::{from_json_str, read_json_limited, to_json_string};
 
 use super::client::{CtlCliOutcome, parse_ctl_args, send_command_via_discovery};
 use super::executor::{build_input_steps, resolve_and_validate_screenshot_path};
@@ -108,9 +108,9 @@ fn protocol_roundtrips_every_command_and_redacts_token_in_debug() {
         assert!(req_dbg.contains("[REDACTED]"));
         assert!(!req_dbg.contains("secret-bearer-123"));
 
-        let wire = to_json_string(&req).expect("serialize request");
+        let wire = serde_json::to_string(&req).expect("serialize request");
         assert!(!wire.contains('\n'));
-        let decoded: RemoteRequest = from_json_str(&wire).expect("deserialize request");
+        let decoded: RemoteRequest = serde_json::from_str(&wire).expect("deserialize request");
         assert_eq!(decoded, req);
     }
 
@@ -167,8 +167,9 @@ fn protocol_roundtrips_every_command_and_redacts_token_in_debug() {
         gpu_fault: None,
         persistence_fault: None,
     })));
-    let resp_wire = to_json_string(&state_resp).expect("serialize state response");
-    let resp_back: RemoteResponse = from_json_str(&resp_wire).expect("deserialize state response");
+    let resp_wire = serde_json::to_string(&state_resp).expect("serialize state response");
+    let resp_back: RemoteResponse =
+        serde_json::from_str(&resp_wire).expect("deserialize state response");
     assert_eq!(resp_back, state_resp);
 }
 
@@ -479,7 +480,7 @@ fn loopback_server_enforces_auth_limits_http_rejection_and_clean_shutdown() {
             .expect("write http");
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).expect("read reply");
-        let resp: RemoteResponse = from_json_str(line.trim()).expect("parse reply");
+        let resp: RemoteResponse = serde_json::from_str(line.trim()).expect("parse reply");
         assert!(!resp.ok);
         assert!(
             resp.error
@@ -495,11 +496,11 @@ fn loopback_server_enforces_auth_limits_http_rejection_and_clean_shutdown() {
             command: RemoteCommand::Ping,
         };
         let mut s = TcpStream::connect(addr).expect("connect bad token");
-        let wire = format!("{}\n", to_json_string(&bad_req).expect("json"));
+        let wire = format!("{}\n", serde_json::to_string(&bad_req).expect("json"));
         s.write_all(wire.as_bytes()).expect("write bad token");
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).expect("read reply");
-        let resp: RemoteResponse = from_json_str(line.trim()).expect("parse reply");
+        let resp: RemoteResponse = serde_json::from_str(line.trim()).expect("parse reply");
         assert!(!resp.ok);
         assert!(
             resp.error
@@ -517,7 +518,7 @@ fn loopback_server_enforces_auth_limits_http_rejection_and_clean_shutdown() {
         s.write_all(&exact).expect("write exact boundary");
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).expect("read reply");
-        let resp: RemoteResponse = from_json_str(line.trim()).expect("parse reply");
+        let resp: RemoteResponse = serde_json::from_str(line.trim()).expect("parse reply");
         assert!(!resp.ok);
         assert!(
             resp.error
@@ -533,7 +534,7 @@ fn loopback_server_enforces_auth_limits_http_rejection_and_clean_shutdown() {
         let _ = s.write_all(b"\n");
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).expect("read reply");
-        let resp: RemoteResponse = from_json_str(line.trim()).expect("parse reply");
+        let resp: RemoteResponse = serde_json::from_str(line.trim()).expect("parse reply");
         assert!(!resp.ok);
         assert!(resp.error.as_deref().is_some_and(|e| e.contains("limit")));
     }

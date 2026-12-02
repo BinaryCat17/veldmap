@@ -889,7 +889,7 @@ impl eframe::App for VeldmapApp {
         self.scene.begin_frame(&self.device, &self.queue);
 
         if self.storage.poll_clear_completed() {
-            self.scene.retry_live_and_reconcile();
+            self.scene.on_disk_cache_cleared();
             needs_repaint = true;
         }
 

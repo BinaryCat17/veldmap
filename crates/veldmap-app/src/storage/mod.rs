@@ -43,19 +43,23 @@ pub(crate) struct AppStorage {
     settings: AppSettings,
     session: AppSession,
     sites: SavedSitesFile,
+    settings_read_only: bool,
+    session_read_only: bool,
+    sites_read_only: bool,
     disk_cache: Option<Arc<TileDiskCache>>,
     catalog_cache: Option<Arc<CatalogDiskCache>>,
     disk_worker: Option<DiskCacheWorker>,
     persistence_faults: Arc<PersistenceFaults>,
-    last_stats_write_gen: u64,
+    last_tile_write_gen: u64,
+    last_catalog_write_gen: u64,
     last_stats_refresh: Option<Instant>,
     last_handled_clear_gen: u64,
 }
 
 impl AppStorage {
     /// Load persisted user settings, session state, and saved Sites, and open
-    /// the shared SQLite WAL tile disk cache under `paths` (or platform
-    /// defaults when `None`).
+    /// the shared SQLite WAL tile & catalog disk caches under `paths` (or
+    /// platform defaults when `None`).
     pub(crate) fn open(wakeup: Wakeup, paths: Option<StoragePaths>) -> Self {
         let resolved_paths = paths.or_else(|| match StoragePaths::system_default() {
             Ok(p) => Some(p),
@@ -68,20 +72,46 @@ impl AppStorage {
             }
         });
 
-        let settings = resolved_paths
-            .as_ref()
-            .map(AppSettings::load_or_default)
-            .unwrap_or_default();
+        let persistence_faults = Arc::new(PersistenceFaults::default());
 
-        let session = resolved_paths
-            .as_ref()
-            .map(AppSession::load_or_default)
-            .unwrap_or_default();
+        let (settings, settings_read_only) = match resolved_paths.as_ref() {
+            Some(p) => {
+                let loaded = AppSettings::load_or_default_checked(p);
+                if let Some(found) = loaded.unsupported_future_version {
+                    persistence_faults.add_schema_warning(format!(
+                        "settings.json uses schema v{found} (this VeldMap supports v1); using defaults without modifying the file"
+                    ));
+                }
+                (loaded.value, loaded.unsupported_future_version.is_some())
+            }
+            None => (AppSettings::default(), false),
+        };
 
-        let sites = resolved_paths
-            .as_ref()
-            .map(SavedSitesFile::load_or_default)
-            .unwrap_or_default();
+        let (session, session_read_only) = match resolved_paths.as_ref() {
+            Some(p) => {
+                let loaded = AppSession::load_or_default_checked(p);
+                if let Some(found) = loaded.unsupported_future_version {
+                    persistence_faults.add_schema_warning(format!(
+                        "session.json uses schema v{found} (this VeldMap supports v1); using defaults without modifying the file"
+                    ));
+                }
+                (loaded.value, loaded.unsupported_future_version.is_some())
+            }
+            None => (AppSession::default(), false),
+        };
+
+        let (sites, sites_read_only) = match resolved_paths.as_ref() {
+            Some(p) => {
+                let loaded = SavedSitesFile::load_or_default_checked(p);
+                if let Some(found) = loaded.unsupported_future_version {
+                    persistence_faults.add_schema_warning(format!(
+                        "sites.json uses schema v{found} (this VeldMap supports v1); using defaults without modifying the file"
+                    ));
+                }
+                (loaded.value, loaded.unsupported_future_version.is_some())
+            }
+            None => (SavedSitesFile::default(), false),
+        };
 
         let disk_cache = resolved_paths.as_ref().and_then(|p| {
             match TileDiskCache::open(p.tile_cache_db_path(), settings.disk_cache_max_bytes()) {
@@ -110,9 +140,9 @@ impl AppStorage {
             }
         });
 
-        let persistence_faults = Arc::new(PersistenceFaults::default());
         let disk_worker = DiskCacheWorker::spawn(
             disk_cache.as_ref().map(Arc::clone),
+            catalog_cache.as_ref().map(Arc::clone),
             resolved_paths.clone(),
             wakeup,
             Arc::clone(&persistence_faults),
@@ -123,11 +153,15 @@ impl AppStorage {
             settings,
             session,
             sites,
+            settings_read_only,
+            session_read_only,
+            sites_read_only,
             disk_cache,
             catalog_cache,
             disk_worker,
             persistence_faults,
-            last_stats_write_gen: 0,
+            last_tile_write_gen: 0,
+            last_catalog_write_gen: 0,
             last_stats_refresh: None,
             last_handled_clear_gen: 0,
         }
@@ -213,6 +247,9 @@ impl AppStorage {
     }
 
     fn save_session(&self) {
+        if self.session_read_only {
+            return;
+        }
         self.persist_with_fallback(
             "session",
             |worker| worker.request_save_session(self.session.clone()),
@@ -222,6 +259,9 @@ impl AppStorage {
     }
 
     fn save_sites(&self) {
+        if self.sites_read_only {
+            return;
+        }
         self.persist_with_fallback(
             "saved sites",
             |worker| worker.request_save_sites(self.sites.clone()),
@@ -291,6 +331,9 @@ impl AppStorage {
     /// [`worker::DiskCacheWorker`], falling back to direct write only if the
     /// worker is unavailable.
     fn save_settings(&self) {
+        if self.settings_read_only {
+            return;
+        }
         self.persist_with_fallback(
             "user settings",
             |worker| worker.request_save_settings(self.settings.clone()),
@@ -325,19 +368,29 @@ impl AppStorage {
 
     /// Event-driven disk-cache stats refresh: triggers an async stats query
     /// only when `force_refresh` is `true` (e.g. Settings just opened) or when
-    /// `TileDiskCache::write_generation()` advances and at least
-    /// `DISK_STATS_REFRESH_INTERVAL` has elapsed (zero idle queries/repaints).
+    /// `TileDiskCache::write_generation()` / `CatalogDiskCache::write_generation()`
+    /// advances and at least `DISK_STATS_REFRESH_INTERVAL` has elapsed.
     pub(crate) fn maybe_refresh_disk_stats(&mut self, force_refresh: bool) {
-        let (Some(worker), Some(cache)) = (&self.disk_worker, &self.disk_cache) else {
+        let Some(worker) = &self.disk_worker else {
             return;
         };
-        let write_gen = cache.write_generation();
+        if self.disk_cache.is_none() && self.catalog_cache.is_none() {
+            return;
+        }
+        let tile_gen = self.disk_cache.as_ref().map_or(0, |c| c.write_generation());
+        let catalog_gen = self
+            .catalog_cache
+            .as_ref()
+            .map_or(0, |c| c.write_generation());
         let now = Instant::now();
         let interval_elapsed = self
             .last_stats_refresh
             .is_none_or(|t| now.duration_since(t) >= DISK_STATS_REFRESH_INTERVAL);
-        if force_refresh || (write_gen != self.last_stats_write_gen && interval_elapsed) {
-            self.last_stats_write_gen = write_gen;
+        let changed =
+            tile_gen != self.last_tile_write_gen || catalog_gen != self.last_catalog_write_gen;
+        if force_refresh || (changed && interval_elapsed) {
+            self.last_tile_write_gen = tile_gen;
+            self.last_catalog_write_gen = catalog_gen;
             self.last_stats_refresh = Some(now);
             worker.request_refresh();
         }

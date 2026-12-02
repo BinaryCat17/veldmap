@@ -34,11 +34,19 @@ pub(super) fn show_cache_tab(
             let used_mb = (stats.payload_bytes as f64) / (1024.0 * 1024.0);
             let cap_mb = (stats.max_bytes as f64) / (1024.0 * 1024.0);
             ui.monospace(format!(
-                "Cached: {} tiles · {:.1} MiB / {:.0} MiB",
+                "Tiles: {} tiles · {:.1} MiB / {:.0} MiB",
                 stats.tile_count, used_mb, cap_mb
             ));
-        } else {
+        } else if disk_status.catalog_stats.is_none() {
             ui.label(egui::RichText::new("Loading cache statistics…").weak());
+        }
+        if let Some(cstats) = disk_status.catalog_stats {
+            let used_mb = (cstats.payload_bytes as f64) / (1024.0 * 1024.0);
+            let cap_mb = (cstats.max_bytes as f64) / (1024.0 * 1024.0);
+            ui.monospace(format!(
+                "Catalog & Geocoder: {} pages · {:.1} MiB / {:.0} MiB",
+                cstats.page_count, used_mb, cap_mb
+            ));
         }
     } else {
         ui.label(egui::RichText::new("Disk cache unavailable in this session.").weak());

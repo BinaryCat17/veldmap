@@ -370,7 +370,8 @@ fn format_geographic_wkt1(datum: Datum, epsg: Option<u16>, label: &str) -> Strin
 }
 
 /// Datum preset choice for custom Transverse Mercator definitions (e.g., MSK-xx).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DatumPreset {
     #[default]
     Wgs84,
@@ -395,9 +396,10 @@ impl DatumPreset {
 
 /// User-configurable Transverse Mercator projection parameters (unlocking all
 /// regional MSK-xx zones, custom survey grids, and GeoTIFF user-defined TM).
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CustomTmParams {
     pub name: String,
+    #[serde(default)]
     pub datum: DatumPreset,
     pub central_meridian_deg: f64,
     pub origin_lat_deg: f64,

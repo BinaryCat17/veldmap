@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use veldmap_storage::{StoragePaths, from_json_str, read_json_limited, to_json_string};
+use veldmap_storage::{StoragePaths, read_json_limited};
 
 use super::protocol::{
     DiscoveryRecord, MAX_DISCOVERY_FILE_BYTES, MAX_RESPONSE_LINE_BYTES, PROTOCOL_VERSION,
@@ -88,7 +88,7 @@ pub fn send_command_to_loopback(
         token: token.to_owned(),
         command,
     };
-    let mut wire = to_json_string(&request)
+    let mut wire = serde_json::to_string(&request)
         .map_err(|err| format!("failed to serialize request JSON: {err}"))?;
     wire.push('\n');
     stream
@@ -119,7 +119,7 @@ pub fn send_command_to_loopback(
     }
     let line =
         std::str::from_utf8(&buf).map_err(|_| "server response is not valid UTF-8".to_owned())?;
-    from_json_str::<RemoteResponse>(line)
+    serde_json::from_str::<RemoteResponse>(line)
         .map_err(|err| format!("failed to parse server JSON response: {err}"))
 }
 
@@ -601,7 +601,7 @@ pub fn run_process_cli() -> std::process::ExitCode {
 
     match send_command_via_discovery(&discovery_path, command) {
         Ok(resp) => {
-            match to_json_string(&resp) {
+            match serde_json::to_string(&resp) {
                 Ok(line) => println!("{line}"),
                 Err(err) => {
                     eprintln!("error: failed to format response JSON: {err}");

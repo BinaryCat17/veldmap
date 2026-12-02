@@ -167,16 +167,8 @@ pub(super) fn open_remote_cog_source(
     budget: &MemoryBudget,
     cancel: &CancelToken,
 ) -> Result<(Arc<dyn RasterSource>, Frame), OpenRasterError> {
-    let fingerprint = prefetcher.fingerprint().ok_or_else(|| {
-        OpenRasterError::other(
-            "remote transport does not expose a byte-stream fingerprint".to_owned(),
-        )
-    })?;
-    let byte_source = prefetcher.as_byte_source().ok_or_else(|| {
-        OpenRasterError::other(
-            "remote transport does not expose a positioned ByteSource".to_owned(),
-        )
-    })?;
+    let fingerprint = prefetcher.fingerprint();
+    let byte_source = prefetcher.as_byte_source();
     let OpenedRaster { source, .. } = open_raster_with_options(
         byte_source,
         fingerprint,

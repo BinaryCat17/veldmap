@@ -868,30 +868,14 @@ pub(super) fn format_band_label(info: &BandInfo) -> String {
     }
 }
 
-mod serde_nodata_override {
-    use serde::{Deserializer, Serialize, Serializer};
-    use veldmap_core::tile::NodataOverride;
-    use veldmap_storage::wire::{NodataOverrideWire, deserialize_lossy_opt};
+fn is_nodata_source_default(value: &NodataOverride) -> bool {
+    value.is_source_default()
+}
 
-    pub(super) fn is_source_default(value: &NodataOverride) -> bool {
-        value.is_source_default()
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        value: &NodataOverride,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        NodataOverrideWire::from_domain(*value).serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<NodataOverride, D::Error> {
-        Ok(
-            deserialize_lossy_opt::<D, NodataOverrideWire>(deserializer)?
-                .map_or(NodataOverride::Source, NodataOverrideWire::to_domain),
-        )
-    }
+fn deserialize_nodata_override<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NodataOverride, D::Error> {
+    Ok(deserialize_lossy_opt::<D, NodataOverride>(deserializer)?.unwrap_or(NodataOverride::Source))
 }
 
 /// Canonical domain snapshot of a layer's analytical rendering style used for
@@ -925,8 +909,8 @@ pub(crate) struct LayerStyleSpec {
     /// Decode-time user NoData / black-collar override.
     #[serde(
         default,
-        skip_serializing_if = "serde_nodata_override::is_source_default",
-        with = "serde_nodata_override"
+        skip_serializing_if = "is_nodata_source_default",
+        deserialize_with = "deserialize_nodata_override"
     )]
     pub(crate) nodata_override: NodataOverride,
 }

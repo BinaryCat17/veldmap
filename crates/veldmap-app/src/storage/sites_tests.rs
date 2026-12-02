@@ -282,24 +282,31 @@ fn sites_file_enforces_v1_version_validation_forward_compat_and_max_cap() {
         );
     }
 
-    // Forward-compat "version": 99 loads cleanly and normalizes back to v1 on save.
+    // Additive v1.x sites file loads cleanly and deduplicates by ID.
     let _ = std::fs::remove_file(&backup);
     std::fs::write(
         &sites_path,
         r#"{
-          "version": 99,
+          "version": 1,
           "sites": [
-            { "id": "alpha", "name": "Alpha Site", "workspace": {} },
+            { "id": "alpha", "name": "Alpha Site", "workspace": {}, "future_flag": true },
             { "id": "alpha", "name": "Duplicate Alpha", "workspace": {} }
           ]
         }"#,
     )
-    .expect("write v99 sites.json");
+    .expect("write additive v1 sites.json");
     let loaded = SavedSitesFile::load_or_default(&paths);
-    assert!(!backup.exists(), "version 99 must not trigger .corrupt");
+    assert!(!backup.exists(), "additive v1 must not trigger .corrupt");
     assert_eq!(loaded.version, SITES_SCHEMA_VERSION);
     assert_eq!(loaded.sites.len(), 1);
     assert_eq!(loaded.sites[0].name, "Alpha Site");
+
+    // Newer major version (> 1) leaves sites.json untouched without `.corrupt`.
+    std::fs::write(&sites_path, r#"{ "version": 2, "sites": [] }"#).expect("write v2 sites.json");
+    let v2 = SavedSitesFile::load_or_default_checked(&paths);
+    assert!(!backup.exists(), "version 2 must not trigger .corrupt");
+    assert!(sites_path.exists());
+    assert_eq!(v2.unsupported_future_version, Some(2));
 
     // MAX_SAVED_SITES (64) cap is strictly enforced in SavedSitesFile::normalize().
     let mut capped = SavedSitesFile::default();

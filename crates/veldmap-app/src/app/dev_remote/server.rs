@@ -24,10 +24,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use veldmap_core::sync::Wakeup;
-use veldmap_storage::{
-    from_json_str, generate_ephemeral_token, read_json_limited, to_json_string,
-    write_json_durable_private,
-};
+use veldmap_storage::{generate_ephemeral_token, read_json_limited, write_json_durable_private};
 
 use super::protocol::{
     DiscoveryRecord, MAX_DISCOVERY_FILE_BYTES, MAX_REQUEST_LINE_BYTES, PROTOCOL_VERSION,
@@ -324,7 +321,7 @@ fn read_bounded_line(
 }
 
 fn write_response_line(stream: &mut TcpStream, response: &RemoteResponse) {
-    let Ok(mut wire) = to_json_string(response) else {
+    let Ok(mut wire) = serde_json::to_string(response) else {
         return;
     };
     wire.push('\n');
@@ -371,7 +368,7 @@ fn handle_client(
         }
     };
 
-    let req: RemoteRequest = match from_json_str(&line) {
+    let req: RemoteRequest = match serde_json::from_str(&line) {
         Ok(req) => req,
         Err(err) => {
             write_response_line(

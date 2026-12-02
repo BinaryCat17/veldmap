@@ -1,7 +1,7 @@
 //! Bounded stack-machine [`BandExpr`] AST, bytecode compiler, and native-`f64`
 //! evaluator.
 //!
-//! Replaces closed `BandMathFormula` enums with a pure, `serde`-free,
+//! Replaces closed `BandMathFormula` enums with a pure,
 //! allocation-free-at-eval-time expression engine strictly bounded to:
 //! - `<= 4` input bands for single-epoch evaluation (`MAX_EXPR_BANDS_SINGLE`)
 //! - `<= 3` input bands for dual-epoch temporal diffing (`MAX_EXPR_BANDS_DIFF`)

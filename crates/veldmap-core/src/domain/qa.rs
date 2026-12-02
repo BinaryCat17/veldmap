@@ -12,6 +12,8 @@
 //! Landsat `QA_PIXEL` Fill bit `1`) are masked as `1u` rather than discarded
 //! into `0u` (clear/uncovered).
 
+use serde::{Deserialize, Serialize};
+
 /// Default Sentinel-2 L2A `SCL` cloud/shadow/nodata mask bitmask
 /// (classes `0, 1, 3, 8, 9, 10`).
 pub const DEFAULT_SENTINEL2_SCL_MASK_BITS: u32 =
@@ -27,35 +29,39 @@ pub const DEFAULT_LANDSAT_QA_PIXEL_MASK_BITS: u32 =
 pub const MAX_QA_CLASS_INDEX: u32 = 32;
 
 /// Descriptor for one discrete class in [`QaMaskSchema::ClassIndexMask`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QaClassDef {
     /// Raw unsigned integer class value (`0..32`).
     pub value: u8,
     /// Human-readable class label (e.g. `"Cloud High Prob."`).
     pub label: String,
     /// Whether this class is surfaced in quick/primary QA toggle controls.
+    #[serde(default)]
     pub quick_toggle: bool,
 }
 
 /// Descriptor for one flag bit in [`QaMaskSchema::BitfieldMask`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QaBitDef {
     /// Zero-based bit index (`0..32`).
     pub bit: u8,
     /// Human-readable flag label (e.g. `"Cloud Shadow"`).
     pub label: String,
     /// Whether this flag is surfaced in quick/primary QA toggle controls.
+    #[serde(default)]
     pub quick_toggle: bool,
 }
 
 /// Data-driven QA / cloud masking schema evaluated directly against unsigned
 /// integer QA tiles (`R8Uint` / `R16Uint`, with `R32Uint` reserved for v1.1).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QaMaskSchema {
     /// Mask pixel when `raw < 32 && (active_mask_bits & (1u32 << raw)) != 0`.
     ClassIndexMask {
         id: String,
         name: String,
+        #[serde(default)]
         classes: Vec<QaClassDef>,
         default_masked_bits: u32,
     },
@@ -63,6 +69,7 @@ pub enum QaMaskSchema {
     BitfieldMask {
         id: String,
         name: String,
+        #[serde(default)]
         bits: Vec<QaBitDef>,
         default_masked_bits: u32,
     },

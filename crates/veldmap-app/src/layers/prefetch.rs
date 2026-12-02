@@ -70,13 +70,13 @@ impl RemotePrefetcher {
     }
 
     /// Deterministic content fingerprint for single-file HTTP Range sources.
-    pub(crate) fn fingerprint(&self) -> Option<SourceFingerprint> {
-        Some(self.inner.fingerprint())
+    pub(crate) fn fingerprint(&self) -> SourceFingerprint {
+        self.inner.fingerprint()
     }
 
     /// Borrow/clone this transport as a positioned [`ByteSource`].
-    pub(crate) fn as_byte_source(&self) -> Option<Arc<dyn ByteSource>> {
-        Some(Arc::new(self.inner.as_ref().clone()))
+    pub(crate) fn as_byte_source(&self) -> Arc<dyn ByteSource> {
+        Arc::new(self.inner.as_ref().clone())
     }
 
     /// Release any open-time pinned header buffer after IFD/metadata parsing
@@ -204,8 +204,8 @@ mod tests {
         let prefetcher =
             RemotePrefetcher::open_http_range_blocking(&net, &url, Vec::new(), &cancel)
                 .expect("open http range");
-        let fp = prefetcher.fingerprint().expect("range fingerprint");
-        let byte_src = prefetcher.as_byte_source().expect("byte source");
+        let fp = prefetcher.fingerprint();
+        let byte_src = prefetcher.as_byte_source();
         let opened =
             open_raster_with_options(byte_src, fp, OpenRasterOptions::default(), &budget, &cancel)
                 .expect("open tiff");

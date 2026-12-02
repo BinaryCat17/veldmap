@@ -484,6 +484,10 @@ impl CatalogProvider for EarthSearchCatalogProvider {
     ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>> {
         Box::pin(self.hydrate_items_inner(item_ids, cancel))
     }
+
+    fn clear_memory_cache(&self) {
+        EarthSearchCatalogProvider::clear_memory_cache(self);
+    }
 }
 
 fn build_tier1_query(cell: &CatalogCell, month: YearMonth) -> StacSearchQuery {

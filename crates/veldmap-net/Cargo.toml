@@ -12,6 +12,7 @@ test-support = ["tokio/io-util", "tokio/net"]
 blake3.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

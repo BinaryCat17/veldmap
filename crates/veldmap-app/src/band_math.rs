@@ -7,38 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 use veldmap_core::expr::{BandExpr, CompiledBandExpr, DiffSign, MAX_EXPR_BANDS_SINGLE};
+use veldmap_storage::wire::deserialize_lossy_str_default;
 
 use crate::colormap::ColormapId;
-
-mod serde_band_expr {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use veldmap_core::expr::BandExpr;
-    use veldmap_storage::wire::BandExprWire;
-
-    pub(super) fn serialize<S: Serializer>(expr: &BandExpr, ser: S) -> Result<S::Ok, S::Error> {
-        BandExprWire::from_expr(expr).serialize(ser)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<BandExpr, D::Error> {
-        let wire = BandExprWire::deserialize(de)?;
-        wire.to_expr().map_err(serde::de::Error::custom)
-    }
-}
-
-mod serde_diff_sign {
-    use serde::{Deserializer, Serialize, Serializer};
-    use veldmap_core::expr::DiffSign;
-    use veldmap_storage::wire::{DiffSignWire, deserialize_lossy_str_default};
-
-    pub(super) fn serialize<S: Serializer>(sign: &DiffSign, ser: S) -> Result<S::Ok, S::Error> {
-        DiffSignWire::from(*sign).serialize(ser)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<DiffSign, D::Error> {
-        let wire: DiffSignWire = deserialize_lossy_str_default(de)?;
-        Ok(DiffSign::from(wire))
-    }
-}
 
 /// Minimum supported RGB composite display gamma.
 const MIN_RGB_GAMMA: f32 = 0.2;
@@ -79,9 +50,8 @@ pub(crate) fn colormap_id_from_name(name: &str) -> ColormapId {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum BandMathMode {
     Scalar {
-        #[serde(with = "serde_band_expr")]
         expr: BandExpr,
-        #[serde(default, with = "serde_diff_sign")]
+        #[serde(default, deserialize_with = "deserialize_lossy_str_default")]
         diff_sign: DiffSign,
     },
     Rgb,

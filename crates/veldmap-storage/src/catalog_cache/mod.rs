@@ -10,6 +10,7 @@ mod schema;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use veldmap_core::sync::{CancelToken, lock_unpoisoned};
@@ -73,10 +74,18 @@ impl CatalogDbState {
 pub struct CatalogDiskCache {
     path: Option<PathBuf>,
     max_bytes: u64,
+    write_gen: AtomicU64,
     state: Mutex<CatalogDbState>,
 }
 
 impl CatalogDiskCache {
+    /// Monotonically increasing write generation incremented on mutations
+    /// (`put_if_uncancelled`, `prune_expired`, `clear`, and corruption recovery)
+    /// so UI stats refresh only when catalog disk contents change.
+    pub fn write_generation(&self) -> u64 {
+        self.write_gen.load(Ordering::Acquire)
+    }
+
     /// Open or create a file-backed `catalog.sqlite3` database at `path` with
     /// byte-budget cap `max_bytes`.
     pub fn open(path: impl AsRef<Path>, max_bytes: u64) -> Result<Self, StorageError> {
@@ -103,6 +112,7 @@ impl CatalogDiskCache {
         Ok(Self {
             path: Some(path),
             max_bytes,
+            write_gen: AtomicU64::new(0),
             state: Mutex::new(CatalogDbState {
                 conn: Some(conn),
                 last_ts_ms: max_ts,
@@ -118,6 +128,7 @@ impl CatalogDiskCache {
         Ok(Self {
             path: None,
             max_bytes,
+            write_gen: AtomicU64::new(0),
             state: Mutex::new(CatalogDbState {
                 conn: Some(conn),
                 last_ts_ms: max_ts,
@@ -144,6 +155,7 @@ impl CatalogDiskCache {
             Ok((fresh, max_ts)) => {
                 state.conn = Some(fresh);
                 state.last_ts_ms = max_ts;
+                self.write_gen.fetch_add(1, Ordering::Release);
                 true
             }
             Err(recreate_err) => {
@@ -233,7 +245,10 @@ impl CatalogDiskCache {
             )
         };
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.write_gen.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
             Err(err) if self.recover_if_corrupt(&mut state, &err) => {
                 let ts_retry = state.next_ts_ms();
                 let conn = state.conn_mut()?;
@@ -246,7 +261,9 @@ impl CatalogDiskCache {
                     ts_retry,
                     self.max_bytes,
                 )
-                .map_err(Into::into)
+                .map_err(StorageError::from)?;
+                self.write_gen.fetch_add(1, Ordering::Release);
+                Ok(())
             }
             Err(err) => Err(err.into()),
         }
@@ -267,7 +284,12 @@ impl CatalogDiskCache {
             Ok::<usize, rusqlite::Error>(removed)
         };
         match res {
-            Ok(removed) => Ok(removed),
+            Ok(removed) => {
+                if removed > 0 {
+                    self.write_gen.fetch_add(1, Ordering::Release);
+                }
+                Ok(removed)
+            }
             Err(err) if self.recover_if_corrupt(&mut state, &err) => Ok(0),
             Err(err) => Err(err.into()),
         }
@@ -283,7 +305,10 @@ impl CatalogDiskCache {
             Ok::<(), rusqlite::Error>(())
         };
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.write_gen.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
             Err(err) if self.recover_if_corrupt(&mut state, &err) => Ok(()),
             Err(err) => Err(err.into()),
         }

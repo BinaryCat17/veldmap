@@ -3,7 +3,6 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use veldmap_core::geo::{CrsSpec, CrsTextKind, CustomTmParams, trim_crs_text};
-use veldmap_storage::wire::CustomTmParamsWire;
 
 /// Domain CRS override applied to a local raster layer or pending file open.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,7 +19,7 @@ enum CrsOverrideSer<'a> {
     Epsg { code: u32 },
     Wkt { wkt: &'a str },
     Proj { proj: &'a str },
-    CustomTm(CustomTmParamsWire),
+    CustomTm(&'a CustomTmParams),
 }
 
 #[derive(Deserialize)]
@@ -29,7 +28,7 @@ enum CrsOverrideDe {
     Epsg { code: u32 },
     Wkt { wkt: String },
     Proj { proj: String },
-    CustomTm(CustomTmParamsWire),
+    CustomTm(CustomTmParams),
 }
 
 impl Serialize for CrsOverride {
@@ -40,7 +39,7 @@ impl Serialize for CrsOverride {
             Self::Proj(proj) => CrsOverrideSer::Proj {
                 proj: proj.as_str(),
             },
-            Self::CustomTm(params) => CrsOverrideSer::CustomTm(CustomTmParamsWire::from(params)),
+            Self::CustomTm(params) => CrsOverrideSer::CustomTm(params),
         };
         wire.serialize(serializer)
     }
@@ -53,7 +52,7 @@ impl<'de> Deserialize<'de> for CrsOverride {
             CrsOverrideDe::Epsg { code } => Self::Epsg(code),
             CrsOverrideDe::Wkt { wkt } => Self::Wkt(wkt),
             CrsOverrideDe::Proj { proj } => Self::Proj(proj),
-            CrsOverrideDe::CustomTm(params) => Self::CustomTm(CustomTmParams::from(&params)),
+            CrsOverrideDe::CustomTm(params) => Self::CustomTm(params),
         })
     }
 }

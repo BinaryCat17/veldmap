@@ -7,7 +7,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use veldmap_storage::{StorageError, read_json_limited, write_json_durable};
+use veldmap_storage::{StorageError, write_json_durable};
 
 use super::session::{
     SavedLayerEntry, WORKSPACE_SCHEMA_VERSION, WorkspaceSnapshot, deserialize_v1_version,
@@ -250,7 +250,11 @@ impl ProjectFile {
     /// local paths against `project_path.parent()` (anchored to the current
     /// working directory when `project_path` itself is relative).
     pub(crate) fn load_from(project_path: &Path) -> Result<Self, StorageError> {
-        let mut project: Self = read_json_limited(project_path, MAX_PROJECT_FILE_BYTES)?;
+        let mut project: Self = veldmap_storage::read_versioned_json_limited(
+            project_path,
+            MAX_PROJECT_FILE_BYTES,
+            WORKSPACE_SCHEMA_VERSION,
+        )?;
         let cwd = (!project_path.is_absolute())
             .then(|| std::env::current_dir().ok())
             .flatten();

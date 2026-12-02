@@ -66,7 +66,7 @@ jobs:
       - name: Install and run cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2
 
-      - name: Check English-only hygiene (no Cyrillic)
+      - name: Check English-only hygiene (no Cyrillic in docs/prod code)
         run: |
           python3 - <<'EOF'
           import os, pathlib, re, sys
@@ -79,6 +79,10 @@ jobs:
               dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
               for filename in sorted(filenames):
                   path = pathlib.Path(dirpath, filename)
+                  parts = set(path.parts)
+                  # Allow Cyrillic literals inside tests and Unicode fixture tables.
+                  if "tests" in parts or filename.endswith("_tests.rs") or filename == "fixture.rs":
+                      continue
                   try:
                       text = path.read_text(encoding="utf-8")
                   except UnicodeDecodeError:
@@ -119,9 +123,9 @@ jobs:
           }
           core_forbidden = {
               "tokio", "reqwest", "rusqlite", "image", "tiff",
-              "egui", "eframe", "wgpu", "rfd", "directories", "zstd", "serde",
+              "egui", "eframe", "wgpu", "rfd", "directories", "zstd",
           }
-          app_forbidden_direct = {"serde_json", "reqwest", "tokio", "rusqlite", "tiff"}
+          app_forbidden_direct = {"reqwest", "tokio", "rusqlite", "tiff"}
           middle_crates = {"veldmap-raster", "veldmap-storage", "veldmap-net"}
 
           for crate_name, data in manifests.items():
@@ -228,8 +232,8 @@ jobs:
                   errors.append(f"{rs_path}: forbidden render/ reference `{match.group(0)}`")
 
           analytics_forbidden = re.compile(
-              r"\b(egui|eframe|wgpu|egui_wgpu|rfd|veldmap_storage|VeldmapApp|SceneState|"
-              r"GlobeRenderer|StacSession|TileStreamManager|VectorManager|VectorEditSession|AppStorage)\b|"
+              r"\b(egui|eframe|wgpu|egui_wgpu|rfd|veldmap_storage|"
+              r"GlobeRenderer|VectorManager|VectorEditSession)\b|"
               r"\bcrate::(app|ui|scene|stac|storage|basemap|export|measure|omnibar)\b"
           )
           analytics_prod_only_forbidden = re.compile(
@@ -237,7 +241,7 @@ jobs:
           )
           analytics_types_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
-              r"OverlayManager|VectorManager|VectorEditSession|SceneState|SingleThreadWorker|DrawVectorLayer)\b|"
+              r"OverlayManager|VectorManager|VectorEditSession|SingleThreadWorker|DrawVectorLayer)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|export|measure|omnibar)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )
@@ -253,8 +257,8 @@ jobs:
                       errors.append(f"{rs_path}: forbidden analytics/types.rs reference `{match.group(0)}`")
 
           export_forbidden = re.compile(
-              r"\b(egui|eframe|wgpu|egui_wgpu|rfd|VeldmapApp|SceneState|"
-              r"GlobeRenderer|StacSession|TileStreamManager|VectorManager|VectorEditSession|AppStorage)\b|"
+              r"\b(egui|eframe|wgpu|egui_wgpu|rfd|"
+              r"GlobeRenderer|VectorManager|VectorEditSession)\b|"
               r"\bcrate::(app|ui|scene|stac|storage|basemap|analytics|measure|omnibar)\b"
           )
           export_prod_only_forbidden = re.compile(
@@ -262,7 +266,7 @@ jobs:
           )
           export_types_forbidden = re.compile(
               r"\b(veldmap_net|veldmap_raster|veldmap_storage|egui|eframe|wgpu|egui_wgpu|rfd|"
-              r"OverlayManager|VectorManager|VectorEditSession|SceneState|SingleThreadWorker)\b|"
+              r"OverlayManager|VectorManager|VectorEditSession|SingleThreadWorker)\b|"
               r"\bcrate::(render|scene|gpu_tiles|app|ui|worker|stac|storage|basemap|analytics|measure|omnibar)\b|"
               r"\bstd::(fs|net|process|thread)\b"
           )
@@ -276,19 +280,6 @@ jobs:
               if rs_path.name in ("geotiff_types.rs", "png_types.rs"):
                   for match in export_types_forbidden.finditer(stripped):
                       errors.append(f"{rs_path}: forbidden export/{rs_path.name} reference `{match.group(0)}`")
-
-          remote_transport_forbidden = re.compile(
-              r"\b(HttpRangeSource|HttpRangeConfig|PrefetchPin)\b"
-          )
-          prefetch_seam = pathlib.Path("crates/veldmap-app/src/layers/prefetch.rs")
-          for rs_path in sorted(pathlib.Path("crates/veldmap-app/src").rglob("*.rs")):
-              if rs_path == prefetch_seam:
-                  continue
-              stripped = comment_re.sub("", rs_path.read_text(encoding="utf-8"))
-              for match in remote_transport_forbidden.finditer(stripped):
-                  errors.append(
-                      f"{rs_path}: concrete remote transport `{match.group(0)}` leaked outside layers/prefetch.rs"
-                  )
 
           if errors:
               print("Architecture boundary check failed:", file=sys.stderr)

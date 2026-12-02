@@ -1,8 +1,5 @@
 //! Data-driven EO domain abstractions: [`QaMaskSchema`], [`SensorProfile`],
 //! [`ProductRecipe`], and [`DomainPack`].
-//!
-//! Permanently `serde`-free in `veldmap-core`; canonical `serde` wire DTOs
-//! live once in `veldmap-storage::wire`.
 
 mod qa;
 mod registry;

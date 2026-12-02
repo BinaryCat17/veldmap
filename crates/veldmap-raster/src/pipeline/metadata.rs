@@ -79,18 +79,59 @@ pub struct BandStats {
     pub db_histogram: [u32; HISTOGRAM_BINS],
 }
 
+fn is_none_or_non_finite(v: &Option<f64>) -> bool {
+    v.is_none_or(|x| !x.is_finite())
+}
+
+fn deserialize_opt_finite_f64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<f64>::deserialize(deserializer)?.filter(|v| v.is_finite()))
+}
+
 /// External per-band radiometric metadata (e.g., from STAC `raster:bands`)
 /// applied to bands of a GeoTIFF/COG source whose embedded metadata did not
 /// declare the corresponding fields.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ExternalBandMeta {
+    #[serde(
+        skip_serializing_if = "is_none_or_non_finite",
+        deserialize_with = "deserialize_opt_finite_f64"
+    )]
     pub scale: Option<f64>,
+    #[serde(
+        skip_serializing_if = "is_none_or_non_finite",
+        deserialize_with = "deserialize_opt_finite_f64"
+    )]
     pub offset: Option<f64>,
+    #[serde(
+        skip_serializing_if = "is_none_or_non_finite",
+        deserialize_with = "deserialize_opt_finite_f64"
+    )]
     pub nodata: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
 }
 
 impl ExternalBandMeta {
+    /// Return a sanitized copy with non-finite floats cleared and blank units omitted.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            scale: self.scale.filter(|v| v.is_finite()),
+            offset: self.offset.filter(|v| v.is_finite()),
+            nodata: self.nodata.filter(|v| v.is_finite()),
+            unit: self
+                .unit
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned),
+        }
+    }
+
     /// Return whether at least one external metadata field is populated.
     pub fn has_any(&self) -> bool {
         self.scale.is_some()

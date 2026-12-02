@@ -217,7 +217,8 @@ impl DatumWarning {
 }
 
 /// Supported linear coordinate units for projected coordinate systems.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinearUnit {
     #[default]
     Metre,

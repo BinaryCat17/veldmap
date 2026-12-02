@@ -179,6 +179,40 @@ pub enum NodataOverride {
     Disabled,
 }
 
+impl serde::Serialize for NodataOverride {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "mode", rename_all = "snake_case")]
+        enum Tagged {
+            Source,
+            Value { value: f64 },
+            Disabled,
+        }
+        let tagged = match self.sanitized() {
+            Self::Source => Tagged::Source,
+            Self::Value(value) => Tagged::Value { value },
+            Self::Disabled => Tagged::Disabled,
+        };
+        tagged.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NodataOverride {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            mode: Option<String>,
+            value: Option<f64>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(match raw.mode.as_deref() {
+            Some("value") => raw.value.and_then(Self::value).unwrap_or(Self::Source),
+            Some("disabled") => Self::Disabled,
+            _ => Self::Source,
+        })
+    }
+}
+
 /// Canonical hashable/orderable key corresponding to [`NodataOverride`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NodataOverrideKey {

@@ -324,6 +324,10 @@ pub trait CatalogProvider: Send + Sync {
         item_ids: &'a [String],
         cancel: &'a CancelToken,
     ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>>;
+
+    /// Clear any completed in-memory singleflight discovery pages (called when
+    /// the user clears disk caches).
+    fn clear_memory_cache(&self) {}
 }
 
 #[cfg(test)]

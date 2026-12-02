@@ -64,6 +64,7 @@ fn disk_cache_worker_handles_refresh_cap_clear_and_disconnected_recovery() {
 
     let mut storage = AppStorage::open(wakeup, Some(paths));
     let cache = storage.disk_cache().expect("disk cache opened");
+    let catalog = storage.catalog_cache().expect("catalog cache opened");
     let tile_key = DiskTileKey::new("test-src", TileScheme::WebMercator, 1, 0, 0);
     cache
         .put_encoded_if_uncancelled(
@@ -73,15 +74,31 @@ fn disk_cache_worker_handles_refresh_cap_clear_and_disconnected_recovery() {
             &veldmap_core::sync::CancelToken::new(),
         )
         .expect("put tile");
+    catalog
+        .put_if_uncancelled(
+            "earth-search:32TLS:2025-07",
+            br#"{"v":1,"items":[]}"#,
+            1_752_000_000,
+            3600,
+            &veldmap_core::sync::CancelToken::new(),
+        )
+        .expect("put catalog page");
 
-    // Opening Settings triggers an async stats refresh.
+    // Opening Settings triggers an async stats refresh for BOTH tiles and catalog.
     storage.maybe_refresh_disk_stats(true);
-    wait_until(|| storage.disk_cache_status().stats.is_some());
-    let stats = storage.disk_cache_status().stats.expect("stats refreshed");
+    wait_until(|| {
+        let st = storage.disk_cache_status();
+        st.stats.is_some() && st.catalog_stats.is_some()
+    });
+    let st = storage.disk_cache_status();
+    let stats = st.stats.expect("stats refreshed");
     assert_eq!(stats.tile_count, 1);
     assert_eq!(stats.payload_bytes, 256);
+    let cstats = st.catalog_stats.expect("catalog stats refreshed");
+    assert_eq!(cstats.page_count, 1);
+    assert_eq!(cstats.payload_bytes, br#"{"v":1,"items":[]}"#.len() as u64);
 
-    // Async clear empties the DB, clears busy flag, sets notice, and bumps atomic clear_gen.
+    // Async clear empties BOTH DBs, clears busy flag, sets notice, and bumps atomic clear_gen.
     assert!(!storage.poll_clear_completed());
     storage.request_clear_disk_cache();
     wait_until(|| storage.poll_clear_completed());
@@ -89,6 +106,13 @@ fn disk_cache_worker_handles_refresh_cap_clear_and_disconnected_recovery() {
     assert!(!post_clear.busy);
     assert_eq!(post_clear.notice, Some(DiskCacheNotice::Cleared));
     assert_eq!(post_clear.stats.expect("post-clear stats").tile_count, 0);
+    assert_eq!(
+        post_clear
+            .catalog_stats
+            .expect("post-clear catalog stats")
+            .page_count,
+        0
+    );
     assert!(!storage.poll_clear_completed(), "clear_gen consumed once");
 
     storage.clear_disk_cache_notice();
@@ -331,4 +355,59 @@ fn sites_storage_isolates_saves_and_surfaces_third_persistence_fault_slot() {
     );
     faults.dismiss();
     assert!(faults.summary().is_none());
+}
+
+#[test]
+fn newer_schema_version_files_are_not_corrupted_and_refuse_overwrite() {
+    let dir = TestTempDir::new("storage-v2-readonly");
+    let paths = StoragePaths::with_root(dir.path());
+    std::fs::create_dir_all(paths.settings_path().parent().expect("parent")).expect("mkdir");
+
+    let v2_settings = br#"{"version": 2, "future_setting": true}"#;
+    let v2_session = br#"{"version": 2, "open_layers": []}"#;
+    let v2_sites = br#"{"version": 2, "sites": []}"#;
+    std::fs::write(paths.settings_path(), v2_settings).expect("write v2 settings");
+    std::fs::write(paths.session_path(), v2_session).expect("write v2 session");
+    std::fs::write(paths.sites_path(), v2_sites).expect("write v2 sites");
+
+    let wakeup: Wakeup = Arc::new(|| {});
+    let mut storage = AppStorage::open(wakeup, Some(paths.clone()));
+
+    let warning = storage
+        .persistence_fault_summary()
+        .expect("newer schema version warning surfaced");
+    assert!(warning.contains("settings.json"), "warning={warning}");
+    assert!(warning.contains("session.json"), "warning={warning}");
+    assert!(warning.contains("sites.json"), "warning={warning}");
+
+    // Dismissing the banner must keep the per-file read-only guards active.
+    storage.dismiss_persistence_fault();
+    assert!(storage.persistence_fault_summary().is_none());
+
+    // Mutating settings/session/sites and shutting down must NOT overwrite v2 files on disk.
+    let _ = storage.mutate_settings(|s| s.show_graticule = !s.show_graticule);
+    let _ = storage.mutate_session(|s| {
+        s.record_recent_file(std::path::Path::new("/tmp/should_not_overwrite.tif"));
+    });
+    let _ = storage.mutate_sites(|f| {
+        let _ = f.upsert_site(super::sites::SavedSite::new(
+            "x",
+            "X",
+            super::session::WorkspaceSnapshot::default(),
+        ));
+    });
+    storage.begin_shutdown();
+    storage.finish_shutdown();
+
+    assert_eq!(std::fs::read(paths.settings_path()).unwrap(), v2_settings);
+    assert_eq!(std::fs::read(paths.session_path()).unwrap(), v2_session);
+    assert_eq!(std::fs::read(paths.sites_path()).unwrap(), v2_sites);
+    assert!(
+        !paths
+            .settings_path()
+            .with_extension("json.corrupt")
+            .exists()
+    );
+    assert!(!paths.session_path().with_extension("json.corrupt").exists());
+    assert!(!paths.sites_path().with_extension("json.corrupt").exists());
 }

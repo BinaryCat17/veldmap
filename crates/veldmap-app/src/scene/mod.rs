@@ -1466,6 +1466,15 @@ impl SceneState {
         basemap_changed || timelines_changed || gpu_changed
     }
 
+    /// Retry failed/offline live tile requests, drop in-memory catalog pages,
+    /// and reconcile providers (called after Clear Disk Cache completes).
+    pub(crate) fn on_disk_cache_cleared(&mut self) {
+        if let Some(provider) = &self.catalog_provider {
+            provider.clear_memory_cache();
+        }
+        self.retry_live_and_reconcile();
+    }
+
     /// Retry failed/offline live tile requests and reconcile providers.
     pub(crate) fn retry_live_and_reconcile(&mut self) {
         self.basemap.retry_live();

@@ -13,7 +13,8 @@ use veldmap_storage::wire::{
     deserialize_lossy_tagged_vec_slots,
 };
 use veldmap_storage::{
-    StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
+    StorageError, StoragePaths, VersionedJsonLoad, read_versioned_json_or_default_with_backup,
+    write_json_durable_private,
 };
 
 #[cfg(test)]
@@ -44,18 +45,19 @@ fn default_half_f32() -> f32 {
     0.5
 }
 
-/// Strictly require `version >= 1` so missing or `"version": 0` payloads fail
-/// cleanly while `v1` and newer forward-compatible versions deserialize.
+/// Strictly require `version == 1` so missing, `"version": 0`, or unsupported
+/// future major versions fail cleanly while additive `v1.x` fields/variants
+/// deserialize lossily.
 pub(super) fn deserialize_v1_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
 {
     let v = u32::deserialize(deserializer)?;
-    if v >= 1 {
+    if v == WORKSPACE_SCHEMA_VERSION {
         Ok(v)
     } else {
         Err(serde::de::Error::custom(format!(
-            "unsupported schema version {v} (requires v1 or newer)"
+            "unsupported schema version v{v} (expected v{WORKSPACE_SCHEMA_VERSION})"
         )))
     }
 }
@@ -601,11 +603,21 @@ impl AppSession {
         }
     }
 
+    /// Load `session.json` from `paths`, backing up corrupt files to `.corrupt`
+    /// while preserving files written by a newer schema version untouched.
+    pub(super) fn load_or_default_checked(paths: &StoragePaths) -> VersionedJsonLoad<Self> {
+        let mut loaded: VersionedJsonLoad<Self> = read_versioned_json_or_default_with_backup(
+            &paths.session_path(),
+            WORKSPACE_SCHEMA_VERSION,
+        );
+        loaded.value.normalize();
+        loaded
+    }
+
     /// Load `session.json` from `paths` (backing up corrupt files to `.corrupt`).
+    #[cfg(test)]
     pub(super) fn load_or_default(paths: &StoragePaths) -> Self {
-        let mut session: Self = read_json_or_default_with_backup(&paths.session_path());
-        session.normalize();
-        session
+        Self::load_or_default_checked(paths).value
     }
 
     /// Persist a normalized copy to `session.json` via durable private atomic write.

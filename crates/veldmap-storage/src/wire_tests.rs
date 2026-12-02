@@ -6,12 +6,10 @@ use veldmap_core::tile::NodataOverride;
 use super::*;
 
 #[test]
-fn band_expr_and_qa_schema_wire_roundtrip() {
+fn core_domain_types_serde_roundtrip() {
     let expr = BandExpr::evi();
-    let wire = BandExprWire::from_expr(&expr);
-    let json = serde_json::to_string(&wire).unwrap();
-    let back: BandExprWire = serde_json::from_str(&json).unwrap();
-    let parsed = back.to_expr().unwrap();
+    let json = serde_json::to_string(&expr).unwrap();
+    let parsed: BandExpr = serde_json::from_str(&json).unwrap();
     let c1 = expr.compile().unwrap();
     let c2 = parsed.compile().unwrap();
     assert!((c1.eval_f64(&[0.5, 0.1, 0.05]) - c2.eval_f64(&[0.5, 0.1, 0.05])).abs() < 1e-12);
@@ -20,17 +18,15 @@ fn band_expr_and_qa_schema_wire_roundtrip() {
         QaMaskSchema::sentinel2_scl(),
         QaMaskSchema::landsat_qa_pixel(),
     ] {
-        let sw = QaMaskSchemaWire::from(&schema);
-        let sj = serde_json::to_string(&sw).unwrap();
-        let sb: QaMaskSchemaWire = serde_json::from_str(&sj).unwrap();
-        assert_eq!(QaMaskSchema::from(&sb), schema);
+        let sj = serde_json::to_string(&schema).unwrap();
+        let sb: QaMaskSchema = serde_json::from_str(&sj).unwrap();
+        assert_eq!(sb, schema);
     }
 
     for sign in [DiffSign::PostMinusPre, DiffSign::PreMinusPost] {
-        let w = DiffSignWire::from(sign);
-        let j = serde_json::to_string(&w).unwrap();
-        let b: DiffSignWire = serde_json::from_str(&j).unwrap();
-        assert_eq!(DiffSign::from(b), sign);
+        let j = serde_json::to_string(&sign).unwrap();
+        let b: DiffSign = serde_json::from_str(&j).unwrap();
+        assert_eq!(b, sign);
     }
 }
 
@@ -59,15 +55,15 @@ fn scene_clock_and_nodata_wire_roundtrip() {
     assert_eq!(restored.mode(), clock.mode());
     assert_eq!(restored.comparison(), clock.comparison());
 
-    let nd = NodataOverrideWire::from_domain(NodataOverride::Value(-9999.0));
+    let nd = NodataOverride::Value(-9999.0);
     let j = serde_json::to_string(&nd).unwrap();
-    let b: NodataOverrideWire = serde_json::from_str(&j).unwrap();
-    assert_eq!(b.to_domain(), NodataOverride::Value(-9999.0));
+    let b: NodataOverride = serde_json::from_str(&j).unwrap();
+    assert_eq!(b, NodataOverride::Value(-9999.0));
 
     // Forward-compat unknown mode degrades to Source.
-    let unknown: NodataOverrideWire =
+    let unknown: NodataOverride =
         serde_json::from_str(r#"{"mode":"future_range","min":0}"#).unwrap();
-    assert_eq!(unknown.to_domain(), NodataOverride::Source);
+    assert_eq!(unknown, NodataOverride::Source);
 }
 
 #[test]

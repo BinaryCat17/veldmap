@@ -13,9 +13,7 @@ use veldmap_core::geo::{
     GeoJsonGeometry, GeoPoint, Polygon, Ring,
 };
 use veldmap_storage::wire::SceneClockWire;
-use veldmap_storage::{
-    StorageError, StoragePaths, read_json_or_default_with_backup, write_json_durable_private,
-};
+use veldmap_storage::{StorageError, StoragePaths, write_json_durable_private};
 
 use crate::layers::{
     CatalogMosaicLens, DemMosaicPreset, SavedCatalogMosaicEntry, SavedDemMosaicEntry,
@@ -114,12 +112,25 @@ impl SavedSitesFile {
         self.sites.len() != before
     }
 
+    /// Load `sites.json` from `paths`, backing up corrupt files to
+    /// `sites.json.corrupt` while preserving newer-schema files untouched.
+    pub(super) fn load_or_default_checked(
+        paths: &StoragePaths,
+    ) -> veldmap_storage::VersionedJsonLoad<Self> {
+        let mut loaded: veldmap_storage::VersionedJsonLoad<Self> =
+            veldmap_storage::read_versioned_json_or_default_with_backup(
+                &paths.sites_path(),
+                SITES_SCHEMA_VERSION,
+            );
+        loaded.value.normalize();
+        loaded
+    }
+
     /// Load `sites.json` from `paths` (backing up corrupt files to
     /// `sites.json.corrupt`).
+    #[cfg(test)]
     pub(super) fn load_or_default(paths: &StoragePaths) -> Self {
-        let mut file: Self = read_json_or_default_with_backup(&paths.sites_path());
-        file.normalize();
-        file
+        Self::load_or_default_checked(paths).value
     }
 
     /// Persist a normalized copy to `sites.json` via durable private atomic write.

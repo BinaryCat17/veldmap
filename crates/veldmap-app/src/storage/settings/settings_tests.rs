@@ -65,17 +65,31 @@ fn corrupt_json_backs_up_file_and_unknown_basemap_variant_is_forward_compatible(
 
     std::fs::write(
         &settings_path,
-        br#"{"version":99,"active_basemap":"future_provider_v9","disk_cache_max_mb":999999,"gibs_date":"   "}"#,
+        br#"{"version":1,"active_basemap":"future_provider_v9","disk_cache_max_mb":999999,"gibs_date":"   "}"#,
     )
     .expect("write forward-compat json");
     let _ = std::fs::remove_file(&backup);
     let compat = AppSettings::load_or_default(&paths);
-    assert!(!backup.exists(), "version 99 must not trigger .corrupt");
+    assert!(
+        !backup.exists(),
+        "additive v1 unknown fields must not trigger .corrupt"
+    );
     assert_eq!(compat.version, SETTINGS_SCHEMA_VERSION);
     assert_eq!(compat.active_basemap, BasemapSelection::BundledBlueMarble);
     assert_eq!(compat.disk_cache_max_mb, MAX_DISK_CACHE_MAX_MB);
     assert_eq!(compat.gibs_date, DEFAULT_GIBS_DATE);
     assert!(compat.show_graticule);
+
+    // Newer major schema version (> 1) must NOT trigger `.corrupt` and reports unsupported version.
+    std::fs::write(
+        &settings_path,
+        br#"{"version":2,"active_basemap":"bundled_blue_marble"}"#,
+    )
+    .expect("write v2 settings");
+    let v2 = AppSettings::load_or_default_checked(&paths);
+    assert!(!backup.exists(), "version 2 must not trigger .corrupt");
+    assert!(settings_path.exists());
+    assert_eq!(v2.unsupported_future_version, Some(2));
 
     // Missing "version", "version": 0, and non-string enum JSON all trigger `.corrupt` backup.
     for (case, bad_json) in [
