@@ -902,11 +902,16 @@ pub(super) fn show_analytics_tab(
         });
     }
 
-    // 4. Primary action bar (`Run Analysis` / `Re-run Pixel`, `Draw AOI`, `Export CSV…`).
+    // 4. Primary action bar (`Run Analysis` / `Re-run Pixel`, `Draw AOI`, `Export CSV…`)
+    //    with uniform 24 pt height parity across primary and secondary buttons.
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = 24.0;
         if inputs.running {
-            if ui.button("Cancel").clicked() {
+            if ui
+                .add(egui::Button::new("Cancel").min_size(egui::vec2(0.0, 24.0)))
+                .clicked()
+            {
                 analytics_actions.push(AnalyticsUiAction::Cancel);
             }
         } else {
@@ -963,7 +968,10 @@ pub(super) fn show_analytics_tab(
 
         if state.analytics.mode == AnalyticsMode::ZonalAoi
             && ui
-                .small_button("Draw AOI")
+                .add(
+                    egui::Button::new(egui::RichText::new("Draw AOI").small())
+                        .min_size(egui::vec2(0.0, 24.0)),
+                )
                 .on_hover_text("Create a new polygon layer and draw an AOI on the globe")
                 .clicked()
         {
@@ -975,7 +983,8 @@ pub(super) fn show_analytics_tab(
         if ui
             .add_enabled(
                 inputs.result.is_some(),
-                egui::Button::new("Export CSV…").small(),
+                egui::Button::new(egui::RichText::new("Export CSV…").small())
+                    .min_size(egui::vec2(0.0, 24.0)),
             )
             .on_hover_text("Export current time-series or zonal statistics as CSV")
             .clicked()

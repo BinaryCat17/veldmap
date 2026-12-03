@@ -556,9 +556,8 @@ pub(in crate::ui) fn show_nodata_override_controls(
     }
 }
 
-/// Shared single-raster Band / Track `ComboBox` selector reused across the Raw
-/// Layer Stack card and the Lenses & Sources Sidebar `▸ Raw Bands / QA / CRS`
-/// section.
+/// Shared single-raster Band / Track `ComboBox` selector inside the `Overrides`
+/// section of a raster layer card in the floating `Layers` panel.
 pub(in crate::ui) fn show_single_raster_band_selector(
     ui: &mut egui::Ui,
     id: LayerId,

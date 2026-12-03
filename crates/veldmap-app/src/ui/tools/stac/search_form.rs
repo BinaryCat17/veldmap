@@ -9,10 +9,25 @@ use crate::stac::{
     rolling_days_utc_interval,
 };
 use crate::ui::dialogs::settings::SettingsTab;
-use crate::ui::widgets::{primary_button, segmented_control};
+use crate::ui::theme;
+use crate::ui::widgets::{compact_button, primary_button, segmented_control, small_mono};
 use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
 
 use super::{StacDatePreset, StacUiAction, StacUiState};
+
+/// Format a rolling RFC3339 STAC datetime interval (`YYYY-MM-DDTHH:MM:SSZ/YYYY-MM-DDTHH:MM:SSZ`)
+/// into a clean human-readable `YYYY-MM-DD → YYYY-MM-DD` summary.
+fn format_preset_date_summary(interval: &str) -> String {
+    let trimmed = interval.trim();
+    if let Some((start, end)) = trimmed.split_once('/') {
+        let s_date = start.split('T').next().unwrap_or(start).trim();
+        let e_date = end.split('T').next().unwrap_or(end).trim();
+        if !s_date.is_empty() && !e_date.is_empty() {
+            return format!("{s_date} → {e_date}");
+        }
+    }
+    trimmed.to_owned()
+}
 
 fn selected_preset_label(preset: StacCatalogPreset, stac: &StacViewSnapshot<'_>) -> String {
     match preset {
@@ -79,8 +94,7 @@ pub(super) fn show_search_form(
                     }
                 }
             });
-        if ui
-            .small_button("Profiles…")
+        if compact_button(ui, "Profiles…")
             .on_hover_text("Manage named Custom STAC profiles and credentials in Settings")
             .clicked()
         {
@@ -121,6 +135,7 @@ pub(super) fn show_search_form(
                 ui,
                 state.date_preset,
                 &[
+                    (StacDatePreset::Any, "Any"),
                     (StacDatePreset::Days30, "30d"),
                     (StacDatePreset::Days90, "90d"),
                     (StacDatePreset::Year1, "1y"),
@@ -129,29 +144,36 @@ pub(super) fn show_search_form(
             ) {
                 state.date_preset = next;
                 match next {
+                    StacDatePreset::Any => state.datetime_input.clear(),
                     StacDatePreset::Days30 => state.datetime_input = rolling_days_utc_interval(30),
                     StacDatePreset::Days90 => state.datetime_input = rolling_days_utc_interval(90),
                     StacDatePreset::Year1 => state.datetime_input = rolling_days_utc_interval(365),
                     StacDatePreset::Custom => {}
                 }
             }
-            if !state.datetime_input.is_empty()
-                && ui
-                    .small_button("Any")
-                    .on_hover_text("Clear date filter")
-                    .clicked()
-            {
-                state.datetime_input.clear();
-                state.date_preset = StacDatePreset::Custom;
-            }
         });
-        let dt_resp = ui.add(
-            egui::TextEdit::singleline(&mut state.datetime_input)
-                .desired_width(ui.available_width())
-                .hint_text("YYYY-MM-DD/YYYY-MM-DD (optional)"),
-        );
-        if dt_resp.changed() {
-            state.date_preset = StacDatePreset::Custom;
+        match state.date_preset {
+            StacDatePreset::Any => {
+                ui.label(
+                    egui::RichText::new("Any date (no temporal filter)")
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                );
+            }
+            StacDatePreset::Days30 | StacDatePreset::Days90 | StacDatePreset::Year1 => {
+                ui.label(
+                    small_mono(format_preset_date_summary(&state.datetime_input))
+                        .color(theme::TEXT_MUTED),
+                )
+                .on_hover_text(&state.datetime_input);
+            }
+            StacDatePreset::Custom => {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.datetime_input)
+                        .desired_width(ui.available_width())
+                        .hint_text("YYYY-MM-DD/YYYY-MM-DD (optional)"),
+                );
+            }
         }
 
         ui.horizontal(|ui| {

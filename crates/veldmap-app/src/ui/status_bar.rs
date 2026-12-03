@@ -13,8 +13,11 @@ use crate::format::{self, format_bytes};
 use crate::layers::{BandChannelSample, BandMathReadout, CursorReadout, CursorReadoutValue};
 
 use super::theme;
-use super::widgets::section_header;
+use super::widgets::{compact_button, section_header};
 use super::{BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR};
+
+const STATUS_MONO_PT: f32 = 10.5;
+const NETWORK_POPOVER_WIDTH_PT: f32 = 248.0;
 
 /// User intent emitted by the bottom GIS status bar (unified Network pill).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +46,9 @@ pub(crate) struct StatusBarInputs<'a> {
     /// Loopback endpoint label (e.g. `"127.0.0.1:54321"`) when the opt-in
     /// dev-remote bridge is active; `None` in normal production runs.
     pub(crate) dev_remote_endpoint: Option<&'a str>,
+    /// Live bounding rect of the contextual bottom-center Timeline pill, used
+    /// so the `Online ▾` Network popover clears `timeline_rect.top() - 8 pt`.
+    pub(crate) timeline_rect: Option<egui::Rect>,
 }
 
 fn format_unit_suffix(units: Option<&str>) -> String {
@@ -279,6 +285,12 @@ pub(crate) fn format_cursor_readout(
     (val_text, tip)
 }
 
+fn status_mono(text: impl Into<String>, color: egui::Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(egui::FontId::monospace(STATUS_MONO_PT))
+        .color(color)
+}
+
 fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
     let StatusBarInputs {
         cursor_geo,
@@ -288,93 +300,166 @@ fn render_readout_strip(ui: &mut egui::Ui, inputs: StatusBarInputs<'_>) {
         viewport_height_px,
         ..
     } = inputs;
-    ui.horizontal(|ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        let cursor_text = match cursor_geo {
-            Some((lat, lon)) => format!(
+
+    let mono_font = egui::FontId::monospace(STATUS_MONO_PT);
+    let measure = |text: &str| -> f32 {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), mono_font.clone(), theme::TEXT_PRIMARY)
+            .size()
+            .x
+    };
+
+    let (cursor_text, cursor_color) = match cursor_geo {
+        Some((lat, lon)) => (
+            format!(
                 "Cursor: {} · {}",
                 format::format_lat_lon(lat, lon),
                 format::format_mgrs_compact(lat, lon)
             ),
-            None => "Cursor: Off globe".to_owned(),
-        };
-        ui.label(
-            egui::RichText::new(cursor_text)
-                .small()
-                .monospace()
-                .color(theme::TEXT_PRIMARY),
-        )
-        .on_hover_text(
-            "Right-click globe or press Ctrl/Cmd+Shift+C to copy coordinates (DD / DMS / MGRS)",
-        );
+            theme::TEXT_PRIMARY,
+        ),
+        None => ("Cursor: —".to_owned(), theme::TEXT_MUTED),
+    };
+    let readout_pair = cursor_readout.map(|r| format_cursor_readout(r, true));
+    let (clat, clon) = camera.center();
+    let center_text = format!("Center: {}", format::format_lat_lon(clat, clon));
+    let alt_text = format!("Alt: {}", format::format_distance_m(camera.height_m()));
+    let heading = camera.heading_deg();
+    let hdg_text = (heading.abs() > 0.05).then(|| format!("Hdg: {heading:+.1}°"));
+    let mpp = camera.metres_per_pixel(viewport_height_px);
+    let gsd_text = format!("GSD: {}", format::format_resolution(mpp));
+    let source_px = cursor_readout
+        .and_then(|r| r.source_pixel_size_m)
+        .or(topmost_source_px);
+    let src_text =
+        source_px.map(|(mx, my)| format!("Src: {}", format::format_source_pixel_size(mx, my)));
 
-        if let Some(readout) = cursor_readout {
+    let mut full_tip_parts = vec![center_text.clone(), alt_text.clone(), gsd_text.clone()];
+    if let Some(ref h) = hdg_text {
+        full_tip_parts.insert(2, h.clone());
+    }
+    if let Some(ref s) = src_text {
+        full_tip_parts.push(s.clone());
+    }
+    let full_telemetry_tip = full_tip_parts.join(" · ");
+
+    // Atomic priority shedding with a clean 12 pt gutter before the right zone
+    // so NO telemetry token is ever clipped mid-word against `[REMOTE]` or `© Credits`.
+    const SEP_W: f32 = 14.0;
+    let budget_w = (ui.available_width() - 12.0).max(0.0);
+    let vp_w = ui.ctx().content_rect().width();
+
+    let mut used = measure(&cursor_text);
+    let show_readout = if let Some((ref val_text, _)) = readout_pair {
+        let w = SEP_W + measure(val_text);
+        if used + w <= budget_w {
+            used += w;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let show_alt = {
+        let w = SEP_W + measure(&alt_text);
+        if used + w <= budget_w {
+            used += w;
+            true
+        } else {
+            false
+        }
+    };
+    let show_hdg = if let Some(ref h) = hdg_text {
+        let w = SEP_W + measure(h);
+        if used + w <= budget_w {
+            used += w;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    // Shed whole segments cleanly in reverse priority order:
+    // Center: first below ~1220 pt (when cursor is active), then Src: below ~1080 pt,
+    // then GSD: below ~940 pt — and always check exact measured pixel budget.
+    let show_gsd = {
+        let w = SEP_W + measure(&gsd_text);
+        if vp_w >= 940.0 && used + w <= budget_w {
+            used += w;
+            true
+        } else {
+            false
+        }
+    };
+    let show_src = if let Some(ref s) = src_text {
+        let w = SEP_W + measure(s);
+        if vp_w >= 1080.0 && used + w <= budget_w {
+            used += w;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let show_center = {
+        let w = SEP_W + measure(&center_text);
+        (cursor_geo.is_none() || vp_w >= 1220.0) && used + w <= budget_w
+    };
+
+    ui.horizontal(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.label(status_mono(cursor_text, cursor_color))
+            .on_hover_text(format!(
+                "{full_telemetry_tip}\nRight-click globe or press Ctrl/Cmd+Shift+C to copy coordinates (DD / DMS / MGRS)"
+            ));
+
+        if show_readout
+            && let Some((val_text, tip)) = readout_pair
+        {
             ui.separator();
-            let (val_text, tip) = format_cursor_readout(readout, true);
-            ui.label(
-                egui::RichText::new(val_text)
-                    .small()
-                    .monospace()
-                    .color(theme::TEXT_PRIMARY),
-            )
-            .on_hover_text(tip);
+            ui.label(status_mono(val_text, theme::TEXT_PRIMARY))
+                .on_hover_text(tip);
         }
 
-        ui.separator();
-        let (clat, clon) = camera.center();
-        ui.label(
-            egui::RichText::new(format!("Center: {}", format::format_lat_lon(clat, clon)))
-                .small()
-                .monospace()
-                .color(theme::TEXT_MUTED),
-        );
-        ui.separator();
-
-        ui.label(
-            egui::RichText::new(format!(
-                "Alt: {}",
-                format::format_distance_m(camera.height_m())
-            ))
-            .small()
-            .monospace()
-            .color(theme::TEXT_MUTED),
-        );
-
-        let heading = camera.heading_deg();
-        if heading.abs() > 0.05 {
+        if show_center {
             ui.separator();
-            ui.label(
-                egui::RichText::new(format!("Hdg: {heading:+.1}°"))
-                    .small()
-                    .monospace()
-                    .color(theme::TEXT_MUTED),
-            );
+            ui.label(status_mono(center_text, theme::TEXT_MUTED))
+                .on_hover_text(&full_telemetry_tip);
         }
 
-        ui.separator();
-        let mpp = camera.metres_per_pixel(viewport_height_px);
-        ui.label(
-            egui::RichText::new(format!("GSD: {}", format::format_resolution(mpp)))
-                .small()
-                .monospace()
-                .color(theme::TEXT_MUTED),
-        )
-        .on_hover_text(
-            "Ground Sample Distance — ground width represented by one screen pixel at the current zoom level",
-        );
-
-        let source_px = cursor_readout
-            .and_then(|r| r.source_pixel_size_m)
-            .or(topmost_source_px);
-        if let Some((mx, my)) = source_px {
+        if show_alt {
             ui.separator();
-            ui.label(
-                egui::RichText::new(format!("Src: {}", format::format_source_pixel_size(mx, my)))
-                    .small()
-                    .monospace()
-                    .color(theme::TEXT_MUTED),
-            )
-            .on_hover_text("Native ground pixel size of the topmost visible raster layer");
+            ui.label(status_mono(alt_text, theme::TEXT_MUTED))
+                .on_hover_text(&full_telemetry_tip);
+        }
+
+        if show_hdg
+            && let Some(h) = hdg_text
+        {
+            ui.separator();
+            ui.label(status_mono(h, theme::TEXT_MUTED))
+                .on_hover_text(&full_telemetry_tip);
+        }
+
+        if show_gsd {
+            ui.separator();
+            ui.label(status_mono(gsd_text, theme::TEXT_MUTED))
+                .on_hover_text(format!(
+                    "Ground Sample Distance — ground width represented by one screen pixel at the current zoom level\n{full_telemetry_tip}"
+                ));
+        }
+
+        if show_src
+            && let Some(s) = src_text
+        {
+            ui.separator();
+            ui.label(status_mono(s, theme::TEXT_MUTED))
+                .on_hover_text(format!(
+                    "Native ground pixel size of the topmost visible raster layer\n{full_telemetry_tip}"
+                ));
         }
     });
 }
@@ -448,10 +533,37 @@ fn show_unified_network_pill(
         return None;
     }
 
-    ui.menu_button(
-        egui::RichText::new(pill_label).small().color(pill_color),
-        |ui| {
-            ui.set_min_width(240.0);
+    let btn_resp = ui.add(
+        egui::Button::new(egui::RichText::new(pill_label).small().color(pill_color))
+            .small()
+            .frame_when_inactive(false),
+    );
+    let content_rect = ui.ctx().content_rect();
+    let right_x = btn_resp.rect.right().min(content_rect.right() - 8.0);
+    let left_x = (right_x - NETWORK_POPOVER_WIDTH_PT).max(content_rect.left() + 8.0);
+    let anchor_bottom_y = match inputs.timeline_rect {
+        Some(tl) if tl.right() > left_x - 6.0 && tl.left() < right_x + 6.0 => {
+            (tl.top() - 8.0).min(btn_resp.rect.top() - 4.0)
+        }
+        _ => btn_resp.rect.top() - 4.0,
+    };
+
+    egui::Popup::from_toggle_button_response(&btn_resp)
+        .id(egui::Id::unique("unified_network_popover"))
+        .anchor(egui::PopupAnchor::Position(egui::pos2(
+            right_x,
+            anchor_bottom_y,
+        )))
+        .align(egui::RectAlign::TOP_END)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::POPUP_MENU_BG)
+                .stroke(egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::same(10)),
+        )
+        .width(NETWORK_POPOVER_WIDTH_PT)
+        .show(|ui| {
             ui.horizontal(|ui| {
                 section_header(ui, "NETWORK & STREAMING");
                 if active_transfers > 0 && !effective_offline {
@@ -462,16 +574,11 @@ fn show_unified_network_pill(
 
             // Telemetry line: session traffic + active transfers.
             let rx_text = format!(
-                "Session data: {}  ·  Active transfers: {}",
+                "Session: {} · Active: {}",
                 format_bytes(inputs.received_bytes),
                 active_transfers
             );
-            ui.label(
-                egui::RichText::new(rx_text)
-                    .small()
-                    .monospace()
-                    .color(theme::TEXT_MUTED),
-            );
+            ui.label(status_mono(rx_text, theme::TEXT_MUTED));
 
             // Live error / fallback notices + Retry button.
             if let Some(err) = inputs
@@ -487,7 +594,7 @@ fn show_unified_network_pill(
                     .as_deref()
                     .unwrap_or("Network unreachable; showing local cached tiles / fallback.");
                 ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(err_msg).small());
-                if ui.small_button("Retry Live Tiles").clicked() {
+                if compact_button(ui, "Retry Live Tiles").clicked() {
                     emitted = Some(StatusBarAction::RetryLive);
                     ui.close();
                 }
@@ -505,6 +612,7 @@ fn show_unified_network_pill(
                 .changed()
             {
                 emitted = Some(StatusBarAction::SetAutoStreamPaused(metered));
+                ui.close();
             }
 
             // Offline Mode toggle.
@@ -517,9 +625,9 @@ fn show_unified_network_pill(
                 .changed()
             {
                 emitted = Some(StatusBarAction::SetOfflineMode(offline));
+                ui.close();
             }
-        },
-    );
+        });
 
     emitted
 }

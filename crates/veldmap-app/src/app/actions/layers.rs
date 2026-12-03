@@ -238,6 +238,7 @@ impl VeldmapApp {
                             session_dirty = true;
                         }
                         Err(err) => {
+                            self.panels.band_math_builder.set_error(err.clone());
                             self.panels.layers.push_error(err);
                         }
                     }

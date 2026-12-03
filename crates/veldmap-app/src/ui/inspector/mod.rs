@@ -19,7 +19,7 @@ use crate::ui::icons::IconKind;
 use crate::ui::layers::LayerUiAction;
 use crate::ui::shell::{
     RIGHT_INSPECTOR_DEFAULT_WIDTH_PT, SHELL_MARGIN_PT, TOP_CHROME_OFFSET_PT,
-    floating_right_panel_width,
+    floating_right_panel_max_width, floating_right_panel_width,
 };
 use crate::ui::theme;
 use crate::ui::widgets::{elevated_card_frame, floating_card_frame, icon_button_sized};
@@ -107,11 +107,14 @@ impl Default for InspectorState {
 }
 
 impl InspectorState {
-    /// Clamp and apply a horizontal drag delta on the left-edge resize handle.
-    pub(crate) fn apply_left_edge_drag_delta(&mut self, delta_x: f32) {
+    /// Clamp and apply a horizontal drag delta on the left-edge resize handle
+    /// against the viewport's effective `max_width` (`300..=440 pt`) so dragging
+    /// past the viewport cap never creates a dead-zone when dragging back right.
+    pub(crate) fn apply_left_edge_drag_delta(&mut self, delta_x: f32, max_width: f32) {
         if delta_x.is_finite() {
-            self.width_pt =
-                (self.width_pt - delta_x).clamp(INSPECTOR_MIN_WIDTH_PT, INSPECTOR_MAX_WIDTH_PT);
+            let effective_max = max_width.clamp(INSPECTOR_MIN_WIDTH_PT, INSPECTOR_MAX_WIDTH_PT);
+            let base = self.width_pt.clamp(INSPECTOR_MIN_WIDTH_PT, effective_max);
+            self.width_pt = (base - delta_x).clamp(INSPECTOR_MIN_WIDTH_PT, effective_max);
         }
     }
 
@@ -344,6 +347,7 @@ pub(crate) fn show_inspector_floating(
         inputs.vector_summaries,
     );
 
+    let max_w = floating_right_panel_max_width(viewport_rect.width());
     let width = floating_right_panel_width(viewport_rect.width(), state.width_pt);
     let top_y = viewport_rect.top() + TOP_CHROME_OFFSET_PT;
     let height = (viewport_rect.bottom() - top_y - SHELL_MARGIN_PT).max(160.0);
@@ -362,8 +366,9 @@ pub(crate) fn show_inspector_floating(
         .show(ctx, |ui| {
             let card_rect = floating_card_frame()
                 .show(ui, |ui| {
-                    let inner_w = (width - 20.0).max(240.0);
-                    let inner_h = (height - 20.0).max(140.0);
+                    // `floating_card_frame()` adds 10 pt inner margin + 1 pt stroke per side (22 pt total).
+                    let inner_w = (width - 22.0).max(240.0);
+                    let inner_h = (height - 22.0).max(140.0);
                     ui.set_min_size(egui::vec2(inner_w, inner_h));
                     ui.set_max_size(egui::vec2(inner_w, inner_h));
                     show_inspector_inner(ui, &inputs, analytics_view, state, &mut actions);
@@ -386,10 +391,15 @@ pub(crate) fn show_inspector_floating(
                     egui::Sense::drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            if handle_resp.dragged() {
-                state.apply_left_edge_drag_delta(handle_resp.drag_delta().x);
+            let primary_drag = handle_resp.dragged_by(egui::PointerButton::Primary);
+            if primary_drag {
+                let prev_w = state.width_pt;
+                state.apply_left_edge_drag_delta(handle_resp.drag_delta().x, max_w);
+                if (state.width_pt - prev_w).abs() > f32::EPSILON {
+                    ui.ctx().request_repaint();
+                }
             }
-            if handle_resp.hovered() || handle_resp.dragged() {
+            if handle_resp.hovered() || primary_drag {
                 let x = card_rect.left() + 1.5;
                 ui.painter().line_segment(
                     [

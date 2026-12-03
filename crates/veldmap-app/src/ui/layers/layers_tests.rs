@@ -10,12 +10,15 @@ use crate::layers::{
 };
 use crate::storage::settings::BasemapSelection;
 use crate::ui::WorkspaceCommand;
+use crate::ui::shell::SHELL_MARGIN_PT;
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect,
-    base_layer_summary, base_vector_summary, output_contains_text, sample_cop_dem_layer,
+    base_layer_summary, base_single_raster_summary, base_vector_summary, output_contains_text,
+    sample_cop_dem_layer,
 };
 use crate::vectors::{VectorFormatKind, VectorLayerId};
 
+use super::card::raster_card_is_loading;
 use super::{
     LayerUiAction, LayersPanelInputs, LayersPanelState, count_visible_layers, show_layers_floating,
 };
@@ -103,6 +106,10 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
         let rect = settled.value.1;
         assert_finite_panel_rect(rect, viewport);
         assert!(rect.width() <= 280.0);
+        assert!(
+            rect.bottom() <= vp.bottom() - SHELL_MARGIN_PT + 1.0,
+            "pinned footer must never push Layers card past viewport bottom - SHELL_MARGIN_PT: rect={rect:?}, vp={vp:?}"
+        );
         assert!(output_contains_text(
             &settled.output.shapes,
             "Open Local File…"
@@ -113,7 +120,11 @@ fn empty_layers_card_renders_calm_zero_demo_state_and_pinned_footer() {
         ));
         assert!(output_contains_text(
             &settled.output.shapes,
-            "Add Global Terrain (30 m)"
+            "Add Elevation Layer (30 m DEM)"
+        ));
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "3D Hillshade Relief (COP-DEM 30 m)"
         ));
         assert!(output_contains_text(
             &settled.output.shapes,
@@ -279,4 +290,248 @@ fn unified_layers_card_renders_calm_status_vector_actions_and_honest_visible_cou
         analyze_act,
         Some(LayerUiAction::Workspace(WorkspaceCommand::AnalyzeVectorAoi(id))) if id == vec_id
     ));
+}
+
+#[test]
+fn layers_pinned_footer_never_overflows_with_many_layers_and_shimmer_tracks_real_loading() {
+    let mut s2_ready = sample_sentinel2_layer(LayerId::from_raw_for_test(10));
+    s2_ready.in_flight = 0;
+    s2_ready.pass_active = false;
+    assert!(!raster_card_is_loading(&s2_ready));
+
+    let mut s2_streaming = sample_sentinel2_layer(LayerId::from_raw_for_test(11));
+    s2_streaming.in_flight = 2;
+    assert!(raster_card_is_loading(&s2_streaming));
+
+    let mut s2_coarse = sample_sentinel2_layer(LayerId::from_raw_for_test(12));
+    s2_coarse.in_flight = 1;
+    if let LayerSummaryKind::CatalogMosaic(ref mut cm) = s2_coarse.kind {
+        cm.too_coarse = true;
+    }
+    assert!(
+        !raster_card_is_loading(&s2_coarse),
+        "zoomed-out too_coarse mosaic must never show loading shimmer"
+    );
+
+    // Tall stack of 8 layers to stress pinned footer reserve on narrow 900x700 viewport
+    // (layers render in `.rev()` order, so place Sentinel-2 cards last so they sit above the fold).
+    let mut stack = Vec::new();
+    for raw in 20..25 {
+        stack.push(sample_cop_dem_layer(LayerId::from_raw_for_test(raw)));
+    }
+    stack.push(s2_coarse);
+    stack.push(s2_streaming);
+    stack.push(s2_ready);
+    let mut harness = HeadlessUiHarness::narrow();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_NARROW);
+    let mut state = LayersPanelState::default();
+    let settled = harness.run_two_frames(|ui| {
+        show_layers_floating(
+            ui.ctx(),
+            vp,
+            LayersPanelInputs {
+                active_basemap: BasemapSelection::EoxSentinel2Cloudless,
+                custom_xyz_configured: false,
+                layer_summaries: &stack,
+                vector_summaries: &[],
+                xyz_overlays: &[],
+                xyz_profile_names: &[],
+                unavailable_notices: &[],
+                state: &mut state,
+            },
+        )
+    });
+    let rect = settled.value.1;
+    assert_finite_panel_rect(rect, VIEWPORT_NARROW);
+    assert!(
+        rect.bottom() <= vp.bottom() - SHELL_MARGIN_PT + 1.0,
+        "tall layer stack must keep pinned footer inside viewport: rect={rect:?}, vp={vp:?}"
+    );
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Sentinel-2 Cloudless ▾"
+    ));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Streaming 10 m Sentinel-2…"
+    ));
+    assert!(output_contains_text(
+        &settled.output.shapes,
+        "Ready · 10 m Sentinel-2"
+    ));
+}
+
+#[test]
+fn layers_card_index_dropdown_rules_and_dem_adjust_omit_duplicate_relief_dropdown() {
+    use crate::layers::{LayerBandOption, LocalLensSummary, SingleRasterSummary, TrackKind};
+    use veldmap_core::tile::{BandKey, PixelFormat, TileStreamSpec};
+
+    let s2_id = LayerId::from_raw_for_test(30);
+    let single_id = LayerId::from_raw_for_test(31);
+    let dem_id = LayerId::from_raw_for_test(32);
+
+    let b0 = TileStreamSpec::new(BandKey::Index(0), PixelFormat::R32Float, 0, 0);
+    let mk_opt = |idx: u16, lbl: &str| LayerBandOption {
+        label: lbl.to_owned(),
+        short_label: format!("B{}", idx + 1),
+        spec: TileStreamSpec::new(BandKey::Index(idx), PixelFormat::R32Float, 0, 0),
+        track: TrackKind::Scientific,
+    };
+    let multispectral_local = base_layer_summary(
+        single_id,
+        "drone_rgbn.tif",
+        LayerSummaryKind::SingleRaster(SingleRasterSummary {
+            band_options: vec![
+                mk_opt(0, "Band 1 (Red)"),
+                mk_opt(1, "Band 2 (Green)"),
+                mk_opt(2, "Band 3 (Blue)"),
+                mk_opt(3, "Band 4 (NIR)"),
+            ],
+            local_lens: Box::new(LocalLensSummary {
+                active_recipe_id: None,
+                active_recipe_label: None,
+                available_recipe_ids: vec!["ndvi".to_owned()],
+                resolved_roles: Vec::new(),
+                role_overrides: Vec::new(),
+                style: None,
+            }),
+            ..base_single_raster_summary("drone_rgbn.tif", b0, TrackKind::Scientific)
+        }),
+    );
+
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+
+    // 1. CatalogMosaic inline Index ComboBox omits "Custom Band Math…".
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let layers = vec![sample_sentinel2_layer(s2_id)];
+        let _ = harness.click_text("True Color", |ui| {
+            let _ = show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    state: &mut state,
+                },
+            );
+            Option::<()>::None
+        });
+        let popup = harness.run_frame(Vec::new(), |ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    state: &mut state,
+                },
+            )
+        });
+        assert!(output_contains_text(&popup.output.shapes, "NDVI"));
+        assert!(
+            !output_contains_text(&popup.output.shapes, "Custom Band Math…"),
+            "CatalogMosaic inline Index dropdown must NOT include Custom Band Math…"
+        );
+    }
+
+    // 2. SingleRaster (multispectral) inline Index ComboBox includes "Custom Band Math…".
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let layers = vec![multispectral_local];
+        let _ = harness.click_text("Raw / Native Bands", |ui| {
+            let _ = show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    state: &mut state,
+                },
+            );
+            Option::<()>::None
+        });
+        let popup = harness.run_frame(Vec::new(), |ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    state: &mut state,
+                },
+            )
+        });
+        assert!(
+            output_contains_text(&popup.output.shapes, "Custom Band Math…"),
+            "SingleRaster multispectral Index dropdown must include Custom Band Math…"
+        );
+    }
+
+    // 3. DEM Adjust section omits duplicate "Relief" mode dropdown (inline segmented pills handle it).
+    {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut state = LayersPanelState::default();
+        let layers = vec![sample_cop_dem_layer(dem_id)];
+        let _ = harness.click_text("Adjust", |ui| {
+            let _ = show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    state: &mut state,
+                },
+            );
+            Option::<()>::None
+        });
+        let expanded = harness.run_frame(Vec::new(), |ui| {
+            show_layers_floating(
+                ui.ctx(),
+                vp,
+                LayersPanelInputs {
+                    active_basemap: BasemapSelection::BundledBlueMarble,
+                    custom_xyz_configured: false,
+                    layer_summaries: &layers,
+                    vector_summaries: &[],
+                    xyz_overlays: &[],
+                    xyz_profile_names: &[],
+                    unavailable_notices: &[],
+                    state: &mut state,
+                },
+            )
+        });
+        assert!(output_contains_text(&expanded.output.shapes, "Azimuth"));
+        assert!(
+            !output_contains_text(&expanded.output.shapes, "Relief:"),
+            "DEM Adjust section must omit duplicate Relief dropdown"
+        );
+    }
 }

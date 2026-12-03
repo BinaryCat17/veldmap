@@ -46,7 +46,18 @@ use crate::vectors::{VectorEdit, VectorFormatKind, VectorLayerId, VectorLayerSum
 use add_menu::show_add_layer_menu;
 use card::{show_raster_card, show_vector_card, show_xyz_overlay_card};
 
-const PINNED_FOOTER_RESERVE_PT: f32 = 64.0;
+const PINNED_FOOTER_RESERVE_PT: f32 = 86.0;
+
+fn basemap_compact_label(selection: BasemapSelection) -> &'static str {
+    match selection {
+        BasemapSelection::BundledBlueMarble => "Blue Marble (Offline)",
+        BasemapSelection::NasaGibsBlueMarble => "NASA GIBS Relief",
+        BasemapSelection::NasaGibsViirs => "NASA GIBS Daily",
+        BasemapSelection::EoxSentinel2Cloudless => "Sentinel-2 Cloudless",
+        BasemapSelection::CustomXyz => "Custom Tile Layer",
+        BasemapSelection::EllipsoidOnly => "Ellipsoid-only",
+    }
+}
 
 /// Immutable summary of a layer from the previous `session.json` that could not
 /// be reopened at startup (kept in `session.json` until reopened or explicitly
@@ -390,9 +401,11 @@ fn show_empty_layers_state(ui: &mut egui::Ui, actions: &mut Vec<LayerUiAction>) 
     if ui
         .add_sized(
             [full_w, 26.0],
-            egui::Button::new("Add Global Terrain (30 m)"),
+            egui::Button::new("Add Elevation Layer (30 m DEM)"),
         )
-        .on_hover_text("Stream global 30 m COP-DEM GLO-30 Hillshade, Slope, and Aspect")
+        .on_hover_text(
+            "Add analyzable global 30 m COP-DEM GLO-30 elevation layer (Hillshade, Slope, Aspect, Zonal Slope)",
+        )
         .clicked()
     {
         actions.push(LayerUiAction::Workspace(
@@ -410,7 +423,7 @@ fn show_pinned_basemap_terrain_footer(
     section_header(ui, "BASEMAP & TERRAIN");
     ui.add_space(2.0);
 
-    // Quick Terrain Relief (COP-DEM 30 m) toggle / 1-click enable.
+    // Quick 3D Hillshade Relief (COP-DEM 30 m) toggle / 1-click enable.
     let dem_layer = inputs
         .layer_summaries
         .iter()
@@ -420,9 +433,9 @@ fn show_pinned_basemap_terrain_footer(
     if ui
         .checkbox(
             &mut terrain_on,
-            egui::RichText::new("Terrain Relief (COP-DEM 30 m)").small(),
+            egui::RichText::new("3D Hillshade Relief (COP-DEM 30 m)").small(),
         )
-        .on_hover_text("Toggle global 30 m COP-DEM terrain relief (Hillshade / Slope / Aspect)")
+        .on_hover_text("Toggle global 30 m COP-DEM hillshade relief drape over the basemap")
         .changed()
     {
         if let Some(layer) = dem_layer {
@@ -435,7 +448,7 @@ fn show_pinned_basemap_terrain_footer(
         }
     }
 
-    // Compact active Basemap switcher row.
+    // Compact active Basemap switcher row with guaranteed label-to-button clearance.
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
@@ -446,8 +459,9 @@ fn show_pinned_basemap_terrain_footer(
             );
         },
         |ui| {
-            let label = format!("{} ▾", inputs.active_basemap.label());
-            ui.menu_button(egui::RichText::new(label).small(), |ui| {
+            ui.set_max_width(176.0);
+            let label = format!("{} ▾", basemap_compact_label(inputs.active_basemap));
+            let resp = ui.menu_button(egui::RichText::new(label).small(), |ui| {
                 for option in BasemapSelection::ALL {
                     let active = option == inputs.active_basemap;
                     if ui.selectable_label(active, option.label()).clicked() && !active {
@@ -460,6 +474,7 @@ fn show_pinned_basemap_terrain_footer(
                     }
                 }
             });
+            resp.response.on_hover_text(inputs.active_basemap.label());
         },
     );
 }
@@ -593,8 +608,9 @@ pub(crate) fn show_layers_floating(
             let mut out_opt = None;
             let frame_resp = floating_card_frame()
                 .show(ui, |ui| {
-                    let inner_w = (width - 20.0).max(200.0);
-                    let inner_h = (height - 20.0).max(160.0);
+                    // `floating_card_frame()` adds 10 pt inner margin + 1 pt stroke per side (22 pt total).
+                    let inner_w = (width - 22.0).max(200.0);
+                    let inner_h = (height - 22.0).max(160.0);
                     ui.set_width(inner_w);
                     ui.set_min_size(egui::vec2(inner_w, inner_h));
                     ui.set_max_size(egui::vec2(inner_w, inner_h));

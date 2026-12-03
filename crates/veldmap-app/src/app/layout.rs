@@ -585,6 +585,7 @@ impl VeldmapApp {
                     vectors,
                     selected_feature,
                     safe_rect,
+                    avoid_bottom_left_rect: self.viewport.bottom_left_hud_rect(),
                     anchor_pos: self.click_inspect_anchor,
                 },
             ) {
@@ -1007,6 +1008,10 @@ impl VeldmapApp {
             }
         };
 
+        if self.viewport.record_mode_pill_rect(mode_pill_rect) && swipe_hud_mode.is_some() {
+            needs_repaint = true;
+        }
+
         // 6. Slim Top-Left Provenance Pill (ONLY when an analytical raster/mosaic is visible).
         let viewport_mpp = self
             .camera
@@ -1026,6 +1031,7 @@ impl VeldmapApp {
         let (tl_repaint, timeline_rect) =
             self.show_floating_timeline_if_contextual(ctx, viewport_rect, upper_safe_rect);
         needs_repaint |= tl_repaint;
+        self.viewport.record_timeline_rect(timeline_rect);
         if let Some(tl_rect) = timeline_rect {
             self.viewport.push_hud_rect(tl_rect);
             safe_insets.bottom = (viewport_rect.bottom() - tl_rect.top() + 8.0).max(0.0);
@@ -1050,12 +1056,16 @@ impl VeldmapApp {
             m_per_pt,
             colorbar.as_ref(),
         );
+        let mut bl_union: Option<egui::Rect> = None;
         if let Some(sr) = scale_rect {
             self.viewport.push_hud_rect(sr);
+            bl_union = Some(sr);
         }
         if let Some(cr) = colorbar_rect {
             self.viewport.push_hud_rect(cr);
+            bl_union = Some(bl_union.map_or(cr, |prev| prev.union(cr)));
         }
+        self.viewport.record_bottom_left_hud_rect(bl_union);
 
         // 9. Translucent drop-target ring when dragging OS files over window.
         paint_file_drop_overlay(ctx, settled_safe_rect);
@@ -1245,10 +1255,12 @@ impl VeldmapApp {
                         let hovered_or_drag = self.viewport.is_swipe_dragging()
                             || self.viewport.is_hovering_swipe_divider(&response, div_x);
                         let curtain_safe = self.viewport.safe_rect().unwrap_or(rect);
+                        let mode_pill_bottom = self.viewport.mode_pill_rect().map(|r| r.bottom());
                         hud::paint_swipe_curtain(
                             &painter,
                             rect,
                             curtain_safe,
+                            mode_pill_bottom,
                             div_x,
                             &swipe_entries,
                             mode,
@@ -1394,10 +1406,14 @@ impl VeldmapApp {
             }
             if self.scene.vector_edit().is_active() && self.close_guard.pending().is_none() {
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let _ = self
+                    if let Ok(Some(_)) = self
                         .scene
-                        .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs));
-                    self.panels.vector_editor.invalidate_drafts();
+                        .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs))
+                    {
+                        self.on_vector_draft_finished();
+                    } else {
+                        self.panels.vector_editor.invalidate_drafts();
+                    }
                     active = true;
                 } else if ctx.input(|i| {
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)

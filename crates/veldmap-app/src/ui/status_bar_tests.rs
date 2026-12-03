@@ -83,6 +83,7 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
                 basemap_status: &basemap_status,
                 basemap_attribution: Some("Imagery © NASA GIBS · EOX CC BY-NC-SA 4.0"),
                 dev_remote_endpoint: dev_remote,
+                timeline_rect: None,
             };
 
         // 1. Online: renders "Online ▾" and "© Credits", opening popover toggles Metered & Offline.
@@ -143,4 +144,131 @@ fn status_bar_unified_network_pill_and_credits_render_and_toggle_cleanly() {
             find_text_rect(&locked_settled.output.shapes, "[REMOTE]").expect("[REMOTE] badge rect");
         assert_finite_panel_rect(remote_rect, viewport);
     }
+}
+
+#[test]
+fn status_bar_off_globe_dim_cursor_atomic_shedding_and_network_popover_clears_timeline() {
+    let camera = Camera::at(42.03, -93.62, 9_500.0);
+    let basemap_status = BasemapStatusSnapshot::default();
+
+    // 1. Off globe renders subtle "Cursor: —" and never "Off globe".
+    let mut narrow = HeadlessUiHarness::narrow();
+    let off_globe = narrow.run_two_frames(|ui| {
+        show_status_bar(
+            ui,
+            StatusBarInputs {
+                cursor_geo: None,
+                cursor_readout: None,
+                topmost_source_px: Some((10.0, 10.0)),
+                camera: &camera,
+                viewport_height_px: f64::from(VIEWPORT_NARROW.y),
+                status_notice: None,
+                offline_mode: false,
+                offline_locked: false,
+                auto_stream_paused: false,
+                received_bytes: 0,
+                active_basemap_live: true,
+                basemap_status: &basemap_status,
+                basemap_attribution: None,
+                dev_remote_endpoint: Some("127.0.0.1:49152"),
+                timeline_rect: None,
+            },
+        )
+    });
+    assert!(output_contains_text(&off_globe.output.shapes, "Cursor: —"));
+    assert!(!output_contains_text(&off_globe.output.shapes, "Off globe"));
+
+    // 2. At 1024 px with active cursor + [REMOTE], Center and Src shed atomically
+    //    while GSD stays visible with clean clearance before [REMOTE].
+    let vp_1024 = egui::vec2(1024.0, 700.0);
+    let mut laptop = HeadlessUiHarness::new(vp_1024);
+    let active_1024 = laptop.run_two_frames(|ui| {
+        show_status_bar(
+            ui,
+            StatusBarInputs {
+                cursor_geo: Some((42.03, -93.62)),
+                cursor_readout: None,
+                topmost_source_px: Some((10.0, 10.0)),
+                camera: &camera,
+                viewport_height_px: f64::from(vp_1024.y),
+                status_notice: None,
+                offline_mode: false,
+                offline_locked: false,
+                auto_stream_paused: false,
+                received_bytes: 0,
+                active_basemap_live: true,
+                basemap_status: &basemap_status,
+                basemap_attribution: None,
+                dev_remote_endpoint: Some("127.0.0.1:49152"),
+                timeline_rect: None,
+            },
+        )
+    });
+    assert!(!output_contains_text(&active_1024.output.shapes, "Center:"));
+    assert!(!output_contains_text(&active_1024.output.shapes, "Src:"));
+    let gsd_rect = find_text_rect(&active_1024.output.shapes, "GSD:").expect("GSD rect at 1024 px");
+    let remote_rect =
+        find_text_rect(&active_1024.output.shapes, "[REMOTE]").expect("[REMOTE] rect at 1024 px");
+    assert!(
+        gsd_rect.right() <= remote_rect.left() - 8.0,
+        "left telemetry ({gsd_rect:?}) must keep clean clearance before [REMOTE] ({remote_rect:?})"
+    );
+
+    // At 900 px (< 940 pt threshold), GSD also sheds cleanly.
+    let active_narrow = narrow.run_two_frames(|ui| {
+        show_status_bar(
+            ui,
+            StatusBarInputs {
+                cursor_geo: Some((42.03, -93.62)),
+                cursor_readout: None,
+                topmost_source_px: Some((10.0, 10.0)),
+                camera: &camera,
+                viewport_height_px: f64::from(VIEWPORT_NARROW.y),
+                status_notice: None,
+                offline_mode: false,
+                offline_locked: false,
+                auto_stream_paused: false,
+                received_bytes: 0,
+                active_basemap_live: true,
+                basemap_status: &basemap_status,
+                basemap_attribution: None,
+                dev_remote_endpoint: Some("127.0.0.1:49152"),
+                timeline_rect: None,
+            },
+        )
+    });
+    assert!(!output_contains_text(&active_narrow.output.shapes, "GSD:"));
+
+    // 3. When Timeline overlaps the Online popover horizontally, the popover anchors
+    //    cleanly ABOVE `timeline_rect.top() - 8.0`.
+    let mut desktop = HeadlessUiHarness::desktop();
+    let tl_rect = egui::Rect::from_min_max(
+        egui::pos2(660.0, VIEWPORT_DESKTOP.y - 104.0),
+        egui::pos2(VIEWPORT_DESKTOP.x - 16.0, VIEWPORT_DESKTOP.y - 34.0),
+    );
+    let make_tl_inputs = || StatusBarInputs {
+        cursor_geo: None,
+        cursor_readout: None,
+        topmost_source_px: None,
+        camera: &camera,
+        viewport_height_px: f64::from(VIEWPORT_DESKTOP.y),
+        status_notice: None,
+        offline_mode: false,
+        offline_locked: false,
+        auto_stream_paused: false,
+        received_bytes: 1024,
+        active_basemap_live: true,
+        basemap_status: &basemap_status,
+        basemap_attribution: None,
+        dev_remote_endpoint: None,
+        timeline_rect: Some(tl_rect),
+    };
+    let _ = desktop.click_text("Online ▾", |ui| show_status_bar(ui, make_tl_inputs()));
+    let pop = desktop.run_frame(Vec::new(), |ui| show_status_bar(ui, make_tl_inputs()));
+    let offline_cb_rect = find_text_rect(&pop.output.shapes, "Offline Mode (Cache only)")
+        .expect("network popover checkbox must render");
+    assert!(
+        offline_cb_rect.bottom() <= tl_rect.top(),
+        "Network popover ({offline_cb_rect:?}) must sit cleanly above overlapping Timeline ({tl_rect:?})"
+    );
 }

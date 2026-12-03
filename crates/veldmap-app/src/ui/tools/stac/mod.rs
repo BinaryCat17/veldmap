@@ -23,7 +23,7 @@ use crate::stac::{
     rolling_days_utc_interval,
 };
 use crate::ui::theme;
-use crate::ui::widgets::submitted_with_enter;
+use crate::ui::widgets::{compact_button, submitted_with_enter};
 use crate::ui::{BADGE_RECIPE_COLOR, WorkspaceCommand};
 use crate::vectors::VectorLayerSummary;
 
@@ -37,6 +37,7 @@ pub(crate) const STAC_DIALOG_MAX_WIDTH_PT: f32 = 460.0;
 /// Selected 1-click date range preset chip in the STAC search form.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum StacDatePreset {
+    Any,
     Days30,
     #[default]
     Days90,
@@ -216,8 +217,13 @@ fn show_timeline_builder_bar(
         state.timeline_group_idx = 0;
         state.timeline_mode_idx = 0;
     }
-    let group = &groups[state.timeline_group_idx];
-    if state.timeline_mode_idx >= group.available_modes.len() {
+    let Some(initial_group) = groups.get(state.timeline_group_idx) else {
+        return;
+    };
+    if initial_group.available_modes.is_empty() {
+        return;
+    }
+    if state.timeline_mode_idx >= initial_group.available_modes.len() {
         state.timeline_mode_idx = 0;
     }
 
@@ -228,13 +234,17 @@ fn show_timeline_builder_bar(
                 egui::RichText::new("Timeline").small().strong(),
             );
             ui.weak(
-                egui::RichText::new(format!("{} · {}", group.scene_count, group.date_span)).small(),
+                egui::RichText::new(format!(
+                    "{} · {}",
+                    initial_group.scene_count, initial_group.date_span
+                ))
+                .small(),
             );
         });
         ui.horizontal(|ui| {
             if groups.len() > 1 {
                 egui::ComboBox::from_id_salt("stac_tl_group")
-                    .selected_text(egui::RichText::new(&group.group_key).small())
+                    .selected_text(egui::RichText::new(&initial_group.group_key).small())
                     .width(78.0)
                     .show_ui(ui, |ui| {
                         for (idx, g) in groups.iter().enumerate() {
@@ -249,8 +259,19 @@ fn show_timeline_builder_bar(
                         }
                     });
             }
-            let group = &groups[state.timeline_group_idx];
-            let selected_mode = &group.available_modes[state.timeline_mode_idx];
+            let Some(group) = groups.get(state.timeline_group_idx) else {
+                return;
+            };
+            if group.available_modes.is_empty() {
+                return;
+            }
+            let safe_mode_idx = state
+                .timeline_mode_idx
+                .min(group.available_modes.len().saturating_sub(1));
+            state.timeline_mode_idx = safe_mode_idx;
+            let Some(selected_mode) = group.available_modes.get(safe_mode_idx) else {
+                return;
+            };
             egui::ComboBox::from_id_salt("stac_tl_mode")
                 .selected_text(egui::RichText::new(selected_mode.label()).small())
                 .width(140.0)
@@ -264,14 +285,19 @@ fn show_timeline_builder_bar(
                         }
                     }
                 });
-            if ui
-                .small_button("Build Timeline")
+            if compact_button(ui, "Build Timeline")
                 .on_hover_text("Create a multi-temporal Timeline layer from these STAC scenes")
                 .clicked()
+                && let Some(g) = groups.get(state.timeline_group_idx)
+                && let Some(m) = g
+                    .available_modes
+                    .get(
+                        state
+                            .timeline_mode_idx
+                            .min(g.available_modes.len().saturating_sub(1)),
+                    )
+                    .cloned()
             {
-                let g = &groups[state.timeline_group_idx];
-                let m = g.available_modes[state.timeline_mode_idx.min(g.available_modes.len() - 1)]
-                    .clone();
                 actions.push(StacUiAction::CreateTimeline {
                     group_key: g.group_key.clone(),
                     mode: m,

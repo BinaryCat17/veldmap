@@ -585,20 +585,34 @@ pub(crate) fn show_timeline(
                             actions.push(action);
                         }
 
-                        let (mode_pill_label, next_mode, mode_tip) = match inputs.clock.mode() {
-                            SceneTemporalMode::SinglePass => (
-                                format!("Single Pass · {single_pass_iso}"),
-                                SceneTemporalMode::cloud_free_composite(
-                                    DEFAULT_COMPOSITE_WINDOW_DAYS,
+                        let cmp_active = inputs.clock.comparison().is_some();
+                        let (mode_pill_label, next_mode, mode_tip) =
+                            match (cmp_active, inputs.clock.mode()) {
+                                (true, SceneTemporalMode::SinglePass) => (
+                                    "Compare A↔B".to_owned(),
+                                    SceneTemporalMode::cloud_free_composite(
+                                        DEFAULT_COMPOSITE_WINDOW_DAYS,
+                                    ),
+                                    "Dual-epoch comparison (Single Pass; click to switch to 14-day Cloud-Free Composite)",
                                 ),
-                                "Single-pass provenance (exact acquisition date; click to switch to 14-day Cloud-Free Composite)",
-                            ),
-                            SceneTemporalMode::CloudFreeComposite { window_days } => (
-                                format!("Cloud-Free ({window_days}d) · {active_iso}"),
-                                SceneTemporalMode::SinglePass,
-                                "Trailing cloud-free composite mode (click to switch back to Single Pass provenance)",
-                            ),
-                        };
+                                (true, SceneTemporalMode::CloudFreeComposite { window_days }) => (
+                                    format!("Compare A↔B ({window_days}d)"),
+                                    SceneTemporalMode::SinglePass,
+                                    "Dual-epoch comparison (trailing Cloud-Free Composite; click to switch back to Single Pass)",
+                                ),
+                                (false, SceneTemporalMode::SinglePass) => (
+                                    format!("Single Pass · {single_pass_iso}"),
+                                    SceneTemporalMode::cloud_free_composite(
+                                        DEFAULT_COMPOSITE_WINDOW_DAYS,
+                                    ),
+                                    "Single-pass provenance (exact acquisition date; click to switch to 14-day Cloud-Free Composite)",
+                                ),
+                                (false, SceneTemporalMode::CloudFreeComposite { window_days }) => (
+                                    format!("Cloud-Free ({window_days}d) · {active_iso}"),
+                                    SceneTemporalMode::SinglePass,
+                                    "Trailing cloud-free composite mode (click to switch back to Single Pass provenance)",
+                                ),
+                            };
                         let is_composite = matches!(
                             inputs.clock.mode(),
                             SceneTemporalMode::CloudFreeComposite { .. }

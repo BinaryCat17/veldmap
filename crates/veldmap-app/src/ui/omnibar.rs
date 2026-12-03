@@ -108,7 +108,7 @@ pub(crate) fn show_omnibar(
     state: &mut OmnibarUiState,
     actions: &mut Vec<OmnibarAction>,
 ) -> egui::Rect {
-    let total_width = desired_width.clamp(140.0, 360.0);
+    let total_width = desired_width.clamp(140.0, 400.0);
     let mut action_emitted_from_popup = false;
 
     let mut edit_resp_opt: Option<egui::Response> = None;
@@ -128,13 +128,17 @@ pub(crate) fn show_omnibar(
 
                 let clear_reserve = if state.query.is_empty() { 0.0 } else { 18.0 };
                 let text_w = (ui.available_width() - clear_reserve).max(80.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.query)
-                        .id_salt("omnibar_search_input")
-                        .frame(egui::Frame::NONE)
-                        .desired_width(text_w)
-                        .hint_text("Search coords, MGRS, bookmark, parcel, or place… (/)"),
-                );
+                let resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .id_salt("omnibar_search_input")
+                            .frame(egui::Frame::NONE)
+                            .desired_width(text_w)
+                            .hint_text("Search coords, MGRS, bookmark, or place…"),
+                    )
+                    .on_hover_text(
+                        "Search coordinates, MGRS, bookmarks, parcels, or places (/ or Ctrl+K)",
+                    );
                 if std::mem::take(&mut state.request_focus) {
                     resp.request_focus();
                 }

@@ -55,10 +55,19 @@ impl SwipeHudMode {
 
 /// Paint the HiDPI-snapped split-screen swipe curtain divider line, inset-aware
 /// draggable grip handle, and side-label badges onto `painter`.
+///
+/// `mode_pill_bottom` supplies the live bottom Y coordinate of the Top-Center
+/// Mode Pill so the Left/Right canvas badges always sit cleanly at
+/// `mode_pill_bottom.max(safe_rect.top()) + 8.0` and never collide behind the pill.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure HUD painter taking viewport, safe rect, live mode-pill clearance, divider X, layers, swipe mode, and hover flag"
+)]
 pub(crate) fn paint_swipe_curtain(
     painter: &egui::Painter,
     viewport_rect: egui::Rect,
     safe_rect: egui::Rect,
+    mode_pill_bottom: Option<f32>,
     divider_x: f32,
     layers: &[LayerListEntry],
     mode: &SwipeHudMode,
@@ -128,8 +137,9 @@ pub(crate) fn paint_swipe_curtain(
     );
 
     // Compact Left / Right side label badges flanking the divider cleanly
-    // inside `safe_rect` below the top Mode Pill.
-    let label_y = (safe_rect.top() + 48.0).min(safe_rect.bottom() - 28.0);
+    // inside `safe_rect` with guaranteed 8 pt clearance below the live Mode Pill.
+    let pill_bottom = mode_pill_bottom.unwrap_or(safe_rect.top() + 36.0);
+    let label_y = (pill_bottom.max(safe_rect.top()) + 8.0).min(safe_rect.bottom() - 28.0);
     let font = egui::FontId::proportional(11.0);
     let pad = egui::vec2(6.0, 3.0);
     let paint_side = |text: &str, anchor_x: f32, align_right: bool| {

@@ -6,7 +6,7 @@ use eframe::egui;
 
 use crate::stac::{StacCogAuthMode, StacItemView};
 use crate::ui::theme;
-use crate::ui::widgets::elevated_card_frame;
+use crate::ui::widgets::{compact_button, elevated_card_frame};
 use crate::ui::{BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, SELECTION_ACCENT_COLOR};
 
 use super::{StacUiAction, StacUiState};
@@ -61,8 +61,7 @@ pub(super) fn show_item_card(
             let bands_expanded = state.is_item_bands_expanded(&item.id);
             ui.horizontal_wrapped(|ui| {
                 if let Some(asset) = &item.preferred_cog
-                    && ui
-                        .small_button(format!("Stream {}", asset.key))
+                    && compact_button(ui, format!("Stream {}", asset.key))
                         .on_hover_text("Stream primary Cloud-Optimized GeoTIFF asset")
                         .clicked()
                 {
@@ -73,8 +72,7 @@ pub(super) fn show_item_card(
                     )));
                 }
                 if let Some(bounds) = item.zoom_bounds
-                    && ui
-                        .small_button("Zoom")
+                    && compact_button(ui, "Zoom")
                         .on_hover_text("Fly camera to scene footprint")
                         .clicked()
                 {
@@ -100,8 +98,7 @@ pub(super) fn show_item_card(
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
                     for recipe in &item.recipes {
-                        if ui
-                            .small_button(&recipe.button_label)
+                        if compact_button(ui, &recipe.button_label)
                             .on_hover_text(&recipe.tooltip)
                             .clicked()
                         {
@@ -132,7 +129,7 @@ pub(super) fn show_item_card(
                             _ => asset.key.clone(),
                         };
                         let tip = asset.title.as_deref().unwrap_or(&asset.key);
-                        if ui.small_button(label).on_hover_text(tip).clicked() {
+                        if compact_button(ui, label).on_hover_text(tip).clicked() {
                             actions.push(StacUiAction::StreamCog(asset.to_stream_spec(
                                 format!("{} ({})", item.id, asset.key),
                                 StacCogAuthMode::FromSearchResult,

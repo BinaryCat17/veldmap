@@ -109,8 +109,8 @@ pub(crate) struct VectorLayerSummary {
 }
 
 /// Stable reference to one feature row inside a loaded vector layer (used by
-/// unified Click-to-Inspect selection and bi-directional Right Context Drawer
-/// row binding).
+/// unified Click-to-Inspect selection and bi-directional Inspector row
+/// binding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FeatureRef {
     pub(crate) layer_id: VectorLayerId,
@@ -1074,7 +1074,7 @@ impl VectorManager {
     }
 
     /// Return the currently selected vector feature (shared between unified
-    /// Click-to-Inspect globe highlighting and Right Context Drawer selection).
+    /// Click-to-Inspect globe highlighting and Inspector selection).
     pub(crate) const fn selected_feature(&self) -> Option<FeatureRef> {
         self.selected_feature
     }

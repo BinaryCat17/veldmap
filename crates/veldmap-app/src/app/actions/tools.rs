@@ -216,7 +216,7 @@ impl VeldmapApp {
                     .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs));
                 match res {
                     Ok(Some(_)) => {
-                        self.panels.vector_editor.invalidate_drafts();
+                        self.on_vector_draft_finished();
                         true
                     }
                     Ok(None) => false,
@@ -258,7 +258,7 @@ impl VeldmapApp {
             } => {
                 // Unified non-hijacking click routing: highlights any hit
                 // vector feature (`FeatureRef`) on `VectorManager` (syncing
-                // automatically with Right Context Drawer rows) and opens
+                // automatically with Inspector rows) and opens
                 // Click-to-Inspect with pixel + attribute + acquisition-date
                 // provenance and a gated "Plot 1D Time-Series" button.
                 let tol_m = self.click_hit_tolerance_m(ctx);
@@ -292,6 +292,25 @@ impl VeldmapApp {
                     self.persist_session_snapshot(false, &[]);
                 }
                 true
+            }
+        }
+    }
+
+    /// Sync Inspector AOI & Table layer pickers right after finishing a drawn
+    /// vector feature so newly drawn AOI polygons are immediately selectable
+    /// for Zonal Analytics without manual re-selection.
+    pub(in crate::app) fn on_vector_draft_finished(&mut self) {
+        self.panels.vector_editor.invalidate_drafts();
+        if let Some(layer_id) = self.scene.vector_edit().target_layer_id() {
+            self.panels.inspector.table_vector_id = Some(layer_id);
+            if self
+                .scene
+                .vectors()
+                .polygon_aoi_options()
+                .iter()
+                .any(|a| a.id == layer_id)
+            {
+                self.panels.inspector.analytics.selected_vector_id = Some(layer_id);
             }
         }
     }
@@ -385,7 +404,7 @@ impl VeldmapApp {
                         .mutate_vector_edit(|ed, vecs| ed.finish_draft(vecs));
                     match res {
                         Ok(Some(_)) => {
-                            self.panels.vector_editor.invalidate_drafts();
+                            self.on_vector_draft_finished();
                         }
                         Ok(None) => {}
                         Err(err) => {

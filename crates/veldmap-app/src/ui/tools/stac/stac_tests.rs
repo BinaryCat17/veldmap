@@ -151,6 +151,23 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
 
     assert_eq!(state.date_preset(), StacDatePreset::Days90);
 
+    // Preset mode shows clean "YYYY-MM-DD → YYYY-MM-DD" summary and hides raw RFC3339 timestamps.
+    let initial_frame = harness
+        .run_two_frames(|ui| show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state));
+    assert!(output_contains_text(&initial_frame.output.shapes, "→"));
+    assert!(
+        !output_contains_text(&initial_frame.output.shapes, "T00:00:00Z"),
+        "preset date summary must hide raw RFC3339 timestamps"
+    );
+
+    // Click Any chip -> clears datetime_input.
+    let _ = harness.click_text("Any", |ui| {
+        let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
+        Option::<()>::None
+    });
+    assert_eq!(state.date_preset(), StacDatePreset::Any);
+    assert!(state.datetime_input().is_empty());
+
     // Click 30d chip -> updates preset & datetime interval.
     let _ = harness.click_text("30d", |ui| {
         let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
@@ -165,6 +182,13 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
         Option::<()>::None
     });
     assert_eq!(state.date_preset(), StacDatePreset::Year1);
+
+    // Click Custom chip -> reveals editable raw interval input.
+    let _ = harness.click_text("Custom", |ui| {
+        let _ = show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state);
+        Option::<()>::None
+    });
+    assert_eq!(state.date_preset(), StacDatePreset::Custom);
 
     // Click `▸ Bands (3)` -> toggles to `▾ Bands (3)` and reveals `nir (10m)`.
     let settled_before = harness
@@ -201,4 +225,30 @@ fn stac_date_preset_chips_and_bands_toggle_work_in_headless_ui() {
             .find(|a| matches!(a, StacUiAction::Search(_)))
     });
     assert!(matches!(search_act, Some(StacUiAction::Search(_))));
+}
+
+#[test]
+fn stac_timeline_builder_handles_empty_available_modes_without_panicking() {
+    use crate::stac::StacTimelineGroupView;
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut open = true;
+    let mut state = StacUiState::default();
+    let items = vec![sample_stac_item()];
+    let empty_groups = vec![StacTimelineGroupView {
+        group_key: "32TMR".to_owned(),
+        scene_count: 2,
+        date_span: "2026-07-01..2026-07-15".to_owned(),
+        available_modes: Vec::new(),
+    }];
+    let mut snap = empty_stac_snapshot(&items);
+    snap.timeline_groups = &empty_groups;
+
+    let settled = harness
+        .run_two_frames(|ui| show_stac_dialog(ui.ctx(), &mut open, &snap, &[], false, &mut state));
+    assert!(settled.value.1.is_some());
+    assert!(!output_contains_text(
+        &settled.output.shapes,
+        "Build Timeline"
+    ));
 }

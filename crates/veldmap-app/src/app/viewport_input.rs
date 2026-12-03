@@ -42,7 +42,7 @@ fn zoom_steps_from_input(scroll_y: f32, zoom_delta: f32) -> f64 {
 
 /// Active primary-pointer interaction mode on the 3D globe viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ViewportToolMode {
+pub(crate) enum ViewportToolMode {
     #[default]
     Navigate,
     Measure,
@@ -54,7 +54,7 @@ pub(super) enum ViewportToolMode {
 /// Interactive geodetic or swipe event captured by
 /// [`ViewportInteraction::handle_viewport_input`].
 #[derive(Clone, Copy, Debug)]
-pub(super) enum ViewportEvent {
+pub(crate) enum ViewportEvent {
     MeasurePoint(GeoPoint),
     MapClick {
         point: GeoPoint,
@@ -86,14 +86,14 @@ pub(super) enum ViewportEvent {
 /// Per-frame viewport geometry and interaction context passed to
 /// [`ViewportInteraction::handle_viewport_input`].
 #[derive(Clone, Copy)]
-pub(super) struct ViewportInputCtx<'a> {
-    pub(super) ctx: &'a egui::Context,
-    pub(super) response: &'a egui::Response,
-    pub(super) rect: egui::Rect,
-    pub(super) tool_mode: ViewportToolMode,
-    pub(super) swipe_divider_x: Option<f32>,
-    pub(super) edit_handles: &'a [ProjectedEditHandle],
-    pub(super) edit_draw_crosshair: bool,
+pub(crate) struct ViewportInputCtx<'a> {
+    pub(crate) ctx: &'a egui::Context,
+    pub(crate) response: &'a egui::Response,
+    pub(crate) rect: egui::Rect,
+    pub(crate) tool_mode: ViewportToolMode,
+    pub(crate) swipe_divider_x: Option<f32>,
+    pub(crate) edit_handles: &'a [ProjectedEditHandle],
+    pub(crate) edit_draw_crosshair: bool,
 }
 
 /// Half-width hit radius (logical points) for split-screen swipe divider
@@ -127,7 +127,7 @@ impl HudBounds {
 /// Tracks globe viewport geometry, floating HUD/card bounds, safe unobstructed
 /// globe rect, hovered geodetic cursor coordinates, and pointer/keyboard
 /// navigation gestures.
-pub(super) struct ViewportInteraction {
+pub(crate) struct ViewportInteraction {
     cursor_geo: Option<(f64, f64)>,
     cursor_screen_pos: Option<egui::Pos2>,
     aoi_drag_start: Option<(f64, f64)>,
@@ -135,6 +135,9 @@ pub(super) struct ViewportInteraction {
     edit_handle_dragging: Option<usize>,
     last_viewport_rect: Option<egui::Rect>,
     last_safe_rect: Option<egui::Rect>,
+    last_mode_pill_rect: Option<egui::Rect>,
+    last_timeline_rect: Option<egui::Rect>,
+    last_bottom_left_hud_rect: Option<egui::Rect>,
     hud_bounds: HudBounds,
     last_viewport_height_px: f64,
     last_viewport_aspect: f64,
@@ -150,6 +153,9 @@ impl Default for ViewportInteraction {
             edit_handle_dragging: None,
             last_viewport_rect: None,
             last_safe_rect: None,
+            last_mode_pill_rect: None,
+            last_timeline_rect: None,
+            last_bottom_left_hud_rect: None,
             hud_bounds: HudBounds::default(),
             last_viewport_height_px: 800.0,
             last_viewport_aspect: 1.6,
@@ -170,11 +176,23 @@ impl ViewportInteraction {
         self.last_safe_rect
     }
 
+    pub(super) fn mode_pill_rect(&self) -> Option<egui::Rect> {
+        self.last_mode_pill_rect
+    }
+
+    pub(super) fn timeline_rect(&self) -> Option<egui::Rect> {
+        self.last_timeline_rect
+    }
+
+    pub(super) fn bottom_left_hud_rect(&self) -> Option<egui::Rect> {
+        self.last_bottom_left_hud_rect
+    }
+
     pub(super) fn viewport_height_px(&self) -> f64 {
         self.last_viewport_height_px
     }
 
-    pub(super) fn record_viewport(&mut self, rect: egui::Rect, height_px: u32, aspect: f64) {
+    pub(crate) fn record_viewport(&mut self, rect: egui::Rect, height_px: u32, aspect: f64) {
         self.last_viewport_rect = Some(rect);
         self.last_viewport_height_px = f64::from(height_px);
         self.last_viewport_aspect = aspect;
@@ -184,19 +202,36 @@ impl ViewportInteraction {
         self.last_safe_rect = Some(rect);
     }
 
+    pub(super) fn record_mode_pill_rect(&mut self, rect: Option<egui::Rect>) -> bool {
+        let changed = self.last_mode_pill_rect != rect;
+        self.last_mode_pill_rect = rect;
+        changed
+    }
+
+    pub(super) fn record_timeline_rect(&mut self, rect: Option<egui::Rect>) {
+        self.last_timeline_rect = rect;
+    }
+
+    pub(super) fn record_bottom_left_hud_rect(&mut self, rect: Option<egui::Rect>) {
+        self.last_bottom_left_hud_rect = rect;
+    }
+
     pub(super) fn clear_viewport(&mut self) {
         self.last_viewport_rect = None;
         self.last_safe_rect = None;
+        self.last_mode_pill_rect = None;
+        self.last_timeline_rect = None;
+        self.last_bottom_left_hud_rect = None;
         self.hud_bounds.clear();
         self.swipe_dragging = false;
         self.edit_handle_dragging = None;
     }
 
-    pub(super) fn clear_hud_rects(&mut self) {
+    pub(crate) fn clear_hud_rects(&mut self) {
         self.hud_bounds.clear();
     }
 
-    pub(super) fn push_hud_rect(&mut self, rect: egui::Rect) {
+    pub(crate) fn push_hud_rect(&mut self, rect: egui::Rect) {
         self.hud_bounds.push(rect);
     }
 
@@ -635,7 +670,7 @@ impl ViewportInteraction {
     /// secondary / `Shift+Primary` manual heading rotation, scroll/pinch
     /// cursor-anchored zoom, and optional measurement click or AOI box drag
     /// capture to `camera`.
-    pub(super) fn handle_viewport_input(
+    pub(crate) fn handle_viewport_input(
         &mut self,
         camera: &mut Camera,
         input: ViewportInputCtx<'_>,

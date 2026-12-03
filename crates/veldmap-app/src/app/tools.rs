@@ -528,6 +528,7 @@ impl VeldmapApp {
 
     pub(super) fn close_band_math_dialog(&mut self) {
         self.panels.band_math_builder.open = false;
+        self.panels.band_math_builder.clear_error();
     }
 }
 

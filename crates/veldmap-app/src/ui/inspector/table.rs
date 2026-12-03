@@ -21,6 +21,22 @@ use crate::vectors::FeatureRef;
 
 use super::{InspectorAction, InspectorInputs, InspectorState};
 
+pub(super) const TABLE_COL_GAP_PT: f32 = 6.0;
+pub(super) const TABLE_SCROLLBAR_RESERVE_PT: f32 = 12.0;
+
+/// Compute deterministic `(feature, geodesic, planar, attributes)` column
+/// widths so even at the `300 pt` minimum Inspector width (`inner_w = 280 pt`),
+/// all four columns + inter-column gaps + scrollbar fit strictly `<= 280 pt`.
+pub(super) fn compute_table_column_widths(available_width: f32) -> [f32; 4] {
+    let avail_w = (available_width - TABLE_SCROLLBAR_RESERVE_PT).max(240.0);
+    let col_feature_w = (avail_w * 0.28).clamp(72.0, 140.0);
+    let col_geo_w = (avail_w * 0.22).clamp(56.0, 96.0);
+    let col_planar_w = (avail_w * 0.22).clamp(56.0, 104.0);
+    let col_attr_w =
+        (avail_w - col_feature_w - col_geo_w - col_planar_w - TABLE_COL_GAP_PT * 3.0).max(44.0);
+    [col_feature_w, col_geo_w, col_planar_w, col_attr_w]
+}
+
 pub(super) fn show_table_tab(
     ui: &mut egui::Ui,
     inputs: &InspectorInputs<'_>,
@@ -224,12 +240,9 @@ pub(super) fn show_table_tab(
     // Deterministic column widths shared between the sticky header row and each
     // virtualized row so columns stay aligned while scrolling 100k+ rows.
     const ROW_HEIGHT: f32 = 22.0;
-    const COL_GAP: f32 = 6.0;
-    let avail_w = (ui.available_width() - 12.0).max(260.0);
-    let col_feature_w = (avail_w * 0.28).clamp(76.0, 140.0);
-    let col_geo_w = (avail_w * 0.22).clamp(62.0, 96.0);
-    let col_planar_w = (avail_w * 0.22).clamp(62.0, 104.0);
-    let col_attr_w = (avail_w - col_feature_w - col_geo_w - col_planar_w - COL_GAP * 3.0).max(60.0);
+    const COL_GAP: f32 = TABLE_COL_GAP_PT;
+    let [col_feature_w, col_geo_w, col_planar_w, col_attr_w] =
+        compute_table_column_widths(ui.available_width());
 
     // Sticky column header outside the virtualized ScrollArea.
     ui.horizontal(|ui| {

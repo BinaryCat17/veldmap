@@ -135,3 +135,46 @@ pub(crate) fn show_quick_help_window(
 
     resp.map(|r| r.response.rect)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_harness::{
+        HeadlessUiHarness, VIEWPORT_DESKTOP, assert_finite_panel_rect, output_contains_text,
+    };
+
+    #[test]
+    fn quick_help_modal_is_centered_has_single_close_and_switches_both_tabs() {
+        let mut harness = HeadlessUiHarness::desktop();
+        let mut open = true;
+
+        let settled =
+            harness.run_two_frames(|ui| show_quick_help_window(ui.ctx(), "Test GPU", &mut open));
+        let rect = settled.value.expect("Quick Help modal rect");
+        assert_finite_panel_rect(rect, VIEWPORT_DESKTOP);
+        assert!(
+            (rect.center().x - VIEWPORT_DESKTOP.x * 0.5).abs() <= 4.0,
+            "Quick Help modal must be horizontally centered: rect={rect:?}"
+        );
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "1. Add Imagery, Terrain, or Boundaries"
+        ));
+        assert!(
+            !output_contains_text(&settled.output.shapes, "Close"),
+            "Quick Help modal must use single title-bar × with no redundant Close button"
+        );
+
+        // Switch to Keyboard Shortcuts tab.
+        let _ = harness.click_text("Keyboard Shortcuts", |ui| {
+            let _ = show_quick_help_window(ui.ctx(), "Test GPU", &mut open);
+            Option::<()>::None
+        });
+        let shortcuts =
+            harness.run_two_frames(|ui| show_quick_help_window(ui.ctx(), "Test GPU", &mut open));
+        assert!(output_contains_text(
+            &shortcuts.output.shapes,
+            "Toggle Layers panel / Inspector panel"
+        ));
+    }
+}

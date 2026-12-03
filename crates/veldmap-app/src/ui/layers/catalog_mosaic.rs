@@ -42,12 +42,20 @@ pub(super) fn mosaic_lenses_for_profile(sensor_profile_id: Option<&str>) -> Vec<
 }
 
 /// Calm user-facing status text + detailed pool telemetry tooltip for a
-/// `CatalogMosaic` layer card.
-pub(super) fn catalog_mosaic_calm_status(cm: &CatalogMosaicSummary) -> (String, String, bool) {
+/// `CatalogMosaic` layer card. `tiles_in_flight` reflects active tile fetches
+/// on the visible mosaic so the status line and loading shimmer never disagree.
+pub(super) fn catalog_mosaic_calm_status(
+    cm: &CatalogMosaicSummary,
+    tiles_in_flight: bool,
+) -> (String, String, bool) {
     let telemetry = format_catalog_mosaic_status(cm);
     if cm.too_coarse {
         ("Zoom in to stream 10 m".to_owned(), telemetry, true)
-    } else if cm.discovering_pages > 0 || cm.hydrating_items > 0 || cm.loading_scenes > 0 {
+    } else if cm.discovering_pages > 0
+        || cm.hydrating_items > 0
+        || cm.loading_scenes > 0
+        || tiles_in_flight
+    {
         ("Streaming 10 m Sentinel-2…".to_owned(), telemetry, false)
     } else if cm.visible_open_scenes > 0 {
         ("Ready · 10 m Sentinel-2".to_owned(), telemetry, false)

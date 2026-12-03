@@ -6,8 +6,8 @@ use veldmap_core::domain::QaMaskSchema;
 
 use crate::format;
 use crate::layers::{BandMathEdit, BandMathSummary, LayerId, OverlayEdit};
-use crate::ui::WARN_TEXT_COLOR;
-use crate::ui::widgets::track_response_drag_commit;
+use crate::ui::widgets::{small_mono, track_response_drag_commit};
+use crate::ui::{WARN_TEXT_COLOR, theme};
 
 use super::LayerUiAction;
 use super::style_controls::{
@@ -324,7 +324,7 @@ pub(in crate::ui) fn show_band_math_controls_with_options(
     mut wrap_edit: impl FnMut(BandMathEdit) -> OverlayEdit,
 ) {
     if bm.is_scalar && !bm.formula_display.is_empty() {
-        ui.weak(egui::RichText::new(&bm.formula_display).small().monospace());
+        ui.label(small_mono(&bm.formula_display).color(theme::TEXT_MUTED));
     }
     for input in &bm.inputs {
         let gsd = input

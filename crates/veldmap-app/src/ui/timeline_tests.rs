@@ -323,6 +323,28 @@ fn floating_timeline_and_provenance_pill_smoke_and_collision_avoidance() {
             prov_rect.top() >= encroaching_mode_pill.bottom() + 5.0,
             "provenance pill ({prov_rect:?}) must shift below encroaching mode pill ({encroaching_mode_pill:?})"
         );
+        let cmp_prov = format_provenance_pill(10.0, &nbr_layers).expect("compare provenance");
+        assert_eq!(cmp_prov.primary, "Compare A↔B · 2024-07-05 vs 2024-07-15");
+
+        // When Compare A↔B is active on clock, Timeline Row 1 shows "Compare A↔B"
+        // instead of contradictory "Single Pass · YYYY-MM-DD".
+        let cmp_settled = harness.run_two_frames(|ui| {
+            show_timeline(
+                ui.ctx(),
+                vp_rect,
+                safe,
+                TimelineInputs {
+                    clock: cmp_clock,
+                    date_range: (d1, d3),
+                    context: &ctx_proj,
+                },
+                &mut state,
+            )
+        });
+        assert!(!output_contains_text(
+            &cmp_settled.output.shapes,
+            "Single Pass ·"
+        ));
     }
 }
 

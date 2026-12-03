@@ -86,6 +86,7 @@ fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
                     vectors: &vectors,
                     selected_feature: selected,
                     safe_rect,
+                    avoid_bottom_left_rect: None,
                     anchor_pos: Some(egui::pos2(viewport.x - 10.0, viewport.y - 10.0)),
                 },
             )
@@ -94,6 +95,10 @@ fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
         assert!(output_contains_text(
             &settled.output.shapes,
             "S2A_15TVG_20240715_0_L2A"
+        ));
+        assert!(output_contains_text(
+            &settled.output.shapes,
+            "2024-07-15 17:19 UTC"
         ));
         assert!(output_contains_text(&settled.output.shapes, "Highlighted"));
         let btn_rect = find_text_rect(&settled.output.shapes, "Plot 1D Time-Series →")
@@ -113,6 +118,7 @@ fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
                     vectors: &vectors,
                     selected_feature: selected,
                     safe_rect,
+                    avoid_bottom_left_rect: None,
                     anchor_pos: None,
                 },
             )
@@ -134,6 +140,7 @@ fn inspect_popover_clamps_inside_safe_rect_and_emits_plot_and_view_in_table() {
                     vectors: &vectors,
                     selected_feature: selected,
                     safe_rect,
+                    avoid_bottom_left_rect: None,
                     anchor_pos: None,
                 },
             )
@@ -160,6 +167,7 @@ fn inspect_popover_gates_plot_time_series_on_supports_scalar_time_series() {
                 vectors: &[],
                 selected_feature: None,
                 safe_rect,
+                avoid_bottom_left_rect: None,
                 anchor_pos: None,
             },
         )
@@ -167,5 +175,55 @@ fn inspect_popover_gates_plot_time_series_on_supports_scalar_time_series() {
     assert!(
         !output_contains_text(&settled.output.shapes, "Plot 1D Time-Series"),
         "Plot 1D Time-Series button must be gated off when supports_scalar_time_series is false"
+    );
+}
+
+#[test]
+fn inspect_popover_formats_timestamps_sampling_state_and_clears_bottom_left_colorbar() {
+    assert_eq!(
+        format_compact_utc_timestamp("2024-07-14T17:12:34.987654321Z"),
+        "2024-07-14 17:12 UTC"
+    );
+    assert_eq!(
+        format_compact_utc_timestamp("2024-07-15T17:19:01Z"),
+        "2024-07-15 17:19 UTC"
+    );
+    assert_eq!(format_compact_utc_timestamp("2024-07-14"), "2024-07-14");
+
+    let pt = GeoPoint::new(42.036, -93.628);
+    let mut pending_entry = sample_layer_entry(LayerId::from_raw_for_test(12), false);
+    pending_entry.readout.value = CursorReadoutValue::Pending;
+    pending_entry.readout.pixel = Some((5181, 5064));
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let safe_rect = egui::Rect::from_min_max(egui::pos2(294.0, 54.0), egui::pos2(1222.0, 776.0));
+    let colorbar_rect =
+        egui::Rect::from_min_max(egui::pos2(304.0, 620.0), egui::pos2(554.0, 766.0));
+
+    let settled = harness.run_two_frames(|ui| {
+        show_inspect_popover(
+            ui.ctx(),
+            InspectPopoverView {
+                point: pt,
+                layers: std::slice::from_ref(&pending_entry),
+                vectors: &[],
+                selected_feature: None,
+                safe_rect,
+                avoid_bottom_left_rect: Some(colorbar_rect),
+                anchor_pos: Some(egui::pos2(340.0, 660.0)),
+            },
+        )
+    });
+    assert!(output_contains_text(&settled.output.shapes, "Sampling…"));
+    assert!(
+        !output_contains_text(&settled.output.shapes, "@ (5181,5064)"),
+        "raw pixel coordinates must live in hover tooltip, not pending readout body"
+    );
+    let title_rect = find_text_rect(&settled.output.shapes, "Point Readout").expect("title rect");
+    let sampling_rect = find_text_rect(&settled.output.shapes, "Sampling…").expect("sampling rect");
+    assert!(title_rect.top() >= safe_rect.top());
+    assert!(
+        sampling_rect.bottom() <= colorbar_rect.top(),
+        "Point Readout ({sampling_rect:?}) must lift cleanly above bottom-left Colorbar ({colorbar_rect:?})"
     );
 }

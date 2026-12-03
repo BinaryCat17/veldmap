@@ -86,17 +86,42 @@ pub(crate) fn segmented_control<T: Copy + PartialEq>(
     picked
 }
 
-/// High-emphasis accented CTA button (`#2B7FFF` / hover `#3D8BFF`).
+/// High-emphasis accented CTA button (`#2B7FFF` / hover `#3D8BFF`),
+/// automatically falling back to muted dark-glass slate when `!ui.is_enabled()`
+/// so disabled CTAs never look like active blue buttons.
 pub(crate) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(
-        egui::RichText::new(label)
-            .strong()
-            .color(egui::Color32::WHITE),
-    )
-    .fill(theme::ACCENT_PRIMARY)
-    .stroke(egui::Stroke::new(1.0, theme::ACCENT_HOVER))
-    .corner_radius(theme::RADIUS_CONTROL);
+    let (fill, stroke, text_color) = if ui.is_enabled() {
+        (
+            theme::ACCENT_PRIMARY,
+            egui::Stroke::new(1.0, theme::ACCENT_HOVER),
+            egui::Color32::WHITE,
+        )
+    } else {
+        (
+            theme::ELEVATED_CARD_BG,
+            egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG),
+            theme::TEXT_MUTED,
+        )
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).strong().color(text_color))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(theme::RADIUS_CONTROL);
     ui.add(btn)
+}
+
+/// Uniform compact button (`RichText::small()` + `Button::small()`) so action
+/// rows, Mode Pills, and dialog chip strips share identical font size and
+/// vertical alignment alongside `menu_button` and `segmented_control`.
+pub(crate) fn compact_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(label).small()).small())
+}
+
+/// True small-scale monospace text (`FontId::monospace(10.0)`), avoiding
+/// `RichText::small().monospace()` where `.monospace()` overwrites the small
+/// text style back to default `12 pt` monospace.
+pub(crate) fn small_mono(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).font(egui::FontId::monospace(10.0))
 }
 
 /// Square dark-glass geometric icon button with hover/active states and tooltip.

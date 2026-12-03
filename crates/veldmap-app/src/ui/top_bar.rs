@@ -354,15 +354,21 @@ pub(crate) fn show_top_bar(
                     // Single-row strictly non-wrapping 3-zone layout.
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
 
-                    // Compute balanced Omnibar width (up to 360 pt on desktop,
-                    // smoothly yielding below 360 pt at 900–1024 px and when the
-                    // Missing badge is visible so Zone 3 never overlaps Omnibar).
+                    // Compute balanced Omnibar width (up to 400 pt on viewports
+                    // >= 1200 pt so placeholder never clips, smoothly yielding
+                    // below 360 pt at 900–1024 px and when the Missing badge is
+                    // visible so Zone 3 never overlaps Omnibar).
+                    let max_omnibar_w = if viewport_rect.width() >= 1200.0 {
+                        400.0
+                    } else {
+                        360.0
+                    };
                     let reserved_sides = if inputs.unavailable_layer_count > 0 {
                         588.0
                     } else {
                         508.0
                     };
-                    let target_omnibar_w = (inner_w - reserved_sides).clamp(140.0, 360.0);
+                    let target_omnibar_w = (inner_w - reserved_sides).clamp(140.0, max_omnibar_w);
 
                     let bar_inner_rect = ui.max_rect();
                     ui.horizontal_centered(|ui| {

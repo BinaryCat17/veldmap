@@ -518,14 +518,35 @@ fn inspector_analytics_auto_prefers_optical_joins_dem_slope_and_renders_1d_pixel
 
 #[test]
 fn inspector_left_edge_resize_clamps_width_and_fits_narrow_viewport() {
+    use crate::ui::inspector::table::{
+        TABLE_COL_GAP_PT, TABLE_SCROLLBAR_RESERVE_PT, compute_table_column_widths,
+    };
+
     let mut state = InspectorState {
         open: true,
         ..InspectorState::default()
     };
-    state.apply_left_edge_drag_delta(-500.0);
+    state.apply_left_edge_drag_delta(-500.0, INSPECTOR_MAX_WIDTH_PT);
     assert_eq!(state.width_pt, INSPECTOR_MAX_WIDTH_PT);
-    state.apply_left_edge_drag_delta(500.0);
+    state.apply_left_edge_drag_delta(500.0, INSPECTOR_MAX_WIDTH_PT);
     assert_eq!(state.width_pt, INSPECTOR_MIN_WIDTH_PT);
+
+    // On a < 1294 pt viewport (e.g. 1024 pt -> effective max = 348.16 pt),
+    // dragging left past the viewport cap must clamp to effective max so
+    // dragging back right responds immediately with zero dead-zone.
+    let narrow_max = crate::ui::shell::floating_right_panel_max_width(1024.0);
+    state.apply_left_edge_drag_delta(-200.0, narrow_max);
+    assert!((state.width_pt - narrow_max).abs() < 1e-3);
+    state.apply_left_edge_drag_delta(20.0, narrow_max);
+    assert!((state.width_pt - (narrow_max - 20.0)).abs() < 1e-3);
+
+    // Minimum 300 pt Inspector width (`inner_w = 280 pt`): Table columns + gaps + scrollbar <= 280 pt.
+    let cols = compute_table_column_widths(INSPECTOR_MIN_WIDTH_PT - 20.0);
+    let total_w = cols.iter().sum::<f32>() + TABLE_COL_GAP_PT * 3.0 + TABLE_SCROLLBAR_RESERVE_PT;
+    assert!(
+        total_w <= INSPECTOR_MIN_WIDTH_PT - 20.0 + 0.01,
+        "Table columns + gaps + scrollbar ({total_w:.1}) must fit inside 280 pt inner width"
+    );
 
     let mut harness = HeadlessUiHarness::narrow();
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_NARROW);
@@ -557,4 +578,201 @@ fn inspector_left_edge_resize_clamps_width_and_fits_narrow_viewport() {
     });
     let rect = settled.value.1.expect("narrow inspector rect");
     assert_finite_panel_rect(rect, VIEWPORT_NARROW);
+}
+
+#[test]
+fn inspector_left_resize_handle_drag_resizes_inspector_without_orbiting_globe() {
+    use veldmap_core::geo::Camera;
+
+    use crate::app::viewport_input::{ViewportInputCtx, ViewportInteraction, ViewportToolMode};
+
+    let mut harness = HeadlessUiHarness::desktop();
+    let mut camera = Camera::at(46.52, 7.98, 50_000.0);
+    let initial_camera = camera;
+    let mut viewport = ViewportInteraction::default();
+    let mut av = AnalyticsViewConfig::default();
+    let mut state = InspectorState {
+        open: true,
+        width_pt: 340.0,
+        ..InspectorState::default()
+    };
+
+    let run_scene_frame = |harness: &mut HeadlessUiHarness,
+                           events: Vec<egui::Event>,
+                           camera: &mut Camera,
+                           viewport: &mut ViewportInteraction,
+                           av: &mut AnalyticsViewConfig,
+                           state: &mut InspectorState|
+     -> egui::Rect {
+        harness
+            .run_frame(events, |ui| {
+                let mut vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEWPORT_DESKTOP);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let avail = ui.available_size();
+                        let (resp, _) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
+                        vp_rect = resp.rect;
+                        let aspect =
+                            f64::from(vp_rect.width()) / f64::from(vp_rect.height()).max(1.0);
+                        viewport.record_viewport(vp_rect, vp_rect.height() as u32, aspect);
+                        let _ = viewport.handle_viewport_input(
+                            camera,
+                            ViewportInputCtx {
+                                ctx: ui.ctx(),
+                                response: &resp,
+                                rect: vp_rect,
+                                tool_mode: ViewportToolMode::Navigate,
+                                swipe_divider_x: None,
+                                edit_handles: &[],
+                                edit_draw_crosshair: false,
+                            },
+                        );
+                        viewport.clear_hud_rects();
+                    });
+                let (_, card_rect) = show_inspector_floating(
+                    ui.ctx(),
+                    vp_rect,
+                    InspectorInputs {
+                        offline_mode: false,
+                        layer_summaries: &[],
+                        layers: &[],
+                        aois: &[],
+                        vector_summaries: &[],
+                        parcel_table: None,
+                        running: false,
+                        progress: None,
+                        result: None,
+                        result_vector_id: None,
+                        last_error: None,
+                        picked_point: None,
+                        selected_feature: None,
+                        selected_polygon: None,
+                        hovered_polygon: None,
+                    },
+                    av,
+                    state,
+                );
+                let rect = card_rect.expect("open inspector rect");
+                viewport.push_hud_rect(rect);
+                rect
+            })
+            .value
+    };
+
+    // Settle initial geometry and HUD bounds.
+    let _ = run_scene_frame(
+        &mut harness,
+        Vec::new(),
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let card_rect = run_scene_frame(
+        &mut harness,
+        Vec::new(),
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let handle_start = egui::pos2(card_rect.left() + 2.0, card_rect.center().y);
+    let drag_end = egui::pos2(handle_start.x - 40.0, handle_start.y);
+
+    // Secondary-button drag on handle must NOT resize Inspector.
+    let _ = run_scene_frame(
+        &mut harness,
+        vec![
+            egui::Event::PointerMoved(handle_start),
+            egui::Event::PointerButton {
+                pos: handle_start,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let _ = run_scene_frame(
+        &mut harness,
+        vec![
+            egui::Event::PointerMoved(drag_end),
+            egui::Event::PointerButton {
+                pos: drag_end,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    assert_eq!(
+        state.width_pt, 340.0,
+        "secondary drag must not resize Inspector"
+    );
+    assert_eq!(
+        camera, initial_camera,
+        "secondary drag over Inspector handle must not rotate globe"
+    );
+
+    // Pre-hover handle before primary press so egui hit-testing arms the handle.
+    let _ = run_scene_frame(
+        &mut harness,
+        vec![egui::Event::PointerMoved(handle_start)],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    // Primary-button drag left by 40 pt widens Inspector AND never orbits the globe camera.
+    let _ = run_scene_frame(
+        &mut harness,
+        vec![egui::Event::PointerButton {
+            pos: handle_start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let _ = run_scene_frame(
+        &mut harness,
+        vec![egui::Event::PointerMoved(drag_end)],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    let _ = run_scene_frame(
+        &mut harness,
+        vec![egui::Event::PointerButton {
+            pos: drag_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut camera,
+        &mut viewport,
+        &mut av,
+        &mut state,
+    );
+    assert!(
+        state.width_pt >= 375.0,
+        "dragging left resize handle by -40 pt should widen Inspector from 340 pt, got {}",
+        state.width_pt
+    );
+    assert_eq!(
+        camera, initial_camera,
+        "dragging Inspector left resize handle must NEVER orbit the globe camera"
+    );
 }

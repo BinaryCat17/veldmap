@@ -138,6 +138,7 @@ pub(crate) struct BandMathBuilderState {
     qa_schema_id: String,
     user_customized_slots: bool,
     user_customized_qa: bool,
+    last_error: Option<String>,
 }
 
 impl Default for BandMathBuilderState {
@@ -152,6 +153,7 @@ impl Default for BandMathBuilderState {
             qa_schema_id: "sentinel2_scl".to_owned(),
             user_customized_slots: false,
             user_customized_qa: false,
+            last_error: None,
         }
     }
 }
@@ -159,7 +161,16 @@ impl Default for BandMathBuilderState {
 impl BandMathBuilderState {
     pub(crate) fn on_created(&mut self) {
         self.title.clear();
+        self.last_error = None;
         self.open = false;
+    }
+
+    pub(crate) fn set_error(&mut self, err: String) {
+        self.last_error = Some(err);
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.last_error = None;
     }
 
     /// Pre-select a built-in recipe (e.g. `"chm"`) and open the builder,
@@ -559,12 +570,17 @@ fn show_band_math_builder_contents(
 
             if matches!(state.template, BuilderTemplate::CustomExpr) {
                 ui.label(egui::RichText::new("Formula").small());
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.custom_expr_text)
-                        .desired_width(combo_w)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("e.g. 2.5*(b0-b1)/(b0+6*b1-7.5*b2+1)"),
-                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.custom_expr_text)
+                            .desired_width(combo_w)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("e.g. 2.5*(b0-b1)/(b0+6*b1-7.5*b2+1)"),
+                    )
+                    .changed()
+                {
+                    state.clear_error();
+                }
                 ui.end_row();
             }
         });
@@ -572,8 +588,11 @@ fn show_band_math_builder_contents(
     // Collect choices AFTER rendering the Recipe dropdown so switching between
     // optical recipes and CHM / Custom Expression takes effect immediately.
     let choices = collect_band_choices(layers, state.template_allows_dem_mosaic());
-    if state.template != prev_template && !state.user_customized_slots {
-        state.apply_smart_defaults(&choices);
+    if state.template != prev_template {
+        state.clear_error();
+        if !state.user_customized_slots {
+            state.apply_smart_defaults(&choices);
+        }
     }
     state.reconcile_choices(&choices);
 
@@ -618,6 +637,7 @@ fn show_band_math_builder_contents(
                     });
                 if state.slot_keys[i] != prev {
                     state.user_customized_slots = true;
+                    state.clear_error();
                 }
                 ui.end_row();
             }
@@ -644,6 +664,7 @@ fn show_band_math_builder_contents(
                     });
                 if state.qa_key != prev {
                     state.user_customized_qa = true;
+                    state.clear_error();
                     if let Some(key) = state.qa_key
                         && let Some(c) = choices.iter().find(|c| c.key() == key)
                         && c.qa_format == Some(PixelFormat::R16Uint)
@@ -690,6 +711,11 @@ fn show_band_math_builder_contents(
             WARN_TEXT_COLOR,
             egui::RichText::new("Select distinct bands for all active scalar inputs.").small(),
         );
+    }
+
+    if let Some(err) = &state.last_error {
+        ui.add_space(4.0);
+        ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(err).small());
     }
 
     let can_create = mode_res.is_ok() && !duplicate_scalar_bands;
@@ -751,6 +777,9 @@ pub(crate) fn show_band_math_dialog(
             show_band_math_builder_contents(ui, layers, state, &mut actions);
         });
 
+    if !window_open {
+        state.clear_error();
+    }
     state.open = window_open;
     (actions, resp.map(|r| r.response.rect))
 }
@@ -1036,5 +1065,38 @@ mod tests {
             widths[4] <= BAND_MATH_DIALOG_MAX_WIDTH_PT + 2.0,
             "Band Math dialog width must stay <= {BAND_MATH_DIALOG_MAX_WIDTH_PT}: {widths:?}"
         );
+    }
+
+    #[test]
+    fn band_math_builder_renders_inline_creation_error_and_clears_on_created_or_template_change() {
+        let opt_id = LayerId::from_raw_for_test(22);
+        let layers = vec![sample_optical_4band_layer(opt_id)];
+        let mut harness = HeadlessUiHarness::new(VIEWPORT_DESKTOP);
+        let mut state = BandMathBuilderState {
+            open: true,
+            ..BandMathBuilderState::default()
+        };
+        state.set_error("CRS grids do not overlap".to_owned());
+
+        let with_err =
+            harness.run_two_frames(|ui| show_band_math_dialog(ui.ctx(), &layers, &mut state));
+        assert!(output_contains_text(
+            &with_err.output.shapes,
+            "CRS grids do not overlap"
+        ));
+
+        // on_created clears both error and open flag.
+        state.on_created();
+        assert!(!state.open);
+        assert!(state.last_error.is_none());
+
+        // Switching template clears error on next render.
+        state.open = true;
+        state.set_error("Stale error".to_owned());
+        state.template = BuilderTemplate::CustomExpr;
+        state.clear_error();
+        let cleared =
+            harness.run_two_frames(|ui| show_band_math_dialog(ui.ctx(), &layers, &mut state));
+        assert!(!output_contains_text(&cleared.output.shapes, "Stale error"));
     }
 }

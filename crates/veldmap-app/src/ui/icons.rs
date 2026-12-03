@@ -37,6 +37,8 @@ pub(crate) enum IconKind {
     Chart,
     Save,
     File,
+    Undo,
+    Redo,
 }
 
 /// Paint a crisp monochrome geometric icon centered inside `rect` on `painter`.
@@ -311,6 +313,44 @@ pub(crate) fn paint_icon(
                 thin,
             ));
         }
+        IconKind::Undo => {
+            // Left-pointing arrowhead + curved return shaft.
+            painter.add(egui::Shape::line(
+                vec![pt(6.2, 3.6), pt(3.0, 6.6), pt(6.2, 9.6)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(3.4, 6.6),
+                    pt(9.6, 6.6),
+                    pt(12.0, 7.6),
+                    pt(12.8, 9.6),
+                    pt(12.0, 11.6),
+                    pt(9.6, 12.6),
+                    pt(6.2, 12.6),
+                ],
+                stroke,
+            ));
+        }
+        IconKind::Redo => {
+            // Right-pointing arrowhead + curved return shaft.
+            painter.add(egui::Shape::line(
+                vec![pt(9.8, 3.6), pt(13.0, 6.6), pt(9.8, 9.6)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    pt(12.6, 6.6),
+                    pt(6.4, 6.6),
+                    pt(4.0, 7.6),
+                    pt(3.2, 9.6),
+                    pt(4.0, 11.6),
+                    pt(6.4, 12.6),
+                    pt(9.8, 12.6),
+                ],
+                stroke,
+            ));
+        }
     }
 }
 
@@ -348,6 +388,8 @@ mod tests {
             IconKind::Chart,
             IconKind::Save,
             IconKind::File,
+            IconKind::Undo,
+            IconKind::Redo,
         ];
         let mut harness = HeadlessUiHarness::desktop();
         let frame = harness.run_frame(Vec::new(), |ui| {

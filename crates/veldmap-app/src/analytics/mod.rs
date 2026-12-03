@@ -252,8 +252,8 @@ impl AnalyticsController {
         self.active_vector_id = None;
     }
 
-    /// Clear transient hover globe highlight (e.g. when closing the Right
-    /// Context Drawer or switching modes) while preserving cached results and
+    /// Clear transient hover globe highlight (e.g. when closing the floating
+    /// `Inspector` card or switching modes) while preserving cached results and
     /// `picked_point` for reopening.
     pub(crate) fn clear_highlight(&mut self) -> bool {
         let had = self.highlight_draw.is_some();

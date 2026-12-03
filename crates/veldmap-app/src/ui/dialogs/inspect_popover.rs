@@ -13,11 +13,34 @@ use crate::ui::status_bar::{
     format_band_channel_sample, format_cursor_readout, format_diff_epoch_sample,
 };
 use crate::ui::theme;
-use crate::ui::widgets::{elevated_card_frame, show_web_mercator_area_warning};
+use crate::ui::widgets::{
+    compact_button, elevated_card_frame, show_web_mercator_area_warning, small_mono,
+};
 use crate::vectors::{FeatureRef, InspectedVectorHit};
 
 const INSPECT_CARD_MAX_WIDTH_PT: f32 = 290.0;
 const INSPECT_CARD_MAX_HEIGHT_PT: f32 = 340.0;
+
+/// Format an ISO 8601 / RFC 3339 timestamp (including sub-second nanoseconds
+/// such as `2024-07-14T17:12:34.123456Z`) into a calm `YYYY-MM-DD HH:MM UTC`
+/// label for the Point Readout card.
+pub(crate) fn format_compact_utc_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((date_part, time_part)) = trimmed.split_once('T').or_else(|| trimmed.split_once('t'))
+    else {
+        return trimmed.to_owned();
+    };
+    if date_part.len() == 10
+        && time_part.len() >= 5
+        && (time_part.ends_with('Z') || time_part.ends_with('z') || time_part.ends_with("+00:00"))
+    {
+        let hhmm = &time_part[..5];
+        if hhmm.as_bytes().get(2) == Some(&b':') {
+            return format!("{date_part} {hhmm} UTC");
+        }
+    }
+    trimmed.to_owned()
+}
 
 /// Read-only view data rendered by [`show_inspect_popover`].
 pub(crate) struct InspectPopoverView<'a> {
@@ -26,6 +49,7 @@ pub(crate) struct InspectPopoverView<'a> {
     pub(crate) vectors: &'a [InspectedVectorHit],
     pub(crate) selected_feature: Option<FeatureRef>,
     pub(crate) safe_rect: egui::Rect,
+    pub(crate) avoid_bottom_left_rect: Option<egui::Rect>,
     pub(crate) anchor_pos: Option<egui::Pos2>,
 }
 
@@ -39,22 +63,43 @@ pub(crate) enum InspectPopoverAction {
     ViewInTable(FeatureRef),
 }
 
-fn clamp_card_origin(safe_rect: egui::Rect, anchor_pos: Option<egui::Pos2>) -> egui::Pos2 {
+fn clamp_card_origin_and_bounds(
+    safe_rect: egui::Rect,
+    avoid_bottom_left_rect: Option<egui::Rect>,
+    anchor_pos: Option<egui::Pos2>,
+) -> (egui::Pos2, egui::Rect, f32, f32) {
     let card_w = INSPECT_CARD_MAX_WIDTH_PT.min((safe_rect.width() - 16.0).max(200.0));
-    let card_h = INSPECT_CARD_MAX_HEIGHT_PT.min((safe_rect.height() - 16.0).max(160.0));
     let min_x = safe_rect.left() + 8.0;
     let max_x = (safe_rect.right() - card_w - 8.0).max(min_x);
-    let min_y = safe_rect.top() + 8.0;
-    let max_y = (safe_rect.bottom() - card_h - 8.0).max(min_y);
     let desired = anchor_pos.map_or_else(
-        || egui::pos2(min_x, min_y),
+        || egui::pos2(min_x, safe_rect.top() + 8.0),
         |p| egui::pos2(p.x + 14.0, p.y + 14.0),
     );
-    egui::pos2(desired.x.clamp(min_x, max_x), desired.y.clamp(min_y, max_y))
+    let origin_x = desired.x.clamp(min_x, max_x);
+
+    // Clear bottom-left Colorbar / Scale Bar whenever the card's horizontal
+    // span overlaps it, shrinking the effective constrain rect bottom upward.
+    let mut constrain_rect = safe_rect;
+    if let Some(bl) = avoid_bottom_left_rect
+        && origin_x < bl.right() + 8.0
+        && origin_x + card_w > bl.left() - 8.0
+    {
+        let cleared_bottom = (bl.top() - 8.0).max(safe_rect.top() + 176.0);
+        if cleared_bottom < constrain_rect.bottom() {
+            constrain_rect.max.y = cleared_bottom;
+        }
+    }
+
+    let card_h = INSPECT_CARD_MAX_HEIGHT_PT.min((constrain_rect.height() - 16.0).max(160.0));
+    let min_y = constrain_rect.top() + 8.0;
+    let max_y = (constrain_rect.bottom() - card_h - 8.0).max(min_y);
+    let origin = egui::pos2(origin_x, desired.y.clamp(min_y, max_y));
+    (origin, constrain_rect, card_w, card_h)
 }
 
 /// Render the compact dark-glass **Point Readout Card** (`<= 290 pt × 340 pt`,
-/// `Order::Middle`) clamped inside `view.safe_rect`.
+/// `Order::Middle`) clamped inside `view.safe_rect` and clear of bottom-left
+/// Colorbar / Scale Bar HUDs.
 pub(crate) fn show_inspect_popover(
     ctx: &egui::Context,
     view: InspectPopoverView<'_>,
@@ -67,9 +112,8 @@ pub(crate) fn show_inspect_popover(
     } else {
         ctx.content_rect()
     };
-    let card_w = INSPECT_CARD_MAX_WIDTH_PT.min((safe.width() - 16.0).max(200.0));
-    let card_h = INSPECT_CARD_MAX_HEIGHT_PT.min((safe.height() - 16.0).max(160.0));
-    let default_pos = clamp_card_origin(safe, view.anchor_pos);
+    let (default_pos, constrain_rect, card_w, card_h) =
+        clamp_card_origin_and_bounds(safe, view.avoid_bottom_left_rect, view.anchor_pos);
 
     egui::Window::new("Point Readout")
         .id(egui::Id::unique("inspect_point_readout_card"))
@@ -78,7 +122,7 @@ pub(crate) fn show_inspect_popover(
         .collapsible(false)
         .resizable(false)
         .default_pos(default_pos)
-        .constrain_to(safe)
+        .constrain_to(constrain_rect)
         .fixed_size(egui::vec2(card_w, card_h))
         .max_width(INSPECT_CARD_MAX_WIDTH_PT)
         .max_height(INSPECT_CARD_MAX_HEIGHT_PT)
@@ -96,18 +140,11 @@ pub(crate) fn show_inspect_popover(
 
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&dd)
-                            .small()
-                            .monospace()
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .truncate(),
+                    egui::Label::new(small_mono(&dd).strong().color(theme::TEXT_PRIMARY))
+                        .truncate(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Copy")
+                    if compact_button(ui, "Copy")
                         .on_hover_text("Copy signed decimal degrees to clipboard")
                         .clicked()
                     {
@@ -118,16 +155,14 @@ pub(crate) fn show_inspect_popover(
                     }
                 });
             });
-            ui.label(
-                egui::RichText::new(format!("{dms} · {mgrs}"))
-                    .small()
-                    .monospace()
-                    .color(theme::TEXT_MUTED),
-            );
+            // Keep DMS and MGRS on clean separate lines so MGRS never wraps
+            // with a dangling trailing `·`.
+            ui.label(small_mono(dms).color(theme::TEXT_MUTED));
+            ui.label(small_mono(format!("MGRS {mgrs}")).color(theme::TEXT_MUTED));
 
             ui.separator();
 
-            let scroll_h = (card_h - 86.0).max(96.0);
+            let scroll_h = (card_h - 98.0).max(96.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .max_height(scroll_h)
@@ -146,17 +181,27 @@ pub(crate) fn show_inspect_popover(
                         );
                     } else {
                         for entry in view.layers {
-                            let (val_text, tip) = format_cursor_readout(&entry.readout, false);
+                            let (raw_val_text, mut tip) =
+                                format_cursor_readout(&entry.readout, false);
                             let pending =
                                 matches!(entry.readout.value, CursorReadoutValue::Pending);
+                            let val_text = if pending {
+                                if let Some((px, py)) = entry.readout.pixel {
+                                    tip.push_str(&format!("\nPixel: ({px}, {py})"));
+                                }
+                                "Sampling…".to_owned()
+                            } else {
+                                raw_val_text
+                            };
                             elevated_card_frame().show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&entry.readout.layer_name)
-                                                .small()
-                                                .strong(),
+                                                .font(egui::FontId::proportional(11.5))
+                                                .strong()
+                                                .color(theme::TEXT_PRIMARY),
                                         )
                                         .truncate(),
                                     )
@@ -172,8 +217,14 @@ pub(crate) fn show_inspect_popover(
                                         ui.spinner();
                                     }
                                 });
-                                ui.label(egui::RichText::new(val_text).monospace().small())
-                                    .on_hover_text(&tip);
+                                let val_rich = if pending {
+                                    egui::RichText::new(val_text)
+                                        .small()
+                                        .color(theme::TEXT_MUTED)
+                                } else {
+                                    small_mono(val_text).color(theme::TEXT_PRIMARY)
+                                };
+                                ui.label(val_rich).on_hover_text(&tip);
                                 match &entry.readout.value {
                                     CursorReadoutValue::BandMath(bm) => {
                                         let ch_summary = bm
@@ -186,34 +237,30 @@ pub(crate) fn show_inspect_popover(
                                             .join(", ");
                                         if !ch_summary.is_empty() {
                                             ui.label(
-                                                egui::RichText::new(ch_summary)
-                                                    .small()
-                                                    .monospace()
-                                                    .color(theme::TEXT_MUTED),
+                                                small_mono(ch_summary).color(theme::TEXT_MUTED),
                                             );
                                         }
                                     }
                                     CursorReadoutValue::TemporalDiff(td) => {
                                         ui.label(
-                                            egui::RichText::new(format!(
+                                            small_mono(format!(
                                                 "A ({}): {} · B ({}): {}",
                                                 td.label_a,
                                                 format_diff_epoch_sample(td.sample_a),
                                                 td.label_b,
                                                 format_diff_epoch_sample(td.sample_b),
                                             ))
-                                            .small()
-                                            .monospace()
                                             .color(theme::TEXT_MUTED),
                                         );
                                     }
                                     _ => {}
                                 }
                                 if let Some(prov) = &entry.readout.provenance {
-                                    let acq = prov
+                                    let acq_raw = prov
                                         .acquisition_utc
                                         .as_deref()
                                         .unwrap_or(&prov.date_label);
+                                    let acq = format_compact_utc_timestamp(acq_raw);
                                     let mut line = format!("Scene: {}", prov.scene_id);
                                     if !acq.is_empty() && acq != prov.scene_id {
                                         line.push_str(&format!(" · {acq}"));
@@ -226,14 +273,12 @@ pub(crate) fn show_inspect_popover(
                                     }
                                     ui.label(
                                         egui::RichText::new(line)
-                                            .small()
-                                            .monospace()
+                                            .font(egui::FontId::monospace(9.5))
                                             .color(theme::TEXT_MUTED),
                                     );
                                 }
                                 if entry.supports_scalar_time_series
-                                    && ui
-                                        .small_button("Plot 1D Time-Series →")
+                                    && compact_button(ui, "Plot 1D Time-Series →")
                                         .on_hover_text(
                                             "Open Inspector Analytics and plot a 1D pixel time-series at this location",
                                         )
@@ -276,8 +321,12 @@ pub(crate) fn show_inspect_popover(
                             elevated_card_frame().show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(title).strong().small())
-                                        .truncate(),
+                                    egui::Label::new(
+                                        egui::RichText::new(title)
+                                            .font(egui::FontId::proportional(11.5))
+                                            .strong(),
+                                    )
+                                    .truncate(),
                                 );
                                 ui.horizontal_wrapped(|ui| {
                                     if is_selected {
@@ -285,13 +334,12 @@ pub(crate) fn show_inspect_popover(
                                             egui::Color32::from_rgb(56, 214, 245),
                                             egui::RichText::new("Highlighted").small(),
                                         );
-                                    } else if ui.small_button("Highlight").clicked() {
+                                    } else if compact_button(ui, "Highlight").clicked() {
                                         action = Some(InspectPopoverAction::SelectFeature(
                                             hit.feature_ref,
                                         ));
                                     }
-                                    if ui
-                                        .small_button("View in Table →")
+                                    if compact_button(ui, "View in Table →")
                                         .on_hover_text("Open this feature in Inspector Table")
                                         .clicked()
                                     {
@@ -314,12 +362,7 @@ pub(crate) fn show_inspect_popover(
                                             format::format_area_m2(planar.area_m2)
                                         ));
                                     }
-                                    ui.label(
-                                        egui::RichText::new(area_line)
-                                            .small()
-                                            .monospace()
-                                            .color(theme::TEXT_MUTED),
-                                    );
+                                    ui.label(small_mono(area_line).color(theme::TEXT_MUTED));
                                     if hit.planar_area.and_then(|p| p.warning)
                                         == Some(PlanarAreaWarning::WebMercatorDistortion)
                                     {
@@ -340,9 +383,7 @@ pub(crate) fn show_inspect_popover(
                                         .show(ui, |ui| {
                                             for (k, v) in &hit.properties {
                                                 ui.label(egui::RichText::new(k).small().strong());
-                                                ui.label(
-                                                    egui::RichText::new(v).small().monospace(),
-                                                );
+                                                ui.label(small_mono(v));
                                                 ui.end_row();
                                             }
                                         });

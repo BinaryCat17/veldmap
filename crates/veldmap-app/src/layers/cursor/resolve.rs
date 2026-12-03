@@ -662,8 +662,19 @@ fn resolve_layer_probe(
                     .iter()
                     .chain(scenes_b.iter())
                     .any(|s| s.content.is_remote());
-                let label_a = date_a.unwrap_or_else(|| "A".to_owned());
-                let label_b = date_b;
+                let label_a = scenes_a
+                    .first()
+                    .and_then(|s| s.provenance.as_ref())
+                    .map(|p| p.date_label.clone())
+                    .filter(|d| !d.is_empty())
+                    .or(date_a)
+                    .unwrap_or_else(|| "A".to_owned());
+                let label_b = scenes_b
+                    .first()
+                    .and_then(|s| s.provenance.as_ref())
+                    .map(|p| p.date_label.clone())
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(date_b);
                 let diff_sign = style.diff_sign();
                 let diff_pair = match diff_sign {
                     DiffSign::PostMinusPre => format!("{label_b} - {label_a}"),
@@ -715,7 +726,12 @@ fn resolve_layer_probe(
             let first_pixel = first.pixel?;
             let first_prov = first.provenance.clone();
             let is_remote = scenes.iter().any(|s| s.content.is_remote());
-            let display_name = format!("{} [{date_tag}]", layer.name());
+            let actual_date_tag = first_prov
+                .as_ref()
+                .map(|p| p.date_label.as_str())
+                .filter(|d| !d.is_empty())
+                .unwrap_or(date_tag.as_str());
+            let display_name = format!("{} [{actual_date_tag}]", layer.name());
             Some(ResolvedProbe {
                 layer_id,
                 supports_scalar_time_series,

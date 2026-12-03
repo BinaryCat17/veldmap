@@ -17,11 +17,13 @@ use super::hud::swipe::{
     SwipeHudAction, SwipeHudMode, format_swipe_layer_label, format_swipe_side_label,
     truncate_badge_label,
 };
-use super::icons::IconKind;
+use super::icons::{IconKind, paint_icon};
 use super::theme;
 use super::tools::vector_editor::VectorEditorAction;
-use super::widgets::{floating_pill_frame, icon_button_sized, primary_button, segmented_control};
+use super::widgets::{floating_pill_frame, icon_button_sized, segmented_control};
 use super::{WARN_TEXT_COLOR, WorkspaceCommand};
+
+const MODE_PILL_CTRL_HEIGHT_PT: f32 = 22.0;
 
 /// Outer margin (logical points) between the viewport edge and floating chrome.
 pub(crate) const SHELL_MARGIN_PT: f32 = 10.0;
@@ -78,10 +80,15 @@ pub(crate) fn floating_left_panel_width(viewport_width: f32) -> f32 {
     LEFT_LAYERS_DEFAULT_WIDTH_PT.min((viewport_width * 0.27).max(240.0))
 }
 
+/// Compute the effective maximum floating right-panel width for the given
+/// viewport width (`300..=440 pt`, capped at `34%` of viewport width).
+pub(crate) fn floating_right_panel_max_width(viewport_width: f32) -> f32 {
+    (viewport_width * 0.34).clamp(300.0, 440.0)
+}
+
 /// Compute clamped floating right-panel width for the given viewport width.
 pub(crate) fn floating_right_panel_width(viewport_width: f32, desired: f32) -> f32 {
-    let max_w = (viewport_width * 0.34).clamp(300.0, 440.0);
-    desired.clamp(300.0, max_w)
+    desired.clamp(300.0, floating_right_panel_max_width(viewport_width))
 }
 
 /// Which lateral drawer opened most recently (tie-breaker when crossing below
@@ -239,8 +246,8 @@ pub(crate) fn show_right_control_column(
                 )
             };
 
-            let tip_n = rot(0.0, -radius * 0.48);
-            let tip_s = rot(0.0, radius * 0.52);
+            let tip_n = rot(0.0, -radius * 0.40);
+            let tip_s = rot(0.0, radius * 0.50);
             let left = rot(-3.5, 0.0);
             let right = rot(3.5, 0.0);
 
@@ -255,7 +262,7 @@ pub(crate) fn show_right_control_column(
                 egui::Stroke::NONE,
             ));
             painter.text(
-                rot(0.0, -radius * 0.72),
+                rot(0.0, -radius * 0.62),
                 egui::Align2::CENTER_CENTER,
                 "N",
                 egui::FontId::proportional(9.0),
@@ -410,6 +417,112 @@ pub(crate) enum ModePillAction {
     CancelDrawAoiBox,
 }
 
+fn pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).small())
+            .min_size(egui::vec2(0.0, MODE_PILL_CTRL_HEIGHT_PT)),
+    )
+}
+
+fn pill_button_enabled(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(label).small())
+            .min_size(egui::vec2(0.0, MODE_PILL_CTRL_HEIGHT_PT)),
+    )
+}
+
+fn pill_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .small()
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .fill(theme::ACCENT_PRIMARY)
+        .stroke(egui::Stroke::new(1.0, theme::ACCENT_HOVER))
+        .corner_radius(theme::RADIUS_CONTROL)
+        .min_size(egui::vec2(0.0, MODE_PILL_CTRL_HEIGHT_PT)),
+    )
+}
+
+fn pill_toggle_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let btn = if active {
+        egui::Button::new(
+            egui::RichText::new(label)
+                .small()
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .fill(theme::ACCENT_FILL_SUBTLE)
+        .stroke(egui::Stroke::new(1.0, theme::ACTIVE_BORDER))
+        .corner_radius(theme::RADIUS_CONTROL)
+        .min_size(egui::vec2(0.0, MODE_PILL_CTRL_HEIGHT_PT))
+    } else {
+        egui::Button::new(egui::RichText::new(label).small())
+            .corner_radius(theme::RADIUS_CONTROL)
+            .min_size(egui::vec2(0.0, MODE_PILL_CTRL_HEIGHT_PT))
+    };
+    ui.add(btn)
+}
+
+fn pill_icon_button(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let size = MODE_PILL_CTRL_HEIGHT_PT;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (fill, border, ink) = if !enabled {
+            (
+                theme::ELEVATED_CARD_BG,
+                egui::Stroke::new(1.0, theme::HAIRLINE_BORDER),
+                theme::TEXT_MUTED.gamma_multiply(0.45),
+            )
+        } else if resp.is_pointer_button_down_on() {
+            (
+                theme::SURFACE_ACTIVE,
+                egui::Stroke::new(1.0, theme::ACTIVE_BORDER),
+                egui::Color32::WHITE,
+            )
+        } else if resp.hovered() {
+            (
+                theme::SURFACE_HOVER,
+                egui::Stroke::new(1.0, theme::HAIRLINE_BORDER_STRONG),
+                egui::Color32::WHITE,
+            )
+        } else {
+            (
+                theme::CONTROL_WEAK_FILL,
+                egui::Stroke::new(1.0, theme::CONTROL_BORDER),
+                theme::TEXT_PRIMARY,
+            )
+        };
+        painter.rect_filled(rect, theme::RADIUS_CONTROL, fill);
+        painter.rect_stroke(
+            rect,
+            theme::RADIUS_CONTROL,
+            border,
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0));
+        paint_icon(painter, icon_rect, icon, ink);
+    }
+    resp.on_hover_text(tooltip)
+}
+
 fn show_swipe_side_combo(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -511,16 +624,10 @@ fn show_measure_pill_contents(
 
     ui.separator();
 
-    if ui
-        .add_enabled(summary.point_count > 0, egui::Button::new("Undo").small())
-        .clicked()
-    {
+    if pill_button_enabled(ui, summary.point_count > 0, "Undo").clicked() {
         actions.push(ModePillAction::Measure(MeasureAction::Undo));
     }
-    if ui
-        .add_enabled(summary.point_count > 0, egui::Button::new("Clear").small())
-        .clicked()
-    {
+    if pill_button_enabled(ui, summary.point_count > 0, "Clear").clicked() {
         actions.push(ModePillAction::Measure(MeasureAction::Clear));
     }
 
@@ -558,8 +665,7 @@ fn show_measure_pill_contents(
         ui.label(egui::RichText::new(note).small().color(WARN_TEXT_COLOR));
     }
 
-    if ui
-        .small_button("Done")
+    if pill_button(ui, "Done")
         .on_hover_text("Exit Measure mode (Esc)")
         .clicked()
     {
@@ -623,8 +729,7 @@ fn show_swipe_pill_contents(
             ) {
                 actions.push(ModePillAction::Swipe(a));
             }
-            if ui
-                .small_button("⇄")
+            if pill_button(ui, "⇄")
                 .on_hover_text("Swap Left and Right layers")
                 .clicked()
             {
@@ -648,23 +753,20 @@ fn show_swipe_pill_contents(
             right_label,
             ..
         } => {
-            if avail_w >= 460.0 {
+            if avail_w >= 540.0 {
                 ui.label(
                     egui::RichText::new(truncate_badge_label(layer_name, 16))
                         .small()
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                ui.separator();
             }
             ui.label(
                 egui::RichText::new(format!("L: {}", truncate_badge_label(left_label, 14)))
                     .small()
-                    .monospace()
                     .color(theme::TEXT_PRIMARY),
             );
-            if ui
-                .small_button("⇄")
+            if pill_button(ui, "⇄")
                 .on_hover_text("Swap Epoch A and Epoch B sides")
                 .clicked()
             {
@@ -673,21 +775,12 @@ fn show_swipe_pill_contents(
             ui.label(
                 egui::RichText::new(format!("R: {}", truncate_badge_label(right_label, 14)))
                     .small()
-                    .monospace()
                     .color(theme::TEXT_PRIMARY),
             );
-            if ui
-                .small_button("vs Basemap")
-                .on_hover_text("Switch to layer-vs-basemap swipe")
-                .clicked()
-            {
-                actions.push(ModePillAction::Swipe(SwipeHudAction::SwitchToBetweenLayers));
-            }
         }
     }
 
-    if ui
-        .small_button("Done")
+    if pill_button(ui, "Done")
         .on_hover_text("Exit Swipe mode (Esc)")
         .clicked()
     {
@@ -728,6 +821,18 @@ fn format_compact_edit_metrics(summary: &VectorEditorSummary) -> Option<(String,
     Some((short, tip))
 }
 
+fn edit_vector_draw_hint(summary: &VectorEditorSummary) -> Option<&'static str> {
+    match summary.tool {
+        VectorEditTool::DrawPolygon | VectorEditTool::DrawLine
+            if summary.draft_vertex_count == 0 || !summary.can_finish_draft =>
+        {
+            Some("Click map to add vertices · Double-click to finish")
+        }
+        VectorEditTool::DrawPoint if summary.feature_count == 0 => Some("Click map to place point"),
+        _ => None,
+    }
+}
+
 fn show_edit_vector_pill_contents(
     ui: &mut egui::Ui,
     summary: &VectorEditorSummary,
@@ -735,11 +840,12 @@ fn show_edit_vector_pill_contents(
     attributes_open: bool,
     actions: &mut Vec<ModePillAction>,
 ) {
-    // 1. Target layer combo + New Layer.
+    // 1. Compact target layer combo with "+ New Layer…" folded into the dropdown
+    //    so Row 1 fits strictly on 1 row (<= 490 pt) even at 1280 px with Layers + Inspector open.
     let selected_text = if summary.target_layer_name.is_empty() {
         "(none)".to_owned()
     } else {
-        let base = truncate_badge_label(&summary.target_layer_name, 14);
+        let base = truncate_badge_label(&summary.target_layer_name, 11);
         if summary.is_dirty {
             format!("{base} ●")
         } else {
@@ -747,8 +853,8 @@ fn show_edit_vector_pill_contents(
         }
     };
     egui::ComboBox::from_id_salt("edit_pill_target_layer")
-        .selected_text(selected_text)
-        .width(116.0)
+        .selected_text(egui::RichText::new(selected_text).small())
+        .width(80.0)
         .show_ui(ui, |ui| {
             for layer in vector_layers.iter().rev() {
                 let is_cur = summary.target_layer_id == Some(layer.id);
@@ -763,16 +869,18 @@ fn show_edit_vector_pill_contents(
                     )));
                 }
             }
+            if !vector_layers.is_empty() {
+                ui.separator();
+            }
+            if ui
+                .button("+ New Layer…")
+                .on_hover_text("Create a new empty editable boundary layer (WGS 84)")
+                .clicked()
+            {
+                actions.push(ModePillAction::Edit(VectorEditorAction::StartNewLayer));
+                ui.close();
+            }
         });
-    if ui
-        .small_button("+ New")
-        .on_hover_text("Create a new empty editable boundary layer (WGS 84)")
-        .clicked()
-    {
-        actions.push(ModePillAction::Edit(VectorEditorAction::StartNewLayer));
-    }
-
-    ui.separator();
 
     // 2. Sub-tools: Select | Polygon | Line | Point.
     if let Some(next_tool) = segmented_control(
@@ -788,20 +896,14 @@ fn show_edit_vector_pill_contents(
         actions.push(ModePillAction::Edit(VectorEditorAction::SetTool(next_tool)));
     }
 
-    ui.separator();
-
-    // 3. Undo / Redo.
-    if ui
-        .add_enabled(summary.can_undo, egui::Button::new("Undo").small())
-        .on_hover_text("Undo (Ctrl+Z)")
-        .clicked()
+    // 3. Compact 22×22 bordered Undo / Redo icon buttons.
+    if pill_icon_button(ui, IconKind::Undo, summary.can_undo, "Undo (Ctrl+Z)").clicked()
+        && summary.can_undo
     {
         actions.push(ModePillAction::Edit(VectorEditorAction::Undo));
     }
-    if ui
-        .add_enabled(summary.can_redo, egui::Button::new("Redo").small())
-        .on_hover_text("Redo (Ctrl+Y)")
-        .clicked()
+    if pill_icon_button(ui, IconKind::Redo, summary.can_redo, "Redo (Ctrl+Y)").clicked()
+        && summary.can_redo
     {
         actions.push(ModePillAction::Edit(VectorEditorAction::Redo));
     }
@@ -813,7 +915,7 @@ fn show_edit_vector_pill_contents(
     ) && summary.draft_vertex_count > 0
     {
         if summary.can_finish_draft {
-            if primary_button(ui, "Finish")
+            if pill_primary_button(ui, "Finish")
                 .on_hover_text("Finish draft (Enter or double-click on globe)")
                 .clicked()
             {
@@ -823,12 +925,10 @@ fn show_edit_vector_pill_contents(
             ui.label(
                 egui::RichText::new(format!("{} pts", summary.draft_vertex_count))
                     .small()
-                    .monospace()
                     .color(theme::TEXT_MUTED),
             );
         }
-        if ui
-            .small_button("Cancel")
+        if pill_button(ui, "Cancel")
             .on_hover_text("Discard current draft vertices (Esc)")
             .clicked()
         {
@@ -838,11 +938,9 @@ fn show_edit_vector_pill_contents(
 
     // 5. Live area/length readout.
     if let Some((short, tip)) = format_compact_edit_metrics(summary) {
-        ui.separator();
         ui.label(
             egui::RichText::new(short)
                 .small()
-                .monospace()
                 .strong()
                 .color(theme::TEXT_PRIMARY),
         )
@@ -850,7 +948,6 @@ fn show_edit_vector_pill_contents(
     }
 
     if let Some(notice) = summary.notice.as_deref() {
-        ui.separator();
         ui.scope(|ui| {
             ui.set_max_width(180.0);
             ui.add(
@@ -861,12 +958,9 @@ fn show_edit_vector_pill_contents(
         });
     }
 
-    ui.separator();
-
-    // 6. Attributes drawer toggle.
-    if ui
-        .selectable_label(attributes_open, egui::RichText::new("Attributes").small())
-        .on_hover_text("Show or hide Feature Properties & Attributes card")
+    // 6. Bordered `Props` toggle button (uniform 22 pt height).
+    if pill_toggle_button(ui, attributes_open, "Props")
+        .on_hover_text("Feature Attributes & Properties")
         .clicked()
     {
         actions.push(ModePillAction::ToggleEditAttributes);
@@ -927,8 +1021,7 @@ fn show_edit_vector_pill_contents(
     });
 
     // 8. Done.
-    if ui
-        .small_button("Done")
+    if pill_button(ui, "Done")
         .on_hover_text("Exit Draw / Edit mode (Esc)")
         .clicked()
     {
@@ -956,6 +1049,10 @@ pub(crate) fn show_mode_pill(
         egui::pos2(min_left, viewport_rect.top() + TOP_CHROME_OFFSET_PT),
         egui::pos2(max_right, viewport_rect.bottom() - 8.0),
     );
+    let edit_sub_hint = match &mode {
+        ActiveModePill::EditVector { summary, .. } => edit_vector_draw_hint(summary),
+        _ => None,
+    };
 
     let area_resp = egui::Area::new(egui::Id::unique("unified_top_center_mode_pill"))
         .order(egui::Order::Background)
@@ -967,52 +1064,77 @@ pub(crate) fn show_mode_pill(
             ui.set_max_width(avail_w);
             floating_pill_frame()
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        match mode {
-                            ActiveModePill::Measure { summary, notice } => {
-                                show_measure_pill_contents(ui, summary, notice, &mut actions);
-                            }
-                            ActiveModePill::Swipe {
-                                mode,
-                                layers,
-                                primary_temporal_layer,
-                            } => {
-                                show_swipe_pill_contents(
-                                    ui,
-                                    mode,
-                                    layers,
-                                    primary_temporal_layer,
-                                    avail_w,
-                                    &mut actions,
-                                );
-                            }
-                            ActiveModePill::EditVector {
-                                summary,
-                                vector_layers,
-                                attributes_open,
-                            } => {
-                                show_edit_vector_pill_contents(
-                                    ui,
-                                    summary,
-                                    vector_layers,
-                                    attributes_open,
-                                    &mut actions,
-                                );
-                            }
-                            ActiveModePill::DrawAoiBox => {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Draw STAC Search Box · Drag on globe · Esc to cancel",
-                                    )
-                                    .small()
-                                    .strong()
-                                    .color(theme::TEXT_PRIMARY),
-                                );
-                                if ui.small_button("Cancel").clicked() {
-                                    actions.push(ModePillAction::CancelDrawAoiBox);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let row1_rect = ui
+                            .horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().interact_size.y = MODE_PILL_CTRL_HEIGHT_PT;
+                                match mode {
+                                    ActiveModePill::Measure { summary, notice } => {
+                                        show_measure_pill_contents(
+                                            ui,
+                                            summary,
+                                            notice,
+                                            &mut actions,
+                                        );
+                                    }
+                                    ActiveModePill::Swipe {
+                                        mode,
+                                        layers,
+                                        primary_temporal_layer,
+                                    } => {
+                                        show_swipe_pill_contents(
+                                            ui,
+                                            mode,
+                                            layers,
+                                            primary_temporal_layer,
+                                            avail_w,
+                                            &mut actions,
+                                        );
+                                    }
+                                    ActiveModePill::EditVector {
+                                        summary,
+                                        vector_layers,
+                                        attributes_open,
+                                    } => {
+                                        show_edit_vector_pill_contents(
+                                            ui,
+                                            summary,
+                                            vector_layers,
+                                            attributes_open,
+                                            &mut actions,
+                                        );
+                                    }
+                                    ActiveModePill::DrawAoiBox => {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Draw STAC Search Box · Drag on globe · Esc to cancel",
+                                            )
+                                            .small()
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                        );
+                                        if pill_button(ui, "Cancel").clicked() {
+                                            actions.push(ModePillAction::CancelDrawAoiBox);
+                                        }
+                                    }
                                 }
-                            }
+                            })
+                            .response
+                            .rect;
+                        if let Some(hint) = edit_sub_hint {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(row1_rect.width().max(200.0), 0.0),
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(hint)
+                                            .small()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                },
+                            );
                         }
                     });
                 })
@@ -1191,7 +1313,117 @@ mod tests {
             });
             assert_finite_panel_rect(swipe.value.1, viewport);
             assert!(output_contains_text(&swipe.output.shapes, "Dates A↔B"));
-            assert!(output_contains_text(&swipe.output.shapes, "vs Basemap"));
+            assert!(
+                !output_contains_text(&swipe.output.shapes, "vs Basemap"),
+                "redundant 'vs Basemap' button must be removed from IntraLayerEpochs pill"
+            );
+            assert!(
+                swipe.value.1.height() <= 40.0,
+                "Swipe Mode Pill must stay on 1 clean row, got height={}",
+                swipe.value.1.height()
+            );
+
+            // Edit mode pill at 1280×800 with BOTH Layers AND Inspector open:
+            // Row 1 controls fit strictly on 1 single row (<= 490 pt) with Done
+            // on the exact same baseline as Select/Props/Save, and the drawing
+            // hint sits cleanly centered on its own slim muted sub-line below.
+            if viewport == VIEWPORT_DESKTOP {
+                let vp_1280 =
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+                let edit_safe = SafeViewportInsets {
+                    left: 294.0,
+                    right: 416.0, // Inspector (348 + 10) + right control column (58)
+                    top: 54.0,
+                    bottom: 0.0,
+                }
+                .safe_rect(vp_1280);
+                let mut edit_harness = HeadlessUiHarness::new(egui::vec2(1280.0, 800.0));
+                let mut summary = VectorEditorSummary {
+                    active: true,
+                    target_layer_id: None,
+                    target_layer_name: "Drawn AOI".to_owned(),
+                    source_crs_label: "EPSG:4326".to_owned(),
+                    is_dirty: false,
+                    tool: VectorEditTool::DrawPolygon,
+                    save_policy: EditSavePolicy::RequireSaveAs {
+                        reason: "Save as GeoPackage or GeoJSON".to_owned(),
+                    },
+                    feature_count: 0,
+                    has_polygons: false,
+                    selected_row: None,
+                    selected_feature_id: None,
+                    selected_feature_name: String::new(),
+                    selected_attributes: Vec::new(),
+                    selected_vertex_count: 0,
+                    selected_vertex_index: None,
+                    can_delete_selected_vertex: false,
+                    draft_vertex_count: 0,
+                    can_finish_draft: false,
+                    can_undo: false,
+                    can_redo: false,
+                    live_metrics: None,
+                    notice: None,
+                };
+                let edit = edit_harness.run_two_frames(|ui| {
+                    show_mode_pill(
+                        ui.ctx(),
+                        vp_1280,
+                        edit_safe,
+                        ActiveModePill::EditVector {
+                            summary: &summary,
+                            vector_layers: &[],
+                            attributes_open: false,
+                        },
+                    )
+                });
+                assert_finite_panel_rect(edit.value.1, egui::vec2(1280.0, 800.0));
+                assert!(
+                    edit.value.1.width() <= 490.0,
+                    "Edit Mode Pill Row 1 must stay compact <= 490 pt, got width={:.1}",
+                    edit.value.1.width()
+                );
+                let select_r =
+                    crate::ui::test_harness::find_text_rect(&edit.output.shapes, "Select")
+                        .expect("Select tool pill");
+                let props_r = crate::ui::test_harness::find_text_rect(&edit.output.shapes, "Props")
+                    .expect("Props button");
+                let done_r = crate::ui::test_harness::find_text_rect(&edit.output.shapes, "Done")
+                    .expect("Done button");
+                let hint_r = crate::ui::test_harness::find_text_rect(
+                    &edit.output.shapes,
+                    "Click map to add vertices · Double-click to finish",
+                )
+                .expect("inline drawing hint");
+                assert!(
+                    (select_r.center().y - done_r.center().y).abs() <= 3.0
+                        && (props_r.center().y - done_r.center().y).abs() <= 3.0,
+                    "Select ({select_r:?}), Props ({props_r:?}), and Done ({done_r:?}) must share 1 single row"
+                );
+                assert!(
+                    hint_r.top() > done_r.bottom(),
+                    "drawing hint ({hint_r:?}) must sit cleanly on a dedicated sub-line below Row 1 ({done_r:?})"
+                );
+
+                // In Select mode (no drawing hint), the entire Edit Mode Pill is strictly 1 row.
+                summary.tool = VectorEditTool::SelectAndEdit;
+                let select_mode = edit_harness.run_two_frames(|ui| {
+                    show_mode_pill(
+                        ui.ctx(),
+                        vp_1280,
+                        edit_safe,
+                        ActiveModePill::EditVector {
+                            summary: &summary,
+                            vector_layers: &[],
+                            attributes_open: true,
+                        },
+                    )
+                });
+                assert!(
+                    select_mode.value.1.height() <= 40.0,
+                    "Select-mode Edit Pill must stay strictly 1 row, got height={:.1}",
+                    select_mode.value.1.height()
+                );
+            }
 
             // Draw STAC Box mode pill.
             let aoi = harness.run_two_frames(|ui| {

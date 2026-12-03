@@ -35,7 +35,7 @@ pub(crate) enum WorkspaceCommand {
     OpenSettings(SettingsTab),
     /// Create a fresh editable polygon layer and begin drawing an AOI on the globe.
     DrawPolygonAoi,
-    /// Open the Right Context Drawer in Zonal Analytics mode targeting `VectorLayerId`.
+    /// Open the floating `Inspector` card in Zonal Analytics mode targeting `VectorLayerId`.
     AnalyzeVectorAoi(VectorLayerId),
     /// Use the combined polygon geometry of `VectorLayerId` as the active STAC search AOI.
     UseVectorAsStacAoi(VectorLayerId),

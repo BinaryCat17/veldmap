@@ -18,9 +18,10 @@ pub(crate) const GLASS_PANEL_BG: egui::Color32 =
 pub(crate) const ELEVATED_CARD_BG: egui::Color32 =
     egui::Color32::from_rgba_unmultiplied_const(22, 29, 41, 240);
 
-/// Popup / dropdown menu / modal backdrop fill (`rgba(16, 22, 32, 246)`).
+/// Popup / dropdown menu / modal backdrop fill (`rgba(16, 22, 32, 255)` —
+/// fully opaque so floating popovers never bleed Timeline text/ticks through).
 pub(crate) const POPUP_MENU_BG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(16, 22, 32, 246);
+    egui::Color32::from_rgba_unmultiplied_const(16, 22, 32, 255);
 
 /// Deep text input well fill (`rgba(11, 15, 22, 255)`).
 pub(crate) const INPUT_WELL_BG: egui::Color32 =
@@ -34,9 +35,24 @@ pub(crate) const STATUS_BAR_BG: egui::Color32 =
 pub(crate) const HAIRLINE_BORDER: egui::Color32 =
     egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 22);
 
-/// Slightly stronger hairline border for interactive pills & hovered controls.
+/// Slightly stronger hairline border for interactive pills, secondary dialog
+/// buttons, and floating popup menus (`rgba(210, 224, 245, 72)`).
 pub(crate) const HAIRLINE_BORDER_STRONG: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 42);
+    egui::Color32::from_rgba_unmultiplied_const(210, 224, 245, 72);
+
+/// High-contrast inactive control stroke for unchecked checkboxes, slider
+/// tracks, combo boxes, and secondary buttons (`rgba(190, 208, 232, 95)`).
+pub(crate) const CONTROL_BORDER: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(190, 208, 232, 95);
+
+/// Inactive control well fill (checkboxes, slider rails) with clear contrast
+/// against dark-glass panels (`rgba(32, 42, 58, 248)`).
+pub(crate) const CONTROL_FILL: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(32, 42, 58, 248);
+
+/// Inactive secondary button fill (`rgba(36, 48, 66, 235)`).
+pub(crate) const CONTROL_WEAK_FILL: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(36, 48, 66, 235);
 
 /// Focused / active control border (`rgba(82, 168, 255, 170)`).
 pub(crate) const ACTIVE_BORDER: egui::Color32 =
@@ -90,7 +106,7 @@ pub(crate) fn apply_veldmap_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = GLASS_PANEL_BG;
     visuals.window_fill = POPUP_MENU_BG;
-    visuals.window_stroke = egui::Stroke::new(1.0, HAIRLINE_BORDER);
+    visuals.window_stroke = egui::Stroke::new(1.0, HAIRLINE_BORDER_STRONG);
     visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_CARD as u8);
     visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS_CARD as u8);
     visuals.window_shadow = egui::Shadow {
@@ -123,16 +139,18 @@ pub(crate) fn apply_veldmap_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.noninteractive.corner_radius = ctrl_radius;
 
-    visuals.widgets.inactive.bg_fill = ELEVATED_CARD_BG;
-    visuals.widgets.inactive.weak_bg_fill =
-        egui::Color32::from_rgba_unmultiplied_const(255, 255, 255, 10);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, HAIRLINE_BORDER);
+    visuals.widgets.inactive.bg_fill = CONTROL_FILL;
+    visuals.widgets.inactive.weak_bg_fill = CONTROL_WEAK_FILL;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, CONTROL_BORDER);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = ctrl_radius;
 
     visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
     visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, HAIRLINE_BORDER_STRONG);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(
+        1.0,
+        egui::Color32::from_rgba_unmultiplied_const(210, 226, 248, 150),
+    );
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     visuals.widgets.hovered.corner_radius = ctrl_radius;
 

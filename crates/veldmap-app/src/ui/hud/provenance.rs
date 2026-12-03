@@ -9,7 +9,9 @@ use eframe::egui;
 use veldmap_core::clock::UtcDate;
 
 use crate::format::{format_resolution, format_source_pixel_size};
-use crate::layers::{LayerSummary, LayerSummaryKind};
+use crate::layers::{
+    CatalogMosaicCompareMode, LayerSummary, LayerSummaryKind, TimelineCompareMode,
+};
 use crate::ui::theme;
 use crate::ui::widgets::floating_pill_frame;
 use crate::ui::{BADGE_RECIPE_COLOR, WARN_TEXT_COLOR};
@@ -56,11 +58,17 @@ pub(crate) fn format_provenance_pill(
                     ),
                 });
             }
+            let is_comparing =
+                cm.has_clock_comparison && !matches!(cm.compare, CatalogMosaicCompareMode::Single);
             let date_str = cm
                 .winning_center_date
                 .map(UtcDate::format_iso)
                 .unwrap_or_else(|| cm.epoch_b_date.clone());
-            let primary = format!("10 m Sentinel-2 · {date_str}");
+            let primary = if is_comparing && let Some(ref date_a) = cm.epoch_a_date {
+                format!("Compare A↔B · {date_a} vs {}", cm.epoch_b_date)
+            } else {
+                format!("10 m Sentinel-2 · {date_str}")
+            };
             let lens_badge = cm.lens.is_analytical().then_some(lens_label);
             let scale_mismatch =
                 viewport_mpp.is_finite() && viewport_mpp > 0.0 && viewport_mpp < 1.0;
@@ -69,6 +77,11 @@ pub(crate) fn format_provenance_pill(
                 format!(
                     "Zoomed below 1 m/px ({}) over 10 m Sentinel-2 imagery; load a local orthophoto for sub-metre detail.",
                     format_resolution(viewport_mpp)
+                )
+            } else if is_comparing && let Some(ref date_a) = cm.epoch_a_date {
+                format!(
+                    "Active Sentinel-2 L2A dual-epoch comparison ({date_a} vs {}, {} open scene(s) across {} MGRS tile(s)).",
+                    cm.epoch_b_date, cm.visible_open_scenes, cm.visible_mgrs_count
                 )
             } else {
                 format!(
@@ -112,7 +125,7 @@ pub(crate) fn format_provenance_pill(
             })
         }
         LayerSummaryKind::Timeline(tl) => {
-            let date = tl
+            let date_b = tl
                 .epochs
                 .get(tl.active_idx)
                 .map(|e| e.date_label.as_str())
@@ -121,12 +134,33 @@ pub(crate) fn format_provenance_pill(
                 .source_pixel_size_m
                 .map(|(mx, my)| format_source_pixel_size(mx, my))
                 .unwrap_or_else(|| "Timeline".to_owned());
+            let is_comparing = !matches!(tl.compare, TimelineCompareMode::Single);
+            let (primary, tooltip) = if is_comparing
+                && let Some(ref_idx) = tl.compare.ref_idx()
+                && let Some(ep_a) = tl.epochs.get(ref_idx)
+            {
+                (
+                    format!("Compare A↔B · {} vs {date_b}", ep_a.date_label),
+                    format!(
+                        "Timeline '{}' · comparing {} vs {date_b}",
+                        topmost_imagery.name, ep_a.date_label
+                    ),
+                )
+            } else {
+                (
+                    format!("{gsd} · {date_b}"),
+                    format!(
+                        "Timeline '{}' · active epoch {date_b}",
+                        topmost_imagery.name
+                    ),
+                )
+            };
             Some(ProvenancePillMessage {
-                primary: format!("{gsd} · {date}"),
+                primary,
                 lens_badge: tl.band_math.as_ref().map(|bm| bm.recipe_label.clone()),
                 scale_hint: None,
                 is_warn: false,
-                tooltip: format!("Timeline '{}' · active epoch {date}", topmost_imagery.name),
+                tooltip,
             })
         }
         LayerSummaryKind::DemMosaic(dm) => {

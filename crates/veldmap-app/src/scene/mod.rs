@@ -1036,7 +1036,7 @@ impl SceneState {
     }
 
     /// Return the currently selected vector feature (shared across unified
-    /// Click-to-Inspect globe highlighting and Right Context Drawer rows).
+    /// Click-to-Inspect globe highlighting and Inspector rows).
     pub(crate) fn selected_feature(&self) -> Option<crate::vectors::FeatureRef> {
         self.vectors.selected_feature()
     }

@@ -20,8 +20,8 @@ use crate::ui::icons::IconKind;
 use crate::ui::theme;
 use crate::ui::tools::DataToolKind;
 use crate::ui::widgets::{
-    elevated_card_frame, icon_button_sized, paint_color_swatch, paint_loading_shimmer,
-    segmented_control, show_opacity_slider,
+    compact_button, elevated_card_frame, icon_button_sized, paint_color_swatch,
+    paint_loading_shimmer, segmented_control, show_opacity_slider,
 };
 use crate::ui::{
     BADGE_CLOUD_COLOR, BADGE_RECIPE_COLOR, ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand,
@@ -45,7 +45,7 @@ use super::{EditPersist, LayerUiAction};
 
 const CARD_ICON_BTN_PT: f32 = 20.0;
 
-fn dem_mosaic_calm_status(dm: &DemMosaicSummary) -> (String, String, bool) {
+fn dem_mosaic_calm_status(dm: &DemMosaicSummary, tiles_in_flight: bool) -> (String, String, bool) {
     let mut parts = vec![format!(
         "{} visible · {}/{} open",
         dm.visible_geocells, dm.open_geocells, dm.max_open_geocells
@@ -59,10 +59,38 @@ fn dem_mosaic_calm_status(dm: &DemMosaicSummary) -> (String, String, bool) {
     let telemetry = parts.join(" · ");
     if dm.too_coarse {
         ("Zoom in to stream 30 m".to_owned(), telemetry, true)
-    } else if dm.loading_geocells > 0 {
+    } else if dm.loading_geocells > 0 || tiles_in_flight {
         ("Loading 30 m terrain…".to_owned(), telemetry, false)
     } else {
         ("Ready · 30 m terrain".to_owned(), telemetry, false)
+    }
+}
+
+/// Return `true` only when a raster layer is genuinely loading, hydrating,
+/// discovering, or fetching tiles (never when Ready, hidden, or zoomed out
+/// past `too_coarse`).
+pub(super) fn raster_card_is_loading(layer: &LayerSummary) -> bool {
+    if layer.is_reloading() {
+        return true;
+    }
+    if !layer.visible {
+        return false;
+    }
+    match &layer.kind {
+        LayerSummaryKind::CatalogMosaic(cm) => {
+            !cm.too_coarse
+                && (cm.loading_scenes > 0
+                    || cm.discovering_pages > 0
+                    || cm.hydrating_items > 0
+                    || layer.in_flight > 0
+                    || layer.pass_active)
+        }
+        LayerSummaryKind::DemMosaic(dm) => {
+            !dm.too_coarse && (dm.loading_geocells > 0 || layer.in_flight > 0 || layer.pass_active)
+        }
+        LayerSummaryKind::SingleRaster(_)
+        | LayerSummaryKind::BandMath(_)
+        | LayerSummaryKind::Timeline(_) => layer.pass_active || layer.in_flight > 0,
     }
 }
 
@@ -354,20 +382,13 @@ fn show_raster_status_and_inline_controls(
 ) {
     let id = layer.id;
     let reloading = layer.is_reloading();
-    let mosaic_loading = matches!(
-        &layer.kind,
-        LayerSummaryKind::DemMosaic(dm) if dm.loading_geocells > 0
-    ) || matches!(
-        &layer.kind,
-        LayerSummaryKind::CatalogMosaic(cm)
-            if cm.loading_scenes > 0 || cm.discovering_pages > 0 || cm.hydrating_items > 0
-    );
-    let is_loading = reloading
-        || (layer.visible && (layer.pass_active || layer.in_flight > 0 || mosaic_loading));
+    let tiles_in_flight = layer.visible && (layer.pass_active || layer.in_flight > 0);
+    let is_loading = raster_card_is_loading(layer);
 
     match &layer.kind {
         LayerSummaryKind::CatalogMosaic(cm) => {
-            let (calm_text, telemetry_tip, is_warn) = catalog_mosaic_calm_status(cm);
+            let (calm_text, telemetry_tip, is_warn) =
+                catalog_mosaic_calm_status(cm, tiles_in_flight);
             let color = if is_warn {
                 WARN_TEXT_COLOR
             } else {
@@ -388,7 +409,7 @@ fn show_raster_status_and_inline_controls(
                     if let Some(ref err) = cm.last_error {
                         err_resp.on_hover_text(err);
                     }
-                    if ui.small_button("Retry").clicked() {
+                    if compact_button(ui, "Retry").clicked() {
                         actions.push(LayerUiAction::edit_raster(
                             id,
                             OverlayEdit::CatalogMosaic(CatalogMosaicEdit::RetryFailed),
@@ -424,7 +445,7 @@ fn show_raster_status_and_inline_controls(
             });
         }
         LayerSummaryKind::DemMosaic(dm) => {
-            let (calm_text, telemetry_tip, is_warn) = dem_mosaic_calm_status(dm);
+            let (calm_text, telemetry_tip, is_warn) = dem_mosaic_calm_status(dm, tiles_in_flight);
             let color = if is_warn {
                 WARN_TEXT_COLOR
             } else {
@@ -443,7 +464,7 @@ fn show_raster_status_and_inline_controls(
                     if let Some(ref err) = dm.last_error {
                         err_resp.on_hover_text(err);
                     }
-                    if ui.small_button("Retry").clicked() {
+                    if compact_button(ui, "Retry").clicked() {
                         actions.push(LayerUiAction::edit_raster(
                             id,
                             OverlayEdit::DemMosaic(DemMosaicEdit::RetryFailed),
@@ -926,16 +947,14 @@ pub(super) fn show_vector_card(
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if ui
-                    .small_button("Table")
+                if compact_button(ui, "Table")
                     .on_hover_text("Open attribute table in Inspector")
                     .clicked()
                 {
                     actions.push(LayerUiAction::OpenVectorTable(id));
                 }
                 if vec_layer.has_polygons
-                    && ui
-                        .small_button("Analyze")
+                    && compact_button(ui, "Analyze")
                         .on_hover_text("Run AOI zonal analysis in Inspector")
                         .clicked()
                 {
@@ -943,8 +962,7 @@ pub(super) fn show_vector_card(
                         WorkspaceCommand::AnalyzeVectorAoi(id),
                     ));
                 }
-                if ui
-                    .small_button("Edit")
+                if compact_button(ui, "Edit")
                     .on_hover_text("Edit boundaries, vertices, and feature properties")
                     .clicked()
                 {

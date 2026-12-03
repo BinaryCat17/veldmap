@@ -1,9 +1,10 @@
-//! Thin `eframe::App` shell coordinating globe input, GIS HUD layout,
-//! left Lenses & Sources sidebar (with 1-click Lenses, Terrain Drape modifier,
-//! Sources checklist, and Advanced / EO Tools), viewport-docked Timeline Ribbon
-//! & Resolution/Metered HUD pill, split-screen swipe, cartographic PNG/GeoTIFF
-//! export, `session.json` / `.veldmap.json` persistence, native file dialogs,
-//! geodesic measurement, AOI drawing, CRS overrides, and [`SceneState`] frame
+//! Thin `eframe::App` shell coordinating full-bleed globe input, floating
+//! dark-glass workstation chrome (`Top Bar`, left `Layers` card, right
+//! `Inspector` card, right-edge Compass & Tool Rail, top-center Mode Pill,
+//! top-left Provenance Pill, contextual bottom `Timeline`, and bottom GIS
+//! Status Bar), split-screen swipe, cartographic PNG/GeoTIFF export,
+//! `session.json` / `.veldmap.json` persistence, native file dialogs, geodesic
+//! measurement, vector/AOI editing, CRS overrides, and [`SceneState`] frame
 //! updates.
 
 mod actions;
@@ -22,6 +23,9 @@ mod swipe;
 mod tools;
 mod viewport_bridge;
 mod viewport_geo;
+#[cfg(test)]
+pub(crate) mod viewport_input;
+#[cfg(not(test))]
 mod viewport_input;
 
 use std::path::PathBuf;
@@ -1001,6 +1005,7 @@ impl eframe::App for VeldmapApp {
                 basemap_status: &basemap_status,
                 basemap_attribution: basemap_attribution.as_deref(),
                 dev_remote_endpoint: dev_remote_endpoint.as_deref(),
+                timeline_rect: self.viewport.timeline_rect(),
             },
         ) {
             needs_repaint |= self.apply_status_bar_action(status_action);
