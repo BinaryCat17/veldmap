@@ -19,7 +19,7 @@ use super::hud::swipe::{
 };
 use super::icons::IconKind;
 use super::theme;
-use super::vector_editor::VectorEditorAction;
+use super::tools::vector_editor::VectorEditorAction;
 use super::widgets::{floating_pill_frame, icon_button_sized, primary_button, segmented_control};
 use super::{WARN_TEXT_COLOR, WorkspaceCommand};
 

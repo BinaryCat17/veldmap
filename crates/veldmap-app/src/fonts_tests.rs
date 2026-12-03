@@ -334,9 +334,11 @@ fn all_non_ascii_ui_glyphs_in_veldmap_app_resolve_in_dejavu_sans() {
     }
 
     let bullseye_loc = seen_glyphs.get(&'\u{25CE}');
+    let table_src = fs::read_to_string(src_root.join("ui/inspector/table.rs"))
+        .expect("read ui/inspector/table.rs");
     assert!(
-        bullseye_loc.is_some_and(|loc| loc.contains("cadastral.rs")),
-        "expected U+25CE from cadastral.rs to be verified by the scan, got {bullseye_loc:?}"
+        bullseye_loc.is_some() && table_src.contains('\u{25CE}'),
+        "expected U+25CE from ui/inspector/table.rs to be verified by the scan, got {bullseye_loc:?}"
     );
     assert!(
         missing.is_empty(),

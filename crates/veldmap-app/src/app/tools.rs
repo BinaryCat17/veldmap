@@ -9,9 +9,9 @@ use crate::layers::{CatalogMosaicCompareMode, LayerId, LayerSummaryKind, Timelin
 use crate::measure::{MeasureMode, MeasureSession};
 use crate::scene::SceneState;
 use crate::stac::StacSession;
-use crate::ui::context_drawer::ContextDrawerTab;
-use crate::ui::eo_tools::EoToolKind;
-use crate::ui::settings::SettingsTab;
+use crate::ui::dialogs::settings::SettingsTab;
+use crate::ui::inspector::InspectorTab;
+use crate::ui::tools::DataToolKind;
 use crate::vectors::{VectorEdit, VectorEditTool, VectorFormatKind, VectorLayerId, VectorManager};
 
 use super::VeldmapApp;
@@ -376,11 +376,22 @@ impl VeldmapApp {
         self.set_draw_aoi_active(!self.draw_aoi_active);
     }
 
-    /// Close the Right Context Drawer and clear any transient analytics hover
+    /// Close the Right Floating Inspector and clear any transient analytics hover
     /// highlight on the globe.
-    pub(super) fn close_context_drawer(&mut self) {
-        self.panels.context_drawer.open = false;
+    pub(super) fn close_inspector(&mut self) {
+        self.panels.inspector.open = false;
         self.scene.mutate_analytics(|a| a.clear_highlight());
+    }
+
+    /// Open the Right Inspector in Table mode targeting `layer_id`.
+    pub(super) fn open_inspector_table_for_layer(&mut self, layer_id: VectorLayerId) {
+        let prev_tab = self.panels.inspector.tab;
+        self.panels.inspector.open = true;
+        self.panels.inspector.tab = InspectorTab::Table;
+        self.panels.inspector.table_vector_id = Some(layer_id);
+        if prev_tab != InspectorTab::Table {
+            let _ = self.sync_analytics_choropleth();
+        }
     }
 
     /// Open the Right Inspector in Table mode targeting `feature_ref` and
@@ -389,46 +400,41 @@ impl VeldmapApp {
         &mut self,
         feature_ref: crate::vectors::FeatureRef,
     ) {
-        let prev_tab = self.panels.context_drawer.tab;
         let _ = self.scene.select_feature(Some(feature_ref));
-        self.panels.context_drawer.open = true;
-        self.panels.context_drawer.tab = ContextDrawerTab::ParcelTable;
-        self.panels.context_drawer.cadastral_vector_id = Some(feature_ref.layer_id);
-        if prev_tab != ContextDrawerTab::ParcelTable {
-            let _ = self.sync_analytics_choropleth();
-        }
+        self.open_inspector_table_for_layer(feature_ref.layer_id);
     }
 
-    /// Open the Right Context Drawer in Zonal Analytics mode, optionally
-    /// targeting `vector_id`, and sync vector choropleth colors if switching tabs.
+    /// Open the Right Inspector in Zonal Analytics mode, optionally targeting
+    /// `vector_id`, and sync vector choropleth colors if switching tabs.
     pub(super) fn open_analytics_zonal(&mut self, vector_id: Option<VectorLayerId>) {
-        let prev_tab = self.panels.context_drawer.tab;
-        self.panels.context_drawer.open = true;
-        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
-        self.panels.context_drawer.analytics.mode = AnalyticsMode::ZonalAoi;
+        let prev_tab = self.panels.inspector.tab;
+        self.panels.inspector.open = true;
+        self.panels.inspector.tab = InspectorTab::Analytics;
+        self.panels.inspector.analytics.mode = AnalyticsMode::ZonalAoi;
         if let Some(id) = vector_id {
-            self.panels.context_drawer.analytics.selected_vector_id = Some(id);
+            self.panels.inspector.analytics.selected_vector_id = Some(id);
         }
-        if prev_tab != ContextDrawerTab::Analytics {
+        if prev_tab != InspectorTab::Analytics {
             let _ = self.sync_analytics_choropleth();
         }
     }
 
-    /// Open the Right Context Drawer in 1D Pixel Time-Series mode for
+    /// Open the Right Inspector in 1D Pixel Time-Series mode for
     /// `(layer_id, point)` and kick off the background pixel scan.
     pub(super) fn open_analytics_pixel(&mut self, layer_id: LayerId, point: GeoPoint) {
-        let prev_tab = self.panels.context_drawer.tab;
-        self.panels.context_drawer.open = true;
-        self.panels.context_drawer.tab = ContextDrawerTab::Analytics;
-        self.panels.context_drawer.analytics.mode = AnalyticsMode::PixelSeries;
-        self.panels.context_drawer.analytics.selected_layer = Some(layer_id);
+        let prev_tab = self.panels.inspector.tab;
+        self.panels.inspector.open = true;
+        self.panels.inspector.tab = InspectorTab::Analytics;
+        self.panels.inspector.analytics.mode = AnalyticsMode::PixelSeries;
+        self.panels.inspector.analytics.selected_layer = Some(layer_id);
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let layers = self.scene.overlays().layer_list_entries();
         self.panels
-            .context_drawer
+            .inspector
             .analytics
-            .reconcile_layers(&layers);
-        let metric = self.panels.context_drawer.analytics.metric;
-        if prev_tab != ContextDrawerTab::Analytics {
+            .reconcile_layers(&layer_summaries, &layers);
+        let metric = self.panels.inspector.analytics.metric;
+        if prev_tab != InspectorTab::Analytics {
             let _ = self.sync_analytics_choropleth();
         }
         if let Err(err) = self.scene.start_pixel_analytics(layer_id, point, metric) {
@@ -479,60 +485,49 @@ impl VeldmapApp {
     }
 
     /// Clear transient Cloud/STAC interaction modes (AOI drag, live drag
-    /// preview, hovered footprint highlight) whenever leaving the STAC browser
-    /// or closing EO Tools so orbit navigation and highlights never stick.
+    /// preview, hovered footprint highlight) whenever closing the STAC dialog
+    /// so orbit navigation and highlights never stick.
     pub(super) fn cleanup_stac_transient_modes(&mut self) {
         self.deactivate_draw_aoi();
         self.scene.mutate_stac(|s| s.set_hovered(None));
     }
 
-    pub(super) fn open_sidebar(&mut self) {
-        self.panels.sidebar_open = true;
+    pub(super) fn open_layers_panel(&mut self) {
+        self.panels.layers_open = true;
     }
 
-    pub(super) fn close_sidebar(&mut self) {
-        self.panels.sidebar_open = false;
+    pub(super) fn close_layers_panel(&mut self) {
+        self.panels.layers_open = false;
     }
 
-    pub(super) fn toggle_sidebar(&mut self) {
-        if self.panels.sidebar_open {
-            self.close_sidebar();
+    pub(super) fn toggle_layers_panel(&mut self) {
+        if self.panels.layers_open {
+            self.close_layers_panel();
         } else {
-            self.panels.sidebar_open = true;
+            self.panels.layers_open = true;
         }
     }
 
-    pub(super) fn open_eo_tool(&mut self, tool: EoToolKind) {
-        let leaving_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser)
-            && tool != EoToolKind::StacBrowser;
-        self.panels.eo_tools.open_tool(tool);
-        if leaving_stac {
+    pub(super) fn open_data_tool(&mut self, tool: DataToolKind) {
+        match tool {
+            DataToolKind::StacSearch => {
+                self.panels.stac_dialog_open = true;
+            }
+            DataToolKind::BandMathBuilder => {
+                self.panels.band_math_builder.open = true;
+            }
+        }
+    }
+
+    pub(super) fn close_stac_dialog(&mut self) {
+        if self.panels.stac_dialog_open {
+            self.panels.stac_dialog_open = false;
             self.cleanup_stac_transient_modes();
         }
     }
 
-    pub(super) fn toggle_eo_tool(&mut self, tool: EoToolKind) {
-        if self.panels.eo_tools.is_tool_open(tool) {
-            self.close_eo_tools();
-        } else {
-            self.open_eo_tool(tool);
-        }
-    }
-
-    pub(super) fn open_band_math_builder_for_recipe(&mut self, recipe_id: &str) {
-        let leaving_stac = self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser);
-        self.panels.layers.select_band_math_recipe(recipe_id);
-        self.panels.eo_tools.open_tool(EoToolKind::BandMathBuilder);
-        if leaving_stac {
-            self.cleanup_stac_transient_modes();
-        }
-    }
-
-    pub(super) fn close_eo_tools(&mut self) {
-        if self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser) {
-            self.cleanup_stac_transient_modes();
-        }
-        self.panels.eo_tools.close();
+    pub(super) fn close_band_math_dialog(&mut self) {
+        self.panels.band_math_builder.open = false;
     }
 }
 

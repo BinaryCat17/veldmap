@@ -1,19 +1,24 @@
-//! `Layers` workbench tab for local and remote HTTP Range COG raster overlays
-//! (GeoTIFF/BigTIFF/COG, PNG/JPEG + world files), multi-asset `BandMath`
-//! builder & cards, multi-temporal `Timeline` cards, and read-only GeoJSON
-//! vector overlays, with layer reordering, analytical track/stretch/palette
-//! controls, CRS/radiometry metadata inspection, diagnostic banners, and
-//! loading shimmer indicators.
+//! Unified Left Floating **`Layers`** card (`276 pt` wide, `10 pt` margins,
+//! `Order::Background` + `.interactable(true)`, open by default on cold start).
+//!
+//! Structure:
+//! - Header (`egui::Sides::new().shrink_left()`): `Layers` + prominent `+ Add ▾` + `×`
+//! - Optional Open-by-Path prompt, error banner, and missing-session-layer reload banner
+//! - Bounded inner `ScrollArea::vertical()` holding the calm empty state OR active layer stack
+//!   (`Raster`, `Vector`, `Custom Tile Overlays`)
+//! - Pinned compact `Basemap & Terrain` footer that never overflows.
+//!
+//! Strictly presentation-only (`ui_forbidden`-compliant).
 
-pub(in crate::ui) mod band_math_builder;
+mod add_menu;
 pub(in crate::ui) mod band_math_card;
-pub(in crate::ui) mod catalog_mosaic_card;
+mod card;
+pub(in crate::ui) mod catalog_mosaic;
 mod histogram;
-mod raster_card;
 pub(in crate::ui) mod style_controls;
 pub(in crate::ui) mod timeline_card;
 pub(in crate::ui) mod timeline_compare;
-pub(in crate::ui) mod vector_card;
+pub(in crate::ui) mod vector_style;
 
 use std::path::PathBuf;
 
@@ -22,16 +27,26 @@ use veldmap_core::geo::FootprintBounds;
 use veldmap_core::tile::TileStreamSpec;
 
 use crate::basemap::{XyzOverlayEdit, XyzOverlayId, XyzOverlaySummary};
-use crate::layers::{LayerId, LayerSummary, LocalBandMathSpec, OverlayEdit};
-use crate::vectors::{VectorEdit, VectorLayerId, VectorLayerSummary};
+use crate::layers::{
+    LayerId, LayerSummary, LayerSummaryKind, LocalBandMathSpec, LocalBandRoleOverride,
+    LocalLensSpec, OverlayEdit,
+};
+use crate::storage::settings::BasemapSelection;
+use crate::ui::icons::IconKind;
+use crate::ui::shell::{SHELL_MARGIN_PT, TOP_CHROME_OFFSET_PT, floating_left_panel_width};
+use crate::ui::theme;
+use crate::ui::tools::DataToolKind;
+use crate::ui::widgets::{
+    elevated_card_frame, floating_card_frame, icon_button_sized, primary_button, section_header,
+    submitted_with_enter,
+};
+use crate::ui::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
+use crate::vectors::{VectorEdit, VectorFormatKind, VectorLayerId, VectorLayerSummary};
 
-use super::settings::SettingsTab;
-use super::widgets::{show_opacity_slider, submitted_with_enter};
-use super::{ERROR_TEXT_COLOR, WARN_TEXT_COLOR, WorkspaceCommand};
+use add_menu::show_add_layer_menu;
+use card::{show_raster_card, show_vector_card, show_xyz_overlay_card};
 
-use band_math_builder::{BandMathBuilderState, show_band_math_builder};
-use raster_card::show_raster_card;
-use vector_card::show_vector_card;
+const PINNED_FOOTER_RESERVE_PT: f32 = 64.0;
 
 /// Immutable summary of a layer from the previous `session.json` that could not
 /// be reopened at startup (kept in `session.json` until reopened or explicitly
@@ -55,10 +70,16 @@ pub(crate) enum EditPersist {
     OnCommit(bool),
 }
 
-/// User intent emitted by the Layer List panel, applied by `VeldmapApp`.
+/// User intent emitted by the unified Left Floating `Layers` card and applied
+/// by `VeldmapApp`.
 #[derive(Clone, Debug)]
 pub(crate) enum LayerUiAction {
     Workspace(WorkspaceCommand),
+    OpenDataTool(DataToolKind),
+    AddLiveSentinel2,
+    SetTerrainReliefEnabled(bool),
+    SelectBasemap(BasemapSelection),
+    ConfigureCustomXyz,
     OpenTimelineFolderDialog,
     OpenPath(PathBuf),
     RetryUnavailableSessionLayers,
@@ -70,6 +91,14 @@ pub(crate) enum LayerUiAction {
         persist: EditPersist,
     },
     SetStream(LayerId, TileStreamSpec),
+    SetLocalLens {
+        id: LayerId,
+        spec: Option<Box<LocalLensSpec>>,
+    },
+    SetLocalBandRoleOverride {
+        id: LayerId,
+        override_entry: LocalBandRoleOverride,
+    },
     OpenCrsPicker(LayerId, String),
     OpenCrsPickerForPendingPath(PathBuf),
     ZoomToExtent(FootprintBounds),
@@ -80,6 +109,11 @@ pub(crate) enum LayerUiAction {
         persist: EditPersist,
     },
     EditVectorLayer(VectorLayerId),
+    OpenVectorTable(VectorLayerId),
+    SaveVectorLayer {
+        id: VectorLayerId,
+        format: VectorFormatKind,
+    },
     CreateBandMath(LocalBandMathSpec),
     EditXyzOverlay {
         id: XyzOverlayId,
@@ -127,7 +161,7 @@ impl LayerUiAction {
     }
 }
 
-/// Transient UI state for the Layer List tab and File Open input.
+/// Transient UI state for the unified Left Floating `Layers` card.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LayersPanelState {
     open_prompt_visible: bool,
@@ -135,7 +169,6 @@ pub(crate) struct LayersPanelState {
     path_input: String,
     error: Option<String>,
     failed_unbound_path: Option<PathBuf>,
-    band_math_builder: BandMathBuilderState,
 }
 
 impl LayersPanelState {
@@ -143,11 +176,6 @@ impl LayersPanelState {
         self.path_input.clear();
         self.open_prompt_visible = false;
         self.failed_unbound_path = None;
-    }
-
-    pub(crate) fn on_band_math_created(&mut self) {
-        self.clear_error();
-        self.band_math_builder.on_created();
     }
 
     pub(crate) fn show_open_prompt(&mut self) {
@@ -177,126 +205,91 @@ impl LayersPanelState {
         self.error = None;
         self.failed_unbound_path = None;
     }
-
-    pub(in crate::ui) fn open_prompt_visible(&self) -> bool {
-        self.open_prompt_visible
-    }
-
-    pub(in crate::ui) fn toggle_open_prompt(&mut self) {
-        self.open_prompt_visible = !self.open_prompt_visible;
-        if self.open_prompt_visible {
-            self.focus_path_input = true;
-        }
-    }
-
-    pub(in crate::ui) fn band_math_builder_mut(&mut self) -> &mut BandMathBuilderState {
-        &mut self.band_math_builder
-    }
-
-    pub(crate) fn select_band_math_recipe(&mut self, recipe_id: &str) {
-        self.band_math_builder.select_recipe(recipe_id);
-    }
-
-    pub(in crate::ui) fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    pub(in crate::ui) fn failed_unbound_path(&self) -> Option<&PathBuf> {
-        self.failed_unbound_path.as_ref()
-    }
 }
 
-fn show_panel_header(
+/// Read-only inputs rendered by [`show_layers_floating`].
+pub(crate) struct LayersPanelInputs<'a> {
+    pub(crate) active_basemap: BasemapSelection,
+    pub(crate) custom_xyz_configured: bool,
+    pub(crate) layer_summaries: &'a [LayerSummary],
+    pub(crate) vector_summaries: &'a [VectorLayerSummary],
+    pub(crate) xyz_overlays: &'a [XyzOverlaySummary],
+    pub(crate) xyz_profile_names: &'a [String],
+    pub(crate) unavailable_notices: &'a [UnavailableLayerNotice],
+    pub(crate) state: &'a mut LayersPanelState,
+}
+
+/// Frame output emitted by [`show_layers_floating`].
+pub(crate) struct LayersFrameOutput {
+    pub(crate) close_requested: bool,
+    pub(crate) actions: Vec<LayerUiAction>,
+}
+
+/// Count currently visible user layers matching the exact stack shown in the
+/// unified `Layers` card (used to keep the Top Bar `[Layers (N)]` badge 100%
+/// honest).
+pub(crate) fn count_visible_layers(
+    layers: &[LayerSummary],
+    vectors: &[VectorLayerSummary],
+    xyz_overlays: &[XyzOverlaySummary],
+) -> usize {
+    let vis_rasters = layers.iter().filter(|l| l.visible).count();
+    let vis_vectors = vectors.iter().filter(|v| v.visible).count();
+    let vis_xyz = xyz_overlays.iter().filter(|x| x.visible).count();
+    vis_rasters + vis_vectors + vis_xyz
+}
+
+fn show_open_path_prompt(
     ui: &mut egui::Ui,
-    layer_count: usize,
     state: &mut LayersPanelState,
     actions: &mut Vec<LayerUiAction>,
 ) {
-    ui.horizontal(|ui| {
-        ui.strong(format!("Loaded ({layer_count})"));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("Path…")
-                .on_hover_text("Type a local file path (fallback for minimal WMs)")
-                .clicked()
-            {
-                state.open_prompt_visible = !state.open_prompt_visible;
-                if state.open_prompt_visible {
-                    state.focus_path_input = true;
+    elevated_card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.label(
+                    egui::RichText::new("Open by Path")
+                        .small()
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+            },
+            |ui| {
+                if icon_button_sized(ui, IconKind::Close, 18.0, false, true, "Hide path prompt")
+                    .clicked()
+                {
+                    state.open_prompt_visible = false;
                 }
+            },
+        );
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.path_input)
+                    .desired_width((ui.available_width() - 52.0).max(110.0))
+                    .hint_text("/path/to/file.tif"),
+            );
+            if state.focus_path_input {
+                resp.request_focus();
+                state.focus_path_input = false;
             }
-            if ui
-                .small_button("Folder…")
-                .on_hover_text("Open a folder of dated rasters as a multi-temporal Timeline")
-                .clicked()
-            {
-                actions.push(LayerUiAction::OpenTimelineFolderDialog);
+            if resp.changed() {
+                state.clear_error();
             }
-            if ui
-                .small_button("Open…")
-                .on_hover_text("Open raster or GeoJSON via native file dialog")
-                .clicked()
-            {
-                actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenFileDialog));
-            }
-            if ui
-                .small_button("+ AOI")
-                .on_hover_text("Draw a polygon AOI on the globe using the Measure Area tool")
-                .clicked()
-            {
-                actions.push(LayerUiAction::Workspace(WorkspaceCommand::DrawPolygonAoi));
-            }
-            if ui
-                .selectable_label(
-                    state.band_math_builder.open,
-                    egui::RichText::new("+ Math").small(),
-                )
-                .on_hover_text("Build a Band Math / RGB composite from loaded raster layers")
-                .clicked()
-            {
-                state.band_math_builder.open = !state.band_math_builder.open;
+            let enter = submitted_with_enter(ui, &resp);
+            if ui.small_button("Load").clicked() || enter {
+                let trimmed = state.path_input.trim().trim_matches(['"', '\'']);
+                if !trimmed.is_empty() {
+                    actions.push(LayerUiAction::OpenPath(PathBuf::from(trimmed)));
+                }
             }
         });
     });
-    ui.separator();
+    ui.add_space(4.0);
 }
 
-pub(in crate::ui) fn show_open_prompt(
-    ui: &mut egui::Ui,
-    state: &mut LayersPanelState,
-    actions: &mut Vec<LayerUiAction>,
-) {
-    ui.label(
-        egui::RichText::new(
-            "Local GeoTIFF / world-file PNG or JPEG / GeoJSON path (or drag & drop):",
-        )
-        .small(),
-    );
-    ui.horizontal(|ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut state.path_input)
-                .desired_width((ui.available_width() - 56.0).max(120.0))
-                .hint_text("/path/to/orthophoto.tif"),
-        );
-        if state.focus_path_input {
-            resp.request_focus();
-            state.focus_path_input = false;
-        }
-        if resp.changed() {
-            state.clear_error();
-        }
-        let enter = submitted_with_enter(ui, &resp);
-        if ui.button("Load").clicked() || enter {
-            let trimmed = state.path_input.trim().trim_matches(['"', '\'']);
-            if !trimmed.is_empty() {
-                actions.push(LayerUiAction::OpenPath(PathBuf::from(trimmed)));
-            }
-        }
-    });
-    ui.separator();
-}
-
-pub(in crate::ui) fn show_unavailable_session_banner(
+fn show_unavailable_session_banner(
     ui: &mut egui::Ui,
     unavailable: &[UnavailableLayerNotice],
     actions: &mut Vec<LayerUiAction>,
@@ -306,13 +299,13 @@ pub(in crate::ui) fn show_unavailable_session_banner(
     }
     let count = unavailable.len();
     let noun = if count == 1 { "layer" } else { "layers" };
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    elevated_card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.colored_label(
             WARN_TEXT_COLOR,
-            format!("{count} saved workspace {noun} unavailable"),
-        );
-        ui.small(
-            egui::RichText::new("Preserved in session.json with style/CRS settings intact.").weak(),
+            egui::RichText::new(format!("{count} saved {noun} unavailable"))
+                .small()
+                .strong(),
         );
         for item in unavailable.iter().take(4) {
             ui.add(
@@ -324,299 +317,299 @@ pub(in crate::ui) fn show_unavailable_session_banner(
             .on_hover_text(format!("{}\n{}", item.detail, item.error));
         }
         if count > 4 {
-            ui.small(egui::RichText::new(format!("… and {} more", count - 4)).weak());
+            ui.label(
+                egui::RichText::new(format!("… and {} more", count - 4))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
         }
         ui.horizontal(|ui| {
             if ui
                 .small_button("Retry")
-                .on_hover_text("Retry opening unavailable layers from the saved workspace")
+                .on_hover_text("Retry opening unavailable layers from the saved session")
                 .clicked()
             {
                 actions.push(LayerUiAction::RetryUnavailableSessionLayers);
             }
             if ui
                 .small_button("Hide")
-                .on_hover_text("Hide this notice for now (keeps layers saved in session.json)")
+                .on_hover_text("Hide this notice for now (keeps layers saved in session)")
                 .clicked()
             {
                 actions.push(LayerUiAction::HideUnavailableSessionNotice);
             }
             if ui
                 .small_button("Forget")
-                .on_hover_text("Remove unavailable layers from saved workspace state")
+                .on_hover_text("Remove unavailable layers from saved session state")
                 .clicked()
             {
                 actions.push(LayerUiAction::ForgetUnavailableSessionLayers);
             }
         });
     });
+    ui.add_space(4.0);
+}
+
+fn show_empty_layers_state(ui: &mut egui::Ui, actions: &mut Vec<LayerUiAction>) {
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new("No layers loaded")
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Drop GeoTIFF, GeoPackage, Shapefile, or GeoJSON files onto the globe, or add a live global layer below.",
+        )
+        .small()
+        .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(8.0);
+
+    let full_w = ui.available_width();
+    if ui
+        .add_sized([full_w, 28.0], |ui: &mut egui::Ui| {
+            primary_button(ui, "Open Local File…")
+        })
+        .clicked()
+    {
+        actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenFileDialog));
+    }
+    ui.add_space(4.0);
+    if ui
+        .add_sized(
+            [full_w, 26.0],
+            egui::Button::new("Add Live Sentinel-2 (10 m)"),
+        )
+        .on_hover_text("Stream seamless 10 m Sentinel-2 L2A imagery (True Color, NDVI, NDWI, NBR)")
+        .clicked()
+    {
+        actions.push(LayerUiAction::AddLiveSentinel2);
+    }
+    ui.add_space(4.0);
+    if ui
+        .add_sized(
+            [full_w, 26.0],
+            egui::Button::new("Add Global Terrain (30 m)"),
+        )
+        .on_hover_text("Stream global 30 m COP-DEM GLO-30 Hillshade, Slope, and Aspect")
+        .clicked()
+    {
+        actions.push(LayerUiAction::Workspace(
+            WorkspaceCommand::AttachCopDemGlo30,
+        ));
+    }
+}
+
+fn show_pinned_basemap_terrain_footer(
+    ui: &mut egui::Ui,
+    inputs: &LayersPanelInputs<'_>,
+    actions: &mut Vec<LayerUiAction>,
+) {
     ui.separator();
-}
+    section_header(ui, "BASEMAP & TERRAIN");
+    ui.add_space(2.0);
 
-/// Render the `+ XYZ` / `+ XYZ Overlay` button or dropdown menu for adding a
-/// named BYOK Pass-2 XYZ tile overlay (shared by `ui/layers` and
-/// `ui/sidebar/sources.rs`).
-pub(in crate::ui) fn show_add_xyz_menu(
-    ui: &mut egui::Ui,
-    empty_label: &str,
-    menu_label: &str,
-    xyz_profile_names: &[String],
-    actions: &mut Vec<LayerUiAction>,
-) {
-    if xyz_profile_names.is_empty() {
-        if ui
-            .small_button(empty_label)
-            .on_hover_text("Configure a named BYOK XYZ/TMS profile in Settings")
-            .clicked()
-        {
-            actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenSettings(
-                SettingsTab::Basemap,
-            )));
+    // Quick Terrain Relief (COP-DEM 30 m) toggle / 1-click enable.
+    let dem_layer = inputs
+        .layer_summaries
+        .iter()
+        .rev()
+        .find(|l| matches!(l.kind, LayerSummaryKind::DemMosaic(_)));
+    let mut terrain_on = dem_layer.is_some_and(|l| l.visible);
+    if ui
+        .checkbox(
+            &mut terrain_on,
+            egui::RichText::new("Terrain Relief (COP-DEM 30 m)").small(),
+        )
+        .on_hover_text("Toggle global 30 m COP-DEM terrain relief (Hillshade / Slope / Aspect)")
+        .changed()
+    {
+        if let Some(layer) = dem_layer {
+            actions.push(LayerUiAction::edit_raster(
+                layer.id,
+                OverlayEdit::SetVisible(terrain_on),
+            ));
+        } else {
+            actions.push(LayerUiAction::SetTerrainReliefEnabled(terrain_on));
         }
-    } else {
-        ui.menu_button(menu_label, |ui| {
-            for name in xyz_profile_names {
-                if ui.button(name).clicked() {
-                    actions.push(LayerUiAction::AddXyzOverlayFromProfile(name.clone()));
-                    ui.close();
-                }
-            }
-            ui.separator();
-            if ui.button("Manage BYOK Profiles…").clicked() {
-                actions.push(LayerUiAction::Workspace(WorkspaceCommand::OpenSettings(
-                    SettingsTab::Basemap,
-                )));
-                ui.close();
-            }
-        });
     }
-}
 
-/// Render a Pass-2 transparent XYZ tile overlay card with visibility, reorder,
-/// remove, opacity, and streaming/paused/offline status controls (shared by
-/// `ui/layers` and `ui/sidebar/sources.rs`).
-pub(in crate::ui) fn show_xyz_overlay_card(
-    ui: &mut egui::Ui,
-    id_prefix: &str,
-    ov: &XyzOverlaySummary,
-    idx: usize,
-    total: usize,
-    actions: &mut Vec<LayerUiAction>,
-) {
-    ui.push_id((id_prefix, ov.id.0), |ui| {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut visible = ov.visible;
-                if ui.checkbox(&mut visible, "").changed() {
-                    actions.push(LayerUiAction::EditXyzOverlay {
-                        id: ov.id,
-                        edit: XyzOverlayEdit::SetVisible(visible),
-                        persist: EditPersist::OnChange,
-                    });
-                }
-                ui.add(egui::Label::new(egui::RichText::new(&ov.name).strong()).truncate());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Remove XYZ tile overlay")
-                        .clicked()
-                    {
-                        actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::Remove,
-                            persist: EditPersist::OnChange,
-                        });
+    // Compact active Basemap switcher row.
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.label(
+                egui::RichText::new("Basemap")
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+        },
+        |ui| {
+            let label = format!("{} ▾", inputs.active_basemap.label());
+            ui.menu_button(egui::RichText::new(label).small(), |ui| {
+                for option in BasemapSelection::ALL {
+                    let active = option == inputs.active_basemap;
+                    if ui.selectable_label(active, option.label()).clicked() && !active {
+                        if option == BasemapSelection::CustomXyz && !inputs.custom_xyz_configured {
+                            actions.push(LayerUiAction::ConfigureCustomXyz);
+                        } else {
+                            actions.push(LayerUiAction::SelectBasemap(option));
+                        }
+                        ui.close();
                     }
-                    if ui
-                        .add_enabled(idx > 0, egui::Button::new("↓").small())
-                        .on_hover_text("Move overlay down")
-                        .clicked()
-                    {
-                        actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::MoveDown,
-                            persist: EditPersist::OnChange,
-                        });
-                    }
-                    if ui
-                        .add_enabled(idx + 1 < total, egui::Button::new("↑").small())
-                        .on_hover_text("Move overlay up")
-                        .clicked()
-                    {
-                        actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::MoveUp,
-                            persist: EditPersist::OnChange,
-                        });
-                    }
-                });
-            });
-
-            if let Some((opacity, commit)) =
-                show_opacity_slider(ui, (id_prefix, "op", ov.id.0), ov.opacity)
-            {
-                actions.push(LayerUiAction::EditXyzOverlay {
-                    id: ov.id,
-                    edit: XyzOverlayEdit::SetOpacity(opacity),
-                    persist: EditPersist::OnCommit(commit),
-                });
-            }
-
-            ui.horizontal(|ui| {
-                let meta = match ov.profile_name.as_deref() {
-                    Some(p) => format!("XYZ z≤{} · {}", ov.max_level, p),
-                    None => format!("XYZ z≤{}", ov.max_level),
-                };
-                ui.small(egui::RichText::new(meta).weak());
-                if let Some(err) = ov.config_error.as_deref() {
-                    ui.small(egui::RichText::new("Invalid URL").color(ERROR_TEXT_COLOR))
-                        .on_hover_text(err);
-                } else if ov.offline_mode {
-                    ui.small(egui::RichText::new("Offline").color(WARN_TEXT_COLOR));
-                } else if ov.streaming_paused {
-                    ui.small(egui::RichText::new("Paused").color(WARN_TEXT_COLOR))
-                        .on_hover_text(
-                            "Background auto-streaming paused (Metered); serving warm cached tiles",
-                        );
-                } else if ov.status.offline {
-                    let hover = ov
-                        .status
-                        .last_error
-                        .as_deref()
-                        .unwrap_or("Overlay tile server unreachable");
-                    ui.small(egui::RichText::new("Offline").color(WARN_TEXT_COLOR))
-                        .on_hover_text(hover);
-                    if ui.small_button("Retry").clicked() {
-                        actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::Retry,
-                            persist: EditPersist::OnCommit(false),
-                        });
-                    }
-                } else if ov.status.failed_count > 0
-                    && let Some(err) = ov.status.last_error.as_deref()
-                {
-                    ui.small(egui::RichText::new("Tile error").color(WARN_TEXT_COLOR))
-                        .on_hover_text(err);
-                    if ui.small_button("Retry").clicked() {
-                        actions.push(LayerUiAction::EditXyzOverlay {
-                            id: ov.id,
-                            edit: XyzOverlayEdit::Retry,
-                            persist: EditPersist::OnCommit(false),
-                        });
-                    }
-                } else if ov.status.in_flight > 0 || ov.status.queued > 0 {
-                    ui.small(
-                        egui::RichText::new(format!(
-                            "Streaming ({})",
-                            ov.status.in_flight + ov.status.queued
-                        ))
-                        .weak(),
-                    );
                 }
             });
-        });
-    });
+        },
+    );
 }
 
-/// Render the Layers tab contents inside the left workbench panel and return
-/// user actions.
-pub(super) fn show_layers_tab_contents(
-    ui: &mut egui::Ui,
-    layers: &[LayerSummary],
-    vectors: &[VectorLayerSummary],
-    xyz_overlays: &[XyzOverlaySummary],
-    xyz_profile_names: &[String],
-    unavailable_session_layers: &[UnavailableLayerNotice],
-    state: &mut LayersPanelState,
-) -> Vec<LayerUiAction> {
+fn show_layers_inner(ui: &mut egui::Ui, inputs: LayersPanelInputs<'_>) -> LayersFrameOutput {
+    let mut close_requested = false;
     let mut actions = Vec::new();
-    let total = layers.len() + vectors.len() + xyz_overlays.len();
 
-    show_panel_header(ui, total, state, &mut actions);
-
-    ui.horizontal(|ui| {
-        show_add_xyz_menu(
-            ui,
-            "+ XYZ Overlay…",
-            "+ XYZ Overlay",
-            xyz_profile_names,
-            &mut actions,
-        );
-    });
-
-    if state.open_prompt_visible {
-        show_open_prompt(ui, state, &mut actions);
-    }
-
-    if state.band_math_builder.open {
-        show_band_math_builder(ui, layers, &mut state.band_math_builder, &mut actions);
-    }
-
-    if let Some(err) = &state.error {
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(ERROR_TEXT_COLOR, err);
-        });
-        ui.horizontal(|ui| {
-            if let Some(path) = state.failed_unbound_path.clone()
-                && ui
-                    .small_button("Assign CRS…")
-                    .on_hover_text("Pick a CRS and retry opening this file")
-                    .clicked()
+    // 1. Header (`egui::Sides::new().shrink_left()`): Layers + `+ Add ▾` + `×`.
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.label(
+                egui::RichText::new("Layers")
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+        },
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if icon_button_sized(ui, IconKind::Close, 22.0, false, true, "Hide Layers (L)")
+                .clicked()
             {
-                actions.push(LayerUiAction::OpenCrsPickerForPendingPath(path));
+                close_requested = true;
             }
-            if ui.small_button("Dismiss").clicked() {
-                state.clear_error();
-            }
-        });
-        ui.separator();
-    }
+            show_add_layer_menu(ui, inputs.xyz_profile_names, inputs.state, &mut actions);
+        },
+    );
+    ui.separator();
 
-    show_unavailable_session_banner(ui, unavailable_session_layers, &mut actions);
-
-    if total == 0 {
-        ui.weak("No raster, XYZ, or GeoJSON layers loaded.");
-        ui.weak(
-            "Drop a GeoTIFF, world-file PNG/JPEG, or GeoJSON onto the globe, click Open…, add a BYOK XYZ overlay, or stream a public COG from the Cloud / STAC tab.",
-        );
-        return actions;
-    }
-
+    // 2. Bounded inner vertical ScrollArea so the pinned footer NEVER overflows!
+    let scroll_max_h = (ui.available_height() - PINNED_FOOTER_RESERVE_PT).max(80.0);
     egui::ScrollArea::vertical()
-        .id_salt("layers_tab_scroll")
+        .id_salt("unified_layers_card_scroll")
+        .max_height(scroll_max_h)
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            if !vectors.is_empty() {
-                ui.small(egui::RichText::new("Vector Overlays (GeoJSON)").strong());
+            ui.set_width(ui.available_width());
+
+            if inputs.state.open_prompt_visible {
+                show_open_path_prompt(ui, inputs.state, &mut actions);
+            }
+
+            if let Some(err) = inputs.state.error.clone() {
+                elevated_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.colored_label(ERROR_TEXT_COLOR, egui::RichText::new(&err).small());
+                    ui.horizontal(|ui| {
+                        if let Some(path) = inputs.state.failed_unbound_path.clone()
+                            && ui.small_button("Assign CRS…").clicked()
+                        {
+                            actions.push(LayerUiAction::OpenCrsPickerForPendingPath(path));
+                        }
+                        if ui.small_button("Dismiss").clicked() {
+                            inputs.state.clear_error();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+
+            show_unavailable_session_banner(ui, inputs.unavailable_notices, &mut actions);
+
+            let total = inputs.layer_summaries.len()
+                + inputs.vector_summaries.len()
+                + inputs.xyz_overlays.len();
+
+            if total == 0 {
+                show_empty_layers_state(ui, &mut actions);
+                return;
+            }
+
+            if !inputs.vector_summaries.is_empty() {
+                section_header(ui, "VECTORS & AOIS");
                 ui.add_space(2.0);
-                for vec_layer in vectors.iter().rev() {
+                for vec_layer in inputs.vector_summaries.iter().rev() {
                     show_vector_card(ui, vec_layer, &mut actions);
                 }
-                if !xyz_overlays.is_empty() || !layers.is_empty() {
-                    ui.separator();
-                }
             }
-            if !xyz_overlays.is_empty() {
-                ui.small(egui::RichText::new("XYZ Tile Overlays (Pass 2)").strong());
-                ui.add_space(2.0);
-                let ov_len = xyz_overlays.len();
-                for (idx, ov) in xyz_overlays.iter().enumerate().rev() {
-                    show_xyz_overlay_card(ui, "xyz_overlay_card", ov, idx, ov_len, &mut actions);
+
+            if !inputs.layer_summaries.is_empty() {
+                if !inputs.vector_summaries.is_empty() {
+                    ui.add_space(2.0);
                 }
-                if !layers.is_empty() {
-                    ui.separator();
-                }
-            }
-            if !layers.is_empty() {
-                ui.small(egui::RichText::new("Raster Overlays").strong());
+                section_header(ui, "IMAGERY & TERRAIN");
                 ui.add_space(2.0);
-                // Display top-to-bottom (reverse of painter's order), keyed
-                // strictly by `LayerId` so removals/reorders never shift widget state.
-                for layer in layers.iter().rev() {
+                for layer in inputs.layer_summaries.iter().rev() {
                     show_raster_card(ui, layer, &mut actions);
                 }
             }
+
+            if !inputs.xyz_overlays.is_empty() {
+                ui.add_space(2.0);
+                section_header(ui, "MAP OVERLAYS");
+                ui.add_space(2.0);
+                let ov_len = inputs.xyz_overlays.len();
+                for (idx, ov) in inputs.xyz_overlays.iter().enumerate().rev() {
+                    show_xyz_overlay_card(ui, ov, idx, ov_len, &mut actions);
+                }
+            }
         });
 
-    actions
+    // 3. Pinned compact Basemap & Terrain footer.
+    show_pinned_basemap_terrain_footer(ui, &inputs, &mut actions);
+
+    LayersFrameOutput {
+        close_requested,
+        actions,
+    }
 }
+
+/// Render the unified Left Floating dark-glass **`Layers`** card (`276 pt` wide,
+/// `10 pt` margins, `y = viewport.top() + 54 .. viewport.bottom() - 10`,
+/// `Order::Background` + `.interactable(true)`).
+pub(crate) fn show_layers_floating(
+    ctx: &egui::Context,
+    viewport_rect: egui::Rect,
+    inputs: LayersPanelInputs<'_>,
+) -> (LayersFrameOutput, egui::Rect) {
+    let width = floating_left_panel_width(viewport_rect.width());
+    let top_y = viewport_rect.top() + TOP_CHROME_OFFSET_PT;
+    let height = (viewport_rect.bottom() - top_y - SHELL_MARGIN_PT).max(180.0);
+    let pos = egui::pos2(viewport_rect.left() + SHELL_MARGIN_PT, top_y);
+
+    let area_resp = egui::Area::new(egui::Id::unique("floating_left_layers_card"))
+        .order(egui::Order::Background)
+        .fixed_pos(pos)
+        .constrain_to(viewport_rect)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let mut out_opt = None;
+            let frame_resp = floating_card_frame()
+                .show(ui, |ui| {
+                    let inner_w = (width - 20.0).max(200.0);
+                    let inner_h = (height - 20.0).max(160.0);
+                    ui.set_width(inner_w);
+                    ui.set_min_size(egui::vec2(inner_w, inner_h));
+                    ui.set_max_size(egui::vec2(inner_w, inner_h));
+                    out_opt = Some(show_layers_inner(ui, inputs));
+                })
+                .response;
+            let out = out_opt.unwrap_or(LayersFrameOutput {
+                close_requested: false,
+                actions: Vec::new(),
+            });
+            (out, frame_resp.rect)
+        });
+    area_resp.inner
+}
+
+#[cfg(test)]
+#[path = "layers_tests.rs"]
+mod tests;

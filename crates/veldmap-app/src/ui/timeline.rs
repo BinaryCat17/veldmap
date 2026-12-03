@@ -17,7 +17,7 @@ use crate::layers::{
 };
 use crate::storage::settings::BasemapSelection;
 
-use super::layers::catalog_mosaic_card::format_catalog_mosaic_status;
+use super::layers::catalog_mosaic::format_catalog_mosaic_status;
 use super::shell::SHELL_MARGIN_PT;
 use super::theme;
 use super::widgets::{floating_pill_frame, track_response_drag_commit};

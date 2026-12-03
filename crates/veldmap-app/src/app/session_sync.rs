@@ -21,7 +21,7 @@ use crate::storage::session::{
     WorkspaceSnapshot,
 };
 use crate::storage::settings::{BasemapSelection, sanitize_imported_xyz_overlay_profile};
-use crate::ui::context_drawer::ContextDrawerTab;
+use crate::ui::inspector::InspectorTab;
 
 use super::VeldmapApp;
 use super::close_guard::PendingDestructiveAction;
@@ -52,8 +52,8 @@ impl VeldmapApp {
     /// without mutating persisted `VectorStyle`).
     pub(super) fn sync_analytics_choropleth(&mut self) -> bool {
         let metric = self.analytics_view.choropleth_metric;
-        let show_choropleth = self.panels.context_drawer.tab == ContextDrawerTab::Analytics
-            && metric != ChoroplethMetric::Off;
+        let show_choropleth =
+            self.panels.inspector.tab == InspectorTab::Analytics && metric != ChoroplethMetric::Off;
 
         if !show_choropleth {
             return self.scene.clear_vector_analytics_color_overrides();

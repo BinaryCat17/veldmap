@@ -8,7 +8,7 @@ use veldmap_core::geo::{LocationKind, ParsedLocation};
 use crate::omnibar::types::{OmnibarSuggestion, OmnibarTarget, OmnibarTier, OnlineGeocodeStatus};
 use crate::storage::DiskCacheStatus;
 use crate::storage::settings::{AppSettings, BasemapSelection};
-use crate::ui::settings::{SettingsTab, SettingsWindowState, show_settings_window};
+use crate::ui::dialogs::settings::{SettingsTab, SettingsWindowState, show_settings_window};
 use crate::ui::test_harness::{
     HeadlessUiHarness, VIEWPORT_DESKTOP, VIEWPORT_NARROW, assert_finite_panel_rect, find_text_rect,
     output_contains_text,

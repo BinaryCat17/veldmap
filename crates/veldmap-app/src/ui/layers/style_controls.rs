@@ -260,47 +260,16 @@ fn show_relief_slider(
     });
 }
 
-/// Terrain relief (`Hillshade`, `Slope`, `Aspect`) controls for single-file
-/// GeoTIFF/COG DEM/DSM layers.
-pub(in crate::ui) fn show_relief_controls(
-    ui: &mut egui::Ui,
-    layer_id: LayerId,
-    relief: &ReliefSummary,
-    actions: &mut Vec<LayerUiAction>,
-) {
-    show_relief_controls_with(ui, layer_id, relief, actions, |edit| {
-        OverlayEdit::SingleRaster(SingleRasterEdit::Relief(edit))
-    });
-}
-
-/// Reusable terrain relief (`Hillshade`, `Slope`, `Aspect`) controls emitting
-/// [`ReliefEdit`]s wrapped through `wrap_edit` (shared by single-raster and
-/// `DemMosaic` layers).
-pub(in crate::ui) fn show_relief_controls_with(
+/// Terrain relief parameters (`Hillshade` sun/blend, `Slope` max/ramp, `Aspect`
+/// legend) **without** a duplicate `Relief` mode dropdown — used when the
+/// owning layer card already shows `Hillshade | Slope | Aspect` segmented pills.
+pub(in crate::ui) fn show_relief_controls_body(
     ui: &mut egui::Ui,
     layer_id: LayerId,
     relief: &ReliefSummary,
     actions: &mut Vec<LayerUiAction>,
     wrap_edit: impl Fn(ReliefEdit) -> OverlayEdit,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Relief").small());
-        let mut mode = relief.mode;
-        egui::ComboBox::from_id_salt(("relief_mode", layer_id))
-            .selected_text(egui::RichText::new(mode.label()).small())
-            .width(126.0)
-            .show_ui(ui, |ui| {
-                for opt in ReliefMode::ALL {
-                    if ui.selectable_value(&mut mode, opt, opt.label()).clicked() {
-                        actions.push(LayerUiAction::edit_raster(
-                            layer_id,
-                            wrap_edit(ReliefEdit::Mode(opt)),
-                        ));
-                    }
-                }
-            });
-    });
-
     match relief.mode {
         ReliefMode::Hillshade => {
             show_relief_slider(
@@ -471,7 +440,7 @@ pub(in crate::ui) fn show_nodata_override_controls(
     };
 
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("NoData").small());
+        ui.label(egui::RichText::new("NoData / Transparency").small());
         egui::ComboBox::from_id_salt(("nodata_mode", layer_id))
             .selected_text(egui::RichText::new(mode_label).small())
             .width(108.0)

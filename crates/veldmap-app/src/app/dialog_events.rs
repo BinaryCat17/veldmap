@@ -64,8 +64,7 @@ impl VeldmapApp {
         if let Err(DialogSpawnError::SpawnFailed) = self.dialogs.spawn_open_files(frame) {
             // Fallback to inline path prompt if spawning the dialog thread failed.
             self.panels.layers.show_open_prompt();
-            self.panels.sidebar.advanced_open = true;
-            self.open_sidebar();
+            self.open_layers_panel();
         }
     }
 
@@ -191,7 +190,7 @@ impl VeldmapApp {
                         match self.scene.open_timeline(req) {
                             Ok(_) => {
                                 self.panels.layers.clear_error();
-                                self.open_sidebar();
+                                self.open_layers_panel();
                                 self.persist_session_snapshot(false, &[]);
                             }
                             Err(err) => {

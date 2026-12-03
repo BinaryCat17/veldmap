@@ -52,17 +52,19 @@ pub(crate) use cursor::{
     ClickInspectLayerEntry, CursorEpochSide, CursorReadout, CursorReadoutValue, CursorSwipeFilter,
     DiffEpochSample,
 };
-#[cfg(test)]
-pub(crate) use dem_mosaic::DemMosaicSummary;
-pub(crate) use dem_mosaic::{DemMosaicOpenRequest, DemMosaicPreset, GeocellCoord};
+pub(crate) use dem_mosaic::{
+    DemMosaicOpenRequest, DemMosaicPreset, DemMosaicSummary, GeocellCoord,
+};
 pub(crate) use local_lens::{LocalBandRoleOverride, LocalLensSpec, LocalLensSummary};
 pub(crate) use manager::{
     BandMathEdit, DemMosaicEdit, OverlayEdit, OverlayFrameCtx, OverlayManager, OverlayManagerDeps,
     OverlayMutation, ReliefEdit, SingleRasterEdit, TimelineEdit,
 };
+#[cfg(test)]
+pub(crate) use mosaic::CatalogStreamKind;
 pub(crate) use mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicLens, CatalogMosaicOpenRequest,
-    CatalogMosaicSummary, CatalogStreamKind, SceneProvenance, external_bands_from_stac_asset,
+    CatalogMosaicSummary, SceneProvenance, external_bands_from_stac_asset,
     resolve_stac_item_recipe_assets,
 };
 #[cfg(test)]

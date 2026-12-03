@@ -4,16 +4,13 @@
 
 use eframe::egui;
 
-use crate::layers::{LayerId, OverlayEdit, ReliefEdit};
+use crate::layers::{LayerId, OverlayEdit};
 use crate::measure::{MeasureMode, MeasureSession};
-use crate::terrain::ReliefMode;
-use crate::ui::analytics::AnalyticsUiAction;
-use crate::ui::context_drawer::ContextDrawerAction;
-use crate::ui::eo_tools::EoToolKind;
 use crate::ui::hud::SwipeHudAction;
-use crate::ui::layers::LayerUiAction;
+use crate::ui::inspector::{AnalyticsUiAction, InspectorAction};
 use crate::ui::shell::MeasureAction;
-use crate::ui::vector_editor::{UnsavedPromptAction, VectorEditorAction};
+use crate::ui::tools::DataToolKind;
+use crate::ui::tools::vector_editor::{UnsavedPromptAction, VectorEditorAction};
 use crate::vectors::{
     EditSavePolicy, ProjectedEditHandle, VectorEdit, VectorEditTool, VectorFormatKind,
 };
@@ -59,7 +56,7 @@ impl VeldmapApp {
                     self.panels.stac.clear_copy_notice();
                     self.scene
                         .mutate_stac(|s| s.set_aoi_geometry(poly, "Measured Area".to_owned()));
-                    self.open_eo_tool(EoToolKind::StacBrowser);
+                    self.open_data_tool(DataToolKind::StacSearch);
                     self.set_status_notice("Measured polygon set as STAC AOI.".to_owned());
                 }
                 true
@@ -77,9 +74,9 @@ impl VeldmapApp {
         }
     }
 
-    pub(in crate::app) fn apply_context_drawer_actions(
+    pub(in crate::app) fn apply_inspector_actions(
         &mut self,
-        actions: Vec<ContextDrawerAction>,
+        actions: Vec<InspectorAction>,
         frame: &eframe::Frame,
     ) -> bool {
         let mut needs_repaint = false;
@@ -88,38 +85,27 @@ impl VeldmapApp {
 
         for action in actions {
             match action {
-                ContextDrawerAction::Close => {
-                    self.close_context_drawer();
+                InspectorAction::Close => {
+                    self.close_inspector();
                     needs_repaint = true;
                 }
-                ContextDrawerAction::Analytics(act) => analytics_actions.push(act),
-                ContextDrawerAction::Layer(act) => layer_actions.push(*act),
-                ContextDrawerAction::Workspace(cmd) => {
+                InspectorAction::Analytics(act) => analytics_actions.push(act),
+                InspectorAction::Layer(act) => layer_actions.push(*act),
+                InspectorAction::Workspace(cmd) => {
                     needs_repaint |= self.apply_workspace_command(cmd, frame);
                 }
-                ContextDrawerAction::SelectFeature(fref) => {
+                InspectorAction::SelectFeature(fref) => {
                     needs_repaint |= self.scene.select_feature(fref);
                 }
-                ContextDrawerAction::ZoomToFeature(fref) => {
+                InspectorAction::ZoomToFeature(fref) => {
                     needs_repaint |= self.scene.select_feature(Some(fref));
                     if let Some(bounds) = self.scene.vector_feature_bounds(fref) {
                         self.focus_footprint(bounds);
                         needs_repaint = true;
                     }
                 }
-                ContextDrawerAction::ChoroplethChanged => {
+                InspectorAction::ChoroplethChanged => {
                     needs_repaint |= self.sync_analytics_choropleth();
-                }
-                ContextDrawerAction::AddXyzOverlayProfile(profile_name) => {
-                    layer_actions.push(LayerUiAction::AddXyzOverlayFromProfile(profile_name));
-                }
-                ContextDrawerAction::EnableHillshadeDrape => {
-                    let _ = self.scene.set_terrain_drape_enabled(true);
-                    let _ = self
-                        .scene
-                        .edit_terrain_drape(ReliefEdit::Mode(ReliefMode::Hillshade));
-                    self.persist_session_snapshot(false, &[]);
-                    needs_repaint = true;
                 }
             }
         }
@@ -281,7 +267,7 @@ impl VeldmapApp {
                 self.scene
                     .start_click_inspect(clicked_pt, tol_m, swipe_filter);
                 if let Some(sel) = self.scene.selected_feature() {
-                    self.panels.context_drawer.cadastral_vector_id = Some(sel.layer_id);
+                    self.panels.inspector.table_vector_id = Some(sel.layer_id);
                 }
                 true
             }

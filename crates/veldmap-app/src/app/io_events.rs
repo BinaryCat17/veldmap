@@ -7,7 +7,6 @@ use veldmap_core::geo::FootprintBounds;
 
 use crate::layers::{LayerId, OverlayIoEvent, RemoteLayerKind};
 use crate::scene::SceneIoEvent;
-use crate::ui::eo_tools::EoToolKind;
 use crate::vectors::VectorIoEvent;
 
 use super::VeldmapApp;
@@ -36,10 +35,10 @@ impl VeldmapApp {
         if is_local {
             self.panels.layers.on_layer_opened();
             if params.restore_id.is_none() {
-                self.open_sidebar();
+                self.open_layers_panel();
             }
-        } else if params.restore_id.is_none() && !self.panels.sidebar_open {
-            self.open_sidebar();
+        } else if params.restore_id.is_none() && !self.panels.layers_open {
+            self.open_layers_panel();
         }
 
         let saved_slot = self.restore_tracker.on_opened(
@@ -89,7 +88,7 @@ impl VeldmapApp {
             self.panels
                 .layers
                 .note_failed_path(path, error, can_assign_crs);
-            self.open_sidebar();
+            self.open_layers_panel();
         }
     }
 
@@ -140,7 +139,7 @@ impl VeldmapApp {
                     self.panels
                         .layers
                         .note_failed_path(path, error, can_assign_crs);
-                    self.open_sidebar();
+                    self.open_layers_panel();
                 }
                 SceneIoEvent::Raster(OverlayIoEvent::Failed {
                     path,
@@ -207,7 +206,7 @@ impl VeldmapApp {
                             "Failed to open remote overlay layer"
                         );
                         let msg = format!("{} '{title}': {error}", kind.label());
-                        if self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser) {
+                        if self.panels.stac_dialog_open {
                             self.scene.mutate_stac(|s| s.set_error(msg));
                         } else {
                             self.report_layer_error(msg);

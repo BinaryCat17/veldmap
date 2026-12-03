@@ -249,6 +249,10 @@ impl StacSession {
         self.last_error = None;
     }
 
+    pub(crate) fn has_aoi(&self) -> bool {
+        self.aoi.has_geometry()
+    }
+
     pub(crate) fn export_aoi_geojson(&self) -> Option<String> {
         self.aoi.export_geojson()
     }

@@ -3,11 +3,13 @@
 
 use eframe::egui;
 
-use crate::layers::{DemMosaicOpenRequest, OverlayEdit, TimelineEdit};
+use crate::layers::{CatalogMosaicOpenRequest, OverlayEdit, TimelineEdit};
 use crate::stac::StacSession;
-use crate::ui::crs_picker::CrsPickerAction;
+use crate::storage::settings::BasemapSelection;
+use crate::ui::dialogs::crs_picker::CrsPickerAction;
+use crate::ui::dialogs::settings::SettingsTab;
 use crate::ui::layers::{EditPersist, LayerUiAction};
-use crate::ui::stac::StacUiAction;
+use crate::ui::tools::stac::StacUiAction;
 use crate::vectors::{VectorEdit, VectorEditTool};
 
 use super::super::VeldmapApp;
@@ -26,6 +28,43 @@ impl VeldmapApp {
             match action {
                 LayerUiAction::Workspace(cmd) => {
                     needs_repaint |= self.apply_workspace_command(cmd, frame);
+                }
+                LayerUiAction::OpenDataTool(tool) => {
+                    self.open_data_tool(tool);
+                    needs_repaint = true;
+                }
+                LayerUiAction::AddLiveSentinel2 => {
+                    match self
+                        .scene
+                        .open_catalog_mosaic(CatalogMosaicOpenRequest::default())
+                    {
+                        Ok(_) => {
+                            session_dirty = true;
+                            self.set_status_notice(
+                                "Added Live Sentinel-2 (10 m). Zoom in to stream scenes."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            self.panels.layers.push_error(err);
+                        }
+                    }
+                    needs_repaint = true;
+                }
+                LayerUiAction::SetTerrainReliefEnabled(enabled) => {
+                    let _ = self.scene.set_terrain_drape_enabled(enabled);
+                    session_dirty = true;
+                    needs_repaint = true;
+                }
+                LayerUiAction::SelectBasemap(selection) => {
+                    needs_repaint |= self.apply_active_basemap(selection);
+                }
+                LayerUiAction::ConfigureCustomXyz => {
+                    self.open_settings_tab(SettingsTab::Basemap);
+                    self.panels
+                        .settings
+                        .stage_basemap_selection(BasemapSelection::CustomXyz);
+                    needs_repaint = true;
                 }
                 LayerUiAction::OpenTimelineFolderDialog => {
                     self.trigger_open_timeline_folder_dialog(frame);
@@ -107,6 +146,30 @@ impl VeldmapApp {
                         }
                     }
                 }
+                LayerUiAction::SetLocalLens { id, spec } => {
+                    match self.scene.set_local_lens(id, spec.map(|b| *b)) {
+                        Ok(changed) => {
+                            needs_repaint |= changed;
+                            session_dirty |= changed;
+                        }
+                        Err(err) => {
+                            self.panels.layers.push_error(err);
+                            needs_repaint = true;
+                        }
+                    }
+                }
+                LayerUiAction::SetLocalBandRoleOverride { id, override_entry } => {
+                    match self.scene.set_local_band_role_override(id, override_entry) {
+                        Ok(changed) => {
+                            needs_repaint |= changed;
+                            session_dirty |= changed;
+                        }
+                        Err(err) => {
+                            self.panels.layers.push_error(err);
+                            needs_repaint = true;
+                        }
+                    }
+                }
                 LayerUiAction::OpenCrsPicker(id, name) => {
                     let existing = self.scene.overlays().layer_crs_override(id);
                     self.panels.crs_picker.open_for_layer(id, name, existing);
@@ -156,10 +219,19 @@ impl VeldmapApp {
                     self.start_editing_vector_layer(id, VectorEditTool::SelectAndEdit);
                     needs_repaint = true;
                 }
+                LayerUiAction::OpenVectorTable(id) => {
+                    self.open_inspector_table_for_layer(id);
+                    needs_repaint = true;
+                }
+                LayerUiAction::SaveVectorLayer { id, format } => {
+                    self.trigger_save_vector_layer_dialog(id, format, frame);
+                    needs_repaint = true;
+                }
                 LayerUiAction::CreateBandMath(spec) => {
                     match self.scene.create_band_math_from_loaded(spec) {
                         Ok((_id, bounds)) => {
-                            self.panels.layers.on_band_math_created();
+                            self.panels.band_math_builder.on_created();
+                            self.panels.layers.clear_error();
                             if let Some(b) = bounds {
                                 self.focus_footprint(b);
                             }
@@ -211,6 +283,24 @@ impl VeldmapApp {
                     needs_repaint |= self.apply_workspace_command(cmd, frame);
                 }
                 StacUiAction::Search(request) => {
+                    // Auto-default AOI to Current Viewport when clicking Search
+                    // with no AOI explicitly set yet.
+                    if !self.scene.stac().has_aoi() {
+                        if let Some(bbox) = self.viewport.viewport_bbox(&self.camera) {
+                            self.deactivate_draw_aoi();
+                            self.scene
+                                .mutate_stac(|s| s.set_aoi_bbox(bbox, "Viewport".to_owned()));
+                        } else {
+                            self.scene.mutate_stac(|s| {
+                                s.set_error(
+                                    "Zoom onto the globe or set an AOI before searching STAC."
+                                        .to_owned(),
+                                );
+                            });
+                            needs_repaint = true;
+                            continue;
+                        }
+                    }
                     let stac_settings = &self.storage.settings().stac;
                     let res = self
                         .scene
@@ -338,48 +428,8 @@ impl VeldmapApp {
                     {
                         Ok(_) => {
                             self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_sidebar();
+                            self.open_layers_panel();
                             self.persist_session_snapshot(false, &[]);
-                        }
-                        Err(err) => {
-                            self.scene.mutate_stac(|s| s.set_error(err));
-                        }
-                    }
-                    needs_repaint = true;
-                }
-                StacUiAction::OpenGlobalDemMosaic => {
-                    match self
-                        .scene
-                        .open_dem_mosaic(DemMosaicOpenRequest::cop_dem_glo30())
-                    {
-                        Ok(_) => {
-                            self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_sidebar();
-                            self.persist_session_snapshot(false, &[]);
-                            self.set_status_notice(
-                                "Added COP-DEM GLO-30 Global DEM. Zoom in to stream 30 m terrain tiles."
-                                    .to_owned(),
-                            );
-                        }
-                        Err(err) => {
-                            self.scene.mutate_stac(|s| s.set_error(err));
-                        }
-                    }
-                    needs_repaint = true;
-                }
-                StacUiAction::OpenLiveSentinel2Mosaic => {
-                    match self
-                        .scene
-                        .open_catalog_mosaic(crate::layers::CatalogMosaicOpenRequest::default())
-                    {
-                        Ok(_) => {
-                            self.scene.mutate_stac(StacSession::clear_error);
-                            self.open_sidebar();
-                            self.persist_session_snapshot(false, &[]);
-                            self.set_status_notice(
-                                "Added Sentinel-2 L2A Live Mosaic. Zoom in to stream 10 m scenes."
-                                    .to_owned(),
-                            );
                         }
                         Err(err) => {
                             self.scene.mutate_stac(|s| s.set_error(err));

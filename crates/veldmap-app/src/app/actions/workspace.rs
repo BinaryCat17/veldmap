@@ -1,17 +1,16 @@
 //! Workspace chrome action dispatch (unified Settings, floating Top Bar,
-//! 5-tier Omnibar, bottom Status Bar, and Sidebar) for [`VeldmapApp`].
+//! 5-tier Omnibar, and bottom Status Bar) for [`VeldmapApp`].
 
 use crate::format;
-use crate::layers::{CatalogMosaicOpenRequest, DemMosaicEdit, DemMosaicOpenRequest, OverlayEdit};
+use crate::layers::DemMosaicOpenRequest;
 use crate::omnibar::OmnibarTarget;
 use crate::storage::session::SavedCameraPose;
 use crate::storage::settings::BasemapSelection;
 use crate::ui::WorkspaceCommand;
-use crate::ui::eo_tools::{EoToolKind, EoToolsAction};
+use crate::ui::dialogs::settings::{SettingsAction, SettingsTab};
 use crate::ui::omnibar::OmnibarAction;
-use crate::ui::settings::{SettingsAction, SettingsTab};
-use crate::ui::sidebar::SidebarAction;
 use crate::ui::status_bar::StatusBarAction;
+use crate::ui::tools::DataToolKind;
 use crate::ui::top_bar::TopBarAction;
 use crate::vectors::{VectorEditTool, VectorLayerId};
 
@@ -19,8 +18,8 @@ use super::super::VeldmapApp;
 
 impl VeldmapApp {
     /// Unified dispatch for shared cross-panel [`WorkspaceCommand`] intents
-    /// emitted by Toolbar, Omnibar, Sidebar, Layers, STAC, Context Drawer,
-    /// Analytics, and Boundary Editor.
+    /// emitted by Top Bar, Omnibar, Layers, STAC, Band Math, Inspector, and
+    /// Boundary Editor.
     pub(in crate::app) fn apply_workspace_command(
         &mut self,
         cmd: WorkspaceCommand,
@@ -49,7 +48,7 @@ impl VeldmapApp {
             }
             WorkspaceCommand::UseVectorAsStacAoi(id) => {
                 self.use_vector_as_stac_aoi(id);
-                self.open_eo_tool(EoToolKind::StacBrowser);
+                self.open_data_tool(DataToolKind::StacSearch);
                 true
             }
             WorkspaceCommand::OpenExportGeoTiff(preferred_layer) => {
@@ -57,7 +56,7 @@ impl VeldmapApp {
                 true
             }
             WorkspaceCommand::OpenStacBrowser => {
-                self.open_eo_tool(EoToolKind::StacBrowser);
+                self.open_data_tool(DataToolKind::StacSearch);
                 true
             }
             WorkspaceCommand::AttachCopDemGlo30 => {
@@ -85,7 +84,8 @@ impl VeldmapApp {
         {
             Ok(_) => {
                 self.set_status_notice(
-                    "Attached COP-DEM GLO-30 as DEM operand for BandExpr / CHM Builder.".to_owned(),
+                    "Added Global Terrain (COP-DEM 30 m). Zoom in to stream terrain tiles."
+                        .to_owned(),
                 );
                 true
             }
@@ -198,7 +198,7 @@ impl VeldmapApp {
                             &xyz_settings,
                         );
                         self.persist_session_snapshot(false, &[]);
-                        self.open_sidebar();
+                        self.open_layers_panel();
                     }
                 }
                 needs_repaint = true;
@@ -227,8 +227,7 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 TopBarAction::OpenPathPrompt => {
-                    self.panels.sidebar.advanced_open = true;
-                    self.open_sidebar();
+                    self.open_layers_panel();
                     self.panels.layers.show_open_prompt();
                     needs_repaint = true;
                 }
@@ -254,14 +253,14 @@ impl VeldmapApp {
                     needs_repaint = true;
                 }
                 TopBarAction::ToggleLayersPanel => {
-                    self.toggle_sidebar();
+                    self.toggle_layers_panel();
                     needs_repaint = true;
                 }
                 TopBarAction::ToggleInspectorPanel => {
-                    if self.panels.context_drawer.open {
-                        self.close_context_drawer();
+                    if self.panels.inspector.open {
+                        self.close_inspector();
                     } else {
-                        self.panels.context_drawer.open = true;
+                        self.panels.inspector.open = true;
                     }
                     needs_repaint = true;
                 }
@@ -275,7 +274,7 @@ impl VeldmapApp {
                 }
                 TopBarAction::ShowUnavailableSessionLayers => {
                     self.restore_tracker.unhide_notices();
-                    self.open_sidebar();
+                    self.open_layers_panel();
                     needs_repaint = true;
                 }
                 TopBarAction::SelectBasemap(selection) => {
@@ -362,7 +361,7 @@ impl VeldmapApp {
                         bounds,
                     } => {
                         let _ = self.scene.select_feature(Some(feature_ref));
-                        self.panels.context_drawer.cadastral_vector_id = Some(feature_ref.layer_id);
+                        self.panels.inspector.table_vector_id = Some(feature_ref.layer_id);
                         if let Some(b) = bounds {
                             self.focus_footprint(b);
                         }
@@ -426,7 +425,8 @@ impl VeldmapApp {
                             .set_draft_offline_mode(self.storage.settings().offline_mode);
                         if changed {
                             self.set_status_notice(if offline {
-                                "Switched to Offline Mode (serving warm local caches).".to_owned()
+                                "Switched to Offline Mode (using local cached tiles only)."
+                                    .to_owned()
                             } else {
                                 "Switched Online.".to_owned()
                             });
@@ -445,7 +445,7 @@ impl VeldmapApp {
                     Ok(changed) => {
                         if changed {
                             self.set_status_notice(if paused {
-                                "Background auto-streaming paused (Metered; warm caches and explicit actions remain active)."
+                                "Background auto-streaming paused (Metered; local cached tiles and explicit actions remain active)."
                                     .to_owned()
                             } else {
                                 "Background auto-streaming resumed.".to_owned()
@@ -466,114 +466,5 @@ impl VeldmapApp {
                 true
             }
         }
-    }
-
-    pub(in crate::app) fn apply_sidebar_actions(&mut self, actions: Vec<SidebarAction>) -> bool {
-        let mut needs_repaint = false;
-        let mut session_dirty = false;
-        for action in actions {
-            match action {
-                SidebarAction::OpenCatalogMosaicWithLens(lens) => {
-                    let label = lens.label();
-                    let req = CatalogMosaicOpenRequest {
-                        lens,
-                        ..CatalogMosaicOpenRequest::default()
-                    };
-                    match self.scene.open_catalog_mosaic(req) {
-                        Ok(_) => {
-                            session_dirty = true;
-                            self.set_status_notice(format!(
-                                "Added Sentinel-2 L2A Live Mosaic ({label}). Zoom in to stream 10 m scenes."
-                            ));
-                        }
-                        Err(err) => {
-                            self.panels.layers.push_error(err);
-                        }
-                    }
-                    needs_repaint = true;
-                }
-                SidebarAction::OpenBandMathBuilderForRecipe(recipe_id) => {
-                    self.open_band_math_builder_for_recipe(&recipe_id);
-                    needs_repaint = true;
-                }
-                SidebarAction::OpenEoTool(tool) => {
-                    self.toggle_eo_tool(tool);
-                    needs_repaint = true;
-                }
-                SidebarAction::SetLocalLens { id, spec } => {
-                    match self.scene.set_local_lens(id, spec.map(|b| *b)) {
-                        Ok(changed) => {
-                            needs_repaint |= changed;
-                            session_dirty |= changed;
-                        }
-                        Err(err) => {
-                            self.panels.layers.push_error(err);
-                            needs_repaint = true;
-                        }
-                    }
-                }
-                SidebarAction::SetLocalBandRoleOverride { id, override_entry } => {
-                    match self.scene.set_local_band_role_override(id, override_entry) {
-                        Ok(changed) => {
-                            needs_repaint |= changed;
-                            session_dirty |= changed;
-                        }
-                        Err(err) => {
-                            self.panels.layers.push_error(err);
-                            needs_repaint = true;
-                        }
-                    }
-                }
-                SidebarAction::SetTerrainDrapeEnabled(enabled) => {
-                    let _ = self.scene.set_terrain_drape_enabled(enabled);
-                    session_dirty = true;
-                    needs_repaint = true;
-                }
-                SidebarAction::EditTerrainDrape(edit) => {
-                    let _ = self.scene.edit_terrain_drape(edit);
-                    session_dirty = true;
-                    needs_repaint = true;
-                }
-                SidebarAction::SetTerrainDrapeOpacity { opacity, commit } => {
-                    if let Some(id) = self.scene.terrain_drape_layer_id() {
-                        let changed = self
-                            .scene
-                            .edit_overlay(id, OverlayEdit::SetOpacity(opacity));
-                        needs_repaint |= changed;
-                        if commit {
-                            session_dirty = true;
-                        }
-                    }
-                }
-                SidebarAction::RetryTerrainDrapeFailed => {
-                    if let Some(id) = self.scene.terrain_drape_layer_id() {
-                        needs_repaint |= self
-                            .scene
-                            .edit_overlay(id, OverlayEdit::DemMosaic(DemMosaicEdit::RetryFailed));
-                    }
-                }
-            }
-        }
-        if session_dirty {
-            self.persist_session_snapshot(false, &[]);
-        }
-        needs_repaint
-    }
-
-    pub(in crate::app) fn apply_eo_tools_actions(&mut self, actions: Vec<EoToolsAction>) -> bool {
-        let mut needs_repaint = false;
-        let mut session_dirty = false;
-        for action in actions {
-            match action {
-                EoToolsAction::AttachCopDemGlo30 => {
-                    session_dirty |= self.attach_cop_dem_glo30();
-                    needs_repaint = true;
-                }
-            }
-        }
-        if session_dirty {
-            self.persist_session_snapshot(false, &[]);
-        }
-        needs_repaint
     }
 }

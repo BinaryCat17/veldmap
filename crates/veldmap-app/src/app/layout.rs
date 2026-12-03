@@ -10,28 +10,32 @@ use eframe::egui_wgpu;
 use crate::format;
 use crate::layers::{LayerId, LayerListEntry, LayerSummary, LayerSummaryKind};
 use crate::ui;
-use crate::ui::context_drawer::{
-    ContextDrawerInputs, ContextDrawerTab, show_context_drawer_floating,
+use crate::ui::dialogs::crs_picker::show_crs_picker_window;
+use crate::ui::dialogs::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
+use crate::ui::dialogs::export_png::{
+    ExportPngUiAction, ExportPngWindowInputs, show_export_png_window,
 };
-use crate::ui::crs_picker::show_crs_picker_window;
-use crate::ui::eo_tools::quick_help::show_quick_help_window;
-use crate::ui::eo_tools::{EoToolKind, EoToolsInputs, show_eo_tools_floating};
-use crate::ui::export_geotiff::{ExportGeoTiffInputs, show_export_geotiff_modal};
-use crate::ui::export_png::{ExportPngUiAction, ExportPngWindowInputs, show_export_png_window};
+use crate::ui::dialogs::inspect_popover::{
+    InspectPopoverAction, InspectPopoverView, show_inspect_popover,
+};
+use crate::ui::dialogs::quick_help::show_quick_help_window;
+use crate::ui::dialogs::settings::show_settings_window;
 use crate::ui::hud;
+use crate::ui::inspector::{InspectorInputs, InspectorTab, show_inspector_floating};
+use crate::ui::layers::{LayersPanelInputs, count_visible_layers, show_layers_floating};
 use crate::ui::omnibar::OmnibarInputs;
-use crate::ui::settings::show_settings_window;
 use crate::ui::shell::{
     ActiveModePill, ModePillAction, RightColumnAction, RightColumnInputs, SafeViewportInsets,
     TOP_CHROME_OFFSET_PT, ToolRailMode, paint_file_drop_overlay, show_mode_pill,
     show_right_control_column,
 };
-use crate::ui::sidebar::{SidebarInputs, show_sidebar_floating};
 use crate::ui::timeline::{
     TimelineInputs, project_timeline_context, should_show_timeline, show_timeline,
 };
+use crate::ui::tools::band_math_builder::show_band_math_dialog;
+use crate::ui::tools::stac::show_stac_dialog;
+use crate::ui::tools::vector_editor::{show_feature_properties_card, show_unsaved_changes_modal};
 use crate::ui::top_bar::{self, TopBarInputs};
-use crate::ui::vector_editor::{show_feature_properties_card, show_unsaved_changes_modal};
 use crate::vectors::VectorEditTool;
 
 use super::VeldmapApp;
@@ -58,7 +62,8 @@ enum EscapeDismissTarget {
     ExportGeoTiff,
     Settings,
     QuickHelp,
-    FloatingEoTools,
+    StacDialog,
+    BandMathDialog,
     FeatureProperties,
     OmnibarPopup,
     ViewportTool,
@@ -75,7 +80,8 @@ struct EscapeStackSnapshot {
     export_geotiff_open: bool,
     settings_open: bool,
     quick_help_open: bool,
-    floating_eo_tools_open: bool,
+    stac_dialog_open: bool,
+    band_math_dialog_open: bool,
     feature_properties_open: bool,
     omnibar_popup_open: bool,
     viewport_tool_active: bool,
@@ -85,7 +91,7 @@ struct EscapeStackSnapshot {
 /// Resolve the single topmost dismissible target in strict z-order:
 /// 1. `close_guard`
 /// 2. Open modal dialogs (`crs_picker`, `export_png`, `export_geotiff`, `settings`, `quick_help`)
-/// 3. Floating `eo_tools` (when open)
+/// 3. Standalone creation dialogs (`StacDialog`, `BandMathDialog`)
 /// 4. Floating `Feature Properties` card (when editing vector attributes)
 /// 5. `omnibar.popup_open`
 /// 6. Active exclusive viewport tool (`Measure` / `Edit` / `Swipe` / `DrawAoiBox`)
@@ -103,8 +109,10 @@ const fn resolve_escape_target(stack: EscapeStackSnapshot) -> Option<EscapeDismi
         Some(EscapeDismissTarget::Settings)
     } else if stack.quick_help_open {
         Some(EscapeDismissTarget::QuickHelp)
-    } else if stack.floating_eo_tools_open {
-        Some(EscapeDismissTarget::FloatingEoTools)
+    } else if stack.stac_dialog_open {
+        Some(EscapeDismissTarget::StacDialog)
+    } else if stack.band_math_dialog_open {
+        Some(EscapeDismissTarget::BandMathDialog)
     } else if stack.feature_properties_open {
         Some(EscapeDismissTarget::FeatureProperties)
     } else if stack.omnibar_popup_open {
@@ -209,7 +217,10 @@ impl VeldmapApp {
             export_geotiff_open: self.panels.export_geotiff.open,
             settings_open: self.panels.settings.is_open(),
             quick_help_open: self.panels.quick_help_open,
-            floating_eo_tools_open: self.panels.eo_tools.is_open(),
+            // While `draw_aoi_active == true`, STAC is auto-collapsed so Esc cancels
+            // `DrawAoiBox` first and immediately restores the STAC dialog.
+            stac_dialog_open: self.panels.stac_dialog_open && !self.draw_aoi_active,
+            band_math_dialog_open: self.panels.band_math_builder.open,
             feature_properties_open: self.scene.vector_edit().is_active()
                 && self.panels.vector_editor.attributes_open,
             omnibar_popup_open: self.panels.top_bar.omnibar.popup_open,
@@ -245,8 +256,11 @@ impl VeldmapApp {
             EscapeDismissTarget::QuickHelp => {
                 self.panels.quick_help_open = false;
             }
-            EscapeDismissTarget::FloatingEoTools => {
-                self.close_eo_tools();
+            EscapeDismissTarget::StacDialog => {
+                self.close_stac_dialog();
+            }
+            EscapeDismissTarget::BandMathDialog => {
+                self.close_band_math_dialog();
             }
             EscapeDismissTarget::FeatureProperties => {
                 self.panels.vector_editor.attributes_open = false;
@@ -297,28 +311,11 @@ impl VeldmapApp {
 
         let active_basemap = self.effective_basemap();
         let settings = self.storage.settings();
-        let visible_rasters = self
-            .scene
-            .overlays()
-            .layer_list_entries()
-            .iter()
-            .filter(|l| l.visible)
-            .count();
-        let visible_vectors = self
-            .scene
-            .vectors()
-            .summaries()
-            .iter()
-            .filter(|v| v.visible)
-            .count();
-        let visible_xyz = self
-            .scene
-            .basemap()
-            .xyz_overlay_summaries()
-            .iter()
-            .filter(|x| x.visible)
-            .count();
-        let visible_source_count = visible_rasters + visible_vectors + visible_xyz;
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let vector_summaries = self.scene.vectors().summaries();
+        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
+        let visible_source_count =
+            count_visible_layers(&layer_summaries, &vector_summaries, &xyz_overlays);
 
         let (top_bar_actions, bar_rect) = top_bar::show_top_bar(
             ctx,
@@ -334,8 +331,8 @@ impl VeldmapApp {
                 visible_source_count,
                 raster_layer_count: self.scene.overlays().layer_count(),
                 unavailable_layer_count: self.restore_tracker.unavailable_count(),
-                layers_open: self.panels.sidebar_open,
-                inspector_open: self.panels.context_drawer.open,
+                layers_open: self.panels.layers_open,
+                inspector_open: self.panels.inspector.open,
                 settings_open: self.panels.settings.is_open(),
                 help_open: self.panels.quick_help_open,
                 recent_files: &self.storage.session().recent_files,
@@ -395,11 +392,9 @@ impl VeldmapApp {
                 needs_repaint = true;
             }
         }
-        // Auto-hide STAC Search while dragging a STAC AOI box on the globe and
-        // restore immediately once the drag completes or cancels.
-        if !(self.draw_aoi_active && self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser)) {
-            needs_repaint |= self.show_eo_tools_floating_if_open(ctx, frame);
-        }
+        // Standalone `Order::Middle` creation dialogs: STAC Catalog Search & Band Math Builder.
+        needs_repaint |= self.show_stac_dialog_if_open(ctx, frame);
+        needs_repaint |= self.show_band_math_dialog_if_open(ctx, frame);
         if let Some(crs_action) = show_crs_picker_window(ctx, &mut self.panels.crs_picker) {
             needs_repaint |= self.apply_crs_picker_action(crs_action);
         }
@@ -581,9 +576,6 @@ impl VeldmapApp {
             self.geotiff_preview_cache = None;
         }
         if let Some((point, layers, vectors)) = self.scene.click_inspect_state() {
-            use crate::ui::inspect_popover::{
-                InspectPopoverAction, InspectPopoverView, show_inspect_popover,
-            };
             let selected_feature = self.scene.selected_feature();
             if let Some(inspect_action) = show_inspect_popover(
                 ctx,
@@ -620,101 +612,91 @@ impl VeldmapApp {
         needs_repaint
     }
 
-    fn show_floating_sidebar_if_open(
+    fn show_floating_layers_if_open(
         &mut self,
         ctx: &egui::Context,
         viewport_rect: egui::Rect,
         frame: &eframe::Frame,
     ) -> (bool, Option<egui::Rect>) {
-        if !self.panels.sidebar_open {
+        if !self.panels.layers_open {
             return (false, None);
         }
+        let active_basemap = self.effective_basemap();
+        let settings = self.storage.settings();
+        let custom_xyz_configured = settings
+            .xyz
+            .active_profile()
+            .is_some_and(crate::storage::settings::XyzProfile::is_configured);
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let vector_summaries = self.scene.vectors().summaries();
         let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
-        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
+        let xyz_profile_names = settings.xyz.configured_profile_names();
         let visible_notices = self.restore_tracker.visible_notices();
-        let (out, panel_rect) = show_sidebar_floating(
+        let (out, panel_rect) = show_layers_floating(
             ctx,
             viewport_rect,
-            SidebarInputs {
-                active_eo_tool: self.panels.eo_tools.active_tool,
+            LayersPanelInputs {
+                active_basemap,
+                custom_xyz_configured,
                 layer_summaries: &layer_summaries,
                 vector_summaries: &vector_summaries,
                 xyz_overlays: &xyz_overlays,
                 xyz_profile_names: &xyz_profile_names,
                 unavailable_notices: &visible_notices,
-                layers_state: &mut self.panels.layers,
-                state: &mut self.panels.sidebar,
+                state: &mut self.panels.layers,
             },
         );
-        let mut needs_repaint = self.apply_sidebar_actions(out.sidebar_actions);
-        needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
+        let mut needs_repaint = self.apply_layer_actions(out.actions, frame);
         if out.close_requested {
-            self.close_sidebar();
+            self.close_layers_panel();
             needs_repaint = true;
         }
         (needs_repaint, Some(panel_rect))
     }
 
-    fn show_eo_tools_floating_if_open(
-        &mut self,
-        ctx: &egui::Context,
-        frame: &eframe::Frame,
-    ) -> bool {
-        if !self.panels.eo_tools.is_open() {
+    fn show_stac_dialog_if_open(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+        if !self.panels.stac_dialog_open {
             return false;
         }
-        let prev_tool = self.panels.eo_tools.active_tool;
-        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let prev_open = self.panels.stac_dialog_open;
         let vector_summaries = self.scene.vectors().summaries();
-        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
-        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
-        let visible_notices = self.restore_tracker.visible_notices();
-        let stac_view = Some(
-            self.scene
+        let stac_actions = {
+            let stac_view = self
+                .scene
                 .stac()
-                .view_snapshot(&self.storage.settings().stac),
-        );
-        let inputs = EoToolsInputs {
-            layer_summaries: &layer_summaries,
-            vector_summaries: &vector_summaries,
-            xyz_overlays: &xyz_overlays,
-            xyz_profile_names: &xyz_profile_names,
-            unavailable_notices: &visible_notices,
-            stac: stac_view,
-            draw_aoi_active: self.draw_aoi_active,
-            layers_state: &mut self.panels.layers,
-            stac_state: &mut self.panels.stac,
-            state: &mut self.panels.eo_tools,
+                .view_snapshot(&self.storage.settings().stac);
+            let (actions, _rect) = show_stac_dialog(
+                ctx,
+                &mut self.panels.stac_dialog_open,
+                &stac_view,
+                &vector_summaries,
+                self.draw_aoi_active,
+                &mut self.panels.stac,
+            );
+            actions
         };
-        let Some((out, _rect)) = show_eo_tools_floating(ctx, inputs) else {
-            return false;
-        };
-        self.finish_eo_tools_output(ctx, frame, prev_tool, out)
-    }
-
-    fn finish_eo_tools_output(
-        &mut self,
-        ctx: &egui::Context,
-        frame: &eframe::Frame,
-        prev_tool: Option<EoToolKind>,
-        out: crate::ui::eo_tools::EoToolsFrameOutput,
-    ) -> bool {
-        let mut needs_repaint = self.apply_eo_tools_actions(out.eo_actions);
-        needs_repaint |= self.apply_layer_actions(out.layer_actions, frame);
-        needs_repaint |= self.apply_stac_actions(out.stac_actions, ctx, frame);
-        if prev_tool != self.panels.eo_tools.active_tool {
-            needs_repaint = true;
-        }
-        if prev_tool == Some(EoToolKind::StacBrowser)
-            && !self.panels.eo_tools.is_tool_open(EoToolKind::StacBrowser)
-        {
+        let mut needs_repaint = self.apply_stac_actions(stac_actions, ctx, frame);
+        if prev_open && !self.panels.stac_dialog_open {
             self.cleanup_stac_transient_modes();
             needs_repaint = true;
         }
-        if out.close_requested {
-            self.close_eo_tools();
+        needs_repaint
+    }
+
+    fn show_band_math_dialog_if_open(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+    ) -> bool {
+        if !self.panels.band_math_builder.open {
+            return false;
+        }
+        let prev_open = self.panels.band_math_builder.open;
+        let layer_summaries = self.scene.overlays().layer_summaries_arc();
+        let (layer_actions, _rect) =
+            show_band_math_dialog(ctx, &layer_summaries, &mut self.panels.band_math_builder);
+        let mut needs_repaint = self.apply_layer_actions(layer_actions, frame);
+        if self.panels.band_math_builder.open != prev_open {
             needs_repaint = true;
         }
         needs_repaint
@@ -766,22 +748,20 @@ impl VeldmapApp {
         viewport_rect: egui::Rect,
         frame: &eframe::Frame,
     ) -> (bool, Option<egui::Rect>) {
-        if !self.panels.context_drawer.open {
+        if !self.panels.inspector.open {
             return (false, None);
         }
         let layer_summaries = self.scene.overlays().layer_summaries_arc();
         let layers = self.scene.overlays().layer_list_entries();
         let aois = self.scene.vectors().polygon_aoi_options();
         let vector_summaries = self.scene.vectors().summaries();
-        let xyz_overlays = self.scene.basemap().xyz_overlay_summaries();
-        let xyz_profile_names = self.storage.settings().xyz.configured_profile_names();
 
         self.panels
-            .context_drawer
-            .reconcile(&layers, &aois, &vector_summaries);
+            .inspector
+            .reconcile(&layer_summaries, &layers, &aois, &vector_summaries);
 
-        let parcel_table = if self.panels.context_drawer.tab == ContextDrawerTab::ParcelTable
-            && let Some(vec_id) = self.panels.context_drawer.cadastral_vector_id
+        let parcel_table = if self.panels.inspector.tab == InspectorTab::Table
+            && let Some(vec_id) = self.panels.inspector.table_vector_id
         {
             self.scene.vectors().parcel_table_view(vec_id)
         } else {
@@ -796,19 +776,17 @@ impl VeldmapApp {
         let selected_feature = self.scene.selected_feature();
         let selected_polygon =
             selected_feature.and_then(|f| self.scene.analytics().polygon_for_feature(f));
-        let prev_tab = self.panels.context_drawer.tab;
+        let prev_tab = self.panels.inspector.tab;
 
-        let (actions, rect) = show_context_drawer_floating(
+        let (actions, rect) = show_inspector_floating(
             ctx,
             viewport_rect,
-            ContextDrawerInputs {
+            InspectorInputs {
                 offline_mode: self.scene.is_offline(),
                 layer_summaries: &layer_summaries,
                 layers: &layers,
                 aois: &aois,
                 vector_summaries: &vector_summaries,
-                xyz_overlays: &xyz_overlays,
-                xyz_profile_names: &xyz_profile_names,
                 parcel_table: parcel_table.as_ref(),
                 running: self.scene.analytics().is_running(),
                 progress: self.scene.analytics().progress(),
@@ -821,10 +799,10 @@ impl VeldmapApp {
                 hovered_polygon: self.scene.analytics().hovered_polygon_idx(),
             },
             &mut self.analytics_view,
-            &mut self.panels.context_drawer,
+            &mut self.panels.inspector,
         );
-        let mut needs_repaint = self.apply_context_drawer_actions(actions, frame);
-        if self.panels.context_drawer.tab != prev_tab {
+        let mut needs_repaint = self.apply_inspector_actions(actions, frame);
+        if self.panels.inspector.tab != prev_tab {
             needs_repaint |= self.sync_analytics_choropleth();
         }
         (needs_repaint, rect)
@@ -857,7 +835,7 @@ impl VeldmapApp {
 
         // 2. Floating Left Layers card & Right Inspector card.
         let (left_repaint, left_rect) =
-            self.show_floating_sidebar_if_open(ctx, viewport_rect, frame);
+            self.show_floating_layers_if_open(ctx, viewport_rect, frame);
         needs_repaint |= left_repaint;
         if let Some(r) = left_rect {
             self.viewport.push_hud_rect(r);
@@ -1401,13 +1379,13 @@ impl VeldmapApp {
                     active = true;
                 }
             } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
-                self.toggle_sidebar();
+                self.toggle_layers_panel();
                 active = true;
             } else if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::I)) {
-                if self.panels.context_drawer.open {
-                    self.close_context_drawer();
+                if self.panels.inspector.open {
+                    self.close_inspector();
                 } else {
-                    self.panels.context_drawer.open = true;
+                    self.panels.inspector.open = true;
                 }
                 active = true;
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash)) {
@@ -1527,7 +1505,8 @@ mod escape_stack_tests {
             export_geotiff_open: true,
             settings_open: true,
             quick_help_open: true,
-            floating_eo_tools_open: true,
+            stac_dialog_open: true,
+            band_math_dialog_open: true,
             feature_properties_open: true,
             omnibar_popup_open: true,
             viewport_tool_active: true,
@@ -1541,7 +1520,8 @@ mod escape_stack_tests {
             EscapeDismissTarget::ExportGeoTiff,
             EscapeDismissTarget::Settings,
             EscapeDismissTarget::QuickHelp,
-            EscapeDismissTarget::FloatingEoTools,
+            EscapeDismissTarget::StacDialog,
+            EscapeDismissTarget::BandMathDialog,
             EscapeDismissTarget::FeatureProperties,
             EscapeDismissTarget::OmnibarPopup,
             EscapeDismissTarget::ViewportTool,
@@ -1558,7 +1538,8 @@ mod escape_stack_tests {
                 EscapeDismissTarget::ExportGeoTiff => stack.export_geotiff_open = false,
                 EscapeDismissTarget::Settings => stack.settings_open = false,
                 EscapeDismissTarget::QuickHelp => stack.quick_help_open = false,
-                EscapeDismissTarget::FloatingEoTools => stack.floating_eo_tools_open = false,
+                EscapeDismissTarget::StacDialog => stack.stac_dialog_open = false,
+                EscapeDismissTarget::BandMathDialog => stack.band_math_dialog_open = false,
                 EscapeDismissTarget::FeatureProperties => stack.feature_properties_open = false,
                 EscapeDismissTarget::OmnibarPopup => stack.omnibar_popup_open = false,
                 EscapeDismissTarget::ViewportTool => stack.viewport_tool_active = false,
@@ -1566,6 +1547,44 @@ mod escape_stack_tests {
             }
         }
         assert_eq!(resolve_escape_target(stack), None);
+    }
+
+    #[test]
+    fn escape_cancels_draw_aoi_before_closing_restored_stac_dialog() {
+        let mut stac_open = true;
+        let mut draw_aoi_active = true;
+
+        // While DrawAoiBox is active, STAC is auto-collapsed so Esc cancels ViewportTool first.
+        let snap1 = EscapeStackSnapshot {
+            stac_dialog_open: stac_open && !draw_aoi_active,
+            viewport_tool_active: draw_aoi_active,
+            ..EscapeStackSnapshot::default()
+        };
+        assert_eq!(
+            resolve_escape_target(snap1),
+            Some(EscapeDismissTarget::ViewportTool)
+        );
+        draw_aoi_active = false;
+
+        // Now STAC is restored and the second Esc closes STAC.
+        let snap2 = EscapeStackSnapshot {
+            stac_dialog_open: stac_open && !draw_aoi_active,
+            viewport_tool_active: draw_aoi_active,
+            ..EscapeStackSnapshot::default()
+        };
+        assert_eq!(
+            resolve_escape_target(snap2),
+            Some(EscapeDismissTarget::StacDialog)
+        );
+        stac_open = false;
+        assert_eq!(
+            resolve_escape_target(EscapeStackSnapshot {
+                stac_dialog_open: stac_open && !draw_aoi_active,
+                viewport_tool_active: draw_aoi_active,
+                ..EscapeStackSnapshot::default()
+            }),
+            None
+        );
     }
 
     #[test]

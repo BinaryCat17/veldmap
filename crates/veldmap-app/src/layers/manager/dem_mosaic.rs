@@ -68,6 +68,7 @@ impl OverlayManager {
 
     /// Apply a [`super::ReliefEdit`] to the active Terrain Drape modifier layer
     /// (creating it on demand if not yet present).
+    #[cfg(test)]
     pub(crate) fn edit_terrain_drape(
         &mut self,
         edit: super::ReliefEdit,

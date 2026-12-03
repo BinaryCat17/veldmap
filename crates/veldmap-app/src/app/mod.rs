@@ -47,20 +47,19 @@ use crate::storage::AppStorage;
 use crate::storage::project::is_project_path;
 use crate::storage::session::{SavedCameraPose, WorkspaceSnapshot};
 use crate::storage::settings::{AppSettings, AppSettingsDraft, BasemapSelection};
-use crate::ui::context_drawer::{ContextDrawerState, ContextDrawerTab};
-use crate::ui::crs_picker::CrsPickerState;
-use crate::ui::eo_tools::EoToolsState;
-use crate::ui::export_geotiff::ExportGeoTiffModalState;
+use crate::ui::dialogs::crs_picker::CrsPickerState;
+use crate::ui::dialogs::export_geotiff::ExportGeoTiffModalState;
+use crate::ui::dialogs::settings::SettingsWindowState;
+use crate::ui::inspector::{InspectorState, InspectorTab};
 use crate::ui::layers::LayersPanelState;
-use crate::ui::settings::SettingsWindowState;
 use crate::ui::shell::{MeasureUiState, PanelAutoCollapseState};
-use crate::ui::sidebar::SidebarState;
-use crate::ui::stac::StacUiState;
 use crate::ui::status_bar::{self, StatusBarInputs};
 use crate::ui::theme;
 use crate::ui::timeline::TimelineState;
+use crate::ui::tools::band_math_builder::BandMathBuilderState;
+use crate::ui::tools::stac::StacUiState;
+use crate::ui::tools::vector_editor::VectorEditorUiState;
 use crate::ui::top_bar::TopBarState;
-use crate::ui::vector_editor::VectorEditorUiState;
 
 use close_guard::{CloseDecision, CloseGuard};
 #[cfg(any(debug_assertions, feature = "dev-remote"))]
@@ -124,13 +123,13 @@ impl From<UploadChannelClosed> for AppError {
 /// Transient UI state for all floating windows, panels, and toolbar inputs.
 struct UiPanels {
     settings: SettingsWindowState,
+    layers_open: bool,
     layers: LayersPanelState,
+    inspector: InspectorState,
+    stac_dialog_open: bool,
     stac: StacUiState,
-    sidebar_open: bool,
-    sidebar: SidebarState,
-    eo_tools: EoToolsState,
+    band_math_builder: BandMathBuilderState,
     quick_help_open: bool,
-    context_drawer: ContextDrawerState,
     panel_collapse: PanelAutoCollapseState,
     timeline: TimelineState,
     crs_picker: CrsPickerState,
@@ -144,13 +143,13 @@ impl UiPanels {
     fn new(settings: &AppSettings) -> Self {
         Self {
             settings: SettingsWindowState::new(settings),
+            layers_open: true,
             layers: LayersPanelState::default(),
+            inspector: InspectorState::default(),
+            stac_dialog_open: false,
             stac: StacUiState::default(),
-            sidebar_open: true,
-            sidebar: SidebarState::default(),
-            eo_tools: EoToolsState::default(),
+            band_math_builder: BandMathBuilderState::default(),
             quick_help_open: false,
-            context_drawer: ContextDrawerState::default(),
             panel_collapse: PanelAutoCollapseState::default(),
             timeline: TimelineState::default(),
             crs_picker: CrsPickerState::default(),
@@ -633,7 +632,7 @@ impl VeldmapApp {
 
     pub(super) fn report_layer_error(&mut self, err: String) {
         self.panels.layers.push_error(err);
-        self.open_sidebar();
+        self.open_layers_panel();
     }
 
     /// Effective active basemap for the current session (ephemeral workspace
@@ -704,8 +703,8 @@ impl VeldmapApp {
 
         let parcel_vec_id = self
             .panels
-            .context_drawer
-            .cadastral_vector_id
+            .inspector
+            .table_vector_id
             .filter(|id| vectors.iter().any(|v| v.id == *id))
             .or_else(|| vectors.iter().rev().find(|v| v.visible).map(|v| v.id));
         let parcel_snap =
@@ -713,7 +712,7 @@ impl VeldmapApp {
 
         let av = &self.analytics_view;
         let kpi_table = png_export::build_export_kpi_table(png_export::ExportKpiInputs {
-            is_parcel_table_active: self.panels.context_drawer.tab == ContextDrawerTab::ParcelTable,
+            is_parcel_table_active: self.panels.inspector.tab == InspectorTab::Table,
             analytics_result: self.scene.analytics().result(),
             ref_epoch_pos: av.ref_epoch_pos,
             alert_config: av.alert_config,
@@ -771,16 +770,16 @@ pub(super) fn compute_safe_focus_pose(
 
 impl VeldmapApp {
     /// Reconcile `< 1180 pt` opposite-panel auto-collapse against the current
-    /// viewport width, closing the context drawer cleanly if collapsed.
+    /// viewport width, closing the Inspector cleanly if collapsed.
     pub(super) fn reconcile_narrow_panels(&mut self, ctx: &egui::Context) -> bool {
         let screen_width = ctx.content_rect().width();
         if self.panels.panel_collapse.reconcile(
             screen_width,
-            &mut self.panels.sidebar_open,
-            &mut self.panels.context_drawer.open,
+            &mut self.panels.layers_open,
+            &mut self.panels.inspector.open,
         ) {
-            if !self.panels.context_drawer.open {
-                self.close_context_drawer();
+            if !self.panels.inspector.open {
+                self.close_inspector();
             }
             true
         } else {
@@ -1188,7 +1187,7 @@ mod cli_tests {
         use super::reconcile_settings_offline_mode;
         use crate::storage::AppStorage;
         use crate::storage::settings::{AppSettings, AppSettingsDraft};
-        use crate::ui::settings::SettingsWindowState;
+        use crate::ui::dialogs::settings::SettingsWindowState;
 
         let dir = TestTempDir::new("reconcile-offline-revert");
         let paths = StoragePaths::with_root(dir.path());
@@ -1273,7 +1272,7 @@ mod cli_tests {
         };
         use crate::storage::AppStorage;
         use crate::storage::settings::{AppSettings, AppSettingsDraft, BasemapSelection};
-        use crate::ui::settings::SettingsWindowState;
+        use crate::ui::dialogs::settings::SettingsWindowState;
 
         assert_eq!(
             AppSettings::default().active_basemap,

@@ -1544,16 +1544,12 @@ fn capture_app_state(app: &mut VeldmapApp, ctx: &egui::Context) -> AppStateSnaps
         offline_mode: app.scene.is_offline(),
         offline_locked: app.scene.is_offline_locked(),
         panels: PanelsSnapshot {
-            sidebar_open: app.panels.sidebar_open,
-            context_drawer_open: app.panels.context_drawer.open,
-            context_drawer_tab: format!("{:?}", app.panels.context_drawer.tab),
+            layers_panel_open: app.panels.layers_open,
+            inspector_open: app.panels.inspector.open,
+            inspector_tab: app.panels.inspector.tab.label().to_owned(),
+            stac_dialog_open: app.panels.stac_dialog_open,
+            band_math_dialog_open: app.panels.band_math_builder.open,
             settings_open: app.panels.settings.is_open(),
-            eo_tools_open: app.panels.eo_tools.is_open(),
-            active_eo_tool: app
-                .panels
-                .eo_tools
-                .active_tool
-                .map(|tool| format!("{tool:?}")),
             quick_help_open: app.panels.quick_help_open,
             crs_picker_open: app.panels.crs_picker.is_open(),
             export_png_open: app.png_export.is_modal_open(),

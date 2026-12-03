@@ -43,7 +43,8 @@ pub(crate) use kpi::{
 pub(crate) use kpi::{DEFAULT_ZONAL_ALERT_DELTA, QaMaskPercent};
 #[cfg(test)]
 pub(crate) use types::{
-    PolygonZonalStats, SecondaryMetricPolygonRow, SecondaryZonalMetric, ZonalEpochInfo,
+    PixelEpochPoint, PolygonZonalStats, SecondaryMetricPolygonRow, SecondaryZonalMetric,
+    ZonalEpochInfo,
 };
 #[cfg(test)]
 pub(crate) mod types_for_test {

@@ -999,26 +999,10 @@ impl SceneState {
         Ok(id)
     }
 
-    /// Return the active independent Terrain Drape modifier layer ID, if any.
-    pub(crate) fn terrain_drape_layer_id(&self) -> Option<LayerId> {
-        self.overlays.terrain_drape_layer_id()
-    }
-
     /// Toggle the independent Terrain Drape modifier on or off (lazily opening
     /// zero-auth COP-DEM GLO-30 `Hillshade Multiply` when enabled).
     pub(crate) fn set_terrain_drape_enabled(&mut self, enabled: bool) -> Option<LayerId> {
         let (id, mutation) = self.overlays.set_terrain_drape_enabled(enabled);
-        let _ = self.apply_overlay_mutation(mutation);
-        id
-    }
-
-    /// Apply a [`crate::layers::ReliefEdit`] (`Hillshade Multiply` / `Slope` /
-    /// `Aspect`) to the independent Terrain Drape modifier layer.
-    pub(crate) fn edit_terrain_drape(
-        &mut self,
-        edit: crate::layers::ReliefEdit,
-    ) -> Option<LayerId> {
-        let (id, mutation) = self.overlays.edit_terrain_drape(edit);
         let _ = self.apply_overlay_mutation(mutation);
         id
     }

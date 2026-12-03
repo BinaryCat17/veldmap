@@ -331,12 +331,12 @@ pub struct CameraSnapshot {
 /// Sanitized open-panel and modal flags snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelsSnapshot {
-    pub sidebar_open: bool,
-    pub context_drawer_open: bool,
-    pub context_drawer_tab: String,
+    pub layers_panel_open: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: String,
+    pub stac_dialog_open: bool,
+    pub band_math_dialog_open: bool,
     pub settings_open: bool,
-    pub eo_tools_open: bool,
-    pub active_eo_tool: Option<String>,
     pub quick_help_open: bool,
     pub crs_picker_open: bool,
     pub export_png_open: bool,

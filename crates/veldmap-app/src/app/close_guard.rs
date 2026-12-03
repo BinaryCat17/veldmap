@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use crate::storage::project::ProjectFile;
-use crate::ui::vector_editor::UnsavedChangesPrompt;
+use crate::ui::tools::vector_editor::UnsavedChangesPrompt;
 use crate::vectors::VectorLayerId;
 
 /// Destructive or workspace-replacing action intercepted by [`CloseGuard`] when

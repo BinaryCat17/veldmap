@@ -2,28 +2,20 @@
 //! `icons`, `widgets`), floating shell (`shell`, `top_bar`, `omnibar`,
 //! `timeline`, `status_bar`, `hud`), dialogs, and floating panels.
 
-pub(crate) mod analytics;
-pub(crate) mod context_drawer;
-pub(crate) mod crs_picker;
-pub(crate) mod eo_tools;
-pub(crate) mod export_geotiff;
-pub(crate) mod export_png;
+pub(crate) mod dialogs;
 pub(crate) mod hud;
 pub(crate) mod icons;
-pub(crate) mod inspect_popover;
+pub(crate) mod inspector;
 pub(crate) mod layers;
 pub(crate) mod omnibar;
-pub(crate) mod settings;
 pub(crate) mod shell;
-pub(crate) mod sidebar;
-pub(crate) mod stac;
 pub(crate) mod status_bar;
 #[cfg(test)]
 pub(super) mod test_harness;
 pub(crate) mod theme;
 pub(crate) mod timeline;
+pub(crate) mod tools;
 pub(crate) mod top_bar;
-pub(crate) mod vector_editor;
 mod widgets;
 
 use eframe::egui;
@@ -31,7 +23,7 @@ use eframe::egui;
 use crate::layers::LayerId;
 use crate::vectors::VectorLayerId;
 
-use self::settings::SettingsTab;
+use self::dialogs::settings::SettingsTab;
 
 /// Shared cross-panel workspace commands emitted by multiple UI panels and
 /// dispatched in one place by `VeldmapApp::apply_workspace_command`.

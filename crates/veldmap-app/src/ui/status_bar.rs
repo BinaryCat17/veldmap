@@ -485,7 +485,7 @@ fn show_unified_network_pill(
                 let err_msg = net
                     .last_error
                     .as_deref()
-                    .unwrap_or("Network unreachable; showing warm cached tiles / fallback.");
+                    .unwrap_or("Network unreachable; showing local cached tiles / fallback.");
                 ui.colored_label(WARN_TEXT_COLOR, egui::RichText::new(err_msg).small());
                 if ui.small_button("Retry Live Tiles").clicked() {
                     emitted = Some(StatusBarAction::RetryLive);
@@ -500,7 +500,7 @@ fn show_unified_network_pill(
             if ui
                 .checkbox(&mut metered, "Metered (Pause background streaming)")
                 .on_hover_text(
-                    "Pause background live tile streaming while keeping warm caches and explicit STAC search, geocode, and Click-to-Inspect active",
+                    "Pause background live tile streaming while keeping local cached tiles and explicit STAC search, geocode, and Click-to-Inspect active",
                 )
                 .changed()
             {
@@ -512,7 +512,7 @@ fn show_unified_network_pill(
             if ui
                 .checkbox(&mut offline, "Offline Mode (Cache only)")
                 .on_hover_text(
-                    "Block all outgoing HTTP fetches while serving warm SQLite caches and bundled imagery",
+                    "Block all outgoing HTTP fetches and use local cached tiles and bundled imagery only",
                 )
                 .changed()
             {
