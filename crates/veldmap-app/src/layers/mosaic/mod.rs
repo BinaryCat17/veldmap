@@ -12,7 +12,7 @@ pub(crate) use catalog_mosaic::{
 };
 pub(in crate::layers) use catalog_mosaic::{
     CatalogMosaicPendingWork, CatalogSceneSlot, CatalogSceneSlotKey, CatalogTemporalMosaic,
-    PendingCatalogDiscover, PendingCatalogHydrate, PendingCatalogSceneOpen,
+    HydrateMissDisposition, PendingCatalogDiscover, PendingCatalogHydrate, PendingCatalogSceneOpen,
 };
 pub(crate) use planner::{
     CatalogMosaicLens, CatalogStreamKind, DEFAULT_MOSAIC_MAX_CLOUD_COVER, SceneProvenance,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use veldmap_core::budget::MemoryBudget;
 use veldmap_core::geo::Frame;
-use veldmap_core::io::ByteSource;
+use veldmap_core::io::{ByteSource, IoError};
 use veldmap_core::sync::CancelToken;
 use veldmap_raster::{
     ExternalBandMeta, OpenRasterOptions, OpenedRaster, RasterDescription, RasterError,
@@ -29,6 +29,7 @@ use super::prefetch::RemotePrefetcher;
 pub(super) struct OpenRasterError {
     pub(super) message: String,
     pub(super) can_assign_crs: bool,
+    pub(super) is_offline: bool,
 }
 
 impl OpenRasterError {
@@ -36,6 +37,15 @@ impl OpenRasterError {
         Self {
             message,
             can_assign_crs: false,
+            is_offline: false,
+        }
+    }
+
+    fn offline(message: String) -> Self {
+        Self {
+            message,
+            can_assign_crs: false,
+            is_offline: true,
         }
     }
 
@@ -43,6 +53,7 @@ impl OpenRasterError {
         Self {
             message,
             can_assign_crs: true,
+            is_offline: false,
         }
     }
 }
@@ -145,6 +156,7 @@ pub(super) fn open_local_raster(
                 OpenRasterError {
                     message: msg,
                     can_assign_crs,
+                    is_offline: false,
                 }
             })?;
     if let Some(sc_err) = sidecar_err {
@@ -180,12 +192,24 @@ pub(super) fn open_remote_cog_source(
         cancel,
     )
     .map_err(|err| match err {
-        RasterError::UnsupportedFormat => OpenRasterError::other(
-            "remote asset is not a valid GeoTIFF / Cloud-Optimized GeoTIFF".to_owned(),
-        ),
+        RasterError::Io(ref io) if matches!(io.as_ref(), IoError::Offline) => {
+            OpenRasterError::offline("Offline Mode is enabled".to_owned())
+        }
+        RasterError::UnsupportedFormat => {
+            prefetcher.invalidate_cached_header();
+            OpenRasterError::other(
+                "remote asset is not a valid GeoTIFF / Cloud-Optimized GeoTIFF".to_owned(),
+            )
+        }
         RasterError::RemotePassUnsupported(reason) => OpenRasterError::other(format!(
             "remote GeoTIFF is not cloud-optimized (requires tiled pointwise access): {reason}"
         )),
+        other @ (RasterError::Decode(_)
+        | RasterError::DecoderLimitsExceeded(_)
+        | RasterError::InvalidDimensions { .. }) => {
+            prefetcher.invalidate_cached_header();
+            OpenRasterError::other(format!("failed to read remote COG: {other}"))
+        }
         other => OpenRasterError::other(format!("failed to read remote COG: {other}")),
     })?;
     let frame = frame_from_description_with_override(source.description(), None)

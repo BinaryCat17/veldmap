@@ -54,7 +54,10 @@ pub use atomic::{
     write_json_durable, write_json_durable_private,
 };
 pub use catalog_cache::{
-    CatalogDiskCache, CatalogDiskEntry, CatalogDiskStats, DEFAULT_CATALOG_CACHE_MAX_BYTES,
+    CachedCogHeader, CachedStacItem, CatalogCacheLimits, CatalogDiskCache, CatalogDiskEntry,
+    CatalogDiskStats, DEFAULT_CATALOG_CACHE_MAX_BYTES, DEFAULT_MAX_COG_HEADERS,
+    DEFAULT_MAX_COG_HEADERS_BYTES, DEFAULT_MAX_STAC_ITEMS, DEFAULT_MAX_STAC_ITEMS_BYTES,
+    MAX_COG_HEAD_PROBE_BYTES,
 };
 pub use file_source::{
     LocalFileSource, read_regular_file_bytes_limited, read_regular_file_utf8_limited,

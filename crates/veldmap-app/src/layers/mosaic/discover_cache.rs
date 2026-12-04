@@ -104,6 +104,12 @@ impl DiscoverCache {
     /// Insert or refresh a Tier-1 discovery page, computing its monotonic
     /// expiry relative to `(now, now_unix_secs)` and evicting the least
     /// recently used entry when at capacity.
+    ///
+    /// When `page.is_stale` is `true` (warm stale-while-revalidate hit from
+    /// `catalog.sqlite3`), marks the entry immediately expired (`expires_at = now`)
+    /// so ticks & scenes render at once while online callers immediately
+    /// schedule a non-blocking background revalidation and offline/metered
+    /// callers keep serving the cached page indefinitely.
     pub(super) fn insert(
         &mut self,
         key: (String, YearMonth),
@@ -111,7 +117,11 @@ impl DiscoverCache {
         now: Instant,
         now_unix_secs: i64,
     ) {
-        let ttl = remaining_ttl_for_page(key.1, page.fetched_at_unix_secs, now_unix_secs);
+        let ttl = if page.is_stale {
+            Duration::ZERO
+        } else {
+            remaining_ttl_for_page(key.1, page.fetched_at_unix_secs, now_unix_secs)
+        };
         let expires_at = now + ttl;
         let tick = self.next_tick();
         if !self.entries.contains_key(&key) {
@@ -147,6 +157,7 @@ mod tests {
         Arc::new(CatalogTickPage {
             items: Vec::new(),
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })
     }
 

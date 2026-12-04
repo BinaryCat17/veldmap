@@ -311,13 +311,14 @@ impl RemoteRefreshContext {
 }
 
 pub(super) struct RemoteAssetOpenSpec {
-    pub(super) net: Arc<NetContext>,
+    pub(super) net: Option<Arc<NetContext>>,
     pub(super) rt: Arc<OverlayRuntime>,
     pub(super) open_id: u64,
     pub(super) url: String,
     pub(super) extra_headers: Vec<(String, String)>,
     pub(super) external_bands: Vec<ExternalBandMeta>,
     pub(super) refresh: Option<RemoteRefreshContext>,
+    pub(super) allow_network: bool,
     pub(super) cancel: CancelToken,
 }
 
@@ -389,12 +390,35 @@ pub(in crate::layers) async fn open_prefetcher_with_optional_refresh(
     refresh: Option<RemoteRefreshContext>,
     cancel: &CancelToken,
 ) -> Result<RemotePrefetcher, RemoteOpenError> {
-    let first_err =
-        match RemotePrefetcher::open_http_range_async(net, url, extra_headers, cancel).await {
-            Ok(src) => return Ok(src),
-            Err(err) if err.is_cancelled() => return Err(RemoteOpenError::Range(err)),
-            Err(err) => err,
-        };
+    open_prefetcher_with_policy_and_optional_refresh(net, url, extra_headers, true, refresh, cancel)
+        .await
+}
+
+pub(super) async fn open_prefetcher_with_policy_and_optional_refresh(
+    net: &Arc<NetContext>,
+    url: &str,
+    extra_headers: Vec<(String, String)>,
+    allow_network: bool,
+    refresh: Option<RemoteRefreshContext>,
+    cancel: &CancelToken,
+) -> Result<RemotePrefetcher, RemoteOpenError> {
+    let first_err = match RemotePrefetcher::open_http_range_with_policy_async(
+        net,
+        url,
+        extra_headers,
+        allow_network,
+        cancel,
+    )
+    .await
+    {
+        Ok(src) => return Ok(src),
+        Err(err) if err.is_cancelled() => return Err(RemoteOpenError::Range(err)),
+        Err(err) => err,
+    };
+
+    if !allow_network {
+        return Err(RemoteOpenError::Range(first_err));
+    }
 
     let is_auth_expired = matches!(
         first_err,
@@ -417,8 +441,10 @@ pub(in crate::layers) async fn open_prefetcher_with_optional_refresh(
         })
 }
 
-/// Spawn one remote COG HTTP Range probe + non-Tokio `remote_pool` IFD parse,
-/// invoking `on_done` exactly once (unless `cancel` is already triggered).
+/// Spawn one remote COG HTTP Range probe + non-Tokio `remote_pool` IFD parse
+/// (or a purely local zero-Tokio `cog_headers` cache open on `remote_pool` when
+/// `net` is `None` in `--offline` air-gap mode), invoking `on_done` exactly
+/// once (unless `cancel` is already triggered).
 pub(super) fn spawn_remote_asset_open<F>(spec: RemoteAssetOpenSpec, on_done: F)
 where
     F: FnOnce(Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), OpenSlotError>)
@@ -433,15 +459,56 @@ where
         extra_headers,
         external_bands,
         refresh,
+        allow_network,
         cancel,
     } = spec;
     let guard = OpenCallbackGuard::new(on_done, &cancel, "remote COG open interrupted or evicted");
+    let Some(net) = net else {
+        // Air-gapped (`--offline`, `net == None`) cache-only COG open on the
+        // plain OS `remote_pool` thread pool (zero Tokio, zero sockets).
+        let job_rt = Arc::clone(&rt);
+        let job_cancel = cancel.clone();
+        guard.submit_job(
+            &rt,
+            &rt.remote_pool,
+            open_id,
+            "remote I/O pool is shutting down",
+            move || {
+                let Some(header_cache) = job_rt.cog_header_cache() else {
+                    return Err(OpenSlotError::Offline);
+                };
+                let prefetcher = match RemotePrefetcher::open_cached_head(
+                    &url,
+                    &extra_headers,
+                    &header_cache,
+                    &job_cancel,
+                ) {
+                    Ok(src) => src,
+                    Err(RangeOpenError::Offline | RangeOpenError::Cancelled) => {
+                        return Err(OpenSlotError::Offline);
+                    }
+                    Err(err) => return Err(OpenSlotError::Failed(err.to_string())),
+                };
+                open_remote_cog_source(&prefetcher, &external_bands, &job_rt.budget, &job_cancel)
+                    .map(|(source, frame)| (prefetcher, source, frame))
+                    .map_err(|e| {
+                        if e.is_offline {
+                            OpenSlotError::Offline
+                        } else {
+                            OpenSlotError::Failed(e.message)
+                        }
+                    })
+            },
+        );
+        return;
+    };
     let handle = net.handle().clone();
     handle.spawn(async move {
-        let prefetcher = match open_prefetcher_with_optional_refresh(
+        let prefetcher = match open_prefetcher_with_policy_and_optional_refresh(
             &net,
             &url,
             extra_headers,
+            allow_network,
             refresh,
             &cancel,
         )
@@ -476,7 +543,13 @@ where
             move || {
                 open_remote_cog_source(&prefetcher, &external_bands, &job_rt.budget, &job_cancel)
                     .map(|(source, frame)| (prefetcher, source, frame))
-                    .map_err(|e| OpenSlotError::Failed(e.message))
+                    .map_err(|e| {
+                        if e.is_offline {
+                            OpenSlotError::Offline
+                        } else {
+                            OpenSlotError::Failed(e.message)
+                        }
+                    })
             },
         );
     });

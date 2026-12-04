@@ -1210,6 +1210,7 @@ mod tests {
             disk_cache: None,
             tile_writer: None,
             net: None,
+            cog_header_cache: None,
             fast_pool: pool.fast_handle(),
             bulk_pool: pool.bulk_handle(),
             remote_pool: pool.fast_handle(),

@@ -8,7 +8,9 @@ use veldmap_core::io::{ByteSource, IoError};
 use veldmap_core::sync::CancelToken;
 use veldmap_core::tile::SourceFingerprint;
 use veldmap_net::{
-    HttpRangeConfig, HttpRangeSource, NetContext, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError,
+    CachedHeadByteSource, CogHeaderCache, HttpRangeConfig, HttpRangeSource, NetContext,
+    PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError, sanitize_url_for_display,
+    sanitize_url_for_persistence, url_has_presigned_query, url_has_userinfo,
 };
 use veldmap_raster::{
     DEFAULT_COALESCE_MAX_SPAN_BYTES, PrefetchPlan, prefetch_plan_footprint_bytes,
@@ -26,11 +28,29 @@ impl RemotePin {
     }
 }
 
-/// Transport-agnostic remote prefetcher wrapping a single-file HTTP Range COG
-/// (`HttpRangeSource`), executing opaque [`PrefetchPlan`]s into [`RemotePin`]s.
+enum RemotePrefetcherBackend {
+    HttpRange(HttpRangeSource),
+    CachedHead {
+        source: Arc<CachedHeadByteSource>,
+        header_cache: Option<Arc<dyn CogHeaderCache>>,
+    },
+}
+
+impl std::fmt::Debug for RemotePrefetcherBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpRange(src) => f.debug_tuple("HttpRange").field(src).finish(),
+            Self::CachedHead { source, .. } => f.debug_tuple("CachedHead").field(source).finish(),
+        }
+    }
+}
+
+/// Transport-agnostic remote prefetcher wrapping either a live HTTP Range COG
+/// (`HttpRangeSource`) or a zero-network cached head probe
+/// (`CachedHeadByteSource` for `--offline` air-gapped sessions).
 #[derive(Clone, Debug)]
 pub(crate) struct RemotePrefetcher {
-    inner: Arc<HttpRangeSource>,
+    inner: Arc<RemotePrefetcherBackend>,
 }
 
 impl RemotePrefetcher {
@@ -39,21 +59,84 @@ impl RemotePrefetcher {
         RANGE_BLOCK_SIZE
     }
 
+    /// Open a zero-network [`RemotePrefetcher`] strictly from `header_cache`
+    /// (`cog_headers` in `catalog.sqlite3`) without constructing `NetContext`
+    /// or touching Tokio (used in `--offline` air-gapped sessions).
+    pub(crate) fn open_cached_head(
+        url: &str,
+        extra_headers: &[(String, String)],
+        header_cache: &Arc<dyn CogHeaderCache>,
+        cancel: &CancelToken,
+    ) -> Result<Self, RangeOpenError> {
+        if cancel.is_cancelled() {
+            return Err(RangeOpenError::Cancelled);
+        }
+        let trimmed = url.trim();
+        let canonical = sanitize_url_for_persistence(trimmed)
+            .ok_or_else(|| RangeOpenError::InvalidUrl(sanitize_url_for_display(trimmed)))?;
+        // Never serve shared unauthenticated `cog_headers` for authenticated,
+        // presigned, or userinfo-bearing URLs.
+        if !extra_headers.is_empty()
+            || url_has_presigned_query(trimmed)
+            || url_has_userinfo(trimmed)
+        {
+            return Err(RangeOpenError::Offline);
+        }
+        let cached = match header_cache.get(&canonical) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err(RangeOpenError::Offline),
+            Err(err) => {
+                tracing::debug!(error = %err, "COG header cache read failed in air-gapped mode");
+                return Err(RangeOpenError::Offline);
+            }
+        };
+        match CachedHeadByteSource::from_cached_probe(trimmed, cached) {
+            Ok(src) => Ok(Self {
+                inner: Arc::new(RemotePrefetcherBackend::CachedHead {
+                    source: Arc::new(src),
+                    header_cache: Some(Arc::clone(header_cache)),
+                }),
+            }),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "Ignoring corrupt cached COG head probe in air-gapped mode; invalidating"
+                );
+                let _ = header_cache.invalidate(&canonical);
+                Err(RangeOpenError::Offline)
+            }
+        }
+    }
+
     /// Asynchronously open a single-file remote HTTP Range source into a
-    /// [`RemotePrefetcher`].
+    /// [`RemotePrefetcher`] (allowing live HTTP on `cog_headers` cache miss).
     pub(crate) async fn open_http_range_async(
         net: &Arc<NetContext>,
         url: &str,
         extra_headers: Vec<(String, String)>,
         cancel: &CancelToken,
     ) -> Result<Self, RangeOpenError> {
+        Self::open_http_range_with_policy_async(net, url, extra_headers, true, cancel).await
+    }
+
+    /// Asynchronously open a single-file remote HTTP Range source with explicit
+    /// `allow_network` policy (`false` serves zero-RTT `cog_headers` cache hits
+    /// offline/metered and returns [`RangeOpenError::Offline`] on cache miss).
+    pub(crate) async fn open_http_range_with_policy_async(
+        net: &Arc<NetContext>,
+        url: &str,
+        extra_headers: Vec<(String, String)>,
+        allow_network: bool,
+        cancel: &CancelToken,
+    ) -> Result<Self, RangeOpenError> {
         let cfg = HttpRangeConfig {
             extra_headers,
+            allow_network,
             ..HttpRangeConfig::default()
         };
         let src = HttpRangeSource::open_async(Arc::clone(net), url, cfg, cancel).await?;
         Ok(Self {
-            inner: Arc::new(src),
+            inner: Arc::new(RemotePrefetcherBackend::HttpRange(src)),
         })
     }
 
@@ -71,23 +154,54 @@ impl RemotePrefetcher {
 
     /// Deterministic content fingerprint for single-file HTTP Range sources.
     pub(crate) fn fingerprint(&self) -> SourceFingerprint {
-        self.inner.fingerprint()
+        match self.inner.as_ref() {
+            RemotePrefetcherBackend::HttpRange(src) => src.fingerprint(),
+            RemotePrefetcherBackend::CachedHead { source, .. } => source.fingerprint(),
+        }
     }
 
     /// Borrow/clone this transport as a positioned [`ByteSource`].
     pub(crate) fn as_byte_source(&self) -> Arc<dyn ByteSource> {
-        Arc::new(self.inner.as_ref().clone())
+        match self.inner.as_ref() {
+            RemotePrefetcherBackend::HttpRange(src) => Arc::new(src.clone()),
+            RemotePrefetcherBackend::CachedHead { source, .. } => {
+                Arc::clone(source) as Arc<dyn ByteSource>
+            }
+        }
     }
 
     /// Release any open-time pinned header buffer after IFD/metadata parsing
     /// completes (migrating complete blocks into the shared LRU pool).
     pub(crate) fn release_head_pin(&self) {
-        self.inner.release_head_pin();
+        if let RemotePrefetcherBackend::HttpRange(src) = self.inner.as_ref() {
+            src.release_head_pin();
+        }
+    }
+
+    /// Best-effort invalidate any cached `cog_headers` row backing this source
+    /// (invoked if TIFF/COG IFD parsing detects a corrupt header).
+    pub(crate) fn invalidate_cached_header(&self) {
+        match self.inner.as_ref() {
+            RemotePrefetcherBackend::HttpRange(src) => src.invalidate_cached_header(),
+            RemotePrefetcherBackend::CachedHead {
+                source,
+                header_cache,
+            } => {
+                if let Some(cache) = header_cache
+                    && let Err(err) = cache.invalidate(source.canonical_url())
+                {
+                    tracing::debug!(error = %err, "COG header cache invalidation failed");
+                }
+            }
+        }
     }
 
     /// Total pinned prefetch byte cap configured on the backing [`NetContext`].
     pub(crate) fn budget_cap_bytes(&self) -> usize {
-        self.inner.prefetch_budget_cap_bytes()
+        match self.inner.as_ref() {
+            RemotePrefetcherBackend::HttpRange(src) => src.prefetch_budget_cap_bytes(),
+            RemotePrefetcherBackend::CachedHead { .. } => RANGE_BLOCK_SIZE,
+        }
     }
 
     /// Safe per-batch remote prefetch cap (`<= cap / 2`, floored at
@@ -112,10 +226,13 @@ impl RemotePrefetcher {
                 if pairs.is_empty() {
                     return Ok(None);
                 }
-                self.inner
-                    .prefetch_ranges_async(&pairs, cancel)
-                    .await
-                    .map(|pin| Some(RemotePin::from_range(pin)))
+                match self.inner.as_ref() {
+                    RemotePrefetcherBackend::HttpRange(src) => src
+                        .prefetch_ranges_async(&pairs, cancel)
+                        .await
+                        .map(|pin| Some(RemotePin::from_range(pin))),
+                    RemotePrefetcherBackend::CachedHead { .. } => Err(IoError::Offline),
+                }
             }
         }
     }
@@ -152,7 +269,10 @@ impl RemotePrefetcher {
     /// (`0` after [`Self::release_head_pin`]).
     #[cfg(test)]
     pub(crate) fn pinned_head_bytes(&self) -> usize {
-        self.inner.pinned_head_bytes()
+        match self.inner.as_ref() {
+            RemotePrefetcherBackend::HttpRange(src) => src.pinned_head_bytes(),
+            RemotePrefetcherBackend::CachedHead { .. } => 0,
+        }
     }
 }
 

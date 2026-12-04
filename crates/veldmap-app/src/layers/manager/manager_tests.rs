@@ -2254,6 +2254,7 @@ fn overlay_manager_timeline_date_bounds_includes_catalog_mosaic_discovered_ticks
                     },
                 ],
                 fetched_at_unix_secs: 0,
+                is_stale: false,
             })),
         );
     }

@@ -82,6 +82,7 @@ impl OverlayTestHarness {
             disk_cache: disk_cache.clone(),
             tile_writer: tile_write_handle,
             net: net.clone(),
+            cog_header_cache: None,
             fast_pool: decode_pool.fast_handle(),
             bulk_pool: decode_pool.bulk_handle(),
             done_tx,

@@ -54,11 +54,12 @@ pub use basemap::{
     validate_custom_url_template,
 };
 pub use catalog::{
-    CatalogBoxFuture, CatalogCacheEntry, CatalogCacheError, CatalogCacheStore, CatalogCell,
-    CatalogPageKey, CatalogProvider, CatalogTickItem, CatalogTickPage, DEFAULT_ACTIVE_WINDOW_DAYS,
-    DEFAULT_ACTIVE_WINDOW_TTL_SECS, DEFAULT_HISTORICAL_TTL_SECS, DEFAULT_STAC_DISCOVERY_PERMITS,
-    EarthSearchCatalogConfig, EarthSearchCatalogProvider, TIER1_EXCLUDED_FIELDS,
-    TIER1_INCLUDED_FIELDS, TIER2_EXCLUDED_FIELDS, TIER2_INCLUDED_FIELDS, YearMonth,
+    CachedHydratedItem, CatalogBoxFuture, CatalogCacheEntry, CatalogCacheError, CatalogCacheStore,
+    CatalogCell, CatalogPageKey, CatalogProvider, CatalogTickItem, CatalogTickPage,
+    DEFAULT_ACTIVE_WINDOW_DAYS, DEFAULT_ACTIVE_WINDOW_TTL_SECS, DEFAULT_HISTORICAL_TTL_SECS,
+    DEFAULT_STAC_DISCOVERY_PERMITS, DEFAULT_STAC_ITEM_SOFT_TTL_SECS, EarthSearchCatalogConfig,
+    EarthSearchCatalogProvider, TIER1_EXCLUDED_FIELDS, TIER1_INCLUDED_FIELDS,
+    TIER2_EXCLUDED_FIELDS, TIER2_INCLUDED_FIELDS, YearMonth,
 };
 pub use context::{NetConfig, NetContext};
 #[cfg(any(test, feature = "test-support"))]
@@ -74,7 +75,10 @@ pub use geocode::{
     parse_nominatim_jsonv2,
 };
 pub use http::is_valid_custom_header_name;
-pub use range::{HttpRangeConfig, HttpRangeSource, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError};
+pub use range::{
+    CachedHeadByteSource, CogHeaderCache, CogHeaderCacheEntry, CogHeaderCacheError,
+    HttpRangeConfig, HttpRangeSource, PrefetchPin, RANGE_BLOCK_SIZE, RangeOpenError,
+};
 pub use redact::sanitize_url_for_display;
 pub use singleflight::{DEFAULT_SINGLEFLIGHT_MAX_ENTRIES, FlightError, SingleflightTtlCache};
 pub use stac::{
@@ -84,7 +88,7 @@ pub use stac::{
 };
 pub use url::{
     is_https_downgrade, is_valid_http_endpoint, same_http_origin, sanitize_url_for_persistence,
-    url_has_presigned_query,
+    url_has_presigned_query, url_has_userinfo,
 };
 
 /// Errors produced by live basemap configuration and HTTP streaming pipeline

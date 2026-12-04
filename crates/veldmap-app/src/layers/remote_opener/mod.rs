@@ -215,7 +215,35 @@ impl RemoteOpenTracker {
             ) + Send
             + 'static,
     {
-        let net = runtime.online_net()?;
+        self.spawn_remote_single_with_policy(runtime, epoch, remote, true, true, cancel, on_done)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-asset remote open dispatch with explicit online/cache policy"
+    )]
+    fn spawn_remote_single_with_policy<F>(
+        &self,
+        runtime: &Arc<OverlayRuntime>,
+        epoch: u64,
+        remote: RemoteCogSourceSpec,
+        require_online: bool,
+        allow_network: bool,
+        cancel: CancelToken,
+        on_done: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(
+                RemoteAssetMeta,
+                Result<(RemotePrefetcher, Arc<dyn RasterSource>, Frame), OpenSlotError>,
+            ) + Send
+            + 'static,
+    {
+        let net = if require_online {
+            Some(runtime.online_net()?)
+        } else {
+            runtime.net()
+        };
         let RemoteCogSourceSpec {
             url,
             auth_mode,
@@ -248,6 +276,7 @@ impl RemoteOpenTracker {
                 extra_headers,
                 external_bands,
                 refresh,
+                allow_network,
                 cancel,
             },
             move |outcome| on_done(meta, outcome),
@@ -353,6 +382,7 @@ impl RemoteOpenTracker {
                 meta,
                 extra_headers,
                 external_bands,
+                allow_network,
                 band,
             } => {
                 let refresh = RemoteRefreshContext::from_meta(
@@ -370,6 +400,7 @@ impl RemoteOpenTracker {
                         extra_headers,
                         external_bands,
                         refresh,
+                        allow_network,
                         cancel,
                     },
                     move |res| {

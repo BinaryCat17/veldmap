@@ -24,6 +24,16 @@ const SQLITE_PAGE_SIZE: u32 = 16_384;
 /// Prepared statement cache capacity for tile-cache connections.
 const STMT_CACHE_CAPACITY: usize = 32;
 
+/// Per-writer SQLite page cache budget (`32 MiB`, negative KiB units).
+const WRITER_CACHE_SIZE_KIB: i64 = -32_768;
+
+/// Per-reader SQLite page cache budget (`8 MiB`, negative KiB units across
+/// `MAX_READ_POOL_CONNS = 8` pooled readers).
+const READER_CACHE_SIZE_KIB: i64 = -8_192;
+
+/// Best-effort SQLite `mmap_size` read acceleration (`256 MiB`).
+const SQLITE_MMAP_SIZE_BYTES: i64 = 268_435_456;
+
 /// Diagnostic cache label used in shared SQLite lifecycle logs.
 const CACHE_LABEL: &str = "tile";
 
@@ -32,6 +42,7 @@ pub(super) fn open_read_only_connection(path: &Path) -> Result<Connection, rusql
     let conn = Connection::open_with_flags(path, flags)?;
     conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
     conn.pragma_update(None, "busy_timeout", SQLITE_BUSY_TIMEOUT_MS as i64)?;
+    sqlite_util::apply_perf_pragmas(&conn, READER_CACHE_SIZE_KIB, SQLITE_MMAP_SIZE_BYTES)?;
     Ok(conn)
 }
 
@@ -45,6 +56,7 @@ fn init_connection(conn: &Connection, is_empty: bool) -> Result<i64, rusqlite::E
             enable_wal: true,
         },
     )?;
+    sqlite_util::apply_perf_pragmas(conn, WRITER_CACHE_SIZE_KIB, SQLITE_MMAP_SIZE_BYTES)?;
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS tile_meta (
@@ -158,6 +170,9 @@ mod tests {
         let auto_vacuum: i64 = conn
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
             .expect("auto_vacuum");
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .expect("cache_size");
 
         assert_eq!(page_size, i64::from(SQLITE_PAGE_SIZE));
         assert_eq!(foreign_keys, 1);
@@ -165,6 +180,15 @@ mod tests {
         assert_eq!(busy_timeout, SQLITE_BUSY_TIMEOUT_MS as i64);
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
         assert_eq!(auto_vacuum, 2);
+        assert_eq!(cache_size, WRITER_CACHE_SIZE_KIB);
+
+        // Verify read-only pool connections also receive tuned `cache_size`.
+        let ro = open_read_only_connection(&db_path).expect("open ro");
+        let ro_cache_size: i64 = ro
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .expect("ro cache_size");
+        assert_eq!(ro_cache_size, READER_CACHE_SIZE_KIB);
+        assert_eq!(super::super::readers::MAX_READ_POOL_CONNS, 8);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use veldmap_core::budget::{DecodeBudgetTracker, MemoryBudget};
 use veldmap_core::sync::{CancelToken, PauseGate, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey, TileKey};
-use veldmap_net::{CatalogProvider, NetContext, StacItemFlightCache};
+use veldmap_net::{CatalogProvider, CogHeaderCache, NetContext, StacItemFlightCache};
 use veldmap_raster::{
     AdmittedPass, AdmittedTile, DecodeContext, DecodeJob, DecodePoolHandle, PyramidMeta,
     SharedChunkCache, SubmitError, TileFailureOutcome, TileScheduler,
@@ -56,6 +56,7 @@ pub(super) struct OverlayRuntimeDeps {
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
     pub(super) tile_writer: Option<TileWriteHandle>,
     pub(super) net: Option<Arc<NetContext>>,
+    pub(super) cog_header_cache: Option<Arc<dyn CogHeaderCache>>,
     pub(super) fast_pool: DecodePoolHandle,
     pub(super) bulk_pool: DecodePoolHandle,
     pub(super) remote_pool: DecodePoolHandle,
@@ -81,6 +82,7 @@ pub(super) struct OverlayRuntime {
     pub(super) disk_cache: Option<Arc<TileDiskCache>>,
     pub(super) tile_writer: Option<TileWriteHandle>,
     net: Option<Arc<NetContext>>,
+    cog_header_cache: Option<Arc<dyn CogHeaderCache>>,
     catalog_providers: Mutex<CatalogProviderRegistry>,
     pub(super) fast_pool: DecodePoolHandle,
     pub(super) bulk_pool: DecodePoolHandle,
@@ -102,6 +104,7 @@ impl OverlayRuntime {
             disk_cache,
             tile_writer,
             net,
+            cog_header_cache,
             fast_pool,
             bulk_pool,
             remote_pool,
@@ -125,6 +128,7 @@ impl OverlayRuntime {
             disk_cache,
             tile_writer,
             net,
+            cog_header_cache,
             catalog_providers: Mutex::new(CatalogProviderRegistry::new()),
             fast_pool,
             bulk_pool,
@@ -171,6 +175,13 @@ impl OverlayRuntime {
     /// Clone the [`NetContext`], if initialized (`None` only in `--offline` air-gap mode).
     pub(super) fn net(&self) -> Option<Arc<NetContext>> {
         self.net.clone()
+    }
+
+    /// Clone the shared persistent [`CogHeaderCache`] (`cog_headers` in
+    /// `catalog.sqlite3`), populated even when [`Self::net`] is `None` in
+    /// `--offline` air-gap mode.
+    pub(super) fn cog_header_cache(&self) -> Option<Arc<dyn CogHeaderCache>> {
+        self.cog_header_cache.clone()
     }
 
     /// Resolve the [`CatalogProvider`] registered for `sensor_profile_id`
@@ -786,6 +797,7 @@ mod tests {
             disk_cache: None,
             tile_writer: None,
             net: Some(Arc::clone(&net)),
+            cog_header_cache: None,
             fast_pool: fast_pool.handle(),
             bulk_pool: bulk_pool.handle(),
             remote_pool: remote_pool.handle(),

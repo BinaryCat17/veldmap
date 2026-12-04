@@ -12,7 +12,7 @@ use crate::StorageError;
 use super::schema::open_read_only_connection;
 
 /// Maximum concurrent and retained read-only WAL connections for lookups.
-const MAX_READ_POOL_CONNS: usize = 4;
+pub(super) const MAX_READ_POOL_CONNS: usize = 8;
 
 struct ReaderPoolState {
     idle: Vec<Connection>,

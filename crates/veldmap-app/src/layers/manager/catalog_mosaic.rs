@@ -5,13 +5,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use veldmap_core::clock::SceneClock;
+use veldmap_core::clock::{SceneClock, current_unix_secs};
 use veldmap_net::CatalogProvider;
 
 use super::super::LayerId;
 use super::super::asset::LayerOrigin;
 use super::super::layer::{LayerKind, SingleRasterPartsInput, build_single_raster_parts};
-use super::super::mosaic::{CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogMosaicPendingWork};
+use super::super::mosaic::{
+    CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogMosaicPendingWork, HydrateMissDisposition,
+};
 use super::super::remote_opener::{
     CatalogDiscoverPayload, CatalogHydratePayload, CatalogSceneOpenPayload, OpenSlotError,
     OpenedSceneData,
@@ -182,6 +184,7 @@ impl OverlayManager {
         let workspace_cancel = self.workspace_cancel.clone();
         let halted = self.runtime.is_auto_streaming_halted();
         let has_net = self.runtime.net().is_some();
+        let allow_network = has_net && !halted;
 
         let mut pending = CatalogMosaicPendingWork::default();
         let mut deactivated_streams = Vec::new();
@@ -196,15 +199,13 @@ impl OverlayManager {
             if let LayerKind::CatalogMosaic(cm) = layer.kind_mut() {
                 let prev_snapshot = cm.frame_snapshot();
                 deactivated_streams = cm.take_deactivated_streams();
-                if has_net {
-                    // While runtime Offline Mode or Pause / Metered is active,
-                    // pass `allow_network = false` so Tier-1 discovery still
-                    // serves warm `catalog.sqlite3` pages cleanly without live
-                    // STAC HTTP, Tier-2 hydration, or remote COG opens.
-                    pending = cm.take_pending_work(settled, !halted, &workspace_cancel, || {
-                        alloc_seq(&mut self.next_async_open_seq)
-                    });
-                }
+                // Even under `--offline` (`net = None`), runtime Offline Mode,
+                // or `Pause / Metered`, run with `allow_network = false` so
+                // warm `catalog_pages`, `stac_items`, `cog_headers`, and
+                // `tiles.sqlite3` caches still discover, hydrate, open, and render.
+                pending = cm.take_pending_work(settled, allow_network, &workspace_cancel, || {
+                    alloc_seq(&mut self.next_async_open_seq)
+                });
                 state_changed = prev_snapshot != cm.frame_snapshot();
             }
         }
@@ -282,6 +283,7 @@ impl OverlayManager {
             layer_id,
             mgrs_tile,
             month,
+            revalidate,
             outcome,
             ..
         } = payload;
@@ -312,7 +314,14 @@ impl OverlayManager {
                     true
                 }
             } else {
-                cm.on_discover_complete(mgrs_tile, month, mapped)
+                cm.on_discover_complete_with_revalidate(
+                    mgrs_tile,
+                    month,
+                    revalidate,
+                    mapped,
+                    Instant::now(),
+                    current_unix_secs(),
+                )
             }
         });
         if changed {
@@ -334,12 +343,20 @@ impl OverlayManager {
             layer_id,
             seq,
             requested_ids,
+            allow_network,
             outcome,
             ..
         } = payload;
         let is_cancelled = matches!(&outcome, Err(err) if err.is_cancelled());
         let is_offline = matches!(&outcome, Err(veldmap_net::StacError::Offline));
         let auto_streaming_halted = self.runtime.is_auto_streaming_halted();
+        let miss_disposition = if auto_streaming_halted {
+            HydrateMissDisposition::MarkOfflineMissed
+        } else if !allow_network {
+            HydrateMissDisposition::RetryOnline
+        } else {
+            HydrateMissDisposition::MarkFailed
+        };
         let mapped = outcome.map_err(|e| e.to_string());
         let changed = self.stack.get_mut(layer_id).is_some_and(|layer| {
             let LayerKind::CatalogMosaic(cm) = layer.kind_mut() else {
@@ -349,10 +366,15 @@ impl OverlayManager {
                 cm.on_hydrate_aborted(seq, &requested_ids);
                 false
             } else if is_offline {
-                cm.on_hydrate_aborted(seq, &requested_ids);
-                !auto_streaming_halted
+                if auto_streaming_halted {
+                    cm.on_hydrate_offline_miss(seq, &requested_ids);
+                    false
+                } else {
+                    cm.on_hydrate_aborted(seq, &requested_ids);
+                    true
+                }
             } else {
-                cm.on_hydrate_complete(seq, &requested_ids, mapped)
+                cm.on_hydrate_complete_with_policy(seq, &requested_ids, mapped, miss_disposition)
             }
         });
         if changed {
@@ -379,7 +401,9 @@ impl OverlayManager {
             ..
         } = payload;
 
+        let is_offline = matches!(&outcome, Err(OpenSlotError::Offline));
         let is_deferred = matches!(&outcome, Err(OpenSlotError::Busy | OpenSlotError::Offline));
+        let auto_streaming_halted = self.runtime.is_auto_streaming_halted();
         let content_res = match outcome {
             Ok(OpenedSceneData::RemoteSingle {
                 meta,
@@ -420,7 +444,14 @@ impl OverlayManager {
             let LayerKind::CatalogMosaic(cm) = layer.kind_mut() else {
                 return None;
             };
-            Some(cm.on_scene_open_complete(slot_key, open_seq, provenance, content_res))
+            if is_offline && auto_streaming_halted {
+                Some((
+                    cm.on_scene_open_offline_miss(slot_key, open_seq),
+                    Vec::new(),
+                ))
+            } else {
+                Some(cm.on_scene_open_complete(slot_key, open_seq, provenance, content_res))
+            }
         });
 
         let Some((changed, evicted)) = result else {
@@ -442,6 +473,11 @@ impl OverlayManager {
         if !is_deferred {
             mutation.changed = true;
             mutation.topology_changed = true;
+            if !self.runtime.is_submit_backoff_active() {
+                self.sync_catalog_mosaic(layer_id, true);
+            }
+            self.runtime.request_reschedule();
+        } else if is_offline && !auto_streaming_halted {
             if !self.runtime.is_submit_backoff_active() {
                 self.sync_catalog_mosaic(layer_id, true);
             }

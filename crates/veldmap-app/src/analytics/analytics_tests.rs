@@ -1786,6 +1786,7 @@ fn catalog_mosaic_bounded_seasonal_series_and_offline_fallback() {
                 Ok(Arc::new(CatalogTickPage {
                     items,
                     fetched_at_unix_secs: 0,
+                    is_stale: false,
                 }))
             })
         }

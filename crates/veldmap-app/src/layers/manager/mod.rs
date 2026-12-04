@@ -24,7 +24,7 @@ use veldmap_core::clock::UtcDate;
 use veldmap_core::geo::{Camera, FootprintBounds};
 use veldmap_core::sync::{CancelToken, Wakeup, lock_unpoisoned};
 use veldmap_core::tile::{SourceId, StreamKey, TileKey, TileStreamSpec};
-use veldmap_net::NetContext;
+use veldmap_net::{CogHeaderCache, NetContext};
 use veldmap_raster::{DecodePool, DecodePoolConfig, DecodePoolHandle};
 use veldmap_storage::TileDiskCache;
 
@@ -60,6 +60,7 @@ pub(crate) struct OverlayManagerDeps {
     pub(crate) disk_cache: Option<Arc<TileDiskCache>>,
     pub(crate) tile_writer: Option<TileWriteHandle>,
     pub(crate) net: Option<Arc<NetContext>>,
+    pub(crate) cog_header_cache: Option<Arc<dyn CogHeaderCache>>,
     pub(crate) fast_pool: DecodePoolHandle,
     pub(crate) bulk_pool: DecodePoolHandle,
     pub(crate) done_tx: UploadSender,
@@ -173,6 +174,7 @@ impl OverlayManager {
             disk_cache,
             tile_writer,
             net,
+            cog_header_cache,
             fast_pool,
             bulk_pool,
             done_tx,
@@ -193,6 +195,7 @@ impl OverlayManager {
             disk_cache,
             tile_writer,
             net,
+            cog_header_cache,
             fast_pool,
             bulk_pool,
             remote_pool: remote_pool.handle(),

@@ -20,8 +20,8 @@ use veldmap_core::clock::{SceneClock, SceneTemporalMode, UtcDate};
 use veldmap_core::sync::{CancelToken, Wakeup};
 use veldmap_core::tile::{SourceId, StreamKey, TileStreamSpec};
 use veldmap_net::{
-    CatalogCacheStore, CatalogProvider, EarthSearchCatalogConfig, EarthSearchCatalogProvider,
-    NetConfig, NetContext, StacClient,
+    CatalogCacheStore, CatalogProvider, CogHeaderCache, EarthSearchCatalogConfig,
+    EarthSearchCatalogProvider, NetConfig, NetContext, StacClient,
 };
 use veldmap_raster::{TwoLaneDecodePool, TwoLaneDecodePoolConfig};
 use veldmap_storage::{CatalogDiskCache, TileDiskCache};
@@ -238,20 +238,28 @@ impl SceneState {
         let analytics = AnalyticsController::new(Arc::clone(&wakeup), decode_shutdown.clone());
         let geotiff_export =
             GeoTiffExportController::new(Arc::clone(&wakeup), decode_shutdown.clone());
+        let sqlite_catalog_adapter =
+            catalog_cache.map(|c| Arc::new(SqliteCatalogCacheStore::new(c)));
+        let cog_header_cache: Option<Arc<dyn CogHeaderCache>> = sqlite_catalog_adapter
+            .as_ref()
+            .map(|adapter| Arc::clone(adapter) as Arc<dyn CogHeaderCache>);
+        if let (Some(net_ctx), Some(cache)) = (&net, &cog_header_cache) {
+            net_ctx.set_cog_header_cache(Some(Arc::clone(cache)));
+        }
+        let catalog_cache_store: Option<Arc<dyn CatalogCacheStore>> =
+            sqlite_catalog_adapter.map(|adapter| adapter as Arc<dyn CatalogCacheStore>);
         let overlays = OverlayManager::new(OverlayManagerDeps {
             budget: *budget,
             disk_cache,
             tile_writer: tile_write_handle,
             net: net.clone(),
+            cog_header_cache,
             fast_pool: decode_pool.fast_handle(),
             bulk_pool: decode_pool.bulk_handle(),
             done_tx,
             wakeup: Arc::clone(&wakeup),
             shutdown: decode_shutdown.clone(),
         });
-
-        let catalog_cache_store: Option<Arc<dyn CatalogCacheStore>> = catalog_cache
-            .map(|c| Arc::new(SqliteCatalogCacheStore::new(c)) as Arc<dyn CatalogCacheStore>);
         let geocoder = GeocoderController::new(
             net.clone(),
             catalog_cache_store.clone(),

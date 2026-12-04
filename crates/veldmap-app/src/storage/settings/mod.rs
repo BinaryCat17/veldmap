@@ -173,8 +173,8 @@ impl<P: SettingsProfile + fmt::Debug> fmt::Debug for ProfileCollection<P> {
     }
 }
 
-/// Default disk cache cap in mebibytes (`512 MiB`).
-const DEFAULT_DISK_CACHE_MAX_MB: u64 = 512;
+/// Default disk cache cap in mebibytes (`2048 MiB` / `2 GiB`).
+const DEFAULT_DISK_CACHE_MAX_MB: u64 = 2048;
 
 /// Minimum configurable disk cache cap in mebibytes (`16 MiB`).
 const MIN_DISK_CACHE_MAX_MB: u64 = 16;

@@ -15,7 +15,7 @@ use crate::catalog::{CatalogCell, CatalogProvider, CatalogTickPage, YearMonth};
 use crate::geocode::{GeocodeConfig, GeocodeError, GeocodeResult, GeocoderClient};
 use crate::http::{HttpClientConfig, build_http_client, default_user_agent, link_cancel_token};
 use crate::limiter::HostLimiters;
-use crate::range::{PrefetchBudget, RangeBlockPool};
+use crate::range::{CogHeaderCache, PrefetchBudget, RangeBlockPool};
 use crate::stac::{StacError, StacItem};
 
 /// Shared runtime online/offline network gate owned by [`NetContext`] and
@@ -199,6 +199,7 @@ pub struct NetContext {
     api_auth_client: reqwest::Client,
     range_pool: Arc<RangeBlockPool>,
     prefetch_budget: Arc<PrefetchBudget>,
+    cog_header_cache: Mutex<Option<Arc<dyn CogHeaderCache>>>,
     next_instance_id: AtomicU64,
     received_bytes: Arc<AtomicU64>,
 }
@@ -250,9 +251,22 @@ impl NetContext {
             api_auth_client,
             range_pool: Arc::new(RangeBlockPool::new(config.range_block_pool_bytes)),
             prefetch_budget: Arc::new(PrefetchBudget::new(config.remote_prefetch_bytes)),
+            cog_header_cache: Mutex::new(None),
             next_instance_id: AtomicU64::new(1),
             received_bytes: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Attach or replace the shared persistent [`CogHeaderCache`] queried by
+    /// [`crate::HttpRangeSource::open_async`] for zero-RTT warm restarts and
+    /// offline COG opening.
+    pub fn set_cog_header_cache(&self, cache: Option<Arc<dyn CogHeaderCache>>) {
+        *lock_unpoisoned(&self.cog_header_cache) = cache;
+    }
+
+    /// Clone the shared [`CogHeaderCache`], if configured.
+    pub(crate) fn cog_header_cache(&self) -> Option<Arc<dyn CogHeaderCache>> {
+        lock_unpoisoned(&self.cog_header_cache).clone()
     }
 
     /// Return whether runtime Offline Mode is currently gating outgoing HTTP
@@ -291,14 +305,20 @@ impl NetContext {
     }
 
     /// Spawn a Tier-1 catalog month-tick discovery future on this context's
-    /// Tokio runtime, delivering the result to `on_done` without retaining
-    /// `Arc<NetContext>` inside the spawned task.
+    /// Tokio runtime with explicit stale-while-revalidate control, delivering
+    /// the result to `on_done` without retaining `Arc<NetContext>` inside the
+    /// spawned task.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawning SWR catalog discovery requires provider, spatial/temporal key, policy flags, cancel token, and completion callback"
+    )]
     pub fn spawn_catalog_discover(
         &self,
         provider: Arc<dyn CatalogProvider>,
         cell: CatalogCell,
         month: YearMonth,
         allow_network: bool,
+        revalidate: bool,
         cancel: CancelToken,
         on_done: impl FnOnce(Result<Arc<CatalogTickPage>, StacError>) + Send + 'static,
     ) {
@@ -306,26 +326,30 @@ impl NetContext {
         self.handle.spawn(async move {
             let (linked, _guard) = link_cancel_token(&shutdown, &cancel);
             let result = provider
-                .discover_month_ticks(cell, month, allow_network, &linked)
+                .discover_month_ticks_swr(cell, month, allow_network, revalidate, &linked)
                 .await;
             on_done(result);
         });
     }
 
     /// Spawn a Tier-2 batched item hydration future on this context's Tokio
-    /// runtime, delivering the result to `on_done` without retaining
+    /// runtime (serving warm `stac_items` cache hits even when `allow_network`
+    /// is `false`), delivering the result to `on_done` without retaining
     /// `Arc<NetContext>` inside the spawned task.
     pub fn spawn_catalog_hydrate(
         &self,
         provider: Arc<dyn CatalogProvider>,
         item_ids: Vec<String>,
+        allow_network: bool,
         cancel: CancelToken,
         on_done: impl FnOnce(Result<Vec<StacItem>, StacError>) + Send + 'static,
     ) {
         let shutdown = self.shutdown.clone();
         self.handle.spawn(async move {
             let (linked, _guard) = link_cancel_token(&shutdown, &cancel);
-            let result = provider.hydrate_items(&item_ids, &linked).await;
+            let result = provider
+                .hydrate_items_with_policy(&item_ids, allow_network, &linked)
+                .await;
             on_done(result);
         });
     }

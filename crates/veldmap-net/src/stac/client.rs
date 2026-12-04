@@ -220,6 +220,12 @@ impl StacClient {
         }
     }
 
+    /// Return whether runtime Offline Mode is currently gating outgoing HTTP
+    /// requests on the shared [`NetworkGate`].
+    pub(crate) fn is_offline(&self) -> bool {
+        self.network_gate.is_offline()
+    }
+
     /// Execute an HTTP GET/POST and read the capped response body while owning
     /// the per-host semaphore permit strictly inside [`execute_permitted_http`]
     /// so the permit drops before JSON parsing begins. Returns

@@ -1,8 +1,11 @@
 //! Configuration and open-error types for [`crate::HttpRangeSource`].
 
 use std::fmt;
+use std::sync::Arc;
 
 use thiserror::Error;
+
+use super::header_cache::CogHeaderCache;
 
 /// Default initial head probe window (`256 KiB`), covering typical 128–300 KiB
 /// Sentinel-2 COG IFD and tile-offset headers in a single RTT.
@@ -55,6 +58,13 @@ pub struct HttpRangeConfig {
     /// `x-api-key`) attached to every request for this source; redacted from
     /// `Debug` output and errors.
     pub extra_headers: Vec<(String, String)>,
+    /// When `false` (e.g. `Pause / Metered`), warm `cog_headers` cache hits
+    /// still open locally with zero HTTP while cache misses return
+    /// [`RangeOpenError::Offline`] without touching the network.
+    pub allow_network: bool,
+    /// Optional per-call [`CogHeaderCache`] override (`None` falls back to
+    /// [`crate::NetContext`]'s shared `cog_header_cache`, if configured).
+    pub header_cache: Option<Arc<dyn CogHeaderCache>>,
 }
 
 impl Default for HttpRangeConfig {
@@ -64,6 +74,8 @@ impl Default for HttpRangeConfig {
             max_readahead_blocks: DEFAULT_MAX_READAHEAD_BLOCKS,
             max_retries: DEFAULT_MAX_RETRIES,
             extra_headers: Vec::new(),
+            allow_network: true,
+            header_cache: None,
         }
     }
 }
@@ -76,6 +88,8 @@ impl fmt::Debug for HttpRangeConfig {
             .field("max_readahead_blocks", &self.max_readahead_blocks)
             .field("max_retries", &self.max_retries)
             .field("extra_header_names", &header_names)
+            .field("allow_network", &self.allow_network)
+            .field("has_header_cache", &self.header_cache.is_some())
             .finish()
     }
 }

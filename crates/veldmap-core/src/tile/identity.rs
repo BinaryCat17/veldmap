@@ -47,6 +47,30 @@ impl SourceFingerprint {
         }
         out
     }
+
+    /// Decode a 64-character ASCII hexadecimal digest back into a
+    /// [`SourceFingerprint`], returning `None` on wrong length or non-hex bytes.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let decode_nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut digest = [0u8; 32];
+        for (i, slot) in digest.iter_mut().enumerate() {
+            let hi = decode_nibble(bytes[i * 2])?;
+            let lo = decode_nibble(bytes[i * 2 + 1])?;
+            *slot = (hi << 4) | lo;
+        }
+        Some(Self(digest))
+    }
 }
 
 impl fmt::Display for SourceFingerprint {
@@ -394,5 +418,32 @@ impl StreamKey {
     /// `PixelFormat::Rgba8UnormSrgb`, `gutter = 0`) for `source`.
     pub const fn display(source: SourceId) -> Self {
         Self::new(source, BandKey::Display, PixelFormat::Rgba8UnormSrgb, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceFingerprint;
+
+    #[test]
+    fn source_fingerprint_hex_round_trips_and_rejects_malformed_inputs() {
+        let mut digest = [0u8; 32];
+        for (i, slot) in digest.iter_mut().enumerate() {
+            *slot = (i as u8).wrapping_mul(7).wrapping_add(0x13);
+        }
+        let fp = SourceFingerprint::from_digest(digest);
+        let hex = fp.to_hex();
+        assert_eq!(hex.len(), 64);
+        assert_eq!(SourceFingerprint::from_hex(&hex), Some(fp));
+        assert_eq!(
+            SourceFingerprint::from_hex(&hex.to_ascii_uppercase()),
+            Some(fp)
+        );
+        assert_eq!(SourceFingerprint::from_hex(""), None);
+        assert_eq!(SourceFingerprint::from_hex(&hex[..63]), None);
+        assert_eq!(
+            SourceFingerprint::from_hex(&format!("z{}", &hex[1..])),
+            None
+        );
     }
 }

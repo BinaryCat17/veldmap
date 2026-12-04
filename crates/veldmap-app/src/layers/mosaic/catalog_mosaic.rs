@@ -203,6 +203,9 @@ pub(in crate::layers) struct PendingCatalogDiscover {
     pub(in crate::layers) mgrs_tile: String,
     pub(in crate::layers) month: YearMonth,
     pub(in crate::layers) allow_network: bool,
+    /// `true` when `discover_cache` already holds a stale page for this key
+    /// and we are triggering a non-blocking background refresh from the network.
+    pub(in crate::layers) revalidate: bool,
     pub(in crate::layers) cancel: CancelToken,
 }
 
@@ -212,6 +215,7 @@ pub(in crate::layers) struct PendingCatalogHydrate {
     pub(in crate::layers) sensor_profile_id: Option<String>,
     pub(in crate::layers) seq: u64,
     pub(in crate::layers) item_ids: Vec<String>,
+    pub(in crate::layers) allow_network: bool,
     pub(in crate::layers) cancel: CancelToken,
 }
 
@@ -222,6 +226,7 @@ pub(in crate::layers) struct PendingCatalogSceneOpen {
     pub(in crate::layers) open_seq: u64,
     pub(in crate::layers) provenance: SceneProvenance,
     pub(in crate::layers) spec: CatalogSceneOpenSpec,
+    pub(in crate::layers) allow_network: bool,
     pub(in crate::layers) cancel: CancelToken,
 }
 
@@ -259,6 +264,27 @@ fn resolve_sensor_profile_or_default(sensor_profile_id: Option<&str>) -> Option<
         .or_else(|| find_sensor_profile("sentinel-2-l2a"))
 }
 
+/// Policy governing how requested IDs missing from a completed `Ok(items)`
+/// Tier-2 hydration batch are classified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layers) enum HydrateMissDisposition {
+    /// Normal online hydration completed; mark unreturned IDs as failed (pruned
+    /// automatically when panning away or via Retry).
+    MarkFailed,
+    /// Offline / paused cache-only hydration missed these IDs; suppress retries
+    /// until auto-streaming resumes.
+    MarkOfflineMissed,
+    /// Cache-only hydration (`allow_network == false`) arrived after returning
+    /// online (`!auto_streaming_halted`); leave missing IDs unmarked so they
+    /// immediately re-hydrate online.
+    RetryOnline,
+}
+
+struct InFlightDiscover {
+    revalidate: bool,
+    cancel: CancelToken,
+}
+
 /// Live multi-MGRS Sentinel-2 L2A mosaic backed by `CatalogProvider` +
 /// [`AsyncSlotCache`] + [`SceneContent`].
 pub(in crate::layers) struct CatalogTemporalMosaic {
@@ -285,7 +311,7 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     was_visible: HashSet<CatalogSceneSlotKey>,
     deactivated_streams: Vec<StreamKey>,
     discover_cache: DiscoverCache,
-    in_flight_discover: HashMap<(String, YearMonth), CancelToken>,
+    in_flight_discover: HashMap<(String, YearMonth), InFlightDiscover>,
     failed_discover_pages: HashSet<(String, YearMonth)>,
     offline_missed_discover_pages: HashSet<(String, YearMonth)>,
     hydrated_cache: HashMap<String, StacItem>,
@@ -293,6 +319,8 @@ pub(in crate::layers) struct CatalogTemporalMosaic {
     in_flight_hydrate: HashMap<u64, (Vec<String>, CancelToken)>,
     in_flight_hydrate_ids: HashSet<String>,
     failed_hydrate_ids: HashSet<String>,
+    offline_missed_hydrate_ids: HashSet<String>,
+    offline_missed_scene_keys: HashSet<CatalogSceneSlotKey>,
     last_error: Option<String>,
     observed_tile_bytes: usize,
 }
@@ -357,6 +385,8 @@ impl CatalogTemporalMosaic {
             in_flight_hydrate: HashMap::new(),
             in_flight_hydrate_ids: HashSet::new(),
             failed_hydrate_ids: HashSet::new(),
+            offline_missed_hydrate_ids: HashSet::new(),
+            offline_missed_scene_keys: HashSet::new(),
             last_error: None,
             observed_tile_bytes: DEFAULT_CATALOG_MOSAIC_TILE_BYTES,
         };
@@ -614,10 +644,14 @@ impl CatalogTemporalMosaic {
                 let cleared_slots = self.slots.clear_failed() > 0;
                 let cleared_hyd = !self.failed_hydrate_ids.is_empty();
                 let cleared_disc = !self.failed_discover_pages.is_empty();
-                let cleared_offline = !self.offline_missed_discover_pages.is_empty();
+                let cleared_offline = !self.offline_missed_discover_pages.is_empty()
+                    || !self.offline_missed_hydrate_ids.is_empty()
+                    || !self.offline_missed_scene_keys.is_empty();
                 self.failed_hydrate_ids.clear();
                 self.failed_discover_pages.clear();
                 self.offline_missed_discover_pages.clear();
+                self.offline_missed_hydrate_ids.clear();
+                self.offline_missed_scene_keys.clear();
                 self.debouncer.bypass_debounce();
                 (
                     had_err || cleared_slots || cleared_hyd || cleared_disc || cleared_offline,
@@ -946,23 +980,37 @@ impl CatalogTemporalMosaic {
         if allow_network {
             needed_page_set.extend(p2_pages.iter().cloned());
         }
-        self.in_flight_discover.retain(|key, tok| {
+        self.in_flight_discover.retain(|key, entry| {
             if needed_page_set.contains(key) {
                 true
             } else {
-                tok.cancel();
+                entry.cancel.cancel();
                 false
             }
         });
         self.failed_discover_pages
             .retain(|key| needed_page_set.contains(key));
-        self.offline_missed_discover_pages
-            .retain(|key| needed_page_set.contains(key));
+        if allow_network {
+            self.offline_missed_discover_pages.clear();
+            self.offline_missed_hydrate_ids.clear();
+            self.offline_missed_scene_keys.clear();
+        } else {
+            self.offline_missed_discover_pages
+                .retain(|key| needed_page_set.contains(key));
+        }
 
         // 2. Cancel stale slot opens no longer planned.
         let active_keys = self.active_planned_key_set();
         self.slots.cancel_loading_except(&active_keys);
         self.slots.clear_failed_except(&active_keys);
+        self.offline_missed_scene_keys
+            .retain(|key| active_keys.contains(key));
+        let active_item_ids: HashSet<&str> =
+            active_keys.iter().map(|k| k.item_id.as_str()).collect();
+        self.failed_hydrate_ids
+            .retain(|id| active_item_ids.contains(id.as_str()));
+        self.offline_missed_hydrate_ids
+            .retain(|id| active_item_ids.contains(id.as_str()));
 
         let Some(stream_kind) = self.active_stream_kind.clone() else {
             self.cancel_all_hydrates();
@@ -985,7 +1033,8 @@ impl CatalogTemporalMosaic {
 
         // 3a. Emit missing or (when online) expired Priority-1 `(mgrs_tile, month)`
         //     discoveries (serving warm `catalog.sqlite3` pages even while
-        //     offline, and preserving stale ticks via stale-while-revalidate).
+        //     offline, and triggering non-blocking background revalidation when
+        //     a cached page is stale while online).
         for (tile, month) in p1_pages {
             let key = (tile.clone(), month);
             if !self.discover_cache.needs_fetch(&key, now, allow_network)
@@ -995,28 +1044,29 @@ impl CatalogTemporalMosaic {
             {
                 continue;
             }
+            let revalidate = self.discover_cache.contains_key(&key);
             let cancel = parent_cancel.child_token();
-            self.in_flight_discover.insert(key, cancel.clone());
+            self.in_flight_discover.insert(
+                key,
+                InFlightDiscover {
+                    revalidate,
+                    cancel: cancel.clone(),
+                },
+            );
             work.discovers.push(PendingCatalogDiscover {
                 sensor_profile_id: self.sensor_profile_id.clone(),
                 mgrs_tile: tile,
                 month,
                 allow_network,
+                revalidate,
                 cancel,
             });
         }
 
-        // While runtime Offline Mode / Pause (Metered) is active, skip
-        // Priority-2 tick enrichment and stop before mutating
-        // `in_flight_hydrate*` or transitioning slots into `SlotState::Loading`.
-        if !allow_network {
-            return work;
-        }
-
         // 3b. Priority-2 background timeline tick enrichment for the center
-        //     MGRS tile ONLY, gated strictly on all Priority-1 pages already
-        //     being cached or in-flight.
-        if p1_all_cached_or_in_flight {
+        //     MGRS tile ONLY, gated strictly on online & unpaused mode and all
+        //     Priority-1 pages already being cached or in-flight.
+        if allow_network && p1_all_cached_or_in_flight {
             for (tile, month) in p2_pages {
                 let key = (tile.clone(), month);
                 if !self.discover_cache.needs_fetch(&key, now, true)
@@ -1026,13 +1076,21 @@ impl CatalogTemporalMosaic {
                 {
                     continue;
                 }
+                let revalidate = self.discover_cache.contains_key(&key);
                 let cancel = parent_cancel.child_token();
-                self.in_flight_discover.insert(key, cancel.clone());
+                self.in_flight_discover.insert(
+                    key,
+                    InFlightDiscover {
+                        revalidate,
+                        cancel: cancel.clone(),
+                    },
+                );
                 work.discovers.push(PendingCatalogDiscover {
                     sensor_profile_id: self.sensor_profile_id.clone(),
                     mgrs_tile: tile,
                     month,
                     allow_network: true,
+                    revalidate,
                     cancel,
                 });
             }
@@ -1044,7 +1102,9 @@ impl CatalogTemporalMosaic {
         //    populates continuously instead of leaving adjacent tiles blank.
         let prioritized = self.prioritize_planned_breadth_first();
 
-        // 5. Batch missing Tier-2 hydrations into a single `hydrate_items` call.
+        // 5. Batch missing Tier-2 hydrations into a single `hydrate_items` call
+        //    (when `!allow_network`, still probes persistent `stac_items` disk
+        //    cache with zero HTTP and records misses in `offline_missed_hydrate_ids`).
         let mut to_hydrate = Vec::new();
         let mut seen_hyd = HashSet::new();
         for planned in &prioritized {
@@ -1052,6 +1112,7 @@ impl CatalogTemporalMosaic {
             if self.hydrated_cache.contains_key(id)
                 || self.in_flight_hydrate_ids.contains(id)
                 || self.failed_hydrate_ids.contains(id)
+                || self.offline_missed_hydrate_ids.contains(id)
                 || !seen_hyd.insert(id.clone())
             {
                 continue;
@@ -1070,19 +1131,25 @@ impl CatalogTemporalMosaic {
                 sensor_profile_id: self.sensor_profile_id.clone(),
                 seq,
                 item_ids: to_hydrate,
+                allow_network,
                 cancel,
             });
         }
 
         // 6. Emit remote COG / BandSet scene opens up to `max_concurrent_opens`
-        //    (`<= 3` for BandSet, `<= 4` for Visual 1-COG).
+        //    (`<= 3` for BandSet, `<= 4` for Visual 1-COG). Even when
+        //    `!allow_network`, cached `cog_headers` open locally with zero HTTP
+        //    while cache misses return `OpenSlotError::Offline` and suppress
+        //    re-dispatch via `offline_missed_scene_keys`.
         let profile = self.sensor_profile();
         let max_in_flight = stream_kind.max_concurrent_opens();
         for planned in prioritized {
             if self.slots.in_flight_count() >= max_in_flight {
                 break;
             }
-            if !self.slots.is_unloaded(&planned.key) {
+            if !self.slots.is_unloaded(&planned.key)
+                || self.offline_missed_scene_keys.contains(&planned.key)
+            {
                 continue;
             }
             let Some(item) = self.hydrated_cache.get(&planned.key.item_id) else {
@@ -1124,6 +1191,7 @@ impl CatalogTemporalMosaic {
                 open_seq,
                 provenance: planned.provenance,
                 spec,
+                allow_network,
                 cancel,
             });
         }
@@ -1199,33 +1267,67 @@ impl CatalogTemporalMosaic {
         }
     }
 
+    pub(in crate::layers) fn on_hydrate_offline_miss(
+        &mut self,
+        seq: u64,
+        requested_ids: &[String],
+    ) {
+        self.in_flight_hydrate.remove(&seq);
+        for id in requested_ids {
+            self.in_flight_hydrate_ids.remove(id);
+            self.offline_missed_hydrate_ids.insert(id.clone());
+        }
+    }
+
+    pub(in crate::layers) fn on_scene_open_offline_miss(
+        &mut self,
+        slot_key: CatalogSceneSlotKey,
+        open_seq: u64,
+    ) -> bool {
+        let changed = self.slots.defer_retry(&slot_key, open_seq);
+        self.offline_missed_scene_keys.insert(slot_key);
+        changed
+    }
+
     pub(in crate::layers) fn on_discover_complete(
         &mut self,
         mgrs_tile: String,
         month: YearMonth,
         result: Result<Arc<CatalogTickPage>, String>,
     ) -> bool {
-        self.on_discover_complete_at(
+        self.on_discover_complete_with_revalidate(
             mgrs_tile,
             month,
+            false,
             result,
             Instant::now(),
             current_unix_secs(),
         )
     }
 
-    pub(super) fn on_discover_complete_at(
+    pub(in crate::layers) fn on_discover_complete_with_revalidate(
         &mut self,
         mgrs_tile: String,
         month: YearMonth,
+        revalidate: bool,
         result: Result<Arc<CatalogTickPage>, String>,
         now: Instant,
         now_unix_secs: i64,
     ) -> bool {
         let key = (normalize_mgrs_code(&mgrs_tile), month);
-        self.in_flight_discover.remove(&key);
+        let in_flight = self.in_flight_discover.remove(&key);
+        let was_revalidate = revalidate || in_flight.is_some_and(|entry| entry.revalidate);
         match result {
             Ok(page) => {
+                if was_revalidate && page.is_stale {
+                    // Defense-in-depth: a background revalidation MUST NEVER
+                    // re-arm a `Duration::ZERO` refetch spin-loop by inserting
+                    // another stale page into `discover_cache`; retain existing
+                    // stale ticks and suppress automatic retries until manual
+                    // retry / viewport change.
+                    self.failed_discover_pages.insert(key);
+                    return true;
+                }
                 self.failed_discover_pages.remove(&key);
                 self.offline_missed_discover_pages.remove(&key);
                 self.last_error = None;
@@ -1241,11 +1343,45 @@ impl CatalogTemporalMosaic {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn on_discover_complete_at(
+        &mut self,
+        mgrs_tile: String,
+        month: YearMonth,
+        result: Result<Arc<CatalogTickPage>, String>,
+        now: Instant,
+        now_unix_secs: i64,
+    ) -> bool {
+        self.on_discover_complete_with_revalidate(
+            mgrs_tile,
+            month,
+            false,
+            result,
+            now,
+            now_unix_secs,
+        )
+    }
+
     pub(in crate::layers) fn on_hydrate_complete(
         &mut self,
         seq: u64,
         requested_ids: &[String],
         result: Result<Vec<StacItem>, String>,
+    ) -> bool {
+        self.on_hydrate_complete_with_policy(
+            seq,
+            requested_ids,
+            result,
+            HydrateMissDisposition::MarkFailed,
+        )
+    }
+
+    pub(in crate::layers) fn on_hydrate_complete_with_policy(
+        &mut self,
+        seq: u64,
+        requested_ids: &[String],
+        result: Result<Vec<StacItem>, String>,
+        miss_disposition: HydrateMissDisposition,
     ) -> bool {
         self.in_flight_hydrate.remove(&seq);
         for id in requested_ids {
@@ -1257,12 +1393,25 @@ impl CatalogTemporalMosaic {
                 let returned: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
                 for req_id in requested_ids {
                     if !returned.contains(req_id.as_str()) {
-                        self.failed_hydrate_ids.insert(req_id.clone());
+                        match miss_disposition {
+                            HydrateMissDisposition::MarkFailed => {
+                                self.failed_hydrate_ids.insert(req_id.clone());
+                            }
+                            HydrateMissDisposition::MarkOfflineMissed => {
+                                self.offline_missed_hydrate_ids.insert(req_id.clone());
+                            }
+                            HydrateMissDisposition::RetryOnline => {
+                                // Cache-only partial hit arrived after returning
+                                // online: leave missing IDs unmarked so they
+                                // immediately re-hydrate online.
+                            }
+                        }
                     }
                 }
                 for item in items {
                     let id = item.id.clone();
                     self.failed_hydrate_ids.remove(&id);
+                    self.offline_missed_hydrate_ids.remove(&id);
                     if !self.hydrated_cache.contains_key(&id) {
                         while self.hydrated_order.len() >= MAX_HYDRATED_ITEM_CACHE {
                             if let Some(old) = self.hydrated_order.pop_front() {
@@ -1509,8 +1658,8 @@ impl CatalogTemporalMosaic {
     }
 
     pub(in crate::layers) fn cancel_all_loading(&mut self) {
-        for (_, tok) in self.in_flight_discover.drain() {
-            tok.cancel();
+        for (_, entry) in self.in_flight_discover.drain() {
+            entry.cancel.cancel();
         }
         self.cancel_all_hydrates();
         self.slots.cancel_all_loading();

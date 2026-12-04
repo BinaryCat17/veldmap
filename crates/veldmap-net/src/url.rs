@@ -220,6 +220,24 @@ pub fn same_http_origin(a: &str, b: &str) -> bool {
     same_url_origin(&ua, &ub)
 }
 
+/// Return `true` if `url` carries an inline authority userinfo component
+/// (`user@` or `user:pass@`, including empty `@host`) so authenticated URLs
+/// are never cached in shared unauthenticated `stac_items` or `cog_headers`.
+pub fn url_has_userinfo(url: &str) -> bool {
+    let trimmed = url.trim();
+    if let Some(after_scheme) = strip_http_scheme(trimmed) {
+        return split_authority_and_userinfo(after_scheme)
+            .userinfo
+            .is_some();
+    }
+    if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        return split_authority_and_userinfo(after_scheme)
+            .userinfo
+            .is_some();
+    }
+    false
+}
+
 /// Return `true` if `url` already carries a cloud presigned-URL signature query
 /// parameter (AWS S3, Azure SAS, GCS) so callers never double-sign or attach
 /// conflicting auth headers.

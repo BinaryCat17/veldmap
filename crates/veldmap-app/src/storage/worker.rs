@@ -122,6 +122,8 @@ pub(crate) enum DiskCacheNotice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CatalogCacheStatsView {
     pub(crate) page_count: u64,
+    pub(crate) stac_item_count: u64,
+    pub(crate) cog_header_count: u64,
     pub(crate) payload_bytes: u64,
     pub(crate) max_bytes: u64,
 }
@@ -130,6 +132,8 @@ impl From<CatalogDiskStats> for CatalogCacheStatsView {
     fn from(s: CatalogDiskStats) -> Self {
         Self {
             page_count: s.page_count,
+            stac_item_count: s.stac_item_count,
+            cog_header_count: s.cog_header_count,
             payload_bytes: s.payload_bytes,
             max_bytes: s.max_bytes,
         }

@@ -4,6 +4,7 @@
 //! upfront-budgeted pinned coalesced prefetch batches.
 
 mod config;
+mod header_cache;
 mod pool;
 mod prefetch;
 mod protocol;
@@ -12,7 +13,8 @@ mod source;
 mod transport;
 
 pub use self::config::{HttpRangeConfig, RangeOpenError};
+pub use self::header_cache::{CogHeaderCache, CogHeaderCacheEntry, CogHeaderCacheError};
 pub use self::pool::RANGE_BLOCK_SIZE;
 pub(crate) use self::pool::{PrefetchBudget, RangeBlockPool};
 pub use self::prefetch::PrefetchPin;
-pub use self::source::HttpRangeSource;
+pub use self::source::{CachedHeadByteSource, HttpRangeSource};

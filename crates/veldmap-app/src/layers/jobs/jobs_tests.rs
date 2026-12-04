@@ -49,6 +49,7 @@ fn make_test_runtime(
         disk_cache: None,
         tile_writer: None,
         net: None,
+        cog_header_cache: None,
         wakeup,
         budget,
         shutdown: shutdown.clone(),

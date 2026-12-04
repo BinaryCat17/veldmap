@@ -290,12 +290,12 @@ impl GeocoderClient {
                 res = tokio::task::spawn_blocking(move || store_clone.get(&key_clone, now_unix_secs)) => res,
             };
             match get_res {
-                Ok(Ok(Some(entry))) => {
+                Ok(Ok(Some(entry))) if !entry.is_stale => {
                     if let Ok(cached) = decode_cached_results(&entry.payload) {
                         return Ok(cached);
                     }
                 }
-                Ok(Ok(None)) => {}
+                Ok(Ok(Some(_) | None)) => {}
                 Ok(Err(err)) => {
                     tracing::warn!(
                         key = %cache_key,

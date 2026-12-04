@@ -71,8 +71,8 @@ pub(super) fn show_cache_tab(
             let used_mb = (cstats.payload_bytes as f64) / (1024.0 * 1024.0);
             let cap_mb = (cstats.max_bytes as f64) / (1024.0 * 1024.0);
             ui.monospace(format!(
-                "catalog.sqlite3: {} pages · {:.1} MiB / {:.0} MiB",
-                cstats.page_count, used_mb, cap_mb
+                "catalog.sqlite3: {} pages · {} items · {} headers · {:.1} MiB / {:.0} MiB",
+                cstats.page_count, cstats.stac_item_count, cstats.cog_header_count, used_mb, cap_mb
             ));
         }
     } else {
@@ -92,7 +92,7 @@ pub(super) fn show_cache_tab(
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
                 WARN_TEXT_COLOR,
-                egui::RichText::new("Clear all cached tiles and STAC/geocoder pages?").small(),
+                egui::RichText::new("Clear all cached tiles and catalog metadata?").small(),
             );
             if ui.button("Confirm Clear").clicked() {
                 *confirm_clear_cache = false;

@@ -3,55 +3,14 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use veldmap_core::sync::lock_unpoisoned;
 
-use crate::sqlite_util::current_unix_ms;
+pub(super) use crate::sqlite_util::MonotonicClock;
 
 /// Number of buffered `get()` LRU hits before attempting a best-effort batched
 /// flush (avoids a WAL write transaction on every cache read).
 const TOUCH_FLUSH_THRESHOLD: usize = 64;
-
-/// Strictly monotonic millisecond clock seeded from SQLite's persisted
-/// `MAX(last_used_ms)` so backward system-clock jumps never invert LRU order.
-pub(super) struct MonotonicClock {
-    last_ts_ms: AtomicI64,
-}
-
-impl MonotonicClock {
-    pub(super) fn new(seed_ms: i64) -> Self {
-        Self {
-            last_ts_ms: AtomicI64::new(seed_ms),
-        }
-    }
-
-    pub(super) fn next_ms(&self) -> i64 {
-        let now = current_unix_ms();
-        let mut prev = self.last_ts_ms.load(Ordering::Relaxed);
-        loop {
-            let next = if now > prev {
-                now
-            } else {
-                prev.saturating_add(1)
-            };
-            match self.last_ts_ms.compare_exchange_weak(
-                prev,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => prev = actual,
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn current_ms(&self) -> i64 {
-        self.last_ts_ms.load(Ordering::Acquire)
-    }
-}
 
 /// Debounced in-memory map of `tile_id -> last_used_ms` read hits flushed
 /// opportunistically or on the next writer transaction.

@@ -252,14 +252,27 @@ impl CatalogTickItem {
 pub struct CatalogTickPage {
     pub items: Vec<CatalogTickItem>,
     pub fetched_at_unix_secs: i64,
+    /// `true` when served from a persistent disk cache row whose soft TTL has
+    /// elapsed (stale-while-revalidate online or indefinite Offline serving).
+    pub is_stale: bool,
 }
 
-/// Raw cached page entry returned by [`CatalogCacheStore::get`].
+/// Raw cached page entry returned by [`CatalogCacheStore::get`] and
+/// [`CatalogCacheStore::get_stale_ok`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogCacheEntry {
     pub payload: Vec<u8>,
     pub fetched_at_unix_secs: i64,
     pub ttl_secs: u64,
+    pub is_stale: bool,
+}
+
+/// Raw cached Tier-2 hydrated STAC item entry persisted in `stac_items`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedHydratedItem {
+    pub item_id: String,
+    pub payload_json: Vec<u8>,
+    pub fetched_at_unix_secs: i64,
 }
 
 /// Errors produced by [`CatalogCacheStore`] backends.
@@ -284,8 +297,20 @@ pub trait CatalogCacheStore: Send + Sync {
         now_unix_secs: i64,
     ) -> Result<Option<CatalogCacheEntry>, CatalogCacheError>;
 
-    /// Persist `payload` under `key` with expiration `fetched_at_unix_secs + ttl_secs`,
-    /// skipping the write when `cancel` is already cancelled.
+    /// Load a cached page for `key` relative to `now_unix_secs`, returning
+    /// expired rows with `is_stale = true` rather than deleting or hiding them
+    /// (for stale-while-revalidate and Offline Mode).
+    fn get_stale_ok(
+        &self,
+        key: &str,
+        now_unix_secs: i64,
+    ) -> Result<Option<CatalogCacheEntry>, CatalogCacheError> {
+        self.get(key, now_unix_secs)
+    }
+
+    /// Persist `payload` under `key` with soft expiration
+    /// `fetched_at_unix_secs + ttl_secs`, skipping the write when `cancel` is
+    /// already cancelled.
     fn put(
         &self,
         key: &str,
@@ -294,6 +319,26 @@ pub trait CatalogCacheStore: Send + Sync {
         ttl_secs: u64,
         cancel: &CancelToken,
     ) -> Result<(), CatalogCacheError>;
+
+    /// Batch-load cached Tier-2 hydrated STAC item payloads for `collection`.
+    fn get_hydrated_items(
+        &self,
+        _collection: &str,
+        _item_ids: &[String],
+    ) -> Result<Vec<CachedHydratedItem>, CatalogCacheError> {
+        Ok(Vec::new())
+    }
+
+    /// Persist a batch of Tier-2 hydrated STAC item payloads for `collection`,
+    /// skipping the write when `cancel` is already cancelled.
+    fn put_hydrated_items(
+        &self,
+        _collection: &str,
+        _items: &[CachedHydratedItem],
+        _cancel: &CancelToken,
+    ) -> Result<(), CatalogCacheError> {
+        Ok(())
+    }
 }
 
 /// Object-safe async catalog discovery and batch-hydration port consumed by
@@ -310,8 +355,9 @@ pub trait CatalogProvider: Send + Sync {
     /// cache storage when configured.
     ///
     /// When `allow_network` is `false` (e.g. `Pause / Metered`), warm in-memory
-    /// and persistent `CatalogCacheStore` pages are still served while cache
-    /// misses return [`StacError::Offline`] without issuing live STAC HTTP.
+    /// and persistent `CatalogCacheStore` pages (including stale rows) are
+    /// still served while cache misses return [`StacError::Offline`] without
+    /// issuing live STAC HTTP.
     fn discover_month_ticks<'a>(
         &'a self,
         cell: CatalogCell,
@@ -320,13 +366,47 @@ pub trait CatalogProvider: Send + Sync {
         cancel: &'a CancelToken,
     ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>>;
 
+    /// Discover Tier-1 acquisition ticks with explicit stale-while-revalidate
+    /// control:
+    /// - `revalidate == false`: return a cached page immediately even if
+    ///   expired (`page.is_stale == true`) so UI mosaics render at once.
+    /// - `revalidate == true`: bypass stale disk rows and refresh from the
+    ///   network (only when `allow_network == true`).
+    fn discover_month_ticks_swr<'a>(
+        &'a self,
+        cell: CatalogCell,
+        month: YearMonth,
+        allow_network: bool,
+        _revalidate: bool,
+        cancel: &'a CancelToken,
+    ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>> {
+        self.discover_month_ticks(cell, month, allow_network, cancel)
+    }
+
     /// Hydrate full [`StacItem`] asset metadata for specific `item_ids` using
-    /// batched `/search` POST calls rather than per-item `GET`s.
+    /// persistent `stac_items` cache first and batched `/search` POST calls for
+    /// cache misses.
     fn hydrate_items<'a>(
         &'a self,
         item_ids: &'a [String],
         cancel: &'a CancelToken,
     ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>>;
+
+    /// Hydrate full [`StacItem`] asset metadata honoring `allow_network`: when
+    /// `allow_network` is `false` (Offline / Metered), serves all cached
+    /// `stac_items` regardless of soft TTL without issuing HTTP, returning
+    /// [`StacError::Offline`] only when zero items hit cache.
+    fn hydrate_items_with_policy<'a>(
+        &'a self,
+        item_ids: &'a [String],
+        allow_network: bool,
+        cancel: &'a CancelToken,
+    ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>> {
+        if !allow_network {
+            return Box::pin(async { Err(StacError::Offline) });
+        }
+        self.hydrate_items(item_ids, cancel)
+    }
 
     /// Clear any completed in-memory singleflight discovery pages (called when
     /// the user clears disk caches).

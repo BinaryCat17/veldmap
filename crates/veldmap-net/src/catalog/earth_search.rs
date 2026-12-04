@@ -15,11 +15,14 @@ use crate::stac::{
     MAX_STAC_PAGINATED_ITEMS, StacCatalogConfig, StacClient, StacError, StacItem, StacSearchQuery,
     StacSortBy,
 };
+use crate::url::{url_has_presigned_query, url_has_userinfo};
 
-use super::codec::{decode_tick_page, encode_tick_page};
+use super::codec::{
+    decode_hydrated_item, decode_tick_page, encode_hydrated_item, encode_tick_page,
+};
 use super::types::{
-    CatalogBoxFuture, CatalogCacheStore, CatalogCell, CatalogPageKey, CatalogProvider,
-    CatalogTickItem, CatalogTickPage, YearMonth,
+    CachedHydratedItem, CatalogBoxFuture, CatalogCacheStore, CatalogCell, CatalogPageKey,
+    CatalogProvider, CatalogTickItem, CatalogTickPage, YearMonth,
 };
 
 /// Default STAC discovery concurrency permits (`2`), keeping shared-origin
@@ -36,6 +39,10 @@ pub const DEFAULT_HISTORICAL_TTL_SECS: u64 = 21 * (SECONDS_PER_DAY as u64);
 
 /// Default persistent & in-memory TTL for the active 14-day window (`30 min`).
 pub const DEFAULT_ACTIVE_WINDOW_TTL_SECS: u64 = 30 * 60;
+
+/// Default soft TTL for persistent Tier-2 hydrated STAC items in `stac_items`
+/// (`7 d` while online; served indefinitely while Offline / Metered).
+pub const DEFAULT_STAC_ITEM_SOFT_TTL_SECS: u64 = 7 * (SECONDS_PER_DAY as u64);
 
 /// Maximum in-memory singleflight catalog pages cached per provider.
 const MAX_CATALOG_FLIGHT_CACHE_ENTRIES: usize = 256;
@@ -100,6 +107,9 @@ pub struct EarthSearchCatalogConfig {
     pub historical_ttl_secs: u64,
     /// TTL (seconds) for months inside the active window (or current/future).
     pub active_window_ttl_secs: u64,
+    /// Soft TTL (seconds) for persistent Tier-2 hydrated `stac_items` when
+    /// online (`7 d` default; bypassed while Offline / Metered).
+    pub stac_item_soft_ttl_secs: u64,
     /// Maximum in-memory cached pages in the singleflight layer.
     pub memory_cache_entries: usize,
 }
@@ -113,6 +123,7 @@ impl Default for EarthSearchCatalogConfig {
             active_window_days: DEFAULT_ACTIVE_WINDOW_DAYS,
             historical_ttl_secs: DEFAULT_HISTORICAL_TTL_SECS,
             active_window_ttl_secs: DEFAULT_ACTIVE_WINDOW_TTL_SECS,
+            stac_item_soft_ttl_secs: DEFAULT_STAC_ITEM_SOFT_TTL_SECS,
             memory_cache_entries: MAX_CATALOG_FLIGHT_CACHE_ENTRIES,
         }
     }
@@ -209,44 +220,166 @@ impl EarthSearchCatalogProvider {
         }
     }
 
-    async fn load_disk_page(
+    fn is_network_available(&self, allow_network: bool) -> bool {
+        allow_network && self.client.as_ref().is_some_and(|c| !c.is_offline())
+    }
+
+    async fn load_disk_page_stale_ok(
         &self,
         cache_key: String,
         now_unix_secs: i64,
-    ) -> Option<(CatalogTickPage, Duration)> {
+    ) -> Option<(CatalogTickPage, Duration, bool)> {
         let store = self.cache_store.as_ref().map(Arc::clone)?;
         let key_for_log = cache_key.clone();
-        let res = tokio::task::spawn_blocking(move || store.get(&cache_key, now_unix_secs)).await;
-        let entry = match res {
-            Ok(Ok(Some(entry))) => entry,
-            Ok(Ok(None)) => return None,
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "Catalog disk cache read failed; falling back to network");
-                return None;
+        let entry = if tokio::runtime::Handle::try_current().is_ok() {
+            match tokio::task::spawn_blocking(move || store.get_stale_ok(&cache_key, now_unix_secs))
+                .await
+            {
+                Ok(Ok(Some(entry))) => entry,
+                Ok(Ok(None)) => return None,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "Catalog disk cache read failed; falling back to network");
+                    return None;
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "Catalog disk cache read task failed");
+                    return None;
+                }
             }
-            Err(err) => {
-                tracing::debug!(error = %err, "Catalog disk cache read task failed");
-                return None;
+        } else {
+            // Air-gapped / non-Tokio worker path (`--offline` with `net = None`):
+            // execute the SQLite read directly on the caller's blocking OS thread.
+            match store.get_stale_ok(&cache_key, now_unix_secs) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return None,
+                Err(err) => {
+                    tracing::debug!(error = %err, "Catalog disk cache read failed");
+                    return None;
+                }
             }
         };
         let expires_at = entry
             .fetched_at_unix_secs
             .saturating_add(i64::try_from(entry.ttl_secs).unwrap_or(i64::MAX));
         let remaining_secs = expires_at.saturating_sub(now_unix_secs);
-        if remaining_secs <= 0 {
-            return None;
-        }
+        let is_stale = entry.is_stale || remaining_secs <= 0;
         // Bound in-memory TTL by `entry.ttl_secs` so backward wall-clock jumps
         // cannot pin stale active-window pages in RAM indefinitely.
-        let bounded_remaining = (remaining_secs as u64).min(entry.ttl_secs);
-        let Some(page) = decode_tick_page(&entry.payload, entry.fetched_at_unix_secs) else {
+        let bounded_remaining = if is_stale {
+            0
+        } else {
+            (remaining_secs as u64).min(entry.ttl_secs)
+        };
+        let Some(page) = decode_tick_page(&entry.payload, entry.fetched_at_unix_secs, is_stale)
+        else {
             tracing::debug!(
                 cache_key = %key_for_log,
                 "Ignoring corrupt or incompatible catalog disk cache payload"
             );
             return None;
         };
-        Some((page, Duration::from_secs(bounded_remaining)))
+        Some((page, Duration::from_secs(bounded_remaining), is_stale))
+    }
+
+    async fn load_cached_stac_items(&self, item_ids: Vec<String>) -> Vec<CachedHydratedItem> {
+        let Some(store) = self.cache_store.as_ref().map(Arc::clone) else {
+            return Vec::new();
+        };
+        if item_ids.is_empty() {
+            return Vec::new();
+        }
+        let collection = self.config.catalog.collection.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            match tokio::task::spawn_blocking(move || {
+                store.get_hydrated_items(&collection, &item_ids)
+            })
+            .await
+            {
+                Ok(Ok(items)) => items,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "STAC item disk cache read failed");
+                    Vec::new()
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "STAC item disk cache read task failed");
+                    Vec::new()
+                }
+            }
+        } else {
+            match store.get_hydrated_items(&collection, &item_ids) {
+                Ok(items) => items,
+                Err(err) => {
+                    tracing::debug!(error = %err, "STAC item disk cache read failed");
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    async fn save_cached_stac_items(
+        &self,
+        items: &[StacItem],
+        fetched_at_unix_secs: i64,
+        cancel: &CancelToken,
+    ) {
+        if cancel.is_cancelled() || items.is_empty() {
+            return;
+        }
+        let Some(store) = self.cache_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let mut encoded = Vec::with_capacity(items.len());
+        for item in items {
+            // Never persist short-lived presigned query URLs or inline URL
+            // credentials (`user:pass@`) in `self_href` or asset hrefs.
+            let has_unpersistable_url = item
+                .self_href
+                .as_deref()
+                .is_some_and(|href| url_has_presigned_query(href) || url_has_userinfo(href))
+                || item
+                    .assets
+                    .iter()
+                    .any(|a| url_has_presigned_query(&a.href) || url_has_userinfo(&a.href));
+            if has_unpersistable_url {
+                continue;
+            }
+            match encode_hydrated_item(item) {
+                Ok(payload_json) => encoded.push(CachedHydratedItem {
+                    item_id: item.id.clone(),
+                    payload_json,
+                    fetched_at_unix_secs,
+                }),
+                Err(err) => {
+                    tracing::debug!(
+                        item_id = %item.id,
+                        error = %err,
+                        "Failed to encode hydrated STAC item for disk cache"
+                    );
+                }
+            }
+        }
+        if encoded.is_empty() {
+            return;
+        }
+        let collection = self.config.catalog.collection.clone();
+        let cancel_clone = cancel.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            match tokio::task::spawn_blocking(move || {
+                store.put_hydrated_items(&collection, &encoded, &cancel_clone)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "STAC item disk cache write failed");
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "STAC item disk cache write task failed");
+                }
+            }
+        } else if let Err(err) = store.put_hydrated_items(&collection, &encoded, &cancel_clone) {
+            tracing::debug!(error = %err, "STAC item disk cache write failed");
+        }
     }
 
     async fn save_disk_page(
@@ -271,18 +404,24 @@ impl EarthSearchCatalogProvider {
         };
         let fetched_at = page.fetched_at_unix_secs;
         let cancel_clone = cancel.clone();
-        match tokio::task::spawn_blocking(move || {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            match tokio::task::spawn_blocking(move || {
+                store.put(&cache_key, &payload, fetched_at, ttl_secs, &cancel_clone)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "Catalog disk cache write failed");
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "Catalog disk cache write task failed");
+                }
+            }
+        } else if let Err(err) =
             store.put(&cache_key, &payload, fetched_at, ttl_secs, &cancel_clone)
-        })
-        .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "Catalog disk cache write failed");
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "Catalog disk cache write task failed");
-            }
+            tracing::debug!(error = %err, "Catalog disk cache write failed");
         }
     }
 
@@ -326,17 +465,17 @@ impl EarthSearchCatalogProvider {
         Ok(CatalogTickPage {
             items,
             fetched_at_unix_secs,
+            is_stale: false,
         })
     }
 
     /// Discover Tier-1 ticks using an explicit `now_unix_secs` clock (used by
-    /// unit/integration tests to verify historical vs. active TTL math
-    /// deterministically).
+    /// unit/integration tests to verify historical vs. active TTL math and
+    /// stale-while-revalidate deterministically).
     ///
     /// When `allow_network` is `false` (`Pause / Metered`), checks in-memory
-    /// and persistent `CatalogCacheStore` pages only and returns
-    /// [`StacError::Offline`] on miss without entering singleflight or issuing
-    /// live STAC HTTP requests.
+    /// and persistent `CatalogCacheStore` pages (including stale rows) and
+    /// returns [`StacError::Offline`] on miss without issuing live STAC HTTP.
     pub async fn discover_month_ticks_at(
         &self,
         cell: CatalogCell,
@@ -345,42 +484,94 @@ impl EarthSearchCatalogProvider {
         allow_network: bool,
         cancel: &CancelToken,
     ) -> Result<Arc<CatalogTickPage>, StacError> {
+        let revalidate = self.is_network_available(allow_network);
+        self.discover_month_ticks_swr_at(
+            cell,
+            month,
+            now_unix_secs,
+            allow_network,
+            revalidate,
+            cancel,
+        )
+        .await
+    }
+
+    /// Discover Tier-1 ticks with explicit stale-while-revalidate control:
+    /// - `revalidate == false`: serves an expired persistent `catalog_pages`
+    ///   row immediately (`page.is_stale == true`, zero HTTP latency) so UI
+    ///   mosaics render immediately and schedule a non-blocking refresh.
+    /// - `revalidate == true`: bypasses stale disk rows and fetches fresh ticks
+    ///   from the network, returning [`StacError::Offline`] when offline
+    ///   (never returning `Ok(stale)` so callers holding the stale page never
+    ///   spin-loop revalidating).
+    pub async fn discover_month_ticks_swr_at(
+        &self,
+        cell: CatalogCell,
+        month: YearMonth,
+        now_unix_secs: i64,
+        allow_network: bool,
+        revalidate: bool,
+        cancel: &CancelToken,
+    ) -> Result<Arc<CatalogTickPage>, StacError> {
+        if cancel.is_cancelled() {
+            return Err(StacError::Cancelled);
+        }
         let page_key = CatalogPageKey {
             provider_id: self.config.provider_id.clone(),
             collection: self.config.catalog.collection.clone(),
             cell: cell.clone(),
             month,
         };
+        if let Some(cached) = self.flight_cache.get_cached(&page_key) {
+            return Ok(cached);
+        }
+
         let cache_key = page_key.cache_key();
-        if !allow_network {
+        let network_available = self.is_network_available(allow_network);
+
+        if let Some((cached_page, remaining_ttl, is_stale)) = self
+            .load_disk_page_stale_ok(cache_key.clone(), now_unix_secs)
+            .await
+        {
             if cancel.is_cancelled() {
                 return Err(StacError::Cancelled);
             }
-            if let Some(cached) = self.flight_cache.get_cached(&page_key) {
-                return Ok(cached);
-            }
-            if let Some((cached_page, remaining_ttl)) =
-                self.load_disk_page(cache_key, now_unix_secs).await
-            {
-                if cancel.is_cancelled() {
-                    return Err(StacError::Cancelled);
-                }
+            if !is_stale {
                 let page = Arc::new(cached_page);
                 self.flight_cache
                     .insert_cached(page_key, Arc::clone(&page), remaining_ttl);
                 return Ok(page);
             }
+            if !revalidate {
+                // Serve stale page immediately (0 HTTP wait for SWR or Offline
+                // Mode) without inserting into `flight_cache` so a subsequent
+                // background revalidation or online resume still refreshes.
+                return Ok(Arc::new(cached_page));
+            }
+            // `revalidate == true`: caller already holds the stale page in
+            // `DiscoverCache` and explicitly requested a network refresh. Never
+            // return `Ok(stale)` if offline — return `Err(StacError::Offline)`.
+            if !network_available {
+                return Err(StacError::Offline);
+            }
+        }
+
+        if !network_available {
             return Err(if cancel.is_cancelled() {
                 StacError::Cancelled
             } else {
                 StacError::Offline
             });
         }
+
         match self
             .flight_cache
             .get_or_fetch_with_ttl(page_key, cancel, || async move {
-                if let Some((cached_page, remaining_ttl)) =
-                    self.load_disk_page(cache_key.clone(), now_unix_secs).await
+                // Re-check disk inside leader slot in case a concurrent leader
+                // just persisted a fresh copy.
+                if let Some((cached_page, remaining_ttl, false)) = self
+                    .load_disk_page_stale_ok(cache_key.clone(), now_unix_secs)
+                    .await
                 {
                     return Ok((cached_page, remaining_ttl));
                 }
@@ -405,9 +596,19 @@ impl EarthSearchCatalogProvider {
         }
     }
 
-    async fn hydrate_items_inner(
+    /// Hydrate full [`StacItem`] records using an explicit `now_unix_secs`
+    /// clock and `allow_network` policy:
+    /// 1. Batch-checks `CatalogCacheStore::get_hydrated_items` first.
+    /// 2. Serves cached items within `stac_item_soft_ttl_secs` online, and
+    ///    serves ALL cached items regardless of soft TTL when offline or
+    ///    `!allow_network`.
+    /// 3. Issues batched `POST /search` (`ids: [...]`) strictly for cache
+    ///    misses and persists newly hydrated items back into `stac_items`.
+    pub async fn hydrate_items_at(
         &self,
         item_ids: &[String],
+        now_unix_secs: i64,
+        allow_network: bool,
         cancel: &CancelToken,
     ) -> Result<Vec<StacItem>, StacError> {
         let mut deduped = Vec::with_capacity(item_ids.len());
@@ -421,12 +622,68 @@ impl EarthSearchCatalogProvider {
         if deduped.is_empty() {
             return Ok(Vec::new());
         }
+        if cancel.is_cancelled() {
+            return Err(StacError::Cancelled);
+        }
+
+        let network_available = self.is_network_available(allow_network);
+        let mut by_id: HashMap<String, StacItem> = HashMap::with_capacity(deduped.len());
+        let mut stale_fallback: HashMap<String, StacItem> = HashMap::new();
+
+        // 1. Check persistent `stac_items` cache FIRST.
+        let cached_rows = self.load_cached_stac_items(deduped.clone()).await;
+        if cancel.is_cancelled() {
+            return Err(StacError::Cancelled);
+        }
+        for row in cached_rows {
+            let Some(item) = decode_hydrated_item(&row.payload_json) else {
+                continue;
+            };
+            if item.id != row.item_id {
+                continue;
+            }
+            let age_secs = now_unix_secs
+                .saturating_sub(row.fetched_at_unix_secs)
+                .max(0) as u64;
+            let is_fresh = age_secs < self.config.stac_item_soft_ttl_secs;
+            if is_fresh || !network_available {
+                by_id.insert(item.id.clone(), item);
+            } else {
+                stale_fallback.insert(item.id.clone(), item);
+            }
+        }
+
+        let missing_ids: Vec<String> = deduped
+            .iter()
+            .filter(|id| !by_id.contains_key(*id))
+            .cloned()
+            .collect();
+
+        if missing_ids.is_empty() {
+            return Ok(order_hydrated_items(deduped, &mut by_id));
+        }
+
+        if !network_available {
+            if !by_id.is_empty() {
+                return Ok(order_hydrated_items(deduped, &mut by_id));
+            }
+            return Err(StacError::Offline);
+        }
+
         let Some(client) = &self.client else {
+            for (id, item) in stale_fallback {
+                by_id.entry(id).or_insert(item);
+            }
+            if !by_id.is_empty() {
+                return Ok(order_hydrated_items(deduped, &mut by_id));
+            }
             return Err(StacError::Offline);
         };
 
-        let mut by_id: HashMap<String, StacItem> = HashMap::with_capacity(deduped.len());
-        for chunk in deduped.chunks(MAX_HYDRATE_BATCH_IDS) {
+        // 2. Send batched `POST /search` (`ids: [...]`) strictly for cache misses.
+        let mut newly_hydrated: Vec<StacItem> = Vec::with_capacity(missing_ids.len());
+        let mut fetch_error: Option<StacError> = None;
+        'chunks: for chunk in missing_ids.chunks(MAX_HYDRATE_BATCH_IDS) {
             let query = StacSearchQuery {
                 ids: Some(chunk.to_vec()),
                 fields_include: TIER2_INCLUDED_FIELDS
@@ -441,12 +698,22 @@ impl EarthSearchCatalogProvider {
                 ..StacSearchQuery::default()
             };
             let _permit = self.acquire_discovery_permit(cancel).await?;
-            let first = client
+            let first = match client
                 .search_async(&self.config.catalog, &query, cancel)
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) if err.is_cancelled() => return Err(StacError::Cancelled),
+                Err(err) => {
+                    fetch_error = Some(err);
+                    break 'chunks;
+                }
+            };
             let mut chunk_loaded = 0usize;
             for item in first.items {
-                if by_id.insert(item.id.clone(), item).is_none() {
+                if !by_id.contains_key(&item.id) {
+                    newly_hydrated.push(item.clone());
+                    by_id.insert(item.id.clone(), item);
                     chunk_loaded += 1;
                 }
             }
@@ -456,11 +723,21 @@ impl EarthSearchCatalogProvider {
                 if chunk_loaded >= chunk.len() || page_count >= MAX_TIER2_CHUNK_PAGES {
                     break;
                 }
-                let page = client
+                let page = match client
                     .search_next_async(&self.config.catalog, &query, &link, cancel)
-                    .await?;
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(err) if err.is_cancelled() => return Err(StacError::Cancelled),
+                    Err(err) => {
+                        fetch_error = Some(err);
+                        break 'chunks;
+                    }
+                };
                 for item in page.items {
-                    if by_id.insert(item.id.clone(), item).is_none() {
+                    if !by_id.contains_key(&item.id) {
+                        newly_hydrated.push(item.clone());
+                        by_id.insert(item.id.clone(), item);
                         chunk_loaded += 1;
                     }
                 }
@@ -470,14 +747,40 @@ impl EarthSearchCatalogProvider {
             drop(_permit);
         }
 
-        let mut ordered = Vec::with_capacity(by_id.len());
-        for id in deduped {
-            if let Some(item) = by_id.remove(&id) {
-                ordered.push(item);
+        // 3. Persist any newly hydrated items BEFORE handling a chunk/page
+        //    error so completed batches are never lost on transient failures.
+        if !newly_hydrated.is_empty() {
+            self.save_cached_stac_items(&newly_hydrated, now_unix_secs, cancel)
+                .await;
+        }
+
+        // 4. On a non-cancel HTTP/offline error, merge any stale cached items
+        //    and return cached/partial results when non-empty so cached scenes
+        //    still open cleanly while unreturned misses fail on the caller.
+        if let Some(err) = fetch_error {
+            for (id, item) in stale_fallback.drain() {
+                by_id.entry(id).or_insert(item);
+            }
+            if by_id.is_empty() {
+                return Err(err);
             }
         }
-        Ok(ordered)
+
+        Ok(order_hydrated_items(deduped, &mut by_id))
     }
+}
+
+fn order_hydrated_items(
+    deduped: Vec<String>,
+    by_id: &mut HashMap<String, StacItem>,
+) -> Vec<StacItem> {
+    let mut ordered = Vec::with_capacity(by_id.len());
+    for id in deduped {
+        if let Some(item) = by_id.remove(&id) {
+            ordered.push(item);
+        }
+    }
+    ordered
 }
 
 impl CatalogProvider for EarthSearchCatalogProvider {
@@ -503,12 +806,40 @@ impl CatalogProvider for EarthSearchCatalogProvider {
         })
     }
 
+    fn discover_month_ticks_swr<'a>(
+        &'a self,
+        cell: CatalogCell,
+        month: YearMonth,
+        allow_network: bool,
+        revalidate: bool,
+        cancel: &'a CancelToken,
+    ) -> CatalogBoxFuture<'a, Result<Arc<CatalogTickPage>, StacError>> {
+        Box::pin(async move {
+            let now = current_unix_secs();
+            self.discover_month_ticks_swr_at(cell, month, now, allow_network, revalidate, cancel)
+                .await
+        })
+    }
+
     fn hydrate_items<'a>(
         &'a self,
         item_ids: &'a [String],
         cancel: &'a CancelToken,
     ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>> {
-        Box::pin(self.hydrate_items_inner(item_ids, cancel))
+        self.hydrate_items_with_policy(item_ids, true, cancel)
+    }
+
+    fn hydrate_items_with_policy<'a>(
+        &'a self,
+        item_ids: &'a [String],
+        allow_network: bool,
+        cancel: &'a CancelToken,
+    ) -> CatalogBoxFuture<'a, Result<Vec<StacItem>, StacError>> {
+        Box::pin(async move {
+            let now = current_unix_secs();
+            self.hydrate_items_at(item_ids, now, allow_network, cancel)
+                .await
+        })
     }
 
     fn clear_memory_cache(&self) {
@@ -619,6 +950,128 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             TIER1_EXCLUDED_FIELDS
+        );
+    }
+
+    #[test]
+    fn save_cached_stac_items_rejects_presigned_and_userinfo_in_self_href_and_assets() {
+        use std::sync::Mutex;
+
+        use veldmap_core::sync::lock_unpoisoned;
+
+        use crate::catalog::{CatalogCacheEntry, CatalogCacheError};
+        use crate::stac::StacAsset;
+
+        #[derive(Default)]
+        struct RecordingStore {
+            saved_ids: Mutex<Vec<String>>,
+        }
+
+        impl CatalogCacheStore for RecordingStore {
+            fn get(
+                &self,
+                _key: &str,
+                _now_unix_secs: i64,
+            ) -> Result<Option<CatalogCacheEntry>, CatalogCacheError> {
+                Ok(None)
+            }
+
+            fn put(
+                &self,
+                _key: &str,
+                _payload: &[u8],
+                _fetched_at_unix_secs: i64,
+                _ttl_secs: u64,
+                _cancel: &CancelToken,
+            ) -> Result<(), CatalogCacheError> {
+                Ok(())
+            }
+
+            fn put_hydrated_items(
+                &self,
+                _collection: &str,
+                items: &[CachedHydratedItem],
+                _cancel: &CancelToken,
+            ) -> Result<(), CatalogCacheError> {
+                let mut ids = lock_unpoisoned(&self.saved_ids);
+                for item in items {
+                    ids.push(item.item_id.clone());
+                }
+                Ok(())
+            }
+        }
+
+        let make_item = |id: &str, self_href: Option<&str>, asset_href: &str| StacItem {
+            id: id.to_owned(),
+            collection: Some("sentinel-2-l2a".to_owned()),
+            self_href: self_href.map(str::to_owned),
+            datetime: Some("2025-07-12T10:20:31Z".to_owned()),
+            cloud_cover: Some(1.0),
+            nodata_percentage: None,
+            platform: None,
+            mgrs_tile: None,
+            processing_level: None,
+            bbox: None,
+            geometry: None,
+            assets: vec![StacAsset {
+                key: "red".to_owned(),
+                title: None,
+                href: asset_href.to_owned(),
+                media_type: None,
+                roles: Vec::new(),
+                eo_bands: Vec::new(),
+                gsd: None,
+                raster_bands: Vec::new(),
+            }],
+        };
+
+        let store = Arc::new(RecordingStore::default());
+        let provider = EarthSearchCatalogProvider::new(
+            None,
+            EarthSearchCatalogConfig::default(),
+            Some(Arc::clone(&store) as Arc<dyn CatalogCacheStore>),
+        );
+        let cancel = CancelToken::new();
+        let items = vec![
+            make_item(
+                "PRESIGNED_SELF",
+                Some("https://stac.example/items/1?X-Amz-Signature=secret"),
+                "https://public.example/b04.tif",
+            ),
+            make_item(
+                "USERINFO_SELF",
+                Some("https://user:pass@stac.example/items/2"),
+                "https://public.example/b04.tif",
+            ),
+            make_item(
+                "PRESIGNED_ASSET",
+                Some("https://stac.example/items/3"),
+                "https://storage.example/b04.tif?sig=secret",
+            ),
+            make_item(
+                "USERINFO_ASSET",
+                Some("https://stac.example/items/4"),
+                "https://user:pass@storage.example/b04.tif",
+            ),
+            make_item(
+                "CLEAN_PUBLIC",
+                Some("https://stac.example/items/clean"),
+                "https://public.example/clean_b04.tif",
+            ),
+        ];
+
+        // Poll synchronously outside Tokio (zero-Tokio path!).
+        let mut fut = Box::pin(provider.save_cached_stac_items(&items, 1_752_500_000, &cancel));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(())
+        ));
+
+        assert_eq!(
+            *lock_unpoisoned(&store.saved_ids),
+            vec!["CLEAN_PUBLIC".to_owned()]
         );
     }
 }

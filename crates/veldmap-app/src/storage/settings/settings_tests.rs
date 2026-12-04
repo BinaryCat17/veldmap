@@ -213,6 +213,7 @@ fn gpu_tile_cache_cap_clamps_persists_and_defaults_when_omitted() {
     assert_eq!(loaded.stac, StacSettings::default());
     assert!(loaded.show_graticule);
     assert_eq!(loaded.disk_cache_max_mb, DEFAULT_DISK_CACHE_MAX_MB);
+    assert_eq!(loaded.disk_cache_max_mb, 2048);
 }
 
 #[test]

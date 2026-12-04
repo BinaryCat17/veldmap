@@ -3,6 +3,7 @@
 //! [`crate::TileDiskCache`] and [`crate::CatalogDiskCache`].
 
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode};
@@ -98,6 +99,21 @@ pub(crate) fn apply_pragmas(
     Ok(())
 }
 
+/// Apply SQLite per-connection read/write performance tuning PRAGMAs:
+/// - `cache_size` (negative KiB budget, e.g. `-32768` = `32 MiB`, `-16384` = `16 MiB`)
+/// - best-effort `mmap_size` (bytes, safely ignored when unsupported or in-memory).
+pub(crate) fn apply_perf_pragmas(
+    conn: &Connection,
+    cache_size_kib: i64,
+    mmap_size_bytes: i64,
+) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "cache_size", cache_size_kib)?;
+    if mmap_size_bytes > 0 {
+        let _ = conn.pragma_update(None, "mmap_size", mmap_size_bytes);
+    }
+    Ok(())
+}
+
 /// Delete any existing SQLite database and WAL/SHM sidecar files at `path`,
 /// open a fresh writer connection, and run `init` on it.
 pub(crate) fn recreate_file_db<F>(
@@ -156,14 +172,47 @@ pub(crate) fn current_unix_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Advance a monotonic millisecond timestamp strictly beyond `prev_ms`, using
-/// [`current_unix_ms`] when ahead or `prev_ms.saturating_add(1)` otherwise so
-/// backward system-clock jumps never invert LRU order.
-pub(crate) fn advance_monotonic_ms(prev_ms: i64) -> i64 {
-    let now = current_unix_ms();
-    if now > prev_ms {
-        now
-    } else {
-        prev_ms.saturating_add(1)
+/// Strictly monotonic millisecond clock seeded from SQLite's persisted
+/// `MAX(last_used_ms)` so concurrent readers/writers never need a write lock to
+/// stamp LRU timestamps and backward system-clock jumps never invert LRU order.
+pub(crate) struct MonotonicClock {
+    last_ts_ms: AtomicI64,
+}
+
+impl MonotonicClock {
+    pub(crate) fn new(seed_ms: i64) -> Self {
+        Self {
+            last_ts_ms: AtomicI64::new(seed_ms),
+        }
+    }
+
+    pub(crate) fn next_ms(&self) -> i64 {
+        let now = current_unix_ms();
+        let mut prev = self.last_ts_ms.load(Ordering::Relaxed);
+        loop {
+            let next = if now > prev {
+                now
+            } else {
+                prev.saturating_add(1)
+            };
+            match self.last_ts_ms.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    pub(crate) fn reset(&self, seed_ms: i64) {
+        self.last_ts_ms.store(seed_ms, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_ms(&self) -> i64 {
+        self.last_ts_ms.load(Ordering::Acquire)
     }
 }

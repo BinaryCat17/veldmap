@@ -13,10 +13,13 @@ use tokio::sync::Notify;
 use veldmap_core::io::{ByteSource, IoError};
 use veldmap_core::sync::CancelToken;
 use veldmap_net::{
-    HttpRangeConfig, HttpRangeSource, NetConfig, NetContext, RANGE_BLOCK_SIZE, RangeOpenError,
+    CogHeaderCache, HttpRangeConfig, HttpRangeSource, NetConfig, NetContext, RANGE_BLOCK_SIZE,
+    RangeOpenError,
 };
 
 use veldmap_net::test_support::{MockHttpServer, write_http_response};
+
+use crate::common::InMemoryCogHeaderCache;
 
 #[derive(Clone, Debug)]
 struct RecordedReq {
@@ -725,4 +728,119 @@ fn release_head_pin_migrates_complete_and_eof_blocks_never_partial_non_eof_tails
         "PrefetchPin acquired before release_head_pin must keep block 0 pinned"
     );
     drop(pre_pin);
+}
+
+#[test]
+fn cog_header_cache_enables_zero_rtt_offline_open_and_invalidates_on_412() {
+    let payload = pattern_bytes(384 * 1024);
+    let state = MockRangeState::new(payload.clone(), Some("\"cog-v1\""));
+    let server = MockRangeServer::start(Arc::clone(&state));
+    let public_url = format!("http://{}/scene/B04.tif", server._server.addr());
+    let header_cache = Arc::new(InMemoryCogHeaderCache::default());
+    let net = test_net(2 * 1024 * 1024);
+    net.set_cog_header_cache(Some(Arc::clone(&header_cache) as Arc<dyn CogHeaderCache>));
+    let cancel = CancelToken::new();
+
+    // 1. Cold open of a public unauthenticated URL issues 1 HTTP head probe and
+    //    persists into CogHeaderCache.
+    let cold = HttpRangeSource::open(
+        Arc::clone(&net),
+        &public_url,
+        HttpRangeConfig::default(),
+        &cancel,
+    )
+    .expect("cold open");
+    assert_eq!(state.request_count(), 1);
+    let canonical = cold.canonical_url().to_owned();
+    let fp_cold = cold.fingerprint();
+    assert!(
+        header_cache.contains(&canonical),
+        "cold open with strong ETag must populate cog_headers cache"
+    );
+
+    // 0-byte 416 object MUST NOT be written to `cog_headers`.
+    let empty_server = MockRangeServer::start(MockRangeState::new(Vec::new(), Some("\"empty\"")));
+    let empty_url = format!("http://{}/scene/empty.tif", empty_server._server.addr());
+    let empty_src = HttpRangeSource::open(
+        Arc::clone(&net),
+        &empty_url,
+        HttpRangeConfig::default(),
+        &cancel,
+    )
+    .expect("open 0-byte 416");
+    assert!(!header_cache.contains(empty_src.canonical_url()));
+
+    // 2. Flip NetContext OFFLINE AND set allow_network=false: reopening the same
+    //    COG MUST succeed in < 1 ms with ZERO HTTP requests, yield the exact
+    //    same SourceFingerprint, and serve head bytes strictly from RAM!
+    net.set_offline(true);
+    let warm_offline = HttpRangeSource::open(
+        Arc::clone(&net),
+        &public_url,
+        HttpRangeConfig {
+            allow_network: false,
+            ..HttpRangeConfig::default()
+        },
+        &cancel,
+    )
+    .expect("warm offline open from cog_headers cache");
+    assert_eq!(
+        state.request_count(),
+        1,
+        "warm cached open must issue 0 HTTP requests"
+    );
+    assert_eq!(warm_offline.http_requests(), 0);
+    assert_eq!(warm_offline.len(), payload.len() as u64);
+    assert_eq!(warm_offline.strong_etag(), Some("\"cog-v1\""));
+    assert_eq!(warm_offline.fingerprint(), fp_cold);
+
+    let mut head_buf = vec![0u8; 8192];
+    warm_offline
+        .read_exact_at(0, &mut head_buf, &cancel)
+        .expect("read cached head probe offline");
+    assert_eq!(head_buf, payload[..8192]);
+    assert_eq!(state.request_count(), 1);
+
+    // An uncached URL while offline or allow_network=false fails cleanly with Offline.
+    let uncached_err = HttpRangeSource::open(
+        Arc::clone(&net),
+        &format!("http://{}/uncached.tif", server._server.addr()),
+        HttpRangeConfig::default(),
+        &cancel,
+    )
+    .expect_err("uncached offline open must fail");
+    assert!(matches!(uncached_err, RangeOpenError::Offline));
+    assert_eq!(state.request_count(), 1);
+
+    // 3. Complete open (`release_head_pin()`), return online, and rotate the
+    //    server ETag to `"cog-v2"` so a subsequent block fetch past the 256 KiB
+    //    head receives `412 Precondition Failed`: HttpRangeSource MUST
+    //    automatically invalidate `cog_headers`!
+    warm_offline.release_head_pin();
+    net.set_offline(false);
+    *state.etag.lock().expect("lock") = Some("\"cog-v2\"".to_owned());
+    let mut tail_buf = [0u8; 64];
+    let err = warm_offline
+        .read_exact_at(300 * 1024, &mut tail_buf, &cancel)
+        .expect_err("ETag change must trigger 412 Precondition Failed");
+    assert!(
+        err.to_string().contains("412"),
+        "expected HTTP 412 error, got: {err}"
+    );
+    assert!(
+        !header_cache.contains(&canonical),
+        "412 Precondition Failed must automatically invalidate cog_headers entry"
+    );
+    assert!(header_cache.invalidations() >= 1);
+
+    // 4. Subsequent open re-probes over HTTP and caches the new `"cog-v2"` ETag!
+    let reopened = HttpRangeSource::open(
+        Arc::clone(&net),
+        &public_url,
+        HttpRangeConfig::default(),
+        &cancel,
+    )
+    .expect("reopen after 412 invalidation");
+    assert_eq!(reopened.strong_etag(), Some("\"cog-v2\""));
+    assert!(header_cache.contains(&canonical));
 }

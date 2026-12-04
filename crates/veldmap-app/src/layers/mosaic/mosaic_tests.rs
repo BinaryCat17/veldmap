@@ -11,7 +11,7 @@ use veldmap_net::{
 
 use crate::layers::mosaic::catalog_mosaic::{
     CatalogMosaicCompareMode, CatalogMosaicEdit, CatalogMosaicOpenRequest, CatalogSceneSlotKey,
-    CatalogTemporalMosaic,
+    CatalogTemporalMosaic, HydrateMissDisposition,
 };
 use crate::layers::mosaic::planner::{
     ANALYTICAL_MAX_MGRS_TILES, ANALYTICAL_MAX_MPP, CatalogCascadeDecision, CatalogMosaicLens,
@@ -424,6 +424,7 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
             Ok(Arc::new(CatalogTickPage {
                 items: vec![make_tick(&id_b, "2025-07-15T10:00:00Z", Some(5.0), tile)],
                 fetched_at_unix_secs: 0,
+                is_stale: false,
             })),
         );
         mosaic.on_discover_complete(
@@ -432,6 +433,7 @@ fn catalog_mosaic_enforces_concurrent_open_cap_retry_backoff_and_epoch_pinning()
             Ok(Arc::new(CatalogTickPage {
                 items: vec![make_tick(&id_a, "2025-06-15T10:00:00Z", Some(5.0), tile)],
                 fetched_at_unix_secs: 0,
+                is_stale: false,
             })),
         );
     }
@@ -560,8 +562,9 @@ fn catalog_mosaic_offline_and_errors_never_leak_slots_or_spin_retry_and_set_lens
         "failed Tier-1 discover must not spin-retry until RetryFailed"
     );
 
-    // 3. Offline `allow_network = false` never leaks `in_flight_hydrate` or `Loading` slots;
-    //    returning online immediately schedules hydration, and Tier-2 Err stops spin-loop.
+    // 3. Offline `allow_network = false` probes persistent `stac_items` & `cog_headers`
+    //    caches without issuing HTTP; offline misses suppress spin-loops until returning
+    //    online, and Tier-2 Err online stops spin-loop until RetryFailed.
     let _ = mosaic.apply_edit(CatalogMosaicEdit::RetryFailed);
     mosaic.on_discover_complete(
         "32TLS".to_owned(),
@@ -569,6 +572,7 @@ fn catalog_mosaic_offline_and_errors_never_leak_slots_or_spin_retry_and_set_lens
         Ok(Arc::new(CatalogTickPage {
             items: Vec::new(),
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
     );
     mosaic.on_discover_complete(
@@ -582,22 +586,38 @@ fn catalog_mosaic_offline_and_errors_never_leak_slots_or_spin_retry_and_set_lens
                 "32TLS",
             )],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
     );
     let w_off = mosaic.take_pending_work(true, false, &cancel, || {
         seq += 1;
         seq
     });
-    assert!(w_off.hydrates.is_empty());
+    assert_eq!(w_off.hydrates.len(), 1);
+    assert!(
+        !w_off.hydrates[0].allow_network,
+        "offline hydrate must carry allow_network=false to read cached stac_items only"
+    );
     assert!(w_off.scene_opens.is_empty());
+    // Offline hydrate miss clears in-flight state and suppresses spin-re-dispatch.
+    mosaic.on_hydrate_offline_miss(w_off.hydrates[0].seq, &w_off.hydrates[0].item_ids);
     assert_eq!(mosaic.to_summary().hydrating_items, 0);
     assert_eq!(mosaic.to_summary().loading_scenes, 0);
+    let w_off_again = mosaic.take_pending_work(true, false, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_off_again.hydrates.is_empty(),
+        "offline hydrate miss must not spin re-dispatching while offline"
+    );
 
     let w_on = mosaic.take_pending_work(true, true, &cancel, || {
         seq += 1;
         seq
     });
     assert_eq!(w_on.hydrates.len(), 1);
+    assert!(w_on.hydrates[0].allow_network);
     let hyd = &w_on.hydrates[0];
     assert!(mosaic.on_hydrate_complete(hyd.seq, &hyd.item_ids, Err("502 bad gateway".to_owned())));
     let w_after_err = mosaic.take_pending_work(true, true, &cancel, || {
@@ -707,6 +727,7 @@ fn discover_cache_revalidates_expired_active_pages_online_and_preserves_stale_pa
         Ok(Arc::new(CatalogTickPage {
             items: Vec::new(),
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         now_unix,
@@ -722,6 +743,7 @@ fn discover_cache_revalidates_expired_active_pages_online_and_preserves_stale_pa
                 "32TLS",
             )],
             fetched_at_unix_secs: now_unix - 100,
+            is_stale: false,
         })),
         t0,
         now_unix,
@@ -825,6 +847,7 @@ fn catalog_mosaic_projects_deduplicated_cloud_ticks_winning_center_date_and_date
                 "32TLS",
             )],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -848,6 +871,7 @@ fn catalog_mosaic_projects_deduplicated_cloud_ticks_winning_center_date_and_date
                 ),
             ],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -873,6 +897,7 @@ fn catalog_mosaic_projects_deduplicated_cloud_ticks_winning_center_date_and_date
                 ),
             ],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -888,6 +913,7 @@ fn catalog_mosaic_projects_deduplicated_cloud_ticks_winning_center_date_and_date
                 "33UXP",
             )],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -951,6 +977,7 @@ fn catalog_mosaic_frame_snapshot_detects_in_place_tick_cloud_and_interior_date_c
                 make_tick("S2_A3", "2025-07-25T10:00:00Z", Some(20.0), "32TLS"),
             ],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -965,6 +992,7 @@ fn catalog_mosaic_frame_snapshot_detects_in_place_tick_cloud_and_interior_date_c
                 make_tick("S2_B3", "2025-07-25T10:00:00Z", Some(20.0), "32TLT"),
             ],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -1171,6 +1199,7 @@ fn take_pending_work_opens_scenes_breadth_first_across_visible_mgrs_tiles() {
                 make_tick("S2_TLS_BASE", "2025-07-10T10:00:00Z", Some(25.0), "32TLS"),
             ],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -1185,6 +1214,7 @@ fn take_pending_work_opens_scenes_breadth_first_across_visible_mgrs_tiles() {
                 make_tick("S2_TLT_BASE", "2025-07-10T10:00:00Z", Some(28.0), "32TLT"),
             ],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -1356,6 +1386,7 @@ fn no_clear_imagery_flag_and_too_coarse_suppresses_stale_ticks() {
                 "32TLS",
             )],
             fetched_at_unix_secs: 0,
+            is_stale: false,
         })),
         t0,
         1_752_600_000,
@@ -1556,5 +1587,364 @@ fn cloud_free_composite_excludes_off_viewport_slivers_centers_window_and_exclude
         viewport_geo_bbox_for_camera(&dateline_cam, 1280, 800),
         None,
         "antimeridian-crossing viewport must return None to fall back gracefully"
+    );
+}
+
+#[test]
+fn stale_disk_page_renders_immediately_and_schedules_background_revalidation_only_when_online() {
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let july = YearMonth::new(2025, 7).expect("july");
+    let june = YearMonth::new(2025, 6).expect("june");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            qa_mask_enabled: false,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    mosaic.set_test_viewport_state(vec!["32TLS".to_owned()], CatalogStreamKind::Visual);
+
+    let t0 = Instant::now();
+    let now_unix = target.to_unix_secs_noon();
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+
+    // 1. Warm restart: initial discovery emits `revalidate = false`.
+    let w_init = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(w_init.discovers.iter().all(|d| !d.revalidate));
+
+    // 2. Deliver a fresh June page and a STALE July page (`is_stale = true`).
+    assert!(mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        june,
+        Ok(Arc::new(CatalogTickPage {
+            items: Vec::new(),
+            fetched_at_unix_secs: now_unix - 10,
+            is_stale: false,
+        })),
+        t0,
+        now_unix,
+    ));
+    assert!(mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::new(CatalogTickPage {
+            items: vec![make_tick(
+                "S2_STALE_WARM_1",
+                "2025-07-15T10:00:00Z",
+                Some(4.0),
+                "32TLS",
+            )],
+            fetched_at_unix_secs: now_unix - 7_200,
+            is_stale: true,
+        })),
+        t0,
+        now_unix,
+    ));
+
+    // Planned scenes populate immediately from the stale page!
+    assert_eq!(mosaic.planned_epoch_b().len(), 1);
+    assert_eq!(mosaic.planned_epoch_b()[0].key.item_id, "S2_STALE_WARM_1");
+
+    // 3. Offline / Metered (`allow_network = false`): NO background refresh is
+    //    scheduled, while cached Tier-2 hydration & scene open proceed!
+    let w_offline = mosaic.take_pending_work_at(true, false, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_offline.discovers.is_empty(),
+        "stale page must NOT revalidate while Offline or Metered"
+    );
+    assert_eq!(w_offline.hydrates.len(), 1);
+    assert!(!w_offline.hydrates[0].allow_network);
+
+    // Hydrate from cached `stac_items` -> scene open emits with `allow_network = false`!
+    let hyd = &w_offline.hydrates[0];
+    assert!(mosaic.on_hydrate_complete_with_policy(
+        hyd.seq,
+        &hyd.item_ids,
+        Ok(vec![make_s2_stac_item("S2_STALE_WARM_1")]),
+        HydrateMissDisposition::MarkOfflineMissed,
+    ));
+    let w_open_off = mosaic.take_pending_work_at(true, false, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_open_off.scene_opens.len(), 1);
+    assert!(!w_open_off.scene_opens[0].allow_network);
+    // Simulate offline `cog_headers` miss -> clears Loading and suppresses spin-loop!
+    let open_req = &w_open_off.scene_opens[0];
+    assert!(mosaic.on_scene_open_offline_miss(open_req.slot_key.clone(), open_req.open_seq));
+    let w_open_off2 = mosaic.take_pending_work_at(true, false, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_open_off2.scene_opens.is_empty(),
+        "offline scene open miss must not spin while offline"
+    );
+
+    // 4. Online (`allow_network = true`): immediately schedules non-blocking
+    //    background revalidation (`revalidate = true`) for stale July ONLY,
+    //    AND unblocks the previously offline-missed scene open!
+    let w_online = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_online.discovers.len(), 1);
+    assert_eq!(w_online.discovers[0].month, july);
+    assert!(w_online.discovers[0].revalidate);
+    assert!(w_online.discovers[0].allow_network);
+    assert_eq!(w_online.scene_opens.len(), 1);
+    assert!(w_online.scene_opens[0].allow_network);
+}
+
+#[test]
+fn revalidate_true_stale_or_503_completions_retain_stale_ticks_and_never_spin() {
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let july = YearMonth::new(2025, 7).expect("july");
+    let june = YearMonth::new(2025, 6).expect("june");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            qa_mask_enabled: false,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    mosaic.set_test_viewport_state(vec!["32TLS".to_owned()], CatalogStreamKind::Visual);
+
+    let t0 = Instant::now();
+    let now_unix = target.to_unix_secs_noon();
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+
+    // Initial load: fresh June + stale July (`is_stale = true`).
+    let _ = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        june,
+        Ok(Arc::new(CatalogTickPage {
+            items: Vec::new(),
+            fetched_at_unix_secs: now_unix - 10,
+            is_stale: false,
+        })),
+        t0,
+        now_unix,
+    ));
+    let stale_july = Arc::new(CatalogTickPage {
+        items: vec![make_tick(
+            "S2_STALE_KEEP",
+            "2025-07-15T10:00:00Z",
+            Some(3.0),
+            "32TLS",
+        )],
+        fetched_at_unix_secs: now_unix - 7_200,
+        is_stale: true,
+    });
+    assert!(mosaic.on_discover_complete_at(
+        "32TLS".to_owned(),
+        july,
+        Ok(Arc::clone(&stale_july)),
+        t0,
+        now_unix,
+    ));
+    assert_eq!(mosaic.planned_epoch_b().len(), 1);
+    assert_eq!(mosaic.planned_epoch_b()[0].key.item_id, "S2_STALE_KEEP");
+
+    // 1. Online triggers `revalidate = true` for stale July.
+    let w_reval1 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_reval1.discovers.len(), 1);
+    assert!(w_reval1.discovers[0].revalidate);
+
+    // Defense-in-depth: even if a provider erroneously returns `Ok(stale)` for
+    // `revalidate == true`, CatalogTemporalMosaic MUST retain stale ticks and
+    // NEVER re-arm a `Duration::ZERO` refetch spin-loop!
+    assert!(mosaic.on_discover_complete_with_revalidate(
+        "32TLS".to_owned(),
+        july,
+        true,
+        Ok(Arc::clone(&stale_july)),
+        t0,
+        now_unix,
+    ));
+    assert_eq!(mosaic.planned_epoch_b().len(), 1);
+    assert_eq!(mosaic.planned_epoch_b()[0].key.item_id, "S2_STALE_KEEP");
+    let w_no_spin1 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_no_spin1.discovers.is_empty(),
+        "revalidate=true + Ok(stale) MUST NOT spin re-fetching"
+    );
+
+    // 2. Retry clears failed marker -> emits `revalidate = true` again; now
+    //    complete with `Err("HTTP 503")` -> retains stale ticks AND zero spin!
+    let (retried, _) = mosaic.apply_edit(CatalogMosaicEdit::RetryFailed);
+    assert!(retried);
+    let w_reval2 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_reval2.discovers.len(), 1);
+    assert!(w_reval2.discovers[0].revalidate);
+    assert!(mosaic.on_discover_complete_with_revalidate(
+        "32TLS".to_owned(),
+        july,
+        true,
+        Err("HTTP 503 Service Unavailable".to_owned()),
+        t0,
+        now_unix,
+    ));
+    assert_eq!(mosaic.planned_epoch_b().len(), 1);
+    assert_eq!(mosaic.planned_epoch_b()[0].key.item_id, "S2_STALE_KEEP");
+    let w_no_spin2 = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_no_spin2.discovers.is_empty(),
+        "revalidate=true + Err(503) MUST retain stale ticks and NOT spin"
+    );
+}
+
+#[test]
+fn partial_offline_hydrate_race_retries_missing_online_and_failed_hydrate_ids_prune_on_pan() {
+    let target = UtcDate::new(2025, 7, 15).expect("target");
+    let july = YearMonth::new(2025, 7).expect("july");
+    let june = YearMonth::new(2025, 6).expect("june");
+    let mut clock = SceneClock::from_utc_date(target);
+    clock.set_mode(SceneTemporalMode::SinglePass);
+
+    let mut mosaic = CatalogTemporalMosaic::from_request(
+        CatalogMosaicOpenRequest {
+            lens: CatalogMosaicLens::TrueColor,
+            qa_mask_enabled: false,
+            ..CatalogMosaicOpenRequest::default()
+        },
+        clock,
+    );
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned(), "32TLT".to_owned()],
+        CatalogStreamKind::Visual,
+    );
+
+    let t0 = Instant::now();
+    let now_unix = target.to_unix_secs_noon();
+    let cancel = CancelToken::new();
+    let mut seq = 1u64;
+
+    for (tile, id) in [("32TLS", "S2_TILE_A"), ("32TLT", "S2_TILE_B")] {
+        let _ = mosaic.on_discover_complete_at(
+            tile.to_owned(),
+            june,
+            Ok(Arc::new(CatalogTickPage {
+                items: Vec::new(),
+                fetched_at_unix_secs: now_unix - 10,
+                is_stale: false,
+            })),
+            t0,
+            now_unix,
+        );
+        let _ = mosaic.on_discover_complete_at(
+            tile.to_owned(),
+            july,
+            Ok(Arc::new(CatalogTickPage {
+                items: vec![make_tick(id, "2025-07-15T10:00:00Z", Some(2.0), tile)],
+                fetched_at_unix_secs: now_unix - 10,
+                is_stale: false,
+            })),
+            t0,
+            now_unix,
+        );
+    }
+
+    // 1. Offline / Paused cache-only hydration requests both IDs.
+    let w_off = mosaic.take_pending_work_at(true, false, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_off.hydrates.len(), 1);
+    let hyd = &w_off.hydrates[0];
+    assert!(!hyd.allow_network);
+    assert_eq!(hyd.item_ids.len(), 2);
+
+    // Partial hit arrives AFTER returning online (`RetryOnline`): `S2_TILE_A`
+    // caches cleanly while missing `S2_TILE_B` is NOT marked failed or offline-missed!
+    assert!(mosaic.on_hydrate_complete_with_policy(
+        hyd.seq,
+        &hyd.item_ids,
+        Ok(vec![make_s2_stac_item("S2_TILE_A")]),
+        HydrateMissDisposition::RetryOnline,
+    ));
+
+    // Next online sync opens `S2_TILE_A` AND immediately re-hydrates `S2_TILE_B`!
+    let w_on = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_on.scene_opens.len(), 1);
+    assert_eq!(w_on.scene_opens[0].slot_key.item_id, "S2_TILE_A");
+    assert_eq!(w_on.hydrates.len(), 1);
+    assert_eq!(w_on.hydrates[0].item_ids, vec!["S2_TILE_B".to_owned()]);
+    assert!(w_on.hydrates[0].allow_network);
+
+    // 2. Online failure marks `S2_TILE_B` in `failed_hydrate_ids` (no spin while
+    //    on-screen), then panning away prunes `failed_hydrate_ids`, so panning
+    //    back cleanly retries `S2_TILE_B`!
+    let hyd_b = &w_on.hydrates[0];
+    assert!(mosaic.on_hydrate_complete_with_policy(
+        hyd_b.seq,
+        &hyd_b.item_ids,
+        Err("503 Service Unavailable".to_owned()),
+        HydrateMissDisposition::MarkFailed,
+    ));
+    let w_suppressed = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert!(
+        w_suppressed.hydrates.is_empty(),
+        "failed_hydrate_ids must suppress spin while tile remains active"
+    );
+
+    // Pan away from 32TLT -> `take_pending_work_at` prunes `S2_TILE_B` from `failed_hydrate_ids`.
+    mosaic.set_test_viewport_state(vec!["32TLS".to_owned()], CatalogStreamKind::Visual);
+    let _ = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+
+    // Pan back to include 32TLT -> `S2_TILE_B` retries cleanly!
+    mosaic.set_test_viewport_state(
+        vec!["32TLS".to_owned(), "32TLT".to_owned()],
+        CatalogStreamKind::Visual,
+    );
+    let w_pan_back = mosaic.take_pending_work_at(true, true, t0, &cancel, || {
+        seq += 1;
+        seq
+    });
+    assert_eq!(w_pan_back.hydrates.len(), 1);
+    assert_eq!(
+        w_pan_back.hydrates[0].item_ids,
+        vec!["S2_TILE_B".to_owned()]
     );
 }

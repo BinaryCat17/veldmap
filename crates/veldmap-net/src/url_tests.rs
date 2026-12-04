@@ -179,6 +179,16 @@ fn canonical_endpoint_origin_and_query_fragment_helpers_work() {
         "https://example.com/a.tif?band=4&format=cog"
     ));
     assert!(!url_has_presigned_query("https://example.com/a.tif"));
+
+    assert!(url_has_userinfo("https://user:pass@example.com/a.tif"));
+    assert!(url_has_userinfo("http://user@example.com:8080/a.tif"));
+    assert!(url_has_userinfo("https://@example.com/a.tif"));
+    assert!(url_has_userinfo("https://user:p@ss@[::1]:8443/a.tif"));
+    assert!(url_has_userinfo("s3://key:secret@bucket/a.tif"));
+    assert!(!url_has_userinfo("https://example.com/a.tif"));
+    assert!(!url_has_userinfo("https://example.com/path/@foo/a.tif"));
+    assert!(!url_has_userinfo("https://example.com/a.tif?email=a@b.com"));
+    assert!(!url_has_userinfo("https://example.com/a.tif#@frag"));
 }
 
 #[test]

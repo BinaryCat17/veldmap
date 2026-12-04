@@ -760,6 +760,7 @@ mod tests {
             disk_cache: None,
             tile_writer: None,
             net: Some(Arc::clone(&net)), // started offline
+            cog_header_cache: None,
             fast_pool: fast_pool.handle(),
             bulk_pool: bulk_pool.handle(),
             remote_pool: remote_pool.handle(),

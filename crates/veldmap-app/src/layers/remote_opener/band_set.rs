@@ -133,12 +133,13 @@ pub(super) enum ValidatedBandAsset {
         band: BandKey,
     },
     Remote {
-        net: Arc<NetContext>,
+        net: Option<Arc<NetContext>>,
         label: String,
         url: String,
         meta: Box<RemoteAssetMeta>,
         extra_headers: Vec<(String, String)>,
         external_bands: Vec<ExternalBandMeta>,
+        allow_network: bool,
         band: BandKey,
     },
     DemMosaic {
@@ -162,6 +163,8 @@ fn validate_band_math_asset(
     runtime: &OverlayRuntime,
     spec: BandMathAssetOpenSpec,
     is_qa: bool,
+    require_online: bool,
+    allow_network: bool,
 ) -> Result<ValidatedBandAsset, String> {
     match spec {
         BandMathAssetOpenSpec::Local {
@@ -194,7 +197,11 @@ fn validate_band_math_asset(
                 },
             band,
         } => {
-            let net = runtime.online_net()?;
+            let net = if require_online {
+                Some(runtime.online_net()?)
+            } else {
+                runtime.net()
+            };
             let prefix = format!("band '{label}'");
             let (trimmed, meta) = build_remote_asset_meta(
                 RemoteAssetMetaInput {
@@ -214,6 +221,7 @@ fn validate_band_math_asset(
                 meta: Box::new(meta),
                 extra_headers,
                 external_bands,
+                allow_network,
                 band,
             })
         }
@@ -244,12 +252,22 @@ pub(super) fn validate_band_set_inputs(
     bands: Vec<BandMathAssetOpenSpec>,
     qa: Option<BandMathAssetOpenSpec>,
 ) -> Result<ValidatedBandSet, String> {
+    validate_band_set_inputs_with_policy(runtime, bands, qa, true, true)
+}
+
+pub(super) fn validate_band_set_inputs_with_policy(
+    runtime: &OverlayRuntime,
+    bands: Vec<BandMathAssetOpenSpec>,
+    qa: Option<BandMathAssetOpenSpec>,
+    require_online: bool,
+    allow_network: bool,
+) -> Result<ValidatedBandSet, String> {
     let validated_bands: Vec<ValidatedBandAsset> = bands
         .into_iter()
-        .map(|spec| validate_band_math_asset(runtime, spec, false))
+        .map(|spec| validate_band_math_asset(runtime, spec, false, require_online, allow_network))
         .collect::<Result<_, _>>()?;
     let validated_qa = qa
-        .map(|spec| validate_band_math_asset(runtime, spec, true))
+        .map(|spec| validate_band_math_asset(runtime, spec, true, require_online, allow_network))
         .transpose()?;
     Ok(ValidatedBandSet {
         bands: validated_bands,

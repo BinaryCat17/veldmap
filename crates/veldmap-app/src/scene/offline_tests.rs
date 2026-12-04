@@ -1122,3 +1122,566 @@ fn offline_mode_blocks_all_http_while_pause_metered_halts_background_and_allows_
     scene.finish_shutdown();
     storage.finish_shutdown();
 }
+
+#[test]
+fn warm_restart_catalog_mosaic_opens_and_renders_offline_with_zero_http() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use veldmap_core::clock::{SceneTemporalMode, UtcDate};
+    use veldmap_core::geo::{Camera, wgs84_to_mgrs_tile};
+    use veldmap_net::test_support::MockHttpResponse;
+    use veldmap_net::{
+        CatalogCacheStore, CatalogProvider, EarthSearchCatalogConfig, EarthSearchCatalogProvider,
+        StacAuth, StacCatalogConfig, StacClient,
+    };
+    use veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes;
+
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest, LayerSummaryKind};
+    use crate::stac::SqliteCatalogCacheStore;
+
+    let tif_bytes = Arc::new(
+        build_tiled_f32_epsg4326_point_cog_bytes(47, 10, 64, 32, |lat, lon| {
+            ((lat - 47.0) * 100.0 + (lon - 10.0) * 10.0) as f32
+        })
+        .expect("build synthetic tiled COG"),
+    );
+    let center_mgrs = wgs84_to_mgrs_tile(47.5, 10.5).expect("center mgrs");
+    let center_grid_code = format!("MGRS-{center_mgrs}");
+
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&http_hits);
+    let bytes_srv = Arc::clone(&tif_bytes);
+    let grid_srv = center_grid_code.clone();
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        if req.path().ends_with("/visual.tif") {
+            return Some(serve_byte_range(
+                &bytes_srv,
+                req.header("range"),
+                Some("\"s2-visual-e2e-v1\""),
+            ));
+        }
+        if req.path().ends_with("/search") {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&req.body_string()).unwrap_or(serde_json::Value::Null);
+            let is_tier2 = parsed.get("ids").is_some();
+            let matches_tile = parsed
+                .get("query")
+                .and_then(|q| q.get("grid:code"))
+                .and_then(|g| g.get("eq"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|code| code == grid_srv);
+
+            let features = if is_tier2 {
+                serde_json::json!([{
+                    "type": "Feature",
+                    "id": "S2A_OFFLINE_E2E_1",
+                    "collection": "sentinel-2-l2a",
+                    "bbox": [10.0, 47.0, 11.0, 48.0],
+                    "properties": {
+                        "datetime": "2025-07-15T10:20:00Z",
+                        "eo:cloud_cover": 2.0,
+                        "s2:nodata_pixel_percentage": 0.0,
+                        "grid:code": grid_srv
+                    },
+                    "assets": {
+                        "visual": {
+                            "href": format!("{}/visual.tif", req.base_url()),
+                            "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                            "roles": ["visual"]
+                        }
+                    }
+                }])
+            } else if matches_tile {
+                serde_json::json!([{
+                    "type": "Feature",
+                    "id": "S2A_OFFLINE_E2E_1",
+                    "collection": "sentinel-2-l2a",
+                    "bbox": [10.0, 47.0, 11.0, 48.0],
+                    "properties": {
+                        "datetime": "2025-07-15T10:20:00Z",
+                        "eo:cloud_cover": 2.0,
+                        "s2:nodata_pixel_percentage": 0.0,
+                        "grid:code": grid_srv
+                    }
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let body = serde_json::json!({
+                "type": "FeatureCollection",
+                "features": features
+            })
+            .to_string()
+            .into_bytes();
+            let mut resp = MockHttpResponse::status(200, "OK", body);
+            resp.headers
+                .push(("Content-Type".to_owned(), "application/geo+json".to_owned()));
+            return Some(resp);
+        }
+        Some(MockHttpResponse::status(404, "Not Found", Vec::new()))
+    });
+
+    let dir = TestTempDir::new("scene-warm-offline-mosaic");
+    let paths = StoragePaths::with_root(dir.path());
+    let budget = MemoryBudget::default();
+    let target_date = UtcDate::new(2025, 7, 15).expect("date");
+    let camera = Camera::at(47.5, 10.5, 45_000.0);
+    let endpoint = format!("http://{}/v1", server.addr());
+
+    // --- Session 1 (Online): warm catalog_pages, stac_items, cog_headers, and tiles.sqlite3 ---
+    {
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+        let catalog_disk = storage.catalog_cache().expect("catalog cache");
+        let tile_disk = storage.disk_cache().expect("tile cache");
+
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            Some(Arc::clone(&tile_disk)),
+            Some(Arc::clone(&catalog_disk)),
+            wakeup,
+            &budget,
+            OfflinePolicy::Online,
+        )
+        .expect("online scene");
+
+        let store: Arc<dyn CatalogCacheStore> =
+            Arc::new(SqliteCatalogCacheStore::new(Arc::clone(&catalog_disk)));
+        let provider: Arc<dyn CatalogProvider> = Arc::new(EarthSearchCatalogProvider::new(
+            scene.net.as_ref().map(|n| StacClient::new(Arc::clone(n))),
+            EarthSearchCatalogConfig {
+                catalog: StacCatalogConfig {
+                    endpoint: endpoint.clone(),
+                    collection: "sentinel-2-l2a".to_owned(),
+                    auth: StacAuth::None,
+                },
+                ..EarthSearchCatalogConfig::default()
+            },
+            Some(store),
+        ));
+        scene.set_catalog_provider(provider);
+        let _ = scene.set_scene_clock_date(target_date);
+        let _ = scene.set_scene_clock_mode(SceneTemporalMode::SinglePass);
+
+        let layer_id = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::TrueColor,
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open online mosaic");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut warmed = false;
+        while Instant::now() < deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::CatalogMosaic(cm) if cm.visible_open_scenes >= 1
+                    )
+            });
+            let tile_cached = tile_disk.stats().is_ok_and(|st| st.tile_count >= 1);
+            if open_ready && tile_cached {
+                warmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            warmed,
+            "online session must open mosaic scene and persist at least one tile into tiles.sqlite3"
+        );
+        let cstats = catalog_disk.stats().expect("catalog stats");
+        assert!(cstats.page_count >= 1, "catalog_pages must be populated");
+        assert!(cstats.stac_item_count >= 1, "stac_items must be populated");
+        assert!(
+            cstats.cog_header_count >= 1,
+            "cog_headers must be populated"
+        );
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    let hits_after_online = http_hits.load(Ordering::SeqCst);
+    assert!(hits_after_online >= 3, "online warm-up must have used HTTP");
+
+    // --- Session 2 (Warm Restart in RuntimeOffline): ZERO HTTP across all 4 tiers! ---
+    {
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let catalog_disk = storage.catalog_cache().expect("reopen catalog cache");
+        let tile_disk = storage.disk_cache().expect("reopen tile cache");
+
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            Some(tile_disk),
+            Some(Arc::clone(&catalog_disk)),
+            wakeup,
+            &budget,
+            OfflinePolicy::RuntimeOffline,
+        )
+        .expect("offline warm restart scene");
+        assert!(scene.is_offline());
+
+        let store: Arc<dyn CatalogCacheStore> =
+            Arc::new(SqliteCatalogCacheStore::new(Arc::clone(&catalog_disk)));
+        let provider: Arc<dyn CatalogProvider> = Arc::new(EarthSearchCatalogProvider::new(
+            scene.net.as_ref().map(|n| StacClient::new(Arc::clone(n))),
+            EarthSearchCatalogConfig {
+                catalog: StacCatalogConfig {
+                    endpoint,
+                    collection: "sentinel-2-l2a".to_owned(),
+                    auth: StacAuth::None,
+                },
+                ..EarthSearchCatalogConfig::default()
+            },
+            Some(store),
+        ));
+        scene.set_catalog_provider(provider);
+        let _ = scene.set_scene_clock_date(target_date);
+        let _ = scene.set_scene_clock_mode(SceneTemporalMode::SinglePass);
+
+        let layer_id = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::TrueColor,
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open offline mosaic");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut rendered_offline = false;
+        while Instant::now() < deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::CatalogMosaic(cm) if cm.visible_open_scenes >= 1
+                    )
+            });
+            let uploaded_overlay_tile = scene
+                .pending_uploads
+                .queued_keys_snapshot()
+                .iter()
+                .any(|k| k.source != SourceId::BUNDLED_BASEMAP);
+            if open_ready && uploaded_overlay_tile {
+                rendered_offline = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            rendered_offline,
+            "warm offline restart must discover, hydrate, open COG IFDs, and queue cached tiles strictly from SQLite"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_after_online,
+            "warm offline restart must issue ZERO HTTP requests across all layers"
+        );
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+}
+
+#[test]
+fn warm_restart_catalog_mosaic_opens_and_renders_air_gapped_with_no_net_context() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use veldmap_core::clock::{SceneTemporalMode, UtcDate};
+    use veldmap_core::geo::{Camera, wgs84_to_mgrs_tile};
+    use veldmap_net::test_support::MockHttpResponse;
+    use veldmap_net::{
+        CatalogCacheStore, CatalogProvider, EarthSearchCatalogConfig, EarthSearchCatalogProvider,
+        StacAuth, StacCatalogConfig, StacClient,
+    };
+    use veldmap_raster::test_support::build_tiled_f32_epsg4326_point_cog_bytes;
+
+    use crate::layers::{CatalogMosaicLens, CatalogMosaicOpenRequest, LayerSummaryKind};
+    use crate::stac::SqliteCatalogCacheStore;
+
+    let tif_bytes = Arc::new(
+        build_tiled_f32_epsg4326_point_cog_bytes(47, 10, 64, 32, |lat, lon| {
+            ((lat - 47.0) * 100.0 + (lon - 10.0) * 10.0) as f32
+        })
+        .expect("build synthetic tiled COG"),
+    );
+    let center_mgrs = wgs84_to_mgrs_tile(47.5, 10.5).expect("center mgrs");
+    let center_grid_code = format!("MGRS-{center_mgrs}");
+
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&http_hits);
+    let bytes_srv = Arc::clone(&tif_bytes);
+    let grid_srv = center_grid_code.clone();
+    let server = MockHttpServer::start_sync(move |req, _stop| {
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        if req.path().ends_with("/visual.tif") {
+            return Some(serve_byte_range(
+                &bytes_srv,
+                req.header("range"),
+                Some("\"s2-airgap-e2e-v1\""),
+            ));
+        }
+        if req.path().ends_with("/search") {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&req.body_string()).unwrap_or(serde_json::Value::Null);
+            let is_tier2 = parsed.get("ids").is_some();
+            let matches_tile = parsed
+                .get("query")
+                .and_then(|q| q.get("grid:code"))
+                .and_then(|g| g.get("eq"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|code| code == grid_srv);
+
+            let features = if is_tier2 {
+                serde_json::json!([{
+                    "type": "Feature",
+                    "id": "S2A_AIRGAP_E2E_1",
+                    "collection": "sentinel-2-l2a",
+                    "bbox": [10.0, 47.0, 11.0, 48.0],
+                    "properties": {
+                        "datetime": "2025-07-15T10:20:00Z",
+                        "eo:cloud_cover": 2.0,
+                        "s2:nodata_pixel_percentage": 0.0,
+                        "grid:code": grid_srv
+                    },
+                    "assets": {
+                        "visual": {
+                            "href": format!("{}/visual.tif", req.base_url()),
+                            "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                            "roles": ["visual"]
+                        }
+                    }
+                }])
+            } else if matches_tile {
+                serde_json::json!([{
+                    "type": "Feature",
+                    "id": "S2A_AIRGAP_E2E_1",
+                    "collection": "sentinel-2-l2a",
+                    "bbox": [10.0, 47.0, 11.0, 48.0],
+                    "properties": {
+                        "datetime": "2025-07-15T10:20:00Z",
+                        "eo:cloud_cover": 2.0,
+                        "s2:nodata_pixel_percentage": 0.0,
+                        "grid:code": grid_srv
+                    }
+                }])
+            } else {
+                serde_json::json!([])
+            };
+            let body = serde_json::json!({
+                "type": "FeatureCollection",
+                "features": features
+            })
+            .to_string()
+            .into_bytes();
+            let mut resp = MockHttpResponse::status(200, "OK", body);
+            resp.headers
+                .push(("Content-Type".to_owned(), "application/geo+json".to_owned()));
+            return Some(resp);
+        }
+        Some(MockHttpResponse::status(404, "Not Found", Vec::new()))
+    });
+
+    let dir = TestTempDir::new("scene-warm-airgap-mosaic");
+    let paths = StoragePaths::with_root(dir.path());
+    let budget = MemoryBudget::default();
+    let target_date = UtcDate::new(2025, 7, 15).expect("date");
+    let camera = Camera::at(47.5, 10.5, 45_000.0);
+    let endpoint = format!("http://{}/v1", server.addr());
+
+    // --- Session 1 (Online): populate catalog_pages, stac_items, cog_headers, tiles.sqlite3 ---
+    {
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths.clone()));
+        let catalog_disk = storage.catalog_cache().expect("catalog cache");
+        let tile_disk = storage.disk_cache().expect("tile cache");
+
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            Some(Arc::clone(&tile_disk)),
+            Some(Arc::clone(&catalog_disk)),
+            wakeup,
+            &budget,
+            OfflinePolicy::Online,
+        )
+        .expect("online scene");
+
+        let store: Arc<dyn CatalogCacheStore> =
+            Arc::new(SqliteCatalogCacheStore::new(Arc::clone(&catalog_disk)));
+        let provider: Arc<dyn CatalogProvider> = Arc::new(EarthSearchCatalogProvider::new(
+            scene.net.as_ref().map(|n| StacClient::new(Arc::clone(n))),
+            EarthSearchCatalogConfig {
+                catalog: StacCatalogConfig {
+                    endpoint: endpoint.clone(),
+                    collection: "sentinel-2-l2a".to_owned(),
+                    auth: StacAuth::None,
+                },
+                ..EarthSearchCatalogConfig::default()
+            },
+            Some(store),
+        ));
+        scene.set_catalog_provider(provider);
+        let _ = scene.set_scene_clock_date(target_date);
+        let _ = scene.set_scene_clock_mode(SceneTemporalMode::SinglePass);
+
+        let layer_id = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::TrueColor,
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open online mosaic");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut warmed = false;
+        while Instant::now() < deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let open_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::CatalogMosaic(cm) if cm.visible_open_scenes >= 1
+                    )
+            });
+            let tile_cached = tile_disk.stats().is_ok_and(|st| st.tile_count >= 1);
+            if open_ready && tile_cached {
+                warmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(warmed, "online warm-up must populate all 4 cache tiers");
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+
+    let hits_after_online = http_hits.load(Ordering::SeqCst);
+    assert!(hits_after_online >= 3, "online warm-up must have used HTTP");
+
+    // --- Session 2 (Warm Restart in `--offline` AirGapped mode: net == None!) ---
+    {
+        let wakeup: Wakeup = Arc::new(|| {});
+        let mut storage = AppStorage::open(Arc::clone(&wakeup), Some(paths));
+        let catalog_disk = storage.catalog_cache().expect("reopen catalog cache");
+        let tile_disk = storage.disk_cache().expect("reopen tile cache");
+
+        let mut scene = SceneState::new(
+            storage.settings().basemap_config(),
+            None,
+            Some(tile_disk),
+            Some(Arc::clone(&catalog_disk)),
+            wakeup,
+            &budget,
+            OfflinePolicy::AirGapped,
+        )
+        .expect("air-gapped warm restart scene");
+        assert!(
+            !scene.has_net_context(),
+            "AirGapped warm restart must NEVER construct NetContext or Tokio"
+        );
+        assert!(scene.is_offline());
+        assert!(scene.is_offline_locked());
+
+        let store: Arc<dyn CatalogCacheStore> =
+            Arc::new(SqliteCatalogCacheStore::new(Arc::clone(&catalog_disk)));
+        let provider: Arc<dyn CatalogProvider> = Arc::new(EarthSearchCatalogProvider::new(
+            None,
+            EarthSearchCatalogConfig {
+                catalog: StacCatalogConfig {
+                    endpoint,
+                    collection: "sentinel-2-l2a".to_owned(),
+                    auth: StacAuth::None,
+                },
+                ..EarthSearchCatalogConfig::default()
+            },
+            Some(store),
+        ));
+        scene.set_catalog_provider(provider);
+        let _ = scene.set_scene_clock_date(target_date);
+        let _ = scene.set_scene_clock_mode(SceneTemporalMode::SinglePass);
+
+        let layer_id = scene
+            .open_catalog_mosaic(CatalogMosaicOpenRequest {
+                lens: CatalogMosaicLens::TrueColor,
+                qa_mask_enabled: false,
+                ..CatalogMosaicOpenRequest::default()
+            })
+            .expect("open air-gapped mosaic");
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut rendered_airgap = false;
+        while Instant::now() < deadline {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            let ticks_and_scene_ready = scene.overlays().layer_summaries().into_iter().any(|s| {
+                s.id == layer_id
+                    && matches!(
+                        s.kind,
+                        LayerSummaryKind::CatalogMosaic(cm)
+                            if !cm.discovered_ticks.is_empty() && cm.visible_open_scenes >= 1
+                    )
+            });
+            let uploaded_overlay_tile = scene
+                .pending_uploads
+                .queued_keys_snapshot()
+                .iter()
+                .any(|k| k.source != SourceId::BUNDLED_BASEMAP);
+            if ticks_and_scene_ready && uploaded_overlay_tile {
+                rendered_airgap = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            rendered_airgap,
+            "AirGapped warm restart (net=None) must discover ticks, hydrate items, open cached COG IFDs, and queue tiles.sqlite3 tiles with zero NetContext"
+        );
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_after_online,
+            "AirGapped warm restart must issue ZERO HTTP requests"
+        );
+
+        // Scrubbing to an uncached month in AirGapped mode must settle cleanly
+        // without panicking or spinning.
+        let uncached_date = UtcDate::new(2024, 1, 15).expect("uncached date");
+        let _ = scene.set_scene_clock_date(uncached_date);
+        for _ in 0..5 {
+            let _ = scene.poll_io_events();
+            let _ = scene.snapshot_for_frame(camera, 640, 480, 1.0, false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(http_hits.load(Ordering::SeqCst), hits_after_online);
+
+        scene.begin_shutdown();
+        storage.begin_shutdown();
+        scene.close_uploads();
+        scene.finish_shutdown();
+        storage.finish_shutdown();
+    }
+}
