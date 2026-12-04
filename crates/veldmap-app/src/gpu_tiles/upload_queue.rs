@@ -448,7 +448,7 @@ impl PendingUploads {
 
     /// Snapshot all currently queued [`TileKey`]s under a single lock so
     /// callers can reconcile background providers without nesting provider
-    /// mutexes over [`SharedUploadQueue`].
+    /// mutexes over `SharedUploadQueue`.
     pub fn queued_keys_snapshot(&self) -> HashSet<TileKey> {
         lock_unpoisoned(&self.shared)
             .queued

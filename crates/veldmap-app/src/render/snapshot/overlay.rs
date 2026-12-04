@@ -180,6 +180,7 @@ pub struct DrawScratchBand {
 }
 
 impl DrawScratchBand {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(warp: WarpPatchSet, scale: f32, offset: f32) -> Self {
         Self::new_with_nodata(warp, scale, offset, None)
     }
