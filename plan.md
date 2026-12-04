@@ -6,13 +6,14 @@ Build VeldMap as a fast, purely native Rust desktop **Analytical Earth-Observati
 - **v0.2–v0.5 (Completed Foundation):** Interactive WGS84 planetary viewing (bundled + live basemaps and local GeoTIFF/BigTIFF/COG/PNG/JPEG overlays down to centimetre-scale orthophotos), zero-auth & custom-header STAC/COG HTTP Range streaming, GPU scientific/categorical tracks (`R32Float`/`R8Uint`/`R16Uint`) with interactive band math (`NDVI`/`NDWI`/`NBR`/`NDSI`/false-color + `SCL` cloud masking), split-screen swipe & cloud workspace sessions, multi-temporal timeline diffing, 1D pixel & multi-polygon AOI zonal statistics/time-series inspection, analytical UX & Float32 GeoTIFF export, and analytical terrain relief (single-file local DEM/DSM + COP-DEM GLO-30 virtual mosaic).
 - **v0.8 (Completed — Engine Unification & Live Streaming):** EOX `CC BY-NC-SA 4.0` attribution fix & two-layer `Offline Mode`, unified `PrefetchPlan`/`RemotePrefetcher` seam & `BandKey::Named`, pre-6A-2 architectural consolidation, `CatalogProvider` + `SingleflightTtlCache` + dedicated `catalog.sqlite3` + global `SceneClock` + `AsyncSlotCache`/`SceneContent`, live multi-MGRS `CatalogTemporalMosaic` + multi-scene fragment-`discard` compositing + zero-extra-VRAM intra-layer `Epoch A <-> B` swipe, bounded `BandExpr` + boolean `R8Uint` `QaMaskSchema` + `SensorProfile`/`ProductRecipe` + unified `v1` `WorkspaceSnapshot`, multi-source Pass-2 transparent XYZ overlays with premultiplied-alpha mipmaps, WebP & named BYOK profiles (`0600` `settings.json`), pure-Rust GeoPackage (`.gpkg`) + read-only Shapefile (`.shp`) + `FeatureTable`/`rstar`, and `feature_idx`-keyed per-vertex RGBA styling & de-collided labels.
 - **v0.9 & Pre-v1.0 (Completed — Zero-Legacy v2 Workstation Shell, Radiometry, Continuous Mosaic & UX Overhaul):** Reversible local multispectral Lenses, independent Terrain Drape modifier semantics, unified non-hijacking click routing (`FeatureRef`), shared headless `egui` test harness, 5-tier Local-First Omnibar (Natural Earth 1:10m `.bin.zst` offline gazetteer + 1-click opt-in Enter-only Nominatim geocoder), unified 2-layer native-grid AOI zonal + DEM Slope join & `BurnSeverityClass` analytics, lightweight non-topological boundary authoring (QGIS `.gpkg` safety guard, WKT1 SRS & `App::logic` dirty-close guard), printable map export templates, canonical `v1` schema finalization, pre-`v1.0` architectural unification & limit calibration, the **Zero-Legacy v2 UI Redesign & STAC/State Hardening** (full-bleed dark-glass floating shell, strictly `session.json` + `.veldmap.json` persistence with Camera Bookmarks, z-ordered global `Escape` priority stack), and the **Radiometry, Continuous Mosaic, Timeline & Workstation UX Overhaul** (Earth Search `earthsearch:boa_offset_applied` fix, linear-to-sRGB composite mode, continuous centered `CloudFreeComposite` mosaics with `s2:nodata_pixel_percentage` & 3×3 RGB-only QA dilation, single `SceneClock` temporal truth + Date & Period Popover, streamlined Top Bar with `☆` Bookmarks, unified Compare Bar, right-docked STAC Search, fixed-height 4-tab Settings, and multi-provider `CatalogProviderRegistry` + stable layer IDs).
-- **v1.0 (Release Readiness):** Freeze the unified `v1` `settings.json` / `session.json` / `.veldmap.json` schema contract, bump `0.5.0` → `1.0.0`, publish `CHANGELOG.md` and legal notices, and ship cross-OS installers.
+- **Pre-v1.0 Overhaul (Active — Phases 1–4):** Progressive center-first basemap pyramid & `R16Uint` optical pipeline with zero-RTT `catalog.sqlite3` (`stac_items` + `cog_headers`) & `2048 MiB` `tiles.sqlite3` caching, shared per-band COG asset pooling, carrier-level sync, and depth-1 clear-scene short-circuit (`Phase 1`); `SceneClock::recent_live()` (`today - 2d`), harmonized `sentinel-2-c1-l2a`, strictly trailing `CloudFreeComposite`, exact-date `SinglePass`, soft-knee snow highlight roll-off (`> 0.25`), recipe-aware QA + native 20 m guttered dilation + neutral scalar matte, `TCI.tif` regional overview (`150–300 m/px`), and spacious `520–960 pt` / `30d` zero-dead-click Timeline (`Phase 2`); zero-legacy pre-`v1.0` sparse schema reset (removing premature `deserialize_lossy_*` / `version > 1` read-only / dual `*_layer_index` / inline `QaMaskSchema` dumps, persisting draft `DrawnAoi` inline), unified `CompareState` (`[Swipe | Fade | Δ Diff]` on scalar indices too), explicit `ActiveTool`, heading-preserving smooth scroll zoom, Omnibar clipping fix, and low-altitude cold-start basemap onboarding (`Phase 3`); instant current-date `AOI Zonal` (`< 2 s`) + opt-in `[30d | 90d | 6M | 1Y]` Time Series, cached-data `HoverSampler`, COP-DEM regional overview (`<= 1,500 m/px`) + `Elevation (m)` mode, persistent `StacSearchState`, dark-cased Measure polylines, and viewport-safe GeoTIFF export defaults (`Phase 4`).
+- **v1.0 (Release Readiness — Phase 5):** Validate `CatalogMosaic` against a second non-MGRS sensor (e.g., Landsat C2 L2), promote automated `veldmap-ctl` E2E scenarios into CI, freeze the clean zero-legacy `v1` `settings.json` / `session.json` / `.veldmap.json` schema contract, bump `0.5.0` → `1.0.0`, publish `CHANGELOG.md` and legal notices, and ship cross-OS installers.
 - **v1.0.x (Additive Vector & Overlay Extensions):** Pure-Rust `.fgb` reader, OGC WMS/WMTS `GetCapabilities` Pass-2 overlays, and chunked tiled tessellation for 100k+ parcel datasets.
 - **v1.1 (Cloud-Native EOPF Zarr, Authenticated CDSE & Archive Codecs):** `ObjectStore` + `PrefetchPlan::ObjectKeys` + multi-file `DatasetContainer`/`FormatRegistry` built directly against `veldmap-core::SensorProfile`, cloud-native ESA EOPF Zarr streaming & authenticated Copernicus Data Space (CDSE) S3/resumable downloads, local Sentinel-2 `.SAFE` JPEG 2000, Sentinel-5P/3 NetCDF-4/HDF5 + `NaN`-safe indexed ECEF `TieGrid`, and an optional 1:1 native-pixel 2D orthographic inspector.
 
 A simplified browser/mobile companion is intentionally deferred to a separate project later (enabled by keeping `veldmap-core` permanently UI/GPU/network/C-free).
 
-> **Document lifecycle:** `plan.md` is the vertical-slice roadmap and exit-criteria tracker (update `Next Step` as each milestone closes). Upcoming slices (`v1.0`–`v1.1`) are **working design hypotheses**—revise them freely as real code and benchmarks prove better designs. Settled "why not X" decisions and hard cross-slice invariants live in [docs/decisions.md](docs/decisions.md) once implemented; module details live in Rust `//!` docstrings (`cargo doc --document-private-items`).
+> **Document lifecycle:** `plan.md` is the vertical-slice roadmap and exit-criteria tracker (update `Next Step` as each milestone closes). Upcoming slices (`Pre-v1.0 Overhaul Phases 1–4` → `v1.0` → `v1.1`) are **working plans**—revise them freely as real code and benchmarks prove better designs. Settled "why not X" decisions and hard cross-slice invariants live in [docs/decisions.md](docs/decisions.md) (with unshipped Phase 1–4 target decisions tagged explicitly by phase); module details live in Rust `//!` docstrings (`cargo doc --document-private-items`).
 
 ---
 
@@ -22,7 +23,7 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 
 1. **Natural workspace crate boundaries (CI-enforced):**
    - Keep `veldmap-core` a permanently pure, C-free leaf (`geo`, `tile` keys/LRU, std-only `sync`/`io` traits/`MemoryBudget`, `clock`/`expr`/`domain`/pure-Rust `rstar` vector table, pure-Rust `serde` derives, `#![forbid(unsafe_code)]`, zero OS probing or `tokio`/`reqwest`/`image`/`tiff`/`rusqlite`/`zstd`/`egui`/`wgpu`/`rfd`/`directories`; binary decompression & bundled gazetteer assets stay in `veldmap-storage`; `serde_json` stays forbidden inside presentation-only `veldmap-app::ui`).
-   - Keep zero horizontal dependencies among middle crates (`veldmap-raster`, `veldmap-storage`, `veldmap-net`—define `CatalogProvider`/`CatalogCacheStore` ports in `veldmap-net`, backed by standalone `CatalogDiskCache` on `catalog.sqlite3` in `veldmap-storage` and bridged via a thin adapter in `veldmap-app`, mirroring `TileBlobStore` → `SqliteBlobStore`; derive `serde` directly on pure domain types while keeping lossy/non-1:1 wire helpers in `veldmap-storage::wire`), keep `tiff` strictly optional/test-support-only in `veldmap-raster` (absent from default production builds), keep `veldmap-app::ui` presentation-only (zero `veldmap-net`/`veldmap-raster`/`veldmap-storage`/`serde_json`/runtime-worker/OS-IO imports), keep `veldmap-app::render` decoupled from `layers`/`stac`/`basemap`/`egui`, and keep `veldmap-app::layers` acyclic with `veldmap-app::stac` (zero `layers -> stac` back-edges; `CatalogTemporalMosaic` consumes `veldmap-net::CatalogProvider` directly).
+   - Keep zero horizontal dependencies among middle crates (`veldmap-raster`, `veldmap-storage`, `veldmap-net`—define `CatalogProvider`/`CatalogCacheStore` ports in `veldmap-net`, backed by standalone `CatalogDiskCache` on `catalog.sqlite3` in `veldmap-storage` and bridged via a thin adapter in `veldmap-app`, mirroring `TileBlobStore` → `SqliteBlobStore`; derive `serde` directly on pure domain types while keeping minimal non-1:1 wire DTOs in `veldmap-storage::wire` with zero premature pre-`v1.0` lossy/downgrade scaffolding), keep `tiff` strictly optional/test-support-only in `veldmap-raster` (absent from default production builds), keep `veldmap-app::ui` presentation-only (zero `veldmap-net`/`veldmap-raster`/`veldmap-storage`/`serde_json`/runtime-worker/OS-IO imports), keep `veldmap-app::render` decoupled from `layers`/`stac`/`basemap`/`egui`, and keep `veldmap-app::layers` acyclic with `veldmap-app::stac` (zero `layers -> stac` back-edges; `CatalogTemporalMosaic` consumes `veldmap-net::CatalogProvider` directly).
    - Keep `veldmap-app` unified (avoid speculative crate splits while internal module boundaries and headless `test-support` GPU tests remain clean).
 2. **Deadlock-free memory & deduplication invariants:**
    - Bound CPU caches with startup host-RAM-scaled fixed per-cache caps (avoiding lock-reentrant cross-cache shrinking).
@@ -48,7 +49,7 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 
 | Milestone / Slice | Scope Delivered | Decisions |
 |---|---|---|
-| **Phase 0 & 0.5** `[x]` | Native Rust 2024 workspace (`eframe 0.37` / `wgpu 30` / Rust `1.95`), workspace lints, `cargo-deny`, English-only & offline `lychee` CI | §1 |
+| **Phase 0 & 0.5** `[x]` | Native Rust 2024 workspace (`eframe 0.37` / `wgpu 30` / Rust `1.100`), workspace lints, `cargo-deny`, English-only & offline `lychee` CI | §1 |
 | **v0.2 — Slice 1** `[x]` | `veldmap-core::geo` (WGS84 geodesy, Krueger TM/Helmert datums, MGRS/DD/DMS parsing, `f64` Reverse-Z `Camera` with `2.0 m` floor, `CullFrustum`), offscreen `wgpu` renderer, baseline HUD, 3-OS CI + `naga` + GPU smoke | §2–§3 |
 | **v0.2 — Slice 2A** `[x]` | `f64` ECEF metres + Fukushima 3D inverse + geodetic nadir aim, decoupled geometry/texture quadtree + Polar Stereographic caps, per-tile CPU `f64` RTC + procedural graticule, `TileKey`/`TileCache`/`GpuTileCache`/`PendingUploads`, bundled NASA Blue Marble | §2–§3 |
 | **v0.2 — Slice 2B** `[x]` | `veldmap-storage` (durable private atomic JSON, vertically partitioned `tile_meta`/`tile_blobs` SQLite WAL LRU cache), `veldmap-net` (`tokio`/`reqwest`/`rustls`+`ring`, NASA GIBS / EOX / Custom XYZ), `TwoLaneDecodePool`, `SceneState`/`SnapshotKey`, host-RAM `MemoryBudget` | §3, §5–§6 |
@@ -85,17 +86,91 @@ Implemented decisions and hard cross-slice invariants are maintained in [docs/de
 
 ---
 
-## Upcoming Vertical Slices (`v1.0` → `v1.1`)
+## Upcoming Vertical Slices (`Pre-v1.0 Overhaul` → `v1.0` → `v1.1`)
 
-> **Execution order:** Remaining slices are grouped into shippable milestones (`v1.0` → `v1.0.x` → `v1.1`). Strictly additive readers/protocols live in `v1.0.x`; mission codecs and optional 2D inspection live in `v1.1`.
+> **Execution order:** Before freezing `v1.0`, **Pre-v1.0 Overhaul Phases 1–4** execute in strict dependency order so architectural root causes and dependent UX fixes land together without rework, each closing on automated `veldmap --dev-remote` + `veldmap-ctl` exit gates. **Milestone v1.0** (`Phase 5`) follows with multi-sensor validation, CI E2E coverage, and release freeze; strictly additive readers/protocols live in `v1.0.x`; mission codecs and optional 2D inspection live in `v1.1`.
 
 ---
 
-### Milestone v1.0 — Release Readiness
+### Milestone Pre-v1.0 Overhaul — Streaming, Radiometry, Schema Reset & Workflows
+
+#### Phase 1 — Streaming, Pyramid, `R16Uint` & Caching Engine `[ ]`
+- [ ] **Basemap & XYZ progressive pyramid + center-first priority (`veldmap-core` / `veldmap-net` / `veldmap-app`):**
+  - Schedule progressive intermediate ancestors every 2 zoom levels (`z2 → z4 → z6 → z8 → target`) for Pass-1 and Pass-2 streams and unlock bundled NASA Blue Marble `z = 3` (`BUNDLED_MAX_LEVEL == 3`).
+  - Retain in-flight and already-decoded ancestors across zoom frames in `reconcile_wanted` and `PendingUploads` so missing leaves fall back to crisp intermediate levels instead of `z = 2`.
+  - Thread screen-center `dist_sq` priority end-to-end (`scheduler → PendingQueues → DecodeQueue → PendingUploads`), eliminating `HashSet` priority loss and peripheral-ring starvation of deeper center tiles.
+  - Raise `max_concurrent_per_host` (`6 → 16`) and switch transient retry backoff from `15 s` to exponential `2 s`.
+- [ ] **Zero-RTT warm & offline `catalog.sqlite3` / `tiles.sqlite3` + lossless `R16Uint` optical track (`veldmap-core` / `veldmap-raster` / `veldmap-storage` / `veldmap-net` / `veldmap-app`):**
+  - Recreate `catalog.sqlite3` to persist Tier-2 hydrated `stac_items` and `cog_headers` (`content_length`, `etag`, `fingerprint_hex`, parsed IFDs) with stale-while-revalidate refresh and asynchronous LRU touch flushing, enabling `< 2 s` warm restarts and true Offline Mode rendering from cached tiles.
+  - Tune `tiles.sqlite3` (`2048 MiB` default cap, `PRAGMA cache_size` / `mmap_size`, 8–16 pooled WAL readers, `TileWriteWorker` queue `64 → 512`) and cache compact `R16Uint` tiles / compressed native COG chunks so warm `HoverSampler` / `SharedChunkCache` lookups succeed cleanly from disk.
+  - Move integer optical sensors (Sentinel-2, Landsat) from `R32Float` to lossless **`R16Uint` + `(scale, offset)` shader uniform** (2× VRAM capacity, 3–5× smaller disk tiles), retaining `R32Float` for true float rasters (COP-DEM, SAR).
+- [ ] **Shared per-band COG pooling, carrier sync & honest telemetry (`veldmap-app`):**
+  - Pool open COG assets per `(item_id, asset_key)` across scenes and recipes (raising open scene cap `24 → 64+` and giving 50% instant `B04 + SCL` reuse on `True Color ↔ NDVI`).
+  - Short-circuit `CloudFreeComposite` stack depth to `1` when pass `#0` has `<= 3%` cloud; skip intermediate overview ladder rungs (`[target + 2, target]`).
+  - **Synchronize `carrier_level`** across all bands of an RGB/scalar composite and across Compare Epoch `A`/`B` (eliminating cyan/salmon chromatic halos and `Δ Diff` resolution-mismatch edge artifacts); gate initial overlay draw over crisp basemaps on `carrier_level <= target_level + 2`.
+  - Raise `remote_pool` (`2 → 6`), `MAX_REMOTE_PREFETCH_IN_FLIGHT` (`32 → 96`), and default `gpu_tile_cache = (ram / 8).clamp(512 MiB, 2 GiB)`.
+  - Count all HTTP traffic (basemap + STAC + COG + DEM) in `Online (N) ▲`; separate Priority-1 viewport discovery from Priority-2 background timeline months so `"Streaming…"` finishes cleanly; dirty-flag-cache `discovered_ticks()`; debounce-autosave `last_camera` (`~2 s`).
+- **Exit criteria (`veldmap-ctl` + CI):**
+  - *Automated `veldmap-ctl`:* Fast zoom `3,000 km → 20 km` settles center-first in `< 2.5 s` with no muddy center block; warm restart reaches `Ready` in `< 2.0 s` with `< 2 MB` traffic (`0 B` under `--offline` while rendering cached tiles); `True Color ↔ NDVI` switches in `< 1.0 s` with zero chromatic halos; Compare `Δ Diff` uses synchronized epoch carrier levels; 2-city browsing session stays `< 150 MB`.
+
+#### Phase 2 — Scientific Radiometry, Temporal Truth & Timeline Overhaul `[ ]`
+- [ ] **Temporal truth, Collection 1 & unified regional overview (`veldmap-core` / `veldmap-net` / `veldmap-app`):**
+  - Retire the `2024-07-01` runtime default in favor of `SceneClock::recent_live()` (`today - 2d`) across `SceneState::new()` and session restore (omitting persisted `scene_clock` when zero temporal layers exist).
+  - Switch Earth Search live Sentinel-2 discovery to harmonized **`sentinel-2-c1-l2a`** and parse `s2:snow_ice_percentage`, `s2:thin_cirrus_percentage`, and `s2:cloud_shadow_percentage` into Tier-1 ticks.
+  - Make `CloudFreeComposite` **strictly trailing** (`[date - (w - 1) .. date]`, never future lookahead), fix `viewport_overlap_metrics` to normalize `local_cov` by `area(tile ∩ vp)` while accounting for `nodata`, and make `SinglePass` **exact-date** (never silently substituting `±15d` away).
+  - Keep default 10 m True Color (`<= 150 m/px`) on shared-band `R16Uint` `B04/B03/B02 + SCL`, and use 1-COG `TCI.tif` (`Visual`) when `qa_mask_enabled == false` AND for the fast **regional overview tier (`150–300 m/px`)** with zoom hysteresis while keeping Timeline ticks intact.
+- [ ] **Radiometry, snow relief & GPU↔CPU-consistent QA (`veldmap-core` / `veldmap-raster` / `veldmap-app`):**
+  - Apply **soft-knee display highlight roll-off (`> 0.25` reflectance)** on linear RGB composites so winter/alpine snow preserves surface relief instead of hard-clipping flat white.
+  - Make QA defaults recipe-aware: `SCL = 11` (Snow / Ice) **ON by default** for vegetation/burn indices (`NDVI`, `NDRE`, `EVI`, `NBR`) and **OFF** for True Color & `NDSI`; keep `SCL = 7/10` opt-in under a unified `Clouds & Mask` control (`Clouds & Shadows`, `Thin Cirrus`, `Snow / Ice`).
+  - Replace overview-scale RGB-only 3×3 dilation with **native 20 m `level == 0` guttered QA dilation (`0 / 20 m / 40 m`)** consistent across RGB, scalar indices, and CPU analytics.
+  - Render fully-masked scalar analytical pixels as a **translucent neutral slate matte** instead of `alpha = 0` holes punching through to the basemap.
+- [ ] **Spacious Timeline dock & calendar ergonomics (`veldmap-app`):**
+  - Widen the floating Timeline dock (`520–960 pt`), set default browse span to **`30d` (`1M`)**, fix all `.small().monospace()` font-size resets, draw a visible shaded `14d` trailing composite bracket, and anchor tick tooltips (`Date · Cloud % · Snow %`).
+  - Make `◀ Prev` / `Next ▶` **zero-dead-click** (stepping to the nearest pass that changes the winning image in `Cloud-Free`, exact passes in `Single`, disabling `▶` at the latest pass, never crawling empty days), wire **`[` / `]`** keyboard stepping, add a **day-of-month calendar grid** to the Date Popover, and pin a unified `▸ Clouds & Mask` popover.
+- **Exit criteria (`veldmap-ctl` + CI):**
+  - *Automated `veldmap-ctl`:* Cold start + Live Sentinel-2 anchors on `today - 2d` with a `30d` span (never `2024`); zooming `8 km → 63 km` over Rostov on `2026-11-22` keeps `winning_date <= 2026-11-22` (zero future-snow red NDVI flip); clicking `◀ Prev` 3× in `Cloud-Free` produces 3 strictly earlier distinct images; clicking a `100% cloud` pass in `Single` shows that exact date; snow True Color preserves textured highlights rather than flat `255`.
+
+#### Phase 3 — Architecture Consolidation, Zero-Legacy Schema Reset & Shell Polish `[ ]`
+- [ ] **State & layer consolidation + mega-file decomposition (`veldmap-app`):**
+  - Collapse Compare structs and sync functions into one **`CompareState`** (`A (Left) / B (Right)`, synced `◀ [date] ▶` pill, distinct default Compare dates, `[Swipe | Fade | Δ Diff]` unlocked for scalar indices too, stable button layout).
+  - Replace multi-bool tool inference with an explicit **`ActiveTool`** enum; unify top-level `LayerEntry` z-order across Raster + Vector + XYZ with inline `Loading | Ready | Failed` state (retiring most of `SessionRestoreTracker`).
+  - Split the 6 largest app/UI files (`layout.rs`, `catalog_mosaic.rs`, `timeline.rs`, `shell.rs`, `card.rs`, `scene/mod.rs`) into cohesive submodules.
+- [ ] **Zero-legacy pre-`v1.0` schema reset (`veldmap-core` / `veldmap-storage` / `veldmap-app`):**
+  - Remove premature `deserialize_lossy_*`, `version > 1` read-only downgrade scaffolding, dual `*_layer_index` swipe fields (ID-only compare refs), and inline 70-line static `QaMaskSchema` JSON dumps.
+  - Store lean sparse recipe/style/QA overrides (resolving static `QaMaskSchema` by registry `qa_schema_id`), omit `scene_clock` when zero temporal layers exist, persist inline draft `DrawnAoi` geometries in `session.json`, and wire `File → New Workspace`, `Ctrl+O`, and `Ctrl+S`.
+- [ ] **Cold-start onboarding, Omnibar, camera & shell polish (`veldmap-core` / `veldmap-app`):**
+  - Fix Omnibar `ScrollArea` vertical clipping (6 visible rows + scrollbar + full longitude).
+  - Keep legally clean `BundledBlueMarble` (`z = 0..3`) as cold-start default paired with a 1-click Map Base strip in the empty Layers welcome card, a single dismissible low-altitude (`< 400 km`) contextual banner (`Live Sentinel-2` / `NASA Relief` / `EOX (CC BY-NC-SA 4.0)`), and a collapsed-Layers StatusBar basemap picker.
+  - Fix `Camera::zoom_at` heading preservation (eliminating off-center spherical holonomy tilt), add smooth velocity-capped scroll zoom, double-click zoom, and Right-Rail `+`/`−` zoom buttons.
+  - Consolidate `[Zoom in]` prompts to **one**, suppress empty `Point Readout` popovers on bare basemaps, and unify modal dialog headers.
+- **Exit criteria (`veldmap-ctl` + CI):**
+  - *Automated `veldmap-ctl`:* Cold start → `"Rostov"` shows full unclipped multi-line rows → `Enter` shows the single contextual low-altitude basemap banner; 9-tick off-center scroll zoom preserves `|heading| < 0.01°`; Compare `A`-focus updates the date pill and switches cleanly across `[Swipe | Fade | Δ Diff]` with no button jump; unsaved draft `DrawnAoi` survives restart; default Live Sentinel-2 `.veldmap.json` is `< 25` lines.
+
+#### Phase 4 — Field-Analyst Workflows: Instant Analytics, Terrain, STAC, Measure & Export `[ ]`
+- [ ] **Instant current-date analytics & Inspector polish (`veldmap-app`):**
+  - Default `AOI Zonal` to **`Current Date (Instant, < 2 s)`** (`Area, Mean, Min, Max, Std, Valid %`) with an explicit `[Current Date | Time Series]` toggle and `[30d | 90d | 6M | 1Y]` range picker (default `90d`) for Zonal and `1D Pixel`.
+  - Switch progress reporting to monotonic phase-weighted fractions (`0–15%` discovery, `15–100%` epochs), add a chart legend for `○` QA-masked gaps, and unify typography/units & aligned `Table` columns.
+- [ ] **Cached-data `HoverSampler` / `CursorProber` (`veldmap-raster` / `veldmap-app`):**
+  - Sample cached overviews and the native COG chunk / `R16Uint` disk cache so loaded tiles yield numeric `NDVI` and `Elev` readouts cleanly in the status bar (removing `n/a · Vegetation` mismatches and raw `@ (col,row)` pixel index leaks).
+- [ ] **COP-DEM GLO-30 regional overview & elevation mode (`veldmap-app`):**
+  - Add a regional overview tier (`<= 1,500 m/px`, `<= 36` geocells), add `Elevation (m)` hypsometric display mode, hide out-of-range colorbars, and show `"Draped on top"` / pin Terrain Drape z-order strictly when `Multiply` drape is active.
+- [ ] **Measure, STAC, Band Math & Exports (`veldmap-app`):**
+  - Upgrade Measure polylines with high-contrast dark casing, live dashed rubber-band preview, segment labels, and unit toggle.
+  - Preserve `StacSearchState` across Inspector switches, auto-clear the green STAC AOI footprint on STAC close, and display human-first `Date · Cloud %` + quicklook STAC cards; gate Band Math Builder empty state cleanly.
+  - Default `Export GeoTIFF` to `Current Viewport` whenever `Active AOI` is off-screen (tucking GDAL details under `Advanced`); give `Export PNG` a topmost-visible auto-title and preview thumbnail.
+- **Exit criteria (`veldmap-ctl` + CI):**
+  - *Automated `veldmap-ctl`:* Drawn AOI `Run Analysis` completes in `< 3 s` in default Current Date mode; hovering loaded NDVI & COP-DEM yields numeric status values; STAC retains results across Inspector toggle and clears its green box on close; Mont Blanc at `500 km` shows zero orphaned colorbars and `<= 1` `[Zoom in]` prompt; `Export GeoTIFF` opens cleanly with an off-screen AOI.
+
+---
+
+### Milestone v1.0 — Multi-Sensor Validation, Automated E2E Gate & Release Readiness (`Phase 5`)
 
 #### v1.0 Release Readiness Gate `[ ]`
-- [ ] **Versioning, schema freeze & release packaging:**
-  - Bump workspace version `0.5.0` → `1.0.0`, publish `CHANGELOG.md`, and freeze the unified `v1` `settings.json` / `session.json` / `.veldmap.json` schema compatibility contract (`WORKSPACE_SCHEMA_VERSION = 1`).
+- [ ] **Multi-sensor validation & permanent CI E2E suite:**
+  - Validate `CatalogMosaic` against a second non-MGRS sensor (e.g., Landsat C2 L2 via `CatalogCell::GeoCell1Deg` + 16-bit `QA_PIXEL`) to flush remaining Sentinel-2 hardcodings before schema freeze.
+  - Promote the cold-start, EO analyst, and GIS field-workflow scenarios into a permanent CI-runnable `veldmap-ctl` E2E regression suite (mock fixtures + optional live smoke test).
+- [ ] **Versioning, lean `v1` schema freeze & release packaging:**
+  - Freeze the clean zero-legacy `v1` `settings.json` / `session.json` / `.veldmap.json` schema compatibility contract (`WORKSPACE_SCHEMA_VERSION = 1`), bump workspace version `0.5.0` → `1.0.0`, and publish `CHANGELOG.md`.
   - Add tag-triggered cross-OS release packaging workflows (Windows archive/installer with `longPathAware` manifest & app icon, macOS `.app`/`.dmg`, Linux tarball/AppImage + `.desktop`).
   - **Legal compliance gate:** Bundle `LICENSE` and `THIRD_PARTY_NOTICES.md` (including DejaVu Bitstream Vera / Arev font licenses, Natural Earth 1:10m `CC0` attribution, and EOX `CC BY-NC-SA 4.0` notices) in every release archive.
 
@@ -170,5 +245,5 @@ Audited safety, correctness, and architecture hazards preserved from retired `ol
 
 ## Next Step
 
-- **Current state:** Milestones **v0.2** (`1`–`3A-2`), **v0.5** (`3B`, `4A`, `5A-1`, `5A-2`), **v0.5/v1.0 Foundation (`Pre-5B`, `5B-2a`–`5B-2c`, `5B-1a`–`5B-1b`)**, **v0.8 (`6A-1`–`6A-4b-2`)**, **v0.9 (`6B-1a-1`–`6B-2b-2`)**, **Pre-v1.0 Architectural Unification & Hardening**, **Zero-Legacy v2 UI Redesign & STAC/State Hardening**, and **Radiometry, Continuous Mosaic, Timeline & Workstation UX Overhaul** are complete (see [docs/decisions.md](docs/decisions.md) §1–§10).
-- **Immediate task:** **Milestone v1.0 — Release Readiness Gate** (human-gated: freeze the unified `v1` `settings.json` / `session.json` / `.veldmap.json` schema contract, bump workspace version `0.5.0` → `1.0.0`, publish `CHANGELOG.md`, add tag-triggered cross-OS release packaging workflows, and verify bundled legal compliance notices).
+- **Current state:** Completed foundation milestones **v0.2** through **Pre-v1.0 Radiometry, Continuous Mosaic, Timeline & Workstation UX Overhaul** are landed, and Stage 0 living docs (`plan.md`, [docs/decisions.md](docs/decisions.md), [docs/limitations.md](docs/limitations.md)) are aligned on the cross-checked **Pre-v1.0 Overhaul (Phases 1–4)** ahead of `v1.0`.
+- **Immediate task:** **Phase 1 — Streaming, Pyramid, `R16Uint` & Caching Engine** (progressive basemap ancestors + end-to-end `dist_sq` center-first priority + `max_concurrent_per_host = 16`, `catalog.sqlite3` `stac_items` + `cog_headers` persistence with stale-while-revalidate, `2048 MiB` tuned `tiles.sqlite3` + lossless `R16Uint` optical track, shared per-band COG asset pooling, carrier-level sync, clear-scene depth-1 short-circuit, and unified HTTP telemetry + debounced `last_camera` autosave).
